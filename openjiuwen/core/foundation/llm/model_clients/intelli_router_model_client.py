@@ -31,6 +31,7 @@ from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessage
 from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig, ModelClientConfig
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error, ModelError, ValidationError
 from openjiuwen.core.common.logging import llm_logger, logger
@@ -783,28 +784,34 @@ class IntelliRouterModelClient(BaseModelClient):
 
         output_emitted = False
         try:
-            async for chunk in self._router.stream(
+            router_stream = self._router.stream(
                 messages=converted_messages,
                 tools=self._convert_tools_to_dict(tools),
                 model=model_name,
                 **params,
                 **kwargs
-            ):
-                converted = self._to_ow_chunk(chunk)
-                if converted.carries_output_token():
-                    output_emitted = True
-                if output_parser and converted.content:
-                    accumulated_for_parser += str(converted.content)
-                    try:
-                        parsed = await output_parser.parse(accumulated_for_parser)
-                        if parsed is not None:
-                            converted = converted.model_copy(
-                                update={"parser_content": parsed}
-                            )
-                            accumulated_for_parser = ""
-                    except Exception as exc:
-                        logger.debug(f"stream parser attempt failed: {exc}")
-                yield converted
+            )
+            # closing_quietly: when the reader stops early, the router's stream
+            # (and its HTTP response) is closed at once instead of waiting for
+            # garbage collection. A stream object without aclose (a custom
+            # router's iterator) is read as is, as ReActAgent does.
+            async with closing_quietly(router_stream) as router_chunks:
+                async for chunk in router_chunks:
+                    converted = self._to_ow_chunk(chunk)
+                    if converted.carries_output_token():
+                        output_emitted = True
+                    if output_parser and converted.content:
+                        accumulated_for_parser += str(converted.content)
+                        try:
+                            parsed = await output_parser.parse(accumulated_for_parser)
+                            if parsed is not None:
+                                converted = converted.model_copy(
+                                    update={"parser_content": parsed}
+                                )
+                                accumulated_for_parser = ""
+                        except Exception as exc:
+                            logger.debug(f"stream parser attempt failed: {exc}")
+                    yield converted
         except ROUTER_ERROR_TYPES as exc:
             # Same as invoke: name the error on the open trace span before
             # converting, so a failed stream is marked as one. Guarded the
@@ -931,7 +938,14 @@ class IntelliRouterModelClient(BaseModelClient):
         tool_calls = None
         if msg.tool_calls:
             tool_calls = [
-                ToolCall(id=tc.id, type=tc.type, name=tc.name, arguments=tc.arguments, index=tc.index)
+                ToolCall(
+                    id=tc.id,
+                    type=tc.type,
+                    name=tc.name,
+                    arguments=tc.arguments,
+                    index=tc.index,
+                    provider_index=getattr(tc, "provider_index", tc.index),
+                )
                 for tc in msg.tool_calls
             ]
 
@@ -965,7 +979,14 @@ class IntelliRouterModelClient(BaseModelClient):
         tool_calls = None
         if chunk.tool_calls:
             tool_calls = [
-                ToolCall(id=tc.id, type=tc.type, name=tc.name, arguments=tc.arguments, index=tc.index)
+                ToolCall(
+                    id=tc.id,
+                    type=tc.type,
+                    name=tc.name,
+                    arguments=tc.arguments,
+                    index=tc.index,
+                    provider_index=getattr(tc, "provider_index", tc.index),
+                )
                 for tc in chunk.tool_calls
             ]
         return AssistantMessageChunk(

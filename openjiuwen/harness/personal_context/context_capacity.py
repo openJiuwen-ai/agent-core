@@ -132,7 +132,8 @@ async def _stop_worker(home: Path, worker: dict) -> None:
     completion = _reap_worker(home, worker)
     if completion is not None:
         with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(completion)), timeout=0.1)
+            async with asyncio.timeout(0.1):
+                await asyncio.shield(asyncio.wrap_future(completion))
     process = worker.get("process")
     if process is not None and process.poll() is not None:
         _forget_worker(home, worker)
@@ -319,7 +320,9 @@ async def run_capacity_maintenance(
             process.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             process.stdin.flush()
 
-        await asyncio.wait_for(worker["loop"].run_in_executor(worker["io"], send), timeout=remaining)
+        # A completed write must not mask simultaneous cancellation of the caller.
+        async with asyncio.timeout(remaining):
+            await worker["loop"].run_in_executor(worker["io"], send)
         stage_deadline = deadline
         while True:
             remaining = stage_deadline - time.monotonic()

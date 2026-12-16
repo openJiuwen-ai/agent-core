@@ -1,11 +1,12 @@
 # LLM 协议收敛
 
-协议实现只保留两套：
+协议实现收敛为每种协议一个客户端：
 
-- OpenAI 兼容（`OpenAIModelClient`）
+- OpenAI 兼容 Chat Completions（`OpenAIModelClient`）
+- OpenAI 兼容 Responses API（`ResponsesModelClient`），通过 `api_mode="responses"` 选用
 - Anthropic（`AnthropicModelClient`）
 
-`OpenAIAccount` 仍走独立 OAuth 客户端；`IntelliRouter` 仍是路由封装。它们不是第三、第四套厂商协议。
+`OpenAIAccount` 仍走独立 OAuth 客户端，基于 `ResponsesModelClient` 实现；`IntelliRouter` 仍是路由封装。它们都不是另外的厂商协议。
 
 ## 旧 `client_provider` 怎么用
 
@@ -39,4 +40,4 @@ model = Model(
 - `InferenceAffinityModelClient`
 - `AscendAffinityModelClient`
 
-生图 / 语音 / 视频：`client_provider="DashScope"`（或 `endpoint_profile="dashscope"`）时，由 `OpenAIModelClient` 提供 `generate_image` / `generate_speech` / `generate_video`。
+生图 / 语音 / 视频：`client_provider="DashScope"`（或 `endpoint_profile="dashscope"`）时，由 `OpenAIModelClient` 提供 `generate_image` / `generate_speech` / `generate_video`；`api_mode="responses"` 时由 `ResponsesModelClient` 提供。

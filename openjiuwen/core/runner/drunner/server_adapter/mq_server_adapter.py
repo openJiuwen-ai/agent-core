@@ -1,5 +1,5 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import asyncio
 import time
@@ -56,7 +56,7 @@ class MqServerAdapter:
         logger.info(f"[{self.adapter_id}] Received message {msg_id}, message_type={message.type}")
 
         # Discard expired messages directly
-        if message.expire_at and message.expire_at < time.time():
+        if message.expire_at and message.expire_at <= time.time():
             logger.warning(f"[{self.adapter_id}] Ignoring expired message {msg_id}, "
                            f"expire_at: {message.expire_at}, current_time: {time.time()}")
             return
@@ -67,24 +67,25 @@ class MqServerAdapter:
             return
 
         # Duplicate message
-        if msg_id in self._running_tasks:
+        while msg_id in self._running_tasks:
             logger.warning(f"[{self.adapter_id}] Duplicate msg_id {msg_id}, replacing old task")
             await self._cancel_task(msg_id, inner_cancel=True)
+            if message.expire_at and message.expire_at <= time.time():
+                logger.warning(f"[{self.adapter_id}] Ignoring expired replacement for {msg_id}")
+                return
 
         # Start execution task
+        delay = message.expire_at - time.time() if message.expire_at else None
+        if delay is not None and delay <= 0:
+            return
         task = asyncio.create_task(self._process_message(message))
         self._running_tasks[msg_id] = MessageTask(message, task)
         task.add_done_callback(lambda t: self._cleanup_task(msg_id, t))
 
         # Scheduled timeout cancellation
-        if message.expire_at:
-            when = message.expire_at
-            delay = when - time.time()
-            if delay > 0:
-                self._loop.call_at(
-                    self._loop.time() + delay,
-                    lambda: self._timeout_cancel(msg_id)
-                )
+        if delay is not None:
+            timer = self._loop.call_later(delay, self._timeout_cancel, msg_id, task)
+            task.add_done_callback(lambda _: timer.cancel())
         logger.info(f"[{self.adapter_id}] Submitted task message_id={msg_id}")
 
     async def _process_message(self, message: DmqRequestMessage):
@@ -126,11 +127,10 @@ class MqServerAdapter:
             resp = build_error_response(message, self.adapter_id, err)
             await self.mq.produce_message(message.reply_topic, resp)
 
-    def _timeout_cancel(self, msg_id: str):
+    def _timeout_cancel(self, msg_id: str, task: asyncio.Task) -> None:
         msg_task = self._running_tasks.get(msg_id)
-        if not msg_task:
+        if msg_task is None or msg_task.task is not task:
             return
-        task = msg_task.task
         if not task.done():
             logger.warning(f"[{self.adapter_id}] Task {msg_id} expired and will be cancelled")
             task.cancel()

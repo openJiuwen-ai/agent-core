@@ -23,7 +23,7 @@ designs: [D-20261112-1120-goal-assessment-isolation]
 
 ## 依据与背景
 
-用户确认的 [D-20261112-1120-goal-assessment-isolation](../designs/active/D-20261112-1120-goal-assessment-isolation/design.md) 解决独立模型评估被记录为领导执行上下文的问题；当前契约同步到 [S_11](../specs/harness/S_11_goal-and-evaluation.md)。
+用户确认的 [D-20261112-1120-goal-assessment-isolation](../designs/active/D_20261112_1120_goal-assessment-isolation/design.md) 解决独立模型评估被记录为领导执行上下文的问题；当前契约同步到 [S_11](../specs/harness/S_11_goal-and-evaluation.md)。
 基线为 core 4836fc2815b897bf022e36d5df22481fb446047d，开发在现有 codex/develop，保留原有未跟踪文件。
 本记录拥有观测隔离的新决策；F_20261110_1922_team-goal-mode 对 Goal 执行及状态权威的决定继续有效。
 

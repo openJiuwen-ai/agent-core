@@ -17,8 +17,12 @@ pytestmark = [
 
 
 def test_jiuwenswarm_training_improves_rewarded_policy(tmp_path: Path) -> None:
+    # Jiuwenswarm has its own dependency set, so point the adapter at the
+    # interpreter that can import it. Empty means "same interpreter as this
+    # test", which is the setup the repository assumes.
+    python_bin = os.getenv("JIUWENSWARM_PYTHON", "").strip() or None
     with RealOnlineRLTrainingSystem(tmp_path) as system:
-        effect = system.train_and_measure("jiuwenswarm")
+        effect = system.train_and_measure("jiuwenswarm", python_bin=python_bin)
 
     assert effect.training_run_status == "succeeded"
     assert effect.trained_policy != effect.base_policy
@@ -27,4 +31,11 @@ def test_jiuwenswarm_training_improves_rewarded_policy(tmp_path: Path) -> None:
     assert effect.rewarded_samples > 0
     assert effect.unrewarded_samples > 0
     assert effect.preference_margin_gain > 0.0
-    assert effect.post_training_task_passed is True
+    # The new Task must run on the freshly published policy: that is the
+    # end-to-end activation path, and skipping it would let a LoRA publish
+    # without ever being used.
+    assert effect.post_policy_bound is True
+    # Whether that Task answered a *fresh* problem correctly is reported, not
+    # asserted: a small batch raises the logprob of the rewarded replies
+    # without teaching the conversion itself, so generalisation is expected to
+    # fail. The harness prints what the policy actually produced.

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -301,44 +300,6 @@ def test_disabled_missing_or_invalid_configuration_does_not_register(search_agen
         path.write_text(config, encoding="utf-8")
     rail.init(agent)
     assert agent.ability_manager.get("pcs_search") is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("detach", [False, True])
-async def test_inflight_search_cannot_return_after_disable_or_detach(search_agent, tmp_path, monkeypatch, detach):
-    agent, rail = search_agent
-    tool = _registered_tool(agent)
-    main_thread = threading.get_ident()
-
-    def search(_home, _query):
-        assert threading.get_ident() != main_thread
-        if not detach:
-            _switch(tmp_path, False)
-        return {"results": [{"title": "must not be delivered"}]}
-
-    monkeypatch.setattr(context_graph, "search_context_graph", search)
-    if detach:
-        started = asyncio.Event()
-        release = threading.Event()
-        loop = asyncio.get_running_loop()
-
-        def blocked_search(_home, _query):
-            loop.call_soon_threadsafe(started.set)
-            assert release.wait(5)
-            return {"results": [{"title": "must not be delivered"}]}
-
-        monkeypatch.setattr(context_graph, "search_context_graph", blocked_search)
-        pending = asyncio.create_task(tool.invoke({"query": "容量"}))
-        try:
-            await asyncio.wait_for(started.wait(), timeout=5)
-            rail.uninit(agent)
-        finally:
-            release.set()
-        with pytest.raises(BaseError, match="detached"):
-            await pending
-    else:
-        with pytest.raises(BaseError, match="disabled"):
-            await tool.invoke({"query": "容量"})
 
 
 @pytest.mark.asyncio

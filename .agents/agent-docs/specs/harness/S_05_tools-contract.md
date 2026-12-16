@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-09 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -164,7 +164,8 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
     `ToolMessage` 时对工具实例调用 `render_for_llm(result)`；结构化结果原样留在
     `ToolCallInputs.tool_result` 给 rail / 事件 / 日志。默认实现（`render_tool_output`）：成功取
     `data["content"]`（`data` 为字符串直接用，无 `content` 的其它载荷序列化为 JSON），失败取
-    `error`（为空回落载荷），空结果给占位文本；非 `ToolOutput` 结果为 `str(output)`。
+    `error`（为空回落载荷），空结果给占位文本；非 `ToolOutput` 结果为 `str(output)`，
+    带 `multimodal` 列表的裸 dict 除外：去掉 `multimodal` 后按上面的载荷规则渲染，base64 不进文本。
     - `data` 没有 `content` 的工具**必须覆写** `render_for_llm` 给出纯文本，JSON 兜底只是最后防线；
       浏览器 runtime 工具例外——`BrowserRuntimeRail` 按 JSON 解析其消息，保持默认 JSON。
     - 返回裸 dict 的工具（todo / goal）不改返回形态（CLI todo 视图解析其 `str()`），只覆写渲染。
@@ -191,8 +192,12 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
       不进 `model_dump` / `str()`，只由 `ToolCallTool.render_for_llm` 读取。目标结果带
       `data["multimodal"]` 时，包装器把这份图片列表移到自身 `data["multimodal"]`（嵌套的
       `result` 不再带它），图片照常送达模型，且只序列化一次。
-    - 工具图片走 `data["multimodal"]`（`type="image"`、`data_url`）：代理在该批工具消息之后追加
-      一条用户消息交给模型。图片项带 `"keep_in_context": False` 时，只在模型对它作出回答之前出现
+    - 工具图片走 `data["multimodal"]`（`type="image"`、`data:image/` 开头的 `data_url`，判定由
+      `tool_result_image_items` 统一给出）：代理在该批工具消息之后追加
+      一条用户消息交给模型。该消息带元数据 origin `harness_internal`、source kind `tool_result_images`
+      （`OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES`），不是用户请求：找用户请求或新一轮时
+      按元数据识别，不匹配说明文字。结果本身是裸 dict 时读其顶层 `multimodal`（`BrowserRuntimeRail` 把
+      结果解包为 dict；它写工具消息文本、回执和证据时先取出图片，结束后再放回）。图片项带 `"keep_in_context": False` 时，只在模型对它作出回答之前出现
       在发给模型的窗口里；之后窗口中该图片替换为一句说明文字。存储的上下文不改，失败重试、暂停
       恢复时图片仍在。不带该键的图片每次都发送。
     - 外部协议出口（team MCP server / Claude SDK MCP / skill CLI / 被动成员执行器）同样调用
@@ -904,3 +909,18 @@ See F_27 for replay boundaries and validation results.
 2. 选中正文同时受 256 KiB 与既有 token 上限约束，显式 limit 不豁免字节检查。失败不附加全文；继续提示仅由 render_for_llm 加入模型文本，不写入结构化 data.content，不计入 line_count 或读覆盖区间。依赖正文的 RSI 等消费者继续取得带原始行号的正文。
 3. 图片输入上限 50 MiB、6400 万像素、单边 65535；必须成功解码。按 EXIF 修正方向、等比规范化到长边 1536，仍超过输出预算才使用既有 800/400 档。原始编码更小不能绕过几何限制。
 4. 透明图片压缩保留透明度；重编码前将目标格式不支持的图像模式转换为 RGB/RGBA，兼容 CMYK、浮点等 TIFF。缺少 Pillow、损坏或超限输入返回工具失败，不发送未经检查的原始图；解码失败与编码失败分别报告。数据通过现有 ToolOutput 多模态通道交给支持图片的宿主。
+
+## 工具撤销对工具的要求（S_20）
+
+开启工具撤销（`RevertManager.attach` 或注册 `rails()`）后，撤销会在运行时改动以下工具卡片，卸载时还原：
+
+- `bash`、`powershell`、`code` 的 `input_params` 加 `side_effect`（必填）、`reverse_command`、`external_paths` 三个参数，模型按调用声明效果（S_20 不变量 28）。
+- 可能有改动的工具卡片设为 `parallel_safe=False`，同一步的这些调用逐个执行；只读工具和服务器标了 `readOnlyHint` 的 MCP 工具照常并行。
+
+以下行为不受撤销开关影响，宿主读工具结果时适用：
+
+- bash、PowerShell 的后台启动返回 `BackgroundShellOutput`（`ToolOutput` 子类）。模型看到的仍只有 `{"pid", "status": "started"}`；
+  `ownership_receipt` 不序列化，只在进程内交给撤销，用于之后停止这个进程。
+- 前台命令启动后超时：`ExecuteCmdData.timed_out=True`，bash 结果的 `data` 带 `timed_out: true`。命令可能已经生效。
+- `cron_delete_job` 返回 `{"job_id", "status", "deleted", "message"}`，`status` 为 `deleted`（确认已删）、`pending`（已提交未确认）或
+  `not_deleted`；后端 `delete_job` 可以返回 `bool` 或这样的回执。

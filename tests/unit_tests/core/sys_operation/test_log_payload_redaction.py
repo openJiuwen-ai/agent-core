@@ -45,6 +45,19 @@ def test_write_file_content_is_redacted_in_event_params() -> None:
     assert SECRET_MARKER not in str(event.method_params)
 
 
+@pytest.mark.parametrize("method", ["execute_code", "execute_code_stream"])
+def test_code_input_is_redacted_in_event_params(method: str) -> None:
+    code = f"payload = {SECRET_MARKER!r}"
+    params = {"code": code, "language": "python"}
+    event = _operation()._create_sys_operation_event(
+        event_type=LogEventType.SYS_OP_START,
+        method_name=method,
+        method_params=params,
+    )
+    assert params["code"] == code
+    assert event.method_params == {"code": f"[REDACTED: {len(code)} chars]", "language": "python"}
+
+
 def test_read_file_content_is_redacted_in_event_result() -> None:
     content = f"{SECRET_MARKER}-file-body"
     event = _operation()._create_sys_operation_event(
@@ -185,3 +198,16 @@ async def test_real_write_file_log_does_not_contain_secret(sys_op, caplog):
 
     assert result.code == StatusCode.SUCCESS.code
     assert SECRET_MARKER not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffer_type", [bytes, bytearray])
+async def test_binary_write_preserves_bytes_and_redacts_payload(sys_op, caplog, buffer_type: type) -> None:
+    payload = SECRET_MARKER.encode()
+    with caplog.at_level(logging.INFO, logger="sys_operation"):
+        result = await sys_op.fs().write_file(path="data.bin", content=buffer_type(payload), mode="bytes")
+    assert result.code == 0
+    read_result = await sys_op.fs().read_file(path="data.bin", mode="bytes")
+    assert read_result.data.content == payload
+    assert SECRET_MARKER not in caplog.text
+    assert f"[REDACTED: {len(payload)} bytes]" in caplog.text

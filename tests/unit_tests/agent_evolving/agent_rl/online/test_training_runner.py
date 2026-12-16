@@ -1,3 +1,5 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 from __future__ import annotations
 
 import asyncio
@@ -740,3 +742,52 @@ async def test_recover_activating_can_finish_without_auto_activation() -> None:
     assert recovered.stage is RunStage.ACTIVATING
     assert activator.calls == []
     assert (await store.stats())["trained_samples"] == 2
+
+
+@pytest.mark.asyncio
+async def test_stop_before_executor_starts_preserves_pending_batch() -> None:
+    """A queued stop cannot be lost when the executor has no active run yet."""
+    class NotStartedPPO:
+        calls = 0
+
+        async def train(self, **kwargs: object) -> TrainingArtifact:
+            self.calls += 1
+            raise AssertionError("stopped queued Run must not train")
+
+        async def cancel(self, training_run_id: str) -> bool:
+            return False
+
+    store = InMemoryTrajectoryStore()
+    await _save_samples(store, 2)
+    ppo = NotStartedPPO()
+    runner = TrainingRunner(
+        redis=InMemoryRedis(), trajectory_store=store, ppo=ppo, activator=_FakeActivator(),
+        model_id="model-1", base_model_path="/models/base", min_samples_for_training=2, max_samples_per_run=2,
+    )
+    started = await runner.start()
+    await runner.stop(started.run.training_run_id)
+    result = await runner.wait(started.run.training_run_id)
+    assert result.status == RunStatus.CANCELED
+    assert ppo.calls == 0
+    assert (await store.stats())["pending_samples"] == 2
+
+
+@pytest.mark.asyncio
+async def test_missing_run_after_stop_lock_timeout_preserves_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A not-found error retains the original wait timeout for diagnosis."""
+    from openjiuwen.agent_evolving.agent_rl.online import training_runner as runner_module
+
+    monkeypatch.setattr(runner_module, "STOP_WAIT_SECONDS", 0.01)
+    runner = TrainingRunner(
+        redis=InMemoryRedis(), trajectory_store=InMemoryTrajectoryStore(), ppo=_FailingPPO(),
+        activator=_FakeActivator(), model_id="model-1", base_model_path="/models/base",
+        min_samples_for_training=1, max_samples_per_run=1,
+    )
+    await runner._lock.acquire()
+    try:
+        with pytest.raises(BaseError) as error:
+            await runner.stop("missing-run")
+        assert error.value.status is StatusCode.AGENT_RL_TRAINING_RUN_NOT_FOUND
+        assert isinstance(error.value.__cause__, asyncio.TimeoutError)
+    finally:
+        runner._lock.release()

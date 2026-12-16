@@ -526,7 +526,9 @@ class TaskManager:
         if not tasks:
             return
 
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue[tuple[Task, Any, float]] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout if timeout is not None else None
 
         async def worker() -> None:
             async with anyio.create_task_group() as tg:
@@ -538,21 +540,26 @@ class TaskManager:
                         # Cancellation is forwarded as a value so every task
                         # produces exactly one item downstream.
                         result = e
-                    queue.put_nowait((task, result))
+                    queue.put_nowait((task, result, loop.time()))
 
                 for task in tasks:
                     tg.start_soon(wait_and_forward, task)
-
-            queue.put_nowait(None)
 
         worker_task = asyncio.create_task(worker())
         try:
             for _ in tasks:
                 try:
-                    if timeout is not None:
-                        item = await asyncio.wait_for(queue.get(), timeout)
+                    if not queue.empty():
+                        task, result, completed_at = queue.get_nowait()
+                    elif deadline is not None:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            raise TimeoutError
+                        task, result, completed_at = await asyncio.wait_for(queue.get(), remaining)
                     else:
-                        item = await queue.get()
+                        task, result, completed_at = await queue.get()
+                    if deadline is not None and completed_at > deadline:
+                        raise TimeoutError
                 except TimeoutError as e:
                     # asyncio.wait_for raises TimeoutError when no item
                     # arrives in time; surface a plain TimeoutError with a
@@ -560,7 +567,7 @@ class TaskManager:
                     raise TimeoutError(
                         f"as_completed() timed out after {timeout} second(s)"
                     ) from e
-                yield item
+                yield task, result
         finally:
             worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

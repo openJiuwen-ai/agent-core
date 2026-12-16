@@ -74,6 +74,39 @@ async def test_interrupt_appends_record_and_skips_blob():
 
 
 @pytest.mark.asyncio
+async def test_forget_agent_steps_drops_idle_baseline_keeps_kv_and_busy_tracks():
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+
+    idle = make_session("s-idle", "agent-1")
+    cp.begin_agent_steps(idle)
+    set_msgs(idle, ["q", "a1"])
+    await cp.save_agent_step(idle, 0, query="q")
+    await cp.end_agent_steps(idle, interrupted=False)
+    assert cp._step_storage.status(idle) == "idle"
+    before = list(keys(kv, "s-idle"))
+
+    active = make_session("s-active", "agent-1")
+    cp.begin_agent_steps(active)
+    set_msgs(active, ["q"])
+    await cp.save_agent_step(active, 0, query="q")
+    assert cp._step_storage.status(active) == "active"
+
+    cp.forget_agent_steps("s-idle")
+    cp.forget_agent_steps("s-active")
+
+    assert cp._step_storage.has_records(idle) is False
+    assert keys(kv, "s-idle") == before
+    assert cp._step_storage.has_records(active) is True
+    assert cp._step_storage.status(active) == "active"
+
+    rebuilt = make_session("s-idle", "agent-1")
+    await cp.pre_agent_execute(rebuilt, None)
+    assert contents(rebuilt) == ["q", "a1"]
+    assert cp._step_storage.has_records(rebuilt) is True
+
+
+@pytest.mark.asyncio
 async def test_settle_agent_steps_lets_switch_off_run_commit_after_a_crash():
     kv = MockKVStore()
     writer = PersistenceCheckpointer(kv)
@@ -505,3 +538,58 @@ async def test_card_less_session_lifecycle_is_a_noop():
     await cp.post_agent_execute(session)
 
     assert kv._store == {}
+
+
+@pytest.mark.asyncio
+async def test_active_commit_keeps_unfinished_context_out_of_replay() -> None:
+    """Persist usage while replay still starts from the last completed context."""
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+    writer = make_session()
+    cp.begin_agent_steps(writer)
+    set_msgs(writer, ["q", "completed"])
+    await cp.save_agent_step(writer, 2, query="q")
+    set_msgs(writer, ["q", "completed", "unfinished tool call"])
+    writer.state().update_global({"usage": 24})
+    await cp.post_agent_execute(writer)
+    reader = make_session()
+    restarted = PersistenceCheckpointer(kv)
+    await restarted.pre_agent_execute(reader, None)
+    assert reader.state().get_global("usage") == 24
+    assert contents(reader) == ["q", "completed"]
+    assert restarted.peek_agent_step_resume(reader) == StepResume(iteration=2, query="q")
+
+
+@pytest.mark.asyncio
+async def test_overlapping_state_commit_and_step_append_use_distinct_records() -> None:
+    """An in-flight KV write must not let the next writer reuse its sequence."""
+    import asyncio
+
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+    writer = make_session()
+    cp.begin_agent_steps(writer)
+    await cp.save_agent_step(writer, 0, query="q")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_set = kv.set
+
+    async def gated_set(key: str, value: str | bytes) -> None:
+        if key.endswith("00000000000000000001"):
+            entered.set()
+            await release.wait()
+        await original_set(key, value)
+
+    kv.set = gated_set
+    writer.state().update_global({"usage": 24})
+    committing = asyncio.create_task(cp.post_agent_execute(writer))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    appending = asyncio.create_task(cp.save_agent_step(writer, 1, query="q"))
+    release.set()
+    await asyncio.gather(committing, appending)
+    assert len(keys(kv)) == 3
+    reader = make_session()
+    restarted = PersistenceCheckpointer(kv)
+    await restarted.pre_agent_execute(reader, None)
+    assert reader.state().get_global("usage") == 24
+    assert restarted.peek_agent_step_resume(reader).iteration == 1

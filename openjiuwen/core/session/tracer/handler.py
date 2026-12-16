@@ -13,6 +13,7 @@ from dateutil.tz import tzlocal
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import session_logger, LogEventType
+from openjiuwen.core.foundation.llm.utils.responses_items import reply_items_summary
 from openjiuwen.core.session.stream.manager import StreamWriterManager
 from openjiuwen.core.session.tracer.data import InvokeType, NodeStatus
 from openjiuwen.core.session.tracer.span import Span, TraceAgentSpan, TraceWorkflowSpan
@@ -292,7 +293,7 @@ class TraceAgentHandler(TraceBaseHandler):
     def _format_data(self, span: TraceAgentSpan) -> dict:
         if span.status != NodeStatus.INTERRUPTED.value:
             span.status = self._get_node_status(span)
-        return {"type": self.event_name(), "payload": span.model_dump(by_alias=True)}
+        return {"type": self.event_name(), "payload": _summarise_reply_items(span.model_dump(by_alias=True))}
 
     def _get_tracer_agent_span(self, invoke_id: str) -> TraceAgentSpan:
         span = self._span_manager.get_span(invoke_id)
@@ -467,6 +468,22 @@ class TraceAgentHandler(TraceBaseHandler):
         self._update_error_trace_data(span=span, error=error, **kwargs)
         await self._send_data(span)
         self._release_span_payload(span)
+
+
+def _summarise_reply_items(value: Any) -> Any:
+    """``value`` with the saved Responses items of each message in it cut down to their count and types.
+
+    An agent span holds whole messages (the model's inputs and its reply). Their saved items,
+    sealed reasoning included, must not leave the session in a trace frame.
+    """
+    if isinstance(value, dict):
+        summarised = {key: _summarise_reply_items(item) for key, item in value.items()}
+        if "metadata" in summarised:
+            summarised["metadata"] = reply_items_summary(summarised["metadata"])
+        return summarised
+    if isinstance(value, (list, tuple)):
+        return [_summarise_reply_items(item) for item in value]
+    return value
 
 
 class TraceWorkflowHandler(TraceBaseHandler):

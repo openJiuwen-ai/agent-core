@@ -55,6 +55,21 @@ def _ensure_llm_route_stream_writer_registered() -> None:
     _llm_route_stream_writer_framework_id = framework_id
 
 
+async def _close_client_stream(stream_iterator, stream_iterable) -> None:
+    """Close a client stream the reader has stopped reading.
+
+    Best effort: a failure while closing is logged so it cannot replace the
+    error, if any, that ended the stream.
+    """
+    close = getattr(stream_iterator, "aclose", None) or getattr(stream_iterable, "aclose", None)
+    if not callable(close):
+        return
+    try:
+        await close()
+    except Exception as exc:
+        llm_logger.warning("Failed to close LLM client stream: %s", exc)
+
+
 class Model:
     """Unified LLM invocation entry point
 
@@ -256,6 +271,8 @@ class Model:
             runtime_lease = await KVCacheModelHook.begin(self, kwargs, effective_model_name)
             succeeded = False
             accumulated_chunk: AssistantMessageChunk | None = None
+            stream_iterable = None
+            stream_iterator = None
             try:
                 stream_iterable = self._client.stream(
                     messages=messages,
@@ -291,10 +308,14 @@ class Model:
                         if budget is None:
                             chunk = await stream_iterator.__anext__()
                         else:
-                            chunk = await asyncio.wait_for(
-                                stream_iterator.__anext__(),
-                                timeout=max(budget - waited_since_progress, 0.0),
-                            )
+                            remaining = budget - waited_since_progress
+                            if remaining <= 0:
+                                raise asyncio.TimeoutError
+                            # Use asyncio.timeout instead of asyncio.wait_for: in Python 3.11,
+                            # wait_for spawns a wrapper task and can swallow an external cancel
+                            # that lands on the same loop tick a buffered stream chunk resolves.
+                            async with asyncio.timeout(remaining):
+                                chunk = await stream_iterator.__anext__()
                     except StopAsyncIteration:
                         succeeded = True
                         break
@@ -362,7 +383,14 @@ class Model:
                         )
                     yield chunk
             finally:
-                await KVCacheModelHook.end(runtime_lease, succeeded=succeeded)
+                try:
+                    # The reader may stop early (break, error, cancel): close the
+                    # provider stream now instead of leaving its connection open
+                    # until garbage collection. A finished stream ignores this.
+                    if stream_iterator is not None:
+                        await _close_client_stream(stream_iterator, stream_iterable)
+                finally:
+                    await KVCacheModelHook.end(runtime_lease, succeeded=succeeded)
 
             completed_message = (
                 AssistantMessage.model_validate(accumulated_chunk.model_dump())
@@ -678,6 +706,7 @@ def init_model(
         timeout: float = 60.0,
         max_retries: int = 3,
         verify_ssl: bool = True,
+        ssl_cert: str | None = None,
         custom_headers: Optional[dict[str, str]] = None,
         extra_body: Optional[dict] = None,
         reasoning_effort: Optional[str] = None,
@@ -697,6 +726,7 @@ def init_model(
         max_retries: Maximum number of retries.
         verify_ssl: Whether to verify SSL certificates. Defaults to True, matching
             ``ModelClientConfig``.
+        ssl_cert: Optional CA bundle path for verified HTTPS connections.
         custom_headers: Additional headers sent with each model request.
         extra_body: Extra JSON body fields (e.g. DeepSeek ``thinking``,
             OpenLux ``enable_thinking``). Prefer this over top-level kwargs.
@@ -716,6 +746,7 @@ def init_model(
         timeout=timeout,
         max_retries=max_retries,
         verify_ssl=verify_ssl,
+        ssl_cert=ssl_cert,
         custom_headers=custom_headers,
     )
     request_kwargs: dict = {}

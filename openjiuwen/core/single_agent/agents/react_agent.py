@@ -55,12 +55,15 @@ from openjiuwen.core.events.builtins.event_types.prompt_compose import (
 )
 from openjiuwen.core.foundation.llm import (
     OPENJIUWEN_MESSAGE_ORIGIN_EXTERNAL_USER,
+    OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
     OPENJIUWEN_MESSAGE_ORIGIN_METADATA,
     OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
     AssistantMessage,
     Model,
     SystemMessage,
     ToolMessage,
+    UsageMetadata,
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.config import (
@@ -68,8 +71,10 @@ from openjiuwen.core.foundation.llm.schema.config import (
     ModelRequestConfig,
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.foundation.tool.base import tool_result_image_items
 from openjiuwen.core.kv_cache.kv_cache_config import KVCacheAffinityConfig
 from openjiuwen.core.kv_cache.kv_cache_metadata import (
     KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV,
@@ -79,7 +84,7 @@ from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.session.stream import OutputSchema
-from openjiuwen.core.session.stream.base import StreamMode
+from openjiuwen.core.session.stream.base import StreamMode, stream_mode_for_chunk
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.interrupt.handler import ResumeContext, ToolInterruptHandler
@@ -503,6 +508,8 @@ class ReActAgentConfig(BaseModel):
         api_base: str,
         model_name: str,
         verify_ssl: bool = True,
+        *,
+        ssl_cert: str | None = None,
     ) -> "ReActAgentConfig":
         """Configure model client for LLM initialization
 
@@ -515,6 +522,7 @@ class ReActAgentConfig(BaseModel):
             api_base: API base URL
             model_name: Model name
             verify_ssl: Whether to verify SSL (default True)
+            ssl_cert: Optional CA bundle path for verified HTTPS connections.
 
         Returns:
             self (supports chaining)
@@ -529,6 +537,7 @@ class ReActAgentConfig(BaseModel):
             api_key=api_key,
             api_base=api_base,
             verify_ssl=verify_ssl,
+            ssl_cert=ssl_cert,
             custom_headers=self.custom_headers,
         )
         if self.model_config_obj is None:
@@ -2217,24 +2226,11 @@ class ReActAgent(BaseAgent):
                 if image_input_present and self._is_image_input_unsupported_error(exc):
                     ai_message = self._build_image_input_unsupported_message()
                     ctx.extra["_last_image_unsupported"] = True
-                else:
-                    await self._emit_context_usage(
-                        ctx,
-                        context_window,
-                        phase="post_call",
-                    )
-                    raise
+                    ctx.inputs.response = ai_message
+                    return ai_message
+                raise
             ctx.inputs.response = ai_message
-            await self._emit_context_usage(
-                ctx,
-                context_window,
-                phase="post_call",
-                usage_metadata=getattr(ai_message, "usage_metadata", None),
-            )
-            self._raise_for_model_response_error(
-                ai_message,
-                configured_output_limit=self._has_configured_output_limit(),
-            )
+            await self._report_model_response(ctx, context_window, ai_message)
             return ai_message
 
         # Streaming path: accumulate chunks via __add__, write to session in real-time
@@ -2247,81 +2243,84 @@ class ReActAgent(BaseAgent):
         ctx.extra["_stream_chunks_emitted"] = 0
         ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = False
         try:
-            async for chunk in llm.stream(
+            chunks = llm.stream(
                 model=self._config.model_name,
                 messages=ctx.inputs.messages,
                 tools=cast(ModelCallInputs, ctx.inputs).tools or None,
                 **extra_kwargs,
-            ):
-                if accumulated_chunk is None:
-                    accumulated_chunk = chunk
-                else:
-                    accumulated_chunk = accumulated_chunk + chunk
+            )
+            # Close the model stream as soon as this loop stops (an inspector or
+            # session write fails, or the task is cancelled), so its connection
+            # is not left open until garbage collection.
+            async with closing_quietly(chunks) as stream:
+                async for chunk in stream:
+                    if accumulated_chunk is None:
+                        accumulated_chunk = chunk
+                    else:
+                        accumulated_chunk = accumulated_chunk + chunk
 
-                if call_first_token_time is None:
-                    call_first_token_time = time.monotonic()
-                call_last_token_time = time.monotonic()
-                call_chunk_count += 1
-                ctx.extra["_stream_chunks_emitted"] = call_chunk_count
+                    if call_first_token_time is None:
+                        call_first_token_time = time.monotonic()
+                    call_last_token_time = time.monotonic()
+                    call_chunk_count += 1
+                    ctx.extra["_stream_chunks_emitted"] = call_chunk_count
 
-                inspectors = ctx.extra.get("_stream_chunk_inspectors") or []
-                if isinstance(inspectors, dict):
-                    inspectors = inspectors.values()
-                for inspector in list(inspectors):
-                    if not callable(inspector):
-                        continue
-                    inspect_result = inspector(ctx, chunk)
-                    if asyncio.iscoroutine(inspect_result):
-                        await inspect_result
+                    inspectors = ctx.extra.get("_stream_chunk_inspectors") or []
+                    if isinstance(inspectors, dict):
+                        inspectors = inspectors.values()
+                    for inspector in list(inspectors):
+                        if not callable(inspector):
+                            continue
+                        inspect_result = inspector(ctx, chunk)
+                        if asyncio.iscoroutine(inspect_result):
+                            await inspect_result
 
-                if chunk.reasoning_content:
-                    ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
-                    await session.write_stream(
-                        OutputSchema(
-                            type="llm_reasoning",
-                            index=chunk_index,
-                            payload={"content": chunk.reasoning_content, "result_type": "answer"},
+                    if chunk.reasoning_content:
+                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                        await session.write_stream(
+                            OutputSchema(
+                                type="llm_reasoning",
+                                index=chunk_index,
+                                payload={"content": chunk.reasoning_content, "result_type": "answer"},
+                            )
                         )
-                    )
-                    chunk_index += 1
-                if chunk.content:
-                    ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
-                    await session.write_stream(
-                        OutputSchema(
-                            type="llm_output",
-                            index=chunk_index,
-                            payload={"content": chunk.content, "result_type": "answer"},
-                        )
-                    )
-                    chunk_index += 1
-                if chunk.tool_calls:
-                    tool_call_deltas = [
-                        tc.model_dump() for tc in chunk.tool_calls if tc.name or tc.arguments
-                    ]
-                    if tool_call_deltas:
-                        # Tool-call deltas are keyed by id and safe to retry; do not set
-                        # MODEL_VISIBLE_OUTPUT_EMITTED_KEY so transient retries still run.
+                        chunk_index += 1
+                    if chunk.content:
+                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
                         await session.write_stream(
                             OutputSchema(
                                 type="llm_output",
                                 index=chunk_index,
-                                payload={
-                                    "tool_calls": tool_call_deltas,
-                                    "result_type": "answer",
-                                },
+                                payload={"content": chunk.content, "result_type": "answer"},
                             )
                         )
                         chunk_index += 1
+                    if chunk.tool_calls:
+                        tool_call_deltas = [
+                            tc.model_dump() for tc in chunk.tool_calls if tc.name or tc.arguments
+                        ]
+                        if tool_call_deltas:
+                            # Tool-call deltas are keyed by id and safe to retry; do not set
+                            # MODEL_VISIBLE_OUTPUT_EMITTED_KEY so transient retries still run.
+                            await session.write_stream(
+                                OutputSchema(
+                                    type="llm_output",
+                                    index=chunk_index,
+                                    payload={
+                                        "tool_calls": tool_call_deltas,
+                                        "result_type": "answer",
+                                    },
+                                )
+                            )
+                            chunk_index += 1
         except Exception as exc:
+            usage = getattr(accumulated_chunk, "usage_metadata", None)
+            if self._has_reported_input_tokens(usage):
+                await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
             if image_input_present and self._is_image_input_unsupported_error(exc):
                 ai_message = self._build_image_input_unsupported_message()
                 ctx.inputs.response = ai_message
                 ctx.extra["_last_image_unsupported"] = True
-                await self._emit_context_usage(
-                    ctx,
-                    context_window,
-                    phase="post_call",
-                )
                 await session.write_stream(
                     OutputSchema(
                         type="llm_output",
@@ -2330,11 +2329,6 @@ class ReActAgent(BaseAgent):
                     )
                 )
                 return ai_message
-            await self._emit_context_usage(
-                ctx,
-                context_window,
-                phase="post_call",
-            )
             raise
 
         if accumulated_chunk is None:
@@ -2350,18 +2344,13 @@ class ReActAgent(BaseAgent):
                 prompt_token_ids=accumulated_chunk.prompt_token_ids,
                 completion_token_ids=accumulated_chunk.completion_token_ids,
                 logprobs=accumulated_chunk.logprobs,
+                response_id=accumulated_chunk.response_id,
+                response_model=accumulated_chunk.response_model,
+                provider_metadata=accumulated_chunk.provider_metadata,
+                provider_content=accumulated_chunk.provider_content,
             )
         ctx.inputs.response = ai_message
-        await self._emit_context_usage(
-            ctx,
-            context_window,
-            phase="post_call",
-            usage_metadata=ai_message.usage_metadata,
-        )
-        self._raise_for_model_response_error(
-            ai_message,
-            configured_output_limit=self._has_configured_output_limit(),
-        )
+        await self._report_model_response(ctx, context_window, ai_message)
         if ai_message.usage_metadata:
             perf_metrics = {}
             call_latency = (time.monotonic() - call_start_time) * 1000
@@ -2414,6 +2403,23 @@ class ReActAgent(BaseAgent):
         if isinstance(model_config, dict):
             return model_config.get("max_tokens") is not None
         return getattr(model_config, "max_tokens", None) is not None
+
+    @staticmethod
+    def _has_reported_input_tokens(usage: UsageMetadata | None) -> bool:
+        # Adapters normalize missing input counts to zero. Only positive counts are unambiguous.
+        return usage is not None and usage.input_tokens > 0
+
+    async def _report_model_response(
+        self, ctx: AgentCallbackContext, context_window: ContextWindow, message: AssistantMessage,
+    ) -> None:
+        usage = getattr(message, "usage_metadata", None)
+        try:
+            self._raise_for_model_response_error(message, configured_output_limit=self._has_configured_output_limit())
+        except BaseError:
+            if self._has_reported_input_tokens(usage):
+                await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
+            raise
+        await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
 
     @staticmethod
     def _raise_for_model_response_error(
@@ -2905,7 +2911,11 @@ class ReActAgent(BaseAgent):
             ]
             content.insert(0, {"type": "text", "text": "\n".join(summary_lines)})
 
-        metadata = {}
+        # Mark the message as framework-made, so nothing reads its caption as a user request.
+        metadata: dict[str, Any] = {
+            OPENJIUWEN_MESSAGE_ORIGIN_METADATA: OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
+            OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA: OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
+        }
         if shown_once:
             metadata[_IMAGE_PARTS_SHOWN_ONCE_METADATA] = [
                 index for index, part in enumerate(content) if id(part) in shown_once
@@ -2914,26 +2924,7 @@ class ReActAgent(BaseAgent):
 
     @staticmethod
     def _iter_multimodal_image_items(tool_result: Any) -> List[dict[str, Any]]:
-        data = getattr(tool_result, "data", None)
-        if not isinstance(data, dict):
-            return []
-
-        multimodal_items = data.get("multimodal")
-        if not isinstance(multimodal_items, list):
-            return []
-
-        image_items: List[dict[str, Any]] = []
-        for item in multimodal_items:
-            if not isinstance(item, dict) or item.get("type") != "image":
-                continue
-
-            data_url = item.get("data_url")
-            if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
-                continue
-
-            image_items.append(item)
-
-        return image_items
+        return tool_result_image_items(tool_result)
 
     def _is_interrupted(self, tool_result: Any) -> bool:
         """Detect whether a tool result signals workflow interruption."""
@@ -3360,6 +3351,7 @@ class ReActAgent(BaseAgent):
         )
         ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
         abort_persisted = False
+        invocation_accepted = False
         steps_started = False
         steps_closed = False
         agent_interrupted = False
@@ -3418,6 +3410,7 @@ class ReActAgent(BaseAgent):
                 resume_continuation = bool(ctx.extra.get("_resume_continuation"))
                 if not user_input and not resume_continuation:
                     raise ValueError("Input must contain 'query'")
+                invocation_accepted = True
 
                 # Invoke preparation runs between BEFORE_INVOKE and the first
                 # ReAct iteration with no events of its own; stage timings turn
@@ -3614,6 +3607,10 @@ class ReActAgent(BaseAgent):
                                 reasoning_content=ai_message.reasoning_content,
                                 usage_metadata=ai_message.usage_metadata,
                                 finish_reason=ai_message.finish_reason,
+                                response_id=ai_message.response_id,
+                                response_model=ai_message.response_model,
+                                provider_metadata=ai_message.provider_metadata,
+                                provider_content=ai_message.provider_content,
                             )
                         )
 
@@ -3753,7 +3750,7 @@ class ReActAgent(BaseAgent):
         except asyncio.CancelledError:
             # 外部取消（非工具级 CancelledError）。工具级 CancelledError
             # 在 AbilityManager.execute 中会被转成 ToolMessage，不会传播到这里。
-            if stream_lifecycle_owner:
+            if stream_lifecycle_owner or not invocation_accepted:
                 raise
             abort_result = await self._handle_context_abort(
                 session,
@@ -3770,7 +3767,7 @@ class ReActAgent(BaseAgent):
             # already been appended to the in-memory context. Preserve the same
             # safe prefix used for cancellation instead of falling back to the
             # last persisted snapshot on the next invocation.
-            if stream_lifecycle_owner:
+            if stream_lifecycle_owner or not invocation_accepted:
                 raise
             abort_result = await self._handle_context_abort(
                 session,
@@ -3799,10 +3796,10 @@ class ReActAgent(BaseAgent):
                 )
             try:
                 if need_cleanup and not stream_lifecycle_owner:
-                    if not abort_persisted:
+                    if invocation_accepted and not abort_persisted:
                         await self.context_engine.save_contexts(session)
                     await session.close_stream()
-                    if not abort_persisted:
+                    if invocation_accepted and not abort_persisted:
                         await session.commit()
             finally:
                 # The invoke scope (reset, classification, exception
@@ -4021,10 +4018,10 @@ class ReActAgent(BaseAgent):
         Args:
             inputs: User input
             session: Session object (if None, auto create)
-            stream_modes: Stream output modes (optional)
+            stream_modes: Native writer channels to yield. None yields all frames, [] yields none.
 
         Yields:
-            OutputSchema objects from stream_iterator
+            Session writer envelopes for the selected channels.
         """
         # Auto-create session when not provided
         need_cleanup = False
@@ -4058,7 +4055,8 @@ class ReActAgent(BaseAgent):
             )
         ) as chunks:
             async for chunk in chunks:
-                yield chunk
+                if stream_modes is None or stream_mode_for_chunk(chunk) in stream_modes:
+                    yield chunk
 
     @with_session()
     async def _inner_stream(self, session, inputs, need_cleanup, _background_task_lifecycle=None):

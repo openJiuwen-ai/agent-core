@@ -9,6 +9,30 @@ from openjiuwen.core.foundation.llm.output_parsers.markdown_output_parser import
 
 pytestmark = pytest.mark.asyncio
 
+
+async def test_quoted_fence_and_invalid_closing_suffix_preserve_surrounding_prose() -> None:
+    parser = MarkdownOutputParser()
+    first = "> > ```python\n> > # Quoted code\n> > ```\n"
+    middle = "# Visible\n[link](https://example.org)\n"
+    last = "```python\n# Code\n```not-a-close\n# Still code\n```\n"
+    text = first + middle + last
+
+    def chunks():
+        for part in (first + middle, last.removesuffix("```\n"), "```\n"):
+            yield part
+
+    parsed = await parser.parse(text)
+    partials = [part async for part in parser.stream_parse(chunks())]
+    for result in (parsed, partials[-1]):
+        assert [item["title"] for item in result.headers] == ["Visible"]
+        assert [item["text"] for item in result.links] == ["link"]
+        assert [item["code"] for item in result.code_blocks] == [
+            "# Quoted code", "# Code\n```not-a-close\n# Still code",
+        ]
+        assert all(text[item.start_pos:item.end_pos] == item.raw for item in result.elements)
+    assert [item["title"] for item in partials[1].headers] == ["Visible"]
+    assert len(partials[1].code_blocks) == 1
+
 class TestMarkdownOutputParser:
     @pytest.fixture(autouse=True)
     def setUp(self):

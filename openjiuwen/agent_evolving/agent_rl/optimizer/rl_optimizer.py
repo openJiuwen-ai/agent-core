@@ -345,7 +345,7 @@ class OnlineRLOptimizer(BaseRLOptimizer):
 
     def train_on_batch(self, samples: list[dict]) -> dict:
         ray = _ray()
-        from openjiuwen.agent_evolving.agent_rl.online.scheduler.ppo_config import compose_online_ppo_config
+        from openjiuwen.agent_evolving.agent_rl.online.backends.rl.ppo_config import compose_online_ppo_config
         from openjiuwen.agent_evolving.agent_rl.optimizer.task_runner import OnlineTaskRunner
         from openjiuwen.agent_evolving.agent_rl.rl_trainer.verl_converter import VerlDataProtoConverter
 

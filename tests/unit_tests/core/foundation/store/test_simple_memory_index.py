@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.security.crypt_utils import (
     AesGcmCrypt,
     CryptUtils,
@@ -686,5 +687,382 @@ class TestSimpleMemoryIndexWithCodec:
             crypt.decrypt = original_decrypt
 
 
+class TestSimpleMemoryIndexCorruptRecords:
+    """A corrupt (invalid or non-object JSON) record degrades to skip/None, never breaks the index."""
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_get_by_id_invalid_json_returns_none(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        await kv.set(f"UMD/{_UID}/{_SID}/bad_id", "{not-json")
+        assert await idx.get_by_id(_UID, _SID, "bad_id") is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_get_by_id_non_object_json_returns_none(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        await kv.set(f"UMD/{_UID}/{_SID}/bad_id", json.dumps([1, 2, 3]))
+        assert await idx.get_by_id(_UID, _SID, "bad_id") is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_list_memories_skips_corrupt_records(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        good_id = _make_id(1)
+        bad_id = "bbbbbbbbbbbbbbbbbbbbbbbb"
+        doc = MemoryDoc(id=good_id, text="fine", type=_CODEC_TYPE,
+                        timestamp=datetime.now(timezone.utc).astimezone())
+        await idx.add_memories(_UID, _SID, [doc])
+        await kv.set(idx._kv_mem_key(_UID, _SID, bad_id), json.dumps([1, 2, 3]))
+        ids_raw = await kv.get(f"UMD/{_UID}/{_SID}/ids")
+        ids_val = ids_raw.decode("utf-8") if isinstance(ids_raw, bytes) else ids_raw
+        await kv.set(f"UMD/{_UID}/{_SID}/ids", ids_val + bad_id)
+
+        docs = await idx.list_memories(_UID, _SID)
+        assert [d.id for d in docs] == [good_id]
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_delete_memories_removes_corrupt_record(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        await kv.set(f"UMD/{_UID}/{_SID}/bad_id", json.dumps([1, 2, 3]))
+        await idx.delete_memories(_UID, _SID, ["bad_id"])
+        assert await kv.get(f"UMD/{_UID}/{_SID}/bad_id") is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_search_skips_corrupt_records(kv, vec, emb):
+        """Vector hits whose KV payload is corrupt are skipped; good hits survive."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        good_id, bad_id = _make_id(1), _make_id(2)
+        docs = [
+            MemoryDoc(id=good_id, text="fine text", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+            MemoryDoc(id=bad_id, text="will corrupt", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+        ]
+        await idx.add_memories(_UID, _SID, docs)
+        await kv.set(idx._kv_mem_key(_UID, _SID, bad_id), json.dumps([1, 2, 3]))
+
+        results = await idx.search(_UID, _SID, "will corrupt", top_k=5)
+        assert all(doc.id != bad_id for doc, _ in results)
+        assert any(doc.id == good_id for doc, _ in results)
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_get_by_id_non_utf8_bytes_returns_none(kv, vec, emb):
+        """Non-UTF-8 bytes (e.g. truncated multi-byte writes) degrade to None, not UnicodeDecodeError."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        await kv.set(f"UMD/{_UID}/{_SID}/bad_id", b"\xff\xfe\x00corrupt")
+        assert await idx.get_by_id(_UID, _SID, "bad_id") is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_list_memories_skips_non_utf8_records(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        good_id = _make_id(1)
+        bad_id = "bbbbbbbbbbbbbbbbbbbbbbbb"
+        doc = MemoryDoc(id=good_id, text="fine", type=_CODEC_TYPE,
+                        timestamp=datetime.now(timezone.utc).astimezone())
+        await idx.add_memories(_UID, _SID, [doc])
+        await kv.set(idx._kv_mem_key(_UID, _SID, bad_id), b"\xff\xfe\x00corrupt")
+        ids_raw = await kv.get(f"UMD/{_UID}/{_SID}/ids")
+        ids_val = ids_raw.decode("utf-8") if isinstance(ids_raw, bytes) else ids_raw
+        await kv.set(f"UMD/{_UID}/{_SID}/ids", ids_val + bad_id)
+
+        docs = await idx.list_memories(_UID, _SID)
+        assert [d.id for d in docs] == [good_id]
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_delete_memories_removes_non_utf8_record(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        await kv.set(f"UMD/{_UID}/{_SID}/bad_id", b"\xff\xfe\x00corrupt")
+        await idx.delete_memories(_UID, _SID, ["bad_id"])
+        assert await kv.get(f"UMD/{_UID}/{_SID}/bad_id") is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_search_skips_non_utf8_records(kv, vec, emb):
+        """Vector hits whose KV payload is non-UTF-8 bytes are skipped; good hits survive."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        good_id, bad_id = _make_id(1), _make_id(2)
+        docs = [
+            MemoryDoc(id=good_id, text="fine text", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+            MemoryDoc(id=bad_id, text="will corrupt", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+        ]
+        await idx.add_memories(_UID, _SID, docs)
+        await kv.set(idx._kv_mem_key(_UID, _SID, bad_id), b"\xff\xfe\x00corrupt")
+
+        results = await idx.search(_UID, _SID, "will corrupt", top_k=5)
+        assert all(doc.id != bad_id for doc, _ in results)
+        assert any(doc.id == good_id for doc, _ in results)
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_delete_memories_removes_invalid_json_record(kv, vec, emb):
+        """Invalid JSON payload in delete path is logged as invalid JSON and still removed."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        await kv.set(f"UMD/{_UID}/{_SID}/bad_id", "{not-json")
+        await idx.delete_memories(_UID, _SID, ["bad_id"])
+        assert await kv.get(f"UMD/{_UID}/{_SID}/bad_id") is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_list_memories_skips_wrong_field_type(kv, vec, emb):
+        """A valid-JSON record with a wrong-typed field (``mem`` as a number)
+        must not abort the whole listing; healthy records still come back."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        good_id, bad_id = _make_id(1), _make_id(2)
+        docs = [
+            MemoryDoc(id=good_id, text="fine text", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+            MemoryDoc(id=bad_id, text="will corrupt", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+        ]
+        await idx.add_memories(_UID, _SID, docs)
+        await kv.set(idx._kv_mem_key(_UID, _SID, bad_id), json.dumps(
+            {"id": bad_id, "mem": 123, "mem_type": _MEM_TYPE, "timestamp": "2026-01-01 00:00:00"}))
+
+        results = await idx.list_memories(_UID, _SID)
+        assert [d.id for d in results] == [good_id]
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_search_skips_wrong_field_type(kv, vec, emb):
+        """Vector hits whose record carries a wrong-typed field are skipped; good hits survive."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        good_id, bad_id = _make_id(1), _make_id(2)
+        docs = [
+            MemoryDoc(id=good_id, text="fine text", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+            MemoryDoc(id=bad_id, text="will corrupt", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+        ]
+        await idx.add_memories(_UID, _SID, docs)
+        await kv.set(idx._kv_mem_key(_UID, _SID, bad_id), json.dumps(
+            {"id": bad_id, "mem": ["array"], "mem_type": _MEM_TYPE, "timestamp": "2026-01-01 00:00:00"}))
+
+        results = await idx.search(_UID, _SID, "will corrupt", top_k=5)
+        assert all(doc.id != bad_id for doc, _ in results)
+        assert any(doc.id == good_id for doc, _ in results)
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_get_by_id_wrong_field_type_returns_none(kv, vec, emb):
+        """A record whose fields fail MemoryDoc validation degrades to None instead of raising."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        await kv.set(idx._kv_mem_key(_UID, _SID, "bad_id"), json.dumps(
+            {"id": "bad_id", "mem": 123, "mem_type": _MEM_TYPE, "timestamp": "2026-01-01 00:00:00"}))
+        assert await idx.get_by_id(_UID, _SID, "bad_id") is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_list_memories_skips_pathological_timestamp(kv, vec, emb):
+        """An out-of-range numeric timestamp must not abort the batch listing."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        good_id, bad_id = _make_id(1), _make_id(2)
+        docs = [
+            MemoryDoc(id=good_id, text="fine text", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+            MemoryDoc(id=bad_id, text="will corrupt", type=_CODEC_TYPE,
+                      timestamp=datetime.now(timezone.utc).astimezone()),
+        ]
+        await idx.add_memories(_UID, _SID, docs)
+        await kv.set(idx._kv_mem_key(_UID, _SID, bad_id), json.dumps(
+            {"id": bad_id, "mem": "x", "mem_type": _MEM_TYPE, "timestamp": 1e308}))
+
+        results = await idx.list_memories(_UID, _SID)
+        assert [d.id for d in results] == [good_id]
+
+
+class TestSimpleMemoryIndexCorruptTrackingIndex:
+    """A corrupt tracking-index payload must never be silently rewritten or deleted.
+
+    Appending to a corrupt index would overwrite it with only the new ID (old IDs
+    vanish) and removing from it could delete the original key; the index refuses
+    to degrade and raises instead, keeping the original bytes for repair.
+    """
+
+    @staticmethod
+    def _corrupt_ids_bytes() -> bytes:
+        return _make_id(1).encode("utf-8") + b"\xff"
+
+    @staticmethod
+    def _new_doc() -> MemoryDoc:
+        return MemoryDoc(id=_make_id(2), text="Diana studies Rust", type=_MEM_TYPE,
+                         timestamp=datetime.now(timezone.utc).astimezone())
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_add_memories_refuses_corrupt_global_ids(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        ids_key = f"UMD/{_UID}/{_SID}/ids"
+        corrupt = TestSimpleMemoryIndexCorruptTrackingIndex._corrupt_ids_bytes()
+        await kv.set(ids_key, corrupt)
+
+        with pytest.raises(BaseError):
+            await idx.add_memories(_UID, _SID, [TestSimpleMemoryIndexCorruptTrackingIndex._new_doc()])
+
+        assert await kv.get(ids_key) == corrupt
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_add_memories_refuses_corrupt_type_ids(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        tkey = f"UMD/{_UID}/{_SID}/{_MEM_TYPE}/ids"
+        corrupt = TestSimpleMemoryIndexCorruptTrackingIndex._corrupt_ids_bytes()
+        await kv.set(tkey, corrupt)
+
+        with pytest.raises(BaseError):
+            await idx.add_memories(_UID, _SID, [TestSimpleMemoryIndexCorruptTrackingIndex._new_doc()])
+
+        assert await kv.get(tkey) == corrupt
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_delete_memories_refuses_corrupt_global_ids(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        ids_key = f"UMD/{_UID}/{_SID}/ids"
+        corrupt = TestSimpleMemoryIndexCorruptTrackingIndex._corrupt_ids_bytes()
+        await kv.set(ids_key, corrupt)
+
+        with pytest.raises(BaseError):
+            await idx.delete_memories(_UID, _SID, [_make_id(1)])
+
+        assert await kv.get(ids_key) == corrupt
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_delete_memories_refuses_corrupt_type_ids(kv, vec, emb):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        tkey = f"UMD/{_UID}/{_SID}/{_MEM_TYPE}/ids"
+        corrupt = TestSimpleMemoryIndexCorruptTrackingIndex._corrupt_ids_bytes()
+        await kv.set(idx._kv_mem_key(_UID, _SID, _make_id(1)), json.dumps(
+            {"id": _make_id(1), "mem": "x", "mem_type": _MEM_TYPE, "timestamp": "2026-01-01 00:00:00"}))
+        await kv.set(tkey, corrupt)
+
+        with pytest.raises(BaseError):
+            await idx.delete_memories(_UID, _SID, [_make_id(1)])
+
+        assert await kv.get(tkey) == corrupt
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_delete_corrupt_payload_cleans_dangling_type_ids(kv, vec, emb):
+        """A corrupt record hides its mem_type; deletion must still scrub the id
+        from the per-type tracking index instead of leaving a dangling entry."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        mid = _make_id(1)
+        ids_key = f"UMD/{_UID}/{_SID}/ids"
+        tkey = f"UMD/{_UID}/{_SID}/{_MEM_TYPE}/ids"
+        await kv.set(ids_key, mid.encode("utf-8"))
+        await kv.set(tkey, mid.encode("utf-8"))
+        await kv.set(idx._kv_mem_key(_UID, _SID, mid), b"\xff\xfe\x00corrupt")
+
+        await idx.delete_memories(_UID, _SID, [mid])
+
+        assert await kv.get(ids_key) is None
+        assert await kv.get(tkey) is None
+        assert await kv.get(idx._kv_mem_key(_UID, _SID, mid)) is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_add_memories_resume_after_index_repair(kv, vec, emb):
+        """Documented recovery path: repair the corrupted key, then writes converge
+        and the intact old ID stays tracked alongside the new one."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        ids_key = f"UMD/{_UID}/{_SID}/ids"
+        corrupt = TestSimpleMemoryIndexCorruptTrackingIndex._corrupt_ids_bytes()
+        await kv.set(ids_key, corrupt)
+        doc = TestSimpleMemoryIndexCorruptTrackingIndex._new_doc()
+
+        with pytest.raises(BaseError):
+            await idx.add_memories(_UID, _SID, [doc])
+
+        await kv.set(ids_key, _make_id(1).encode("utf-8"))
+        await idx.add_memories(_UID, _SID, [doc])
+        ids_raw = await kv.get(ids_key)
+        ids_val = ids_raw.decode("utf-8") if isinstance(ids_raw, bytes) else ids_raw
+        assert ids_val == _make_id(1) + _make_id(2)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "index_kind"), [
+    ("add", "global"), ("add", "old_type"), ("add", "new_type"),
+    ("update", "global"), ("update", "old_type"), ("update", "new_type"),
+    ("delete", "global"), ("delete", "old_type"),
+])
+async def test_corrupt_tracking_preflight_preserves_all_legacy_data(
+    kv: InMemoryKVStore,
+    vec: _MemVectorStore,
+    emb: FakeEmbedding,
+    operation: str,
+    index_kind: str,
+) -> None:
+    """Reject the whole batch before mutation; repair then retry remains possible."""
+    import copy
+
+    await _write_via_old_framework(kv, vec, emb)
+    idx = SimpleMemoryIndex(kv, vec, emb)
+    key = idx._kv_ids_key(_UID, _SID, {
+        "global": None, "old_type": _MEM_TYPE, "new_type": "replacement",
+    }[index_kind])
+    if operation == "add" and index_kind == "old_type":
+        target_type = _MEM_TYPE
+    else:
+        target_type = "replacement"
+    original = await kv.get(key)
+    await kv.set(key, b"\xffbroken-index")
+    before_kv = await kv.get_by_prefix("UMD/")
+    before_vectors = copy.deepcopy(vec._docs)
+    doc = MemoryDoc(id=_OLD_RECORDS[0][0], text="updated", type=target_type)
+    if operation == "add":
+        action = idx.add_memories(_UID, _SID, [doc])
+    elif operation == "update":
+        action = idx.update_memories(_UID, _SID, [doc])
+    else:
+        action = idx.delete_memories(_UID, _SID, [doc.id])
+    with pytest.raises(BaseError):
+        await action
+    assert await kv.get_by_prefix("UMD/") == before_kv
+    assert vec._docs == before_vectors
+    assert (await idx.get_by_id(_UID, _SID, doc.id)).text == _OLD_RECORDS[0][1]
+    if original is None:
+        await kv.delete(key)
+    else:
+        await kv.set(key, original)
+    if operation == "delete":
+        await idx.delete_memories(_UID, _SID, [doc.id])
+        assert await idx.get_by_id(_UID, _SID, doc.id) is None
+    else:
+        await getattr(idx, operation + "_memories")(_UID, _SID, [doc])
+        assert (await idx.get_by_id(_UID, _SID, doc.id)).text == "updated"
+
+
+@pytest.mark.asyncio
+async def test_missing_id_delete_ignores_unrelated_corrupt_type_and_deletes_healthy_batch(
+    kv: InMemoryKVStore,
+    vec: _MemVectorStore,
+    emb: FakeEmbedding,
+) -> None:
+    """Missing IDs need global cleanup, whereas corrupt records need type recovery."""
+    await _write_via_old_framework(kv, vec, emb)
+    idx = SimpleMemoryIndex(kv, vec, emb)
+    unrelated_key = idx._kv_ids_key(_UID, _SID, "unrelated")
+    await kv.set(unrelated_key, b"\xffunrelated")
+    missing = _make_id(999)
+    await idx.delete_memories(_UID, _SID, [missing, _OLD_RECORDS[0][0]])
+    assert await kv.get(unrelated_key) == b"\xffunrelated"
+    assert await idx.get_by_id(_UID, _SID, _OLD_RECORDS[0][0]) is None
+    assert await idx.get_by_id(_UID, _SID, _OLD_RECORDS[1][0]) is not None
+    collection = idx._get_collection_name(_UID, _SID, _MEM_TYPE)
+    assert _OLD_RECORDS[0][0] not in [doc["id"] for doc in vec._docs[collection]]
+    await idx.delete_memories(_UID, _SID, [missing])
+    assert await kv.get(unrelated_key) == b"\xffunrelated"

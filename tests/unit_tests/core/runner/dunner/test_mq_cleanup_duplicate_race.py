@@ -13,9 +13,13 @@ await is still pending.
 """
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from openjiuwen.core.runner.drunner.dmessage_queue.message import DmqRequestMessage
+from openjiuwen.core.runner.drunner.server_adapter import mq_server_adapter
 from openjiuwen.core.runner.drunner.server_adapter.mq_server_adapter import MessageTask, MqServerAdapter
 
 
@@ -24,6 +28,67 @@ def _make_adapter() -> MqServerAdapter:
     adapter.adapter_id = "adapter-1"
     adapter._running_tasks = {}  # type: ignore[attr-defined]
     return adapter
+
+
+@pytest.mark.asyncio
+async def test_replacement_that_expires_during_cancellation_never_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = _make_adapter()
+    adapter._loop = asyncio.get_running_loop()
+    adapter.mq = SimpleNamespace(produce_message=AsyncMock())
+    clock = SimpleNamespace(now=9)
+    running = asyncio.Event()
+    cleaning = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def previous_work() -> None:
+        running.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await finish.wait()
+            raise
+
+    message = DmqRequestMessage(message_id="shared", expire_at=10)
+    old_task = asyncio.create_task(previous_work())
+    await asyncio.wait_for(running.wait(), 2)
+    adapter._running_tasks[message.message_id] = MessageTask(message, old_task)
+    monkeypatch.setattr(mq_server_adapter, "time", SimpleNamespace(time=lambda: clock.now))
+    execute = AsyncMock()
+    monkeypatch.setattr(adapter, "_process_message", execute)
+
+    replacement = asyncio.create_task(adapter._handle_message(message))
+    try:
+        await asyncio.wait_for(cleaning.wait(), 2)
+        clock.now = 11
+    finally:
+        finish.set()
+        await replacement
+
+    execute.assert_not_called()
+    assert not adapter._running_tasks
+
+
+@pytest.mark.asyncio
+async def test_timeout_only_cancels_its_own_registration() -> None:
+    adapter = _make_adapter()
+    message = DmqRequestMessage(message_id="shared")
+    previous = asyncio.create_task(asyncio.sleep(0))
+    await previous
+    current = asyncio.create_task(asyncio.Event().wait())
+    adapter._running_tasks[message.message_id] = MessageTask(message, current)
+    try:
+        adapter._timeout_cancel(message.message_id, previous)
+        await asyncio.sleep(0)
+        assert not current.done()
+        adapter._timeout_cancel(message.message_id, current)
+        with pytest.raises(asyncio.CancelledError):
+            await current
+    finally:
+        if not current.done():
+            current.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await current
 
 
 @pytest.mark.asyncio

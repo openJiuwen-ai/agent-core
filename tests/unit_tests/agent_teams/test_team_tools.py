@@ -3,9 +3,11 @@
 
 """Unit tests for team_tools module"""
 
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 import pytest_asyncio
 
 from openjiuwen.agent_teams.context import (
@@ -1247,6 +1249,7 @@ class TestApprovePlanTool:
         submit_result = await member_task_manager.submit_plan(
             task.task_id,
             plan_path=str(plan_path),
+            work_config=LocalWorkConfig(),
         )
         assert submit_result["success"] is True
         return task, submit_result["plan_id"]
@@ -2314,6 +2317,8 @@ class TestSendMessageTool:
         assert result.success is True
         assert result.data["type"] == "message"
         assert result.data["to"] == "member2"
+        message = await agent_team.db.message.get_message(result.data["message_id"])
+        assert json.loads(message.meta) == {"delivery_source": "default"}
 
     @pytest.mark.asyncio
     @pytest.mark.level1

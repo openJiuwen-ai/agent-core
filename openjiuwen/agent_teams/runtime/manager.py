@@ -89,6 +89,7 @@ from openjiuwen.core.session.agent_team import (
 from openjiuwen.core.session.checkpointer import CheckpointerFactory
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.harness_protocol.state import HarnessState
+from openjiuwen.harness.schema.deep_agent_spec import supports_member_preparation
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams import extensions as team_extensions
@@ -1555,8 +1556,8 @@ class TeamRuntimeManager:
             return None
         return entry
 
+    @staticmethod
     async def _inspect_session(
-        self,
         spec: "TeamAgentSpec",
         team_session: AgentTeamSession,
         team_name: str,
@@ -1642,7 +1643,8 @@ class TeamRuntimeManager:
         await bridge.start()
         return bridge
 
-    async def _stop_monitor_event_bridge(self, entry: ActiveTeam) -> None:
+    @staticmethod
+    async def _stop_monitor_event_bridge(entry: ActiveTeam) -> None:
         """Dismount the entry's bridge: stop accepting, drain nothing, detach.
 
         Stop order: the bridge stops accepting and its consumer exits
@@ -1657,6 +1659,12 @@ class TeamRuntimeManager:
         entry.monitor_event_bridge = None
         await bridge.stop()
         entry.agent.remove_event_listener(bridge.on_internal_event)
+
+    @staticmethod
+    async def _build_leader(spec: TeamAgentSpec, requested_mode: str | None) -> TeamAgent:
+        if supports_member_preparation(getattr(spec, "build_context", None)):
+            return await spec.build_async(conversation_mode="group_chat" if requested_mode == "group_chat" else "team")
+        return spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
 
     async def _apply_action(
         self,
@@ -1720,7 +1728,12 @@ class TeamRuntimeManager:
             # is always streamed right after, so spawning teammates eagerly here
             # would just rebuild the same members the coordination start spawns
             # — a redundant second restart per teammate every cold recover.
-            agent = TeamAgent.recover_from_session(team_session, team_name, runtime_spec=spec)
+            if supports_member_preparation(getattr(spec, "build_context", None)) or getattr(
+                spec, "build_context_seed", None,
+            ):
+                agent = await TeamAgent.recover_from_session_async(team_session, team_name, spec)
+            else:
+                agent = TeamAgent.recover_from_session(team_session, team_name, runtime_spec=spec)
             backend = agent.team_backend
             leader_name = agent.member_name
             if backend is None or leader_name is None:
@@ -1732,7 +1745,7 @@ class TeamRuntimeManager:
         elif kind is RunActionKind.NEW_TEAM_IN_SESSION:
             self._inject_extension_bus(spec)
             await self._pre_run_with_inputs(team_session, inputs)
-            agent = spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
+            agent = await self._build_leader(spec, requested_mode)
             await agent.resume_for_new_session(team_session)
             # team_in_db is True at this point — the team row exists, so there
             # may be teammate rows left over from before the stop (status
@@ -1747,7 +1760,7 @@ class TeamRuntimeManager:
         elif kind is RunActionKind.CREATE:
             self._inject_extension_bus(spec)
             await self._pre_run_with_inputs(team_session, inputs)
-            agent = spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
+            agent = await self._build_leader(spec, requested_mode)
             await self._flush_team_manifest(agent, team_session)
         else:
             raise RuntimeError(f"Unhandled RunActionKind: {kind!r}")

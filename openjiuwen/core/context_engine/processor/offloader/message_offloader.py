@@ -1,5 +1,5 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import fnmatch
 import json
@@ -204,15 +204,21 @@ class MessageOffloader(ContextProcessor):
             )
 
     def _get_offload_range(self, messages: List[BaseMessage]) -> int:
-        last_ai_msg_index = None
-        if self.config.keep_last_round:
-            last_ai_msg_index = ContextUtils.find_last_ai_message_without_tool_call(messages)
         keep_index = (
             len(messages)
             if not self.config.messages_to_keep
-            else len(messages) - self.config.messages_to_keep
+            else max(0, len(messages) - self.config.messages_to_keep)
         )
-        return keep_index if last_ai_msg_index is None else min(last_ai_msg_index, keep_index)
+        if self.config.keep_last_round:
+            last_ai_msg_index = ContextUtils.find_last_ai_message_without_tool_call(messages)
+            user_index = next((
+                index for index in range(len(messages) - 1, -1, -1)
+                if messages[index].role == "user"
+            ), 0)
+            # Either a final reply or a newer user input closes older tool work.
+            closed_round_index = max(last_ai_msg_index or 0, user_index)
+            return min(closed_round_index, keep_index)
+        return keep_index
 
     def _has_offload_candidate(self, messages: List[BaseMessage], context: ModelContext) -> bool:
         offload_range = self._get_offload_range(messages)

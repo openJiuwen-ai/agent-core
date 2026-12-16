@@ -631,6 +631,7 @@ def _framework_backend(existing_team: object | None) -> SimpleNamespace:
             team=SimpleNamespace(get_team=AsyncMock(return_value=existing_team)),
         ),
         build_team=AsyncMock(),
+        get_meeting=AsyncMock(),
         flush_pending_build_events=AsyncMock(),
     )
 
@@ -764,8 +765,10 @@ async def test_start_flushes_pending_build_events_after_subscription():
     kernel._event_bus.is_running = False
     kernel._dispatcher.dispatch = AsyncMock()
     host.seed_member_registry.side_effect = lambda: calls.append("seed")
+    host.update_status.side_effect = lambda _status: calls.append("ready")
     host.blueprint = SimpleNamespace(spec=_framework_spec())
     backend = _framework_backend(existing_team=None)
+    backend.get_meeting.side_effect = lambda: calls.append("meeting")
     backend.flush_pending_build_events = AsyncMock(side_effect=lambda: calls.append("flush"))
     host.infra.team_backend = backend
 
@@ -773,9 +776,8 @@ async def test_start_flushes_pending_build_events_after_subscription():
 
     assert backend.build_team.await_args.kwargs["defer_event_publish"] is True
     backend.flush_pending_build_events.assert_awaited_once()
-    # The flush runs after every transport subscription, never before them.
-    assert calls.index("seed") < calls.index("subscribe")
-    assert calls[-1] == "flush"
+    topics = [topic for topic in TeamTopic if topic != TeamTopic.MEETING_QUEUE]
+    assert calls == ["seed", *(["subscribe"] * len(topics)), "meeting", "ready", "flush"]
 
 
 @pytest.mark.asyncio
@@ -886,7 +888,11 @@ async def test_recovery_discards_failed_start_events_and_retries_same_kernel(mon
         failing = False
         attempts.clear()
         await kernel.start(session)
-        expected_topics = [value.build(get_session_id(), host.team_name) for value in TeamTopic]
+        expected_topics = [
+            value.build(get_session_id(), host.team_name)
+            for value in TeamTopic
+            if value != TeamTopic.MEETING_QUEUE
+        ]
         assert attempts == expected_topics
         assert kernel.subscribed_topics == expected_topics
 

@@ -119,3 +119,34 @@ def test_overlapping_direct_roots_and_symlink_cycles_are_deduplicated(tmp_path):
         pytest.skip("symlinks unavailable on this platform")
     found = SkillUseRail._discover_skill_dirs([selected, selected, alias, tmp_path])
     assert [directory for directory, _ in found] == [selected]
+
+
+@pytest.mark.level0
+@pytest.mark.asyncio
+async def test_skill_discovery_and_signature_do_not_block_the_loop(tmp_path, monkeypatch):
+    from threading import Event
+
+    _write_skill(tmp_path, "example", "Example")
+    rail = SkillUseRail(str(tmp_path), include_tools=False)
+    entered, release = Event(), Event()
+    discover = rail._discover_skill_dirs
+
+    def slow_discovery(roots):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        entered.set()
+        assert release.wait(5)
+        return discover(roots)
+
+    monkeypatch.setattr(rail, "_discover_skill_dirs", slow_discovery)
+    refresh = asyncio.create_task(rail.reload_skills())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert not refresh.done()
+    finally:
+        release.set()
+    await refresh
+    entered.clear()
+    monkeypatch.setattr(rail, "_skill_refresh_within_ttl", lambda: False)
+    assert await rail._refresh_skill_prompt_if_changed(None)
+    assert entered.is_set()

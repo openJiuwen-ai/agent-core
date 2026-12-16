@@ -216,6 +216,41 @@ class TestIntentDetectionExecutableInvoke:
             '{"class": "Category2", "reason": "travel intent"}',
         ]
 
+    def test_reusing_config_does_not_mutate_category_name_list(self):
+        """Repeated executable creation must not prepend default category onto shared config."""
+        config = IntentDetectionCompConfig(
+            user_prompt="Determine user intent",
+            category_name_list=["weather", "travel"],
+            model_config=_create_model_request_config(),
+            model_client_config=_create_model_client_config(),
+            accept_language="en",
+        )
+        comp = IntentDetectionComponent(config)
+        exe1 = comp.to_executable()
+        exe2 = comp.to_executable()
+
+        assert config.category_name_list == ["weather", "travel"]
+        out1 = exe1._parse_detection_result('{"class": "Category1", "reason": "ok"}')
+        out2 = exe2._parse_detection_result('{"class": "Category1", "reason": "ok"}')
+        assert out1["classification_id"] == 1
+        assert out1["category_name"] == "weather"
+        assert out2["classification_id"] == 1
+        assert out2["category_name"] == "weather"
+
+    def test_non_string_class_in_llm_output_falls_back_to_default(self):
+        """Non-string class values in LLM JSON output must fall back instead of raising AttributeError."""
+        config = IntentDetectionCompConfig(
+            user_prompt="Determine user intent",
+            category_name_list=["weather", "travel"],
+            model_config=_create_model_request_config(),
+            model_client_config=_create_model_client_config(),
+            accept_language="en",
+        )
+        exe = IntentDetectionExecutable(config)
+        out = exe._parse_detection_result('{"class": 1, "reason": "numeric class"}')
+        assert out["classification_id"] == 0
+        assert out["category_name"] == "Default intent"
+
 
 class TestIntentDetectionComponent:
     @unittest.skip("skip system test")

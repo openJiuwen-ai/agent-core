@@ -17,6 +17,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client im
     OpenAIAccountModelClient,
 )
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.config import ProviderType, ReasoningConfig
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
@@ -45,7 +46,7 @@ def _client_config(api_base: str = _OPENROUTER_BASE) -> ModelClientConfig:
 
 
 def _body(config: ModelRequestConfig, api_base: str = _OPENROUTER_BASE, **call_kwargs: Any) -> dict[str, Any]:
-    client = OpenAIModelClient(config, _client_config(api_base))
+    client = ResponsesModelClient(config, _client_config(api_base))
     params: dict[str, Any] = {"temperature": None, "top_p": None, "max_tokens": None}
     params.update(call_kwargs)
     return client._build_responses_request_body(
@@ -133,6 +134,24 @@ def test_openai_com_keeps_only_one_of_temperature_and_top_p(temperature, top_p, 
     """Same rule as Chat mode for api.openai.com: temperature wins when both are set."""
     config = ModelRequestConfig(model="gpt-5.6-luna")
     body = _body(config, api_base="https://api.openai.com/v1", temperature=temperature, top_p=top_p)
+
+    assert {key: body[key] for key in ("temperature", "top_p") if key in body} == expected
+
+
+@pytest.mark.parametrize(
+    "api_base, expected",
+    [
+        ("https://eu.api.openai.com/v1", {"temperature": 0.2}),
+        ("https://api.openai.com.evil.test/v1", {"temperature": 0.2, "top_p": 0.8}),
+    ],
+)
+def test_only_openai_api_hosts_keep_one_of_temperature_and_top_p(api_base, expected):
+    """A server that isn't OpenAI's gets both values, even with ``openai.com`` in its address.
+
+    The rule follows ``is_openai_api_host``. The regional host is a guard: it kept only one value before this
+    change, and still does.
+    """
+    body = _body(ModelRequestConfig(model="gpt-5.6-luna"), api_base=api_base, temperature=0.2, top_p=0.8)
 
     assert {key: body[key] for key in ("temperature", "top_p") if key in body} == expected
 
@@ -270,7 +289,7 @@ def test_only_the_api_key_responses_fallback_retries_without_temperature_or_top_
     )
     fallbacks = {
         "api_key_responses": model._client._responses_request_fallback,
-        "chat": model._client._chat_request_fallback,
+        "chat": OpenAIModelClient(ModelRequestConfig(model="gpt-6.1-sol"), _client_config())._chat_request_fallback,
         "account": account_client._request_fallback,
         "transport_default": OpenAIAccountResponsesTransport()._request_fallback,
     }

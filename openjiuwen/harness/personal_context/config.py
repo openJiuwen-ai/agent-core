@@ -27,6 +27,7 @@ Provider = Literal[
     "browser_bookmarks",
     "zhihu_reader",
     "toutiao_reader",
+    "bilibili",
     "rss_feed",
 ]
 
@@ -300,6 +301,16 @@ def _normalize_service_source(provider: str, source: object) -> dict[str, Any]:
             raise ValueError("profile_url must be a Toutiao profile homepage URL")
         return {"profile_url": profile_url}
 
+    if provider == "bilibili":
+        if set(raw) != {"profile_url"}:
+            raise ValueError("bilibili source must contain only profile_url")
+        text = _non_empty_text(raw["profile_url"], name="profile_url")
+        parsed = urlsplit(text)
+        if (parsed.scheme != "https" or parsed.netloc.casefold() != "space.bilibili.com"
+                or not re.fullmatch(r"/[1-9][0-9]{0,19}(?:/(?:upload/video|upload/article|dynamic))?/?", parsed.path)):
+            raise ValueError("profile_url must be a Bilibili UP homepage URL")
+        return {"profile_url": f"https://space.bilibili.com/{parsed.path.split('/')[1]}"}
+
     if provider == "rss_feed":
         if set(raw) != {"feed_url"}:
             raise ValueError("rss_feed source must contain only feed_url")
@@ -310,7 +321,9 @@ def _normalize_service_source(provider: str, source: object) -> dict[str, Any]:
 
 def _normalize_credentials(provider: str, credentials: object) -> dict[str, str]:
     raw = _mapping(credentials, name="credentials")
-    if provider in {"local_files", "feishu", "browser_bookmarks", "zhihu_reader", "toutiao_reader", "rss_feed"}:
+    if provider in {
+        "local_files", "feishu", "browser_bookmarks", "zhihu_reader", "toutiao_reader", "rss_feed", "bilibili",
+    }:
         if raw:
             raise ValueError(f"{provider} does not accept credentials")
         return {}
@@ -433,7 +446,13 @@ class PersonalContextConfig(BaseModel):
         if len(service_ids) != len(set(service_ids)):
             raise ValueError("fetch_services service_id values must be unique")
         provider_counts: dict[str, int] = {}
+        bilibili_profiles: set[str] = set()
         for service in self.fetch_services:
+            if service.provider == "bilibili":
+                profile = service.source["profile_url"]
+                if profile in bilibili_profiles:
+                    raise ValueError("a Bilibili UP profile may define only one fetch service")
+                bilibili_profiles.add(profile)
             provider_counts[service.provider] = provider_counts.get(service.provider, 0) + 1
             if provider_counts[service.provider] > 20:
                 raise ValueError(f"{service.provider} may define at most 20 fetch services")
