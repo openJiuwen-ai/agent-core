@@ -253,10 +253,17 @@ class Trainer:
         best_state: Optional[Dict[str, Dict[str, Any]]] = None
 
         for idx, cand_updates in enumerate(candidates):
-            self._restore_operators_state(operators, base_state)
-            self.apply_updates(operators, cand_updates or {})
+            try:
+                self._restore_operators_state(operators, base_state)
+                self.apply_updates(operators, cand_updates or {})
 
-            cand_score, cand_evaluated = self.evaluate(agent, val_cases)
+                cand_score, cand_evaluated = self.evaluate(agent, val_cases)
+            except BaseException:
+                # A failed or cancelled candidate must not leave its
+                # mutations applied: fall back to the pre-loop baseline
+                # and re-raise so the caller sees the original failure.
+                self._restore_operators_state(operators, base_state)
+                raise
             logger.info(f"[candidate] idx={idx} val_score={cand_score:.4f}")
 
             if cand_score > best_score:
