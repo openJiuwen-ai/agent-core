@@ -377,13 +377,16 @@ def _resolve_external_runtime_settings(
     ns = (base_instance.scope_namespace or "").strip()
     pid = parent_session_id.strip() if isinstance(parent_session_id, str) else ""
     owner_scope = (base_instance.owner_scope or "").strip() or (f"{ns}::{pid}" if ns and pid else pid)
-    raw_key = (base_instance.key or "").strip()
-    if raw_key:
-        slot_key = f"{ns}::{raw_key}" if (ns and not raw_key.startswith(f"{ns}::")) else raw_key
-    else:
-        slot_key = owner_scope
-    if not owner_scope or not slot_key:
+    if not owner_scope:
         raise RuntimeResourceError("Missing owner_scope/slot_key for runtime resource provider")
+
+    raw_key = (base_instance.key or "").strip()
+    if not raw_key or raw_key == owner_scope:
+        slot_key = owner_scope
+    elif raw_key.startswith(f"{owner_scope}::"):
+        slot_key = raw_key
+    else:
+        slot_key = f"{owner_scope}::{raw_key}"
 
     scoped_instance = dataclasses.replace(base_instance, key=slot_key, owner_scope=owner_scope)
     private_mcp_cfg = copy.deepcopy(resolved_settings.mcp_cfg)

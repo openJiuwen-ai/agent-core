@@ -65,14 +65,34 @@ _EXTERNAL_CONFLICTING_ENV_KEYS = frozenset(
         "PLAYWRIGHT_MCP_CDP_TIMEOUT",
         "PLAYWRIGHT_CDP_TIMEOUT_MS",
         "PLAYWRIGHT_MCP_DEVICE",
+        "PLAYWRIGHT_MCP_STORAGE_STATE",
+        "PLAYWRIGHT_MCP_SECRETS",
+        "PLAYWRIGHT_MCP_BROWSER",
+        "PLAYWRIGHT_MCP_USER_DATA_DIR",
+        "PLAYWRIGHT_MCP_CONFIG",
+        "PLAYWRIGHT_MCP_HEADLESS",
+        "PLAYWRIGHT_MCP_ISOLATED",
+        "PLAYWRIGHT_MCP_PROXY_SERVER",
+        "PLAYWRIGHT_MCP_PROXY_BYPASS",
+        "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+        "PLAYWRIGHT_MCP_USER_AGENT",
     }
 )
 _EXTERNAL_CONFLICTING_VALUE_FLAGS = frozenset(
     {
         "--cdp-endpoint",
         "--cdp-header",
+        "--cdp-timeout",
         "--config",
         "--user-data-dir",
+        "--storage-state",
+        "--secrets",
+        "--browser",
+        "--device",
+        "--proxy-server",
+        "--proxy-bypass",
+        "--executable-path",
+        "--user-agent",
     }
 )
 _EXTERNAL_CONFLICTING_BOOL_FLAGS = frozenset(

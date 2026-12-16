@@ -19,6 +19,7 @@ import pytest
 from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig
 from openjiuwen.core.foundation.runtime_resource import (
     RuntimeResourceError,
+    RuntimeResourceLease,
     RuntimeResourceNonRetryableError,
     SessionRuntimeResourceRegistry,
 )
@@ -1138,3 +1139,282 @@ class TestOwnerScopeBatchCloseAndBoundaries:
         bare_cmd, is_path_like = browser_config.resolve_mcp_command("npx", cwd=str(exe.parent))
         assert bare_cmd == "npx"
         assert is_path_like is False
+
+    @pytest.mark.asyncio
+    async def test_recreated_notice_fallback_id_stable_across_mark_ready_retry(self) -> None:
+        provider = FakeProvider(name="fake-notice-fallback")
+        emitter = FakeNoticeEmitter()
+        SessionRuntimeResourceRegistry.register("fake-notice-fallback", provider)
+        SessionRuntimeResourceRegistry.register_notice_emitter(emitter)
+
+        provider.script_acquire(
+            {
+                "lease_id": "secret-lease-uuid-001",
+                "use_id": "use-attempt-1",
+                "revision": 2,
+                "recreated_notice": "Browser recreated after idle timeout.",
+                "metadata": {},
+            },
+            {
+                "lease_id": "secret-lease-uuid-001",
+                "use_id": "use-attempt-2",
+                "revision": 2,
+                "recreated_notice": "Browser recreated after idle timeout.",
+                "metadata": {},
+            },
+        )
+        instance = BrowserInstanceConfig(
+            key="s-notice-fb",
+            resource_provider="fake-notice-fallback",
+            owner_scope="s-notice-fb",
+        )
+        service = BrowserService(
+            provider="openai",
+            api_key="sk-test",
+            api_base="https://api.example.com/v1",
+            model_name="gpt-4o-mini",
+            mcp_cfg=browser_config.build_playwright_mcp_config(instance),
+            guardrails=BrowserRunGuardrails(),
+            instance=instance,
+        )
+
+        # First attempt: emit_notice succeeds, mark_ready fails
+        await service.acquire_external_lease()
+        with patch.object(provider, "mark_ready", AsyncMock(side_effect=RuntimeError("mark_ready boom"))):
+            with pytest.raises(RuntimeError, match="mark_ready boom"):
+                await service.mark_external_lease_ready()
+        await service.finish_external_lease(reason="retry")
+
+        # Second attempt: new use_id, same lease_id/revision -> same fallback notice_id
+        await service.acquire_external_lease()
+        await service.mark_external_lease_ready()
+        await service.finish_external_lease(reason="done")
+
+        assert len(emitter.calls) == 2
+        first_notice_id = emitter.calls[0][2]
+        second_notice_id = emitter.calls[1][2]
+        assert first_notice_id == second_notice_id
+        assert first_notice_id.startswith("recreated-")
+        assert "secret-lease-uuid-001" not in first_notice_id
+        assert len(emitter.shown) == 1
+
+    @pytest.mark.asyncio
+    async def test_direct_runtime_readiness_failure_releases_lease_refcount_and_registry(self) -> None:
+        provider = FakeProvider(name="fake-direct-fail")
+        SessionRuntimeResourceRegistry.register("fake-direct-fail", provider)
+        runtime = _make_external_runtime(
+            provider_name="fake-direct-fail",
+            owner_scope="s-direct-fail",
+            slot_key="s-direct-fail",
+        )
+        service = runtime.service
+
+        with (
+            patch.object(service, "_ensure_mcp_command_available", return_value="npx"),
+            patch.object(browser_tools, "ensure_browser_runtime_client_patch"),
+            patch("openjiuwen.core.runner.Runner.start", AsyncMock()),
+            patch("openjiuwen.core.runner.Runner.resource_mgr.add_mcp_server", AsyncMock(return_value=None)),
+            patch("openjiuwen.core.runner.Runner.resource_mgr.remove_mcp_server", AsyncMock(return_value=None)),
+            patch.object(runtime, "_verify_external_page_ready", AsyncMock(side_effect=RuntimeError("no live tabs"))),
+        ):
+            with pytest.raises(RuntimeError, match="no live tabs"):
+                await runtime.capture_browser_state()
+
+        assert provider.current_use_id("s-direct-fail") is None
+        assert service.active_lease is None
+        assert service.has_active_task_binding is False
+        assert service.started is False
+        assert BROWSER_SERVICE_REGISTRY.find_identities_by_owner_scope("s-direct-fail") == ()
+
+    def test_apply_lease_rejects_non_empty_headers_fail_fast(self) -> None:
+        instance = BrowserInstanceConfig(
+            key="s-headers",
+            resource_provider="fake-headers",
+            owner_scope="s-headers",
+        )
+        service = BrowserService(
+            provider="openai",
+            api_key="sk-test",
+            api_base="https://api.example.com/v1",
+            model_name="gpt-4o-mini",
+            mcp_cfg=browser_config.build_playwright_mcp_config(instance),
+            guardrails=BrowserRunGuardrails(),
+            instance=instance,
+        )
+        lease = RuntimeResourceLease(
+            lease_id="l-1",
+            use_id="u-1",
+            owner_scope="s-headers",
+            slot_key="s-headers",
+            provider_name="fake-headers",
+            headers={"Authorization": "Bearer super-secret-token"},
+        )
+        with pytest.raises(RuntimeResourceNonRetryableError) as exc_info:
+            service.apply_lease_to_mcp_config(lease)
+        assert "super-secret-token" not in str(exc_info.value)
+
+    def test_external_mcp_sanitization_strips_local_state_and_proxy_flags_and_env(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(
+            "PLAYWRIGHT_MCP_ARGS",
+            (
+                "@playwright/mcp --caps=vision "
+                "--storage-state /tmp/auth.json --secrets /tmp/sec.env "
+                "--browser firefox --device iPhone --proxy-server http://127.0.0.1:8080 "
+                "--proxy-bypass localhost --executable-path /usr/bin/chrome "
+                "--user-agent custom-ua --cdp-timeout 5000 --viewport-size 1280x720"
+            ),
+        )
+        monkeypatch.setenv(
+            "PLAYWRIGHT_MCP_ENV_JSON",
+            json.dumps(
+                {
+                    "PLAYWRIGHT_MCP_STORAGE_STATE": "/tmp/state.json",
+                    "PLAYWRIGHT_MCP_SECRETS": "/tmp/sec.env",
+                    "PLAYWRIGHT_MCP_BROWSER": "firefox",
+                    "PLAYWRIGHT_MCP_USER_DATA_DIR": "/tmp/profile",
+                    "PLAYWRIGHT_MCP_CONFIG": "/tmp/mcp.json",
+                    "PLAYWRIGHT_MCP_HEADLESS": "1",
+                    "PLAYWRIGHT_MCP_ISOLATED": "1",
+                    "PLAYWRIGHT_MCP_PROXY_SERVER": "http://127.0.0.1:8080",
+                    "PLAYWRIGHT_MCP_PROXY_BYPASS": "localhost",
+                    "PLAYWRIGHT_MCP_EXECUTABLE_PATH": "/usr/bin/chrome",
+                    "PLAYWRIGHT_MCP_USER_AGENT": "custom-ua",
+                    "SAFE_CUSTOM_ENV": "keep-me",
+                }
+            ),
+        )
+        instance = BrowserInstanceConfig(
+            key="s-clean",
+            resource_provider="fake-clean",
+            owner_scope="s-clean",
+        )
+        cfg = browser_config.build_playwright_mcp_config(instance)
+        args = cfg.params.get("args") or []
+        env = cfg.params.get("env") or {}
+
+        for forbidden_flag in (
+            "--storage-state",
+            "--secrets",
+            "--browser",
+            "--device",
+            "--proxy-server",
+            "--proxy-bypass",
+            "--executable-path",
+            "--user-agent",
+            "--cdp-timeout",
+            "/tmp/auth.json",
+            "firefox",
+        ):
+            assert forbidden_flag not in args
+        assert "--viewport-size" in args
+        assert "1280x720" in args
+
+        for forbidden_env in (
+            "PLAYWRIGHT_MCP_STORAGE_STATE",
+            "PLAYWRIGHT_MCP_SECRETS",
+            "PLAYWRIGHT_MCP_BROWSER",
+            "PLAYWRIGHT_MCP_USER_DATA_DIR",
+            "PLAYWRIGHT_MCP_CONFIG",
+            "PLAYWRIGHT_MCP_HEADLESS",
+            "PLAYWRIGHT_MCP_ISOLATED",
+            "PLAYWRIGHT_MCP_PROXY_SERVER",
+            "PLAYWRIGHT_MCP_PROXY_BYPASS",
+            "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+            "PLAYWRIGHT_MCP_USER_AGENT",
+        ):
+            assert forbidden_env not in env
+        assert env.get("SAFE_CUSTOM_ENV") == "keep-me"
+
+    def test_declarative_manifest_and_team_browser_elements_forward_external_fields(self) -> None:
+        from openjiuwen.agent_teams.rails import subagent_elements
+        from openjiuwen.harness.manifest import harness_elements
+
+        for mod in (harness_elements, subagent_elements):
+            empty_inp = mod.BrowserSubAgentInput()
+            assert mod._browser_instance_dict(empty_inp) is None
+
+            ext_inp = mod.BrowserSubAgentInput(
+                browser_resource_provider="cloud-prov",
+                browser_scope_namespace="tenant-1",
+                browser_owner_scope="tenant-1::sess-9",
+            )
+            serialized = mod._browser_instance_dict(ext_inp)
+            assert serialized is not None
+            assert serialized["resource_provider"] == "cloud-prov"
+            assert serialized["scope_namespace"] == "tenant-1"
+            assert serialized["owner_scope"] == "tenant-1::sess-9"
+
+    @pytest.mark.asyncio
+    async def test_static_browser_key_isolated_across_parent_sessions(self) -> None:
+        provider = FakeProvider(name="fake-static-key")
+        SessionRuntimeResourceRegistry.register("fake-static-key", provider)
+
+        shared_instance = BrowserInstanceConfig(
+            key="alice",
+            resource_provider="fake-static-key",
+            scope_namespace="tenant-1",
+        )
+        shared_settings = RuntimeSettings(
+            provider="openai",
+            api_key="sk-test",
+            api_base="https://api.example.invalid/v1",
+            model_name="test-model",
+            mcp_cfg=build_playwright_mcp_config(shared_instance),
+            guardrails=BrowserRunGuardrails(),
+            instance=shared_instance,
+        )
+
+        captured_runtimes: list[BrowserAgentRuntime] = []
+        real_runtime_cls = BrowserAgentRuntime
+
+        def _capture_runtime(*args: Any, **kwargs: Any) -> BrowserAgentRuntime:
+            rt = real_runtime_cls(*args, **kwargs)
+            captured_runtimes.append(rt)
+            return rt
+
+        with (
+            patch(
+                "openjiuwen.harness.subagents.browser_agent.BrowserAgentRuntime",
+                side_effect=_capture_runtime,
+            ),
+            patch(
+                "openjiuwen.harness.subagents.browser_agent.create_deep_agent",
+                return_value=SimpleNamespace(
+                    register_task_resource_prepare=MagicMock(),
+                    register_task_resource_cleanup=MagicMock(),
+                    ability_manager=MagicMock(),
+                ),
+            ),
+        ):
+            create_browser_agent(
+                _make_fake_model(),
+                settings=shared_settings,
+                parent_session_id="sess-A",
+            )
+            create_browser_agent(
+                _make_fake_model(),
+                settings=shared_settings,
+                parent_session_id="sess-B",
+            )
+
+        assert len(captured_runtimes) == 2
+        svc_a = captured_runtimes[0].service
+        svc_b = captured_runtimes[1].service
+        assert svc_a.lifecycle_identity.owner_scope == "tenant-1::sess-A"
+        assert svc_b.lifecycle_identity.owner_scope == "tenant-1::sess-B"
+        assert svc_a.lifecycle_identity.browser_key == "tenant-1-sess-A-alice"
+        assert svc_b.lifecycle_identity.browser_key == "tenant-1-sess-B-alice"
+        assert svc_a.mcp_cfg.server_id != svc_b.mcp_cfg.server_id
+
+        lease_a = await svc_a.acquire_external_lease()
+        lease_b = await svc_b.acquire_external_lease()
+        try:
+            assert lease_a.slot_key == "tenant-1::sess-A::alice"
+            assert lease_b.slot_key == "tenant-1::sess-B::alice"
+            assert lease_a.lease_id != lease_b.lease_id
+        finally:
+            await svc_a.finish_external_lease(reason="done")
+            await svc_b.finish_external_lease(reason="done")

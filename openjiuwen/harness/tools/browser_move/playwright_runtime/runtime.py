@@ -927,6 +927,7 @@ class BrowserAgentRuntime:
             self._bind_code_executor_if_needed()
             return
 
+        had_outer_binding = self._service.has_active_task_binding
         if self._service.active_lease is None:
             await self._service.acquire_external_lease()
 
@@ -943,15 +944,24 @@ class BrowserAgentRuntime:
                 return
             except (asyncio.CancelledError, RuntimeResourceNonRetryableError, ExternalNoticeDeliveryError):
                 await self._service.cleanup_failed_external_attempt()
+                if not had_outer_binding:
+                    await self._service.release_task_binding()
                 raise
             except Exception as exc:
                 if previously_delivered or replaced_once:
                     await self._service.cleanup_failed_external_attempt()
+                    if not had_outer_binding:
+                        await self._service.release_task_binding()
                     raise
                 replaced_once = True
-                await self._service.replace_undelivered_external_lease(
-                    reason=f"initial_connect_failed:{type(exc).__name__}",
-                )
+                try:
+                    await self._service.replace_undelivered_external_lease(
+                        reason=f"initial_connect_failed:{type(exc).__name__}",
+                    )
+                except BaseException:
+                    if not had_outer_binding:
+                        await self._service.release_task_binding()
+                    raise
 
     async def capture_browser_state(self) -> Dict[str, Any]:
         """Capture a fresh, non-cached browser observation for the next model call."""

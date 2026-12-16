@@ -9,6 +9,7 @@ import asyncio
 import base64
 import contextvars
 import copy
+import hashlib
 import json
 import mimetypes
 import os
@@ -24,6 +25,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.runtime_resource import (
     RuntimeResourceError,
     RuntimeResourceLease,
+    RuntimeResourceNonRetryableError,
     RuntimeResourceScope,
     SessionRuntimeResourceProvider,
     SessionRuntimeResourceRegistry,
@@ -361,6 +363,11 @@ class BrowserService:
         self._task_binding_ref_count += 1
         self._acquire_registry_lease()
 
+    @property
+    def has_active_task_binding(self) -> bool:
+        """Return whether an outer caller currently holds a task binding."""
+        return self._task_binding_ref_count > 0
+
     @staticmethod
     def _ensure_mcp_command_available(command: Any, cwd: Any = None) -> str:
         """Verify the configured MCP launcher command exists and is executable."""
@@ -380,7 +387,17 @@ class BrowserService:
         return SessionRuntimeResourceRegistry.require(self._resource_provider_name)
 
     def apply_lease_to_mcp_config(self, lease: RuntimeResourceLease) -> McpServerConfig:
-        """Build a task-private MCP config from the clean template and ``lease``."""
+        """Build a task-private MCP config from the clean template and ``lease``.
+
+        ``lease.headers`` is reserved for consumers with transport-level HTTP
+        headers; stdio browser MCP runtimes reject non-empty ``lease.headers``
+        fail-fast so credentials are never silently dropped or leaked into env.
+        """
+        if lease.headers:
+            raise RuntimeResourceNonRetryableError(
+                "Stdio browser MCP runtime does not consume lease.headers directly; "
+                "pass credentials via a controlled config file or custom launcher"
+            )
         cfg = copy.deepcopy(self._mcp_cfg_template)
         _, server_id, server_name = derive_scoped_mcp_ids(lease.slot_key, revision=lease.revision)
         cfg.server_id = server_id
@@ -464,7 +481,14 @@ class BrowserService:
                 raise ExternalNoticeDeliveryError(
                     "RuntimeResourceNoticeEmitter is not registered; cannot confirm recreated notice"
                 )
-            notice_id = str(lease.metadata.get("notice_id") or "").strip() or lease.use_id
+            notice_id = str(lease.metadata.get("notice_id") or "").strip()
+            if not notice_id:
+                stable_key = (
+                    f"{lease.owner_scope}\n{lease.slot_key}\n"
+                    f"{lease.lease_id}\n{lease.revision}\n{notice_msg}"
+                )
+                digest = hashlib.sha256(stable_key.encode("utf-8")).hexdigest()[:24]
+                notice_id = f"recreated-{digest}"
             try:
                 confirmed = await emitter.emit_notice(
                     lease.owner_scope,
