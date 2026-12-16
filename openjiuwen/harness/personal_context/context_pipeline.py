@@ -1827,13 +1827,12 @@ def _over_limit_context_directories(
 ) -> list[str]:
     """List legacy directories whose direct counts already exceed a limit."""
 
-    return [
-        entry for _, entry in _over_limit_directory_entries(
-            context_root,
-            max_pages_per_directory=max_pages_per_directory,
-            max_subdirectories_per_directory=max_subdirectories_per_directory,
-        )[:_MAX_PROMPT_OVER_LIMIT_DIRECTORIES]
-    ]
+    entries = _over_limit_directory_entries(
+        context_root,
+        max_pages_per_directory=max_pages_per_directory,
+        max_subdirectories_per_directory=max_subdirectories_per_directory,
+    )
+    return [entry for _, entry in entries[:_MAX_PROMPT_OVER_LIMIT_DIRECTORIES]]
 
 
 def _touched_context_directories(
@@ -1957,7 +1956,7 @@ def _validate_context_capacities(
             return None
 
     def exceed(metric: str, directory: Path, candidate_count: int, limit: int, baseline_count: int | None) -> NoReturn:
-        description = (_relative_directory(context_root, directory) + "/description.md").lstrip("/")
+        description = (PurePosixPath(_relative_directory(context_root, directory)) / "description.md").as_posix()
         reason = (
             "capacity_worsened" if baseline_count is not None and baseline_count > limit else "capacity_exceeded"
         )
@@ -1974,16 +1973,18 @@ def _validate_context_capacities(
             message, reason=reason, path=description, stage=stage, impact=impact, counts=counts, publish=True,
         )
 
-    def record_pending(metric: str, directory: Path, candidate_count: int, limit: int, baseline_count: int | None) -> None:
+    def record_pending(
+        metric: str, directory: Path, candidate_count: int, limit: int, baseline_count: int | None,
+    ) -> None:
         """Keep one bounded note per legacy directory that stays above its limit."""
         if governance_sink is None or len(governance_sink) >= _MAX_PENDING_GOVERNANCE_RECORDS:
             return
         counts = {"candidate": candidate_count, "limit": limit}
         if baseline_count is not None:
             counts["baseline"] = baseline_count
+        description = (PurePosixPath(_relative_directory(context_root, directory)) / "description.md").as_posix()
         governance_sink.append(_capacity_diagnostic(
-            stage="capacity_governance", reason=f"still_over_limit_{metric}",
-            path=(_relative_directory(context_root, directory) + "/description.md").lstrip("/"),
+            stage="capacity_governance", reason=f"still_over_limit_{metric}", path=description,
             impact="governance_pending", counts=counts,
         ))
 
@@ -1997,7 +1998,10 @@ def _validate_context_capacities(
         subdirectories = _directory_direct_subdirectory_count(directory)
         if subdirectories > max_subdirectories:
             baseline_subdirectories = (allowance(directory) or (None, None))[1]
-            if subdirectories > max(max_subdirectories, baseline_subdirectories if baseline_subdirectories is not None else max_subdirectories):
+            allowed_subdirectories = max_subdirectories
+            if baseline_subdirectories is not None:
+                allowed_subdirectories = max(allowed_subdirectories, baseline_subdirectories)
+            if subdirectories > allowed_subdirectories:
                 exceed("subdirectory", directory, subdirectories, max_subdirectories, baseline_subdirectories)
             record_pending("subdirectories", directory, subdirectories, max_subdirectories, baseline_subdirectories)
 
@@ -8293,11 +8297,10 @@ def _source_ids_reachable_from_page(
             kind, target = classified
             if kind == "source":
                 sources.add(target)
-            elif (
-                PurePosixPath(target).name.casefold() != "description.md"
-                and target not in visited
-                and (result_pages is None or target in result_pages)
-            ):
+                continue
+            if PurePosixPath(target).name.casefold() == "description.md" or target in visited:
+                continue
+            if result_pages is None or target in result_pages:
                 pending.append(target)
     return sources
 
@@ -10152,6 +10155,7 @@ class ContextPipelineService:
                         inputs_baseline: Mapping[str, tuple[int, str]] | None = inputs_baseline,
                         baseline_managed_pages: Mapping[str, str] = preexisting_managed_pages_by_source,
                         baseline_partitions: Mapping[str, str] = baseline_partition_path_by_identity,
+                        baseline_origins: Mapping[str, str] = baseline_path_by_candidate,
                     ) -> list[str]:
                         return _validate_filesystem_agent_result(
                             text,
@@ -10171,7 +10175,7 @@ class ContextPipelineService:
                             max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
                             baseline_partition_path_by_identity=baseline_partitions,
                             relocations=relocations,
-                            baseline_original_by_candidate=baseline_path_by_candidate,
+                            baseline_original_by_candidate=baseline_origins,
                         )
 
                     def validate_agent_result(
@@ -11368,7 +11372,7 @@ def _description_body_items(
             return
         append_typed(_description_item_type(_DESCRIPTION_CODE_ITEM, hidden=hidden), value, merge=not opening)
 
-    def link_item(match: re.Match[str], *, is_image: bool, hidden: bool) -> tuple[str, ...] | None:
+    def link_item(match: re.Match[str], *, is_image: bool, hidden: bool) -> dict[str, str] | None:
         nonlocal unresolvable
         raw_target = match.group(2)
         try:
@@ -11395,7 +11399,8 @@ def _description_body_items(
             plain_destination = re.split(r"[?#]", destination, maxsplit=1)[0]
             suffix = destination[slice(len(plain_destination), None)]
             title = split[1]
-        if final_page_relative is not None and not is_image and not suffix and not title:
+        is_plain_link = not is_image and not (suffix or title)
+        if final_page_relative is not None and is_plain_link:
             folded = _folded_context_self_link(
                 match.group(0),
                 classified=classified,
@@ -11403,10 +11408,18 @@ def _description_body_items(
                 new_page_relative=final_page_relative,
             )
             if folded is not None:
-                return (_description_item_type(_DESCRIPTION_TEXT_ITEM, hidden=hidden), folded)
+                return {"item_type": _description_item_type(_DESCRIPTION_TEXT_ITEM, hidden=hidden), "text": folded}
         target = (moves or {}).get(resolved, resolved) if kind == "context" else resolved
         item_kind = _DESCRIPTION_IMAGE_ITEM if is_image else _DESCRIPTION_LINK_ITEM
-        return (_description_item_type(item_kind, hidden=hidden), match.group(1), kind, target, suffix, title)
+        # The comparison flattens a link record in this field order.
+        return {
+            "item_type": _description_item_type(item_kind, hidden=hidden),
+            "label": match.group(1),
+            "target_kind": kind,
+            "target": target,
+            "suffix": suffix,
+            "title": title,
+        }
 
     def append_prose(piece: str, *, hidden: bool) -> None:
         position = 0
@@ -11419,10 +11432,10 @@ def _description_body_items(
                 append_item(
                     (_description_item_type(_DESCRIPTION_RAW_ITEM, hidden=hidden), piece[token_start:match.end()])
                 )
-            elif _description_item_base(item[0]) == _DESCRIPTION_TEXT_ITEM:
-                append_text(item[1], hidden=hidden)
+            elif _description_item_base(item.get("item_type", "")) == _DESCRIPTION_TEXT_ITEM:
+                append_text(item.get("text", ""), hidden=hidden)
             else:
-                append_item(item)
+                append_item(tuple(item.values()))
             position = match.end()
         append_text(piece[position:], hidden=hidden)
 
@@ -11800,11 +11813,11 @@ def _agent_merged_description_moves(
             continue
         claims.setdefault(target.casefold(), {})[original] = target
     merged: dict[str, str] = {}
-    for folded_target in sorted(claims):
-        group = claims[folded_target]
+    for folded_target, group in sorted(claims.items()):
         if any(original in ambiguous for original in group):
             continue
-        if len(set(group.values())) != 1 or claimants[folded_target] - set(group):
+        claiming_originals = claimants.get(folded_target)
+        if claiming_originals is None or len(set(group.values())) != 1 or claiming_originals - set(group):
             continue
         target = next(iter(group.values()))
         members = dict(group)
@@ -12449,8 +12462,7 @@ def _agent_directory_navigation_paths(root: Path, directory: Path) -> set[str]:
         entries = list(_extended_path(directory).iterdir())
     except OSError:
         return paths
-    prefix = directory.relative_to(root).as_posix()
-    base = "" if prefix == "." else prefix + "/"
+    prefix = PurePosixPath(directory.relative_to(root).as_posix())
     for entry in entries:
         if _path_is_link_or_reparse(entry):
             continue
@@ -12458,9 +12470,9 @@ def _agent_directory_navigation_paths(root: Path, directory: Path) -> set[str]:
         if _path_is_dir(entry):
             child_description = directory / name / "description.md"
             if _path_is_file(child_description) and not _path_is_link_or_reparse(child_description):
-                paths.add(base + name + "/description.md")
+                paths.add((prefix / name / "description.md").as_posix())
         elif _path_is_file(entry) and name.casefold().endswith(".md") and name.casefold() != "description.md":
-            paths.add(base + name)
+            paths.add((prefix / name).as_posix())
     return paths
 
 
@@ -12547,19 +12559,19 @@ def _withdraw_restored_deletions(
         restored |= sources & deleted_source_ids
     if not restored:
         return True
+    restored_by_source: dict[str, str] = {}
     for source_id in restored:
         logical_id = logical_by_source.get(source_id)
         if logical_id is None or logical_id not in deleted_ids:
             return False
+        restored_by_source[source_id] = logical_id
     failures = cast(dict[str, BaseException], processed.setdefault("_organization_errors", {}))
-    kept_ids = [
-        item for item in cast(list[str], processed.get("deleted_ids", [])) if item not in {
-            logical_by_source[source_id] for source_id in restored
-        }
-    ]
-    for source_id in restored:
+    restored_ids = set(restored_by_source.values())
+    pending_ids = cast(list[str], processed.get("deleted_ids", []))
+    kept_ids = [item for item in pending_ids if item not in restored_ids]
+    for source_id, logical_id in restored_by_source.items():
         deleted_source_ids.discard(source_id)
-        failures[logical_by_source[source_id]] = failure
+        failures[logical_id] = failure
     processed["deleted_ids"] = kept_ids
     return True
 
@@ -12592,10 +12604,9 @@ def _restore_deleted_move_dependencies(
             markdown = markdown[:begin] + markdown[finish:]
         reference_text = _markdown_reference_text(markdown)
         needed = set(_MANAGED_SOURCE_MARKER.findall(markdown)) & snapshots.keys()
-        needed.update(
-            source_id for token, source_id in (alias_targets or {}).items() if token in reference_text
-            and source_id in snapshots
-        )
+        for token, source_id in (alias_targets or {}).items():
+            if token in reference_text and source_id in snapshots:
+                needed.add(source_id)
         for raw_target in _MARKDOWN_LINK.findall(reference_text):
             classified = _classify_reference_target(
                 raw_target, page_relative=PurePosixPath(relative), context_root=root,
@@ -12811,7 +12822,9 @@ def _rollback_agent_move_groups(
                 if not _path_is_file(candidate_page):
                     continue
                 try:
-                    if _extended_path(candidate_page).read_bytes() == _extended_path(start_root / relative).read_bytes():
+                    candidate_bytes = _extended_path(candidate_page).read_bytes()
+                    original_bytes = _extended_path(start_root / relative).read_bytes()
+                    if candidate_bytes == original_bytes:
                         continue
                 except OSError:
                     return "rejected"
@@ -12928,17 +12941,16 @@ def _rollback_agent_move_groups(
                         for index, (_, _, start, target) in enumerate(entries):
                             if index in group:
                                 continue
-                            if (
+                            related = (
                                 _agent_move_paths_related(start, missing)
                                 or _agent_move_paths_related(target, missing)
-                                or (
-                                    directory_gone
-                                    and (
-                                        _agent_move_paths_related(start, missing_parent)
-                                        or _agent_move_paths_related(target, missing_parent)
-                                    )
+                            )
+                            if not related and directory_gone:
+                                related = (
+                                    _agent_move_paths_related(start, missing_parent)
+                                    or _agent_move_paths_related(target, missing_parent)
                                 )
-                            ) and add_component(index):
+                            if related and add_component(index):
                                 additions = True
                         continue
                     if missing not in delete:

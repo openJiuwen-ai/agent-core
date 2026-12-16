@@ -45,6 +45,7 @@ _MESSAGES = {
 # hosts match exactly keeps its own meaning.
 _DIAGNOSTIC_FIELDS = ("stage", "reason", "path", "baseline", "candidate", "limit", "impact")
 _DIAGNOSTIC_TOKEN = re.compile(r"[a-z0-9_]{1,32}")
+_DIAGNOSTIC_COUNT = re.compile(r"[0-9]{1,6}")
 _DIAGNOSTIC_PATH = re.compile(r"[^\x00-\x1f\x7f\"'<>|]{1,120}")
 
 
@@ -54,13 +55,9 @@ def _sanitized_diagnostic(detail: Mapping[str, object]) -> dict[str, str]:
         value = detail.get(field)
         if field == "path":
             text = value.replace("\\", "/").strip() if isinstance(value, str) else ""
-            if (
-                text
-                and not text.startswith("/")
-                and re.match(r"^[A-Za-z]:", text) is None
-                and ".." not in text.split("/")
-                and _DIAGNOSTIC_PATH.fullmatch(text) is not None
-            ):
+            if not text or text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+                continue
+            if ".." not in text.split("/") and _DIAGNOSTIC_PATH.fullmatch(text) is not None:
                 result[field] = text
             continue
         if field in {"baseline", "candidate", "limit"}:
@@ -68,7 +65,7 @@ def _sanitized_diagnostic(detail: Mapping[str, object]) -> dict[str, str]:
                 continue
             if isinstance(value, int) and 0 <= value <= 999999:
                 result[field] = str(value)
-            elif isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 6:
+            elif isinstance(value, str) and _DIAGNOSTIC_COUNT.fullmatch(value) is not None:
                 # Already-projected details are sanitized again when they reach a message.
                 result[field] = value
             continue
