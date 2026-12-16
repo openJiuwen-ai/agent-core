@@ -2327,3 +2327,27 @@ async def test_delete_unstarted_member_releases_workspace(db, message_bus, monke
     assert calls == [("release", "tmp-1"), ("delete", "tmp-1")]
     assert primed == [("tmp-1", "desc", None), ("tmp-1", "prompt", None)]
     assert not await backend.member_exists("tmp-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("source", [MemberStatus.UNSTARTED, MemberStatus.DORMANT])
+async def test_cancelled_preparation_releases_member_for_retry(db, message_bus, source):
+    import asyncio
+
+    from openjiuwen.agent_teams._member_io import MemberPreparationCancelled
+
+    team = "preparation-cancel"
+    await db.team.create_team(team_name=team, display_name=team, leader_member_name="leader")
+    attempt = AsyncMock(side_effect=[MemberPreparationCancelled(), True])
+    backend = TeamBackend(
+        team_name=team, member_name="leader", db=db, messager=message_bus, is_leader=True,
+        on_member_started=attempt, on_member_restarted=attempt,
+    )
+    card = AgentCard(name="Dev", description="developer", version="1.0.0")
+    await backend.spawn_member(member_name="dev", display_name="Dev", agent_card=card, status=source)
+    with pytest.raises(asyncio.CancelledError):
+        await backend.wake_member("dev")
+    assert await backend.get_member_status("dev") == source.value
+    assert await backend.wake_member("dev")
+    assert attempt.await_count == 2
