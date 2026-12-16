@@ -247,6 +247,32 @@ class SessionMemoryUpdateAgent:
         if self._config.model_client is None:
             self._config.model_client = model_client_config
 
+    def rebind_model(
+        self,
+        model_config: ModelRequestConfig | None,
+        model_client_config: ModelClientConfig | None,
+    ) -> None:
+        """Point this agent at the model now serving the session.
+
+        ``bind_model_defaults`` fills startup defaults and never overwrites them,
+        so without this the memory-update agent keeps calling the model the
+        session was created with after the user switches models.
+        """
+        previous = getattr(self._config.model, "model_name", None)
+        self._config.model = model_config
+        self._config.model_client = model_client_config
+        if previous == getattr(model_config, "model_name", None):
+            return
+        # Both caches were built from the previous binding, so drop them and let
+        # the next update rebuild against the model that now serves the session.
+        self._agent = None
+        self._direct_model = None
+        logger.info(
+            "[SessionMemory] update agent rebound model %s -> %s",
+            previous,
+            getattr(model_config, "model_name", None),
+        )
+
     def set_inherited_system_prompt(self, inherited_system_prompt: str) -> None:
         self._inherited_system_prompt = inherited_system_prompt
         self._refresh_prompt_template()
@@ -651,6 +677,16 @@ class SessionMemoryManager:
         if self.config.model_client is None:
             self.config.model_client = model_client_config
         self._update_agent.bind_model_defaults(model_config, model_client_config)
+
+    def rebind_model(
+        self,
+        model_config: ModelRequestConfig | None,
+        model_client_config: ModelClientConfig | None,
+    ) -> None:
+        """Follow the model currently serving the session (see ``SessionMemoryUpdateAgent.rebind_model``)."""
+        self.config.model = model_config
+        self.config.model_client = model_client_config
+        self._update_agent.rebind_model(model_config, model_client_config)
 
     async def maybe_schedule_update(
         self,
