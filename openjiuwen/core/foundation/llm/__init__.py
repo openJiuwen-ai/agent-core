@@ -70,6 +70,7 @@ from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 # Built-in implementations
 from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import AnthropicModelClient
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.output_parsers.json_output_parser import JsonOutputParser
 from openjiuwen.core.foundation.llm.output_parsers.markdown_output_parser import MarkdownOutputParser
 
@@ -157,6 +158,7 @@ _TOOL_CLASSES = [
 _PREBUILT_MODEL_CLIENTS = [
     "AnthropicModelClient",
     "OpenAIModelClient",
+    "ResponsesModelClient",
 ]
 
 # Built-in OutputParser implementations

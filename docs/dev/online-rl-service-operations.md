@@ -131,3 +131,15 @@ Redis URL is supplied because the harness does not own that server. No GPU or re
    and `unload_lora_adapter` occurs only after their leases drain.
 8. Restart AIGW and confirm LoRA state recovers as `active` or explicitly `degraded`; never silently route a missing
    artifact. Stop the RL Service and confirm ordinary OpenAI/Anthropic inference and LoRA control still work.
+
+## Training Run cancellation
+
+`POST /v1/rl/training/runs/{training_run_id}/stop` requests cooperative cancellation.
+The runner bounds its internal lock and worker waits to 30 seconds; Redis/network timeouts are configured separately.
+If actor cleanup or a training/export call is still pending, the response can retain `status=running`.
+Poll the Run until it becomes terminal. The active Run keeps its sample claim and executor ownership during cleanup;
+starting another Run returns that same active Run rather than training its samples twice.
+
+Cancellation before publication admission prevents publication and restores the fixed batch after the worker exits.
+Once publication has started, its artifact is retained and the samples are marked trained, even if the Run is then
+canceled before activation. A canceled Run in `stage=activating` can therefore carry a LoRA name/path without activating it.

@@ -26,6 +26,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client im
     OpenAIAccountModelClient,
 )
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.extensions.external_provider.openai_auth.openai_account_auth import (
     OpenAIAccountAuthManager,
@@ -345,6 +346,28 @@ class TestAcloseConnections:
         assert OpenAIModelClient._responses_client_cache.snapshot() == {
             OpenAIModelClient.connection_key(model_keep.model_client_config): keep_client
         }
+
+    @pytest.mark.asyncio
+    async def test_responses_model_client_closes_the_cache_both_clients_share(self):
+        assert OpenAIModelClient._responses_client_cache is ResponsesModelClient._responses_client_cache
+        # Model builds a ResponsesModelClient; the directly built client hands its call off.
+        model_keep = _make_model(api_key="sk-keep")
+        direct_drop = OpenAIModelClient(ModelRequestConfig(model="gpt-5.4-mini"), _client_config(api_key="sk-drop"))
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            await model_keep.invoke(messages=[UserMessage(content="hi")])
+            await direct_drop.invoke(messages=[UserMessage(content="hi")])
+
+        await ResponsesModelClient.aclose_connections([direct_drop.model_client_config])
+
+        keep_client, drop_client = endpoint.clients
+        assert (drop_client.is_closed, keep_client.is_closed) == (True, False)
+
+        await OpenAIModelClient.aclose()
+
+        assert keep_client.is_closed is True
+        assert ResponsesModelClient._responses_client_cache.snapshot() == {}
 
 
 class TestFallbackClient:

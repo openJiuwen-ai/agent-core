@@ -27,6 +27,7 @@ import yaml
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension.data.files import run_file_operation, sync_directory
 from openjiuwen.core.extension.errors import ExtensionFailure, OperationError
+from openjiuwen.core.extension.install_state import replace_install_file
 from openjiuwen.core.extension.manifest import has_manifest, load_manifest
 from openjiuwen.core.extension.schema.manifest import Manifest
 from openjiuwen.core.extension.schema.records import ActivationReport, ActivePackageRecord
@@ -123,6 +124,7 @@ class PackageInstallReport:
         self.lock_timeout = lock_timeout
         self.conflict_detection = conflict_detection
         self.install_dir: Path | None = None
+        self._read_only_ids: frozenset[str] = frozenset()
         self.domain: str | None = None
         self.process_id = uuid.uuid4().hex
         self.run_id: str | None = None
@@ -237,7 +239,7 @@ class PackageInstallReport:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
+            replace_install_file(temporary, self.path)
             sync_directory(self.path.parent)
         finally:
             if temporary is not None:
@@ -391,7 +393,10 @@ class PackageInstallReport:
             errors = []
             for root in requested:
                 try:
-                    discovered.append(package_manager.require_managed_root(root))
+                    verified = package_manager.require_managed_root(root)
+                    # Explicit host snapshots must honor the same ID reservations as directory scans.
+                    if roots is None or not package_manager.is_shadowed(verified):
+                        discovered.append(verified)
                 except ExtensionFailure as exc:
                     errors.append(RejectedPackage(root.parent.name, exc.as_error()))
             discovered = tuple(discovered)
@@ -399,7 +404,7 @@ class PackageInstallReport:
             manifests = []
             for root in discovered:
                 try:
-                    manifest = load_manifest(root, require_domain=package_manager.require_domain)
+                    manifest = package_manager.read_manifest(root)
                     package_manager.validate_manifest(manifest, match_domain=False)
                     if not package_manager.is_managed_root(root) and (
                         manifest.package_id != root.parent.name or manifest.version != root.name
@@ -413,6 +418,9 @@ class PackageInstallReport:
                     manifests.append(manifest)
                 except ExtensionFailure as exc:
                     errors.append(RejectedPackage(root.parent.name, exc.as_error()))
+            self._read_only_ids = frozenset(
+                item.package_id for item in manifests if package_manager.is_read_only(item.package_id)
+            )
             states = tuple(state for state in self._states(data).values()
                            if self._owner_alive(data, state.process_id))
             if not any(owner["state"] == "starting" and self._owner_alive(data, process_id)
@@ -582,7 +590,9 @@ class PackageInstallReport:
                     _fail(StatusCode.EXTENSION_DUPLICATE_PACKAGE_ID, package_id=manifest.package_id)
             # Direct ZIP operations must check every disk version, not only report rows.
             directory = self.install_dir / manifest.package_id
-            for root in directory.iterdir() if directory.is_dir() else ():
+            # A masked user copy may have the same ID in a different domain.
+            check_disk = not (startup and manifest.package_id in self._read_only_ids)
+            for root in directory.iterdir() if check_disk and directory.is_dir() else ():
                 if root.is_dir() and not root.name.startswith(".") and has_manifest(root):
                     try:
                         existing = load_manifest(root, require_domain=self.domain is not None)

@@ -153,3 +153,43 @@ async def test_trigger_transform_without_filters_unchanged(framework):
 
     assert await framework.trigger_transform("ev") == "two"
     assert await framework.trigger_transform("other") is _TRANSFORM_NOOP
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+async def test_once_transform_claim_survives_overlap_and_failure(outcome: str) -> None:
+    """A once callback is consumed on invocation, even if it fails or is cancelled."""
+    import asyncio
+
+    framework = AsyncCallbackFramework(enable_metrics=False, enable_logging=False)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    @framework.on("ev", callback_type="transform", once=True)
+    async def callback() -> str:
+        calls.append(1)
+        entered.set()
+        await release.wait()
+        if outcome == "failure":
+            raise ValueError("callback failed")
+        return "changed"
+
+    first = asyncio.create_task(framework.trigger_transform("ev"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    try:
+        assert await framework.trigger_transform("ev") is _TRANSFORM_NOOP
+    finally:
+        if outcome == "cancel":
+            first.cancel()
+        release.set()
+        if outcome == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        elif outcome == "failure":
+            with pytest.raises(ValueError, match="callback failed"):
+                await first
+        else:
+            assert await first == "changed"
+    assert await framework.trigger_transform("ev") is _TRANSFORM_NOOP
+    assert calls == [1]

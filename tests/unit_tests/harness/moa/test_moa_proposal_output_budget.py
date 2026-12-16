@@ -17,7 +17,7 @@ from openai import AsyncOpenAI, BadRequestError
 
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import OpenAIAccountModelClient
-from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, SystemMessage, UserMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.config import LLMApiMode
@@ -614,8 +614,8 @@ async def test_real_sdk_context_overflow_falls_back_to_original_wire_messages(st
 @pytest.mark.parametrize(
     "provider, auth_mode, flag, expected_client",
     [
-        ("OpenAI", None, None, OpenAIModelClient),
-        ("OpenAI", None, False, OpenAIModelClient),
+        ("OpenAI", None, None, ResponsesModelClient),
+        ("OpenAI", None, False, ResponsesModelClient),
         ("OpenAI", "openai_account_oauth", None, OpenAIAccountModelClient),
         ("OpenAI", "openai_account_oauth", True, OpenAIAccountModelClient),
         ("OpenAIAccount", None, None, OpenAIAccountModelClient),

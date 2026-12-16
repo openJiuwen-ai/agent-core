@@ -32,11 +32,11 @@
     "first_request": "POST https://api.example.test/v1/chat/completions"
   },
   "openai_responses_mode": {
-    "client": "OpenAIModelClient",
+    "client": "ResponsesModelClient",
     "first_request": "POST https://api.example.test/v1/responses"
   },
   "openai_responses_mode_full_chat_address": {
-    "client": "OpenAIModelClient",
+    "client": "ResponsesModelClient",
     "first_request": "POST https://api.example.test/v1/responses"
   },
   "openai_with_account_login": {
@@ -44,7 +44,7 @@
     "first_request": "POST https://chatgpt.com/backend-api/codex/responses"
   },
   "openrouter_responses_mode": {
-    "client": "OpenAIModelClient",
+    "client": "ResponsesModelClient",
     "first_request": "POST https://openrouter.ai/api/v1/responses"
   }
 }
