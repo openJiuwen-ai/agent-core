@@ -15,15 +15,21 @@ class Skill(BaseModel):
         name: The name of the skill.
         description: The description of the skill.
         directory: The directory path where the skill is located.
+        include_tools: Tool names declared in the SKILL.md front matter under
+            ``metadata.include_tools`` (space or comma separated). Skill-gated
+            tool disclosure (SkillUseRail) resolves these names to concrete
+            tools when the skill is activated.
     """
     name: str
     description: str = None
     directory: Path
+    include_tools: List[str] = []
 
     def asdict(self, include_directory: bool = True):
         skill_dict = {
             'name': self.name,
             'description': self.description,
+            'include_tools': list(self.include_tools or []),
         }
         if (include_directory):
             skill_dict['directory'] = str(self.directory)
