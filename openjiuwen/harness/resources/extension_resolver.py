@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -25,7 +26,7 @@ from openjiuwen.core.single_agent.prompts.builder import PromptSection
 from openjiuwen.core.single_agent.rail.base import AgentRail
 from openjiuwen.harness.schema.build_context import BuildContext
 from openjiuwen.harness.schema.config import SubAgentConfig
-from openjiuwen.harness.schema.deep_agent_spec import SubAgentSpec
+from openjiuwen.harness.schema.deep_agent_spec import RailSpec, SubAgentSpec
 from openjiuwen.harness.schema.extension_spec import (
     AgentTemplateSpec,
     McpServerSpec,
@@ -120,18 +121,23 @@ def resolve_agent_template_parts(spec: AgentTemplateSpec, ctx: BuildContext) -> 
     """Materialize an ``AgentTemplateSpec`` into live Parts.
 
     Overlays the root persona/capabilities and materializes direct
-    ``subagents`` as ``SubAgentConfig``. The host ``agent_card`` / model are
+    ``subagents`` as ``SubAgentConfig``, each marked with the origin
+    ``package:<template name>``. The host ``agent_card`` / model are
     never touched here; the caller (DeepAgent) keeps them unchanged.
     """
+    from openjiuwen.harness.subagent_compose import PACKAGE_ORIGIN_PREFIX
+
     validate_plugin_paths(spec)
     language = ctx.language or "cn"
     parent_model = (ctx.extras or {}).get("_parent_model")
     if spec.subagents and parent_model is None:
         raise ValueError("AgentTemplate subagent resolve requires BuildContext.extras['_parent_model']")
 
+    # The manifest loader sets id == name; an in-memory card may carry a random id.
+    origin = f"{PACKAGE_ORIGIN_PREFIX}{spec.agent_card.name or spec.agent_card.id}"
     subagents: list[SubAgentConfig] = []
     for child in spec.subagents:
-        subagent_spec = _adapt_agent_template_to_subagent_spec(child, ctx)
+        subagent_spec = _adapt_agent_template_to_subagent_spec(child, ctx).model_copy(update={"origin": origin})
         built = subagent_spec.build(parent_model=parent_model, language=language, context=ctx)
         if not isinstance(built, SubAgentConfig):
             raise TypeError(f"SubAgentSpec.build returned {type(built).__name__}, expected SubAgentConfig")
@@ -170,6 +176,48 @@ def _adapt_agent_template_to_subagent_spec(template: AgentTemplateSpec, ctx: Bui
         skills=[skill.dir for skill in template.skills] or None,
         language=language,
     )
+
+
+def load_subagent_spec(
+    subagent_dir: str | Path,
+    *,
+    language: str = "cn",
+    origin: str | None = None,
+    package_root: str | Path | None = None,
+) -> SubAgentSpec:
+    """Load a directory holding a ``.subagent.json`` into a ``SubAgentSpec``.
+
+    The file uses the same format as a direct sub-agent of an AgentTemplate
+    package, and a ``rails`` entry may also name a registered rail with
+    ``{"type": "core.sys_operation", "params": {...}}``. Skills listed in the
+    file are served to the sub-agent from its own workspace. Nothing is built:
+    the returned spec is a declaration.
+
+    Args:
+        subagent_dir: Directory that contains ``.subagent.json``.
+        language: Language used to render the persona into the system prompt.
+        origin: Optional origin label written onto the spec.
+        package_root: Root that the manifest's relative paths must stay inside;
+            defaults to ``subagent_dir``.
+    """
+    from openjiuwen.harness.resources.extension_loader import _load_agent_subtemplate
+
+    directory = Path(subagent_dir).expanduser().resolve(strict=True)
+    root = Path(package_root).expanduser().resolve(strict=True) if package_root is not None else directory
+    template = _load_agent_subtemplate(directory, package_root=root, allow_builtin_rails=True)
+    spec = _adapt_agent_template_to_subagent_spec(template, BuildContext(language=language))
+    update: dict[str, Any] = {}
+    if template.skills:
+        # A bare ``skills`` list makes the sub-agent look in its own workspace,
+        # where the package's skills are not. Mount them through a rail instead.
+        from openjiuwen.harness.manifest.builtin_elements import PACKAGE_SKILLS
+
+        mount = RailSpec(type=PACKAGE_SKILLS, params={"skill_dirs": [skill.dir for skill in template.skills]})
+        update["rails"] = [*(spec.rails or ()), mount]
+        update["skills"] = None
+    if origin is not None:
+        update["origin"] = origin
+    return spec.model_copy(update=update) if update else spec
 
 
 def _resolve_tools(specs: list[Any], *, language: str, ctx: BuildContext) -> list[Tool | ToolCard]:
@@ -310,6 +358,7 @@ __all__ = [
     "ResolvedSkill",
     "ResourceKind",
     "ResourceRef",
+    "load_subagent_spec",
     "render_agent_template_system_prompt",
     "render_prompt_content",
     "resolve_agent_template_parts",

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -363,6 +364,8 @@ class SubAgentSpec(BaseModel):
     max_iterations: Optional[int] = None
     factory_name: Optional[str] = None
     factory_kwargs: dict[str, Any] = {}
+    origin: Optional[str] = None
+    """Where this declaration comes from: ``preset`` or ``package:<package id>``."""
 
     def build(
         self,
@@ -383,16 +386,37 @@ class SubAgentSpec(BaseModel):
 
         ensure_builtin_elements_registered()
         if self.factory_name and self.factory_name in _SUBAGENT_PROVIDER_REGISTRY:
-            return _SUBAGENT_PROVIDER_REGISTRY[self.factory_name](dict(self.factory_kwargs), context)
+            built = _SUBAGENT_PROVIDER_REGISTRY[self.factory_name](dict(self.factory_kwargs), context)
+            if self.origin is None:
+                return built
+
+            def with_origin(item):
+                # Providers may cache configs. Only the declaration owns this label.
+                if isinstance(item, SubAgentConfig) and item.origin is None:
+                    return replace(item, origin=self.origin)
+                return item
+
+            return [with_origin(item) for item in built] if isinstance(built, list) else with_origin(built)
+
+        from openjiuwen.harness.manifest.meta_elements import RAIL_FILE, SUBAGENT_SOURCE_HASHES_KEY, TOOL_FILE
+
+        source_hashes: list[bytes] = []
+
+        def file_context(workspace: Workspace | None = None) -> BuildContext:
+            # Keep the snapshot local to this build, even when siblings share a context.
+            base = context if context is not None else BuildContext(language=language, workspace=workspace)
+            return base.derive(extras={**base.extras, SUBAGENT_SOURCE_HASHES_KEY: source_hashes})
+
         resolved_model = self.model.build() if self.model else None
         resolved_workspace = self.workspace.build() if self.workspace else None
         resolved_rails = None
         if self.rails:
             resolved_rails = []
             for rail_spec in self.rails:
+                rail_context = file_context(resolved_workspace) if rail_spec.type == RAIL_FILE else context
                 resolved_rails.extend(
                     _as_built_list(
-                        rail_spec.build(language=language, workspace=resolved_workspace, context=context),
+                        rail_spec.build(language=language, workspace=resolved_workspace, context=rail_context),
                     ),
                 )
 
@@ -404,11 +428,12 @@ class SubAgentSpec(BaseModel):
         for item in self.tools:
             if isinstance(item, BuiltinToolSpec):
                 tid = f"{sa_prefix}.{item.type}"
-                resolved_tools.extend(_as_built_list(item.build(language=language, tool_id=tid, context=context)))
+                tool_context = file_context() if item.type == TOOL_FILE else context
+                resolved_tools.extend(_as_built_list(item.build(language=language, tool_id=tid, context=tool_context)))
             else:
                 resolved_tools.append(item)
 
-        return SubAgentConfig(
+        config = SubAgentConfig(
             agent_card=self.agent_card,
             system_prompt=self.system_prompt,
             tools=resolved_tools,
@@ -424,7 +449,17 @@ class SubAgentSpec(BaseModel):
             max_iterations=self.max_iterations,
             factory_name=self.factory_name,
             factory_kwargs=dict(self.factory_kwargs),
+            origin=self.origin,
         )
+        # Snapshot declaration containers: a caller can edit and reuse this spec.
+        inputs = self.model_dump(include={"tools", "rails", "model"})
+        for tool, entry in zip(self.tools, inputs["tools"]):
+            if isinstance(tool, ToolCard) and "id" not in tool.model_fields_set:
+                entry.pop("id", None)
+        if self.model and "client_id" not in self.model.model_client_config.model_fields_set:
+            inputs["model"]["model_client_config"].pop("client_id", None)
+        config.declared_capabilities = (inputs, language, tuple(source_hashes))
+        return config
 
 
 # ---------------------------------------------------------------------------
@@ -618,13 +653,14 @@ class DeepAgentSpec(BaseModel):
         subagents = None
         event_subagent_configs = None
         if self.subagents:
-            resolved_subagents = []
-            for subagent_spec in self.subagents:
-                resolved_subagents.extend(
-                    _as_built_list(
-                        subagent_spec.build(parent_model=llm_model, language=language, context=build_ctx),
-                    ),
-                )
+            from openjiuwen.harness.subagent_compose import build_composed_subagents
+
+            resolved_subagents = build_composed_subagents(
+                self.subagents,
+                parent_model=llm_model,
+                language=language,
+                context=build_ctx,
+            )
             if self.subagent_registration_mode == "event":
                 selected_event_types = set(self.event_subagent_types or ())
                 event_subagent_configs = []
