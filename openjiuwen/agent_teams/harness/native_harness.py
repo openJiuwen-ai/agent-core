@@ -191,6 +191,8 @@ class NativeHarness(DeepAgent):
         agent_spec: "DeepAgentSpec",
         build_context: "BuildContext | None" = None,
         extra_rails: "list[AgentRail] | None" = None,
+        *,
+        resolved_parts: Any = None,
     ) -> None:
         """Initialize a NativeHarness that configures itself from a spec.
 
@@ -213,7 +215,7 @@ class NativeHarness(DeepAgent):
         # Resolve parts before super().__init__ so the spec's real card
         # configures this DeepAgent at construction (mirrors
         # ``DeepAgentSpec.build``'s ``DeepAgent(parts.config.card)``).
-        parts = agent_spec.resolve_parts(build_context)
+        parts = resolved_parts if resolved_parts is not None else agent_spec.resolve_parts(build_context)
         super().__init__(parts.config.card)
 
         self._agent_spec = agent_spec
@@ -1979,7 +1981,8 @@ class NativeHarness(DeepAgent):
             )
             await asyncio.sleep(_SLOW_ROUND_REPEAT_LOG_INTERVAL_SECONDS)
 
-    async def _cancel_slow_log_task(self, task: asyncio.Task) -> None:
+    @staticmethod
+    async def _cancel_slow_log_task(task: asyncio.Task) -> None:
         """Cancel a slow-round logger task and swallow its cancellation."""
         if task.done():
             return
@@ -2015,7 +2018,8 @@ class NativeHarness(DeepAgent):
                 )
         await self._cancel_round_task(active)
 
-    async def _cancel_round_task(self, active: ActiveRound) -> None:
+    @staticmethod
+    async def _cancel_round_task(active: ActiveRound) -> None:
         """Cancel the ``_run_round`` task (blocked on wait) and await it.
 
         Swallows the round task's own CancelledError, but re-raises if the
