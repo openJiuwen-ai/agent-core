@@ -43,9 +43,12 @@ def _clear_responses_client_caches():
     ]
     for cache in caches:
         cache.clear()
+    # The Responses hand-off warns once per process; each test starts with it unsaid.
+    OpenAIModelClient._responses_hand_off_warned = False
     yield
     for cache in caches:
         cache.clear()
+    OpenAIModelClient._responses_hand_off_warned = False
 
 
 @pytest_asyncio.fixture

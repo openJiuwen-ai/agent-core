@@ -520,7 +520,7 @@ class SkillUseRail(DeepAgentRail):
         refresh: bool = False,
     ) -> None:
         """Validate a required skill against discovery, visibility and session state."""
-        self.check_skill_source(name, directory)
+        await asyncio.to_thread(self.check_skill_source, name, directory)
         if refresh:
             await self.reload_skills()
         expected = Path(directory).resolve()
@@ -595,15 +595,14 @@ class SkillUseRail(DeepAgentRail):
             otherwise, with the cache, its order and the discovery snapshot
             that produced it committed together.
         """
-        roots = self._normalize_skill_dirs(self.skills_dir)
+        roots, discovered, discovered_snapshot = await asyncio.to_thread(self._discover_with_signature)
+        if not self._scan_still_current(scan):
+            return False
         if not roots:
             raise ValueError("skills_dir is empty")
-
-        discovered = self._discover_skill_dirs(roots)
         # The exact snapshot the loads below are based on. The disk can move
         # while a read is awaited, and a signature walked later would then
         # describe files this scan never loaded.
-        discovered_snapshot = self._snapshot_signature(discovered)
         # One consistent view of the cache for the whole scan: what a newer
         # scan commits meanwhile is not this scan's to reuse.
         reuse_cache = self.enable_cache and self._cached_read_scope == scan.read_scope
@@ -617,8 +616,7 @@ class SkillUseRail(DeepAgentRail):
         staged_skills: Dict[str, Skill] = {}
         staged_update_at: Dict[str, float] = {}
 
-        for item, update_at in discovered:
-            key = str(item.resolve())
+        for (item, update_at), (key, _) in zip(discovered, discovered_snapshot):
             ordered_keys.append(key)
 
             skill = cache_snapshot.get(key)
@@ -1102,7 +1100,20 @@ class SkillUseRail(DeepAgentRail):
         self._invalidate_if_language_changed()
         if self._skill_refresh_within_ttl():
             return True
-        current_signature = self._build_skills_snapshot_signature()
+        token = (self._cache_generation, self._scan_seq)
+        language = self._current_description_language()
+        scope = self._skill_read_scope()
+        _, _, signature = await asyncio.to_thread(self._discover_with_signature)
+        if token != (self._cache_generation, self._scan_seq):
+            return False
+        if language != self._current_description_language() or scope != self._skill_read_scope():
+            return False
+        # Keep subclass visibility decisions on the loop, using only the off-loop disk snapshot.
+        self._override_discovery_signature = signature
+        try:
+            current_signature = self._build_skills_snapshot_signature()
+        finally:
+            self._override_discovery_signature = None
         if self._has_current_skill_view() and current_signature == self._skills_snapshot_signature:
             return True
 
@@ -1111,6 +1122,11 @@ class SkillUseRail(DeepAgentRail):
         if not self._visibility_conflict:
             self._last_full_refresh_ts = time.monotonic()
         return True
+
+    def _discover_with_signature(self):
+        roots = self._normalize_skill_dirs(self.skills_dir)
+        discovered = self._discover_skill_dirs(roots)
+        return roots, discovered, self._snapshot_signature(discovered)
 
     def _build_skills_snapshot_signature(self) -> Tuple[Tuple[str, float], ...]:
         """Build the same incremental-refresh signature used by _prepare_skills."""
@@ -1875,7 +1891,7 @@ class SkillUseRail(DeepAgentRail):
         skills_dir: Union[str, List[str]],
     ) -> List[Skill]:
         """Load skills from one or more skills directories."""
-        roots = cls._normalize_skill_dirs(skills_dir)
+        roots = await asyncio.to_thread(cls._normalize_skill_dirs, skills_dir)
         if not roots:
             raise ValueError("skills_dir is empty")
 
@@ -1887,7 +1903,7 @@ class SkillUseRail(DeepAgentRail):
             include_tools=False,
         )
 
-        for item, update_at in cls._discover_skill_dirs(roots):
+        for item, update_at in await asyncio.to_thread(cls._discover_skill_dirs, roots):
             skill = await loader._load_skill(item, update_at)
 
             if skill.name in skill_map:

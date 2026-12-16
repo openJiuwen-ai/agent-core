@@ -321,3 +321,9 @@ async def Runner.release(self, session_id: str, *, force: bool = False) -> None
 - `TeamAgentSpec` 上的 `model_pool` / `model_router` 字段在本规约只承诺"互斥校验 + build 时由 router 展开为 pool"；具体分配策略（round_robin / by_model_name / router）的语义、`inherit_pool_ids` 的行为属于模型分配 spec。
 - `TransportSpec` / `StorageSpec` 的注册表机制是本规约的不变量；**具体内置后端**（inprocess / pyzmq / sqlite / memory）的协议属于 messager / 存储后端的子模块规约。
 - 错误码 `AGENT_TEAM_CONFIG_INVALID`（132004）、`AGENT_TEAM_BUSY_INVALID`（132005）的码段归属与命名规则见 `.claude/rules/error-codes.md`，本规约只锚定它们出现的接口契约。
+
+## 团队异步装配
+
+声明了 `prepare_member_providers` 的宿主通过 `TeamAgentSpec.build_async`、`TeamAgent.configure_async` 和 `TeamAgent.recover_from_session_async` 装配。Runner 新建、换会话和冷恢复时等待此准备阶段，进程内成员拉起、子进程载入及终止后重建也等待本次成员准备。同步调用方沿用原入口。序列化只保存上下文种子，实时句柄由本次装配创建。
+
+团队先在线程中通过原 Skill Rail 工厂初始化成员可见性，再由宿主冻结检索视图。挂载时按声明顺序复用已准备的 Rail。仅在进程内成员准备被取消、尚未交付句柄时，启动方按原状态有条件地撤回 STARTING 或 RESTARTING 占位，允许下次重试。

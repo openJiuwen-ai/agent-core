@@ -474,6 +474,10 @@ class BaseModelClient(ABC):
         """
         return self.__class__.__name__
 
+    def _endpoint_profile_name(self) -> str:
+        """The config's ``endpoint_profile`` in lower case; "" when it has none."""
+        return str(getattr(self.model_client_config, "endpoint_profile", "") or "").strip().lower()
+
     def _validate_config(self):
         """Validate configuration parameters (subclasses can optionally override)"""
         client_name = self._get_client_name()

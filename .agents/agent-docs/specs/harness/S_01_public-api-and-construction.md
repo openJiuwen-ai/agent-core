@@ -224,3 +224,9 @@ def create_deep_agent(
   同构，但各自独立维护，不共享实现。
 
 `DeepAgentSpec.enable_model_anomaly_detection_rail` 默认 True，透传工厂已有同名开关；显式 False 时不装配 ModelAnomalyDetectionRail。它不控制权限 Rail 或上下文压缩，既有不传该字段的调用方保持默认行为。
+
+## 成员 Provider 准备
+
+`DeepAgentSpec.resolve_parts_async` 在已经绑定工作区和父模型的独立 BuildContext 上先等待可选的 `prepare_rails`，再等待宿主的 `prepare_member_providers(spec)`。工具和 Rail 消费同一个成员视图。准备或解析失败时调用可选的 `discard_member_providers()` 释放资源。同步 `resolve_parts` 保持原有接口。
+
+SkillUseRail 异步刷新时将目录遍历和签名计算移至工作线程。宿主循环校验扫描代次、语言与读取范围后才发布缓存，子类的可见性计算留在原循环。

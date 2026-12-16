@@ -12,7 +12,9 @@ import uuid
 import zipfile
 from collections.abc import Collection, Sequence
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
+from typing import Protocol
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension.errors import ExtensionFailure
@@ -71,6 +73,18 @@ class OpenedSource:
         self.close()
 
 
+class PackageSwitches(Protocol):
+    """Optional host policy for storing switches outside package files."""
+
+    def enabled(self, root: Path, manifest: Manifest) -> bool:
+        """Resolve a package's switch, including staged and newly uploaded copies."""
+        ...
+
+    def set_enabled(self, root: Path, manifest: Manifest, enabled: bool) -> None:
+        """Persist the switch for one verified installed copy."""
+        ...
+
+
 class PackageManager:
     """Owns the install directory. It does not record which packages are active."""
 
@@ -84,9 +98,37 @@ class PackageManager:
         self.install_report = None
         #: Roots managed outside ``<store>/<id>/<version>`` (bundle members).
         self._managed_roots: dict[tuple[str, str], Path] = {}
+        self._read_only: dict[str, Path] = {}
+        self.switches: PackageSwitches | None = None
+
+    def read_manifest(self, root: Path, *, require_domain: bool | None = None) -> Manifest:
+        """Read the package description and apply the host's current switch."""
+        required = self.require_domain if require_domain is None else require_domain
+        manifest = load_manifest(root, require_domain=required)
+        if manifest.is_bundle:
+            # The container is discoverable, but only its members can run.
+            return manifest
+        if self._read_only.get(manifest.package_id) == root.resolve():
+            return replace(manifest, enable=True)
+        if self.switches is None:
+            return manifest
+        enabled = self.switches.enabled(root, manifest)
+        if not isinstance(enabled, bool):
+            raise ExtensionFailure(StatusCode.EXTENSION_MANIFEST_INVALID, reason="host switch must be a boolean")
+        return replace(manifest, enable=enabled)
+
+    def is_read_only(self, package_id: str) -> bool:
+        """Check whether an id is owned by a registered read-only package."""
+        return package_id in self._read_only
+
+    def require_mutable(self, package_id: str) -> None:
+        """Reject management operations on host-owned packages before changing runtime state."""
+        if self.is_read_only(package_id):
+            raise ExtensionFailure(StatusCode.EXTENSION_SOURCE_INVALID, reason="package is read-only")
 
     def register_managed_root(
         self, package_id: str, version: str, root: Path, *, match_domain: bool = True,
+        read_only_store: Path | None = None,
     ) -> Path:
         """Register one package root that lives outside the two-level store.
 
@@ -99,8 +141,22 @@ class PackageManager:
 
         if not package_id or not version:
             raise ExtensionFailure(StatusCode.EXTENSION_SOURCE_INVALID, reason="managed root needs an identity")
-        candidate = Path(root).expanduser().resolve()
-        store = self.store.resolve()
+        absolute = Path(os.path.abspath(Path(root).expanduser()))
+        candidate = absolute.resolve()
+        store = self.store
+        if read_only_store is not None:
+            store = Path(os.path.abspath(read_only_store.expanduser()))
+            if store.resolve() != store or absolute != candidate or store.is_relative_to(self.store):
+                raise ExtensionFailure(StatusCode.EXTENSION_SOURCE_INVALID, reason="invalid read-only store")
+            if self.store.is_relative_to(store):
+                raise ExtensionFailure(StatusCode.EXTENSION_SOURCE_INVALID, reason="overlapping read-only store")
+            if self._read_only.get(package_id, candidate) != candidate:
+                raise ExtensionFailure(
+                    StatusCode.EXTENSION_SOURCE_INVALID,
+                    reason=f"read-only package {package_id!r} is already registered at another root",
+                )
+        else:
+            self.require_mutable(package_id)
         if not candidate.is_relative_to(store) or candidate == store:
             raise ExtensionFailure(
                 StatusCode.EXTENSION_SOURCE_INVALID,
@@ -124,6 +180,8 @@ class PackageManager:
                 StatusCode.EXTENSION_SOURCE_INVALID,
                 reason="managed root identity does not match its manifest",
             )
+        if read_only_store is not None:
+            self._read_only[package_id] = candidate
         self._managed_roots[(package_id, version)] = candidate
         return candidate
 
@@ -139,6 +197,8 @@ class PackageManager:
         if root is not None and current != Path(root).expanduser().resolve():
             return
         del self._managed_roots[key]
+        if self._read_only.get(package_id) == current:
+            del self._read_only[package_id]
 
     def is_managed_root(self, root: Path) -> bool:
         candidate = Path(root).expanduser().resolve()
@@ -158,6 +218,7 @@ class PackageManager:
                                    reason=f"{manifest.package_id} belongs to {manifest.domain!r}")
 
     def _guard_mutation(self, package_id: str) -> None:
+        self.require_mutable(package_id)
         if self.install_report is not None:
             self.install_report.require_file_operation(package_id)
 
@@ -168,10 +229,11 @@ class PackageManager:
         host (bundle members) are appended. Hidden directories are skipped and
         duplicates are not resolved.
         """
-        if not self.store.exists():
-            return []
         found: list[Path] = []
-        for package_dir in sorted(self.store.iterdir(), key=lambda path: path.name):
+        directories = self.store.iterdir() if self.store.exists() else ()
+        for package_dir in sorted(directories, key=lambda path: path.name):
+            if self.is_read_only(package_dir.name):
+                continue
             if not package_dir.is_dir() or package_dir.name.startswith("."):
                 continue
             for version_dir in sorted(package_dir.iterdir(), key=lambda path: path.name):
@@ -179,24 +241,38 @@ class PackageManager:
                     continue
                 if has_manifest(version_dir):
                     found.append(version_dir.resolve())
-        for root in self._managed_roots.values():
+        for (package_id, _), root in tuple(self._managed_roots.items()):
+            if self._read_only.get(package_id, root) != root:
+                continue
             if root not in found and root.is_dir() and has_manifest(root):
                 found.append(root)
         return found
 
+    def is_shadowed(self, root: Path) -> bool:
+        """Check whether a verified user copy is hidden by a read-only package at startup."""
+        if not self._read_only or not root.is_relative_to(self.store):
+            return False
+        if root.parent.parent == self.store and self.is_read_only(root.parent.name):
+            return True
+        for (package_id, _), member in self._managed_roots.items():
+            if member == root:
+                return self.is_read_only(package_id)
+        return False
+
     def require_managed_root(self, root: Path) -> Path:
         """Return one canonical installed root, rejecting redirected paths.
 
-        Registered managed roots may live deeper than ``<id>/<version>``; they are
-        still required to stay inside the store and contain no symbolic links.
+        Only explicitly registered read-only roots may live outside the store.
+        Redirected paths are rejected even if their targets are registered.
         """
         absolute = Path(os.path.abspath(root.expanduser()))
         resolved = absolute.resolve()
         redirected = os.path.normcase(str(absolute)) != os.path.normcase(str(resolved))
         outside_store = not resolved.is_relative_to(self.store)
+        unapproved_location = outside_store and resolved not in self._read_only.values()
         registered = self.is_managed_root(resolved)
         wrong_depth = not registered and resolved.parent.parent != self.store
-        if redirected or outside_store or wrong_depth:
+        if redirected or unapproved_location or wrong_depth:
             raise ExtensionFailure(
                 StatusCode.EXTENSION_SOURCE_INVALID,
                 reason="startup root must be a managed package version directory",
@@ -219,7 +295,7 @@ class PackageManager:
             return self._open_zip(source)
         if source.is_dir():
             _assert_no_symlinks(source)
-            manifest = load_manifest(source, require_domain=self.require_domain)
+            manifest = self.read_manifest(source)
             self.validate_manifest(manifest)
             return OpenedSource(manifest, source, source, None)
         raise ExtensionFailure(
@@ -243,8 +319,10 @@ class PackageManager:
                 StatusCode.EXTENSION_SOURCE_INVALID,
                 reason="a bundle root is owned by the host container layer",
             )
-        self._guard_mutation(manifest.package_id)
         source_root = source_root.resolve()
+        if self._read_only.get(manifest.package_id) == source_root:
+            return self.require_managed_root(source_root)
+        self._guard_mutation(manifest.package_id)
         if not source_root.exists():
             raise ExtensionFailure(
                 StatusCode.EXTENSION_INSTALL_COPY_FAILED,
@@ -272,7 +350,8 @@ class PackageManager:
             )
         try:
             shutil.copytree(source_root, staging, symlinks=False)
-            _write_manifest_enable(staging, manifest.enable)
+            if self.switches is None:
+                _write_manifest_enable(staging, manifest.enable)
         except ExtensionFailure:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
@@ -305,7 +384,11 @@ class PackageManager:
         Callers that coordinate multiple processes hold the install-report
         discovery lock while invoking this maintenance operation.
         """
+        if self.switches is not None:
+            return
         for root in self.list_installed() if roots is None else roots:
+            if root in self._read_only.values():
+                continue
             try:
                 root = self.require_managed_root(root)
                 manifest = load_manifest(root, require_domain=self.require_domain)
@@ -366,7 +449,10 @@ class PackageManager:
             )
         if manifest.package_id != package_id or manifest.version != version:
             raise ExtensionFailure(StatusCode.EXTENSION_SOURCE_INVALID, reason="managed copy identity mismatch")
-        _write_manifest_enable(target, enabled)
+        if self.switches is None:
+            _write_manifest_enable(target, enabled)
+        else:
+            self.switches.set_enabled(target, manifest, enabled)
 
     def managed_versions(self, package_id: str, *, known_versions: Sequence[str] = ()) -> tuple[str, ...]:
         """Verify copies, retaining ownership facts from active or pending records."""
@@ -525,7 +611,7 @@ class PackageManager:
             _extract_zip(source, temp)
             _assert_no_symlinks(temp)
             root = _zip_package_root(temp)
-            manifest = load_manifest(root, require_domain=self.require_domain)
+            manifest = self.read_manifest(root)
             _validate_zip_wrapper(root, temp, manifest)
             self.validate_manifest(manifest)
         except Exception as error:

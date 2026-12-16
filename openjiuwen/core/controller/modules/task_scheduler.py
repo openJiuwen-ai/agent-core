@@ -367,10 +367,11 @@ class TaskScheduler:
             session: Session object
         """
         try:
-            await asyncio.wait_for(
-                self.execute_task(task_id, session),
-                timeout=self._config.task_timeout
-            )
+            if self._config.task_timeout is not None:
+                async with asyncio.timeout(self._config.task_timeout):
+                    await self.execute_task(task_id, session)
+            else:
+                await self.execute_task(task_id, session)
 
         except asyncio.TimeoutError:
             # Task exceeded configured task_timeout
