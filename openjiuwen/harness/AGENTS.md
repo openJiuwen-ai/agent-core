@@ -1,5 +1,5 @@
 ---
-description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/core 文件）的 AI 助手与工程师：本目录没有自己的 spec 体系，机制契约登记在 jiuwenswarm 仓的 S_01~S_21；本文件是"改哪些文件前必读哪份 spec"的跨仓回链索引
+description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/core 文件）的 AI 助手与工程师：本目录没有自己的 spec 体系，机制契约登记在 jiuwenswarm 仓的 S_01~S_31；本文件是"改哪些文件前必读哪份 spec"的跨仓回链索引
 ---
 
 # openjiuwen/harness — 跨仓契约回链索引
@@ -8,7 +8,7 @@ description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/cor
 
 - 本仓（agent-core）的仓库级规范由根 [AGENTS.md](../../AGENTS.md) 与 `.claude/rules/` 管（Card/Config 分离、测试、安全、日志等）；**本文件管的是跨仓机制契约**。
 - 同一机制常"本体在 openjiuwen、装配与宿主行为在 jiuwenswarm"：契约文档统一登记在 jiuwenswarm 仓
-  `../jiuwenswarm/jiuwenswarm/agents/harness/docs/specs/`（S_01~S_21，编号跨域连续）。
+  `../jiuwenswarm/jiuwenswarm/agents/harness/docs/specs/`（S_01~S_31，编号跨域连续）。
 - 那些 spec 的"关联模块（agent-core 仓）"行能从 swarm 侧找到这里的文件；**本表是反向入口**——core 侧维护者改下表文件前，先读对应 spec 的"不变量"与"范围 / 边界"两节。
 - 本表只做索引，不复制 spec 内容；契约语义一律以 spec 文本为准。
 
@@ -49,17 +49,17 @@ description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/cor
 
 | core 侧文件 | 受 spec 约束的要点 | spec |
 |---|---|---|
-| `openjiuwen/harness/deep_agent.py` | `create_subagent` 唯一汇聚点、`_find_subagent_spec`、`_bind_inherited_artifact_root`、释放三入口 | S_11 / S_12 |
+| `openjiuwen/harness/deep_agent.py` | `create_subagent` 唯一汇聚点（含末尾可选 `parent_session_id` 透传）、`_find_subagent_spec`、`_bind_inherited_artifact_root`、释放三入口 | S_11 / S_12 / S_31 |
 | `openjiuwen/harness/schema/config.py` | `SubAgentConfig` 声明契约 | S_11 |
-| `openjiuwen/harness/subagents/` | 七个预置工厂；`verification_agent` 为唯一 sticky（VERDICT 输出契约） | S_11 |
-| `openjiuwen/harness/tools/subagent/type_aliases.py` | `canonicalize_subagent_type` 类型归一化 | S_11 |
-| `openjiuwen/harness/tools/subagent/task_tool.py` | `_build_sub_session_id`（sticky 确定性 ID）、`_summarize_task_description`、卡片豁免、`_invoke_subagent`（被宿主 patch 的窄缝） | S_11 / S_14 |
-| `openjiuwen/harness/subagent_runtime/` | `SubagentControl` per-parent-session、状态机、容量与驱逐、超时体系（S_12 机制主体） | S_12 |
+| `openjiuwen/harness/subagents/` | 七个预置工厂；`verification_agent` 为唯一 sticky（VERDICT 输出契约）；`browser_agent.py` 外部资源归属归一化与私有 MCP 隔离 | S_11 / S_31 |
+| `openjiuwen/harness/tools/subagent/type_aliases.py` | `canonicalize_subagent_type` 类型归一化、`invoke_create_subagent` 兼容向后透传 `parent_session_id` | S_11 / S_31 |
+| `openjiuwen/harness/tools/subagent/task_tool.py` | `_build_sub_session_id`（sticky 确定性 ID）、`_summarize_task_description`、卡片豁免、`_invoke_subagent`（被宿主 patch 的窄缝）及 `parent_session_id` 透传 | S_11 / S_14 / S_31 |
+| `openjiuwen/harness/subagent_runtime/` | `SubagentControl` per-parent-session、状态机、容量与驱逐、超时体系（S_12 机制主体）；`session_manager.py` 透传 `parent_session_id` | S_11 / S_12 / S_31 |
 | `openjiuwen/harness/tools/subagent/_control_registry.py` | 属性挂载协议（compat 类替换的挂载目标） | S_12 |
 | `openjiuwen/harness/tools/subagent/subagent_tools.py` | runtime 六工具 | S_12 / S_14 |
 | `openjiuwen/harness/rails/subagent/subagent_rail.py` | `SubagentRail` 三模式互斥（priority=95）、`_REFRESHABLE_TOOL_NAMES`、`uninit` | S_14 |
 | `openjiuwen/harness/tools/subagent/session_tools.py` | `SessionsSpawnTool` / `SessionsCancelTool` / `SessionToolkit` | S_14 |
-| `openjiuwen/harness/task_loop/session_spawn_executor.py` | `SessionSpawnExecutor`（async 分发通道） | S_14 |
+| `openjiuwen/harness/task_loop/session_spawn_executor.py` | `SessionSpawnExecutor`（async 分发通道及 `parent_session_id` 透传） | S_11 / S_14 / S_31 |
 | `openjiuwen/harness/tools/subagent/thinking_hook.py` | 进程级 hook 注册表 | S_14 |
 | `openjiuwen/harness/security/skill_authorization/subagent_approval_registry.py` | `SubagentApprovalRegistry` 单例 / Future 审批 / 容量五重约束（S_13 N6） | S_13 |
 | `openjiuwen/harness/security/skill_authorization/` | Grant store / generation / `is_skill_authorization_enabled` | S_13 |
@@ -90,6 +90,14 @@ description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/cor
 | `openjiuwen/core/sys_operation/shell_process_registry.py` | `set_shell_session_id` / `kill_shell_processes_for_session_tree` / `reset_shell_session_id`（pause 击杀进程树） | S_21 |
 | `openjiuwen/core/session/stream` 的 `OutputSchema` | 发射单一入口（S_07 亦引用） | S_07 / S_20 |
 
+### 会话级运行时资源与云浏览器扩展域（S_31）
+
+| core 侧文件 | 受 spec 约束的要点 | spec |
+|---|---|---|
+| `openjiuwen/core/foundation/runtime_resource/` | 纯标准库通用资源租约协议：`RuntimeResourceScope`、`RuntimeResourceLease`（脱敏 `__repr__`）、`SessionRuntimeResourceProvider`、`RuntimeResourceNoticeEmitter`、`SessionRuntimeResourceRegistry`（锁外异步） | S_31 |
+| `openjiuwen/harness/tools/browser_move/playwright_runtime/` | `BrowserInstanceConfig` 3 个通用外部资源字段、`derive_scoped_mcp_ids` 双隔离、`BrowserService` 租约闭环（`acquire` → 真页面校验 → `emit_notice` 确认 → `mark_ready` → `finally` 关本地 MCP 与 `finish_use`）、`_browser_tool_scope` 清理与 `BrowserStateContextProcessor` 重建上下文提示 | S_31 |
+| `openjiuwen/harness/tools/browser_move/clients/stdio_client.py` | `call_tool_with_meta` 保留原始 `isError`；仅云端私有配置启用 `retry_policy="read_only_once"`（写工具与非 `list` `browser_tabs` 绝不静默重发；本地客户端零改动） | S_31 |
+
 注：表中 `openjiuwen/core/...` 条目在本目录之外，因契约登记在同一批 spec 内，一并列出。
 
 ## 无 spec 覆盖登记（本目录）
@@ -106,5 +114,5 @@ description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/cor
 ## 相关入口
 
 - swarm 侧主索引与七子树地图：`../jiuwenswarm/jiuwenswarm/agents/harness/AGENTS.md`
-- specs 全目录：`../jiuwenswarm/jiuwenswarm/agents/harness/docs/specs/`（S_01~S_21）
+- specs 全目录：`../jiuwenswarm/jiuwenswarm/agents/harness/docs/specs/`（S_01~S_31）
 - 本仓仓库级规范：[../../AGENTS.md](../../AGENTS.md) 与 `.claude/rules/`

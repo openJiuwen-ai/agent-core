@@ -37,6 +37,14 @@ def get_registered_client(server_id: str) -> Any:
     return _client_registry.get(server_id)
 
 
+def unregister_registered_client(server_id: str) -> Any:
+    """Remove and return any cached MCP client for *server_id*."""
+    normalized = str(server_id or "").strip()
+    if not normalized:
+        return None
+    return _client_registry.pop(normalized, None)
+
+
 def _env_first(*names: str, default: str = "") -> str:
     for name in names:
         value = (os.getenv(name) or "").strip()

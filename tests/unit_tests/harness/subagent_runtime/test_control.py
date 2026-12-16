@@ -50,8 +50,14 @@ class ControlParentAgent(MockParentAgent):
         subagent_type: str,
         subsession_id: str,
         browser_capabilities: list[str] | None = None,
+        parent_session_id: str | None = None,
     ) -> MockAgent:
-        super().create_subagent(subagent_type, subsession_id, browser_capabilities)
+        super().create_subagent(
+            subagent_type,
+            subsession_id,
+            browser_capabilities,
+            parent_session_id=parent_session_id,
+        )
         return MockAgent(
             output=self.mock_agent.output,
             delay_s=self.mock_agent.delay_s,
