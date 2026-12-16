@@ -11830,6 +11830,13 @@ def _agent_merged_description_moves(
         group_moves = {**(reliable_moves or {}), **group}
         if existing_origin is not None:
             group_moves[existing_origin] = target
+        # A description created and then moved within this round has no
+        # older body to preserve. Keep its relocation for resolving links.
+        trusted = {
+            original: member_target
+            for original, member_target in group.items()
+            if _baseline_page_exists(baseline_root, original)
+        }
         if not all(
             _agent_description_move_keeps_original(
                 baseline_root=baseline_root, context_root=context_root,
@@ -11837,11 +11844,11 @@ def _agent_merged_description_moves(
                 original=original, target=member_target, moves=group_moves,
                 alias_targets=alias_targets, deleted_source_ids=deleted_source_ids,
             )
-            for original, member_target in sorted(group.items())
+            for original, member_target in sorted(trusted.items())
         ):
             if failed_members is not None:
-                # The group failed as a unit, so every member of it is attributable.
-                for original, member_target in group.items():
+                # The group failed as a unit. Report a trusted member for rollback.
+                for original, member_target in trusted.items():
                     failed_members[original] = (original, member_target)
             continue
         if existing_origin is not None:
@@ -13519,6 +13526,16 @@ def _validate_agent_candidate(
             verified_move(original, target, description=_is_program_description(original))
             verified_originals.add(original)
 
+    if require_description and failed_merge_members:
+        # An identity match for ordinary pages, or a new page reusing an old
+        # address, cannot authorize the loss of a merged description.
+        original = min(failed_merge_members)
+        _, target = failed_merge_members[original]
+        raise _attributable_integrity_error(
+            "agent removed a description.md", reason="description_missing",
+            original=original, target=target, path=candidate_baseline_by_original.get(original, original),
+        )
+
     for original in unusable_moves:
         if original in merged_description_moves:
             # The shared target already proved to hold this original's own
@@ -13569,14 +13586,6 @@ def _validate_agent_candidate(
                         if original_relative not in verified_originals:
                             verified_move(original_relative, proven_moves[original_relative], description=True)
                     else:
-                        failed_member = failed_merge_members.get(original_relative)
-                        if failed_member is not None:
-                            # The shared target lost this member's own content;
-                            # the whole merge group is one attributable failure.
-                            raise _attributable_integrity_error(
-                                "agent removed a description.md", reason="description_missing",
-                                original=failed_member[0], target=failed_member[1], path=relative,
-                            )
                         missing_target = _agent_move_missing_target(
                             relocations, baseline_original_by_candidate, original_relative,
                         )

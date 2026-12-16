@@ -2791,11 +2791,17 @@ def test_agent_merged_description_must_keep_every_original_description(tmp_path:
 
 
 def test_agent_merged_description_that_drops_one_original_is_rejected(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, identities, alpha_link, _beta_link, relocations = (
+    candidate, final_context_root, source_root, baseline, identities, alpha_link, beta_link, relocations = (
         _merged_description_candidate(tmp_path)
     )
+    # Ordinary page identities and source links do not prove that both
+    # directory descriptions survived the merge.
+    for original, target in relocations.items():
+        if not original.endswith("/description.md"):
+            (candidate / target).write_bytes((final_context_root / original).read_bytes())
     (candidate / "主题丙" / "description.md").write_text(
-        f"# 主题丙\n\n甲目录说明正文。\n\n- [页一](页一.md)\n\n{alpha_link}\n",
+        f"# 主题丙\n\n甲目录说明正文。\n\n- [页一](页一.md)\n\n{alpha_link}\n"
+        f"\n- [页二](页二.md)\n\n{beta_link}\n",
         encoding="utf-8",
     )
 
