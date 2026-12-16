@@ -991,3 +991,78 @@ class TestSimpleMemoryIndexCorruptTrackingIndex:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "index_kind"), [
+    ("add", "global"), ("add", "old_type"), ("add", "new_type"),
+    ("update", "global"), ("update", "old_type"), ("update", "new_type"),
+    ("delete", "global"), ("delete", "old_type"),
+])
+async def test_corrupt_tracking_preflight_preserves_all_legacy_data(
+    kv: InMemoryKVStore,
+    vec: _MemVectorStore,
+    emb: FakeEmbedding,
+    operation: str,
+    index_kind: str,
+) -> None:
+    """Reject the whole batch before mutation; repair then retry remains possible."""
+    import copy
+
+    await _write_via_old_framework(kv, vec, emb)
+    idx = SimpleMemoryIndex(kv, vec, emb)
+    key = idx._kv_ids_key(_UID, _SID, {
+        "global": None, "old_type": _MEM_TYPE, "new_type": "replacement",
+    }[index_kind])
+    if operation == "add" and index_kind == "old_type":
+        target_type = _MEM_TYPE
+    else:
+        target_type = "replacement"
+    original = await kv.get(key)
+    await kv.set(key, b"\xffbroken-index")
+    before_kv = await kv.get_by_prefix("UMD/")
+    before_vectors = copy.deepcopy(vec._docs)
+    doc = MemoryDoc(id=_OLD_RECORDS[0][0], text="updated", type=target_type)
+    if operation == "add":
+        action = idx.add_memories(_UID, _SID, [doc])
+    elif operation == "update":
+        action = idx.update_memories(_UID, _SID, [doc])
+    else:
+        action = idx.delete_memories(_UID, _SID, [doc.id])
+    with pytest.raises(BaseError):
+        await action
+    assert await kv.get_by_prefix("UMD/") == before_kv
+    assert vec._docs == before_vectors
+    assert (await idx.get_by_id(_UID, _SID, doc.id)).text == _OLD_RECORDS[0][1]
+    if original is None:
+        await kv.delete(key)
+    else:
+        await kv.set(key, original)
+    if operation == "delete":
+        await idx.delete_memories(_UID, _SID, [doc.id])
+        assert await idx.get_by_id(_UID, _SID, doc.id) is None
+    else:
+        await getattr(idx, operation + "_memories")(_UID, _SID, [doc])
+        assert (await idx.get_by_id(_UID, _SID, doc.id)).text == "updated"
+
+
+@pytest.mark.asyncio
+async def test_missing_id_delete_ignores_unrelated_corrupt_type_and_deletes_healthy_batch(
+    kv: InMemoryKVStore,
+    vec: _MemVectorStore,
+    emb: FakeEmbedding,
+) -> None:
+    """Missing IDs need global cleanup, whereas corrupt records need type recovery."""
+    await _write_via_old_framework(kv, vec, emb)
+    idx = SimpleMemoryIndex(kv, vec, emb)
+    unrelated_key = idx._kv_ids_key(_UID, _SID, "unrelated")
+    await kv.set(unrelated_key, b"\xffunrelated")
+    missing = _make_id(999)
+    await idx.delete_memories(_UID, _SID, [missing, _OLD_RECORDS[0][0]])
+    assert await kv.get(unrelated_key) == b"\xffunrelated"
+    assert await idx.get_by_id(_UID, _SID, _OLD_RECORDS[0][0]) is None
+    assert await idx.get_by_id(_UID, _SID, _OLD_RECORDS[1][0]) is not None
+    collection = idx._get_collection_name(_UID, _SID, _MEM_TYPE)
+    assert _OLD_RECORDS[0][0] not in [doc["id"] for doc in vec._docs[collection]]
+    await idx.delete_memories(_UID, _SID, [missing])
+    assert await kv.get(unrelated_key) == b"\xffunrelated"

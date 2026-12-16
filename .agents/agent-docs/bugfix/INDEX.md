@@ -15,11 +15,13 @@ generated: true
 | 模块 |
 |---|
 | [agent-teams](#module-agent-teams) |
+| [agent-evolving](#module-agent-evolving) |
 | [agent_teams](#module-agent_teams) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
 | [agent_teams/tools](#module-agent_teams-tools) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
+| [context-engine](#module-context-engine) |
 | [core](#module-core) |
 | [core.extension](#module-core-extension) |
 | [core/common/security](#module-core-common-security) |
@@ -59,6 +61,7 @@ generated: true
 | [harness/tools/worktree](#module-harness-tools-worktree) |
 | [harness_providers](#module-harness_providers) |
 | [observability](#module-observability) |
+| [session](#module-session) |
 | [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
 | [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
@@ -71,6 +74,13 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
+<a id="module-agent-evolving"></a>
+
+## agent-evolving
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_2050_ppo-cancellation-ownership](agent-evolving/B_20261215_2050_ppo-cancellation-ownership.md) | B | PPO 取消与产物及样本归属一致性 | alan_cheng | 无独立 D：修正既有取消和固定样本批次的实现，保留 Run 枚举与序列化格式。 |
 
 <a id="module-agent_teams"></a>
 
@@ -145,6 +155,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261102_1120_avatar-child-session-trace-root](agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
+
+<a id="module-context-engine"></a>
+
+## context-engine
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_2030_interrupted-round-offload](context-engine/B_20261215_2030_interrupted-round-offload.md) | B | 中断历史缺少最终回复时的旧轮卸载 | alan_cheng | 无独立 D：修复 keep_last_round 既有约束，无新增公开契约。 |
 
 <a id="module-core"></a>
 
@@ -490,6 +508,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261212_1248_optional-otlp-exporter](observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
+
+<a id="module-session"></a>
+
+## session
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_2040_active-step-state-commit](session/B_20261215_2040_active-step-state-commit.md) | B | 活跃步骤期间目标用量的持久化 | alan_cheng | 无独立 D：恢复 Session.commit 的既有状态持久化承诺，复用现有 step 格式，无新增公开 API。 |
 
 <a id="module-symphony"></a>
 

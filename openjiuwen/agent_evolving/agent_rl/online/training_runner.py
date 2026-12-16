@@ -412,6 +412,9 @@ class LoRAActivator(Protocol):
         ...
 
 
+STOP_WAIT_SECONDS = 30.0
+
+
 class TrainingRunner:
     """Own sample claim, PPO, activation, cancellation, and crash recovery."""
 
@@ -472,6 +475,7 @@ class TrainingRunner:
         self._tmp_root = str(tmp_root or "").strip()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_requests: set[str] = set()
+        self._stop_tasks: dict[str, asyncio.Task] = {}
         self._lock = asyncio.Lock()
 
     async def start(self) -> TrainingRunStartResult:
@@ -540,9 +544,27 @@ class TrainingRunner:
                 ) from error
 
     async def stop(self, training_run_id: str) -> TrainingRunRecord:
-        """Cancel an active Run and wait until its sample disposition is durable."""
+        """Request cancellation within STOP_WAIT_SECONDS.
 
-        async with self._lock:
+        A returned active Run still owns its samples and resources until the
+        worker exits; wait() observes the eventual durable disposition.
+        """
+
+        # Publish intent before yielding for the lock so queued work cannot start.
+        self._stop_requests.add(training_run_id)
+        deadline = asyncio.get_running_loop().time() + STOP_WAIT_SECONDS
+        try:
+            await asyncio.wait_for(self._lock.acquire(), timeout=STOP_WAIT_SECONDS)
+        except asyncio.TimeoutError as exc:
+            current = await self.get(training_run_id)
+            if current is None:
+                raise build_error(
+                    StatusCode.AGENT_RL_TRAINING_RUN_NOT_FOUND,
+                    training_run_id=training_run_id,
+                    cause=exc,
+                ) from exc
+            return current
+        try:
             run = await self.get(training_run_id)
             if run is None:
                 raise build_error(
@@ -550,20 +572,37 @@ class TrainingRunner:
                     training_run_id=training_run_id,
                 )
             if run.status not in {RunStatus.PENDING, RunStatus.RUNNING}:
+                self._stop_requests.discard(training_run_id)
                 return run
-            self._stop_requests.add(training_run_id)
             task = self._tasks.get(training_run_id)
             if task is not None and not task.done():
                 cancel = getattr(self._ppo, "cancel", None)
                 worker_settled = False
                 if callable(cancel):
-                    worker_settled = await cancel(training_run_id) is True
+                    cancelling = self._stop_tasks.get(training_run_id)
+                    if cancelling is None:
+                        cancelling = asyncio.create_task(cancel(training_run_id))
+                        self._stop_tasks[training_run_id] = cancelling
+                        cancelling.add_done_callback(
+                            lambda done: self._stop_tasks.pop(training_run_id, None)
+                            if done.cancelled() else self._observe_stop(training_run_id, done)
+                        )
+                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                    done, _ = await asyncio.wait({cancelling}, timeout=remaining)
+                    if not done:
+                        return await self.get(training_run_id)
+                    result = cancelling.result()
+                    if result is False and not task.done():
+                        return await self.get(training_run_id)
+                    worker_settled = result is True
                 if not worker_settled and not task.done():
                     task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                done, _ = await asyncio.wait({task}, timeout=remaining)
+                if not done:
+                    return await self.get(training_run_id)
+                if not task.cancelled():
+                    task.result()
             current = await self.get(training_run_id)
             if current is None:
                 raise build_error(
@@ -575,6 +614,13 @@ class TrainingRunner:
             if current.stage in {RunStage.QUEUED, RunStage.TRAINING}:
                 await self._run_store.restore_samples(current.sample_ids)
             return await self._finish(current, RunStatus.CANCELED)
+        finally:
+            self._lock.release()
+
+    def _observe_stop(self, training_run_id: str, task: asyncio.Task) -> None:
+        """Observe background stop exceptions even after the request timed out."""
+        self._stop_tasks.pop(training_run_id, None)
+        task.exception()
 
     async def recover(self) -> TrainingRunRecord | None:
         """Apply the fixed restart rule to the persisted active Run."""
@@ -602,6 +648,10 @@ class TrainingRunner:
         running = replace(run, status=RunStatus.RUNNING, stage=RunStage.TRAINING, started_at=_now())
         await self._run_store.save(running)
         sample_ids = list(running.sample_ids)
+        if running.training_run_id in self._stop_requests:
+            await self._run_store.restore_samples(tuple(sample_ids))
+            await self._finish(running, RunStatus.CANCELED)
+            return
         try:
             artifact = await self._ppo.train(
                 training_run_id=running.training_run_id,
@@ -629,6 +679,8 @@ class TrainingRunner:
                 await self._finish(running, RunStatus.FAILED, failure_reason=str(exc))
             return
 
+        if asyncio.current_task().cancelling():
+            self._stop_requests.add(running.training_run_id)
         activating = replace(
             running,
             stage=RunStage.ACTIVATING,
