@@ -211,15 +211,13 @@ class MessageOffloader(ContextProcessor):
         )
         if self.config.keep_last_round:
             last_ai_msg_index = ContextUtils.find_last_ai_message_without_tool_call(messages)
-            if last_ai_msg_index is None:
-                # A new user message closes older interrupted tool rounds even
-                # when none of them produced a final assistant response.
-                user_index = next((
-                    index for index in range(len(messages) - 1, -1, -1)
-                    if messages[index].role == "user"
-                ), 0)
-                return min(user_index, keep_index)
-            return min(last_ai_msg_index, keep_index)
+            user_index = next((
+                index for index in range(len(messages) - 1, -1, -1)
+                if messages[index].role == "user"
+            ), 0)
+            # Either a final reply or a newer user input closes older tool work.
+            closed_round_index = max(last_ai_msg_index or 0, user_index)
+            return min(closed_round_index, keep_index)
         return keep_index
 
     def _has_offload_candidate(self, messages: List[BaseMessage], context: ModelContext) -> bool:
