@@ -1,13 +1,14 @@
 # -*- coding: UTF-8 -*-
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import ValidationError
 from openjiuwen.core.common.logging import logger
-from openjiuwen.core.foundation.tool import Tool, ToolCard
+from openjiuwen.core.foundation.tool import McpServerConfig, McpToolCard, Tool, ToolCard
 from openjiuwen.core.multi_agent import TeamCard
 from openjiuwen.core.runner.resources_manager.base import GLOBAL
 from openjiuwen.core.runner.resources_manager.resource_manager import ResourceMgr
+from openjiuwen.core.runner.resources_manager.tool_manager import ToolMgr
 from openjiuwen.core.single_agent import AgentCard
 from openjiuwen.core.workflow import WorkflowCard
 from openjiuwen.core.sys_operation import SysOperationCard, SysOperation
@@ -555,3 +556,59 @@ class TestResourceMgrAgentGroupRemove:
 
         removed_group = await resource_mgr.get_agent_team(team_id=group_card.id)
         assert removed_group is None
+
+
+class TestResourceMgrMcpToolRefresh:
+    @pytest.fixture
+    def resource_mgr(self):
+        return ResourceMgr()
+
+    @pytest.mark.asyncio
+    async def test_get_mcp_tool_infos_follows_server_tool_refresh(self, resource_mgr):
+        """Cards cached by ResourceMgr must follow the server-side tool refresh.
+
+        ``get_mcp_tool_infos`` reads ``_id_to_card``, which used to be filled
+        only by ``add_mcp_server``. After the server dropped ``beta`` and
+        changed ``alpha``'s schema, callers kept seeing the stale ``beta`` card
+        and ``alpha``'s old parameters, while the newly added ``gamma`` never
+        showed up.
+        """
+        server_id = "refresh-srv"
+        server_name = "demo"
+
+        def _card(name: str, schema: dict) -> McpToolCard:
+            return McpToolCard(
+                id=f"{server_id}.{server_name}.{name}",
+                name=name,
+                description=f"{name} tool",
+                input_params=schema,
+                server_name=server_name,
+                server_id=server_id,
+            )
+
+        old_schema = {"type": "object", "properties": {}}
+        new_schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+        cfg = McpServerConfig(server_id=server_id, server_name=server_name, server_path="",
+                              client_type="stdio", params={"command": "python", "args": []})
+
+        fake_client = MagicMock()
+        fake_client.connect = AsyncMock(return_value=True)
+        fake_client.list_tools = AsyncMock(return_value=[_card("alpha", old_schema), _card("beta", old_schema)])
+        fake_client.disconnect = AsyncMock(return_value=True)
+
+        with patch.object(ToolMgr, "_create_client", staticmethod(lambda c: fake_client)):
+            add_result = await resource_mgr.add_mcp_server(cfg, expiry_time=1)
+            assert add_result.is_ok()
+
+            fake_client.list_tools.return_value = [_card("alpha", new_schema), _card("gamma", new_schema)]
+            # Force the next lookup past the expiry window without sleeping.
+            resource_mgr._resource_registry.tool()._mcp_server_resources[server_id].last_update_time = 0
+
+            infos = await resource_mgr.get_mcp_tool_infos(server_id=server_id)
+
+        assert [info.name for info in infos] == ["alpha", "gamma"]
+        assert infos[0].parameters == new_schema
+        # The dropped tool must disappear from both the card cache and the tag table.
+        assert not resource_mgr._id_to_card.get(f"{server_id}.{server_name}.beta")
+        assert not resource_mgr._tag_mgr.has_resource(f"{server_id}.{server_name}.beta")
+        assert resource_mgr._tag_mgr.has_resource(f"{server_id}.{server_name}.gamma")
