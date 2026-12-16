@@ -11,10 +11,6 @@ import pytest
 
 import openjiuwen.harness.personal_context.context_pipeline as context_pipeline
 from openjiuwen.core.common.exception.errors import BaseError, ExecutionError
-from openjiuwen.harness.personal_context._organization import (
-    organization_diagnostic,
-    organization_diagnostic_detail,
-)
 from openjiuwen.harness.personal_context.config import PersonalContextConfig
 from openjiuwen.harness.personal_context.context_pipeline import (
     ContextPipelineService,
@@ -1854,64 +1850,6 @@ async def test_filesystem_production_prompt_bounds_deleted_ids_documents_and_tit
     assert json.loads(deleted_path.read_text(encoding="utf-8")) == deleted_ids
 
 
-@pytest.mark.asyncio
-async def test_filesystem_agent_prompt_lists_an_over_limit_directory_this_run_touches(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    queue: asyncio.Queue[object] = asyncio.Queue()
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=queue)
-    context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    source_id = _write_atomic_source(source_root, locator="notes/last", title="末项")
-    for index in range(12):
-        legacy = context_root / f"历史目录{index:02d}"
-        legacy.mkdir(parents=True)
-        for page in range(21):
-            body = f"# 页{page:02d}\n\n正文 {page}\n"
-            if index == 11 and page == 0:
-                body = f"<!-- personal-context-managed-source: {source_id} -->\n{body}"
-            (legacy / f"页{page:02d}.md").write_text(body, encoding="utf-8")
-    sandbox = tmp_path / "workspace" / "sandboxes" / "local" / "run-over-limit-touched"
-    (sandbox / "inputs").mkdir(parents=True)
-    (sandbox / "inputs" / "briefing.md").write_text("bounded briefing", encoding="utf-8")
-    prompts: list[str] = []
-
-    async def agent_capture(*, messages: list[object], **kwargs: object) -> str:
-        del kwargs
-        prompts.append(str(getattr(messages[0], "content", "")))
-        raise build_error(StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID, error_msg="stop after prompt capture")
-
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent_capture)
-
-    with pytest.raises(Exception) as raised:
-        await service._filesystem_with_fallback(
-            run_id="run-over-limit-touched",
-            processed={
-                "documents": [
-                    {"logical_id": "notes/last", "revision_id": "rev-1", "title": "末项", "markdown": "正文\n"},
-                ],
-                "blocks": [],
-                "deleted_ids": [],
-                "actual_profile": "agent",
-            },
-            sandbox=sandbox,
-            batch=FetchBatch(batch_id="finish-run", items=[]),
-            source_ids_by_logical_id={"notes/last": source_id},
-        )
-
-    assert getattr(raised.value, "status", None) == StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID
-    assert len(prompts) == 1
-    prompt = prompts[0]
-    assert "历史目录11 (pages 21/20, subdirectories 0/20)" in prompt
-    assert "2 more over-limit directories are not listed here" in prompt
-    assert prompt.index("历史目录11") < prompt.index("历史目录00")
-    assert "attempt to reduce its count by regrouping related pages" in prompt
-    assert "Never delete, empty or truncate a page to lower a count" in prompt
-    assert "leave the directory unchanged" in prompt
-
-
 def test_large_run_preview_and_initial_prompt_are_bounded_while_disk_documents_stay_complete(
     tmp_path: Path,
 ) -> None:
@@ -2505,1371 +2443,6 @@ def test_agent_candidate_allows_complete_normal_directory_move_but_partition_gat
             alias_targets={},
             repairable=True,
         )
-
-
-def _recorded_move_candidate(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, dict[str, tuple[int, str]], dict[str, str]]:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": "# 主题甲\n\n- [移动页](移动页.md)\n",
-            "主题甲/移动页.md": "# 移动页\n\n原始正文。\n",
-            "主题乙/description.md": "# 主题乙\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    sandbox = tmp_path / "sandbox-recorded-move"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    return sandbox / "context", final_context_root, source_root, baseline, baseline_paths_by_identity
-
-
-def _validate_recorded_move(
-    candidate: Path,
-    final_context_root: Path,
-    source_root: Path,
-    baseline: dict[str, tuple[int, str]],
-    baseline_paths_by_identity: dict[str, str],
-    relocations: dict[str, str] | None,
-    *,
-    deleted_source_ids: set[str] | None = None,
-) -> None:
-    _validate_agent_candidate(
-        candidate,
-        baseline=baseline,
-        changed_paths=context_pipeline._changed_context_paths(candidate, baseline),
-        baseline_root=final_context_root,
-        final_context_root=final_context_root,
-        source_root=source_root,
-        deleted_source_ids=deleted_source_ids,
-        baseline_managed_pages_by_source={},
-        baseline_path_by_identity=baseline_paths_by_identity,
-        require_description=True,
-        require_single_h1=True,
-        relocations=relocations,
-    )
-
-
-def test_agent_recorded_move_authorizes_rewritten_page_without_stable_identity(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, baseline_paths_by_identity = _recorded_move_candidate(tmp_path)
-    moved = candidate / "主题乙" / "移动页.md"
-    (candidate / "主题甲" / "移动页.md").replace(moved)
-    moved.write_text("# 移动页\n\n改写后的正文。\n", encoding="utf-8")
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n", encoding="utf-8")
-    (candidate / "主题乙" / "description.md").write_text("# 主题乙\n\n- [移动页](移动页.md)\n", encoding="utf-8")
-
-    with pytest.raises(BaseError, match="not exclusively linked to deleted sources"):
-        _validate_recorded_move(
-            candidate, final_context_root, source_root, baseline, baseline_paths_by_identity, None,
-        )
-    _validate_recorded_move(
-        candidate, final_context_root, source_root, baseline, baseline_paths_by_identity,
-        {"主题甲/移动页.md": "主题乙/移动页.md"},
-    )
-
-
-def test_agent_forged_move_record_does_not_authorize_deleted_page(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, baseline_paths_by_identity = _recorded_move_candidate(tmp_path)
-    (candidate / "主题甲" / "移动页.md").unlink()
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n", encoding="utf-8")
-
-    with pytest.raises(BaseError, match="not exclusively linked to deleted sources"):
-        _validate_recorded_move(
-            candidate, final_context_root, source_root, baseline, baseline_paths_by_identity,
-            {"主题甲/移动页.md": "主题乙/移动页.md"},
-        )
-
-
-def test_agent_conflicting_move_records_authorize_neither_page(tmp_path: Path) -> None:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": "# 主题甲\n\n- [页一](页一.md)\n- [页二](页二.md)\n",
-            "主题甲/页一.md": "# 页一\n\n原始正文一。\n",
-            "主题甲/页二.md": "# 页二\n\n原始正文二。\n",
-            "主题乙/description.md": "# 主题乙\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    sandbox = tmp_path / "sandbox-conflicting-move"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "主题甲" / "页一.md").unlink()
-    (candidate / "主题甲" / "页二.md").unlink()
-    (candidate / "主题乙" / "合并页.md").write_text("# 合并页\n\n合并后的正文。\n", encoding="utf-8")
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n", encoding="utf-8")
-    (candidate / "主题乙" / "description.md").write_text("# 主题乙\n\n- [合并页](合并页.md)\n", encoding="utf-8")
-
-    with pytest.raises(BaseError, match="not exclusively linked to deleted sources"):
-        _validate_recorded_move(
-            candidate, final_context_root, source_root, baseline, baseline_paths_by_identity,
-            {"主题甲/页一.md": "主题乙/合并页.md", "主题甲/页二.md": "主题乙/合并页.md"},
-        )
-
-
-def _sourced_move_candidate(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], str, str]:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/one.md", title="来源一")
-    second = _write_atomic_source(source_root, locator="file:///sources/two.md", title="来源二")
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": "# 主题甲\n\n- [移动页](移动页.md)\n",
-            "主题甲/移动页.md": (
-                "# 移动页\n\n原始正文。\n\n"
-                + _source_link(
-                    page_relative="主题甲/移动页.md",
-                    final_context_root=final_context_root,
-                    source_root=source_root,
-                    source_id=first,
-                    label="来源一",
-                )
-                + "\n"
-            ),
-            "主题乙/description.md": "# 主题乙\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    sandbox = tmp_path / "sandbox-sourced-move"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "主题甲" / "移动页.md").replace(candidate / "主题乙" / "移动页.md")
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n", encoding="utf-8")
-    (candidate / "主题乙" / "description.md").write_text(
-        "# 主题乙\n\n- [移动页](移动页.md)\n", encoding="utf-8",
-    )
-    return candidate, final_context_root, source_root, baseline, baseline_paths_by_identity, first, second
-
-
-def _moved_page_text(final_context_root: Path, source_root: Path, source_ids: list[str]) -> str:
-    links = "".join(
-        _source_link(
-            page_relative="主题乙/移动页.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=source_id,
-            label=f"来源{index}",
-        )
-        + "\n"
-        for index, source_id in enumerate(source_ids, start=1)
-    )
-    return f"# 移动页\n\n改写后的正文。\n\n{links}"
-
-
-def test_agent_recorded_move_accepts_an_original_source_that_was_deleted(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, identities, first, second = _sourced_move_candidate(
-        tmp_path
-    )
-    (candidate / "主题乙" / "移动页.md").write_text(
-        _moved_page_text(final_context_root, source_root, [second]), encoding="utf-8",
-    )
-
-    _validate_recorded_move(
-        candidate, final_context_root, source_root, baseline, identities,
-        {"主题甲/移动页.md": "主题乙/移动页.md"},
-        deleted_source_ids={first},
-    )
-
-
-def _merged_description_candidate(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], str, str, dict[str, str]]:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/alpha.md", title="甲来源")
-    second = _write_atomic_source(source_root, locator="file:///sources/beta.md", title="乙来源")
-    alpha_link = _source_link(
-        page_relative="主题甲/description.md",
-        final_context_root=final_context_root,
-        source_root=source_root,
-        source_id=first,
-        label="甲来源",
-    )
-    beta_link = _source_link(
-        page_relative="主题乙/description.md",
-        final_context_root=final_context_root,
-        source_root=source_root,
-        source_id=second,
-        label="乙来源",
-    )
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": (
-                "# 主题甲\n\n甲目录说明正文。\n\n- [页一](页一.md)\n"
-                f"- [主题乙](../主题乙/description.md)\n\n{alpha_link}\n"
-            ),
-            "主题甲/页一.md": f"# 页一\n\n甲页原始正文。\n\n{alpha_link}\n",
-            "主题乙/description.md": f"# 主题乙\n\n乙目录说明正文。\n\n- [页二](页二.md)\n\n{beta_link}\n",
-            "主题乙/页二.md": f"# 页二\n\n乙页原始正文。\n\n{beta_link}\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    sandbox = tmp_path / "sandbox-merged-description"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "主题丙").mkdir()
-    (candidate / "主题丙" / "页一.md").write_text(f"# 页一\n\n甲页修订正文。\n\n{alpha_link}\n", encoding="utf-8")
-    (candidate / "主题丙" / "页二.md").write_text(f"# 页二\n\n乙页修订正文。\n\n{beta_link}\n", encoding="utf-8")
-    for relative in ("主题甲/description.md", "主题甲/页一.md", "主题乙/description.md", "主题乙/页二.md"):
-        (candidate / relative).unlink()
-    (candidate / "主题甲").rmdir()
-    (candidate / "主题乙").rmdir()
-    (candidate / "description.md").write_text(
-        "# Context\n\n- [主题丙](主题丙/description.md)\n", encoding="utf-8",
-    )
-    relocations = {
-        "主题甲/页一.md": "主题丙/页一.md",
-        "主题乙/页二.md": "主题丙/页二.md",
-        "主题甲/description.md": "主题丙/description.md",
-        "主题乙/description.md": "主题丙/description.md",
-    }
-    return (
-        candidate, final_context_root, source_root, baseline, baseline_paths_by_identity,
-        alpha_link, beta_link, relocations,
-    )
-
-
-@pytest.mark.parametrize("case", ["complete", "missing-body", "case-conflict", "wrong-fold"])
-def test_agent_merged_description_must_keep_every_original_description(tmp_path: Path, case: str) -> None:
-    candidate, final_context_root, source_root, baseline, identities, alpha_link, beta_link, relocations = (
-        _merged_description_candidate(tmp_path)
-    )
-    beta = "" if case == "missing-body" else "乙目录说明正文。\n\n"
-    alpha_label = "主题甲" if case == "wrong-fold" else "主题乙"
-    (candidate / "主题丙" / "description.md").write_text(
-        f"# 主题丙\n\n甲目录说明正文。\n\n- [页一](页一.md)\n- {alpha_label}\n\n{alpha_link}\n"
-        f"\n{beta}- [页二](页二.md)\n\n{beta_link}\n",
-        encoding="utf-8",
-    )
-    if case == "complete":
-        _validate_recorded_move(candidate, final_context_root, source_root, baseline, identities, relocations)
-        return
-    if case == "case-conflict":
-        relocations["主题乙/description.md"] = "主题丙/DESCRIPTION.md"
-    else:
-        # Identical ordinary pages must not prove a changed description survived.
-        for original, target in relocations.items():
-            if not original.endswith("/description.md"):
-                (candidate / target).write_bytes((final_context_root / original).read_bytes())
-
-    with pytest.raises(BaseError, match="removed a description.md") as raised:
-        _validate_recorded_move(candidate, final_context_root, source_root, baseline, identities, relocations)
-    assert raised.value.details["organization_diagnostic"]["reason"] == "description_missing"
-
-
-def test_agent_move_records_conflicting_only_by_letter_case_authorize_neither_page(tmp_path: Path) -> None:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": "# 主题甲\n\n- [页一](页一.md)\n- [页二](页二.md)\n",
-            "主题甲/页一.md": "# 页一\n\n原始正文一。\n",
-            "主题甲/页二.md": "# 页二\n\n原始正文二。\n",
-            "主题乙/description.md": "# 主题乙\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    sandbox = tmp_path / "sandbox-casefold-conflict"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "主题甲" / "页一.md").unlink()
-    (candidate / "主题甲" / "页二.md").unlink()
-    (candidate / "主题乙" / "页一.MD").write_text("# 页一\n\n合并后的正文二。\n", encoding="utf-8")
-    (candidate / "主题乙" / "页一.md").write_text("# 页一\n\n合并后的正文一。\n", encoding="utf-8")
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n", encoding="utf-8")
-    (candidate / "主题乙" / "description.md").write_text("# 主题乙\n\n- [页一](页一.md)\n", encoding="utf-8")
-    relocations = {"主题甲/页一.md": "主题乙/页一.md", "主题甲/页二.md": "主题乙/页一.MD"}
-
-    proven, unusable = context_pipeline._agent_move_evidence(candidate, relocations)
-    assert proven == {}
-    assert unusable == relocations
-    with pytest.raises(BaseError, match="not exclusively linked to deleted sources"):
-        _validate_recorded_move(
-            candidate, final_context_root, source_root, baseline, baseline_paths_by_identity, relocations,
-        )
-
-
-def _snapshot_baseline_root(tmp_path: Path, final_context_root: Path, name: str) -> Path:
-    """Copy Context into the real run baseline location, outside every sandbox."""
-
-    snapshot_root = tmp_path / "state" / f"context-baseline-{name}"
-    context_pipeline._copy_tree(final_context_root, snapshot_root)
-    return snapshot_root
-
-
-def _validate_snapshot_move(
-    candidate: Path,
-    final_context_root: Path,
-    source_root: Path,
-    baseline: dict[str, tuple[int, str]],
-    baseline_paths_by_identity: dict[str, str],
-    relocations: dict[str, str] | None,
-    baseline_root: Path,
-    *,
-    deleted_source_ids: set[str] | None = None,
-) -> None:
-    _validate_agent_candidate(
-        candidate,
-        baseline=baseline,
-        changed_paths=context_pipeline._changed_context_paths(candidate, baseline),
-        baseline_root=baseline_root,
-        final_context_root=final_context_root,
-        source_root=source_root,
-        deleted_source_ids=deleted_source_ids,
-        baseline_managed_pages_by_source={},
-        baseline_path_by_identity=baseline_paths_by_identity,
-        require_description=True,
-        require_single_h1=True,
-        relocations=relocations,
-    )
-
-
-def _snapshot_sourced_move_candidate(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], str, str]:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/one.md", title="来源一")
-    second = _write_atomic_source(source_root, locator="file:///sources/two.md", title="来源二")
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": "# 主题甲\n\n- [移动页](移动页.md)\n- [伙伴页](伙伴页.md)\n",
-            "主题甲/移动页.md": (
-                "# 移动页\n\n原始正文。\n\n"
-                + _source_link(
-                    page_relative="主题甲/移动页.md",
-                    final_context_root=final_context_root,
-                    source_root=source_root,
-                    source_id=first,
-                    label="来源一",
-                )
-                + "\n\n- [伙伴页](伙伴页.md)\n"
-            ),
-            "主题甲/伙伴页.md": (
-                "# 伙伴页\n\n伙伴正文。\n\n"
-                + _source_link(
-                    page_relative="主题甲/伙伴页.md",
-                    final_context_root=final_context_root,
-                    source_root=source_root,
-                    source_id=second,
-                    label="来源二",
-                )
-                + "\n"
-            ),
-            "主题乙/description.md": "# 主题乙\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    baseline_root = _snapshot_baseline_root(tmp_path, final_context_root, "snapshot-move")
-    sandbox = tmp_path / "sandbox-snapshot-move"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "主题甲" / "移动页.md").replace(candidate / "主题乙" / "移动页.md")
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n\n- [伙伴页](伙伴页.md)\n", encoding="utf-8")
-    (candidate / "主题乙" / "description.md").write_text("# 主题乙\n\n- [移动页](移动页.md)\n", encoding="utf-8")
-    return (
-        candidate, final_context_root, source_root, baseline_root, baseline, baseline_paths_by_identity, first, second,
-    )
-
-
-def test_agent_move_reads_original_sources_through_the_trusted_state_snapshot(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, first, _second,
-    ) = _snapshot_sourced_move_candidate(tmp_path)
-    moved_link = _source_link(
-        page_relative="主题乙/移动页.md",
-        final_context_root=final_context_root,
-        source_root=source_root,
-        source_id=first,
-        label="来源一",
-    )
-    (candidate / "主题乙" / "移动页.md").write_text(
-        f"# 移动页\n\n改写后的正文。\n\n{moved_link}\n\n- [伙伴页](../主题甲/伙伴页.md)\n",
-        encoding="utf-8",
-    )
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities,
-        {"主题甲/移动页.md": "主题乙/移动页.md"}, baseline_root,
-    )
-
-
-def test_agent_move_from_the_trusted_state_snapshot_rejects_a_lost_source(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, _first, _second,
-    ) = _snapshot_sourced_move_candidate(tmp_path)
-    (candidate / "主题乙" / "移动页.md").write_text(
-        "# 移动页\n\n改写后的正文。\n\n- [伙伴页](../主题甲/伙伴页.md)\n", encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="lost the sources") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities,
-            {"主题甲/移动页.md": "主题乙/移动页.md"}, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("move_sources_lost", "主题甲/移动页.md")
-
-
-def _reused_original_path_page(
-    final_context_root: Path, source_root: Path, source_id: str,
-) -> str:
-    return (
-        "# 新页\n\n新页正文。\n\n"
-        + _source_link(
-            page_relative="主题甲/移动页.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=source_id,
-            label="来源二",
-        )
-        + "\n"
-    )
-
-
-def test_agent_recorded_move_is_verified_when_a_new_page_reuses_the_original_path(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, identities, _first, second = _sourced_move_candidate(tmp_path)
-    (candidate / "主题乙" / "移动页.md").write_text(
-        _moved_page_text(final_context_root, source_root, [second]), encoding="utf-8",
-    )
-    (candidate / "主题甲" / "移动页.md").write_text(
-        _reused_original_path_page(final_context_root, source_root, second), encoding="utf-8",
-    )
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n\n- [移动页](移动页.md)\n", encoding="utf-8")
-
-    with pytest.raises(BaseError, match="lost the sources") as raised:
-        _validate_recorded_move(
-            candidate, final_context_root, source_root, baseline, identities,
-            {"主题甲/移动页.md": "主题乙/移动页.md"},
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("move_sources_lost", "主题甲/移动页.md")
-
-
-def test_agent_recorded_move_accepts_a_new_page_reusing_the_original_path(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, identities, first, second = _sourced_move_candidate(tmp_path)
-    (candidate / "主题乙" / "移动页.md").write_text(
-        _moved_page_text(final_context_root, source_root, [first, second]), encoding="utf-8",
-    )
-    (candidate / "主题甲" / "移动页.md").write_text(
-        _reused_original_path_page(final_context_root, source_root, second), encoding="utf-8",
-    )
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n\n- [移动页](移动页.md)\n", encoding="utf-8")
-
-    _validate_recorded_move(
-        candidate, final_context_root, source_root, baseline, identities,
-        {"主题甲/移动页.md": "主题乙/移动页.md"},
-    )
-
-
-def _single_description_move_candidate(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], str]:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/one.md", title="来源一")
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": (
-                "# 主题甲\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n\n"
-                + _source_link(
-                    page_relative="主题甲/description.md",
-                    final_context_root=final_context_root,
-                    source_root=source_root,
-                    source_id=first,
-                    label="来源一",
-                )
-                + "\n"
-            ),
-            "主题甲/页一.md": "# 页一\n\n甲页原始正文。\n",
-            "主题乙/description.md": "# 主题乙\n\n乙目录说明正文。\n\n- [子目录](子目录/description.md)\n",
-            "主题乙/子目录/description.md": "# 子目录\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    baseline_root = _snapshot_baseline_root(tmp_path, final_context_root, "single-description-move")
-    sandbox = tmp_path / "sandbox-single-description-move"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "description.md").write_text("# Context\n\n- [主题乙](主题乙/description.md)\n", encoding="utf-8")
-    for relative in ("主题甲/description.md", "主题甲/页一.md"):
-        (candidate / relative).unlink()
-    (candidate / "主题甲").rmdir()
-    return candidate, final_context_root, source_root, baseline_root, baseline, baseline_paths_by_identity, first
-
-
-def test_agent_single_description_move_must_keep_the_original_body(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, first,
-    ) = _single_description_move_candidate(tmp_path)
-    (candidate / "主题乙" / "页一.md").write_text("# 页一\n\n甲页修订正文。\n", encoding="utf-8")
-    (candidate / "主题乙" / "description.md").write_text(
-        "# 主题乙\n\n乙目录说明正文。\n\n- [子目录](子目录/description.md)\n\n- [页一](页一.md)\n\n"
-        + _source_link(
-            page_relative="主题乙/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=first,
-            label="来源一",
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="lost the body of its original description") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities,
-            {"主题甲/description.md": "主题乙/description.md", "主题甲/页一.md": "主题乙/页一.md"},
-            baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", "主题甲/description.md")
-
-
-def test_agent_single_description_move_accepts_a_rewritten_page_link(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, first,
-    ) = _single_description_move_candidate(tmp_path)
-    (candidate / "主题乙" / "子目录" / "页一.md").write_text("# 页一\n\n甲页修订正文。\n", encoding="utf-8")
-    (candidate / "主题乙" / "子目录" / "description.md").write_text("# 子目录\n\n- [页一](页一.md)\n", encoding="utf-8")
-    (candidate / "主题乙" / "description.md").write_text(
-        "# 主题乙\n\n乙目录说明正文。\n\n甲目录独有说明正文。\n\n- [页一](子目录/页一.md)\n\n"
-        + _source_link(
-            page_relative="主题乙/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=first,
-            label="来源一",
-        )
-        + "\n\n- [子目录](子目录/description.md)\n",
-        encoding="utf-8",
-    )
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities,
-        {"主题甲/description.md": "主题乙/description.md", "主题甲/页一.md": "主题乙/子目录/页一.md"},
-        baseline_root,
-    )
-
-
-def test_agent_single_description_move_accepts_a_rebased_source_link(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, first,
-    ) = _single_description_move_candidate(tmp_path)
-    (candidate / "主题乙" / "子目录" / "页一.md").write_text("# 页一\n\n甲页修订正文。\n", encoding="utf-8")
-    (candidate / "主题乙" / "子目录" / "description.md").write_text(
-        "# 子目录\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n\n"
-        + _source_link(
-            page_relative="主题乙/子目录/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=first,
-            label="来源一",
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities,
-        {"主题甲/description.md": "主题乙/子目录/description.md", "主题甲/页一.md": "主题乙/子目录/页一.md"},
-        baseline_root,
-    )
-
-
-def _code_example_description_body(
-    *,
-    page_relative: str,
-    final_context_root: Path,
-    source_root: Path,
-    source_id: str,
-) -> str:
-    """One description body that keeps code examples next to real Context links."""
-
-    return (
-        "<!--\n`-->`\n\n"
-        "子目录独有说明正文。\n\n"
-        "- [页一](页一.md?ref=甲#原始章节)\n\n"
-        "```md\n- [围栏示例](../示例页.md)\n```\n\n"
-        "~~~md\n- [波浪围栏示例](../示例页.md)\n~~~\n\n"
-        "```python\nif ok:\n    run()\n```\n\n"
-        "    if ok:\n\n        run()\n\n"
-        "行内示例 `- [行内示例](../示例页.md)` 必须逐字保留。\n\n"
-        "- [甲示例页](../示例页.md#跨目录章节)\n\n"
-        "primary: [甲示例页](../示例页.md)\n\n"
-        "- [带提示](页一.md \"甲独有提示\")\n\n"
-        "- ![图示](页一.md \"图独有提示\")\n\n"
-        + _source_link(
-            page_relative=page_relative,
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=source_id,
-            label="来源一",
-        )
-        + "\n"
-    )
-
-
-def _code_example_description_move_candidate(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], dict[str, str], str]:
-    """Move one description whose code examples resolve to other pages after the move."""
-
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/one.md", title="来源一")
-    baseline_body = _code_example_description_body(
-        page_relative="主题甲/子目录/description.md",
-        final_context_root=final_context_root,
-        source_root=source_root,
-        source_id=first,
-    )
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": "# 主题甲\n\n- [示例页](示例页.md)\n- [子目录](子目录/description.md)\n",
-            "主题甲/示例页.md": "# 示例页\n\n甲示例页正文。\n",
-            "主题甲/子目录/description.md": f"# 子目录\n\n{baseline_body}",
-            "主题甲/子目录/页一.md": "# 页一\n\n页一原始正文。\n",
-            "主题乙/description.md": "# 主题乙\n\n- [示例页](示例页.md)\n",
-            "主题乙/示例页.md": "# 示例页\n\n乙示例页正文。\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    baseline_root = _snapshot_baseline_root(tmp_path, final_context_root, "code-example-description-move")
-    sandbox = tmp_path / "sandbox-code-example-description-move"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "主题甲" / "description.md").write_text("# 主题甲\n\n- [示例页](示例页.md)\n", encoding="utf-8")
-    (candidate / "主题乙" / "description.md").write_text(
-        "# 主题乙\n\n- [示例页](示例页.md)\n- [子目录](子目录/description.md)\n", encoding="utf-8",
-    )
-    (candidate / "主题乙" / "子目录").mkdir()
-    (candidate / "主题乙" / "子目录" / "页一.md").write_text("# 页一\n\n页一修订正文。\n", encoding="utf-8")
-    (candidate / "主题甲" / "子目录" / "description.md").unlink()
-    (candidate / "主题甲" / "子目录" / "页一.md").unlink()
-    (candidate / "主题甲" / "子目录").rmdir()
-    relocations = {
-        "主题甲/子目录/description.md": "主题乙/子目录/description.md",
-        "主题甲/子目录/页一.md": "主题乙/子目录/页一.md",
-    }
-    return (
-        candidate, final_context_root, source_root, baseline_root, baseline, baseline_paths_by_identity,
-        relocations, baseline_body,
-    )
-
-
-def _rewritten_moved_description(
-    baseline_body: str,
-    *,
-    final_context_root: Path,
-    source_root: Path,
-    relocations: Mapping[str, str],
-) -> str:
-    """Render one moved description exactly as the real link rewriter leaves it."""
-
-    return context_pipeline._rewrite_context_markdown_links(
-        baseline_body,
-        context_root=final_context_root,
-        source_root=source_root,
-        old_page_relative="主题甲/子目录/description.md",
-        new_page_relative="主题乙/子目录/description.md",
-        mapping=relocations,
-    )
-
-
-def test_agent_description_move_keeps_code_examples_verbatim(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations, baseline_body,
-    ) = _code_example_description_move_candidate(tmp_path)
-    rewritten = _rewritten_moved_description(
-        baseline_body, final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert "- [围栏示例](../示例页.md)" in rewritten
-    assert "- [波浪围栏示例](../示例页.md)" in rewritten
-    assert "`- [行内示例](../示例页.md)`" in rewritten
-    assert "    if ok:\n\n        run()" in rewritten
-    assert "- [页一](页一.md?ref=甲#原始章节)" in rewritten
-    assert "- [甲示例页](../../主题甲/示例页.md#跨目录章节)" in rewritten
-    (candidate / "主题乙" / "子目录" / "description.md").write_text(
-        f"# 子目录\n\n新增前言。\n\n{rewritten}\n新增后记。\n", encoding="utf-8",
-    )
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-    )
-
-
-@pytest.mark.parametrize(
-    ("original", "replacement"),
-    [
-        ("- [页一](页一.md?ref=甲#原始章节)", "- [页一](../示例页.md?ref=甲#原始章节)"),
-        ("- [甲示例页](../../主题甲/示例页.md#跨目录章节)", "- [甲示例页](context:主题甲/示例页.md#跨目录章节)"),
-    ],
-    ids=["retargeted-page", "pseudo-uri"],
-)
-def test_agent_description_move_rejects_a_changed_real_link(
-    tmp_path: Path, original: str, replacement: str,
-) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations, baseline_body,
-    ) = _code_example_description_move_candidate(tmp_path)
-    rewritten = _rewritten_moved_description(
-        baseline_body, final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert original in rewritten
-    candidate_body = rewritten.replace(original, replacement, 1)
-    assert candidate_body != rewritten
-    (candidate / "主题乙" / "子目录" / "description.md").write_text(
-        f"# 子目录\n\n{candidate_body}", encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="lost the body of its original description") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", "主题甲/子目录/description.md")
-
-
-def _existing_target_description_body(
-    *,
-    page_relative: str,
-    final_context_root: Path,
-    source_root: Path,
-    source_id: str,
-) -> str:
-    """The description that already lives at the path one merge lands on."""
-
-    return (
-        "<!--\n`-->`\n\n"
-        "乙目录独有说明正文。\n\n"
-        "- [页二](页二.md?ref=乙#乙章节)\n\n"
-        '- [带提示](页二.md "乙独有提示")\n\n'
-        '- ![图示](页二.md "乙图独有提示")\n\n'
-        "- [外部规范](https://example.test/beta)\n\n"
-        "```md\n- [围栏示例](页二.md)\n```\n\n"
-        "```python\nif ok:\n    run()\n```\n\n"
-        "    if ok:\n\n        run()\n\n"
-        "primary: [页二](页二.md)\n\n"
-        + _source_link(
-            page_relative=page_relative,
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=source_id,
-            label="乙独有来源",
-        )
-        + "\n"
-    )
-
-
-def _merged_into_existing_alpha_body(
-    *,
-    final_context_root: Path,
-    source_root: Path,
-    source_id: str,
-) -> str:
-    return (
-        "甲目录独有说明正文。\n\n"
-        "- [页一](页一.md#甲章节)\n"
-        "- [主题乙](../主题乙/description.md)\n"
-        "- ![自链图示](../主题乙/description.md)\n\n"
-        + _source_link(
-            page_relative="主题甲/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=source_id,
-            label="甲来源",
-        )
-        + "\n"
-    )
-
-
-def _existing_target_merge_candidate(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], dict[str, str], str, str]:
-    """Merge one description into the description that already owns the target path."""
-
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/alpha.md", title="甲来源")
-    second = _write_atomic_source(source_root, locator="file:///sources/beta.md", title="乙页来源")
-    third = _write_atomic_source(source_root, locator="file:///sources/gamma.md", title="乙独有来源")
-    alpha_body = _merged_into_existing_alpha_body(
-        final_context_root=final_context_root, source_root=source_root, source_id=first,
-    )
-    beta_body = _existing_target_description_body(
-        page_relative="主题乙/description.md",
-        final_context_root=final_context_root,
-        source_root=source_root,
-        source_id=third,
-    )
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": f"# 主题甲\n\n{alpha_body}",
-            "主题甲/页一.md": (
-                "# 页一\n\n甲页原始正文。\n\n"
-                + _source_link(
-                    page_relative="主题甲/页一.md",
-                    final_context_root=final_context_root,
-                    source_root=source_root,
-                    source_id=first,
-                    label="甲页来源",
-                )
-                + "\n"
-            ),
-            "主题乙/description.md": f"# 主题乙\n\n{beta_body}",
-            "主题乙/页二.md": (
-                "# 页二\n\n乙页原始正文。\n\n"
-                + _source_link(
-                    page_relative="主题乙/页二.md",
-                    final_context_root=final_context_root,
-                    source_root=source_root,
-                    source_id=second,
-                    label="乙页来源",
-                )
-                + "\n"
-            ),
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    baseline_root = _snapshot_baseline_root(tmp_path, final_context_root, "existing-target-merge")
-    sandbox = tmp_path / "sandbox-existing-target-merge"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "description.md").write_text("# Context\n\n- [主题乙](主题乙/description.md)\n", encoding="utf-8")
-    (candidate / "主题乙" / "页一.md").write_text(
-        "# 页一\n\n甲页修订正文。\n\n"
-        + _source_link(
-            page_relative="主题乙/页一.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=first,
-            label="甲页来源",
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    for relative in ("主题甲/description.md", "主题甲/页一.md"):
-        (candidate / relative).unlink()
-    (candidate / "主题甲").rmdir()
-    relocations = {
-        "主题甲/description.md": "主题乙/description.md",
-        "主题甲/页一.md": "主题乙/页一.md",
-    }
-    return (
-        candidate, final_context_root, source_root, baseline_root, baseline, baseline_paths_by_identity,
-        relocations, alpha_body, beta_body,
-    )
-
-
-def _existing_target_merged_description(
-    alpha_body: str,
-    beta_body: str,
-    *,
-    final_context_root: Path,
-    source_root: Path,
-    relocations: Mapping[str, str],
-) -> str:
-    """Render the existing target description exactly as the real link rewriter leaves it."""
-
-    return (
-        f"# 主题乙\n\n{beta_body}\n"
-        + context_pipeline._rewrite_context_markdown_links(
-            alpha_body,
-            context_root=final_context_root,
-            source_root=source_root,
-            old_page_relative="主题甲/description.md",
-            new_page_relative="主题乙/description.md",
-            mapping=relocations,
-        )
-    )
-
-
-def test_agent_description_merge_into_existing_target_keeps_both_originals(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _existing_target_merge_candidate(tmp_path)
-    merged = _existing_target_merged_description(
-        alpha_body, beta_body,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert "- 主题乙\n" in merged
-    assert "- ![自链图示](description.md)" in merged
-    (candidate / "主题乙" / "description.md").write_text(merged, encoding="utf-8")
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-    )
-
-
-@pytest.mark.parametrize(
-    ("original", "replacement"),
-    [
-        ("乙目录独有说明正文。", "```md\n乙目录独有说明正文。\n```"),
-        ("- 主题乙\n", "- 主题丙\n"),
-    ],
-    ids=["target-body-in-code-only", "incoming-folded-label-lost"],
-)
-def test_agent_description_merge_into_existing_target_rejects_a_lost_target_body(
-    tmp_path: Path, original: str, replacement: str,
-) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _existing_target_merge_candidate(tmp_path)
-    merged = _existing_target_merged_description(
-        alpha_body, beta_body,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert original in merged
-    candidate_body = merged.replace(original, replacement, 1)
-    assert candidate_body != merged
-    (candidate / "主题乙" / "description.md").write_text(candidate_body, encoding="utf-8")
-
-    with pytest.raises(BaseError, match="lost the body of its original description") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    expected_path = "主题甲/description.md" if original.startswith("- ") else "主题乙/description.md"
-    assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", expected_path)
-
-
-def test_agent_description_merge_into_existing_target_rejects_a_lost_target_source(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _existing_target_merge_candidate(tmp_path)
-    merged = _existing_target_merged_description(
-        alpha_body, beta_body,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    source_line = next(line for line in merged.splitlines() if "乙独有来源" in line)
-    assert source_line.startswith("[乙独有来源](")
-    (candidate / "主题乙" / "description.md").write_text(
-        merged.replace(f"{source_line}\n", "", 1), encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="lost the sources of its original page") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("move_sources_lost", "主题乙/description.md")
-
-
-def _description_proof_items(tmp_path: Path, body: str) -> list[tuple[str, ...]] | None:
-    context_root = tmp_path / "proof-context"
-    source_root = tmp_path / "proof-source-meta"
-    context_root.mkdir(exist_ok=True)
-    source_root.mkdir(exist_ok=True)
-    return context_pipeline._description_body_items(
-        body,
-        page_relative="主题甲/description.md",
-        context_root=context_root,
-        final_context_root=context_root,
-        source_root=source_root,
-    )
-
-
-@pytest.mark.parametrize(
-    ("original", "candidate", "kept"),
-    [
-        ("    if ok:\n\n        run()\n", "    if ok:\n\n        run()\n", True),
-        ("    if ok:\n\n        run()\n", "    if ok:\n        pass\n\n    # unrelated\n        run()\n", False),
-        ("    if ok:\n\n        run()\n", "    if ok:\n        run()\n", False),
-        ("    if ok:\n\n        run()\n", "    if ok:\n\n        pass()\n", False),
-        ("\tif ok:\n\n\t\trun()\n", "\tif ok:\n\n\t\trun()\n", True),
-        ("- 条目\n\n    [A](https://example.test/a)\n", "- 条目\n\n    [A](https://example.test/a)\n", True),
-        ("```md\n<!-- 注释字面量 -->\n```\n", "```md\n<!-- 注释字面量 -->\n```\n", True),
-        ("```md\n<!-- 注释字面量 -->\n```\n", "```md\n```\n", False),
-        ("```md\nUnique body.\n```\n", "<!-- Unique body. -->\n", False),
-        ("<!-- 甲独有备注 -->\n", "<!-- 甲独有备注 -->\n", True),
-        ("<!-- 甲独有备注 -->\n", "\n", False),
-        ("Unique body.\n", "<!-- Unique body. -->\n", False),
-        (
-            "Unique body.\n\nprimary: [A](https://example.test/a)\n",
-            "<!--\nUnique body.\n\nprimary: [A](https://example.test/a)\n-->\n",
-            False,
-        ),
-        (
-            "<!--\n`-->`\nUnique body.\n\nprimary: [A](https://example.test/a)\n",
-            "<!--\n`-->`\nUnique body.\n\nprimary: [A](https://example.test/a)\n",
-            True,
-        ),
-        (
-            "<!--\n`-->`\nUnique body.\n\nprimary: [A](https://example.test/a)\n",
-            "<!--\n`-->`\n<!--\nUnique body.\n\nprimary: [A](https://example.test/a)\n-->\n",
-            False,
-        ),
-        (
-            "<!--\n```\n-->\nVisible paragraph.\n",
-            "<!--\n```\n-->\nVisible paragraph.\n",
-            True,
-        ),
-        (
-            "<!--\n```\n-->\nVisible paragraph.\n",
-            "<!--\n```\n-->\n<!-- Visible paragraph. -->\n",
-            False,
-        ),
-        ("<!-- note --> visible tail\n", "<!-- note --> visible tail\n", True),
-        ("<!-- note --> visible tail\n", "<!-- note -->\n", False),
-        (
-            "primary: [A](https://example.test/a) `code` <!-- hidden -->\n",
-            "primary: [A](https://example.test/a) `code` <!-- hidden -->\n",
-            True,
-        ),
-        (
-            "primary: [A](https://example.test/a) `code` <!-- hidden -->\n",
-            "primary: [A](https://example.test/a) `other` <!-- hidden -->\n",
-            False,
-        ),
-        ("Unique body.\n", "[Unique body.](https://example.test/a)\n", False),
-        ("Unique body.\n", "```md\nUnique body.\n```\n", False),
-        ("Unique body.\n", "背景：Unique body. 补充。\n", True),
-        (
-            "```python\nif ok:\n    run()\n```\n",
-            "```python\nif ok:\n    pass\n```\n\n```python\n    run()\n```\n",
-            False,
-        ),
-        (
-            "primary: [A](https://example.test/a)\n",
-            "primary: [B](https://example.test/b)\nhistory: [A](https://example.test/a)\n",
-            False,
-        ),
-        (
-            "primary: [A](https://example.test/a)\n",
-            "primary: [B](https://example.test/b) [A](https://example.test/a)\n",
-            False,
-        ),
-        ('- [A](https://example.test/a?x=1#old "title")\n', '- [A](https://example.test/a?x=2#old "title")\n', False),
-        ('- [A](https://example.test/a?x=1#old "title")\n', '- [A](https://example.test/a?x=1#new "title")\n', False),
-        ('- ![A](https://example.test/a "title")\n', '- ![A](https://example.test/a "changed")\n', False),
-        ('- [A](https://example.test/a "title")\n', '- [A](https://example.test/a)\n', False),
-    ],
-    ids=[
-        "indented-code-kept",
-        "indented-code-split-into-two-blocks",
-        "indented-code-loses-its-blank-line",
-        "indented-code-changed",
-        "tab-indented-code-kept",
-        "list-continuation-stays-prose",
-        "code-literal-comment-kept",
-        "code-literal-comment-removed",
-        "code-example-replaced-by-a-comment",
-        "original-comment-kept",
-        "original-comment-removed",
-        "visible-text-hidden-in-an-inline-comment",
-        "visible-text-and-link-hidden-in-a-block-comment",
-        "backticked-comment-end-kept",
-        "visible-body-hidden-after-a-backticked-comment-end",
-        "fence-marker-inside-a-comment-kept",
-        "visible-paragraph-hidden-after-a-comment-fence-marker",
-        "visible-text-after-a-comment-kept",
-        "visible-text-after-a-comment-removed",
-        "mixed-typed-items-kept",
-        "mixed-typed-items-changed",
-        "text-moved-into-link",
-        "visible-text-moved-into-code",
-        "visible-text-with-context",
-        "fenced-code-split",
-        "field-link-moved-to-another-field",
-        "field-link-after-inserted-link",
-        "query-changed",
-        "fragment-changed",
-        "image-title-changed",
-        "link-title-dropped",
-    ],
-)
-def test_description_proof_separates_code_blocks_from_hidden_comments(
-    tmp_path: Path, original: str, candidate: str, kept: bool,
-) -> None:
-    before = _description_proof_items(tmp_path, original)
-    after = _description_proof_items(tmp_path, candidate)
-
-    assert context_pipeline._description_items_contain(after, before) is kept
-
-
-def test_description_proof_does_not_rescan_repeated_structure_items(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-    original = context_pipeline._description_item_kept
-
-    def counting(candidate: tuple[str, ...], item: tuple[str, ...]) -> bool:
-        nonlocal calls
-        calls += 1
-        return original(candidate, item)
-
-    monkeypatch.setattr(context_pipeline, "_description_item_kept", counting)
-    lines = 400
-    before = _description_proof_items(
-        tmp_path, "[A](https://example.test/a)\n" * lines + "[B](https://example.test/b)\n",
-    )
-    after = _description_proof_items(tmp_path, "[A](https://example.test/a)\n" * (2 * lines))
-
-    assert context_pipeline._description_items_contain(after, before) is False
-    assert calls <= 4
-
-
-@pytest.mark.parametrize(
-    ("block", "wanted", "start", "expected"),
-    [
-        (["A", "A", "B"], ["A", "B"], 0, 1),
-        (["A", "B", "A", "B"], ["A", "B"], 2, 2),
-        (["A", "B"], ["A", "B"], 1, None),
-    ],
-    ids=["overlap", "offset", "past-match"],
-)
-def test_description_block_window_matches_plain_tokens(
-    block: list[str], wanted: list[str], start: int, expected: int | None,
-) -> None:
-    items = [(token,) for token in block]
-    wanted_items = [(token,) for token in wanted]
-
-    assert context_pipeline._description_block_window(items, wanted_items, start) == expected
-
-
-def test_agent_description_chain_does_not_require_the_vacated_target_body(tmp_path: Path) -> None:
-    """A description that moved on is proven at its final identity, not at its vacated path."""
-
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/alpha.md", title="甲来源")
-    second = _write_atomic_source(source_root, locator="file:///sources/beta.md", title="乙来源")
-    alpha_body = (
-        "甲目录独有说明正文。\n\n"
-        + _source_link(
-            page_relative="主题甲/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=first,
-            label="甲来源",
-        )
-        + "\n"
-    )
-    beta_body = (
-        "乙目录独有说明正文。\n\n"
-        + _source_link(
-            page_relative="主题乙/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=second,
-            label="乙来源",
-        )
-        + "\n"
-    )
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": f"# 主题甲\n\n{alpha_body}",
-            "主题乙/description.md": f"# 主题乙\n\n{beta_body}",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    baseline_root = _snapshot_baseline_root(tmp_path, final_context_root, "description-chain")
-    sandbox = tmp_path / "sandbox-description-chain"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    relocations = {
-        "主题甲/description.md": "主题乙/description.md",
-        "主题乙/description.md": "主题丙/description.md",
-    }
-    (candidate / "description.md").write_text(
-        "# Context\n\n- [主题乙](主题乙/description.md)\n- [主题丙](主题丙/description.md)\n", encoding="utf-8",
-    )
-    (candidate / "主题甲" / "description.md").unlink()
-    (candidate / "主题甲").rmdir()
-    (candidate / "主题乙" / "description.md").write_text(
-        "# 主题乙\n\n"
-        + context_pipeline._rewrite_context_markdown_links(
-            alpha_body,
-            context_root=final_context_root,
-            source_root=source_root,
-            old_page_relative="主题甲/description.md",
-            new_page_relative="主题乙/description.md",
-            mapping=relocations,
-        ),
-        encoding="utf-8",
-    )
-    (candidate / "主题丙").mkdir()
-    (candidate / "主题丙" / "description.md").write_text(
-        "# 主题丙\n\n"
-        + context_pipeline._rewrite_context_markdown_links(
-            beta_body,
-            context_root=final_context_root,
-            source_root=source_root,
-            old_page_relative="主题乙/description.md",
-            new_page_relative="主题丙/description.md",
-            mapping=relocations,
-        ),
-        encoding="utf-8",
-    )
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, baseline_paths_by_identity, relocations, baseline_root,
-    )
-
-
-def test_baseline_directory_sources_scans_each_directory_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    baseline_root = tmp_path / "baseline"
-    context_root = tmp_path / "candidate"
-    directories = [f"目录{index:02d}" for index in range(12)]
-    pages: dict[str, str] = {"description.md": "# Context\n"}
-    for directory in directories:
-        pages[f"{directory}/description.md"] = f"# {directory}\n"
-        pages[f"{directory}/页一.md"] = f"# 页一\n\n{directory}\n"
-        pages[f"{directory}/页二.md"] = f"# 页二\n\n{directory}\n"
-    _write_context_pages(baseline_root, pages)
-    _write_context_pages(context_root, pages)
-    calls: list[str] = []
-    original = context_pipeline._parent_relative
-
-    def counting(value: str) -> str:
-        calls.append(value)
-        return original(value)
-
-    monkeypatch.setattr(context_pipeline, "_parent_relative", counting)
-    sources = context_pipeline._baseline_directory_sources(context_root, baseline_root)
-
-    assert sources == {"": "", **{directory: directory for directory in directories}}
-    assert len(calls) <= 2 * len(pages) + 2 * (len(directories) + 1)
-
-
-def test_agent_candidate_keeps_legacy_over_capacity_directory_and_rejects_growth(tmp_path: Path) -> None:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    pages = {f"历史目录/第{index + 1}页.md": f"# 第{index + 1}页\n\n正文。\n" for index in range(21)}
-    links = "\n".join(f"- [第{index + 1}页](第{index + 1}页.md)" for index in range(21))
-    pages["description.md"] = "# Context\n\n- [历史目录](历史目录/description.md)\n"
-    pages["历史目录/description.md"] = f"# 历史目录\n\n{links}\n"
-    _write_context_pages(final_context_root, pages)
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    sandbox = tmp_path / "sandbox-legacy-capacity"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "历史目录" / "第1页.md").write_text("# 第1页\n\n修订后的正文。\n", encoding="utf-8")
-
-    def validate() -> None:
-        _validate_agent_candidate(
-            candidate,
-            baseline=baseline,
-            changed_paths=context_pipeline._changed_context_paths(candidate, baseline),
-            baseline_root=final_context_root,
-            final_context_root=final_context_root,
-            source_root=source_root,
-            baseline_managed_pages_by_source={},
-            max_pages_per_directory=20,
-            max_subdirectories_per_directory=20,
-            require_description=True,
-            require_single_h1=True,
-        )
-
-    validate()
-    (candidate / "历史目录" / "第22页.md").write_text("# 第22页\n\n新增正文。\n", encoding="utf-8")
-    (candidate / "历史目录" / "description.md").write_text(
-        f"# 历史目录\n\n{links}\n- [第22页](第22页.md)\n", encoding="utf-8",
-    )
-    with pytest.raises(BaseError, match="page capacity") as raised:
-        validate()
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert diagnostic["stage"] == "candidate_validation"
-    assert diagnostic["reason"] == "capacity_worsened"
-    assert diagnostic["path"] == "历史目录/description.md"
-    assert (diagnostic["baseline"], diagnostic["candidate"], diagnostic["limit"]) == ("21", "22", "20")
-    assert diagnostic["impact"] == "candidate_rejected"
-
-
-def test_capacity_failure_diagnostic_identifies_stage_reason_path_and_impact(tmp_path: Path) -> None:
-    baseline_root = tmp_path / "baseline"
-    candidate = tmp_path / "candidate"
-    for root in (baseline_root, candidate):
-        _write_context_pages(root, {"description.md": "# Context\n\n- [历史目录](历史目录/description.md)\n"})
-        directory = root / "历史目录"
-        directory.mkdir()
-        (directory / "description.md").write_text("# 历史目录\n\n机密正文 token=abcdef123456\n", encoding="utf-8")
-    for index in range(21):
-        (baseline_root / "历史目录" / f"第{index + 1}页.md").write_text(f"# 第{index + 1}页\n", encoding="utf-8")
-        (candidate / "历史目录" / f"第{index + 1}页.md").write_text(f"# 第{index + 1}页\n", encoding="utf-8")
-    (candidate / "历史目录" / "第22页.md").write_text("# 第22页\n", encoding="utf-8")
-
-    with pytest.raises(BaseError, match="page capacity") as raised:
-        context_pipeline._validate_context_capacities(
-            candidate,
-            max_pages_per_directory=20,
-            max_subdirectories_per_directory=20,
-            baseline_root=baseline_root,
-        )
-    projected = organization_diagnostic(raised.value, item_ref="PCS", failed_at="run-1")
-    # The message stays one exact token: the host localizes by full match.
-    assert projected["message"] == "PCS_ORGANIZATION_PUBLICATION_FAILED"
-    assert projected["detail"] == {
-        "stage": "publication",
-        "reason": "capacity_worsened",
-        "path": "历史目录/description.md",
-        "baseline": "21",
-        "candidate": "22",
-        "limit": "20",
-        "impact": "publication_blocked",
-    }
-    rendered = repr(projected)
-    assert str(tmp_path) not in rendered
-    assert "机密正文" not in rendered
-    assert "abcdef123456" not in rendered
-
-
-def test_organization_diagnostic_detail_drops_absolute_and_escaping_paths(tmp_path: Path) -> None:
-    for unsafe_path in (str(tmp_path / "历史目录" / "页面.md"), "../历史目录/页面.md", "C:/历史目录/页面.md"):
-        assert organization_diagnostic_detail(
-            stage="candidate_validation", reason="page_missing", path=unsafe_path, impact="run_failed",
-        ) == {"stage": "candidate_validation", "reason": "page_missing", "impact": "run_failed"}
 
 
 @pytest.mark.parametrize("mode", ["delete", "duplicate", "change", "forge", "malformed"])
@@ -8181,1215 +6754,357 @@ async def test_balanced_reports_group_level_progress(tmp_path: Path, monkeypatch
 
 
 
-def _move_group_baseline(tmp_path: Path) -> tuple[Path, Path, str, str]:
-    """Return a published Context whose one directory the Agent will move."""
 
-    context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    kept_source = _write_atomic_source(source_root, locator="notes/kept", title="Kept")
-    lost_source = _write_atomic_source(source_root, locator="notes/lost", title="Lost")
-    topic = context_root / "主题甲"
-    topic.mkdir(parents=True)
-    (context_root / "description.md").write_text(
-        "# Context\n\n- [主题甲](主题甲/description.md)\n", encoding="utf-8",
+
+def _pcs_migration_service(home: Path, *, max_subdirectories: int = 20) -> ContextPipelineService:
+    def unexpected_model(**_kwargs: object) -> None:
+        raise AssertionError("PCS migration regression must not call an external model")
+
+    return ContextPipelineService(
+        home=home,
+        config=_config("agent", max_subdirectories_per_directory=max_subdirectories),
+        input_queue=asyncio.Queue(),
+        model_factory=unexpected_model,
     )
-    (topic / "description.md").write_text(
-        "# 主题甲\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n", encoding="utf-8",
-    )
-    (topic / "页一.md").write_text("# 页一\n\n甲页既有正文。\n", encoding="utf-8")
-    return context_root, source_root, kept_source, lost_source
 
 
-def _move_group_documents() -> list[dict[str, object]]:
-    return [
-        {
-            "logical_id": "notes/kept",
-            "revision_id": "rev-1",
-            "title": "Kept",
-            "markdown": "独立采集成果。[[ref:0]]\n",
-            "original_ref": "file:///notes/kept",
-            "metadata": {},
-            "raw_snapshot": None,
-            "actual_profile": "agent",
-        },
-        {
-            "logical_id": "notes/lost",
-            "revision_id": "rev-2",
-            "title": "Lost",
-            "markdown": "失败组采集成果。[[ref:1]]\n",
-            "original_ref": "file:///notes/lost",
-            "metadata": {},
-            "raw_snapshot": None,
-            "actual_profile": "agent",
-        },
-    ]
-
-
-def _move_group_aliases(kept_source: str, lost_source: str) -> dict[str, str]:
-    return {"[[ref:0]]": kept_source, "[[ref:1]]": lost_source}
-
-
-@pytest.mark.asyncio
-async def test_agent_losing_a_moved_description_keeps_independent_results(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def _pcs_migration_candidate(
+    start: Path, candidate: Path, sources: Path, *,
+    moves: dict[str, str] | None = None, max_subdirectories: int = 20,
 ) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=asyncio.Queue())
-    _context_root, _source_root, kept_source, lost_source = _move_group_baseline(tmp_path)
-    sandbox = tmp_path / "workspace" / "sandboxes" / "local" / "run-move-group"
-    sandbox.mkdir(parents=True)
-    processed: dict[str, object] = {
-        "documents": _move_group_documents(),
-        "blocks": [],
-        "deleted_ids": [],
-        "actual_profile": "agent",
-    }
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        (root / "主题乙").mkdir(parents=True, exist_ok=True)
-        (root / "主题乙" / "description.md").write_text(
-            "# 主题乙\n\n- [新页](新页.md)\n", encoding="utf-8",
-        )
-        (root / "主题乙" / "新页.md").write_text(
-            "# 新页\n\n独立采集成果。[[ref:0]]\n", encoding="utf-8",
-        )
-        (root / "主题甲" / "丢失页.md").write_text(
-            "# 丢失页\n\n失败组采集成果。[[ref:1]]\n", encoding="utf-8",
-        )
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [页一](页一.md)\n", encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent)
-
-    profile = await service._filesystem_with_fallback(
-        run_id="run-move-group",
-        processed=processed,
-        sandbox=sandbox,
-        batch=_batch(),
-        source_ids_by_logical_id={"notes/kept": kept_source, "notes/lost": lost_source},
-        alias_targets=_move_group_aliases(kept_source, lost_source),
+    baseline = context_pipeline._snapshot_managed_files(start)
+    _validate_agent_candidate(
+        candidate,
+        baseline=baseline,
+        changed_paths=context_pipeline._changed_context_paths(candidate, baseline),
+        baseline_root=start,
+        final_context_root=start,
+        source_root=sources,
+        baseline_managed_pages_by_source={},
+        baseline_path_by_identity=context_pipeline._context_page_paths_by_identity(start),
+        require_description=True,
+        require_single_h1=True,
+        max_subdirectories_per_directory=max_subdirectories,
+        relocations=moves,
     )
 
+
+def _pcs_migration_context(home: Path, topics: tuple[str, ...]) -> Path:
+    root = home / "workspace" / "context"
+    pages = {"description.md": "# Context\n\n"}
+    for topic in topics:
+        pages["description.md"] += f"- [{topic}]({topic}/description.md)\n"
+        pages[f"{topic}/description.md"] = f"# {topic}\n\n{topic}独有说明。\n\n- [旧页](旧页.md)\n"
+        sources = root.parent / "source-meta"
+        source_id = _write_atomic_source(sources, locator=f"file:///history/{topic}.md")
+        link = _source_link(
+            page_relative=f"{topic}/旧页.md", final_context_root=root, source_root=sources, source_id=source_id,
+        )
+        pages[f"{topic}/旧页.md"] = f"# 旧页\n\n{topic}旧正文。\n\n{link}\n"
+    _write_context_pages(root, pages)
+    return root
+
+
+def _pcs_migration_move_group(kwargs: dict[str, Any]) -> Path:
+    sandbox = kwargs["sandbox_path"]
     root = sandbox / "context"
-    assert profile == "agent"
-    # The rejected move group is back at its trusted start state.
-    assert (root / "主题甲" / "description.md").read_text(encoding="utf-8").startswith("# 主题甲")
-    assert "甲目录独有说明正文。" in (root / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert (root / "主题甲" / "页一.md").is_file()
-    assert not (root / "主题甲" / "丢失页.md").exists()
-    assert not (root / "主题丙").exists()
-    # The independent result of the same run survives.
-    assert "独立采集成果。" in (root / "主题乙" / "新页.md").read_text(encoding="utf-8")
-    assert processed["_context_relocations"] == {}
-    assert [str(document["logical_id"]) for document in processed["documents"]] == ["notes/kept"]
-    assert "notes/lost" in cast(dict[str, object], processed["_organization_errors"])
-    changed = cast(set[str], processed["_agent_changed_context_paths"])
-    assert "主题乙/新页.md" in changed
-    assert not any(path.startswith("主题丙") for path in changed)
-
-    await service._publish_processed(
-        service_id="local",
-        run_id="run-move-group",
-        batch=_batch(),
-        processed=processed,
-        sandbox=sandbox,
-        alias_targets=_move_group_aliases(kept_source, lost_source),
-        source_ids_by_logical_id={"notes/kept": kept_source, "notes/lost": lost_source},
-    )
-
-    published = tmp_path / "workspace" / "context"
-    assert "甲目录独有说明正文。" in (published / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert not (published / "主题丙").exists()
-    assert "独立采集成果。" in (published / "主题乙" / "新页.md").read_text(encoding="utf-8")
-
-
-def _move_group_markdown(locator: str, index: int) -> str:
-    return f"{locator} 采集成果。[[ref:{index}]]\n"
-
-
-def _move_group_documents_for(locators: tuple[str, ...]) -> list[dict[str, object]]:
-    return [
-        {
-            "logical_id": locator,
-            "revision_id": f"rev-{index + 1}",
-            "title": locator,
-            "markdown": _move_group_markdown(locator, index),
-            "original_ref": f"file:///{locator}",
-            "metadata": {},
-            "raw_snapshot": None,
-            "actual_profile": "agent",
-        }
-        for index, locator in enumerate(locators)
-    ]
-
-
-def _move_group_context(tmp_path: Path) -> None:
-    context_root = tmp_path / "workspace" / "context"
-    topic = context_root / "主题甲"
-    topic.mkdir(parents=True)
-    (context_root / "description.md").write_text(
-        "# Context\n\n- [主题甲](主题甲/description.md)\n", encoding="utf-8",
-    )
-    (topic / "description.md").write_text(
-        "# 主题甲\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n", encoding="utf-8",
-    )
-    (topic / "页一.md").write_text("# 页一\n\n甲页既有正文。\n", encoding="utf-8")
-
-
-def _existing_target_context(tmp_path: Path) -> None:
-    context_root = tmp_path / "workspace" / "context"
-    for name, body, page, page_body in (
-        ("主题甲", "甲目录独有说明正文。", "页一", "甲页既有正文。"),
-        ("主题乙", "乙目录独有说明正文。", "页二", "乙页既有正文。"),
-    ):
-        topic = context_root / name
-        topic.mkdir(parents=True)
-        (topic / "description.md").write_text(
-            f"# {name}\n\n{body}\n\n- [{page}]({page}.md)\n", encoding="utf-8",
-        )
-        (topic / f"{page}.md").write_text(f"# {page}\n\n{page_body}\n", encoding="utf-8")
-    (context_root / "description.md").write_text(
-        "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-        encoding="utf-8",
-    )
-
-
-def _write_independent_topic(
-    root: Path, *, name: str = "主题乙", page: str = "新页", locator: str = "notes/kept", index: int = 0,
-) -> None:
-    (root / name).mkdir(parents=True, exist_ok=True)
-    (root / name / "description.md").write_text(
-        f"# {name}\n\n- [{page}]({page}.md)\n", encoding="utf-8",
-    )
-    (root / name / f"{page}.md").write_text(
-        f"# {page}\n\n" + _move_group_markdown(locator, index), encoding="utf-8",
-    )
-
-
-async def _run_move_group_round(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    agent: Any,
-    locators: tuple[str, ...] = ("notes/kept", "notes/lost"),
-    context: Any = _move_group_context,
-    run_id: str = "run-move-group",
-) -> tuple[ContextPipelineService, dict[str, object], Path, dict[str, str]]:
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=asyncio.Queue())
-    context(tmp_path)
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_ids = {
-        locator: _write_atomic_source(source_root, locator=locator, title=locator)
-        for locator in locators
-    }
-    sandbox = tmp_path / "workspace" / "sandboxes" / "local" / run_id
-    sandbox.mkdir(parents=True)
-    processed: dict[str, object] = {
-        "documents": _move_group_documents_for(locators),
-        "blocks": [],
-        "deleted_ids": [],
-        "actual_profile": "agent",
-    }
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent)
-    await service._filesystem_with_fallback(
-        run_id=run_id,
-        processed=processed,
-        sandbox=sandbox,
-        batch=_batch(),
-        source_ids_by_logical_id=source_ids,
-        alias_targets={f"[[ref:{index}]]": source_ids[locator] for index, locator in enumerate(locators)},
-    )
-    return service, processed, sandbox, source_ids
-
-
-@pytest.mark.asyncio
-async def test_agent_cross_group_reference_widens_the_rolled_back_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
     from openjiuwen.harness.personal_context.file_tools import _move_context_path
 
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        (root / "主题甲" / "丢失页.md").write_text(
-            "# 丢失页\n\n" + _move_group_markdown("notes/lost", 1), encoding="utf-8",
-        )
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [页一](页一.md)\n", encoding="utf-8",
-        )
-        _write_independent_topic(root, name="主题丁", page="跨组页", locator="notes/cross", index=2)
-        (root / "主题丁" / "跨组页.md").write_text(
-            "# 跨组页\n\n" + _move_group_markdown("notes/cross", 2) + "\n[页一](../主题丙/页一.md)\n",
-            encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    _service, processed, sandbox, _source_ids = await _run_move_group_round(
-        tmp_path, monkeypatch, agent=agent,
-        locators=("notes/kept", "notes/lost", "notes/cross"),
+    moved = _move_context_path(
+        sandbox, {"source_path": "主题甲", "destination_path": "主题丙"}, kwargs["relocations"],
     )
-
-    root = sandbox / "context"
-    assert "甲目录独有说明正文。" in (root / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert (root / "主题甲" / "页一.md").is_file()
-    assert not (root / "主题丙").exists()
-    # The page that referenced the withdrawn group leaves with it.
-    assert not (root / "主题丁").exists()
-    assert (root / "主题乙" / "新页.md").is_file()
-    assert [str(document["logical_id"]) for document in processed["documents"]] == ["notes/kept"]
-    failures = cast(dict[str, object], processed["_organization_errors"])
-    assert {"notes/lost", "notes/cross"} <= set(failures)
+    assert moved.success, moved.error
+    assert (root / "主题丙" / "旧页.md").is_file()
+    return root
 
 
-@pytest.mark.asyncio
-async def test_agent_existing_target_merge_rollback_keeps_independent_results(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root, name="主题丁")
-        moved = _move_context_path(
-            sandbox_path,
-            {"source_path": "主题甲/页一.md", "destination_path": "主题乙/页一.md"},
-            relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题乙" / "description.md").write_text(
-            "# 主题乙\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n\n"
-            "乙目录说明正文。\n\n- [页二](页二.md)\n",
-            encoding="utf-8",
-        )
-        (root / "主题甲" / "description.md").unlink()
-        (root / "主题甲").rmdir()
-        context_pipeline._record_context_relocations(
-            relocations, {"主题甲/description.md": "主题乙/description.md"},
-        )
-        (root / "description.md").write_text(
-            "# Context\n\n- [主题乙](主题乙/description.md)\n- [主题丁](主题丁/description.md)\n",
-            encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    _service, processed, sandbox, _source_ids = await _run_move_group_round(
-        tmp_path, monkeypatch, agent=agent, context=_existing_target_context,
-    )
-
-    root = sandbox / "context"
-    # The existing target keeps its own original description again.
-    assert "乙目录独有说明正文。" in (root / "主题乙" / "description.md").read_text(encoding="utf-8")
-    assert "甲目录独有说明正文。" in (root / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert (root / "主题甲" / "页一.md").is_file()
-    assert not (root / "主题乙" / "页一.md").exists()
-    assert (root / "主题丁" / "新页.md").is_file()
-    assert [str(document["logical_id"]) for document in processed["documents"]] == ["notes/kept"]
-    assert "notes/lost" in cast(dict[str, object], processed["_organization_errors"])
-
-
-@pytest.mark.asyncio
-async def test_agent_shared_target_merge_rollback_keeps_independent_results(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root, name="主题丁")
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题乙" / "description.md").unlink()
-        context_pipeline._record_context_relocations(
-            relocations, {"主题乙/description.md": "主题丙/description.md"},
-        )
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n\n"
-            "乙目录说明正文。\n\n- [页二](../主题乙/页二.md)\n",
-            encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    _service, processed, sandbox, _source_ids = await _run_move_group_round(
-        tmp_path, monkeypatch, agent=agent, context=_existing_target_context,
-    )
-
-    root = sandbox / "context"
-    assert not (root / "主题丙").exists()
-    assert "甲目录独有说明正文。" in (root / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert "乙目录独有说明正文。" in (root / "主题乙" / "description.md").read_text(encoding="utf-8")
-    assert (root / "主题甲" / "页一.md").is_file()
-    assert (root / "主题乙" / "页二.md").is_file()
-    assert (root / "主题丁" / "新页.md").is_file()
-    root_description = (root / "description.md").read_text(encoding="utf-8")
-    assert "主题甲/description.md" in root_description
-    assert "主题乙/description.md" in root_description
-    assert "主题丁/description.md" in root_description
-    assert [str(document["logical_id"]) for document in processed["documents"]] == ["notes/kept"]
-    assert "notes/lost" in cast(dict[str, object], processed["_organization_errors"])
-
-
-@pytest.mark.asyncio
-async def test_agent_page_reusing_an_old_address_rejects_the_round(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        (root / "主题甲" / "丢失页.md").write_text(
-            "# 丢失页\n\n" + _move_group_markdown("notes/lost", 1), encoding="utf-8",
-        )
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [页一](页一.md)\n", encoding="utf-8",
-        )
-        # An independent result now lives at the old address of a withdrawn page.
-        (root / "主题甲").mkdir(parents=True, exist_ok=True)
-        (root / "主题甲" / "页一.md").write_text(
-            "# 页一\n\n" + _move_group_markdown("notes/kept", 0), encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    with pytest.raises(BaseError):
-        await _run_move_group_round(tmp_path, monkeypatch, agent=agent)
-
-    assert not (tmp_path / "workspace" / "context" / "主题乙").exists()
-
-
-@pytest.mark.asyncio
-async def test_agent_unattributable_integrity_error_rejects_the_round(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        (root / "主题甲" / "description.md").unlink()
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    with pytest.raises(BaseError, match="agent removed a description.md"):
-        await _run_move_group_round(tmp_path, monkeypatch, agent=agent)
-
-    assert not (tmp_path / "workspace" / "context" / "主题乙").exists()
-
-
-@pytest.mark.asyncio
-async def test_agent_sandbox_layout_violation_rejects_the_round(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        (root / "主题甲" / "丢失页.md").write_text(
-            "# 丢失页\n\n" + _move_group_markdown("notes/lost", 1), encoding="utf-8",
-        )
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [页一](页一.md)\n", encoding="utf-8",
-        )
-        # A write outside the allowed sandbox areas is never a rollback candidate.
-        (sandbox_path / "inputs").mkdir(parents=True, exist_ok=True)
-        (sandbox_path / "inputs" / "偷写.md").write_text("# 偷写\n", encoding="utf-8")
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    with pytest.raises(BaseError):
-        await _run_move_group_round(tmp_path, monkeypatch, agent=agent)
-
-    assert not (tmp_path / "workspace" / "context" / "主题乙").exists()
-
-
-@pytest.mark.asyncio
-async def test_agent_cancelled_round_publishes_no_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root, page="第一轮页")
-        (root / "主题乙" / "第一轮页.md").write_text(
-            "# 第一轮页\n\n# 第二标题\n\n" + _move_group_markdown("notes/kept", 0), encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path)
-        (root / "主题乙" / "半成品.md").write_text(
-            "# 半成品\n\n" + _move_group_markdown("notes/lost", 1), encoding="utf-8",
-        )
-        raise asyncio.CancelledError
-
-    with pytest.raises(asyncio.CancelledError):
-        await _run_move_group_round(tmp_path, monkeypatch, agent=agent)
-
-    assert not (tmp_path / "workspace" / "context" / "主题乙").exists()
-
-
-@pytest.mark.asyncio
-async def test_agent_rollback_uses_the_round_that_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root, page="第一轮页")
-        (root / "主题乙" / "第一轮页.md").write_text(
-            "# 第一轮页\n\n# 第二标题\n\n" + _move_group_markdown("notes/kept", 0), encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path)
-        # The next complete round replaces the first one completely.
-        (root / "主题乙" / "第一轮页.md").unlink()
-        _write_independent_topic(root, page="第二轮页")
-        (root / "主题甲" / "丢失页.md").write_text(
-            "# 丢失页\n\n" + _move_group_markdown("notes/lost", 1), encoding="utf-8",
-        )
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [页一](页一.md)\n", encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    _service, processed, sandbox, _source_ids = await _run_move_group_round(
-        tmp_path, monkeypatch, agent=agent,
-    )
-
-    root = sandbox / "context"
-    assert (root / "主题乙" / "第二轮页.md").is_file()
-    assert not (root / "主题乙" / "第一轮页.md").exists()
-    assert not (root / "主题丙").exists()
-    assert "甲目录独有说明正文。" in (root / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert [str(document["logical_id"]) for document in processed["documents"]] == ["notes/kept"]
-    assert "notes/lost" in cast(dict[str, object], processed["_organization_errors"])
-
-
-@pytest.mark.asyncio
-async def test_agent_hand_written_navigation_to_a_withdrawn_target_rejects_the_round(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root, name="主题丁")
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题乙" / "description.md").unlink()
-        context_pipeline._record_context_relocations(
-            relocations, {"主题乙/description.md": "主题丙/description.md"},
-        )
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n\n"
-            "乙目录说明正文。\n\n- [页二](../主题乙/页二.md)\n",
-            encoding="utf-8",
-        )
-        (root / "description.md").write_text(
-            "# Context\n\n- [主题丙](主题丙/description.md)\n- [主题乙](主题乙/description.md)\n"
-            "- [主题丁](主题丁/description.md)\n",
-            encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    outcomes: list[str] = []
-    original = context_pipeline._rollback_agent_move_groups
-
-    def recording(*args: Any, **kwargs: Any) -> str:
-        outcome = original(*args, **kwargs)
-        outcomes.append(outcome)
-        return outcome
-
-    monkeypatch.setattr(context_pipeline, "_rollback_agent_move_groups", recording)
-    with pytest.raises(BaseError):
-        await _run_move_group_round(tmp_path, monkeypatch, agent=agent, context=_existing_target_context)
-
-    # Managed navigation is rebuilt, a hand-written link to the withdrawn target is not.
-    assert outcomes == ["rejected"]
-    assert not (tmp_path / "workspace" / "context" / "主题丁").exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("live_change", "description_source", "expected"),
-    [
-        ("edit", True, "published"),
-        ("delete", True, "published"),
-        ("delete", False, "rejected"),
-    ],
-)
-async def test_agent_rollback_keeps_concurrent_live_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_change: str, description_source: bool, expected: str,
-) -> None:
-    from openjiuwen.harness.personal_context.context_levels import read_levels
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=asyncio.Queue())
-    history_source = _write_atomic_source(
-        tmp_path / "workspace" / "source-meta", locator="file:///history/page-one", title="历史来源",
-    )
-    context_root = tmp_path / "workspace" / "context"
-    topic = context_root / "主题甲"
-    topic.mkdir(parents=True)
-    (context_root / "description.md").write_text(
-        "# Context\n\n- [主题甲](主题甲/description.md)\n", encoding="utf-8",
-    )
-    description_markdown = "# 主题甲\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n"
-    if description_source:
-        description_markdown += f"\n[历史来源](../../source-meta/{history_source}.md)\n"
-    (topic / "description.md").write_text(description_markdown, encoding="utf-8")
-    (topic / "页一.md").write_text(
-        f"# 页一\n\n甲页既有正文。\n\n[历史来源](../../source-meta/{history_source}.md)\n", encoding="utf-8",
-    )
-    batch = FetchBatch(
-        batch_id="batch-1",
+def _pcs_migration_batch(batch_id: str, *names: str) -> FetchBatch:
+    return FetchBatch(
+        batch_id=batch_id,
         items=[
             RawChangeItem(
-                logical_id=locator,
-                revision_id=f"rev-{index + 1}",
-                operation="upsert",
-                title=locator,
-                content=f"{locator} 采集成果。",
-                original_ref=f"file:///{locator}",
+                logical_id=name, revision_id="rev-1", operation="upsert",
+                title=name, content=f"{name}采集成果。", original_ref=f"file:///{name}.md",
             )
-            for index, locator in enumerate(("notes/kept", "notes/lost"))
+            for name in names
         ],
     )
 
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        (root / "主题甲" / "丢失页.md").write_text(
-            "# 丢失页\n\n" + _move_group_markdown("notes/lost", 1), encoding="utf-8",
-        )
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [页一](页一.md)\n", encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
 
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent)
-    original_rollback = context_pipeline._rollback_agent_move_groups
-    outcomes: list[str] = []
+def test_pcs_migration_legacy_overflow_may_not_grow(tmp_path: Path) -> None:
+    start = _pcs_migration_context(tmp_path / "base", ("主题甲", "主题乙", "主题丙"))
+    candidate = tmp_path / "candidate"
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    context_pipeline._copy_tree(start, candidate)
+    (candidate / "主题甲" / "旧页.md").write_text("# 旧页\n\n只改正文。\n", encoding="utf-8")
+    _pcs_migration_candidate(start, candidate, sources, max_subdirectories=2)
 
-    def rollback_then_concurrent_publication(*args: object, **kwargs: object) -> str:
-        outcome = original_rollback(*args, **kwargs)
-        outcomes.append(outcome)
-        # Another run publishes the same page while this round is still validating.
-        live_page = context_root / "主题甲" / "页一.md"
-        if live_change == "delete":
-            live_page.unlink()
-        else:
-            live_page.write_text(
-                f"# 页一\n\n并发新版本正文。\n\n[历史来源](../../source-meta/{history_source}.md)\n",
-                encoding="utf-8",
-            )
-        return outcome
-
-    monkeypatch.setattr(context_pipeline, "_rollback_agent_move_groups", rollback_then_concurrent_publication)
-    cursors: list[set[str]] = []
-
-    def cursor_builder(completed: set[str]) -> tuple[str, bytes]:
-        cursors.append(set(completed))
-        return "state/cursors/notes.json", json.dumps({"completed": sorted(completed)}).encode("utf-8")
-
-    await service._process_batch_event("local", "run-move-group", batch)
-    if expected == "rejected":
-        # The concurrent retirement leaves the restored description without any
-        # route to an atomic source. Only the publish merge sees that, so the
-        # whole round is rejected and the pre-built cursor stays uncommitted.
-        with pytest.raises(ExecutionError, match="reference chain without an atomic source"):
-            await service._finish_run_event(
-                "local", "run-move-group", publication_plan={"cursor_builder": cursor_builder},
-            )
-        assert outcomes == ["clean"]
-        assert cursors == [{"notes/kept"}]
-        assert not (tmp_path / "state" / "cursors" / "notes.json").exists()
-        assert not (context_root / "主题甲" / "页一.md").exists()
-        assert not (context_root / "主题丙").exists()
-        assert not (context_root / "主题乙").exists()
-        assert not any(relative.startswith(("主题乙", "主题丙")) for relative in read_levels(service._home))
-        return
-
-    outcome = await service._finish_run_event(
-        "local", "run-move-group", publication_plan={"cursor_builder": cursor_builder},
+    addition = {"主题丁/description.md": "# 主题丁\n"}
+    addition["description.md"] = (
+        (candidate / "description.md").read_text(encoding="utf-8") + "- [主题丁](主题丁/description.md)\n"
     )
-
-    assert outcomes == ["clean"]
-    assert outcome is not None
-    assert outcome["completed_ids"] == {"notes/kept"}
-    assert "notes/lost" in cast(dict[str, object], outcome["errors"])
-    assert cursors == [{"notes/kept"}]
-    committed_cursor = json.loads((tmp_path / "state" / "cursors" / "notes.json").read_text(encoding="utf-8"))
-    assert committed_cursor == {"completed": ["notes/kept"]}
-    description_text = (context_root / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert "甲目录独有说明正文。" in description_text
-    assert not (context_root / "主题丙").exists()
-    assert (context_root / "主题乙" / "新页.md").is_file()
-    levels = read_levels(service._home)
-    assert levels.get("主题乙/新页.md") == "agent"
-    assert not any(relative.startswith("主题丙") for relative in levels)
-    if live_change == "delete":
-        assert not (context_root / "主题甲" / "页一.md").exists()
-        assert "](页一.md)" not in description_text
-    else:
-        assert "并发新版本正文。" in (context_root / "主题甲" / "页一.md").read_text(encoding="utf-8")
-
-
-def _rework10_nine_group_context(tmp_path: Path) -> None:
-    context_root = tmp_path / "workspace" / "context"
-    context_root.mkdir(parents=True)
-    links: list[str] = []
-    for index in range(9):
-        name = f"主题甲{index}"
-        topic = context_root / name
-        topic.mkdir()
-        (topic / "description.md").write_text(
-            f"# {name}\n\n{name}独有说明正文。\n\n- [页](页.md)\n", encoding="utf-8",
-        )
-        (topic / "页.md").write_text(f"# 页{index}\n\n{name}页既有正文。\n", encoding="utf-8")
-        links.append(f"- [{name}]({name}/description.md)")
-    (context_root / "description.md").write_text("# Context\n\n" + "\n".join(links) + "\n", encoding="utf-8")
+    _write_context_pages(candidate, addition)
+    with pytest.raises(BaseError, match="subdirector") as raised:
+        _pcs_migration_candidate(start, candidate, sources, max_subdirectories=2)
+    detail = raised.value.details["organization_diagnostic"]
+    assert (detail["reason"], detail["baseline"], detail["candidate"], detail["limit"]) == (
+        "capacity_worsened", "3", "4", "2",
+    )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("touch_archive", [False, True])
-async def test_agent_rollback_does_not_credit_a_source_through_an_untouched_page(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, touch_archive: bool,
+async def test_pcs_migration_publishes_rewritten_page_from_overfull_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
+    context = _pcs_migration_context(tmp_path, ("主题甲", "主题乙", "主题丙"))
+    # The old-page move itself is the regression. The new source reaches it
+    # from this run, not through a pre-existing link needing a separate rebase.
+    (context / "主题甲" / "旧页.md").write_text("# 旧页\n\n原有独立知识。\n", encoding="utf-8")
+    service = _pcs_migration_service(tmp_path, max_subdirectories=2)
 
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=asyncio.Queue())
-    source_root = tmp_path / "workspace" / "source-meta"
-    context_root = tmp_path / "workspace" / "context"
-    lost_source = _write_atomic_source(source_root, locator="file:///notes/lost", title="notes/lost")
-    _move_group_context(tmp_path)
-    archive = context_root / "主题归档"
-    archive.mkdir()
-    (archive / "description.md").write_text("# 主题归档\n\n- [旧页](旧页.md)\n", encoding="utf-8")
-    (archive / "旧页.md").write_text(
-        "# 旧页\n\n旧页既有正文。\n\n"
-        + _source_link(
-            page_relative="主题归档/旧页.md",
-            final_context_root=context_root,
-            source_root=source_root,
-            source_id=lost_source,
-            label="旧来源",
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    (context_root / "description.md").write_text(
-        "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题归档](主题归档/description.md)\n",
-        encoding="utf-8",
-    )
-    batch = FetchBatch(
-        batch_id="batch-1",
-        items=[
-            RawChangeItem(
-                logical_id=locator,
-                revision_id=f"rev-{index + 1}",
-                operation="upsert",
-                title=locator,
-                content=f"{locator} 采集成果。",
-                original_ref=f"file:///{locator}",
-            )
-            for index, locator in enumerate(("notes/kept", "notes/lost"))
-        ],
-    )
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        (root / "主题乙").mkdir(parents=True, exist_ok=True)
-        (root / "主题乙" / "description.md").write_text("# 主题乙\n\n- [新页](新页.md)\n", encoding="utf-8")
-        (root / "主题乙" / "新页.md").write_text(
-            "# 新页\n\n" + _move_group_markdown("notes/kept", 0) + "\n[旧页](../主题归档/旧页.md)\n",
-            encoding="utf-8",
-        )
-        if touch_archive:
-            old_page = root / "主题归档" / "旧页.md"
-            old_page.write_bytes(old_page.read_bytes() + b"\n")
-        (root / "主题甲" / "丢失页.md").write_text(
-            "# 丢失页\n\n" + _move_group_markdown("notes/lost", 1), encoding="utf-8",
-        )
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [页一](页一.md)\n", encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
+    async def agent(**kwargs: Any) -> str:
+        root = kwargs["sandbox_path"] / "context"
+        page = root / "主题甲" / "旧页.md"
+        page.write_text(page.read_text(encoding="utf-8") + "\n把本轮资料写进原有知识页。[[ref:0]]\n", encoding="utf-8")
+        await kwargs["recluster_apply"]({"主题甲": "主题乙/主题甲"}, ["."])
+        kwargs["validate_result"]("done", kwargs["sandbox_path"])
         return "done"
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent)
-    cursors: list[set[str]] = []
+    await service._process_batch_event("local", "move-review", _pcs_migration_batch("b1", "notes/move"))
+    result = await service._finish_run_event("local", "move-review")
+    assert result["completed_ids"] == {"notes/move"}, result
+    assert not result["errors"]
+    assert not (context / "主题甲").exists()
+    moved = context / "主题乙" / "主题甲"
+    assert "把本轮资料写进原有知识页。" in (moved / "旧页.md").read_text(encoding="utf-8")
+    assert "主题甲独有说明。" in (moved / "description.md").read_text(encoding="utf-8")
+    assert {path.name for path in context.iterdir() if path.is_dir()} == {"主题乙", "主题丙"}
 
-    def cursor_builder(completed: set[str]) -> tuple[str, bytes]:
-        cursors.append(set(completed))
-        return "state/cursors/notes.json", json.dumps({"completed": sorted(completed)}).encode("utf-8")
 
-    await service._process_batch_event("local", "run-move-group", batch)
-    outcome = await service._finish_run_event(
-        "local", "run-move-group", publication_plan={"cursor_builder": cursor_builder},
-    )
-
-    assert outcome is not None, outcome
-    assert outcome["completed_ids"] == {"notes/kept"}, outcome
-    assert "notes/lost" in cast(dict[str, object], outcome["errors"]), outcome["errors"]
-    assert cursors == [{"notes/kept"}]
-    committed_cursor = json.loads((tmp_path / "state" / "cursors" / "notes.json").read_text(encoding="utf-8"))
-    assert committed_cursor == {"completed": ["notes/kept"]}
-    published = tmp_path / "workspace" / "context"
-    assert (published / "主题归档" / "旧页.md").is_file()
-    assert "甲目录独有说明正文。" in (published / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert not (published / "主题丙").exists()
-    assert (published / "主题乙" / "新页.md").is_file()
-    assert not (published / "主题甲" / "丢失页.md").exists()
-    from openjiuwen.harness.personal_context.context_levels import read_levels
-
-    assert read_levels(service._home).get("主题乙/新页.md") == "agent"
-    assert not any(path.startswith("主题丙") for path in read_levels(service._home))
-    assert read_levels(service._home).get("主题甲/页一.md", "unknown") == "unknown"
-    kept_bytes = (published / "主题乙" / "新页.md").read_bytes()
-    archive_bytes = (published / "主题归档" / "旧页.md").read_bytes()
-    assert "旧页既有正文。" in archive_bytes.decode("utf-8")
-    retry = FetchBatch(
-        batch_id="batch-2",
-        items=[item for item in batch.items if item.logical_id not in committed_cursor["completed"]],
-    )
-    assert [item.logical_id for item in retry.items] == ["notes/lost"]
-
-    async def retry_agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        root = sandbox_path / "context"
-        (root / "主题乙" / "补采页.md").write_text(
-            "# 补采页\n\n" + _move_group_markdown("notes/lost", 0), encoding="utf-8",
+@pytest.mark.parametrize("occupied", [False, True], ids=["shared-new-target", "existing-target"])
+def test_pcs_migration_does_not_trade_original_descriptions_for_page_identity(
+    tmp_path: Path, occupied: bool,
+) -> None:
+    start = tmp_path / "workspace" / "context"
+    sources = tmp_path / "workspace" / "source-meta"
+    target = "主题乙" if occupied else "主题丙"
+    roots: dict[str, str] = {}
+    target_pages: dict[str, str] = {}
+    descriptions: dict[str, str] = {}
+    moves: dict[str, str] = {}
+    for topic, stem in (("主题甲", "甲页"), ("主题乙", "乙页")):
+        page = f"{topic}/{stem}.md"
+        description = f"{topic}/description.md"
+        source = _write_atomic_source(sources, locator=f"file:///notes/{stem}.md")
+        link = _source_link(
+            page_relative=description, final_context_root=start, source_root=sources, source_id=source,
         )
-        (root / "主题乙" / "description.md").write_text(
-            "# 主题乙\n\n- [新页](新页.md)\n- [补采页](补采页.md)\n", encoding="utf-8",
-        )
-        assert cast(Any, kwargs["validate_result"])("done", sandbox_path) == []
-        return "done"
+        descriptions[topic] = f"{topic}独有说明。\n\n- [{stem}]({stem}.md)\n\n{link}\n"
+        roots[description] = f"# {topic}\n\n{descriptions[topic]}"
+        roots[page] = f"# {stem}\n\n原有正文。\n\n{link}\n"
+        target_pages[f"{target}/{stem}.md"] = roots[page]
+        if topic != target:
+            moves[description] = f"{target}/description.md"
+            moves[page] = f"{target}/{stem}.md"
 
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", retry_agent)
-    await service._process_batch_event("local", "run-refetch", retry)
-    retry_outcome = await service._finish_run_event(
-        "local", "run-refetch", publication_plan={"cursor_builder": cursor_builder},
+    roots["description.md"] = "# Context\n\n- [甲](主题甲/description.md)\n- [乙](主题乙/description.md)\n"
+    target_pages["description.md"] = f"# Context\n\n- [{target}]({target}/description.md)\n"
+    destination = f"{target}/description.md"
+    original = f"# {target}\n\n{descriptions['主题甲']}\n{descriptions['主题乙']}"
+    target_pages[destination] = original
+    _write_context_pages(start, roots)
+    candidate = tmp_path / "candidate"
+    _write_context_pages(candidate, target_pages)
+    _pcs_migration_candidate(start, candidate, sources, moves=moves)
+
+    # Preserve every source link and ordinary page byte; only the original
+    # description is no longer present as visible body in the target.
+    unique = "主题乙独有说明。"
+    (candidate / destination).write_text(
+        original.replace(unique, f"```text\n{unique}\n```", 1), encoding="utf-8",
     )
-    assert retry_outcome is not None
-    assert retry_outcome["completed_ids"] == {"notes/lost"}
-    assert cursors == [{"notes/kept"}, {"notes/lost"}]
-    assert (published / "主题乙" / "新页.md").read_bytes() == kept_bytes
-    assert (published / "主题归档" / "旧页.md").read_bytes() == archive_bytes
-    assert "notes/lost 采集成果。" in (published / "主题乙" / "补采页.md").read_text(encoding="utf-8")
-    assert "甲目录独有说明正文。" in (published / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert not (published / "主题丙").exists()
-    assert not (published / "主题甲" / "丢失页.md").exists()
+    with pytest.raises(BaseError) as raised:
+        _pcs_migration_candidate(start, candidate, sources, moves=moves)
+    detail = raised.value.details["organization_diagnostic"]
+    assert detail["reason"] == ("description_body_lost" if occupied else "description_missing")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("context_reference", [False, True, "indirect"])
-async def test_agent_rollback_does_not_complete_a_deletion_it_restored(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_reference: bool | str,
+async def test_pcs_migration_partial_publish_cursor_rechecks_only_unfinished_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
+    from openjiuwen.harness.personal_context.config import PersonalContextFetchServiceConfig
+    from openjiuwen.harness.personal_context.fetch import local_files
+    from openjiuwen.harness.personal_context.fetch.cursor_selection import record_completed_candidates
 
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=asyncio.Queue())
-    context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    kept_source = _write_atomic_source(source_root, locator="notes/kept", title="notes/kept")
-    deleted_one = _write_atomic_source(source_root, locator="notes/deleted-one", title="notes/deleted-one")
-    topic = context_root / "主题甲"
-    topic.mkdir(parents=True)
-    (topic / "description.md").write_text(
-        "# 主题甲\n\n甲目录独有说明正文。\n\n- [删除页一](删除页一.md)\n", encoding="utf-8",
+    source = tmp_path / "synthetic-inputs"
+    source.mkdir()
+    for i, name in enumerate(("keep.md", "retry.md")):
+        path = source / name
+        path.write_text(f"# {name}\n\n原始资料正文。\n", encoding="utf-8")
+        os.utime(path, (1_700_000_000 - i, 1_700_000_000 - i))
+    provider = local_files.LocalFilesFetchService(
+        PersonalContextFetchServiceConfig(
+            service_id="local", provider="local_files", enabled=True,
+            time_range={"mode": "all"}, source={"root_dir": str(source)},
+        ),
+        home=tmp_path,
     )
-    (topic / "删除页一.md").write_text(
-        "# 删除页一\n\n删除页一既有正文。\n\n"
-        + _source_link(
-            page_relative="主题甲/删除页一.md",
-            final_context_root=context_root,
-            source_root=source_root,
-            source_id=deleted_one,
-            label="已删来源一",
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    if context_reference:
-        (topic / "删除页一.md").write_text(
-            "# 删除页一\n\n删除页一既有正文。\n\n[来源材料](托管页.md)\n", encoding="utf-8",
-        )
-    held_source = _write_atomic_source(source_root, locator="notes/held", title="notes/held")
+    context = _pcs_migration_context(tmp_path, ("主题甲",))
+    service = _pcs_migration_service(tmp_path)
+    now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    relative_cursor = "state/cursors/local.json"
+    cursor_file = tmp_path / relative_cursor
+
+    async def organize(**kwargs: Any) -> str:
+        root = kwargs["sandbox_path"] / "context"
+        _write_context_pages(root, {
+            "主题甲/丢失页.md": "# 丢失页\n\n无法保留的修改。[[ref:1]]\n",
+            "主题乙/description.md": "# 主题乙\n\n- [新页](新页.md)\n",
+            "主题乙/新页.md": "# 新页\n\n独立采集成果。[[ref:0]]\n",
+        })
+        _pcs_migration_move_group(kwargs)
+        (root / "主题丙" / "description.md").write_text("# 主题丙\n\n- [旧页](旧页.md)\n", encoding="utf-8")
+        kwargs["validate_result"]("done", kwargs["sandbox_path"])
+        return "done"
+
+    async def repair(**kwargs: Any) -> str:
+        _write_context_pages(kwargs["sandbox_path"] / "context", {
+            "主题乙/description.md": "# 主题乙\n\n- [新页](新页.md)\n- [补采页](补采页.md)\n",
+            "主题乙/补采页.md": "# 补采页\n\n已完成补采。[[ref:0]]\n",
+        })
+        kwargs["validate_result"]("done", kwargs["sandbox_path"])
+        return "done"
+
+    async def publish(run_id: str, names: list[str]) -> dict[str, object]:
+        previous = json.loads(cursor_file.read_bytes()) if cursor_file.exists() else None
+        rows = await provider.prepare_run(run_id=run_id, run_started_at=now, cursor=previous)
+        assert [row["relative_path"] for row in rows] == names
+        versions = {local_files._logical_id(source, row["relative_path"]): row for row in rows}
+
+        def commit_cursor(completed: set[str]) -> tuple[str, bytes]:
+            updated = record_completed_candidates(previous, tuple(versions[key] for key in completed))
+            return relative_cursor, json.dumps(updated, sort_keys=True).encode("utf-8")
+
+        async for batch in provider.fetch(run_id=run_id, cursor=previous, candidates=rows):
+            assert not batch.failures and not batch.skipped_offsets
+            await service._process_batch_event("local", run_id, batch)
+        return await service._finish_run_event("local", run_id, publication_plan={"cursor_builder": commit_cursor})
+
+    keep_id = local_files._logical_id(source, "keep.md")
+    retry_id = local_files._logical_id(source, "retry.md")
+    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", organize)
+    first = await publish("first", ["keep.md", "retry.md"])
+    assert first["completed_ids"] == {keep_id}, first
+    assert set(first["errors"]) == {retry_id}
+    assert "主题甲独有说明。" in (context / "主题甲" / "description.md").read_text(encoding="utf-8")
+    assert not (context / "主题甲" / "丢失页.md").exists()
+    assert not (context / "主题丙").exists()
+    kept = (context / "主题乙" / "新页.md").read_bytes()
+    assert "独立采集成果。" in kept.decode("utf-8")
+
+    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", repair)
+    second = await publish("retry", ["retry.md"])
+    assert second["completed_ids"] == {retry_id}, second
+    assert not second["errors"]
+    assert (context / "主题乙" / "新页.md").read_bytes() == kept
+    assert (context / "主题乙" / "补采页.md").is_file()
+    assert await provider.prepare_run(
+        run_id="done", run_started_at=now, cursor=json.loads(cursor_file.read_bytes()),
+    ) == ()
+
+
+@pytest.mark.asyncio
+async def test_pcs_migration_rollback_cannot_acknowledge_a_restored_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _pcs_migration_context(tmp_path, ("主题甲",))
+    sources = tmp_path / "workspace" / "source-meta"
+    service = _pcs_migration_service(tmp_path)
+    deleted = _write_atomic_source(sources, locator="notes/deleted")
+    held = _write_atomic_source(sources, locator="notes/held")
+    index = (context / "主题甲" / "description.md").read_text(encoding="utf-8")
     held_link = _source_link(
-        page_relative="主题甲/删除页一.md", final_context_root=context_root,
-        source_root=source_root, source_id=held_source, label="保留来源",
+        page_relative="主题甲/旧页.md", final_context_root=context, source_root=sources, source_id=held,
     )
-    aggregate = topic / "删除页一.md"
-    aggregate.write_text(aggregate.read_text(encoding="utf-8") + "\n" + held_link + "\n", encoding="utf-8")
-    deleted_two = _write_atomic_source(source_root, locator="notes/deleted-two", title="notes/deleted-two")
-    independent_topic = context_root / "主题乙"
-    independent_topic.mkdir()
-    (independent_topic / "description.md").write_text("# 主题乙\n", encoding="utf-8")
-    if context_reference == "indirect":
-        (topic / "删除页一.md").write_text(
-            "# 删除页一\n\n删除页一既有正文。\n\n[间接材料](../主题乙/中转页.md)\n\n" + held_link + "\n",
-            encoding="utf-8",
-        )
-        (independent_topic / "中转页.md").write_text(
-            "# 中转页\n\n" + _source_link(
-                page_relative="主题乙/中转页.md", final_context_root=context_root,
-                source_root=source_root, source_id=deleted_one, label="间接来源",
-            ) + "\n\n" + held_link + "\n", encoding="utf-8",
-        )
-    independent_page = independent_topic / "独立删除页.md"
-    independent_page.write_text(
-        f"# 独立删除页\n\n<!-- personal-context-managed-source: {deleted_two} -->\n\n"
-        + _source_link(
-            page_relative="主题乙/独立删除页.md", final_context_root=context_root,
-            source_root=source_root, source_id=deleted_two, label="来源二",
-        ) + "\n", encoding="utf-8",
+    deleted_link = _source_link(
+        page_relative="主题甲/旧页.md", final_context_root=context, source_root=sources, source_id=deleted,
     )
-    managed_page = topic / "托管页.md"
-    managed_page.write_text(
-        f"# 托管页\n\n<!-- personal-context-managed-source: {deleted_one} -->\n\n"
-        + _source_link(
-            page_relative="主题甲/托管页.md", final_context_root=context_root,
-            source_root=source_root, source_id=deleted_one, label="来源",
-        ) + "\n", encoding="utf-8",
-    )
-    (topic / "description.md").write_text(
-        "# 主题甲\n\n甲目录独有说明正文。\n\n- [删除页一](删除页一.md)\n", encoding="utf-8",
-    )
-    (context_root / "description.md").write_text(
-        "# Context\n\n- [主题甲](主题甲/description.md)\n", encoding="utf-8",
-    )
+    _write_context_pages(context, {
+        "主题甲/description.md": index,
+        "主题甲/旧页.md": f"# 旧页\n\n已有知识。\n\n{deleted_link}\n\n{held_link}\n",
+        "主题甲/托管页.md": (
+            f"# 托管页\n\n<!-- personal-context-managed-source: {deleted} -->\n\n{deleted_link}\n"
+        ),
+    })
 
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [删除页一](删除页一.md)\n", encoding="utf-8",
-        )
-        (root / "主题丙" / "删除页一.md").write_text(
-            "# 删除页一\n\n改写后的正文。\n\n" + held_link + "\n", encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
+    async def organize(**kwargs: Any) -> str:
+        root = _pcs_migration_move_group(kwargs)
+        _write_context_pages(root, {
+            "主题丙/description.md": "# 主题丙\n\n- [旧页](旧页.md)\n",
+            "主题丙/旧页.md": f"# 旧页\n\n删除来源后修改的知识。\n\n{held_link}\n",
+            "主题乙/description.md": "# 主题乙\n\n- [新页](新页.md)\n",
+            "主题乙/新页.md": "# 新页\n\n独立采集成果。[[ref:0]]\n",
+        })
+        kwargs["validate_result"]("done", kwargs["sandbox_path"])
         return "done"
 
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent)
-    batch = FetchBatch(
-        batch_id="batch-1", items=[RawChangeItem(
-            logical_id="notes/kept", revision_id="rev-kept", operation="upsert",
-            title="notes/kept", content="notes/kept 采集成果。", original_ref="notes/kept",
-        )],
-    )
-    prepare_finish = service._prepare_run_finish_io
-    deletions = ["notes/deleted-one", "notes/deleted-two"]
+    prepare = service._prepare_run_finish_io
 
-    def prepare_with_deletions(sandbox: Path, state: dict[str, object]) -> dict[str, object]:
-        for batch_id in cast(list[str], state["batch_ids"]):
-            (sandbox / "inputs" / "records" / batch_id).mkdir(parents=True, exist_ok=True)
-        processed = prepare_finish(sandbox, state)
-        processed["deleted_ids"] = list(deletions)
+    def with_deleted_sources(sandbox: Path, state: dict[str, object]) -> dict[str, object]:
+        processed = prepare(sandbox, state)
+        processed["deleted_ids"] = ["notes/deleted"]
         return processed
 
-    monkeypatch.setattr(service, "_prepare_run_finish_io", prepare_with_deletions)
-    cursors: list[set[str]] = []
-
     def cursor_builder(completed: set[str]) -> tuple[str, bytes]:
-        cursors.append(set(completed))
-        return "state/cursors/notes.json", json.dumps({"completed": sorted(completed)}).encode("utf-8")
+        return "state/cursors/local.json", json.dumps(sorted(completed)).encode("utf-8")
 
-    await service._process_batch_event("local", "run-move-group", batch)
-    source_ids = cast(dict[str, str], service._run_states[("local", "run-move-group")]["source_id_by_logical_id"])
-    source_ids.update({"notes/deleted-one": deleted_one, "notes/deleted-two": deleted_two})
-    aliases = cast(dict[str, str], service._run_states[("local", "run-move-group")]["source_alias_by_id"])
-    aliases.update({deleted_one: "[[ref:1]]", deleted_two: "[[ref:2]]"})
-    outcome = await service._finish_run_event(
-        "local", "run-move-group", publication_plan={"cursor_builder": cursor_builder},
+    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", organize)
+    monkeypatch.setattr(service, "_prepare_run_finish_io", with_deleted_sources)
+    await service._process_batch_event("local", "delete", _pcs_migration_batch("batch", "notes/kept"))
+    state = service._run_states["local", "delete"]
+    state["source_id_by_logical_id"]["notes/deleted"] = deleted
+    state["source_alias_by_id"][deleted] = "[[ref:1]]"
+    result = await service._finish_run_event("local", "delete", publication_plan={"cursor_builder": cursor_builder})
+    assert result["completed_ids"] == {"notes/kept"}, result
+    assert set(result["errors"]) == {"notes/deleted"}
+    assert json.loads((tmp_path / "state/cursors/local.json").read_bytes()) == ["notes/kept"]
+    assert deleted in (context / "主题甲" / "托管页.md").read_text(encoding="utf-8")
+    assert not (context / "主题丙").exists()
+    assert (context / "主题乙" / "新页.md").is_file()
+
+
+def test_pcs_migration_source_attribution_cannot_be_bypassed_by_a_move_record(tmp_path: Path) -> None:
+    start = _pcs_migration_context(tmp_path / "original", ("主题甲", "主题乙"))
+    sources = start.parent / "source-meta"
+    expected = _write_atomic_source(sources, locator="file:///notes/old.md")
+    extra = _write_atomic_source(sources, locator="file:///notes/new.md")
+    source_page = "主题甲/旧页.md"
+    target_page = "主题乙/移入页.md"
+    old_link = _source_link(
+        page_relative=source_page, final_context_root=start, source_root=sources, source_id=expected,
     )
-    assert outcome is not None
-    assert outcome["completed_ids"] == {"notes/kept", "notes/deleted-two"}, {
-        key: (str(error), getattr(error, "details", None))
-        for key, error in cast(dict[str, BaseException], outcome["errors"]).items()
-    }
-    assert set(cast(dict[str, object], outcome["errors"])) == {"notes/deleted-one"}
-    committed = json.loads((tmp_path / "state/cursors/notes.json").read_text(encoding="utf-8"))
-    assert set(committed["completed"]) == {"notes/kept", "notes/deleted-two"}
-    published = tmp_path / "workspace" / "context"
-    assert (published / "主题甲" / "删除页一.md").is_file()
-    assert deleted_one in (published / "主题甲" / "托管页.md").read_text(encoding="utf-8")
-    assert "托管页.md" in (published / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert not (published / "主题乙" / "独立删除页.md").exists()
-    assert not (published / "主题丙").exists()
-    kept_bytes = (published / "主题乙" / "新页.md").read_bytes()
-    from openjiuwen.harness.personal_context.context_levels import read_levels
-
-    assert read_levels(service._home).get("主题乙/新页.md") == "agent"
-    assert not any(path.startswith("主题丙") for path in read_levels(service._home))
-    deletions[:] = [logical_id for logical_id in deletions if logical_id not in committed["completed"]]
-    assert deletions == ["notes/deleted-one"]
-
-    async def retry_agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        root = sandbox_path / "context"
-        (root / "description.md").write_text(
-            "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n", encoding="utf-8",
-        )
-        if context_reference == "indirect":
-            (root / "主题乙" / "中转页.md").write_text(
-                "# 中转页\n\n保留的中转材料。\n\n" + held_link + "\n", encoding="utf-8",
-            )
-        (root / "主题甲" / "删除页一.md").write_text(
-            "# 删除页一\n\n保留的独立知识。\n\n" + held_link + "\n", encoding="utf-8",
-        )
-        (root / "主题甲" / "description.md").write_text(
-            "# 主题甲\n\n甲目录独有说明正文。\n\n- [删除页一](删除页一.md)\n", encoding="utf-8",
-        )
-        assert cast(Any, kwargs["validate_result"])("done", sandbox_path) == []
-        return "done"
-
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", retry_agent)
-    await service._process_batch_event("local", "run-refetch", FetchBatch(batch_id="retry", items=[]))
-    retry_sources = cast(dict[str, str], service._run_states[("local", "run-refetch")]["source_id_by_logical_id"])
-    retry_sources["notes/deleted-one"] = deleted_one
-    retry_aliases = cast(dict[str, str], service._run_states[("local", "run-refetch")]["source_alias_by_id"])
-    retry_aliases[deleted_one] = "[[ref:0]]"
-    retried = await service._finish_run_event(
-        "local", "run-refetch", publication_plan={"cursor_builder": cursor_builder},
+    added_link = _source_link(
+        page_relative=target_page, final_context_root=start, source_root=sources, source_id=extra,
     )
-    assert retried is not None
-    assert retried["completed_ids"] == {"notes/deleted-one"}, retried
-    assert cursors == [{"notes/kept", "notes/deleted-two"}, {"notes/deleted-one"}]
-    assert not (published / "主题甲" / "托管页.md").exists()
-    assert not (published / "主题乙" / "独立删除页.md").exists()
-    assert (published / "主题乙" / "新页.md").read_bytes() == kept_bytes
-
-
-@pytest.mark.asyncio
-async def test_agent_deleted_move_target_rolls_back_its_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        (root / "主题丙").mkdir(parents=True, exist_ok=True)
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲/页一.md", "destination_path": "主题丙/页一.md"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "页一.md").unlink()
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    _service, processed, sandbox, _source_ids = await _run_move_group_round(
-        tmp_path, monkeypatch, agent=agent, locators=("notes/kept",),
-    )
-
-    root = sandbox / "context"
-    assert (root / "主题甲" / "页一.md").is_file()
-    assert "甲页既有正文。" in (root / "主题甲" / "页一.md").read_text(encoding="utf-8")
-    assert not (root / "主题丙").exists()
-    assert (root / "主题乙" / "新页.md").is_file()
-    assert [str(document["logical_id"]) for document in processed["documents"]] == ["notes/kept"]
-
-
-@pytest.mark.asyncio
-async def test_agent_page_deleted_without_a_move_record_rejects_the_round(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        (root / "主题甲" / "页一.md").unlink()
-        assert validate_result("done", sandbox_path) == []
-        return "done"
+    _write_context_pages(start, {source_page: f"# 旧页\n\n原有正文。\n\n{old_link}\n"})
+    candidate = tmp_path / "candidate"
+    context_pipeline._copy_tree(start, candidate)
+    (candidate / source_page).unlink()
+    _write_context_pages(candidate, {
+        "主题甲/description.md": "# 主题甲\n\n主题甲独有说明。\n",
+        "主题乙/description.md": "# 主题乙\n\n主题乙独有说明。\n\n- [旧页](旧页.md)\n- [移入页](移入页.md)\n",
+        target_page: f"# 移入页\n\n改写正文。\n\n{old_link}\n\n{added_link}\n",
+    })
 
     with pytest.raises(BaseError, match="not exclusively linked to deleted sources"):
-        await _run_move_group_round(tmp_path, monkeypatch, agent=agent, locators=("notes/kept",))
+        _pcs_migration_candidate(start, candidate, sources)
+    moves = {source_page: target_page}
+    _pcs_migration_candidate(start, candidate, sources, moves=moves)
 
-    assert not (tmp_path / "workspace" / "context" / "主题乙").exists()
-
-
-@pytest.mark.asyncio
-async def test_agent_rolls_back_every_independent_failed_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        for index in range(9):
-            moved = _move_context_path(
-                sandbox_path,
-                {"source_path": f"主题甲{index}", "destination_path": f"主题丙{index}"},
-                relocations,
-            )
-            assert moved.success, moved.error
-            (root / f"主题丙{index}" / "description.md").write_text(
-                f"# 主题丙{index}\n\n- [页](页.md)\n", encoding="utf-8",
-            )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    outcomes: list[str] = []
-    original = context_pipeline._rollback_agent_move_groups
-
-    def recording(*args: Any, **kwargs: Any) -> str:
-        outcome = original(*args, **kwargs)
-        outcomes.append(outcome)
-        return outcome
-
-    monkeypatch.setattr(context_pipeline, "_rollback_agent_move_groups", recording)
-    _service, processed, sandbox, _source_ids = await _run_move_group_round(
-        tmp_path, monkeypatch, agent=agent, locators=("notes/kept",), context=_rework10_nine_group_context,
-    )
-
-    root = sandbox / "context"
-    assert outcomes == ["clean"]
-    for index in range(9):
-        description = (root / f"主题甲{index}" / "description.md").read_text(encoding="utf-8")
-        assert f"主题甲{index}独有说明正文。" in description
-        assert (root / f"主题甲{index}" / "页.md").is_file()
-        assert not (root / f"主题丙{index}").exists()
-    assert (root / "主题乙" / "新页.md").is_file()
-    assert [str(document["logical_id"]) for document in processed["documents"]] == ["notes/kept"]
-
-
-def test_agent_rollback_without_new_group_progress_rejects(tmp_path: Path) -> None:
-    start_root = tmp_path / "start"
-    (start_root / "主题甲").mkdir(parents=True)
-    (start_root / "主题甲" / "description.md").write_text(
-        "# 主题甲\n\n甲目录独有说明正文。\n\n- [页一](页一.md)\n", encoding="utf-8",
-    )
-    (start_root / "主题甲" / "页一.md").write_text("# 页一\n\n甲页既有正文。\n", encoding="utf-8")
-    sandbox = tmp_path / "sandbox"
-    root = sandbox / "context"
-    context_pipeline._copy_tree(start_root, root)
-    (root / "主题乙").mkdir()
-    (root / "主题乙" / "新页.md").write_text("# 新页\n\n独立采集成果。\n", encoding="utf-8")
-    baseline = context_pipeline._snapshot_managed_files(start_root)
-    processed: dict[str, object] = {"documents": [{"logical_id": "notes/kept"}], "deleted_ids": []}
-    relocations = {"主题甲/页一.md": "主题丙/页一.md"}
-    failure = context_pipeline._attributable_integrity_error(
-        "agent move lost the body of its original description",
-        reason="description_body_lost",
-        original="主题甲/description.md",
-        target="主题丙/description.md",
-    )
-    validated: list[int] = []
-
-    def validate(_text: str, _sandbox: Path) -> list[str]:
-        validated.append(1)
-        return []
-
-    outcome = context_pipeline._rollback_agent_move_groups(
-        processed,
-        sandbox=sandbox,
-        start_root=start_root,
-        context_baseline=baseline,
-        source_root=tmp_path / "source-meta",
-        final_context_root=root,
-        source_ids={"notes/kept": "src_" + "1" * 32},
-        deleted_source_ids=set(),
-        alias_targets={},
-        validate=validate,
-        failure=failure,
-        relocations=relocations,
-        baseline_original_by_candidate={},
-        attribution=context_pipeline._agent_move_attribution(failure),
-        candidate_root=None,
-    )
-
-    # No trusted mapping joins the attributed group, so repeating it cannot
-    # make progress and the whole round stays rejected.
-    assert outcome == "rejected"
-    assert validated == []
-    assert (root / "主题甲" / "页一.md").is_file()
+    (candidate / target_page).write_text(f"# 移入页\n\n改写正文。\n\n{added_link}\n", encoding="utf-8")
+    with pytest.raises(BaseError, match="lost the sources") as raised:
+        _pcs_migration_candidate(start, candidate, sources, moves=moves)
+    assert raised.value.details["organization_diagnostic"]["reason"] == "move_sources_lost"
