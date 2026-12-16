@@ -114,6 +114,8 @@ Skill 和子智能体编排均以 `graph.metadata.status=ready` 返回有效任�
 
 ## 管理构建与产物
 
+分类索引状态字段 `build_supported` 供宿主判断是否启动构建。启用检索后，当构建清单中技能与专家的候选元数据合计达到 `retrieval.prompt.candidate_budget_tokens` 时，该字段为真。会话技能提示仍按当前可见技能计算预算。
+
 通过 `runtime.retrieval.status()` 和 `runtime.orchestration.status()` 查看索引与图的状态。两者都支持 `read()` 读取当前产物，关系图还可用 `read(version)` 读取指定版本。首次构建会绑定技能来源，旧版本留下的空图目录或仅含空发布锁的图目录可以继续使用，检查时忽略普通的 Finder 元数据文件 `.DS_Store`。构建可传 `progress` 接收进度，用 `await cancel_build()` 取消。默认配置下，重建失败或取消时仍可读取上次成功发布的版本。
 
 分类树和图谱并发写同一指纹目录时，后到的构建会等待写入完成。等待期间可取消该构建，持锁任务可继续。增量构建取得锁后按现有规则复用指纹。
