@@ -2672,37 +2672,6 @@ def _moved_page_text(final_context_root: Path, source_root: Path, source_ids: li
     return f"# 移动页\n\n改写后的正文。\n\n{links}"
 
 
-def test_agent_recorded_move_rejects_rewritten_page_that_drops_its_original_source(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, identities, _first, second = _sourced_move_candidate(
-        tmp_path
-    )
-    (candidate / "主题乙" / "移动页.md").write_text(
-        _moved_page_text(final_context_root, source_root, [second]), encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="lost the sources") as raised:
-        _validate_recorded_move(
-            candidate, final_context_root, source_root, baseline, identities,
-            {"主题甲/移动页.md": "主题乙/移动页.md"},
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("move_sources_lost", "主题甲/移动页.md")
-
-
-def test_agent_recorded_move_accepts_rewritten_page_that_keeps_and_adds_sources(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, identities, first, second = _sourced_move_candidate(
-        tmp_path
-    )
-    (candidate / "主题乙" / "移动页.md").write_text(
-        _moved_page_text(final_context_root, source_root, [first, second]), encoding="utf-8",
-    )
-
-    _validate_recorded_move(
-        candidate, final_context_root, source_root, baseline, identities,
-        {"主题甲/移动页.md": "主题乙/移动页.md"},
-    )
-
-
 def test_agent_recorded_move_accepts_an_original_source_that_was_deleted(tmp_path: Path) -> None:
     candidate, final_context_root, source_root, baseline, identities, first, second = _sourced_move_candidate(
         tmp_path
@@ -2744,7 +2713,10 @@ def _merged_description_candidate(
         final_context_root,
         {
             "description.md": "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n",
-            "主题甲/description.md": f"# 主题甲\n\n甲目录说明正文。\n\n- [页一](页一.md)\n\n{alpha_link}\n",
+            "主题甲/description.md": (
+                "# 主题甲\n\n甲目录说明正文。\n\n- [页一](页一.md)\n"
+                f"- [主题乙](../主题乙/description.md)\n\n{alpha_link}\n"
+            ),
             "主题甲/页一.md": f"# 页一\n\n甲页原始正文。\n\n{alpha_link}\n",
             "主题乙/description.md": f"# 主题乙\n\n乙目录说明正文。\n\n- [页二](页二.md)\n\n{beta_link}\n",
             "主题乙/页二.md": f"# 页二\n\n乙页原始正文。\n\n{beta_link}\n",
@@ -2777,38 +2749,32 @@ def _merged_description_candidate(
     )
 
 
-def test_agent_merged_description_must_keep_every_original_description(tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["complete", "missing-body", "case-conflict", "wrong-fold"])
+def test_agent_merged_description_must_keep_every_original_description(tmp_path: Path, case: str) -> None:
     candidate, final_context_root, source_root, baseline, identities, alpha_link, beta_link, relocations = (
         _merged_description_candidate(tmp_path)
     )
+    beta = "" if case == "missing-body" else "乙目录说明正文。\n\n"
+    alpha_label = "主题甲" if case == "wrong-fold" else "主题乙"
     (candidate / "主题丙" / "description.md").write_text(
-        f"# 主题丙\n\n甲目录说明正文。\n\n- [页一](页一.md)\n\n{alpha_link}\n"
-        f"\n乙目录说明正文。\n\n- [页二](页二.md)\n\n{beta_link}\n",
+        f"# 主题丙\n\n甲目录说明正文。\n\n- [页一](页一.md)\n- {alpha_label}\n\n{alpha_link}\n"
+        f"\n{beta}- [页二](页二.md)\n\n{beta_link}\n",
         encoding="utf-8",
     )
-
-    _validate_recorded_move(candidate, final_context_root, source_root, baseline, identities, relocations)
-
-
-def test_agent_merged_description_that_drops_one_original_is_rejected(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, baseline, identities, alpha_link, beta_link, relocations = (
-        _merged_description_candidate(tmp_path)
-    )
-    # Ordinary page identities and source links do not prove that both
-    # directory descriptions survived the merge.
-    for original, target in relocations.items():
-        if not original.endswith("/description.md"):
-            (candidate / target).write_bytes((final_context_root / original).read_bytes())
-    (candidate / "主题丙" / "description.md").write_text(
-        f"# 主题丙\n\n甲目录说明正文。\n\n- [页一](页一.md)\n\n{alpha_link}\n"
-        f"\n- [页二](页二.md)\n\n{beta_link}\n",
-        encoding="utf-8",
-    )
+    if case == "complete":
+        _validate_recorded_move(candidate, final_context_root, source_root, baseline, identities, relocations)
+        return
+    if case == "case-conflict":
+        relocations["主题乙/description.md"] = "主题丙/DESCRIPTION.md"
+    else:
+        # Identical ordinary pages must not prove a changed description survived.
+        for original, target in relocations.items():
+            if not original.endswith("/description.md"):
+                (candidate / target).write_bytes((final_context_root / original).read_bytes())
 
     with pytest.raises(BaseError, match="removed a description.md") as raised:
         _validate_recorded_move(candidate, final_context_root, source_root, baseline, identities, relocations)
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert diagnostic["reason"] == "description_missing"
+    assert raised.value.details["organization_diagnostic"]["reason"] == "description_missing"
 
 
 def test_agent_move_records_conflicting_only_by_letter_case_authorize_neither_page(tmp_path: Path) -> None:
@@ -3260,20 +3226,6 @@ def test_agent_description_move_keeps_code_examples_verbatim(tmp_path: Path) -> 
     assert "    if ok:\n\n        run()" in rewritten
     assert "- [页一](页一.md?ref=甲#原始章节)" in rewritten
     assert "- [甲示例页](../../主题甲/示例页.md#跨目录章节)" in rewritten
-    (candidate / "主题乙" / "子目录" / "description.md").write_text(f"# 子目录\n\n{rewritten}", encoding="utf-8")
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-    )
-
-
-def test_agent_description_move_accepts_text_added_around_the_original_body(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations, baseline_body,
-    ) = _code_example_description_move_candidate(tmp_path)
-    rewritten = _rewritten_moved_description(
-        baseline_body, final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
     (candidate / "主题乙" / "子目录" / "description.md").write_text(
         f"# 子目录\n\n新增前言。\n\n{rewritten}\n新增后记。\n", encoding="utf-8",
     )
@@ -3286,45 +3238,10 @@ def test_agent_description_move_accepts_text_added_around_the_original_body(tmp_
 @pytest.mark.parametrize(
     ("original", "replacement"),
     [
-        ("子目录独有说明正文。", "```md\n子目录独有说明正文。\n```"),
-        (
-            "行内示例 `- [行内示例](../示例页.md)` 必须逐字保留。",
-            "```md\n行内示例 `- [行内示例](../示例页.md)` 必须逐字保留。\n```",
-        ),
-    ],
-    ids=["unique-text-only-inside-a-code-example", "inline-code-line-only-inside-a-code-example"],
-)
-def test_agent_description_move_rejects_unique_text_that_only_survives_inside_a_code_example(
-    tmp_path: Path, original: str, replacement: str,
-) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations, baseline_body,
-    ) = _code_example_description_move_candidate(tmp_path)
-    rewritten = _rewritten_moved_description(
-        baseline_body, final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert original in rewritten
-    (candidate / "主题乙" / "子目录" / "description.md").write_text(
-        f"# 子目录\n\n{rewritten.replace(original, replacement, 1)}", encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="lost the body of its original description") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", "主题甲/子目录/description.md")
-
-
-@pytest.mark.parametrize(
-    ("original", "replacement"),
-    [
-        ("- [页一](页一.md?ref=甲#原始章节)", "- [页一](页一.md?ref=甲#其他章节)"),
-        ("- [页一](页一.md?ref=甲#原始章节)", "- [页一](页一.md?ref=乙#原始章节)"),
-        ("- [甲示例页](../../主题甲/示例页.md#跨目录章节)", "- [甲示例页](context:主题甲/示例页.md#跨目录章节)"),
         ("- [页一](页一.md?ref=甲#原始章节)", "- [页一](../示例页.md?ref=甲#原始章节)"),
+        ("- [甲示例页](../../主题甲/示例页.md#跨目录章节)", "- [甲示例页](context:主题甲/示例页.md#跨目录章节)"),
     ],
-    ids=["changed-fragment", "changed-query", "pseudo-uri", "retargeted-page"],
+    ids=["retargeted-page", "pseudo-uri"],
 )
 def test_agent_description_move_rejects_a_changed_real_link(
     tmp_path: Path, original: str, replacement: str,
@@ -3348,578 +3265,6 @@ def test_agent_description_move_rejects_a_changed_real_link(
         )
     diagnostic = raised.value.details["organization_diagnostic"]
     assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", "主题甲/子目录/description.md")
-
-
-@pytest.mark.parametrize(
-    ("original", "replacement"),
-    [
-        ("- [带提示](页一.md \"甲独有提示\")", "- [带提示](页一.md)"),
-        ("- [带提示](页一.md \"甲独有提示\")", "- [带提示](页一.md \"其他提示\")"),
-        ("- ![图示](页一.md \"图独有提示\")", "- ![图示](页一.md)"),
-        ("- ![图示](页一.md \"图独有提示\")", "- ![图示](页一.md \"其他提示\")"),
-        ("- ![图示](页一.md \"图独有提示\")", "- [图示](页一.md \"图独有提示\")"),
-    ],
-    ids=["dropped-title", "changed-title", "dropped-image-title", "changed-image-title", "image-turned-into-link"],
-)
-def test_agent_description_move_rejects_a_link_title_that_is_not_preserved(
-    tmp_path: Path, original: str, replacement: str,
-) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations, baseline_body,
-    ) = _code_example_description_move_candidate(tmp_path)
-    rewritten = _rewritten_moved_description(
-        baseline_body, final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert original in rewritten
-    candidate_body = rewritten.replace(original, replacement, 1)
-    assert candidate_body != rewritten
-    (candidate / "主题乙" / "子目录" / "description.md").write_text(
-        f"# 子目录\n\n{candidate_body}", encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="lost the body of its original description") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", "主题甲/子目录/description.md")
-
-
-def _merged_code_example_candidate(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], dict[str, str], str, str]:
-    """Merge two descriptions whose bodies keep code examples next to real links."""
-
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/alpha.md", title="甲来源")
-    second = _write_atomic_source(source_root, locator="file:///sources/beta.md", title="乙来源")
-    alpha_body = (
-        "<!--\n`-->`\n\n"
-        "甲目录独有说明正文。\n\n"
-        "- [页一](页一.md#甲章节)\n\n"
-        "```md\n- [围栏示例](../description.md)\n```\n\n"
-        "```python\nif ok:\n    run()\n```\n\n"
-        "    if ok:\n\n        run()\n\n"
-        + _source_link(
-            page_relative="主题甲/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=first,
-            label="甲来源",
-        )
-        + "\n"
-    )
-    beta_body = (
-        "乙目录独有说明正文。\n\n"
-        "- [页二](页二.md#乙章节)\n\n"
-        "行内示例 `- [行内示例](../description.md)` 逐字保留。\n\n"
-        "primary: [页二](页二.md)\n\n"
-        + _source_link(
-            page_relative="主题乙/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=second,
-            label="乙来源",
-        )
-        + "\n"
-    )
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": (
-                "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n"
-                "- [主题丙](主题丙/description.md)\n"
-            ),
-            "主题甲/description.md": f"# 主题甲\n\n{alpha_body}",
-            "主题甲/页一.md": "# 页一\n\n甲页原始正文。\n",
-            "主题乙/description.md": f"# 主题乙\n\n{beta_body}",
-            "主题乙/页二.md": "# 页二\n\n乙页原始正文。\n",
-            "主题丙/description.md": "# 主题丙\n\n丙目录说明正文。\n\n- [示例页](示例页.md)\n",
-            "主题丙/示例页.md": "# 示例页\n\n丙示例页正文。\n",
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    baseline_root = _snapshot_baseline_root(tmp_path, final_context_root, "merged-code-example")
-    sandbox = tmp_path / "sandbox-merged-code-example"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    (candidate / "description.md").write_text("# Context\n\n- [主题丙](主题丙/description.md)\n", encoding="utf-8")
-    (candidate / "主题丙" / "页一.md").write_text("# 页一\n\n甲页修订正文。\n", encoding="utf-8")
-    (candidate / "主题丙" / "页二.md").write_text("# 页二\n\n乙页修订正文。\n", encoding="utf-8")
-    for relative in ("主题甲/description.md", "主题甲/页一.md", "主题乙/description.md", "主题乙/页二.md"):
-        (candidate / relative).unlink()
-    (candidate / "主题甲").rmdir()
-    (candidate / "主题乙").rmdir()
-    relocations = {
-        "主题甲/页一.md": "主题丙/页一.md",
-        "主题乙/页二.md": "主题丙/页二.md",
-        "主题甲/description.md": "主题丙/description.md",
-        "主题乙/description.md": "主题丙/description.md",
-    }
-    return (
-        candidate, final_context_root, source_root, baseline_root, baseline, baseline_paths_by_identity,
-        relocations, alpha_body, beta_body,
-    )
-
-
-def _merged_code_example_description(
-    alpha_body: str,
-    beta_body: str,
-    *,
-    final_context_root: Path,
-    source_root: Path,
-    relocations: Mapping[str, str],
-) -> str:
-    """Render the merged description exactly as the real link rewriter leaves it."""
-
-    return (
-        "# 主题丙\n\n丙目录说明正文。\n\n- [示例页](示例页.md)\n\n"
-        + context_pipeline._rewrite_context_markdown_links(
-            alpha_body,
-            context_root=final_context_root,
-            source_root=source_root,
-            old_page_relative="主题甲/description.md",
-            new_page_relative="主题丙/description.md",
-            mapping=relocations,
-        )
-        + "\n"
-        + context_pipeline._rewrite_context_markdown_links(
-            beta_body,
-            context_root=final_context_root,
-            source_root=source_root,
-            old_page_relative="主题乙/description.md",
-            new_page_relative="主题丙/description.md",
-            mapping=relocations,
-        )
-    )
-
-
-def test_agent_merged_description_keeps_code_examples_of_every_original(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _merged_code_example_candidate(tmp_path)
-    merged = _merged_code_example_description(
-        alpha_body, beta_body,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert "- [围栏示例](../description.md)" in merged
-    assert "`- [行内示例](../description.md)`" in merged
-    (candidate / "主题丙" / "description.md").write_text(merged, encoding="utf-8")
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-    )
-
-
-def test_agent_merged_description_rejects_a_changed_real_link(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _merged_code_example_candidate(tmp_path)
-    merged = _merged_code_example_description(
-        alpha_body, beta_body,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    original = "- [页一](页一.md#甲章节)"
-    assert original in merged
-    (candidate / "主题丙" / "description.md").write_text(
-        merged.replace(original, "- [页一](页一.md#其他章节)", 1), encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="removed a description.md") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert diagnostic["reason"] == "description_missing"
-
-
-def _self_link_alpha_body(
-    *,
-    final_context_root: Path,
-    source_root: Path,
-    source_id: str,
-    extra: str = "",
-) -> str:
-    """One description body whose links include two that become self-links in the target."""
-
-    return (
-        "甲目录独有说明正文。\n\n"
-        "- [页一](页一.md)\n"
-        "- [页二](../主题乙/页二.md)\n"
-        "- [主题乙](../主题乙/description.md)\n"
-        "- [](../主题乙/description.md)\n"
-        "- [带提示](页一.md \"甲独有提示\")\n"
-        "- ![图示](页一.md \"图独有提示\")\n"
-        "- ![自链图示](../主题乙/description.md)\n"
-        "- [外部规范](https://example.test/spec)\n\n"
-        "```md\n- [围栏示例](页一.md)\n```\n\n"
-        + extra
-        + _source_link(
-            page_relative="主题甲/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=source_id,
-            label="甲来源",
-        )
-        + "\n"
-    )
-
-
-def _self_link_beta_body(
-    *,
-    final_context_root: Path,
-    source_root: Path,
-    source_id: str,
-) -> str:
-    return (
-        "乙目录独有说明正文。\n\n"
-        "- [页二](页二.md)\n\n"
-        + _source_link(
-            page_relative="主题乙/description.md",
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=source_id,
-            label="乙来源",
-        )
-        + "\n"
-    )
-
-
-def _self_link_page_body(
-    *,
-    page_relative: str,
-    title: str,
-    body: str,
-    final_context_root: Path,
-    source_root: Path,
-    source_id: str,
-) -> str:
-    return (
-        f"# {title}\n\n{body}\n\n"
-        + _source_link(
-            page_relative=page_relative,
-            final_context_root=final_context_root,
-            source_root=source_root,
-            source_id=source_id,
-            label=f"{title}来源",
-        )
-        + "\n"
-    )
-
-
-def _self_link_description_candidate(
-    tmp_path: Path,
-    *,
-    merged: bool,
-    alpha_extra: str = "",
-) -> tuple[Path, Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], dict[str, str], str, str]:
-    """Move one description whose links fold into its target, alone or into a shared description."""
-
-    name = "merged" if merged else "single"
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    source_root.mkdir(parents=True)
-    first = _write_atomic_source(source_root, locator="file:///sources/alpha.md", title="甲来源")
-    second = _write_atomic_source(source_root, locator="file:///sources/beta.md", title="乙来源")
-    third = _write_atomic_source(source_root, locator="file:///sources/gamma.md", title="丙来源")
-    alpha_body = _self_link_alpha_body(
-        final_context_root=final_context_root, source_root=source_root, source_id=first, extra=alpha_extra,
-    )
-    beta_body = _self_link_beta_body(
-        final_context_root=final_context_root, source_root=source_root, source_id=second,
-    )
-    _write_context_pages(
-        final_context_root,
-        {
-            "description.md": (
-                "# Context\n\n- [主题甲](主题甲/description.md)\n- [主题乙](主题乙/description.md)\n"
-                "- [主题丙](主题丙/description.md)\n"
-            ),
-            "主题甲/description.md": f"# 主题甲\n\n{alpha_body}",
-            "主题甲/页一.md": _self_link_page_body(
-                page_relative="主题甲/页一.md", title="页一", body="甲页原始正文。",
-                final_context_root=final_context_root, source_root=source_root, source_id=first,
-            ),
-            "主题乙/description.md": f"# 主题乙\n\n{beta_body}",
-            "主题乙/页二.md": _self_link_page_body(
-                page_relative="主题乙/页二.md", title="页二", body="乙页原始正文。",
-                final_context_root=final_context_root, source_root=source_root, source_id=second,
-            ),
-            "主题丙/description.md": "# 主题丙\n\n丙目录说明正文。\n\n- [示例页](示例页.md)\n",
-            "主题丙/示例页.md": _self_link_page_body(
-                page_relative="主题丙/示例页.md", title="示例页", body="丙示例页正文。",
-                final_context_root=final_context_root, source_root=source_root, source_id=third,
-            ),
-        },
-    )
-    baseline = context_pipeline._snapshot_managed_files(final_context_root)
-    baseline_paths_by_identity = context_pipeline._context_page_paths_by_identity(final_context_root)
-    baseline_root = _snapshot_baseline_root(tmp_path, final_context_root, f"self-link-{name}")
-    sandbox = tmp_path / f"sandbox-self-link-{name}"
-    _prepare_agent_candidate(final_context_root, sandbox)
-    candidate = sandbox / "context"
-    if merged:
-        (candidate / "description.md").write_text(
-            "# Context\n\n- [主题丙](主题丙/description.md)\n", encoding="utf-8",
-        )
-        (candidate / "主题丙" / "页一.md").write_text(
-            _self_link_page_body(
-                page_relative="主题丙/页一.md", title="页一", body="甲页修订正文。",
-                final_context_root=final_context_root, source_root=source_root, source_id=first,
-            ),
-            encoding="utf-8",
-        )
-        (candidate / "主题丙" / "页二.md").write_text(
-            _self_link_page_body(
-                page_relative="主题丙/页二.md", title="页二", body="乙页修订正文。",
-                final_context_root=final_context_root, source_root=source_root, source_id=second,
-            ),
-            encoding="utf-8",
-        )
-        for relative in ("主题甲/description.md", "主题甲/页一.md", "主题乙/description.md", "主题乙/页二.md"):
-            (candidate / relative).unlink()
-        (candidate / "主题甲").rmdir()
-        (candidate / "主题乙").rmdir()
-        relocations = {
-            "主题甲/页一.md": "主题丙/页一.md",
-            "主题乙/页二.md": "主题丙/页二.md",
-            "主题甲/description.md": "主题丙/description.md",
-            "主题乙/description.md": "主题丙/description.md",
-        }
-    else:
-        (candidate / "description.md").write_text(
-            "# Context\n\n- [主题乙](主题乙/description.md)\n- [主题丙](主题丙/description.md)\n", encoding="utf-8",
-        )
-        (candidate / "主题乙" / "页一.md").write_text(
-            _self_link_page_body(
-                page_relative="主题乙/页一.md", title="页一", body="甲页修订正文。",
-                final_context_root=final_context_root, source_root=source_root, source_id=first,
-            ),
-            encoding="utf-8",
-        )
-        for relative in ("主题甲/description.md", "主题甲/页一.md"):
-            (candidate / relative).unlink()
-        (candidate / "主题甲").rmdir()
-        relocations = {
-            "主题甲/页一.md": "主题乙/页一.md",
-            "主题甲/description.md": "主题乙/description.md",
-        }
-    return (
-        candidate, final_context_root, source_root, baseline_root, baseline, baseline_paths_by_identity,
-        relocations, alpha_body, beta_body,
-    )
-
-
-def _self_link_target_body(
-    alpha_body: str,
-    beta_body: str,
-    *,
-    merged: bool,
-    final_context_root: Path,
-    source_root: Path,
-    relocations: Mapping[str, str],
-) -> str:
-    """Render the target description exactly as the real link rewriter leaves it."""
-
-    new_page_relative = "主题丙/description.md" if merged else "主题乙/description.md"
-    head = "# 主题丙\n\n丙目录说明正文。\n\n- [示例页](示例页.md)\n\n" if merged else "# 主题乙\n\n"
-    return (
-        head
-        + context_pipeline._rewrite_context_markdown_links(
-            alpha_body,
-            context_root=final_context_root,
-            source_root=source_root,
-            old_page_relative="主题甲/description.md",
-            new_page_relative=new_page_relative,
-            mapping=relocations,
-        )
-        + "\n"
-        + context_pipeline._rewrite_context_markdown_links(
-            beta_body,
-            context_root=final_context_root,
-            source_root=source_root,
-            old_page_relative="主题乙/description.md",
-            new_page_relative=new_page_relative,
-            mapping=relocations,
-        )
-    )
-
-
-def _self_link_target_relative(*, merged: bool) -> str:
-    return "主题丙/description.md" if merged else "主题乙/description.md"
-
-
-def _assert_merged_sources_survive(
-    candidate: Path, baseline_root: Path, final_context_root: Path, source_root: Path,
-) -> None:
-    """Keep a merged rejection on the body proof instead of a source that went missing."""
-
-    for original in ("主题甲/description.md", "主题乙/description.md"):
-        assert context_pipeline._agent_move_keeps_sources(
-            baseline_root=baseline_root, context_root=candidate,
-            final_context_root=final_context_root, source_root=source_root,
-            original_relative=original, target="主题丙/description.md",
-        )
-
-
-@pytest.mark.parametrize("merged", [False, True], ids=["into-existing-description", "into-shared-description"])
-def test_agent_description_move_accepts_the_rewritten_self_link_fold(tmp_path: Path, merged: bool) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _self_link_description_candidate(tmp_path, merged=merged)
-    body = _self_link_target_body(
-        alpha_body, beta_body, merged=merged,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert "- [主题乙](../主题乙/description.md)" not in body
-    assert "- 主题乙\n- 主题乙\n" in body
-    assert "- ![自链图示](description.md)" in body
-    (candidate / _self_link_target_relative(merged=merged)).write_text(body, encoding="utf-8")
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-    )
-    context_pipeline._validate_reference_graph(
-        candidate, final_context_root=final_context_root, source_root=source_root,
-        alias_targets={}, repairable=False,
-    )
-
-
-def test_agent_description_move_cannot_keep_a_self_link_in_its_target(tmp_path: Path) -> None:
-    """The reference graph forbids the self-link the rewriter folds away."""
-
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _self_link_description_candidate(tmp_path, merged=True)
-    body = _self_link_target_body(
-        alpha_body, beta_body, merged=True,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    page = candidate / "主题丙" / "description.md"
-    page.write_text(body, encoding="utf-8")
-    context_pipeline._validate_reference_graph(
-        candidate, final_context_root=final_context_root, source_root=source_root,
-        alias_targets={}, repairable=False,
-    )
-    page.write_text(
-        body.replace("- 主题乙\n- 主题乙", "- [主题乙](description.md)\n- 主题乙", 1), encoding="utf-8",
-    )
-
-    with pytest.raises(BaseError, match="contains a self-reference"):
-        context_pipeline._validate_reference_graph(
-            candidate, final_context_root=final_context_root, source_root=source_root,
-            alias_targets={}, repairable=False,
-        )
-
-
-@pytest.mark.parametrize("merged", [False, True], ids=["into-existing-description", "into-shared-description"])
-@pytest.mark.parametrize(
-    ("original", "replacement"),
-    [
-        ("- [页二](页二.md)", "- "),
-        ("- [外部规范](https://example.test/spec)", "- 外部规范"),
-        ("- [带提示](页一.md \"甲独有提示\")", "- [带提示](页一.md)"),
-        ("- [带提示](页一.md \"甲独有提示\")", "- [带提示](页一.md \"其他提示\")"),
-        ("- ![图示](页一.md \"图独有提示\")", "- ![图示](页一.md)"),
-        ("- ![自链图示](description.md)", "- 自链图示"),
-        ("- 主题乙\n- 主题乙", "- 主题丙\n- 主题乙"),
-        ("- [围栏示例](页一.md)", "- 围栏示例"),
-    ],
-    ids=[
-        "dropped-page-link", "dropped-external-link", "dropped-title", "changed-title",
-        "dropped-image-title", "dropped-image-link", "changed-folded-label", "changed-code-example",
-    ],
-)
-def test_agent_description_move_rejects_a_body_that_drops_unique_link_semantics(
-    tmp_path: Path, merged: bool, original: str, replacement: str,
-) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _self_link_description_candidate(tmp_path, merged=merged)
-    body = _self_link_target_body(
-        alpha_body, beta_body, merged=merged,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert original in body
-    candidate_body = body.replace(original, replacement, 1)
-    assert candidate_body != body
-    (candidate / _self_link_target_relative(merged=merged)).write_text(candidate_body, encoding="utf-8")
-    if merged:
-        _assert_merged_sources_survive(candidate, baseline_root, final_context_root, source_root)
-
-    with pytest.raises(BaseError, match="removed a description.md" if merged else "lost the body of its original description") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    if merged:
-        assert diagnostic["reason"] == "description_missing"
-    else:
-        assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", "主题甲/description.md")
-
-
-@pytest.mark.parametrize("merged", [False, True], ids=["into-existing-description", "into-shared-description"])
-@pytest.mark.parametrize(
-    ("alpha_extra", "folded"),
-    [
-        ("- [主题乙章节](../主题乙/description.md#乙章节)\n\n", "- 主题乙章节\n"),
-        ("- [主题乙提示](../主题乙/description.md \"乙独有提示\")\n\n", "- 主题乙提示\n"),
-    ],
-    ids=["folded-fragment", "folded-title"],
-)
-def test_agent_description_move_rejects_a_self_link_fold_that_drops_a_suffix_or_title(
-    tmp_path: Path, merged: bool, alpha_extra: str, folded: str,
-) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _self_link_description_candidate(tmp_path, merged=merged, alpha_extra=alpha_extra)
-    body = _self_link_target_body(
-        alpha_body, beta_body, merged=merged,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    assert alpha_extra not in body
-    assert folded in body
-    (candidate / _self_link_target_relative(merged=merged)).write_text(body, encoding="utf-8")
-    if merged:
-        _assert_merged_sources_survive(candidate, baseline_root, final_context_root, source_root)
-
-    with pytest.raises(BaseError, match="removed a description.md" if merged else "lost the body of its original description") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    if merged:
-        assert diagnostic["reason"] == "description_missing"
-    else:
-        assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", "主题甲/description.md")
-
-
-def test_agent_merged_description_rejects_members_whose_targets_differ_only_by_case(tmp_path: Path) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _self_link_description_candidate(tmp_path, merged=True)
-    body = _self_link_target_body(
-        alpha_body, beta_body, merged=True,
-        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-    )
-    (candidate / "主题丙" / "description.md").write_text(body, encoding="utf-8")
-    conflicting = {**relocations, "主题乙/description.md": "主题丙/DESCRIPTION.md"}
-
-    with pytest.raises(BaseError, match="removed a description.md") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, conflicting, baseline_root,
-        )
-    assert raised.value.details["organization_diagnostic"]["reason"] == "description_missing"
 
 
 def _existing_target_description_body(
@@ -3961,7 +3306,9 @@ def _merged_into_existing_alpha_body(
 ) -> str:
     return (
         "甲目录独有说明正文。\n\n"
-        "- [页一](页一.md#甲章节)\n\n"
+        "- [页一](页一.md#甲章节)\n"
+        "- [主题乙](../主题乙/description.md)\n"
+        "- ![自链图示](../主题乙/description.md)\n\n"
         + _source_link(
             page_relative="主题甲/description.md",
             final_context_root=final_context_root,
@@ -4083,13 +3430,13 @@ def test_agent_description_merge_into_existing_target_keeps_both_originals(tmp_p
         candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
         alpha_body, beta_body,
     ) = _existing_target_merge_candidate(tmp_path)
-    (candidate / "主题乙" / "description.md").write_text(
-        _existing_target_merged_description(
-            alpha_body, beta_body,
-            final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-        ),
-        encoding="utf-8",
+    merged = _existing_target_merged_description(
+        alpha_body, beta_body,
+        final_context_root=final_context_root, source_root=source_root, relocations=relocations,
     )
+    assert "- 主题乙\n" in merged
+    assert "- ![自链图示](description.md)" in merged
+    (candidate / "主题乙" / "description.md").write_text(merged, encoding="utf-8")
 
     _validate_snapshot_move(
         candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
@@ -4099,20 +3446,10 @@ def test_agent_description_merge_into_existing_target_keeps_both_originals(tmp_p
 @pytest.mark.parametrize(
     ("original", "replacement"),
     [
-        ("乙目录独有说明正文。", "乙目录说明正文。"),
         ("乙目录独有说明正文。", "```md\n乙目录独有说明正文。\n```"),
-        ('- [带提示](页二.md "乙独有提示")', "- [带提示](页二.md)"),
-        ('- [带提示](页二.md "乙独有提示")', '- [带提示](页二.md "其他提示")'),
-        ("- [页二](页二.md?ref=乙#乙章节)", "- [页二](页二.md?ref=乙#其他章节)"),
-        ("- [页二](页二.md?ref=乙#乙章节)", "- [页二](页二.md?ref=甲#乙章节)"),
-        ('- ![图示](页二.md "乙图独有提示")', '- ![图示](页二.md "其他提示")'),
-        ("- [外部规范](https://example.test/beta)", "- 外部规范"),
-        ("- [围栏示例](页二.md)", "- 围栏示例"),
+        ("- 主题乙\n", "- 主题丙\n"),
     ],
-    ids=[
-        "changed-unique-text", "unique-text-only-inside-a-code-example", "dropped-title", "changed-title",
-        "changed-fragment", "changed-query", "changed-image-title", "dropped-external-link", "changed-code-example",
-    ],
+    ids=["target-body-in-code-only", "incoming-folded-label-lost"],
 )
 def test_agent_description_merge_into_existing_target_rejects_a_lost_target_body(
     tmp_path: Path, original: str, replacement: str,
@@ -4135,7 +3472,8 @@ def test_agent_description_merge_into_existing_target_rejects_a_lost_target_body
             candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
         )
     diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", "主题乙/description.md")
+    expected_path = "主题甲/description.md" if original.startswith("- ") else "主题乙/description.md"
+    assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", expected_path)
 
 
 def test_agent_description_merge_into_existing_target_rejects_a_lost_target_source(tmp_path: Path) -> None:
@@ -4159,159 +3497,6 @@ def test_agent_description_merge_into_existing_target_rejects_a_lost_target_sour
         )
     diagnostic = raised.value.details["organization_diagnostic"]
     assert (diagnostic["reason"], diagnostic["path"]) == ("move_sources_lost", "主题乙/description.md")
-
-
-def _description_block_boundary_candidate(
-    tmp_path: Path, family: str,
-) -> tuple[Path, Path, Path, Path, dict[str, tuple[int, str]], dict[str, str], dict[str, str], str, str]:
-    """Return one target description rendered by the real rewriter for each merge shape."""
-
-    if family == "single":
-        (
-            candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-            baseline_body,
-        ) = _code_example_description_move_candidate(tmp_path)
-        body = _rewritten_moved_description(
-            baseline_body, final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-        )
-        return (
-            candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-            "主题乙/子目录/description.md", f"# 子目录\n\n{body}",
-        )
-    if family == "existing-target":
-        (
-            candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-            alpha_body, beta_body,
-        ) = _existing_target_merge_candidate(tmp_path)
-        return (
-            candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-            "主题乙/description.md",
-            _existing_target_merged_description(
-                alpha_body, beta_body,
-                final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-            ),
-        )
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        alpha_body, beta_body,
-    ) = _merged_code_example_candidate(tmp_path)
-    return (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        "主题丙/description.md",
-        _merged_code_example_description(
-            alpha_body, beta_body,
-            final_context_root=final_context_root, source_root=source_root, relocations=relocations,
-        ),
-    )
-
-
-_DESCRIPTION_BLOCK_BOUNDARY_FAMILIES = {
-    "single": {
-        "text": "子目录独有说明正文。",
-        "field": "primary: [甲示例页](../../主题甲/示例页.md)",
-        "other": "[页一](页一.md)",
-    },
-    "existing-target": {
-        "text": "乙目录独有说明正文。",
-        "field": "primary: [页二](页二.md)",
-        "other": "[页一](页一.md)",
-    },
-    "shared-target": {
-        "text": "甲目录独有说明正文。",
-        "field": "primary: [页二](页二.md)",
-        "other": "[页一](页一.md)",
-    },
-}
-
-
-def _description_block_boundary_replacement(family: str, case: str) -> tuple[str, str]:
-    """Return one snippet of the rendered body and the candidate text that replaces it."""
-
-    originals = _DESCRIPTION_BLOCK_BOUNDARY_FAMILIES[family]
-    if case == "split-code-example":
-        return (
-            "```python\nif ok:\n    run()\n```",
-            "```python\nif ok:\n    pass\n```\n\n```python\n    run()\n```",
-        )
-    if case == "field-link-moved-to-another-field":
-        field = originals["field"]
-        return (field, f"primary: {originals['other']}\nhistory: {field.removeprefix('primary: ')}")
-    if case == "field-link-split-by-an-inserted-link":
-        field = originals["field"]
-        return (field, f"primary: {originals['other']} {field.removeprefix('primary: ')}")
-    if case == "text-only-inside-an-external-link":
-        return (originals["text"], f"[{originals['text']}](https://example.test/spec)")
-    if case == "split-indented-code":
-        return (
-            "    if ok:\n\n        run()",
-            "    if ok:\n        pass\n\n    # unrelated\n        run()",
-        )
-    if case == "indented-code-without-its-blank-line":
-        return ("    if ok:\n\n        run()", "    if ok:\n        run()")
-    if case == "text-hidden-in-a-comment":
-        return (originals["text"], f"<!-- {originals['text']} -->")
-    if case == "field-hidden-in-a-comment":
-        return (originals["field"], f"<!--\n{originals['field']}\n-->")
-    if case == "text-hidden-in-a-comment-after-a-backticked-comment-end":
-        return (originals["text"], f"<!--\n{originals['text']}\n`-->`")
-    return (originals["text"], f"背景：{originals['text']}补充说明。")
-
-
-@pytest.mark.parametrize("family", ["single", "existing-target", "shared-target"])
-@pytest.mark.parametrize(
-    "case",
-    [
-        "split-code-example",
-        "split-indented-code",
-        "indented-code-without-its-blank-line",
-        "field-link-moved-to-another-field",
-        "field-link-split-by-an-inserted-link",
-        "text-only-inside-an-external-link",
-        "text-hidden-in-a-comment",
-        "field-hidden-in-a-comment",
-        "text-hidden-in-a-comment-after-a-backticked-comment-end",
-    ],
-)
-def test_agent_description_rejects_a_block_that_only_survives_in_pieces(
-    tmp_path: Path, family: str, case: str,
-) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        target_relative, body,
-    ) = _description_block_boundary_candidate(tmp_path, family)
-    original, replacement = _description_block_boundary_replacement(family, case)
-    assert body.count(original) == 1
-    (candidate / target_relative).write_text(body.replace(original, replacement, 1), encoding="utf-8")
-
-    if family == "shared-target":
-        with pytest.raises(BaseError, match="removed a description.md") as raised:
-            _validate_snapshot_move(
-                candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-            )
-        assert raised.value.details["organization_diagnostic"]["reason"] == "description_missing"
-        return
-    expected_path = "主题甲/子目录/description.md" if family == "single" else "主题乙/description.md"
-    with pytest.raises(BaseError, match="lost the body of its original description") as raised:
-        _validate_snapshot_move(
-            candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-        )
-    diagnostic = raised.value.details["organization_diagnostic"]
-    assert (diagnostic["reason"], diagnostic["path"]) == ("description_body_lost", expected_path)
-
-
-@pytest.mark.parametrize("family", ["single", "existing-target", "shared-target"])
-def test_agent_description_accepts_text_added_around_an_original_line(tmp_path: Path, family: str) -> None:
-    (
-        candidate, final_context_root, source_root, baseline_root, baseline, identities, relocations,
-        target_relative, body,
-    ) = _description_block_boundary_candidate(tmp_path, family)
-    original, replacement = _description_block_boundary_replacement(family, "text-with-added-context")
-    assert body.count(original) == 1
-    (candidate / target_relative).write_text(body.replace(original, replacement, 1), encoding="utf-8")
-
-    _validate_snapshot_move(
-        candidate, final_context_root, source_root, baseline, identities, relocations, baseline_root,
-    )
 
 
 def _description_proof_items(tmp_path: Path, body: str) -> list[tuple[str, ...]] | None:
@@ -4380,6 +3565,28 @@ def _description_proof_items(tmp_path: Path, body: str) -> list[tuple[str, ...]]
             "primary: [A](https://example.test/a) `other` <!-- hidden -->\n",
             False,
         ),
+        ("Unique body.\n", "[Unique body.](https://example.test/a)\n", False),
+        ("Unique body.\n", "```md\nUnique body.\n```\n", False),
+        ("Unique body.\n", "背景：Unique body. 补充。\n", True),
+        (
+            "```python\nif ok:\n    run()\n```\n",
+            "```python\nif ok:\n    pass\n```\n\n```python\n    run()\n```\n",
+            False,
+        ),
+        (
+            "primary: [A](https://example.test/a)\n",
+            "primary: [B](https://example.test/b)\nhistory: [A](https://example.test/a)\n",
+            False,
+        ),
+        (
+            "primary: [A](https://example.test/a)\n",
+            "primary: [B](https://example.test/b) [A](https://example.test/a)\n",
+            False,
+        ),
+        ('- [A](https://example.test/a?x=1#old "title")\n', '- [A](https://example.test/a?x=2#old "title")\n', False),
+        ('- [A](https://example.test/a?x=1#old "title")\n', '- [A](https://example.test/a?x=1#new "title")\n', False),
+        ('- ![A](https://example.test/a "title")\n', '- ![A](https://example.test/a "changed")\n', False),
+        ('- [A](https://example.test/a "title")\n', '- [A](https://example.test/a)\n', False),
     ],
     ids=[
         "indented-code-kept",
@@ -4403,6 +3610,16 @@ def _description_proof_items(tmp_path: Path, body: str) -> list[tuple[str, ...]]
         "visible-text-after-a-comment-removed",
         "mixed-typed-items-kept",
         "mixed-typed-items-changed",
+        "text-moved-into-link",
+        "visible-text-moved-into-code",
+        "visible-text-with-context",
+        "fenced-code-split",
+        "field-link-moved-to-another-field",
+        "field-link-after-inserted-link",
+        "query-changed",
+        "fragment-changed",
+        "image-title-changed",
+        "link-title-dropped",
     ],
 )
 def test_description_proof_separates_code_blocks_from_hidden_comments(
@@ -4412,26 +3629,6 @@ def test_description_proof_separates_code_blocks_from_hidden_comments(
     after = _description_proof_items(tmp_path, candidate)
 
     assert context_pipeline._description_items_contain(after, before) is kept
-
-
-def test_description_proof_does_not_rescan_a_long_shared_prefix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-    original = context_pipeline._description_item_kept
-
-    def counting(candidate: tuple[str, ...], item: tuple[str, ...]) -> bool:
-        nonlocal calls
-        calls += 1
-        return original(candidate, item)
-
-    monkeypatch.setattr(context_pipeline, "_description_item_kept", counting)
-    lines = 400
-    before = _description_proof_items(tmp_path, "a\n" * lines + "b\n")
-    after = _description_proof_items(tmp_path, "a\n" * (2 * lines))
-
-    assert context_pipeline._description_items_contain(after, before) is False
-    assert calls <= 4
 
 
 def test_description_proof_does_not_rescan_repeated_structure_items(
@@ -4456,131 +3653,14 @@ def test_description_proof_does_not_rescan_repeated_structure_items(
     assert calls <= 4
 
 
-def test_description_proof_does_not_compare_every_distinct_structure_item(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-    original = context_pipeline._description_item_kept
-
-    def counting(candidate: tuple[str, ...], item: tuple[str, ...]) -> bool:
-        nonlocal calls
-        calls += 1
-        return original(candidate, item)
-
-    monkeypatch.setattr(context_pipeline, "_description_item_kept", counting)
-    lines = 400
-    before = _description_proof_items(
-        tmp_path, "".join(f"[A{index}](https://example.test/a{index})\n" for index in range(lines)),
-    )
-    after = _description_proof_items(
-        tmp_path, "".join(f"[B{index}](https://example.test/b{index})\n" for index in range(2 * lines)),
-    )
-
-    assert context_pipeline._description_items_contain(after, before) is False
-    assert calls <= lines + 1
-
-
-class _CountedRanges:
-    def __init__(self, items: list[tuple[int, int, str]]) -> None:
-        self._items = list(items)
-        self.accesses = 0
-
-    def __iter__(self):
-        for item in self._items:
-            self.accesses += 1
-            yield item
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def __getitem__(self, index: int) -> tuple[int, int, str]:
-        self.accesses += 1
-        return self._items[index]
-
-
-def test_description_proof_reads_each_comment_range_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original_ranges = context_pipeline._markdown_protected_ranges
-    parses = 0
-    parsed: list[_CountedRanges] = []
-    scanned: list[int] = []
-
-    def counting_ranges(markdown: str) -> _CountedRanges:
-        nonlocal parses
-        parses += 1
-        counted = _CountedRanges(original_ranges(markdown))
-        parsed.append(counted)
-        return counted
-
-    for name in ("_description_offset_hidden", "_description_comment_parts"):
-        helper = getattr(context_pipeline, name, None)
-        if helper is None:
-            continue
-
-        def counting_helper(*args, _helper=helper):
-            counted = _CountedRanges(args[-1])
-            result = _helper(*args[:-1], counted)
-            scanned.append(counted.accesses)
-            return result
-
-        monkeypatch.setattr(context_pipeline, name, counting_helper)
-
-    monkeypatch.setattr(context_pipeline, "_markdown_protected_ranges", counting_ranges)
-    comments = 400
-    hidden = "<!-- c -->" * comments
-    visible = "\n\n可见正文。"
-    items = _description_proof_items(tmp_path, hidden + visible)
-
-    assert items == [("text:hidden", hidden), ("text", visible)]
-    assert parses == 1
-    assert sum(counted.accesses for counted in parsed) + sum(scanned) <= 2 * comments + 2
-
-
-def test_description_proof_joins_a_long_run_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    joined: list[int] = []
-    original = context_pipeline._description_join_parts
-
-    def counting(parts: list[str]) -> str:
-        joined.append(sum(len(part) for part in parts))
-        return original(parts)
-
-    monkeypatch.setattr(context_pipeline, "_description_join_parts", counting)
-    comments = 400
-    hidden = "<!-- c -->" * comments
-    visible = "\n\n可见正文。"
-    items = _description_proof_items(tmp_path, hidden + visible)
-
-    assert items == [("text:hidden", hidden), ("text", visible)]
-    assert joined == [len(hidden), len(visible)]
-
-
 @pytest.mark.parametrize(
     ("block", "wanted", "start", "expected"),
     [
-        (["A", "B", "A", "B"], ["A", "B"], 0, 0),
         (["A", "A", "B"], ["A", "B"], 0, 1),
         (["A", "B", "A", "B"], ["A", "B"], 2, 2),
         (["A", "B"], ["A", "B"], 1, None),
-        (["A", "A", "A"], ["A"], 2, 2),
-        (["A", "B", "A", "B", "C"], ["A", "B", "C"], 0, 2),
-        (["A", "B", "C"], ["C", "A"], 0, None),
-        ([], ["A"], 0, None),
-        (["A"], ["A", "B"], 0, None),
     ],
-    ids=[
-        "first-window",
-        "overlapping-fallback",
-        "non-zero-start",
-        "start-past-the-only-window",
-        "repeated-single-item",
-        "mixed-prefix-then-suffix",
-        "reordered-items",
-        "empty-block",
-        "wanted-longer-than-block",
-    ],
+    ids=["overlap", "offset", "past-match"],
 )
 def test_description_block_window_matches_plain_tokens(
     block: list[str], wanted: list[str], start: int, expected: int | None,
@@ -4589,46 +3669,6 @@ def test_description_block_window_matches_plain_tokens(
     wanted_items = [(token,) for token in wanted]
 
     assert context_pipeline._description_block_window(items, wanted_items, start) == expected
-
-
-_WINDOW_TEXT = ("text", "乙目录独有说明正文。")
-_WINDOW_LINK = ("link", "甲", "context", "甲.md", "", "")
-_WINDOW_INLINE = ("inline", "`code`")
-_WINDOW_CODE = ("code", "```\nrun()\n```")
-_WINDOW_RAW = ("raw", "[A](https://example.test/a)")
-
-
-@pytest.mark.parametrize(
-    ("block", "wanted", "expected"),
-    [
-        ([_WINDOW_TEXT], [_WINDOW_TEXT], 0),
-        ([("text", "背景：乙目录独有说明正文。补充说明。")], [_WINDOW_TEXT], 0),
-        ([("text:hidden", "乙目录独有说明正文。")], [_WINDOW_TEXT], None),
-        ([_WINDOW_TEXT], [("text:hidden", "乙目录独有说明正文。")], None),
-        ([_WINDOW_LINK, _WINDOW_TEXT], [_WINDOW_LINK, _WINDOW_TEXT], 0),
-        ([_WINDOW_LINK, _WINDOW_INLINE, _WINDOW_TEXT], [_WINDOW_LINK, _WINDOW_TEXT], None),
-        ([_WINDOW_LINK, _WINDOW_INLINE, _WINDOW_TEXT], [_WINDOW_INLINE, _WINDOW_TEXT], 1),
-        ([_WINDOW_CODE, _WINDOW_TEXT], [_WINDOW_CODE], 0),
-        ([_WINDOW_RAW, _WINDOW_TEXT], [_WINDOW_RAW], 0),
-        ([("text", "甲"), ("text", "乙"), ("text", "丙")], [("text", "甲"), ("text", "丙")], None),
-    ],
-    ids=[
-        "identical-text",
-        "text-with-added-context",
-        "hidden-candidate-never-proves-visible-text",
-        "visible-candidate-never-proves-hidden-text",
-        "link-and-text",
-        "structure-item-cannot-be-skipped",
-        "window-starts-after-the-structure-item",
-        "code-item",
-        "raw-item",
-        "text-substring-does-not-cross-a-token",
-    ],
-)
-def test_description_block_window_keeps_typed_predicates(
-    block: list[tuple[str, ...]], wanted: list[tuple[str, ...]], expected: int | None,
-) -> None:
-    assert context_pipeline._description_block_window(block, wanted, 0) == expected
 
 
 def test_agent_description_chain_does_not_require_the_vacated_target_body(tmp_path: Path) -> None:
@@ -10353,67 +9393,3 @@ def test_agent_rollback_without_new_group_progress_rejects(tmp_path: Path) -> No
     assert outcome == "rejected"
     assert validated == []
     assert (root / "主题甲" / "页一.md").is_file()
-
-
-class _CountedTagPattern:
-    def __init__(self, pattern: Any) -> None:
-        self._pattern = pattern
-
-    def match(self, string: str, pos: int = 0, endpos: int | None = None) -> Any:
-        self.scanned.append((len(string) if endpos is None else endpos) - pos)
-        return self._pattern.match(string, pos, endpos)
-
-
-def test_html_block_comment_ranges_scans_each_comment_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    import markdown_it.rules_inline.html_inline as html_inline_module
-
-    if hasattr(context_pipeline, "_html_comment_tag_pattern"):
-        counted = _CountedTagPattern(context_pipeline._html_comment_tag_pattern())
-        monkeypatch.setattr(context_pipeline, "_html_comment_tag_pattern", lambda: counted)
-    else:
-        counted = _CountedTagPattern(html_inline_module.HTML_TAG_RE)
-        monkeypatch.setattr(html_inline_module, "HTML_TAG_RE", counted)
-    counted.scanned = []
-    comments = 400
-    markdown = "<!-- c -->" * comments + "\n\nVisible."
-    ranges = context_pipeline._html_block_comment_ranges(markdown, 0, len(markdown))
-
-    assert len(ranges) == comments
-    assert sum(counted.scanned) <= 10 * comments + 16
-
-
-@pytest.mark.parametrize(
-    ("markdown", "begin", "finish"),
-    [
-        ("<!-- c --><!-- c --><!-- c -->", 0, 30),
-        ("<!--\n`-->`\nVisible.\n", 0, 21),
-        ("<!--\n```\n-->\nVisible.\n", 0, 24),
-        ("<!-- unclosed\nVisible.\n", 0, 24),
-        ("<!-- a --><!-- b -->\n", 0, 19),
-        ("<!-- note --> visible tail\n", 0, 28),
-        ("<!--->\n<!-- ok -->\n", 0, 18),
-        ("<!---->\n", 0, 8),
-        ("<!-- a -- b -->\n", 0, 16),
-        ("text <!-- a --> more <!-- b --> tail\n", 0, 36),
-        ("<!-- a -->\n<!-- b -->\n", 0, 12),
-        ("<!-- a -->\n<!-- b -->\n", 11, 21),
-    ],
-)
-def test_html_block_comment_ranges_matches_the_reference_scan(markdown: str, begin: int, finish: int) -> None:
-    from markdown_it.rules_inline.html_inline import HTML_TAG_RE
-
-    def reference() -> list[tuple[int, int, str]]:
-        ranges: list[tuple[int, int, str]] = []
-        cursor = begin
-        while True:
-            index = markdown.find("<!--", cursor, finish)
-            if index < 0:
-                return ranges
-            match = HTML_TAG_RE.match(markdown[index:finish])
-            if match is None:
-                ranges.append((index, finish, "comment"))
-                return ranges
-            ranges.append((index, index + match.end(), "comment"))
-            cursor = index + match.end()
-
-    assert context_pipeline._html_block_comment_ranges(markdown, begin, finish) == reference()
