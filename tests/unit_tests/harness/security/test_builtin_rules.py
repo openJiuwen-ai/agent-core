@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import re
+import time
+
 from openjiuwen.harness.rails.security.tool_security_rail import _with_package_builtin_data
 from openjiuwen.harness.security.builtin_rules import (
     get_package_builtin_rules_path,
@@ -162,3 +165,56 @@ def test_registered_config_reads_back_host_policy_only() -> None:
         assert any(rule.get("layer") == "builtin" for rule in published["rules"])
     finally:
         get_permission_manager().remove_config(key)
+
+
+def _registry_rule_pattern() -> str:
+    rules = [rule for rule in load_package_command_rules() if rule.get("id") == "shell_registry_delete"]
+    assert rules, "package builtin_rules.yaml must ship shell_registry_delete"
+    pattern = rules[0]["pattern"]
+    assert pattern.startswith("re:")
+    return pattern[3:].strip()
+
+
+def test_registry_delete_rule_matches_variants_and_respects_separators() -> None:
+    """注册表删除规则的命中面必须稳定，且不跨命令分隔符误命中。
+
+    见 B_20261216_1530_registry-regex-backtracking。core 只持有数据、判定在
+    agent_shield，所以这里直接对包内 pattern 断言；规则失去覆盖后 YAML 仍然合法，
+    只会静默放行。
+    """
+    pattern = _registry_rule_pattern()
+    denied = (
+        "reg delete HKLM\\Software\\Foo /f",
+        "Remove-Item HKCU:\\Software\\Foo -Recurse",
+        "Remove-Item -LiteralPath HKLM:\\SOFTWARE\\Vendor -Recurse -Force",
+        "Remove-ItemProperty -Path HKLM:\\Software\\X -Name Y",
+        "ri   'HKCC:\\x'",
+        "Remove-Item -Path Registry::HKEY_LOCAL_MACHINE\\Software\\Foo",
+        "remove-item hklm:\\x",
+    )
+    allowed = (
+        "Remove-Item .\\notes.txt",
+        "Remove-Item a | echo HKLM:",
+        "Remove-Item a; echo HKLM:",
+        "Remove-Item a && echo HKLM:",
+    )
+    for command in denied:
+        assert re.search(pattern, command, re.IGNORECASE), command
+    for command in allowed:
+        assert not re.search(pattern, command, re.IGNORECASE), command
+
+
+def test_registry_delete_rule_long_input_stays_fast() -> None:
+    """长输入不得让注册表规则回溯爆炸。
+
+    旧写法（``(?:\\s[^\\n\\r;|&]*?)+?`` 嵌套量词）在 22 个 token 上实测 2.2 秒，
+    200 个 token 起超出可等待范围；新写法在毫秒以下。阈值 100 ms 只用于区分两种
+    量级，不约束机器快慢。规模取 22 是为了在没有 pytest-timeout 时也能几秒内失败。
+    """
+    pattern = _registry_rule_pattern()
+    command = "Remove-Item " + " ".join(["a"] * 22) + " notregistry"
+    started = time.perf_counter()
+    matched = re.search(pattern, command, re.IGNORECASE)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert matched is None, command
+    assert elapsed_ms < 100, f"{elapsed_ms:.1f} ms for {len(command)} chars"
