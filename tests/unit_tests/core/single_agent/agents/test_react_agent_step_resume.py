@@ -365,7 +365,8 @@ async def test_switch_off_run_merges_leftover_step_records(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_switch_off_rejected_run_keeps_leftover_resume(monkeypatch):
+@pytest.mark.parametrize("enable_iteration_checkpoint", [False, True])
+async def test_switch_off_rejected_run_keeps_leftover_resume(monkeypatch, enable_iteration_checkpoint: bool):
     """A rejected invoke must not settle a resume point the run never used."""
     from openjiuwen.core.session.checkpointer import CheckpointerFactory
     from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointer
@@ -373,7 +374,7 @@ async def test_switch_off_rejected_run_keeps_leftover_resume(monkeypatch):
     from tests.unit_tests.core.session.checkpointer.test_step_storage import keys
 
     kv = MockKVStore()
-    agent = make_step_agent("step-off-rejected", enable_iteration_checkpoint=False)
+    agent = make_step_agent("step-off-rejected", enable_iteration_checkpoint=enable_iteration_checkpoint)
     await _seed_leftover_step(kv, agent, "sess-off-rejected", ["q", "a1"])
 
     cp = PersistenceCheckpointer(kv)
@@ -382,12 +383,14 @@ async def test_switch_off_rejected_run_keeps_leftover_resume(monkeypatch):
     try:
         session = create_agent_session(session_id="sess-off-rejected", card=agent.card)
         await session.pre_run(inputs=None)
+        stored_before = dict(kv._store)
 
         with pytest.raises(ValueError):
             await agent.invoke({"query": ""}, session=session)
 
         assert cp.peek_agent_step_resume(session._inner) is not None
         assert len(keys(kv, "sess-off-rejected", "step-off-rejected")) == 1
+        assert kv._store == stored_before
     finally:
         CheckpointerFactory.set_default_checkpointer(original)
 
