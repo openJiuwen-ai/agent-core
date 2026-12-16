@@ -177,7 +177,11 @@ class TestSharedClientPooling:
         client = first._client
         mock_async_client = _mock_async_client()
         mock_async_client.chat.completions.create = AsyncMock(
-            side_effect=[MagicMock(), MagicMock()]
+            return_value={
+                "agent_hint_response": {
+                    "edit_results": [{"type": "evict", "op_status": True}],
+                },
+            }
         )
 
         with patch.object(client, "_build_async_openai_client", return_value=mock_async_client) as build_mock:
