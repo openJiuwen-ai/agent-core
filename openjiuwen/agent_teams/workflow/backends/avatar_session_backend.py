@@ -1497,7 +1497,9 @@ class AvatarSessionManager:
                 self._on_human_prompt(state.member_name, corr, prompt)
             except Exception:
                 team_logger.debug("[swarmflow] human-prompt notify failed for %s", state.member_name)
-        timeout = opts.get("timeout") or self._human_timeout
+        # An explicit timeout of 0 means "do not wait" — only an absent option
+        # falls back to the session default.
+        timeout = self._human_timeout if opts.get("timeout") is None else opts["timeout"]
         try:
             raw = await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:

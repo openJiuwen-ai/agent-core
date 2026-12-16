@@ -367,6 +367,30 @@ def test_human_session_times_out_to_skipped(monkeypatch):
     assert res.skipped is True
 
 
+def test_human_session_zero_timeout_skips_without_waiting(monkeypatch):
+    """An explicit ``timeout: 0`` means "do not wait" — the turn expires as
+    skipped immediately instead of silently falling back to the default
+    600s human timeout and parking the workflow on a reply nobody sends."""
+    harnesses: list = []
+    _patch_build(monkeypatch, harnesses)
+    base = DeepAgentSpec(tools=[])
+
+    async def scenario():
+        mgr = AvatarSessionManager(worker_base_spec=base, human_base_spec=base, team_name="t")
+        sid = await mgr.open_session(kind="human", instructions=None, opts={"label": "lead"})
+        try:
+            res = await asyncio.wait_for(
+                mgr.send_turn(sid, "approve?", {"label": "lead", "timeout": 0}, None), timeout=5
+            )
+        except asyncio.TimeoutError:
+            pytest.fail("timeout: 0 parked the turn on the default human timeout instead of skipping")
+        await mgr.aclose()
+        return res
+
+    res = asyncio.run(scenario())
+    assert res.skipped is True
+
+
 class _FakeMessager:
     """Minimal messager: publish fans out to the topic's subscribed handler."""
 
