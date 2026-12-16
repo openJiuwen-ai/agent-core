@@ -10,6 +10,8 @@ files:
   - openjiuwen/core/session/checkpointer/step_storage.py
   - tests/unit_tests/harness/goal/test_goal_manager.py
   - tests/unit_tests/core/session/checkpointer/test_persistence_step_checkpoint.py
+  - openjiuwen/core/single_agent/agents/react_agent.py
+  - tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py
 designs: []
 design_note: 恢复 Session.commit 的既有状态持久化承诺，复用现有 step 格式，无新增公开 API。
 ---
@@ -44,3 +46,11 @@ Goal/checkpointer 原目录 191 passed；追加并发与上下文回归后定向
 
 同一会话仍沿用既有单写者前提；本次锁只序列化同一进程内同一 track 的日志写入。
 更改日志格式、恢复顺序、GoalStore 或上下文快照行为后需重验。
+
+## 2026-12-16 拒绝执行的持久化回归
+
+全量CI报告中的空query用例在入口校验失败后仍走abort清理和commit，state-only追加由此写入
+尚未开始的调用。ReAct入口现在明确记录输入是否已接受；未接受时传播原异常并关闭自己拥有的流，
+不清理或提交并不属于该调用的旧上下文。实际开始的调用仍按原abort持久化规则处理。
+开/关iteration checkpoint两种模式均验证旧KV原字节及resume点不变；step/checkpointer/goal
+组合212 passed，既有cancel/tool-fact-abort回归32 passed，active-step用量落盘继续通过。

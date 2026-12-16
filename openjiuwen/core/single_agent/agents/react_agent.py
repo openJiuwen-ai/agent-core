@@ -3347,6 +3347,7 @@ class ReActAgent(BaseAgent):
         )
         ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
         abort_persisted = False
+        invocation_accepted = False
         steps_started = False
         steps_closed = False
         agent_interrupted = False
@@ -3405,6 +3406,7 @@ class ReActAgent(BaseAgent):
                 resume_continuation = bool(ctx.extra.get("_resume_continuation"))
                 if not user_input and not resume_continuation:
                     raise ValueError("Input must contain 'query'")
+                invocation_accepted = True
 
                 # Invoke preparation runs between BEFORE_INVOKE and the first
                 # ReAct iteration with no events of its own; stage timings turn
@@ -3740,7 +3742,7 @@ class ReActAgent(BaseAgent):
         except asyncio.CancelledError:
             # 外部取消（非工具级 CancelledError）。工具级 CancelledError
             # 在 AbilityManager.execute 中会被转成 ToolMessage，不会传播到这里。
-            if stream_lifecycle_owner:
+            if stream_lifecycle_owner or not invocation_accepted:
                 raise
             abort_result = await self._handle_context_abort(
                 session,
@@ -3757,7 +3759,7 @@ class ReActAgent(BaseAgent):
             # already been appended to the in-memory context. Preserve the same
             # safe prefix used for cancellation instead of falling back to the
             # last persisted snapshot on the next invocation.
-            if stream_lifecycle_owner:
+            if stream_lifecycle_owner or not invocation_accepted:
                 raise
             abort_result = await self._handle_context_abort(
                 session,
@@ -3786,10 +3788,10 @@ class ReActAgent(BaseAgent):
                 )
             try:
                 if need_cleanup and not stream_lifecycle_owner:
-                    if not abort_persisted:
+                    if invocation_accepted and not abort_persisted:
                         await self.context_engine.save_contexts(session)
                     await session.close_stream()
-                    if not abort_persisted:
+                    if invocation_accepted and not abort_persisted:
                         await session.commit()
             finally:
                 # The invoke scope (reset, classification, exception
