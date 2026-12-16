@@ -764,14 +764,18 @@ class TestMessageOffloader:
 
 
 @pytest.mark.asyncio
-async def test_no_final_reply_offloads_old_user_round_and_preserves_active_tools() -> None:
-    """A new user boundary makes interrupted old results eligible for offload."""
+@pytest.mark.parametrize("prior_final", [False, True])
+@pytest.mark.parametrize("messages_to_keep", [None, 2])
+async def test_interrupted_round_offloads_before_latest_user_input(
+    prior_final: bool, messages_to_keep: int | None,
+) -> None:
+    """A newer user boundary closes interrupted work even after an older final reply."""
     config = MessageOffloaderConfig(
         messages_threshold=4,
         large_message_threshold=30,
         trim_size=10,
         offload_message_type=["tool"],
-        messages_to_keep=None,
+        messages_to_keep=messages_to_keep,
         keep_last_round=True,
     )
     ctx = await create_context_with_offloader(config)
@@ -785,9 +789,11 @@ async def test_no_final_reply_offloads_old_user_round_and_preserves_active_tools
         AssistantMessage(tool_calls=create_tool_call_list(["active"])),
         ToolMessage(content=active, tool_call_id="active"),
     ]
-    await ctx.add_messages(messages)
+    prefix = [UserMessage(content="older"), AssistantMessage(content="finished")] if prior_final else []
+    await ctx.add_messages(prefix + messages)
     result = ctx.get_messages()
-    assert isinstance(result[2], OffloadMixin)
-    assert_offload_saved(ctx, result[2], old)
-    assert not isinstance(result[5], OffloadMixin)
-    assert result[5].content == active
+    offset = len(prefix)
+    assert isinstance(result[offset + 2], OffloadMixin)
+    assert_offload_saved(ctx, result[offset + 2], old)
+    assert not isinstance(result[offset + 5], OffloadMixin)
+    assert result[offset + 5].content == active
