@@ -11,6 +11,7 @@ from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from openjiuwen.harness.personal_context._organization import diagnostic_detail_is_safe
 from openjiuwen.harness.personal_context._run_token_usage_store import valid_usage_summary
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -202,13 +203,15 @@ class PersonalContextStatus(BaseModel):
             if not isinstance(item_errors, (list, tuple)) or len(item_errors) > 20:
                 raise ValueError("fetch run progress item_errors must be a bounded list")
             for item_error in item_errors:
-                if not isinstance(item_error, Mapping) or set(item_error) != {
+                if not isinstance(item_error, Mapping) or set(item_error) - {"detail"} != {
                     "item_ref",
                     "code",
                     "message",
                     "failed_at",
                 }:
                     raise ValueError("fetch run progress item_error has an invalid shape")
+                if "detail" in item_error and not diagnostic_detail_is_safe(item_error["detail"]):
+                    raise ValueError("fetch run progress item_error detail must be a bounded diagnostic")
                 code = item_error["code"]
                 if isinstance(code, bool) or not isinstance(code, int):
                     raise ValueError("fetch run progress item_error code must be an integer")
