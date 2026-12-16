@@ -221,7 +221,7 @@ _CHATGPT_LOGIN_SETUPS = [
     ),
 ]
 
-# ``OpenAIModelClient`` with ``api_mode="responses"`` and an API key.
+# ``api_mode="responses"`` with an API key: ``Model`` builds a ``ResponsesModelClient``.
 _API_KEY_RESPONSES_SETUPS = [
     _Setup("api_key_responses_plain_text", client={"custom_headers": {"X-Team": "search"}}),
     _Setup(

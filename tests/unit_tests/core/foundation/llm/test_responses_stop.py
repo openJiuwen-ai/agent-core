@@ -14,6 +14,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client im
     DEFAULT_OPENAI_ACCOUNT_BASE_URL,
     OpenAIAccountModelClient,
 )
+from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
 from openjiuwen.core.foundation.llm.request_context import disabled_thinking_fallback_scope
 from openjiuwen.core.foundation.llm.schema.config import ProviderType
 from openjiuwen.core.foundation.llm.utils import request_parameter_fallback
@@ -160,15 +161,14 @@ def test_configured_stop_reaches_the_body():
 
 def test_only_the_responses_fallbacks_retry_without_stop():
     """Chat mode keeps sending ``stop`` as before; both Responses clients and the transport retry."""
-    model = Model(
-        ModelClientConfig(
-            client_provider="OpenAI",
-            api_key="mock-api-key",
-            api_base="https://api.openai.com/v1",
-            api_mode="responses",
-        ),
-        ModelRequestConfig(model="gpt-5.6-luna"),
+    client_config = ModelClientConfig(
+        client_provider="OpenAI",
+        api_key="mock-api-key",
+        api_base="https://api.openai.com/v1",
+        api_mode="responses",
     )
+    model = Model(client_config, ModelRequestConfig(model="gpt-5.6-luna"))
+    chat_client = OpenAIModelClient(ModelRequestConfig(model="gpt-5.6-luna"), client_config)
     account_client = OpenAIAccountModelClient(
         ModelRequestConfig(model="gpt-5.6-luna"),
         ModelClientConfig(
@@ -180,7 +180,7 @@ def test_only_the_responses_fallbacks_retry_without_stop():
     )
 
     assert model._client._responses_request_fallback._retry_without_stop is True
-    assert model._client._chat_request_fallback._retry_without_stop is False
+    assert chat_client._chat_request_fallback._retry_without_stop is False
     assert account_client._request_fallback._retry_without_stop is True
     assert OpenAIAccountResponsesTransport()._request_fallback._retry_without_stop is True
 

@@ -14,7 +14,7 @@ import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm import AssistantMessageChunk, ModelClientConfig, ModelRequestConfig
-from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport, _SSEBlockReader
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     OpenAIAccountResponsesError,
@@ -637,8 +637,8 @@ async def test_reader_that_stops_early_gets_no_error():
     assert first.content == "Hi"
 
 
-def _responses_client() -> OpenAIModelClient:
-    return OpenAIModelClient(
+def _responses_client() -> ResponsesModelClient:
+    return ResponsesModelClient(
         ModelRequestConfig(model=_MODEL),
         ModelClientConfig(
             client_provider="OpenAI",
