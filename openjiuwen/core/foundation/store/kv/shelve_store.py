@@ -66,6 +66,14 @@ class ShelveStore(BaseKVStore):
 
         await self._run_in_thread(_set)
 
+    @staticmethod
+    def _unwrap_exclusive_envelope(val):
+        """Mirror get(): exclusive_set stores an envelope dict; bulk reads
+        must return the inner value like single-key reads do."""
+        if isinstance(val, dict) and EXCLUSIVE_VALUE_KEY in val:
+            return val.get(EXCLUSIVE_VALUE_KEY, "")
+        return val
+
     async def exclusive_set(
             self, key: str, value: str | bytes, expiry: int | None = None
     ) -> bool:
@@ -131,7 +139,7 @@ class ShelveStore(BaseKVStore):
                 result = {}
                 for key in db.keys():
                     if key.startswith(prefix):
-                        result[key] = db[key]
+                        result[key] = self._unwrap_exclusive_envelope(db[key])
                 return result
 
         return await self._run_in_thread(_get_by_prefix)
@@ -172,7 +180,7 @@ class ShelveStore(BaseKVStore):
 
         def _mget():
             with self._get_db() as db:
-                return [db.get(key) for key in keys]
+                return [self._unwrap_exclusive_envelope(db.get(key)) for key in keys]
 
         return await self._run_in_thread(_mget)
 
@@ -224,7 +232,7 @@ class ShelveStore(BaseKVStore):
                         if op[0] == 'set':
                             db[op[1]] = op[2]
                         elif op[0] == 'get':
-                            results.append(db.get(op[1]))
+                            results.append(self._unwrap_exclusive_envelope(db.get(op[1])))
                         elif op[0] == 'exists':
                             results.append(op[1] in db)
                     db.sync()

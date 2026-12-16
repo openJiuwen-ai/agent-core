@@ -16,6 +16,57 @@ async def kv_store(tmp_path):
     await engine.dispose()
 
 
+class TestExclusiveEnvelopeBulkReads:
+    """Bulk reads must unwrap the exclusive_set envelope exactly like get()
+    does; session_state archive rollover consumes get_by_prefix and breaks
+    on the leaked envelope JSON."""
+
+    @pytest.mark.asyncio
+    async def test_get_mget_and_prefix_all_unwrap(self, kv_store):
+        await kv_store.exclusive_set("arch:win", "payload-1", expiry=60)
+        assert await kv_store.get("arch:win") == "payload-1"
+        assert (await kv_store.mget(["arch:win", "missing"]))[0] == "payload-1"
+        assert (await kv_store.mget(["arch:win", "missing"]))[1] is None
+        assert (await kv_store.get_by_prefix("arch:"))["arch:win"] == "payload-1"
+
+    @pytest.mark.asyncio
+    async def test_pipeline_get_unwraps_envelope(self, kv_store):
+        await kv_store.exclusive_set("arch:win", "payload-1", expiry=60)
+        pipeline = kv_store.pipeline()
+        await pipeline.get("arch:win")
+        results = await pipeline.execute()
+        assert results == ["payload-1"]
+
+    @pytest.mark.asyncio
+    async def test_envelope_inner_bytes_value_decoded(self, kv_store):
+        """exclusive_set(key, b"...") stores an encoded envelope whose inner
+        value must come back as bytes through every read path."""
+        await kv_store.exclusive_set("arch:bytes", b"raw-bytes", expiry=60)
+        assert await kv_store.get("arch:bytes") == b"raw-bytes"
+        assert (await kv_store.mget(["arch:bytes"]))[0] == b"raw-bytes"
+        assert (await kv_store.get_by_prefix("arch:"))["arch:bytes"] == b"raw-bytes"
+
+    @pytest.mark.asyncio
+    async def test_bulk_reads_match_single_get_for_plain_values(self, kv_store):
+        await kv_store.set("plain:str", "hello")
+        await kv_store.set("plain:bytes", b"bin")
+        assert (await kv_store.mget(["plain:str", "plain:bytes"])) == ["hello", b"bin"]
+        prefix = await kv_store.get_by_prefix("plain:")
+        assert prefix["plain:str"] == "hello"
+        assert prefix["plain:bytes"] == b"bin"
+
+    @pytest.mark.asyncio
+    async def test_bulk_reads_match_single_get_for_marker_dict_json(self, kv_store):
+        """A set()-stored dict JSON carrying the marker key is unwrapped by
+        get() on develop already (pre-existing behavior); bulk reads now
+        return exactly the same value instead of the raw JSON string."""
+        await kv_store.set("plain:marker", '{"exclusive_expiry": 1, "exclusive_value": "v"}')
+        expected = await kv_store.get("plain:marker")
+        assert expected == "v"
+        assert (await kv_store.mget(["plain:marker"]))[0] == expected
+        assert (await kv_store.get_by_prefix("plain:"))["plain:marker"] == expected
+
+
 class TestExclusiveSet:
     @pytest.mark.asyncio
     async def test_fresh_key_succeeds(self, kv_store):
