@@ -412,3 +412,28 @@ def test_context_processor_rail_syncs_session_memory_model_from_live_agent():
     rail._memory_model_binding = None
     rail._sync_session_memory_model()
     assert rail._session_memory_mgr.config.model.model_name == "dsv41"
+
+
+def test_context_processor_rail_syncs_processor_configs_for_new_contexts():
+    from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+        SessionMemoryCompressorConfig,
+    )
+    from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
+
+    memory = SessionMemoryConfig()
+    memory.model, memory.model_client = _model_pair("glm-52")
+    compressor_cfg = SessionMemoryCompressorConfig(enabled=True, memory=memory)
+
+    rail = ContextProcessorRail(preset=False)
+    rail._all_processors = [("SessionMemoryCompressor", compressor_cfg)]
+    rail._session_memory_mgr = SessionMemoryManager(memory)
+    rail._session_memory_mgr.bind_model_defaults(*_model_pair("glm-52"))
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=_model_pair("dsv41")[0],
+                                                            model_client_config=_model_pair("dsv41")[1]))
+    )
+
+    rail._sync_session_memory_model()
+
+    assert compressor_cfg.memory.model.model_name == "dsv41"
+    assert compressor_cfg.memory.model_client.model_name == "dsv41"

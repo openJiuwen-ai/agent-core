@@ -531,6 +531,22 @@ class ContextProcessorRail(DeepAgentRail):
             return
         self._memory_model_binding = binding
         self._session_memory_mgr.rebind_model(model_config, model_client_config)
+        # Contexts created after the switch build their processors from these
+        # configs, so they must not keep the startup model either.
+        self._rebind_processor_configs(model_config, model_client_config)
+
+    def _rebind_processor_configs(self, model_config, model_client_config) -> None:
+        for _key, cfg in self._all_processors:
+            for target in (cfg, getattr(cfg, "memory", None)):
+                if target is None:
+                    continue
+                try:
+                    if hasattr(target, "model"):
+                        target.model = model_config
+                    if hasattr(target, "model_client"):
+                        target.model_client = model_client_config
+                except (AttributeError, TypeError, ValueError):
+                    continue
 
     async def _maybe_schedule_session_memory_update(self, ctx: AgentCallbackContext) -> None:
         if self._session_memory_mgr is None:
