@@ -260,6 +260,25 @@ def build_browser_guardrails() -> BrowserRunGuardrails:
     )
 
 
+def resolve_mcp_command(command: Any, cwd: Any = None) -> tuple[str, bool]:
+    """Resolve an MCP launcher command against ``cwd`` when explicitly relative.
+
+    Returns ``(resolved_command, is_path_like)``. Bare command names (such as
+    ``npx``) stay unchanged with ``is_path_like=False`` for standard ``PATH``
+    lookup.
+    """
+    cmd = str(command or "").strip() or DEFAULT_PLAYWRIGHT_MCP_COMMAND
+    if os.path.isabs(cmd):
+        return cmd, True
+    has_sep = os.sep in cmd or (bool(os.altsep) and os.altsep in cmd)
+    if not has_sep:
+        return cmd, False
+    cwd_str = str(cwd or "").strip()
+    if cwd_str:
+        return os.path.normpath(os.path.join(cwd_str, cmd)), True
+    return cmd, True
+
+
 def build_playwright_mcp_config(
     instance: Optional[BrowserInstanceConfig] = None,
     required_capability: Optional[list[str]] = None,

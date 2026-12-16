@@ -43,6 +43,7 @@ from .config import (
     BrowserRunGuardrails,
     derive_scoped_mcp_ids,
     parse_command_args,
+    resolve_mcp_command,
     resolve_playwright_mcp_cwd,
 )
 from .profiles import BrowserProfile, BrowserProfileStore
@@ -361,19 +362,19 @@ class BrowserService:
         self._acquire_registry_lease()
 
     @staticmethod
-    def _ensure_mcp_command_available(command: Any) -> None:
+    def _ensure_mcp_command_available(command: Any, cwd: Any = None) -> str:
         """Verify the configured MCP launcher command exists and is executable."""
-        cmd = str(command or "").strip() or "npx"
-        has_path_sep = os.path.isabs(cmd) or os.sep in cmd or (bool(os.altsep) and os.altsep in cmd)
-        if has_path_sep:
-            is_exec = os.path.isfile(cmd) and (os.name == "nt" or os.access(cmd, os.X_OK))
+        resolved_cmd, is_path_like = resolve_mcp_command(command, cwd=cwd)
+        if is_path_like:
+            is_exec = os.path.isfile(resolved_cmd) and (os.name == "nt" or os.access(resolved_cmd, os.X_OK))
             if not is_exec:
-                raise RuntimeError(f"MCP command not found or not executable: {cmd}")
-            return
-        if shutil.which(cmd) is None:
-            if cmd == "npx":
+                raise RuntimeError(f"MCP command not found or not executable: {resolved_cmd}")
+            return resolved_cmd
+        if shutil.which(resolved_cmd) is None:
+            if resolved_cmd == "npx":
                 raise RuntimeError("npx not found in PATH. Install Node.js first.")
-            raise RuntimeError(f"MCP command '{cmd}' not found in PATH.")
+            raise RuntimeError(f"MCP command '{resolved_cmd}' not found in PATH.")
+        return resolved_cmd
 
     def _require_resource_provider(self) -> SessionRuntimeResourceProvider:
         return SessionRuntimeResourceRegistry.require(self._resource_provider_name)
@@ -423,8 +424,11 @@ class BrowserService:
             self.acquire_task_binding()
         self._acquire_registry_lease()
 
-        command = (self.mcp_cfg.params or {}).get("command", "npx")
-        self._ensure_mcp_command_available(command)
+        mcp_params = self.mcp_cfg.params or {}
+        command = mcp_params.get("command", "npx")
+        resolved_command = self._ensure_mcp_command_available(command, cwd=mcp_params.get("cwd"))
+        if isinstance(self.mcp_cfg.params, dict) and resolved_command != command:
+            self.mcp_cfg.params["command"] = resolved_command
 
         from .browser_tools import ensure_browser_runtime_client_patch
 
@@ -995,8 +999,11 @@ class BrowserService:
                 self._browser_agent = None
             return
 
-        command = (self.mcp_cfg.params or {}).get("command", "npx")
-        self._ensure_mcp_command_available(command)
+        mcp_params = self.mcp_cfg.params or {}
+        command = mcp_params.get("command", "npx")
+        resolved_command = self._ensure_mcp_command_available(command, cwd=mcp_params.get("cwd"))
+        if isinstance(self.mcp_cfg.params, dict) and resolved_command != command:
+            self.mcp_cfg.params["command"] = resolved_command
 
         from .browser_tools import ensure_browser_runtime_client_patch
 

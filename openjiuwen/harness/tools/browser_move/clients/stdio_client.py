@@ -14,6 +14,7 @@ from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_logging im
 )
 from openjiuwen.harness.tools.browser_move.playwright_runtime.config import (
     BROWSER_MCP_RETRY_POLICY_PARAM,
+    resolve_mcp_command,
 )
 from ..utils.parsing import sanitize_json_schema
 from .logging_utils import summarize_tool_arguments_for_log
@@ -142,11 +143,16 @@ class BrowserMoveStdioClient(StdioClient):
                 handler = self._params.get("encoding_error_handler", "strict")
                 if handler not in valid_handlers:
                     handler = "strict"
+                raw_command = self._params.get("command")
+                raw_cwd = self._params.get("cwd")
+                resolved_command = raw_command
+                if isinstance(raw_command, str) and raw_command.strip():
+                    resolved_command, _ = resolve_mcp_command(raw_command, cwd=raw_cwd)
                 params = StdioServerParameters(
-                    command=self._params.get("command"),
+                    command=resolved_command,
                     args=self._params.get("args"),
                     env=self._params.get("env"),
-                    cwd=self._params.get("cwd"),
+                    cwd=raw_cwd,
                     encoding_error_handler=handler,
                 )
                 self._exit_stack = AsyncExitStack()

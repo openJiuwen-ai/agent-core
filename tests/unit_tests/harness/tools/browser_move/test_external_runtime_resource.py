@@ -1062,3 +1062,79 @@ class TestOwnerScopeBatchCloseAndBoundaries:
             text = Path(inspect.getfile(mod)).read_text(encoding="utf-8").lower()
             for token in ("agentarts", "huaweicloud", "jiuwenswarm", "automation_stream"):
                 assert token not in text, f"Forbidden token {token!r} found in {mod.__name__}"
+
+    @pytest.mark.asyncio
+    async def test_relative_mcp_command_resolves_against_configured_cwd_legacy_and_external(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import sys
+
+        exe = Path(sys.executable).resolve()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PLAYWRIGHT_RUNTIME_MCP_CWD", str(exe.parent))
+        monkeypatch.setenv("PLAYWRIGHT_MCP_COMMAND", f"./{exe.name}")
+        monkeypatch.setenv("BROWSER_DRIVER", "remote")
+
+        # 1. Legacy remote path
+        legacy_cfg = browser_config.build_playwright_mcp_config()
+        legacy_service = BrowserService(
+            provider="openai",
+            api_key="sk-test",
+            api_base="https://api.example.com/v1",
+            model_name="gpt-4o-mini",
+            mcp_cfg=legacy_cfg,
+            guardrails=BrowserRunGuardrails(),
+        )
+
+        class _ReachedPatch(Exception):
+            pass
+
+        with (
+            patch.object(legacy_service, "_acquire_registry_lease"),
+            patch.object(
+                browser_tools,
+                "ensure_browser_runtime_client_patch",
+                side_effect=_ReachedPatch,
+            ),
+        ):
+            with pytest.raises(_ReachedPatch):
+                await legacy_service.ensure_runtime_ready()
+        assert Path(legacy_service.mcp_cfg.params["command"]).resolve() == exe
+
+        # 2. External resource provider path
+        provider = FakeProvider(name="fake-rel-cmd")
+        provider.script_acquire({"command": f"./{exe.name}", "extra_args": ("--flag",)})
+        SessionRuntimeResourceRegistry.register("fake-rel-cmd", provider)
+        ext_instance = BrowserInstanceConfig(
+            key="s-rel",
+            resource_provider="fake-rel-cmd",
+            owner_scope="s-rel",
+        )
+        ext_cfg = browser_config.build_playwright_mcp_config(ext_instance)
+        ext_service = BrowserService(
+            provider="openai",
+            api_key="sk-test",
+            api_base="https://api.example.com/v1",
+            model_name="gpt-4o-mini",
+            mcp_cfg=ext_cfg,
+            guardrails=BrowserRunGuardrails(),
+            instance=ext_instance,
+        )
+        with (
+            patch.object(ext_service, "_acquire_registry_lease"),
+            patch.object(
+                browser_tools,
+                "ensure_browser_runtime_client_patch",
+                side_effect=_ReachedPatch,
+            ),
+        ):
+            with pytest.raises(_ReachedPatch):
+                await ext_service.ensure_runtime_ready()
+        assert Path(ext_service.mcp_cfg.params["command"]).resolve() == exe
+
+        # 3. Bare command stays unchanged for PATH lookup
+        bare_cmd, is_path_like = browser_config.resolve_mcp_command("npx", cwd=str(exe.parent))
+        assert bare_cmd == "npx"
+        assert is_path_like is False
