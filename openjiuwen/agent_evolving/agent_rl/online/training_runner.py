@@ -555,10 +555,14 @@ class TrainingRunner:
         deadline = asyncio.get_running_loop().time() + STOP_WAIT_SECONDS
         try:
             await asyncio.wait_for(self._lock.acquire(), timeout=STOP_WAIT_SECONDS)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
             current = await self.get(training_run_id)
             if current is None:
-                raise build_error(StatusCode.AGENT_RL_TRAINING_RUN_NOT_FOUND, training_run_id=training_run_id)
+                raise build_error(
+                    StatusCode.AGENT_RL_TRAINING_RUN_NOT_FOUND,
+                    training_run_id=training_run_id,
+                    cause=exc,
+                ) from exc
             return current
         try:
             run = await self.get(training_run_id)
