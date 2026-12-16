@@ -546,6 +546,63 @@ async def test_agent_fallback_uses_same_snapshot_after_concurrent_retirement(
     assert not list((tmp_path / "state").glob("context-baseline-*"))
 
 
+def test_merge_reports_reliable_moves_keyed_by_live_paths(tmp_path: Path) -> None:
+    baseline, candidate, live, source = _trees(tmp_path)
+    for root in (baseline, candidate, live):
+        _write(root, "notes/other.md", "# Other\n\nOther knowledge.\n")
+    _write(live, "notes/other.md", "# Other\n\nLive edit.\n")
+    relocations = {"notes/old.md": "notes/renamed.md"}
+    (candidate / "notes" / "old.md").rename(candidate / "notes" / "renamed.md")
+    _write(candidate, "notes/renamed.md", "# Old\n\nNew knowledge from this run.\n")
+    live_moves: dict[str, str] = {}
+
+    assert merge_context_candidate(
+        baseline, candidate, live, source_root=source, relocations=relocations, live_moves=live_moves,
+    )
+    assert live_moves == {"notes/other.md": "notes/other.md", "notes/old.md": "notes/renamed.md"}
+    assert relocations == {"notes/old.md": "notes/renamed.md"}
+    assert "New knowledge from this run." in (candidate / "notes" / "renamed.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_final_publication_capacity_compares_with_the_latest_published_tree(tmp_path: Path) -> None:
+    baseline, candidate = tmp_path / "baseline", tmp_path / "candidate"
+    live, source = tmp_path / "workspace/context", tmp_path / "workspace/source-meta"
+    _write_atomic_source(source)
+    for root in (baseline, candidate, live):
+        _write(root, "description.md", "# Context\n")
+        for index in range(1, 26):
+            _write(root, f"历史目录/第{index}页.md", f"# 第{index}页\n\n原始正文{index}。\n")
+        pipeline._render_context_navigation(root)
+    edited = {f"历史目录/第{index}页.md" for index in range(22, 26)}
+    for relative in edited:
+        index = relative.removeprefix("历史目录/第").removesuffix("页.md")
+        _write(candidate, relative, f"# 第{index}页\n\n本轮修订正文{index}。\n")
+    for relative in edited:
+        (live / relative).unlink()
+    pipeline._render_context_navigation(live)
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    candidate.rename(sandbox / "context")
+    service = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
+    publication = service._publish_processed(
+        service_id="local", run_id="run", batch=_batch(),
+        processed={"_filesystem_candidate_prepared": True, "_filesystem_candidate_profile": "rules",
+                   "_agent_changed_context_paths": set(edited)},
+        sandbox=sandbox, alias_targets={}, baseline_root=baseline,
+    )
+
+    # The attempt-start baseline still had 25 pages; only the latest published
+    # tree (21 pages) may decide whether this publication worsens a directory.
+    with pytest.raises(BaseError, match="page capacity") as raised:
+        await publication
+    diagnostic = raised.value.details["organization_diagnostic"]
+    assert (diagnostic["stage"], diagnostic["reason"]) == ("publication", "capacity_worsened")
+    assert diagnostic["path"] == "历史目录/description.md"
+    assert (diagnostic["baseline"], diagnostic["candidate"], diagnostic["limit"]) == ("21", "25", "20")
+    assert len(pipeline._context_ordinary_pages(live)) == 21
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_source", [True, False])
 async def test_publication_repairs_only_a_verifiable_deleted_source_chain(

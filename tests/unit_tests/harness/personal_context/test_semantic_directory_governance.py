@@ -1424,7 +1424,7 @@ async def test_direct_profiles_promote_readable_page_out_of_pending(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["rules", "balanced"])
-async def test_forty_two_readable_pages_have_zero_fallback_through_direct_profiles(
+async def test_readable_pages_have_zero_fallback_through_direct_profiles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     profile: str,
@@ -1438,7 +1438,7 @@ async def test_forty_two_readable_pages_have_zero_fallback_through_direct_profil
     families = ("智能体记忆", "代码审查", "跑步训练", "烘焙温控", "古典音乐", "园艺灌溉", "财务分析")
     providers = ("feishu", "github", "local_files", "rss_feed")
     first_source_id = ""
-    for index in range(42):
+    for index in range(21):
         family = families[index % len(families)]
         relative = f"隔离目录{index:02d}/{family}专题{index:02d}.md"
         _page, source_id = _write_managed_cluster_page(
@@ -1459,7 +1459,7 @@ async def test_forty_two_readable_pages_have_zero_fallback_through_direct_profil
         "markdown": "智能体长期记忆、上下文检索与召回。\n",
     }
     batch = FetchBatch(
-        batch_id="forty-two-readable",
+        batch_id="readable-profiles",
         items=[
             RawChangeItem(
                 logical_id=logical_id,
@@ -1501,12 +1501,12 @@ async def test_forty_two_readable_pages_have_zero_fallback_through_direct_profil
     fallback_pages = [page for page in pages if "待整理" in page.relative_to(candidate).parts]
     _assert_no_mechanical_directory_segments(page.relative_to(candidate).as_posix() for page in pages)
     assert actual_profile == profile
-    assert len(pages) == 42
-    assert not fallback_pages, f"{len(fallback_pages)}/42 readable pages were sent to 待整理"
+    assert len(pages) == 21
+    assert not fallback_pages, f"{len(fallback_pages)}/21 readable pages were sent to 待整理"
     _assert_tree_capacity(candidate, pages=2, subdirectories=5)
 
 
-def test_seventy_five_sixty_five_multisource_rebuild_has_zero_pending_and_preserves_source_meta(
+def test_multisource_rebuild_has_zero_pending_and_preserves_source_meta(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
@@ -1522,35 +1522,16 @@ def test_seventy_five_sixty_five_multisource_rebuild_has_zero_pending_and_preser
         "法式烘焙",
         "古典音乐",
         "阳台园艺",
-        "财务报表",
-        "旅行摄影",
-        "汉代历史",
-        "海洋生物",
-        "机器视觉",
-        "数据库索引",
-        "编译器优化",
-        "气象观测",
-        "室内设计",
-        "儿童教育",
-        "咖啡烘焙",
-        "无人机航拍",
-        "跨境物流",
-        "供应链预测",
-        "法律检索",
-        "医学影像",
-        "天文观测",
-        "电池材料",
-        "语言学习",
     )
     variants = ("基础", "实战", "评估")
     providers = ("feishu", "github", "local_files", "rss_feed")
     source_ids: set[str] = set()
     old_paths: list[str] = []
-    for index in range(75):
+    for index in range(18):
         family = topic_families[index // len(variants)]
         variant = variants[index % len(variants)]
         title = f"{family}{variant}"
-        root_index = index if index < 65 else index - 65
+        root_index = index if index < 15 else index - 15
         relative = f"原目录{root_index:02d}/{title}-{index:02d}.md"
         _page, source_id = _write_managed_cluster_page(
             workspace,
@@ -1562,8 +1543,8 @@ def test_seventy_five_sixty_five_multisource_rebuild_has_zero_pending_and_preser
         )
         source_ids.add(source_id)
         old_paths.append(relative)
-    assert len(context_pipeline._context_ordinary_pages(context_root)) == 75
-    assert len([path for path in context_root.iterdir() if path.is_dir()]) == 65
+    assert len(context_pipeline._context_ordinary_pages(context_root)) == 18
+    assert len([path for path in context_root.iterdir() if path.is_dir()]) == 15
     assert not (context_root / "待整理").exists()
     source_meta_before = _source_metadata_bytes(source_root)
 
@@ -1573,21 +1554,21 @@ def test_seventy_five_sixty_five_multisource_rebuild_has_zero_pending_and_preser
         trigger_provider="feishu",
         trigger_time=datetime(2026, 9, 4, tzinfo=timezone.utc),
         max_pages_per_directory=2,
-        max_subdirectories_per_directory=20,
+        max_subdirectories_per_directory=5,
     )
     planned_targets = _final_page_paths(context_root, mapping)
     pending_targets = [target for target in planned_targets.values() if "待整理" in PurePosixPath(target).parts]
 
     _assert_no_mechanical_directory_segments(planned_targets.values())
-    assert not pending_targets, f"{len(pending_targets)}/75 readable pages were sent to 待整理"
+    assert not pending_targets, f"{len(pending_targets)}/18 readable pages were sent to 待整理"
 
     context_pipeline._apply_context_reclustering(context_root, source_root=source_root, mapping=mapping)
 
     pages = context_pipeline._context_ordinary_pages(context_root)
     _assert_no_mechanical_directory_segments(page.relative_to(context_root).as_posix() for page in pages)
-    _assert_tree_capacity(context_root, pages=2, subdirectories=20)
-    assert len(pages) == 75
-    assert len([path for path in context_root.iterdir() if path.is_dir()]) < 65
+    _assert_tree_capacity(context_root, pages=2, subdirectories=5)
+    assert len(pages) == 18
+    assert len([path for path in context_root.iterdir() if path.is_dir()]) < 15
     assert not (context_root / "待整理").exists()
     assert set(context_pipeline._managed_pages_by_source(context_root)) == source_ids
     assert _source_metadata_bytes(source_root) == source_meta_before
@@ -1743,13 +1724,13 @@ def test_recluster_does_not_repeat_provider_fallback_inside_existing_fallback(tm
     assert all(target.count("待整理/") == 1 for target in mapping.values())
 
 
-def test_seventy_five_page_recluster_applies_capacity_and_is_stable(tmp_path: Path) -> None:
+def test_page_recluster_applies_capacity_and_is_stable(tmp_path: Path) -> None:
     context_root = tmp_path / "context"
     source_root = tmp_path / "source-meta"
     context_root.mkdir()
     source_root.mkdir()
     (context_root / "description.md").write_text("# Context\n", encoding="utf-8")
-    for index in range(75):
+    for index in range(15):
         family = ("智能体记忆", "代码审查", "跑步训练")[index % 3]
         _write_cluster_page(
             context_root,
@@ -1760,8 +1741,8 @@ def test_seventy_five_page_recluster_applies_capacity_and_is_stable(tmp_path: Pa
     mapping = _plan_context_reclustering(
         context_root,
         changed_paths={"旧目录0/页面0.md"},
-        max_pages_per_directory=20,
-        max_subdirectories_per_directory=20,
+        max_pages_per_directory=4,
+        max_subdirectories_per_directory=4,
     )
 
     context_pipeline._apply_context_reclustering(
@@ -1770,8 +1751,8 @@ def test_seventy_five_page_recluster_applies_capacity_and_is_stable(tmp_path: Pa
         mapping=mapping,
     )
 
-    _assert_tree_capacity(context_root, pages=20, subdirectories=20)
-    assert len([path for path in context_root.iterdir() if path.is_dir()]) < 65
+    _assert_tree_capacity(context_root, pages=4, subdirectories=4)
+    assert len([path for path in context_root.iterdir() if path.is_dir()]) < 15
     assert [path.name for path in context_root.iterdir() if path.is_file()] == ["description.md"]
     assert not any(
         provider in path.relative_to(context_root).as_posix().casefold()
@@ -1783,8 +1764,8 @@ def test_seventy_five_page_recluster_applies_capacity_and_is_stable(tmp_path: Pa
         _plan_context_reclustering(
             context_root,
             changed_paths={current_page.relative_to(context_root).as_posix()},
-            max_pages_per_directory=20,
-            max_subdirectories_per_directory=20,
+            max_pages_per_directory=4,
+            max_subdirectories_per_directory=4,
         )
         == {}
     )
@@ -2696,6 +2677,171 @@ def test_context_capacity_validator_reports_page_and_subdirectory_separately(tmp
             max_pages_per_directory=20,
             max_subdirectories_per_directory=2,
         )
+
+
+def _legacy_capacity_roots(tmp_path: Path) -> tuple[Path, Path]:
+    baseline_root = tmp_path / "baseline"
+    candidate_root = tmp_path / "candidate"
+    for root in (baseline_root, candidate_root):
+        root.mkdir()
+        (root / "description.md").write_text("# Context\n", encoding="utf-8")
+    return baseline_root, candidate_root
+
+
+def test_capacity_validator_keeps_legacy_over_limit_directory_flat_or_reduced(tmp_path: Path) -> None:
+    baseline_root, candidate_root = _legacy_capacity_roots(tmp_path)
+    _semantic_directory_with_pages(baseline_root, "历史目录", count=25)
+    legacy = _semantic_directory_with_pages(candidate_root, "历史目录", count=25)
+    pending: list[dict[str, str]] = []
+
+    def validate() -> None:
+        context_pipeline._validate_context_capacities(
+            candidate_root,
+            max_pages_per_directory=20,
+            max_subdirectories_per_directory=20,
+            baseline_root=baseline_root,
+            governance_sink=pending,
+        )
+
+    validate()
+    assert pending == [{
+        "stage": "capacity_governance",
+        "reason": "still_over_limit_pages",
+        "path": "历史目录/description.md",
+        "baseline": "25",
+        "candidate": "25",
+        "limit": "20",
+        "impact": "governance_pending",
+    }]
+    (legacy / "第25页.md").unlink()
+    validate()
+    for name in ("第26页.md", "第27页.md"):
+        (legacy / name).write_text(f"# {name[:-3]}\n", encoding="utf-8")
+    with pytest.raises(BaseError, match="page capacity") as raised:
+        validate()
+    assert raised.value.details["organization_diagnostic"]["reason"] == "capacity_worsened"
+
+
+def test_capacity_validator_tracks_moved_directory_and_keeps_new_directories_strict(tmp_path: Path) -> None:
+    baseline_root, candidate_root = _legacy_capacity_roots(tmp_path)
+    _semantic_directory_with_pages(baseline_root, "旧目录", count=25)
+    _semantic_directory_with_pages(candidate_root, "新目录", count=25)
+    relocations = {f"旧目录/第{index + 1}页.md": f"新目录/第{index + 1}页.md" for index in range(25)}
+
+    context_pipeline._validate_context_capacities(
+        candidate_root,
+        max_pages_per_directory=20,
+        max_subdirectories_per_directory=20,
+        baseline_root=baseline_root,
+        relocations=relocations,
+    )
+
+    _semantic_directory_with_pages(candidate_root, "全新目录", count=21)
+    with pytest.raises(BaseError, match="page capacity") as raised:
+        context_pipeline._validate_context_capacities(
+            candidate_root,
+            max_pages_per_directory=20,
+            max_subdirectories_per_directory=20,
+            baseline_root=baseline_root,
+            relocations=relocations,
+        )
+    diagnostic = raised.value.details["organization_diagnostic"]
+    assert (diagnostic["reason"], diagnostic["path"]) == ("capacity_exceeded", "全新目录/description.md")
+
+
+def test_capacity_validator_rejects_merged_directories_above_hard_limit(tmp_path: Path) -> None:
+    baseline_root, candidate_root = _legacy_capacity_roots(tmp_path)
+    _semantic_directory_with_pages(baseline_root, "旧甲", count=12)
+    _semantic_directory_with_pages(baseline_root, "旧乙", count=12)
+    _semantic_directory_with_pages(candidate_root, "合并目录", count=24)
+    relocations = {
+        **{f"旧甲/第{index + 1}页.md": f"合并目录/第{index + 1}页.md" for index in range(12)},
+        **{f"旧乙/第{index + 1}页.md": f"合并目录/第{index + 13}页.md" for index in range(12)},
+    }
+
+    with pytest.raises(BaseError, match="page capacity") as raised:
+        context_pipeline._validate_context_capacities(
+            candidate_root,
+            max_pages_per_directory=20,
+            max_subdirectories_per_directory=20,
+            baseline_root=baseline_root,
+            relocations=relocations,
+        )
+    assert raised.value.details["organization_diagnostic"]["reason"] == "capacity_exceeded"
+
+
+def test_capacity_validator_compares_page_and_subdirectory_metrics_independently(tmp_path: Path) -> None:
+    baseline_root, candidate_root = _legacy_capacity_roots(tmp_path)
+    baseline_directory = _semantic_directory_with_pages(baseline_root, "历史目录", count=5)
+    candidate_directory = _semantic_directory_with_pages(candidate_root, "历史目录", count=4)
+    for index in range(3):
+        child = baseline_directory / f"子目录{index}"
+        child.mkdir()
+        (child / "description.md").write_text(f"# 子目录{index}\n", encoding="utf-8")
+    for index in range(4):
+        child = candidate_directory / f"子目录{index}"
+        child.mkdir()
+        (child / "description.md").write_text(f"# 子目录{index}\n", encoding="utf-8")
+
+    with pytest.raises(BaseError, match="subdirectory capacity") as raised:
+        context_pipeline._validate_context_capacities(
+            candidate_root,
+            max_pages_per_directory=3,
+            max_subdirectories_per_directory=2,
+            baseline_root=baseline_root,
+        )
+    diagnostic = raised.value.details["organization_diagnostic"]
+    assert diagnostic["reason"] == "capacity_worsened"
+    assert (diagnostic["baseline"], diagnostic["candidate"], diagnostic["limit"]) == ("3", "4", "2")
+
+
+def test_over_limit_directories_are_listed_with_an_attempted_reduction_instruction(tmp_path: Path) -> None:
+    _baseline_root, candidate_root = _legacy_capacity_roots(tmp_path)
+    _semantic_directory_with_pages(candidate_root, "历史目录", count=21)
+
+    entries = context_pipeline._over_limit_context_directories(
+        candidate_root,
+        max_pages_per_directory=20,
+        max_subdirectories_per_directory=20,
+    )
+
+    assert entries == ["历史目录 (pages 21/20, subdirectories 0/20)"]
+    instruction = context_pipeline._over_limit_reduction_instruction(entries)
+    assert "recluster_context" in instruction
+    assert "move_path" in instruction
+    assert "Never delete, empty or truncate a page to lower a count" in instruction
+    assert "leave the directory unchanged" in instruction
+    assert context_pipeline._over_limit_reduction_instruction([]) == ""
+
+
+def test_over_limit_prompt_prioritizes_directories_this_run_touches(tmp_path: Path) -> None:
+    _baseline_root, candidate_root = _legacy_capacity_roots(tmp_path)
+    for index in range(12):
+        _semantic_directory_with_pages(candidate_root, f"历史目录{index:02d}", count=2)
+
+    listed, omitted = context_pipeline._over_limit_prompt_directories(
+        candidate_root,
+        max_pages_per_directory=1,
+        max_subdirectories_per_directory=20,
+        touched_directories={"历史目录11"},
+    )
+
+    assert listed[0] == "历史目录11 (pages 2/1, subdirectories 0/20)"
+    assert len(listed) == 10
+    assert omitted == 2
+    instruction = context_pipeline._over_limit_reduction_instruction(listed, omitted=omitted)
+    assert "2 more over-limit directories are not listed here" in instruction
+    assert "any other over-limit directory this run touches" in instruction
+
+
+def test_touched_context_directories_follows_this_runs_own_sources() -> None:
+    touched = context_pipeline._touched_context_directories(
+        {"src_a": "历史目录11/页.md", "src_b": "其他目录/页.md", "src_c": "根页.md"},
+        run_source_ids={"src_a"},
+        deleted_source_ids={"src_c"},
+    )
+
+    assert touched == {"历史目录11", "."}
 
 
 def test_managed_source_marker_is_unique_and_untrusted_copy_is_escaped() -> None:

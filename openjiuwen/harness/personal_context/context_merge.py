@@ -201,8 +201,14 @@ def merge_context_candidate(
     source_root: Path,
     relocations: dict[str, str],
     prepared: tuple[dict[str, str], dict[str, Path]] | None = None,
+    live_moves: dict[str, str] | None = None,
 ) -> bool:
-    """Apply B/S/L selection under the publication lock; S knowledge wins conflicts."""
+    """Apply B/S/L selection under the publication lock; S knowledge wins conflicts.
+
+    ``live_moves`` optionally receives the same reliable moves keyed by the
+    live paths they continue, so a later capacity check can compare the merged
+    candidate with the latest published tree. It never changes a selection.
+    """
     from openjiuwen.harness.personal_context.context_pipeline import (
         _MARKDOWN_LINK,
         _RELATED_END,
@@ -371,6 +377,11 @@ def merge_context_candidate(
         old: target for old, target in relocations.items()
         if _is_program_description(old) and target in chosen
     }
+    if live_moves is not None:
+        live_moves.clear()
+        live_moves.update({current: target for target, current in inherited.items()})
+        live_moves.update({live_paths[old]: target for old, target in final_paths.items() if old in live_paths})
+        live_moves.update({old: target for old, target in description_moves.items() if old in live_all})
     relocations.clear()
     relocations.update(description_moves)
     relocations.update({old: target for old, target in final_paths.items() if old != target})

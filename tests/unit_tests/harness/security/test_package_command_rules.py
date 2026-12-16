@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import time
+
 from openjiuwen.harness.security.models import PermissionLevel
 from openjiuwen.harness.security.tiered_policy import evaluate_tiered_policy
 from openjiuwen.harness.security.permission_engine.toolguard.builtin_rules import (
@@ -490,3 +492,60 @@ def test_package_ps_del_alias_and_rm_short_recurse() -> None:
         )
         assert level == PermissionLevel.ASK, (command, matched)
         assert "shell_ps_recursive_or_forced_delete" in matched, (command, matched)
+
+
+def test_package_registry_delete_rule_variants() -> None:
+    """注册表删除规则必须覆盖 Remove-Item 的各写法，且不跨命令分隔符误命中。
+
+    见 B_20261216_1426_shell-registry-regex-backtracking。规则失去覆盖后仍是合法
+    YAML，判定只会静默放行，因此逐条钉住命中的写法与命令边界。
+    """
+    cfg = _package_cfg()
+    denied = (
+        "reg delete HKLM\\Software\\Foo /f",
+        "Remove-Item HKCU:\\Software\\Foo -Recurse",
+        "Remove-Item -LiteralPath HKLM:\\SOFTWARE\\Vendor -Recurse -Force",
+        "Remove-ItemProperty -Path HKLM:\\Software\\X -Name Y",
+        "ri   'HKCC:\\x'",
+        "Remove-Item -Path Registry::HKEY_LOCAL_MACHINE\\Software\\Foo",
+        "remove-item hklm:\\x",
+    )
+    for command in denied:
+        level, matched = evaluate_tiered_policy(
+            cfg, "powershell", {"command": command},
+        )
+        assert level == PermissionLevel.DENY, (command, matched)
+        assert "shell_registry_delete" in matched, (command, matched)
+
+    allowed = (
+        "Remove-Item .\\notes.txt",
+        "Remove-Item a | echo HKLM:",
+        "Remove-Item a; echo HKLM:",
+        "Remove-Item a && echo HKLM:",
+    )
+    for command in allowed:
+        level, matched = evaluate_tiered_policy(
+            cfg, "powershell", {"command": command},
+        )
+        assert level == PermissionLevel.ALLOW, (command, matched)
+        assert "shell_registry_delete" not in matched, (command, matched)
+
+
+def test_package_registry_delete_rule_long_input_stays_fast() -> None:
+    """长输入不得让注册表规则回溯爆炸。
+
+    旧写法（``(?:\\s[^\\n\\r;|&]*?)+?`` 嵌套量词）在 22 个 token 就要 2.4 秒，
+    200 个 token 起就超出可等待范围；新写法同一输入在毫秒以下。阈值 100 ms 只用于
+    区分两种量级，不约束机器快慢。
+
+    规模取 22 个 token 而非更多：仓库未装 ``pytest-timeout``，旧写法在这里约 2 秒
+    内即可断言失败，不会让整个测试会话挂死。
+    """
+    cfg = _package_cfg()
+    command = "Remove-Item " + " ".join(["a"] * 22) + " notregistry"
+    started = time.perf_counter()
+    level, matched = evaluate_tiered_policy(cfg, "powershell", {"command": command})
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert level == PermissionLevel.ALLOW, matched
+    assert "shell_registry_delete" not in matched, matched
+    assert elapsed_ms < 100, f"{elapsed_ms:.1f} ms for {len(command)} chars"
