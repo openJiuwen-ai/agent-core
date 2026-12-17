@@ -77,7 +77,7 @@ def _session(session_id="session"):
 
 
 def _todo(todo_id="verify", status="pending", **kwargs):
-    return {"id": todo_id, "content": f"Task {todo_id}", "status": status, **kwargs}
+    return {"id": todo_id, "content": f"Task {todo_id}", "status": status, "description": "Check output", **kwargs}
 
 
 @pytest.mark.usefixtures("close_todo_storage_locks")
@@ -101,7 +101,7 @@ async def test_todo_write_first_write_creates_missing_session_directory(tmp_path
 
     assert not result.get("conflict")
     assert result["revision"]
-    assert result["todos"] == [_todo()]
+    assert result["todos"] == [{"id": "verify", "content": "Task verify", "status": "pending"}]
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved[0]["id"] == "verify"
     assert saved[0]["content"] == "Task verify"
@@ -116,13 +116,14 @@ async def test_todo_write_empty_revision_only_creates_a_missing_list(tmp_path, i
     tool = TodoWriteTool(workspace=tmp_path)
     created = await tool.invoke({"todos": initial_todos, "revision": ""}, session=_session())
     assert not created.get("conflict")
-    assert created["todos"] == initial_todos
+    expected = [{"id": "verify", "content": "Task verify", "status": "in_progress"}] if initial_todos else []
+    assert created["todos"] == expected
     assert created["revision"] == hashlib.sha256((tmp_path / "session" / "todo.json").read_bytes()).hexdigest()
 
     conflict = await tool.invoke({"todos": [_todo("other")], "revision": ""}, session=_session())
     assert conflict["conflict"]
     assert conflict["revision"] == created["revision"]
-    assert conflict["todos"] == initial_todos
+    assert conflict["todos"] == expected
     assert await tool.load_snapshot("session") == created
 
 
@@ -137,7 +138,7 @@ async def test_todo_write_reopens_legacy_plan_and_preserves_metadata(tmp_path):
     snapshot = await tool.load_snapshot("session")
 
     result = await tool.invoke(
-        {"todos": [_todo(status="completed"), _todo("next")], "revision": snapshot["revision"]},
+        {"todos": [_todo(status="completed", description=""), _todo("next")], "revision": snapshot["revision"]},
         session=_session(),
     )
 
@@ -218,7 +219,7 @@ def test_todo_write_schema_exposes_shared_optional_model_selection(tmp_path, lan
     assert set(schema["properties"]) == {"todos", "revision"}
     assert schema["required"] == ["todos"]
     item = schema["properties"]["todos"]["items"]
-    assert set(item["required"]) == {"id", "content", "status"}
+    assert set(item["required"]) == {"id", "content", "status", "description"}
     assert item["properties"]["selected_model_id"]["type"] == "string"
 
 @pytest.mark.usefixtures("close_todo_storage_locks")
@@ -607,3 +608,37 @@ async def test_conditional_todo_update_keeps_target_permission_checks(tmp_path, 
     with pytest.raises(BaseError, match="Permission denied"):
         await tool.invoke({"todos": [], "revision": before["revision"]}, session=_session())
     assert await tool.load_snapshot("session") == before
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [{}, {"description": ""}, {"description": "  "},
+                                    {"description": None}, {"description": 1}])
+async def test_new_todo_requires_details_without_partial_writes(tmp_path, fields):
+    tool = TodoWriteTool(tmp_path)
+    new = {"id": "weather", "content": "Forecast", "status": "pending", **fields}
+    with pytest.raises(BaseError, match="description"):
+        await tool.invoke({"todos": [new]}, session=_session())
+    assert await tool.load_snapshot("session") is None
+    before = await tool.invoke({"todos": [_todo()]}, session=_session())
+    with pytest.raises(BaseError, match="description"):
+        await tool.invoke({"todos": [_todo(status="completed"), new], "revision": before["revision"]},
+                          session=_session())
+    assert await tool.load_snapshot("session") == before
+    assert (await tool.load_todos("session"))[0].description == "Check output"
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_status_update_preserves_legacy_and_described_tasks(tmp_path):
+    path = tmp_path / "session" / "todo.json"
+    path.parent.mkdir()
+    legacy = {"id": "old", "content": "Legacy", "status": "pending"}
+    path.write_text(json.dumps([legacy, _todo()]), encoding="utf-8")
+    tool = TodoWriteTool(tmp_path)
+    snapshot = await tool.load_snapshot("session")
+    snapshot["todos"][0]["status"] = "completed"
+    await tool.invoke(snapshot, session=_session())
+    saved = await tool.load_todos("session")
+    assert saved[0].status == TodoStatus.COMPLETED
+    assert [task.description for task in saved] == ["", "Check output"]
