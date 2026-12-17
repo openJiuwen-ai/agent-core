@@ -331,6 +331,9 @@ async def test_skill_tool_directory_walk_tolerates_symlink_cycles(sys_op, temp_d
 
     assert skill_res.success is True
     assert "cyclic/" in skill_res.data["directory_tree"][0]
+    # The link back to the ancestor must be folded, not walked into: the tree
+    # shows "back/" exactly once even though listings are lexical.
+    assert skill_res.data["directory_tree"][0].count("back/") == 1
     assert skill_res.data["discovered_skill_names"] == []
 
 

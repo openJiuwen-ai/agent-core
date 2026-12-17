@@ -31,6 +31,7 @@ from openjiuwen.core.sys_operation.result import (
 )
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.local._rw_lock_manager import ReadWriteLockManager
+from openjiuwen.core.sys_operation.local import _path_safety
 from openjiuwen.core.sys_operation.local._atomic_file import atomic_replace_file
 
 # Text-mode read_file cannot decode these as UTF-8. Office/PDF are ZIP or binary
@@ -602,7 +603,7 @@ class FsOperation(BaseFsOperation):
             method_params=method_params
         ))
         try:
-            src = pathlib.Path(local_path).expanduser().resolve()
+            src = self._safe_resolve(local_path)
             dst = self._resolve_path(target_path, create_parent=create_parent_dirs)
             if not src.is_file():
                 return self._create_error_result("upload_file", f"Source not found: {src}", UploadFileResult,
@@ -673,7 +674,7 @@ class FsOperation(BaseFsOperation):
         ))
 
         try:
-            src = pathlib.Path(local_path).expanduser().resolve()
+            src = self._safe_resolve(local_path)
             dst = self._resolve_path(target_path, create_parent=create_parent_dirs)
             if not src.is_file():
                 yield self._create_error_result("upload_file_stream", f"Source not found: {src}",
@@ -760,7 +761,7 @@ class FsOperation(BaseFsOperation):
         ))
         try:
             src = self._resolve_path(source_path)
-            dst = pathlib.Path(local_path).expanduser().resolve()
+            dst = self._safe_resolve(local_path)
             if not src.is_file():
                 return self._create_error_result("download_file", f"Source not found: {src}",
                                                  DownloadFileResult,
@@ -835,7 +836,7 @@ class FsOperation(BaseFsOperation):
 
         try:
             src = self._resolve_path(source_path)
-            dst = pathlib.Path(local_path).expanduser().resolve()
+            dst = self._safe_resolve(local_path)
             if not src.is_file():
                 yield self._create_error_result("download_file_stream", f"Source not found: {src}",
                                                 DownloadFileStreamResult,
@@ -1143,13 +1144,16 @@ class FsOperation(BaseFsOperation):
             get_workspace,
         )
 
-        # Path resolution: based on ContextVar CWD. Resolve symlinks with
-        # strict=False so the comparison matches sandbox roots (which are
-        # also resolved) even on platforms where the base directory is a
-        # symlink (e.g. macOS /var → /private/var for tempfile paths).
+        # Path resolution: based on ContextVar CWD.  Use abspath+normpath
+        # instead of Path.resolve(): on Windows resolve() goes through
+        # ntpath.realpath -> GetFinalPathNameByHandleW, which can raise
+        # WinError 998 (ERROR_NOACCESS) or block on filter-driver filesystems.
+        # It sits on hot paths (every read_file / list_files), so one stuck
+        # call blocks a whole agent round.  Symlink resolution is therefore
+        # deferred to the sandbox branch, where the comparison needs it.
         base = pathlib.Path(get_cwd())
         raw = base / path
-        normalized = pathlib.Path(os.path.normpath(raw)).resolve(strict=False)
+        normalized = _path_safety.lexical_path(raw)
 
         # Sandbox check: based on config (independent of CWD)
         restrict = getattr(self._run_config, 'restrict_to_sandbox', False)
@@ -1160,8 +1164,19 @@ class FsOperation(BaseFsOperation):
             else:
                 roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
 
-            resolved_roots = [pathlib.Path(r).expanduser().resolve() for r in roots]
-            if not any(self._is_within(normalized, root) for root in resolved_roots):
+            resolved_roots = [self._safe_resolve(r) for r in roots]
+            # The comparison must see through symlinks: a path whose lexical
+            # form looks sandbox-local may point outside via a link.  Trust
+            # the resolved view *exclusively* when resolution succeeded, and
+            # fall back to the lexical view only when it failed.  Never OR the
+            # two views together -- that can only loosen the check and lets a
+            # link inside the sandbox reach whatever it points at.  When the
+            # fallback is taken the configured (lexical) root forms are also
+            # consulted, so a symlinked root does not reject its own children.
+            within_sandbox = self._is_within_resolved(
+                normalized, resolved_roots, lexical_roots=roots
+            )
+            if not within_sandbox:
                 raise build_error(
                     status=StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR,
                     execution="resolve_path",
@@ -1177,13 +1192,38 @@ class FsOperation(BaseFsOperation):
         return final_path
 
     @staticmethod
+    def _safe_resolve(path: str | os.PathLike) -> pathlib.Path:
+        """Resolve symlinks, degrading to the lexical absolute path on failure.
+
+        Thin wrapper over :func:`_path_safety.safe_resolve`, shared with the
+        shell backend; see that module for the failure modes it absorbs.
+        """
+        return _path_safety.safe_resolve(path)
+
+    @classmethod
+    def _is_within_resolved(
+        cls,
+        candidate: pathlib.Path,
+        roots: list[pathlib.Path],
+        *,
+        lexical_roots: list[pathlib.Path] | tuple[pathlib.Path, ...] = (),
+    ) -> bool:
+        """Whether ``candidate`` is inside ``roots``, resolving it if possible.
+
+        ``roots`` must be resolved sandbox roots.  The resolved candidate view
+        is authoritative when available; the lexical view is used only when
+        resolution failed, and in that branch ``lexical_roots`` (the roots as
+        configured) are consulted too.  See
+        :func:`_path_safety.is_within_resolved`.
+        """
+        return _path_safety.is_within_resolved(
+            candidate, roots, lexical_roots=lexical_roots
+        )
+
+    @staticmethod
     def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:
         """Return True when ``path`` is equal to or nested under ``root``."""
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            return False
+        return _path_safety.is_within(path, root)
 
     @staticmethod
     def _apply_permissions(path: pathlib.Path, permissions: str | int) -> None:
@@ -1289,6 +1329,14 @@ class FsOperation(BaseFsOperation):
             self,
             spec: _ListItemsSpec,
     ) -> List[FileSystemItem]:
+        # ``_resolve_path`` only normalises lexically (see its docstring), so a
+        # symlinked directory would keep its link path here and every child
+        # path we return would inherit it.  That is intentional: listings sit
+        # on the hot path (every ``list_files`` / ``list_directories``) and a
+        # native ``realpath`` there is exactly the call that can hang or raise
+        # ``WinError 998`` on Windows.  Callers that need to fold a symlink
+        # cycle (the skill walker's directory identity) canonicalise on their
+        # side, once per visited directory, and degrade to the lexical path.
         base = self._resolve_path(spec.path)
         if not base.is_dir():
             raise NotADirectoryError(f"Path is not a directory: {base}")

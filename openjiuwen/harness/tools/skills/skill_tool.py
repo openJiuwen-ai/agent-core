@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
@@ -197,9 +198,13 @@ async def _append_skill_tree_lines(
     """Append UTF-8 tree lines under a directory listed through ``fs``."""
     if dir_depth > max_depth or len(out) >= max_lines:
         return len(out) >= max_lines
-    if directory in visited:
+    # Listings are lexical, so a link pointing back to an ancestor would keep
+    # producing fresh-looking paths.  Fold cycles by the directory's resolved
+    # identity (see _canonical_directory_identity), not by its lexical path.
+    identity = _canonical_directory_identity(directory)
+    if identity in visited:
         return False
-    visited.add(directory)
+    visited.add(identity)
     listing = await _list_skill_dir(fs, directory, cache)
     if listing is None:
         return False
@@ -237,26 +242,65 @@ async def _append_skill_tree_lines(
     return False
 
 
+def _stat_identity(local: str) -> str:
+    """Return a filesystem identity for ``local`` or '' when it cannot be told.
+
+    ``(st_dev, st_ino)`` is what makes two aliases of one directory compare
+    equal, and unlike ``realpath`` it does not depend on a native
+    resolve-path-by-handle round trip.  On Windows the NTFS file index is
+    reported as ``st_ino``, so a junction and its target do share an identity.
+    """
+    try:
+        st = os.stat(local)
+    except (OSError, ValueError):
+        return ''
+    ino = getattr(st, 'st_ino', 0)
+    dev = getattr(st, 'st_dev', 0)
+    if not ino:
+        return ''
+    return f'{dev}:{ino}'
+
+
+def _canonical_directory_identity(directory: str) -> str:
+    """Return a cycle-folding identity for a visited skill directory.
+
+    Listings are lexical on purpose: the fs backends must not resolve paths on
+    their hot path (native resolution can block or raise on filter-driver
+    filesystems).  Cycle folding therefore happens here, once per visited
+    directory, and without native path resolution: a directory that exists is
+    identified by its ``(st_dev, st_ino)`` pair, which is what makes a link
+    pointing back to an ancestor compare equal to that ancestor.  Paths that
+    cannot be stat'ed (virtual/sandbox backends, missing directories) keep
+    their lexical identity and rely on the depth bound, as before.
+    """
+    local = PurePosixPath(directory).as_posix().replace("/", os.sep)
+    if os.name == "nt" and not os.path.splitdrive(local)[0]:
+        # A rooted-but-driveless path (e.g. ``\skills\...``) is not a host
+        # path on Windows; stat would look on the current drive and could
+        # bind to an unrelated directory.
+        return directory
+    if not os.path.isabs(local):
+        return directory
+    identity = _stat_identity(local)
+    return identity or directory
+
+
 def _listing_identity(directory: str, listing: _SkillDirListing) -> str:
-    """Return the real identity of a listed directory, derived from its children.
+    """Return the identity of a listed directory.
 
-    ``fs`` backends resolve *the queried path* before listing it, so the returned
-    child paths are canonical even when ``directory`` is still a symlink path.
-    Every child of one listing therefore shares the same parent — the resolved
-    directory — which collapses a symlink pointing back to an ancestor onto that
-    ancestor's identity and stops the walk.
-
-    Listings whose children disagree on a single parent (a backend that reports
-    paths unrelated to the queried path) fall back to ``directory`` itself, so a
-    backend that cannot canonicalize only relies on the depth bound.
+    Children of one listing share a single parent, which is the directory
+    itself under lexical listings.  That shared parent is the identity; when a
+    backend reports children that disagree on a parent, fall back to the
+    queried ``directory``.  The result is then folded to a filesystem identity
+    (see ``_canonical_directory_identity``) so a symlink pointing back to an
+    ancestor collapses onto the ancestor's identity and stops the walk.
     """
     parents = {
         str(PurePosixPath(path).parent)
         for _, path in [*listing[0], *listing[1]]
     }
-    if len(parents) == 1:
-        return parents.pop()
-    return str(PurePosixPath(directory))
+    identity = parents.pop() if len(parents) == 1 else str(PurePosixPath(directory))
+    return _canonical_directory_identity(identity)
 
 
 async def _collect_nested_skill_names(
@@ -272,9 +316,10 @@ async def _collect_nested_skill_names(
     listed before its own nested skills).
 
     Symlink cycles are not collected and the walk is depth-bounded:
-    ``_listing_identity`` gives each visited directory its resolved identity, so
-    a link back to an ancestor is recognised and skipped, and
-    ``_NESTED_MAX_DEPTH`` caps any backend whose paths cannot be canonicalized.
+    ``_listing_identity`` gives each visited directory its filesystem identity
+    (``st_dev``/``st_ino``), so a link back to an ancestor is recognised and
+    skipped, and ``_NESTED_MAX_DEPTH`` caps any backend whose paths cannot be
+    stat'ed.
     """
     names: List[str] = []
     truncated = False
