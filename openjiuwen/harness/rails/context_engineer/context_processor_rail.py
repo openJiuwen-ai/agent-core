@@ -110,6 +110,11 @@ class ContextProcessorRail(DeepAgentRail):
         self._all_processors: List[Tuple[str, BaseModel]] = []
         self._agent = None
         self._memory_model_binding: Tuple[Any, Any] | None = None
+        # The session-default model binding the rail started with. Processor
+        # configs still pointing at these objects (or with no model set) follow
+        # the session when the model switches; configs explicitly bound to a
+        # different model are user choices and must never be overwritten.
+        self._default_model_binding: Tuple[Any, Any] | None = None
         self._reload_enabled = False
         self._recall_enabled = False
         self._initialized = False
@@ -287,6 +292,7 @@ class ContextProcessorRail(DeepAgentRail):
 
         model_config = getattr(config, "model_config_obj", None)
         model_client_config = getattr(config, "model_client_config", None)
+        self._default_model_binding = (model_config, model_client_config)
         context_engine_config = getattr(config, "context_engine_config", None)
         context_debug_enabled = bool(getattr(context_engine_config, "enable_context_debug", False))
         context_debug_dir = getattr(context_engine_config, "context_debug_dir", None)
@@ -467,6 +473,7 @@ class ContextProcessorRail(DeepAgentRail):
             self._session_memory_mgr = None
         self._agent = None
         self._memory_model_binding = None
+        self._default_model_binding = None
 
         config = getattr(getattr(agent, "react_agent", None), "_config", None)
         if config is not None:
@@ -536,15 +543,21 @@ class ContextProcessorRail(DeepAgentRail):
         self._rebind_processor_configs(model_config, model_client_config)
 
     def _rebind_processor_configs(self, model_config, model_client_config) -> None:
+        old_model, old_client = self._default_model_binding or (model_config, model_client_config)
         for _key, cfg in self._all_processors:
             for target in (cfg, getattr(cfg, "memory", None)):
                 if target is None:
                     continue
                 try:
+                    # Only follow the switch while the config is still riding the
+                    # session-default binding. An explicit model (different
+                    # object) or client is a user choice and stays untouched.
                     if hasattr(target, "model"):
-                        target.model = model_config
+                        if target.model is None or target.model is old_model:
+                            target.model = model_config
                     if hasattr(target, "model_client"):
-                        target.model_client = model_client_config
+                        if target.model_client is None or target.model_client is old_client:
+                            target.model_client = model_client_config
                 except (AttributeError, TypeError, ValueError):
                     continue
 
