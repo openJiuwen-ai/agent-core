@@ -891,7 +891,7 @@ See F_27 for replay boundaries and validation results.
 ## Todo 整表写入
 
 1. 注册 TodoWriteTool（todo_write），替代 todo_create/list/get/modify。旧工具类、TodoTool 和 create_todos_tool 导出不再提供，宿主需同步迁移。
-2. 输入 todos 为完整有序列表，每项必填 id、content、status。沿用已有 ID；遗漏已有 ID 表示删除，[] 表示清空；同时最多一个 in_progress。已有条目的可选字段省略时保留原值。
+2. 输入 todos 为完整有序列表，工具 Schema 要求每项包含 id、content、status、description。新增 ID 必须提供非空白描述，整批校验失败不写入。已有 ID 传空白字符串保留原描述，工具执行层也兼容旧调用省略描述。沿用已有 ID；遗漏已有 ID 表示删除，[] 表示清空；同时最多一个 in_progress。已有条目的可选字段省略时保留原值。
 3. 首次建表可省略 revision；更新必须匹配最新版本。冲突时返回 conflict=true 和最新快照，调用方合并后用返回版本重试，不覆盖并发更新。
 4. TaskPlanningRail 通过运行时附件 todo_snapshot 提供当前列表和 revision，替代模型侧的独立读取工具。
 5. TaskPlanningRail 将运行时 SysOperation 传入 TodoWriteTool；全部持久化通过同一 FS 后端，沙箱路径不在宿主 resolve。直接构造时省略 operation 才采用本地默认。
