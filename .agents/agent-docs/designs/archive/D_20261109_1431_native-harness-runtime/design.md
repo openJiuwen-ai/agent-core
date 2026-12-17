@@ -180,3 +180,10 @@ Team 的恢复触发、`pending_resume` 读写与清理由[Team 运行会话与�
 
 - `../../../implementation-records/F_20260911_external-sdk-reliability_primary-endpoint-reconnect.md#fallback-原端点重连`
 - `../../../bugfix/B_20261012_native-harness-interrupt-checkpoint-before-output.md#bugfix-design-association`
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_98_native-checkpoint-and-endpoint-recovery.md · NativeHarness checkpoint](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/.agents/agent-docs/features/agent_teams/F_98_native-checkpoint-and-endpoint-recovery.md#nativeharness-checkpoint)。

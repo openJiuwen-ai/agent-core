@@ -193,3 +193,10 @@ Team 可显式下发模式。当前 Team 的 Codex 专用成员构造在未设�
 下列原入口涉及后续类型或配套专题，当前保留原定位及边界，交付后补可用链接。
 
 - `../../../specs/S_20261013_harness-providers.md#claude-回执与回合结算`
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_95_dsh-external-harness-adapter.md · 元信息](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/.agents/agent-docs/features/agent_teams/F_95_dsh-external-harness-adapter.md#%E5%85%83%E4%BF%A1%E6%81%AF)。

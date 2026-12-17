@@ -81,7 +81,24 @@ phase 保存与执行回执复用现有任务 Session 和日志。预检拒绝�
 
 ### 4.4 模型用量与结束日志
 
-Browser 在每次 invocation 初始化计量，结束时按 LLM、Jev 与合计输出 `task_end.model_usage`。计量涵盖已知用量与未知、失败、取消或在途调用状态，独立于任务完成和恢复判定。计量、Session 快照与验证条件见[模型用量与结束日志](assets/browser-model-usage.md)。
+Browser 在每次 invocation 初始化计量，结束时按 LLM、Jev 与合计输出 `task_end.model_usage`。计量涵盖已知用量与未知、失败、取消或在途调用状态，独立于任务完成和恢复判定。
+
+
+#### 计量范围
+
+状态日志在每次 `before_invoke` 创建新的 invocation ID 和计量状态，在 `after_invoke` 输出 `task_end.model_usage`，其中按 `llm`、`jev` 分组并给出 `total`。恢复后的 invocation 单独计量。历史 `model_calls` 保留模型决策窗口数，`model_usage` 统计客户端调用。同一个客户端调用内的重试不会另起一个计量项。 [状态日志](../../../../../openjiuwen/harness/tools/browser_move/playwright_runtime/status_logging.py)
+
+#### 客户端调用与未完成状态
+
+策略包装的 LLM 与 Jev 在客户端调用边界计量。策略窗口标记使状态日志只在未由该包装路径计量时按回调补计，避免重复记账，也避免将派发前因截止时间拒绝的请求当成模型调用。流式 LLM 保留最后一次返回的累计用量，调用结束时只结算一次。未返回或部分返回 token 时，只累加可知值。失败、取消与未完成计入各自状态，`token_usage_complete` 表示该组是否还有未知用量。结束日志把仍在途的调用列为 pending，不等待 shadow 调用返回。 [客户端计量](../../../../../openjiuwen/harness/tools/browser_move/decision/policy_model.py) · [汇总实现](../../../../../openjiuwen/harness/tools/browser_move/playwright_runtime/model_usage.py)
+
+#### Session 快照与耗时
+
+Session 的状态更新会递归合并字典，计量器先清空专用键，再同步写入完整快照。调用句柄包含 invocation ID 和 call ID。不同 invocation 的迟到结果被忽略，重复结算也不会重新入账。计量快照保存计数、调用标识和计时。 `task_end.elapsed_ms` 是本次任务的墙钟时间；`model_usage.total.elapsed_ms` 汇总模型调用等待时间，LLM 和 Jev 可能重叠。回调补计的时间可能包含回调开销。 [快照与结算](../../../../../openjiuwen/harness/tools/browser_move/playwright_runtime/model_usage.py)
+
+#### 验证设计与通过条件
+
+使用模拟 LLM 与 Jev 覆盖用量完整、缺失、部分返回、流式累计、派发前拒绝、失败、取消与仍在途调用。核对每次调用只记一次，迟到句柄不能改写下一次 invocation，Session 写入不会恢复已删除的句柄。完成日志应报告 invocation 级统计；任务的执行与恢复仍按主设计的回执和状态契约验证。 [计量用例](../../../../../tests/unit_tests/harness/tools/browser_move/test_browser_model_usage.py)
 
 ## 5. 源码定位
 
@@ -148,7 +165,7 @@ Browser 在每次 invocation 初始化计量，结束时按 LLM、Jev 与合计�
 
 ### 模型用量实施记录
 
-- [F_14 Browser 模型用量计量](../../../features/harness/F_14_browser-model-usage-summary.md)。计量和日志汇总见[专题附件](assets/browser-model-usage.md)。
+- [F_14 Browser 模型用量计量](../../../features/harness/F_14_browser-model-usage-summary.md)。计量和日志汇总见[第 4.4 节计量摘要](design.md#44-%E6%A8%A1%E5%9E%8B%E7%94%A8%E9%87%8F%E4%B8%8E%E7%BB%93%E6%9D%9F%E6%97%A5%E5%BF%97)。
 
 ### 关联设计补充
 
@@ -158,3 +175,12 @@ Browser 在每次 invocation 初始化计量，结束时按 LLM、Jev 与合计�
 ## 8. 合并记录
 
 2026-11-13，按本会话确认将计量并入本文的 §4.4 及专题附件。原归档日期及此前验证仍对应原执行与恢复范围。
+
+2026-12-17，原专题附件的中文计量摘要已完整并入本文 §4.4。原实施资料的版本定位见本页“原始 F 资料的固定版本”。
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_14_browser-model-usage-summary.md · Decisions and state](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/.agents/agent-docs/features/harness/F_14_browser-model-usage-summary.md#decisions-and-state)。

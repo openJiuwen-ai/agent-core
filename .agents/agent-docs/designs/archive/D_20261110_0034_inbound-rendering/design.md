@@ -166,3 +166,10 @@ ReAct 在正常迭代出队前检查 steering 队列和缓冲区。有待处理�
 - [F_46 Team 入站消息 XML 渲染](../../../features/agent_teams/F_46_info-layering-attachment-and-inbound-xml.md)。记录机制 B，覆盖 `render_inbound` 和附注渲染。
 
 当前实现入口 [inbound_render.py](../../../../../openjiuwen/agent_teams/inbound_render.py)。
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_46_info-layering-attachment-and-inbound-xml.md · 元信息](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/.agents/agent-docs/features/agent_teams/F_46_info-layering-attachment-and-inbound-xml.md#%E5%85%83%E4%BF%A1%E6%81%AF)。

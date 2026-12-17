@@ -183,8 +183,8 @@ RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_05_execution-entries | [persistent-agent-f-05-execution-entries-design.md](assets/persistent-agent-f-05-execution-entries-design.md) | [F_05 Persistent Agent 执行、确认恢复与控制入口：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md) |
-| F_24_permission-confirmation | [persistent-agent-f-24-permission-confirmation-design.md](assets/persistent-agent-f-24-permission-confirmation-design.md) | [F_24 Persistent Agent 员工权限与确认恢复：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md) |
+| F_05_execution-entries | [F_05_execution-entries.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_05 Persistent Agent 执行、确认恢复与控制入口：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md) |
+| F_24_permission-confirmation | [F_24_permission-confirmation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_24 Persistent Agent 员工权限与确认恢复：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 
@@ -195,3 +195,11 @@ RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 
 
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-request-dispatch-and-control/design.md`
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-permissions-and-approvals/design.md`
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_05_execution-entries.md · 2. 特性定义与设计](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1)。
+- [F_24_permission-confirmation.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。
