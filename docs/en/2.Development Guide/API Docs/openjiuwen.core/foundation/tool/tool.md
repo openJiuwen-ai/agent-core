@@ -27,7 +27,7 @@ class ToolCard(BaseCard)
 Tool card data class, inheriting from `BaseCard`, containing basic information and parameter definitions of the tool.
 
 * **id** (str, optional): Unique identifier of the tool.
-* **name** (str, optional): Tool name.
+* **name** (str, optional): Tool name. Must match `[a-zA-Z0-9_-]` because it is forwarded to the model gateway as the function name; put any human-readable (e.g. non-ASCII) wording in `description` instead.
 * **description** (str, optional): Tool description.
 * **input_params** (Dict[str, Any] | Type[BaseModel], optional): Input parameter schema of the tool. Can be a JSON Schema dictionary or Pydantic model class. Defaults to empty dictionary, indicating no input parameter schema, accepting any input.
 
