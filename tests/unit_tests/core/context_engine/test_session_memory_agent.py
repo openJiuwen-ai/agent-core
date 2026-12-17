@@ -519,3 +519,40 @@ def test_context_processor_rail_fills_unset_processor_model_on_switch():
     # Configs with no model at all pick up the switched session model.
     assert compressor_cfg.memory.model.model_name == "dsv41"
     assert compressor_cfg.memory.model_client.model_name == "dsv41"
+
+
+def test_context_processor_rail_follows_second_switch():
+    from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+        SessionMemoryCompressorConfig,
+    )
+    from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
+
+    default_model, default_client = _model_pair("glm-52")
+    memory = SessionMemoryConfig()
+    compressor_cfg = SessionMemoryCompressorConfig(enabled=True, memory=memory)
+
+    rail = ContextProcessorRail(preset=False)
+    rail._all_processors = [("SessionMemoryCompressor", compressor_cfg)]
+    rail._default_model_binding = (default_model, default_client)
+    rail._session_memory_mgr = SessionMemoryManager(memory)
+    rail._session_memory_mgr.bind_model_defaults(default_model, default_client)
+
+    first_model, first_client = _model_pair("dsv41")
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=first_model,
+                                                            model_client_config=first_client))
+    )
+    rail._sync_session_memory_model()
+    assert compressor_cfg.memory.model is first_model
+
+    # A second switch must still propagate: the followed configs now point at
+    # the first switched model, which became the de-facto default binding.
+    second_model, second_client = _model_pair("glm5.3")
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=second_model,
+                                                            model_client_config=second_client))
+    )
+    rail._sync_session_memory_model()
+    assert compressor_cfg.memory.model is second_model
+    assert compressor_cfg.memory.model_client is second_client
+    assert rail._session_memory_mgr.config.model is second_model
