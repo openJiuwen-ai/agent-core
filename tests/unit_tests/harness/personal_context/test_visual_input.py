@@ -8,6 +8,7 @@ import httpx
 import pytest
 from PIL import Image
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 from openjiuwen.harness.personal_context.config import PersonalContextConfig
 from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
@@ -240,6 +241,22 @@ def test_cancel_propagates_without_partial_batch(tmp_path, monkeypatch):
     monkeypatch.setattr(visual, "_read_image", cancelled)
     with pytest.raises(asyncio.CancelledError):
         _prepare(tmp_path, [_item(tmp_path)], _config())
+
+
+def test_unexpected_image_input_error_keeps_text_and_logs_only_error_kind(tmp_path, monkeypatch):
+    async def fail(*_args, **_kwargs):
+        raise RuntimeError("private path or provider detail")
+
+    warnings = []
+    monkeypatch.setattr(visual, "run_visual_io", fail)
+    monkeypatch.setattr(logger, "warning", lambda message, *args: warnings.append(message % args))
+    monkeypatch.setattr(visual, "_model", lambda *_a, **_k: pytest.fail("model must not be created"))
+    item = _item(tmp_path)
+    result, stats = _prepare(tmp_path, [item], _config())
+
+    assert result.success_offsets == (0,) and result.items[0].visual_text == item.text_content
+    assert not result.failures and stats["images_total"] == stats["images_failed"] == 0
+    assert warnings == ["PersonalContext image input read failed before visual processing (RuntimeError)"]
 
 
 def test_plain_text_batch_does_not_touch_models_or_assets(tmp_path, monkeypatch):

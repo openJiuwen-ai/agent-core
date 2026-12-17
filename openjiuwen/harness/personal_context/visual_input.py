@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.harness.personal_context.visual_assets import (
     read_visual_asset,
     text_without_images,
@@ -240,6 +241,10 @@ async def resolve_visual_config(
     return config.model_copy(update={"native_image_support": supported is True})
 
 
+def _is_local_text_document(item: RawChangeItem) -> bool:
+    return bool(item.metadata.get("root_dir")) and Path(item.original_ref).suffix.lower() in {".md", ".html", ".htm"}
+
+
 async def prepare_visual_batch(
     batch: FetchBatch,
     *,
@@ -288,8 +293,15 @@ async def prepare_visual_batch(
                     raw = await run_visual_io(
                         read_visual_asset, image, home=home, service_id=service_id, run_id=run_id,
                     )
-            except Exception:
-                continue  # An unavailable input never reached visual processing.
+            except (OSError, ValueError) as exc:
+                # Validation, missing files, and timeouts have not entered visual processing.
+                logger.debug("PersonalContext image input unavailable (%s)", type(exc).__name__)
+                continue
+            except Exception as exc:
+                # Optional image input must not interrupt collection of usable text.
+                logger.warning("PersonalContext image input read failed before visual processing (%s)",
+                               type(exc).__name__)
+                continue
             if not resolved:
                 if resolve_config is None:
                     config = await resolve_visual_config(config, model_factory=model_factory)
@@ -329,9 +341,7 @@ async def prepare_visual_batch(
                 stats.setdefault("_text_image_failed_ids", []).append(item.logical_id)
             items.append(item.model_copy(update={"visual_text": content, "images": ()}))
             success.append(offset)
-        elif not enabled or not item_failed and item.metadata.get("root_dir") and (
-            Path(item.original_ref).suffix.lower() in {".md", ".html", ".htm"}
-        ):
+        elif not enabled or (not item_failed and _is_local_text_document(item)):
             # A local document containing only unavailable references has no collectible content.
             skipped.append(offset)
         else:
