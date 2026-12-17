@@ -27,3 +27,13 @@ def test_root_to_path_creates_nested_containers_inside_lists():
 
     expanded = expand_nested_structure({"items[1].name": "widget"})
     assert expanded == {"items": [None, {"name": "widget"}]}
+
+def test_write_helpers_skip_out_of_bounds_negative_list_paths():
+    from openjiuwen.core.session.utils import expand_nested_structure, update_dict
+
+    source = {"items": [1]}
+    update_dict({"items[-3]": 2, "name": "valid"}, source)
+    assert source == {"items": [1], "name": "valid"}
+
+    expanded = expand_nested_structure({"items[0]": 1, "items[-3].name": "invalid", "name": "valid"})
+    assert expanded == {"items": [1], "name": "valid"}
