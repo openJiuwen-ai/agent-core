@@ -116,6 +116,7 @@ async def test_team_evolution_protocol_section_handles_confirmation_followup(tmp
         model="mock-model",
         signal_trigger=False,
         async_evolution=False,
+        review_trigger=True,
     )
     builder = SystemPromptBuilder(language="cn")
     ctx = AgentCallbackContext(
@@ -540,6 +541,7 @@ def test_team_rail_active_review_plumbing_uses_swarm_subject_kind(tmp_path):
         model="mock-model",
         signal_trigger=False,
         async_evolution=False,
+        review_trigger=True,
     )
     subagent_rail = SubagentRail()
     ability_manager = SimpleNamespace(
@@ -577,6 +579,7 @@ def test_team_rail_init_registers_review_agent_with_default_max_iterations(tmp_p
         model="mock-model",
         signal_trigger=False,
         async_evolution=False,
+        review_trigger=True,
     )
     subagent_rail = SubagentRail()
     ability_manager = SimpleNamespace(add=Mock(return_value=SimpleNamespace(added=True)), remove=Mock())
@@ -606,6 +609,7 @@ def test_team_rail_init_registers_review_agent_with_custom_max_iterations(tmp_pa
         model="mock-model",
         signal_trigger=False,
         async_evolution=False,
+        review_trigger=True,
         review_agent_max_iterations=30,
     )
     subagent_rail = SubagentRail()

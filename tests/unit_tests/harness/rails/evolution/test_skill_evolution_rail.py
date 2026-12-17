@@ -49,6 +49,7 @@ from openjiuwen.core.single_agent.rail.base import (
     TaskIterationInputs,
     ToolCallInputs,
 )
+from openjiuwen.agent_evolving.prompts.sections import build_evolution_protocol_section
 from openjiuwen.harness.prompts.builder import SystemPromptBuilder
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.rails.evolution.approval_runtime import EvolutionApprovalRuntime
@@ -1267,15 +1268,34 @@ def test_review_followup_prompt_is_tagged(tmp_path):
 async def test_evolution_protocol_section_omits_runtime_followup_rules(tmp_path):
     rail = _make_rail(tmp_path, review_trigger=False)
     builder = SystemPromptBuilder(language="en")
+    builder.add_section(build_evolution_protocol_section("en"))
     agent = SimpleNamespace(system_prompt_builder=builder)
     ctx = AgentCallbackContext(agent=agent, inputs=ModelCallInputs(messages=[]))
 
     await rail.before_model_call(ctx)
 
-    section = builder.get_section(SectionName.EVOLUTION_PROTOCOL)
-    assert section is not None
-    assert "Runtime Follow-Up" not in section.content["en"]
-    assert "runtime-inserted Skill evolution follow-up" not in section.content["en"]
+    assert builder.get_section(SectionName.EVOLUTION_PROTOCOL) is None
+
+
+def test_review_trigger_off_does_not_register_active_review_tools(tmp_path):
+    rail = _make_rail(tmp_path, review_trigger=False)
+    ability_manager = _RuntimeAbilityManager()
+    agent = SimpleNamespace(
+        card=SimpleNamespace(id="agent-1"),
+        ability_manager=ability_manager,
+        deep_config=SimpleNamespace(subagents=[]),
+        find_rails_by_type=_find_rails_by_type(),
+    )
+
+    rail.init(agent)
+
+    tool_names = {tool.card.name for tool in rail._evolution_tools}
+    assert "prepare_skill_evolution" not in tool_names
+    assert "evolve_review_task" not in tool_names
+    assert "evolve_skill_experiences" not in tool_names
+    assert "list_skill_experiences" in tool_names
+    assert "read_skill_experiences" in tool_names
+    assert agent.deep_config.subagents == []
 
 
 @pytest.mark.asyncio
