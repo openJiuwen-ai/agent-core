@@ -75,6 +75,17 @@ class TestCharSplitter:
         assert chunks[0].doc_id == "doc_1"
 
     @staticmethod
+    def test_split_text_chunk_preserves_parent_document_id():
+        splitter = CharSplitter(chunk_size=4, chunk_overlap=0)
+        chunk = TextChunk(id_="source_chunk", text="abcdef", doc_id="source_doc", metadata={"source": "test"})
+
+        chunks = splitter.split(chunk)
+
+        assert [part.text for part in chunks] == ["abcd", "ef"]
+        assert [part.doc_id for part in chunks] == ["source_doc", "source_doc"]
+        assert all(part.metadata == chunk.metadata for part in chunks)
+
+    @staticmethod
     def test_split_long_text():
         """Test splitting long text"""
         splitter = CharSplitter(chunk_size=10, chunk_overlap=2)
