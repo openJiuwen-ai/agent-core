@@ -220,6 +220,7 @@ class SessionMemoryConfig(BaseModel):
     model_client: ModelClientConfig | None = None
     update_mode: Literal["agent_edit", "direct_replace"] = Field(default="agent_edit")
     direct_replace_max_retries: int = Field(default=2, ge=0)
+    max_section_length: int = Field(default=2000, gt=0)
     enable_debug_dump: bool = Field(default=False)
     debug_dump_dir: str | None = Field(default=None)
 
@@ -275,7 +276,7 @@ class SessionMemoryUpdateAgent:
         if self._agent is None:
             raise RuntimeError("Session memory update agent is not initialized")
         self._prime_notes_file_as_read(notes_path)
-        query = build_session_memory_prompt(str(notes_path), current_notes)
+        query = build_session_memory_prompt(str(notes_path), current_notes, self._config.max_section_length)
         self._agent.configure_request(tools=tools, allowed_notes_path=notes_path)
         from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
             CompressionRequest,
@@ -302,7 +303,13 @@ class SessionMemoryUpdateAgent:
         if inherited_system_prompt:
             prompt_messages.append(SystemMessage(content=inherited_system_prompt))
         prompt_messages.extend(full_context_messages)
-        prompt_messages.append(UserMessage(content=build_direct_session_memory_prompt(str(notes_path), current_notes)))
+        prompt_messages.append(
+            UserMessage(
+                content=build_direct_session_memory_prompt(
+                    str(notes_path), current_notes, self._config.max_section_length
+                )
+            )
+        )
         response = await self._invoke_direct_model_with_retry(model=model, prompt_messages=prompt_messages)
         content = self._normalize_direct_response_content(response.content)
         if not content:
@@ -600,12 +607,42 @@ def group_completed_api_rounds(messages: List[BaseMessage]) -> List[tuple[int, i
     return rounds
 
 
-def build_session_memory_prompt(notes_path: str, current_notes: str) -> str:
-    return DEFAULT_SESSION_MEMORY_PROMPT.replace("{{notesPath}}", notes_path).replace("{{currentNotes}}", current_notes)
+_MAX_SECTION_LENGTH_PLACEHOLDER = "${MAX_SECTION_LENGTH}"
 
 
-def build_direct_session_memory_prompt(notes_path: str, current_notes: str) -> str:
-    return DIRECT_SESSION_MEMORY_PROMPT.replace("{{notesPath}}", notes_path).replace("{{currentNotes}}", current_notes)
+def _render_session_memory_prompt(
+    template: str,
+    notes_path: str,
+    current_notes: str,
+    max_section_length: int,
+) -> str:
+    """Fill every placeholder the template declares.
+
+    ``${MAX_SECTION_LENGTH}`` used to survive into the prompt verbatim, so the
+    per-section budget the template asks for never reached the model and the
+    notes file grew without any bound.
+    """
+    return (
+        template.replace("{{notesPath}}", notes_path)
+        .replace("{{currentNotes}}", current_notes)
+        .replace(_MAX_SECTION_LENGTH_PLACEHOLDER, str(max_section_length))
+    )
+
+
+def build_session_memory_prompt(
+    notes_path: str,
+    current_notes: str,
+    max_section_length: int = SessionMemoryConfig().max_section_length,
+) -> str:
+    return _render_session_memory_prompt(DEFAULT_SESSION_MEMORY_PROMPT, notes_path, current_notes, max_section_length)
+
+
+def build_direct_session_memory_prompt(
+    notes_path: str,
+    current_notes: str,
+    max_section_length: int = SessionMemoryConfig().max_section_length,
+) -> str:
+    return _render_session_memory_prompt(DIRECT_SESSION_MEMORY_PROMPT, notes_path, current_notes, max_section_length)
 
 
 def build_system_prompt_text(messages: List[BaseMessage]) -> str:

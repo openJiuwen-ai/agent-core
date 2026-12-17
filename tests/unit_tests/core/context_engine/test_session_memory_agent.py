@@ -336,3 +336,83 @@ async def test_session_memory_agent_uses_react_agent_and_preserves_request_tools
     assert result.response["output"] == "done"
     assert [tool.name for tool in model.calls[0]["tools"]] == ["read_file", "edit_file"]
     assert model.calls[0]["messages"][-1].content == "update the notes"
+
+
+def test_session_memory_prompt_substitutes_section_length_budget():
+    from openjiuwen.core.context_engine.context.session_memory_manager import (
+        DEFAULT_SESSION_MEMORY_PROMPT,
+        DIRECT_SESSION_MEMORY_PROMPT,
+        build_direct_session_memory_prompt,
+        build_session_memory_prompt,
+    )
+
+    assert "${MAX_SECTION_LENGTH}" in DEFAULT_SESSION_MEMORY_PROMPT
+    assert "${MAX_SECTION_LENGTH}" in DIRECT_SESSION_MEMORY_PROMPT
+
+    prompt = build_session_memory_prompt("/tmp/notes.md", "notes body", 1500)
+    assert "${MAX_SECTION_LENGTH}" not in prompt
+    assert "under ~1500 tokens/words" in prompt
+    assert "/tmp/notes.md" in prompt
+    assert "notes body" in prompt
+
+    direct_prompt = build_direct_session_memory_prompt("/tmp/notes.md", "notes body", 1500)
+    assert "${MAX_SECTION_LENGTH}" not in direct_prompt
+    assert "under ~1500 tokens/words" in direct_prompt
+
+
+def test_session_memory_prompt_uses_configured_section_length():
+    from openjiuwen.core.context_engine.context.session_memory_manager import (
+        build_session_memory_prompt,
+    )
+
+    config = SessionMemoryConfig(max_section_length=750)
+    prompt = build_session_memory_prompt("/tmp/notes.md", "body", config.max_section_length)
+
+    assert "under ~750 tokens/words" in prompt
+
+
+def test_session_memory_prompt_default_section_length_is_2000():
+    from openjiuwen.core.context_engine.context.session_memory_manager import (
+        build_session_memory_prompt,
+    )
+
+    assert SessionMemoryConfig().max_section_length == 2000
+    assert "under ~2000 tokens/words" in build_session_memory_prompt("/tmp/notes.md", "body")
+
+
+@pytest.mark.asyncio
+async def test_session_memory_compressor_warns_when_notes_exceed_limit(tmp_path, caplog):
+    notes_path = tmp_path / "session_context.md"
+    notes_path.write_text("x" * 500, encoding="utf-8")
+    session = SimpleNamespace(
+        get_state=lambda key: (
+            {"memory_path": str(notes_path), "notes_upto_message_id": "m1"} if key == "__session_memory__" else None
+        ),
+    )
+    context = SimpleNamespace(
+        get_session_ref=lambda: session,
+        set_messages=lambda messages: None,
+        _context_window_tokens=1,
+    )
+    window = ContextWindow(
+        context_messages=[
+            UserMessage(content="old", metadata={"context_message_id": "m1"}),
+            UserMessage(content="new", metadata={"context_message_id": "m2"}),
+        ]
+    )
+    processor = SessionMemoryCompressor(
+        SessionMemoryCompressorConfig(
+            enabled=True,
+            session_memory_path=str(notes_path),
+            max_notes_chars=100,
+        )
+    )
+
+    with caplog.at_level("WARNING"):
+        event, updated = await processor.on_get_context_window(context, window)
+
+    assert event is None
+    assert updated is window
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any("disabled: notes length 500 chars exceeds" in message for message in warnings)
+    assert any("max_notes_chars=100" in message for message in warnings)
