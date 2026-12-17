@@ -150,6 +150,44 @@ class TestTruncateSoftStopTail:
         }))
         assert msg.content == "x" * 200
 
+    def test_abs_start_takes_priority_over_window_alignment(self):
+        # L3 semantic hits carry an absolute offset (no usable chunk-local
+        # position); truncate exactly there without aligning a window.
+        head = "a" * 3000
+        tail = "b" * 2000
+        msg = AssistantMessage(content=head + tail, reasoning_content="y" * 200)
+        _truncate_soft_stop_tail(msg, _termination({
+            "soft_stop_needs_continue": True,
+            "chunk_type": "llm_output",
+            "abs_start": 2500,
+        }))
+        assert msg.content == "a" * 2500
+        assert msg.reasoning_content == "y" * 200
+
+    def test_zero_start_pos_with_trimmed_window_truncates(self):
+        # start_pos=0 but the window is only the tail suffix → the absolute
+        # repetition start is still > 0, so the productive head must be kept.
+        head = "a" * 3000
+        tail = "b" * 2000
+        msg = AssistantMessage(content=head + tail, reasoning_content="y" * 200)
+        _truncate_soft_stop_tail(msg, _termination({
+            "soft_stop_needs_continue": True,
+            "start_pos": 0,
+            "chunk_type": "llm_output",
+            "scanned_text": tail,
+        }))
+        assert msg.content == head
+
+    def test_abs_start_out_of_range_untouched(self):
+        for bad in (-1, 0, 200, 201, "50", True):
+            msg = _message()
+            _truncate_soft_stop_tail(msg, _termination({
+                "soft_stop_needs_continue": True,
+                "chunk_type": "llm_output",
+                "abs_start": bad,
+            }))
+            assert msg.content == "x" * 200, f"abs_start={bad!r} must not truncate"
+
     def test_unknown_chunk_type_untouched(self):
         msg = _message()
         _truncate_soft_stop_tail(msg, _termination({

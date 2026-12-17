@@ -63,8 +63,9 @@ class LlmThinkingLoopConfig(BaseModel):
 
     - ``detection_start_chars``: no L1/L2/L3 until cumulative stream length
       reaches this threshold
-    - ``text_repetition`` (L1/L2): after start, scan every ``window_max_chars``
-      on a near-window of the same size (FIFO trim + scan gate + min length)
+    - ``text_repetition`` (L1/L2): after start, scan every
+      ``window_max_chars * (1 - window_overlap_ratio)`` chars on a near-window
+      of ``window_max_chars`` (FIFO trim + scan gate + min length)
     - ``plan_execution`` (L3): after start, semantic skill every
       ``semantic_eval_chars`` incremental chars since last eval
     - Detection / recovery skill names are bound by fault-domain registry
@@ -79,17 +80,40 @@ class LlmThinkingLoopConfig(BaseModel):
         description="Cumulative chars before any L1/L2/L3 detection runs",
     )
     window_max_chars: int = Field(
-        default=2000, ge=100,
+        default=4096, ge=100,
         description="L1/L2 near-window size, scan interval, and min detect length",
     )
+    window_overlap_ratio: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=0.75,
+        description=(
+            "Overlap ratio between consecutive L1/L2 scan windows; the scan "
+            "step is window_max_chars * (1 - ratio). 0.0 restores "
+            "non-overlapping scans; 0.5 scans every half window while still "
+            "scanning the full near-window"
+        ),
+    )
     loop_repeat_threshold: int = Field(default=5, ge=2)
+    l1_tail_window_chars: int = Field(
+        default=600, ge=50,
+        description="L1 suffix-cycle: chars of the tail window scanned for a repeated period",
+    )
+    l1_min_pattern_chars: int = Field(
+        default=10, ge=1,
+        description="L1 suffix-cycle: minimum repeated period length",
+    )
+    l1_max_pattern_chars: int = Field(
+        default=150, ge=1,
+        description="L1 suffix-cycle: maximum repeated period length",
+    )
     similar_clause_sim_threshold: float = Field(
         default=0.95,
         ge=0.0,
         le=1.0,
         description=(
-            "Kept for config compatibility; L2 similar_clauses now counts "
-            "byte-identical canonical clauses and does not use this threshold"
+            "Similarity threshold for the L2 fuzzy fallback tier; the exact "
+            "byte-identical tier (which runs first) does not use it"
         ),
     )
     semantic_eval_chars: int = Field(
@@ -97,11 +121,15 @@ class LlmThinkingLoopConfig(BaseModel):
         description="Incremental chars since last L3 eval before next detection",
     )
     semantic_content_enabled: bool = True
-    # overthinking 推进豁免（BUG20261116410047）：有推进证据的 overthinking 判定
-    # 降级为仅观察（不软停），由下方上限约束最坏情况。
+    # 推进豁免（BUG20261116410047）：判官标死锁但有推进证据时降级为仅观察
+    # （不软停），由下方上限约束最坏情况。字段名为历史配置键，保持不变。
     overthinking_progress_exempt: bool = Field(
         default=True,
-        description="Exempt overthinking verdicts that show progress evidence",
+        description=(
+            "Legacy master switch for progress exemptions; must be true "
+            "together with semantic_deadlock_progress_exempt (field name "
+            "kept for config compatibility)"
+        ),
     )
     overthinking_progress_exempt_max: int = Field(
         default=3, ge=0,
@@ -110,8 +138,8 @@ class LlmThinkingLoopConfig(BaseModel):
     overthinking_progress_min_novelty: float = Field(
         default=0.3, ge=0.0, le=1.0,
         description=(
-            "Min fraction of clause keys in the eval window that are new vs "
-            "all previously evaluated windows for the exemption to apply"
+            "Legacy field kept for config compatibility; unused. Novelty "
+            "evidence and its exemption gate were removed (2026-12-16)"
         ),
     )
     overthinking_progress_exempt_max_chars: int = Field(
@@ -123,16 +151,17 @@ class LlmThinkingLoopConfig(BaseModel):
     )
     # semantic_deadlock 防误判（semantic_deadlock 缺陷，2026-11）：
     # ① 置信度门控——判官置信度不足的死锁判定降级为仅观察（不软停、不恢复）；
-    # ② 推进豁免——判官标死锁但程序化证据显示有推进（has_progress + novelty
-    #    双门控）时同样豁免，与 overthinking 豁免共享计数与上限约束；
+    # ② 推进豁免——判官标死锁但自述有推进（has_progress）时同样豁免，
+    #    共享同一组计数与上限约束；
     # ③ 契约完整性兜底（bf337187）——判决缺失必填 has_progress 字段时不完整，
     #    高置信也无法区分「确无推进」与「未观察」，降级为仅观察而非必杀。
     semantic_deadlock_min_confidence: float = Field(
-        default=0.8, ge=0.0, le=1.0,
+        default=0.9, ge=0.0, le=1.0,
         description=(
             "Min L3 judge confidence for a semantic_deadlock verdict to "
             "trigger recovery; below this the verdict is observe-only. "
-            "Verdicts without a parseable confidence value are not gated."
+            "Verdicts without a parseable confidence value are observe-only "
+            "as well (reason=confidence_missing vs low_confidence in logs)."
         ),
     )
     semantic_deadlock_missing_progress_observe_only: bool = Field(
@@ -147,7 +176,7 @@ class LlmThinkingLoopConfig(BaseModel):
         default=True,
         description=(
             "Exempt semantic_deadlock verdicts that show progress evidence "
-            "(shares the overthinking exemption caps/counters)"
+            "(shares the progress exemption caps/counters)"
         ),
     )
     semantic_eval_max_consecutive_failures: int = Field(
@@ -158,6 +187,14 @@ class LlmThinkingLoopConfig(BaseModel):
             "(L1/L2 local detection remains active); 0 = never break"
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_l1_pattern_bounds(self) -> "LlmThinkingLoopConfig":
+        if self.l1_min_pattern_chars > self.l1_max_pattern_chars:
+            raise ValueError(
+                "l1_min_pattern_chars must be <= l1_max_pattern_chars"
+            )
+        return self
 
 
 class DetectorsConfig(BaseModel):

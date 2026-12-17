@@ -41,6 +41,7 @@ class TestInspectStreamChunk:
         assert ei.value.details == {
             "soft_stop_needs_continue": True,
             "start_pos": 0,
+            "abs_start": None,
             "chunk_type": "",
             "scanned_text": "",
         }
@@ -49,10 +50,11 @@ class TestInspectStreamChunk:
 
     @pytest.mark.asyncio
     async def test_abort_details_carry_truncation_evidence(self) -> None:
-        # ④: the committed pending's start_pos/chunk_type/scanned_text ride
-        # on the abort so react_agent can align the detector window against
-        # the partial and drop the repeated tail before it is persisted to
-        # the model context.
+        # ④: the committed pending's start_pos/abs_start/chunk_type/scanned_text
+        # ride on the abort so react_agent can drop the repeated tail before
+        # it is persisted to the model context. abs_start is the detector's
+        # absolute offset in this call's stream text; it takes precedence
+        # over window alignment.
         rail = _make_rail()
         monitor = MagicMock()
         monitor.should_abort_stream = True
@@ -60,6 +62,7 @@ class TestInspectStreamChunk:
             start_pos=256,
             chunk_type="llm_reasoning",
             scanned_text="repeated tail window",
+            extra={"abs_start": 1024},
         )
         rail._monitor_for = MagicMock(return_value=monitor)
 
@@ -68,6 +71,7 @@ class TestInspectStreamChunk:
         assert ei.value.details == {
             "soft_stop_needs_continue": True,
             "start_pos": 256,
+            "abs_start": 1024,
             "chunk_type": "llm_reasoning",
             "scanned_text": "repeated tail window",
         }
@@ -87,6 +91,25 @@ class TestInspectStreamChunk:
             await rail.inspect_stream_chunk(MagicMock(), MagicMock())
         assert ei.value.details["start_pos"] == 0
         assert ei.value.details["chunk_type"] == "llm_output"
+
+
+    @pytest.mark.asyncio
+    async def test_abort_details_tolerate_invalid_abs_start(self) -> None:
+        rail = _make_rail()
+        monitor = MagicMock()
+        monitor.should_abort_stream = True
+        monitor.last_abnormal_recovery = SimpleNamespace(
+            start_pos=13,
+            chunk_type="llm_output",
+            scanned_text="repeated tail window",
+            extra={"abs_start": "not-a-number"},
+        )
+        rail._monitor_for = MagicMock(return_value=monitor)
+
+        with pytest.raises(Termination) as ei:
+            await rail.inspect_stream_chunk(MagicMock(), MagicMock())
+        assert ei.value.details["abs_start"] is None
+        assert ei.value.details["start_pos"] == 13
 
 
 class TestBeforeInvokeRecoveryBudget:
@@ -209,6 +232,24 @@ class TestAfterModelCallTrimsRepeatedTail:
         assert response.reasoning_content == "y" * 40
         monitor.handle.assert_awaited_once()
         monitor.finalize_stream_recovery.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_abs_start_takes_precedence_over_window_alignment(self) -> None:
+        # Detector-reported absolute offset wins even when the scanned window
+        # no longer aligns with the partial (e.g. trimmed buffer), which is
+        # exactly the case the alignment fallback cannot trim.
+        monitor = self._monitor(True, SimpleNamespace(
+            start_pos=0,
+            chunk_type="llm_output",
+            scanned_text="window that is not a suffix of the partial",
+            extra={"abs_start": len("productive head")},
+        ))
+        rail = self._rail_with(monitor)
+        response = AssistantMessage(content="productive head repeated tail window")
+        await rail.after_model_call(
+            SimpleNamespace(inputs=SimpleNamespace(response=response)),
+        )
+        assert response.content == "productive head"
 
     @pytest.mark.asyncio
     async def test_unarmed_monitor_leaves_partial_untouched(self) -> None:

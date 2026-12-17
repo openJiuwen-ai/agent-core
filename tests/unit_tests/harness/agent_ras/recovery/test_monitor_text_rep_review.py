@@ -123,6 +123,7 @@ class TestTextRepetitionL3Review:
         assert call["role"] == "recovery"
         assert call["skill_name"] == "llm-loop-review"
         first_verdict = call["payload"]["first_verdict"]
+        assert first_verdict["primary_fault"] == "literal_repetition"
         assert first_verdict["repetition_mode"] == "similar_clauses"
         assert first_verdict["repetition_count"] == 5
         assert first_verdict["repetition_threshold"] == 5
@@ -241,6 +242,24 @@ class TestPlanExecutionL3ReviewRegression:
         detector.release_plan_execution_latch.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_plan_exec_payload_keeps_semantic_deadlock_fault(self):
+        agents = _StubAgents(result={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "confidence": 0.95,
+            "has_progress": False,
+            "rationale": "同一条件反复权衡无结论",
+        })
+        monitor, suppress, detector, ctx, notices = _make_monitor(
+            agents, _plan_exec_pending(),
+        )
+        await monitor._dispatch_automatic_recovery(ctx)
+        await _run_review(monitor)
+
+        first_verdict = agents.calls[0]["payload"]["first_verdict"]
+        assert first_verdict["primary_fault"] == "semantic_deadlock"
+
+    @pytest.mark.asyncio
     async def test_plan_exec_finalize_still_pending_stays_normal(self):
         monitor, suppress, detector, ctx, notices = _make_monitor(
             None, _plan_exec_pending(),
@@ -251,39 +270,48 @@ class TestPlanExecutionL3ReviewRegression:
         assert monitor.abnormal_committed is False
 
     @pytest.mark.asyncio
-    async def test_plan_exec_review_payload_carries_progress_evidence(self):
-        # bf337187 去同源：复核 payload 必须携带程序化证据（首判 has_progress
-        # 自述 + 检测器字面重复度），复核据此对抗式校验。novelty 只衡量字面
-        # 重复、不衡量推进——note 必须明示，防止复核员把高 novelty 当推进。
+    async def test_plan_exec_review_has_progress_overturns(self):
+        # 复核独立 has_progress 门控：复核判有推进 → 推翻首判，降级仅观察。
         agents = _StubAgents(result={
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
+            "has_progress": True,
             "confidence": 0.9,
-        })
-        pending = _plan_exec_pending()
-        pending.extra.update({
-            "skill_has_progress": False,
-            "progress_novelty": 0.45,
-            "progress_novelty_baseline_windows": 2,
-            "primary_fault": "semantic_deadlock",
+            "rationale": "复核发现有明确推进",
         })
         monitor, suppress, detector, ctx, notices = _make_monitor(
-            agents, pending,
+            agents, _plan_exec_pending(),
         )
         await monitor._dispatch_automatic_recovery(ctx)
         await _run_review(monitor)
 
-        assert len(agents.calls) == 1
-        progress = agents.calls[0]["payload"]["progress_evidence"]
-        assert progress["first_verdict_has_progress"] is False
-        assert progress["clause_novelty_ratio"] == 0.45
-        assert "not progress" in progress["novelty_note"]
+        assert suppress.resolved == "normal"
+        assert monitor.abnormal_committed is False
+        detector.release_plan_execution_latch.assert_called_once()
+        assert notices == []
 
     @pytest.mark.asyncio
-    async def test_plan_exec_review_payload_first_window_omits_novelty_ratio(self):
-        # 代码检视意见 ②：每模型调用首个评估窗口无历史基线，novelty 恒为
-        # 1.0、不携带信息——payload 不发 clause_novelty_ratio，只发无基线说明，
-        # 防止复核员把平凡的 1.0 当成推进证据。
+    async def test_text_rep_review_has_progress_does_not_overturn(self):
+        # has_progress 门控只作用于 L3 语义死锁；字面命中复核确认异常即恢复。
+        agents = _StubAgents(result={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "has_progress": True,
+            "confidence": 0.9,
+        })
+        monitor, suppress, detector, ctx, notices = _make_monitor(
+            agents, _text_rep_pending(),
+        )
+        await monitor._dispatch_automatic_recovery(ctx)
+        await _run_review(monitor)
+
+        assert suppress.resolved == "abnormal"
+        assert monitor.abnormal_committed is True
+
+    @pytest.mark.asyncio
+    async def test_plan_exec_review_payload_carries_progress_evidence(self):
+        # bf337187 去同源：复核 payload 必须携带首判 has_progress 自述；
+        # novelty 证据已删除（2026-12-16），payload 不再含 clause_novelty_ratio。
         agents = _StubAgents(result={
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
@@ -292,8 +320,6 @@ class TestPlanExecutionL3ReviewRegression:
         pending = _plan_exec_pending()
         pending.extra.update({
             "skill_has_progress": False,
-            "progress_novelty": 1.0,
-            "progress_novelty_baseline_windows": 0,
             "primary_fault": "semantic_deadlock",
         })
         monitor, suppress, detector, ctx, notices = _make_monitor(
@@ -304,9 +330,8 @@ class TestPlanExecutionL3ReviewRegression:
 
         assert len(agents.calls) == 1
         progress = agents.calls[0]["payload"]["progress_evidence"]
-        assert progress["first_verdict_has_progress"] is False
+        assert progress == {"first_verdict_has_progress": False}
         assert "clause_novelty_ratio" not in progress
-        assert "no historical clause baseline" in progress["novelty_note"]
 
     @pytest.mark.asyncio
     async def test_text_rep_review_payload_has_empty_progress_evidence(self):

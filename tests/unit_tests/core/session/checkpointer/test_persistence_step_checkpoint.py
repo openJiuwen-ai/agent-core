@@ -156,6 +156,28 @@ async def test_mid_task_commit_keeps_records_and_skips_blob():
 
 
 @pytest.mark.asyncio
+async def test_preserve_resume_keeps_last_step_record():
+    """Soft-stop exhaustion must not seal the task with a final record."""
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+    session = make_session()
+    await cp.post_agent_execute(session)
+    cp.begin_agent_steps(session)
+    set_msgs(session, ["q", "a"])
+    await cp.save_agent_step(session, 0, query="q")
+
+    await cp.end_agent_steps(session, interrupted=False, preserve_resume=True)
+
+    assert cp.peek_agent_step_resume(session) == StepResume(iteration=0, query="q")
+    assert [load(kv, k).kind for k in keys(kv)] == ["step"]
+
+    restarted = PersistenceCheckpointer(kv)
+    reader = make_session()
+    await restarted.pre_agent_execute(reader, None)
+    assert restarted.begin_agent_steps(reader) == StepResume(iteration=0, query="q")
+
+
+@pytest.mark.asyncio
 async def test_post_after_end_saves_blob_then_clears_records():
     kv = MockKVStore()
     cp = PersistenceCheckpointer(kv)

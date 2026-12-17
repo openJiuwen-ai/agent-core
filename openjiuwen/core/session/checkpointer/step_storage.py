@@ -323,29 +323,50 @@ class AgentStepStorage:
         track = self._tracks.get(ids)
         return track.resume if track is not None else None
 
-    async def end(self, session: BaseSession, *, interrupted: bool) -> None:
+    async def end(
+        self,
+        session: BaseSession,
+        *,
+        interrupted: bool,
+        preserve_resume: bool = False,
+    ) -> None:
         """Close the current run, recording why it stopped.
 
         An ``interrupt`` record is written even when nothing was persisted yet
         (the first round may stop for confirmation before any step completes).
         A ``final`` record is only written when steps exist, so an idle session
-        does not accumulate junk. The status is set in ``finally`` so it stays
-        correct even when the append fails.
+        does not accumulate junk. ``preserve_resume`` keeps the last ``step``
+        record (no ``final``) and re-arms its resume point, so a run that ended
+        on soft-stop recovery exhaustion can be retried from ``iteration + 1``.
+        The status is set in ``finally`` so it stays correct even when the
+        append fails.
         """
         ids = self._ids(session)
         if ids is None:
             return
         sid, aid = ids
         track = self._tracks.setdefault((sid, aid), _StepTrack())
+        keep_resume = (
+            not interrupted and preserve_resume and track.last_kind == "step"
+        )
         try:
             if interrupted:
                 if track.last_kind != "interrupt":
                     await self.append(session, kind="interrupt")
+            elif keep_resume:
+                pass  # keep the last step record as the resume point
             elif track.baseline is not None and track.last_kind != "final":
                 await self.append(session, kind="final")
         finally:
-            track.status = "interrupted" if interrupted else "idle"
-            track.resume = None
+            if interrupted:
+                track.status = "interrupted"
+                track.resume = None
+            elif keep_resume:
+                track.status = "resume_pending"
+                track.resume = StepResume(track.last_iteration, track.last_query)
+            else:
+                track.status = "idle"
+                track.resume = None
             session_logger.debug(
                 "Agent steps ended",
                 event_type=LogEventType.CHECKPOINT_SAVE,

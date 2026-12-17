@@ -770,52 +770,39 @@ class AgentRASMonitor:
             )
             return "fail_open"
         # Programmatic progress evidence (bf337187): the reviewer must see the
-        # detector's measurements and the first judge's self-report —
-        # same-model same-excerpt review otherwise just re-confirms the first
-        # verdict (four 0.85-0.9 confirmations in the incident). The novelty
-        # ratio measures LITERAL repetition vs previously evaluated windows,
-        # not progress: semantic deadlock rephrases, so novelty stays high;
-        # with zero baseline windows it is trivially 1.0 and carries no
-        # information, so the ratio is withheld.
+        # first judge's self-report — same-model same-excerpt review otherwise
+        # just re-confirms the first verdict (four 0.85-0.9 confirmations in
+        # the incident).
         progress_evidence: dict[str, Any] = {}
         if pending.is_plan_execution:
             has_progress = pending.extra.get("skill_has_progress")
-            novelty = pending.extra.get("progress_novelty")
-            baseline_windows = pending.extra.get(
-                "progress_novelty_baseline_windows"
-            )
             if has_progress is not None:
                 progress_evidence["first_verdict_has_progress"] = has_progress
-            if novelty is not None:
-                has_baseline = (
-                    isinstance(baseline_windows, int) and baseline_windows > 0
-                )
-                if has_baseline:
-                    progress_evidence["clause_novelty_ratio"] = novelty
-                    progress_evidence["novelty_note"] = (
-                        "clause_novelty_ratio = share of this window's "
-                        "clauses never seen verbatim in previously "
-                        "evaluated windows; it measures literal repetition, "
-                        "not progress (semantic deadlock rephrases the same "
-                        "points, so a high ratio is NOT progress evidence)"
-                    )
-                else:
-                    progress_evidence["novelty_note"] = (
-                        "no historical clause baseline (first evaluated "
-                        "window of this model call): the novelty ratio is "
-                        "trivially 1.0 and carries no information"
-                    )
+        detection_layer = pending.extra.get("detection_layer")
+        hit_type = pending.extra.get("hit_type") or pending.mode
+        first_fault = pending.extra.get("primary_fault")
+        if not first_fault:
+            # L1/L2 literal hits must not masquerade as semantic_deadlock.
+            # ``literal_repetition`` is input-only: the reviewer output enum
+            # stays none / semantic_deadlock / text_degradation.
+            first_fault = (
+                "literal_repetition"
+                if detection_layer in ("L1", "L2")
+                or hit_type in ("suffix_cycle", "similar_clauses")
+                else "semantic_deadlock"
+            )
         payload = json.dumps(
             {
                 "first_verdict": {
                     "abnormal": True,
-                    "primary_fault": pending.extra.get("primary_fault")
-                    or "semantic_deadlock",
+                    "primary_fault": first_fault,
                     "confidence": pending.extra.get("skill_confidence"),
                     "rationale": pending.extra.get("skill_rationale") or "",
                     "repetition_mode": pending.mode,
                     "repetition_count": pending.count,
                     "repetition_threshold": pending.extra.get("threshold"),
+                    "detection_layer": detection_layer,
+                    "hit_type": hit_type,
                 },
                 "progress_evidence": progress_evidence,
                 "thinking_excerpt": (
@@ -873,6 +860,29 @@ class AgentRASMonitor:
             logger.info(
                 "Agent RAS L3 recovery normal member=%s session=%s "
                 "skill=%s invoke_ms=%d",
+                self._member,
+                self._session_id,
+                skill_name,
+                invoke_ms,
+            )
+            return "normal"
+        # Reviewer-side progress gate (semantic_deadlock only): the reviewer
+        # independently judges whether the excerpt advances. A reviewer
+        # `has_progress: true` overturns the first verdict, even when the
+        # reviewer still flagged the fault (self-contradictory output).
+        review_has_progress = verdict.raw.get("has_progress")
+        review_has_progress = review_has_progress is True or (
+            isinstance(review_has_progress, str)
+            and review_has_progress.strip().lower() == "true"
+        )
+        if (
+            pending.is_plan_execution
+            and str(verdict.raw.get("primary_fault") or "") == "semantic_deadlock"
+            and review_has_progress
+        ):
+            logger.info(
+                "Agent RAS L3 recovery overturned member=%s session=%s "
+                "skill=%s reason=reviewer_has_progress invoke_ms=%d",
                 self._member,
                 self._session_id,
                 skill_name,

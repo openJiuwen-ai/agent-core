@@ -40,6 +40,18 @@ from openjiuwen.harness.agent_ras.signal_builder import (
 _STREAM_CHUNK_INSPECTORS_KEY = "_stream_chunk_inspectors"
 
 
+def _pending_abs_start(pending: Any) -> int | None:
+    """Evidence absolute offset inside this call's accumulated stream text."""
+    extra = getattr(pending, "extra", None)
+    if not isinstance(extra, dict):
+        return None
+    try:
+        value = int(extra.get("abs_start"))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 class AgentRASRail(DeepAgentRail):
     """Thin collection layer: hooks -> Signal -> Monitor.handle / stream / HITL.
 
@@ -337,6 +349,7 @@ class AgentRASRail(DeepAgentRail):
             start_pos = 0
             chunk_type = ""
             scanned_text = ""
+            abs_start = None
             if pending is not None:
                 try:
                     start_pos = int(getattr(pending, "start_pos", 0) or 0)
@@ -344,12 +357,14 @@ class AgentRASRail(DeepAgentRail):
                     start_pos = 0
                 chunk_type = str(getattr(pending, "chunk_type", "") or "")
                 scanned_text = str(getattr(pending, "scanned_text", "") or "")
+                abs_start = _pending_abs_start(pending)
             raise Termination(
                 StatusCode.CALLBACK_EXECUTION_ABORTED,
                 msg="Agent RAS stream abort: thinking-loop",
                 details={
                     "soft_stop_needs_continue": True,
                     "start_pos": start_pos,
+                    "abs_start": abs_start,
                     "chunk_type": chunk_type,
                     "scanned_text": scanned_text,
                 },
@@ -412,6 +427,7 @@ class AgentRASRail(DeepAgentRail):
                 details={
                     "soft_stop_needs_continue": True,
                     "start_pos": start_pos,
+                    "abs_start": _pending_abs_start(pending),
                     "chunk_type": str(getattr(pending, "chunk_type", "") or ""),
                     "scanned_text": str(getattr(pending, "scanned_text", "") or ""),
                 },
