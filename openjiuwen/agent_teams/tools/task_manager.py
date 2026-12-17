@@ -1517,6 +1517,11 @@ class TeamTaskManager:
         """Return persisted metadata for one member plan submission."""
         return self._read_plan_index(plan_id)
 
+    def is_plan_pending_approval(self, task_id: str, member_name: str) -> bool:
+        """Return whether this member's latest plan for the task awaits approval."""
+        record = self._read_task_plan_index(task_id)
+        return record.get("member_name") == member_name and record.get("decision") == "pending"
+
     async def submit_plan(
         self,
         task_id: str,
