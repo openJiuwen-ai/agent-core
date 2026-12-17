@@ -193,10 +193,10 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_01_spec-and-deep-agent-construction | [persistent-agent-f-01-spec-and-deep-agent-construction-design.md](assets/persistent-agent-f-01-spec-and-deep-agent-construction-design.md) | [F_01 Persistent Agent Spec 与 DeepAgent 装配接入：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md) |
-| F_02_execution-protocol | [persistent-agent-f-02-execution-protocol-design.md](assets/persistent-agent-f-02-execution-protocol-design.md) | [F_02 Persistent Agent 执行事件与宿主端口结果协议：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md) |
-| F_03_invocation-binding-and-isolation | [persistent-agent-f-03-invocation-binding-and-isolation-design.md](assets/persistent-agent-f-03-invocation-binding-and-isolation-design.md) | [F_03 Persistent Agent 执行绑定与调用隔离：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md) |
-| F_04_contract-convergence | [persistent-agent-f-04-contract-convergence-design.md](assets/persistent-agent-f-04-contract-convergence-design.md) | [F_04 Persistent Agent 契约收敛：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md) |
+| F_01_spec-and-deep-agent-construction | [F_01_spec-and-deep-agent-construction.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_01 Persistent Agent Spec 与 DeepAgent 装配接入：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md) |
+| F_02_execution-protocol | [F_02_execution-protocol.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_02 Persistent Agent 执行事件与宿主端口结果协议：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md) |
+| F_03_invocation-binding-and-isolation | [F_03_invocation-binding-and-isolation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1) | [F_03 Persistent Agent 执行绑定与调用隔离：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md) |
+| F_04_contract-convergence | [F_04_contract-convergence.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1) | [F_04 Persistent Agent 契约收敛：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 
@@ -206,3 +206,13 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 下列原入口涉及后续类型或配套专题，当前保留原定位及边界，交付后补可用链接。
 
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1641_jiuwenmate-persistent-agent-host/design.md`
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_01_spec-and-deep-agent-construction.md · 2. 特性定义与设计](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1)。
+- [F_02_execution-protocol.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。
+- [F_03_invocation-binding-and-isolation.md · 2. 特性定义与详细设计](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1)。
+- [F_04_contract-convergence.md · 2. 特性定义与详细设计](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1)。

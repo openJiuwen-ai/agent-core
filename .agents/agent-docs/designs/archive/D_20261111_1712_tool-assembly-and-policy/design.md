@@ -109,3 +109,10 @@ Leader 自建团队时，系统提示保留启动引导，`build_team` 的成功
 下列原入口涉及后续类型或配套专题，当前保留原定位及边界，交付后补可用链接。
 
 - `../../../implementation-records/F_20260708_team-task-graph-scheduling_create-task-atomic-graph-and-depended-by-contract.md#3-assignee-与任务图同一事务落库`
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_57_tool-variants-and-templated-descriptions.md · 元信息](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/.agents/agent-docs/features/agent_teams/F_57_tool-variants-and-templated-descriptions.md#%E5%85%83%E4%BF%A1%E6%81%AF)。

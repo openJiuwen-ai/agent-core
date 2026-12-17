@@ -192,8 +192,8 @@ recovery_ref 指向同一 Request 内待接续的 Execution；ExecutionLink 是�
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_19_execution-log-record | [persistent-agent-f-19-execution-log-record-design.md](assets/persistent-agent-f-19-execution-log-record-design.md) | [F_19 Persistent Agent 执行日志的读取与整理：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_19_execution-log-record.md) |
-| F_20_continuation | [persistent-agent-f-20-continuation-design.md](assets/persistent-agent-f-20-continuation-design.md) | [F_20 Persistent Agent 崩溃续做与非确认暂停后继续：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_20_continuation.md) |
+| F_19_execution-log-record | [F_19_execution-log-record.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_19_execution-log-record.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_19 Persistent Agent 执行日志的读取与整理：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_19_execution-log-record.md) |
+| F_20_continuation | [F_20_continuation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_20_continuation.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_20 Persistent Agent 崩溃续做与非确认暂停后继续：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_20_continuation.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 
@@ -203,3 +203,18 @@ recovery_ref 指向同一 Request 内待接续的 Execution；ExecutionLink 是�
 下列原入口涉及后续类型或配套专题，当前保留原定位及边界，交付后补可用链接。
 
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-request-recovery/design.md`
+
+
+<a id="source-scope-persistent-agent-f-20-continuation-design"></a>
+
+### 历史原稿适用范围补充
+
+> 2026-11-06 适用范围核对：此处保存组件设计与预期，不代表正式入口可续做；当前 continuation_support 仍拒绝 recovery_ref。正式门禁与组件验收的区别见所属 D 第 5.5、8 节。
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_19_execution-log-record.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_19_execution-log-record.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。
+- [F_20_continuation.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_20_continuation.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。

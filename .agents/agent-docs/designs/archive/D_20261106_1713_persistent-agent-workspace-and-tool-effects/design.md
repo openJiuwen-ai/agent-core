@@ -189,9 +189,9 @@ WorkspaceReadScope/WorkspaceWriteScope 由宿主按 Execution 提供。路径策
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_14_workspace-file-read | [persistent-agent-f-14-workspace-file-read-design.md](assets/persistent-agent-f-14-workspace-file-read-design.md) | [F_14 Persistent Agent 按调用授权读取办公空间文件：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md) |
-| F_15_tool-intent-before-side-effect | [persistent-agent-f-15-tool-intent-before-side-effect-design.md](assets/persistent-agent-f-15-tool-intent-before-side-effect-design.md) | [F_15 Persistent Agent 写操作执行前同步记账意图：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md) |
-| F_16_workspace-file-write | [persistent-agent-f-16-workspace-file-write-design.md](assets/persistent-agent-f-16-workspace-file-write-design.md) | [F_16 Persistent Agent 按调用授权修改办公空间文件：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md) |
+| F_14_workspace-file-read | [F_14_workspace-file-read.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_14 Persistent Agent 按调用授权读取办公空间文件：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md) |
+| F_15_tool-intent-before-side-effect | [F_15_tool-intent-before-side-effect.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md#2-%E7%89%B9%E6%80%A7%E6%96%B9%E6%A1%88%E4%B8%8E%E9%AA%8C%E6%94%B6%E8%A6%81%E6%B1%82) | [F_15 Persistent Agent 写操作执行前同步记账意图：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md) |
+| F_16_workspace-file-write | [F_16_workspace-file-write.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md#%E8%83%8C%E6%99%AF%E4%B8%8E%E7%9B%AE%E6%A0%87) | [F_16 Persistent Agent 按调用授权修改办公空间文件：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 
@@ -202,3 +202,12 @@ WorkspaceReadScope/WorkspaceWriteScope 由宿主按 Execution 提供。路径策
 
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-workspace-and-knowledge/design.md`
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-permissions-and-approvals/design.md`
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_14_workspace-file-read.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。
+- [F_15_tool-intent-before-side-effect.md · 2. 特性方案与验收要求](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md#2-%E7%89%B9%E6%80%A7%E6%96%B9%E6%A1%88%E4%B8%8E%E9%AA%8C%E6%94%B6%E8%A6%81%E6%B1%82)。
+- [F_16_workspace-file-write.md · 背景与目标](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md#%E8%83%8C%E6%99%AF%E4%B8%8E%E7%9B%AE%E6%A0%87)。

@@ -182,8 +182,8 @@ GroupMessageQuery、平台范围、来源标识和分页完整性由端口契约
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_23_group-chat-history-retrieval | [persistent-agent-f-23-group-chat-history-retrieval-design.md](assets/persistent-agent-f-23-group-chat-history-retrieval-design.md) | [F_23 Persistent Agent 群聊历史读取与跨群检索：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md) |
-| F_25_group-sharing-confirmation | [persistent-agent-f-25-group-sharing-confirmation-design.md](assets/persistent-agent-f-25-group-sharing-confirmation-design.md) | [F_25 Persistent Agent 跨群分享原生确认与等待现场结清：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md) |
+| F_23_group-chat-history-retrieval | [F_23_group-chat-history-retrieval.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_23 Persistent Agent 群聊历史读取与跨群检索：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md) |
+| F_25_group-sharing-confirmation | [F_25_group-sharing-confirmation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md#%E8%83%8C%E6%99%AF%E8%8C%83%E5%9B%B4%E4%B8%8E%E7%BA%A6%E6%9D%9F) | [F_25 Persistent Agent 跨群分享原生确认与等待现场结清：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 
@@ -193,3 +193,11 @@ GroupMessageQuery、平台范围、来源标识和分页完整性由端口契约
 下列原入口涉及后续类型或配套专题，当前保留原定位及边界，交付后补可用链接。
 
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-group-collaboration/design.md`
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_23_group-chat-history-retrieval.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。
+- [F_25_group-sharing-confirmation.md · 背景、范围与约束](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md#%E8%83%8C%E6%99%AF%E8%8C%83%E5%9B%B4%E4%B8%8E%E7%BA%A6%E6%9D%9F)。

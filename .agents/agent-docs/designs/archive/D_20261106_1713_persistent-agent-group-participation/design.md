@@ -171,7 +171,7 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_07_group-participation | [persistent-agent-f-07-group-participation-design.md](assets/persistent-agent-f-07-group-participation-design.md) | [F_07 Persistent Agent 群消息参与判断：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md) |
+| F_07_group-participation | [F_07_group-participation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_07 Persistent Agent 群消息参与判断：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 
@@ -182,3 +182,10 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-group-collaboration/design.md`
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-im-ingress-delivery/design.md`
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_07_group-participation.md · 2. 特性定义与设计](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1)。

@@ -229,10 +229,10 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_06_window-assembly | [persistent-agent-f-06-window-assembly-design.md](assets/persistent-agent-f-06-window-assembly-design.md) | [F_06 Persistent Agent 按 Execution 组装窗口：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md) |
-| F_11_window-management | [persistent-agent-f-11-window-management-design.md](assets/persistent-agent-f-11-window-management-design.md) | [F_11 Persistent Agent 上下文窗口管理：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md) |
-| F_12_session-history-search | [persistent-agent-f-12-session-history-search-design.md](assets/persistent-agent-f-12-session-history-search-design.md) | [F_12 Persistent Agent Session 历史窗口检索：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md) |
-| F_17_session-state-record | [persistent-agent-f-17-session-state-record-design.md](assets/persistent-agent-f-17-session-state-record-design.md) | [F_17 Persistent Agent 会话状态记录的加载与保存：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md) |
+| F_06_window-assembly | [F_06_window-assembly.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md#%E8%83%8C%E6%99%AF) | [F_06 Persistent Agent 按 Execution 组装窗口：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md) |
+| F_11_window-management | [F_11_window-management.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_11 Persistent Agent 上下文窗口管理：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md) |
+| F_12_session-history-search | [F_12_session-history-search.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_12 Persistent Agent Session 历史窗口检索：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md) |
+| F_17_session-state-record | [F_17_session-state-record.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_17 Persistent Agent 会话状态记录的加载与保存：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 
@@ -247,3 +247,20 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1641_jiuwenmate-persistent-agent-host/design.md`
 - `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-workspace-and-knowledge/design.md`
+
+
+<a id="source-scope-persistent-agent-f-06-window-assembly-design"></a>
+
+### 历史原稿适用范围补充
+
+> 2026-11-06 适用范围核对：群背景当前由 group_message 请求分支和可信端口共同决定；knowledge 端口仍拒绝。附件后续演进以原 F 为准，当前说明见所属 D 第 3、5.5 节。
+
+
+### 原始 F 资料的固定版本
+
+下列固定版本保留原稿的作者、方案及当时的验证记录。正文中的本仓 F 链接用于当前查阅，历史方案按对应版本解释。
+
+- [F_06_window-assembly.md · 背景](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md#%E8%83%8C%E6%99%AF)。
+- [F_11_window-management.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。
+- [F_12_session-history-search.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。
+- [F_17_session-state-record.md · 2. 背景、目标与范围](https://gitcode.com/openJiuwen/agent-core/blob/c6d6994d13dbf6a72b8463491891aca36a41f84e/openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4)。
