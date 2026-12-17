@@ -818,24 +818,43 @@ class JsonlCheckpointer(Checkpointer):
             return handle.entities.setdefault(key, _Entity())
         return handle.entities.get(key)
 
-    async def end_agent_steps(self, session: BaseSession, interrupted: bool) -> None:
+    async def end_agent_steps(
+        self,
+        session: BaseSession,
+        interrupted: bool,
+        preserve_resume: bool = False,
+    ) -> None:
         agent_id = safe_agent_id(session)
         if agent_id is None:
             return
         self._pending_active.discard((session.session_id(), agent_id))
         async with self._session(session.session_id()) as handle:
             entity = handle.entities.setdefault(_agent_key(agent_id), _Entity())
+            keep_resume = (
+                not interrupted and preserve_resume and entity.last_kind == OP_STEP
+            )
             try:
                 if interrupted:
                     if entity.last_kind != OP_INTERRUPT:
                         await self._append_agent_record(session, handle, agent_id, OP_INTERRUPT)
+                elif keep_resume:
+                    pass  # keep the last step record as the resume point
                 elif entity.snapshot is not None and entity.last_kind != OP_FINAL:
                     await self._append_agent_record(session, handle, agent_id, OP_FINAL)
             finally:
                 # The status is set even when the append failed, like AgentStepStorage.end().
                 current = handle.entities.get(_agent_key(agent_id)) or entity
-                current.status = "interrupted" if interrupted else "idle"
-                current.resume = None
+                if interrupted:
+                    current.status = "interrupted"
+                    current.resume = None
+                elif keep_resume:
+                    current.status = "resume_pending"
+                    current.resume = StepResume(
+                        current.last_iteration, current.last_query,
+                    )
+                else:
+                    current.status = "idle"
+                    current.resume = None
 
     async def interrupt_agent_execute(self, session: BaseSession):
         session_logger.info(

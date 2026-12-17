@@ -416,34 +416,45 @@ def _soft_stop_abs_start(text: str, window: str, start_pos: int) -> Optional[int
 def _truncate_soft_stop_tail(ai_message: AssistantMessage, exc: Termination) -> None:
     """Drop the repeated tail from an Agent RAS soft-stop partial (④).
 
-    The rail tags its stream-abort Termination with ``details.start_pos`` /
-    ``details.chunk_type`` / ``details.scanned_text``: where the repetition
-    starts inside ``scanned_text`` — the detector's rolling window, i.e. the
-    tail suffix of this call's accumulated stream text. Align the window
-    against the end of the matching field and convert the offset to an
-    absolute position before truncating, so a task longer than the window
-    keeps its productive head instead of collapsing the partial to its first
-    ~window chars. Missing/invalid evidence (older rails, non-RAS
-    terminations) or an unalignable window leaves the partial untouched.
+    Prefers ``details.abs_start`` — the detector-reported absolute offset in
+    this call's accumulated stream text (L3 semantic hits carry no usable
+    chunk-local position) — and truncates there. Older evidence without it is
+    still handled by aligning ``details.scanned_text`` (the detector's rolling
+    window, i.e. the tail suffix of the stream text) against the end of the
+    matching field and converting ``details.start_pos`` into an absolute
+    position, so a task longer than the window keeps its productive head.
+    Missing/invalid evidence (older rails, non-RAS terminations) or an
+    unalignable window leaves the partial untouched.
     """
     details = getattr(exc, "details", None)
     if not isinstance(details, dict):
         return
-    start_pos = details.get("start_pos")
     chunk_type = details.get("chunk_type")
-    window = details.get("scanned_text")
-    if not isinstance(start_pos, int) or isinstance(start_pos, bool) or start_pos <= 0:
-        return
     if chunk_type == "llm_reasoning":
-        text = getattr(ai_message, "reasoning_content", None) or ""
-        abs_start = _soft_stop_abs_start(text, window, start_pos)
-        if abs_start is not None:
-            ai_message.reasoning_content = text[:abs_start]
+        field = "reasoning_content"
     elif chunk_type == "llm_output":
-        text = getattr(ai_message, "content", None) or ""
-        abs_start = _soft_stop_abs_start(text, window, start_pos)
-        if abs_start is not None:
-            ai_message.content = text[:abs_start]
+        field = "content"
+    else:
+        return
+    text = getattr(ai_message, field, None) or ""
+    abs_start = details.get("abs_start")
+    if (
+        isinstance(abs_start, int)
+        and not isinstance(abs_start, bool)
+        and 0 < abs_start < len(text)
+    ):
+        setattr(ai_message, field, text[:abs_start])
+        return
+    start_pos = details.get("start_pos")
+    if (
+        not isinstance(start_pos, int)
+        or isinstance(start_pos, bool)
+        or start_pos < 0
+    ):
+        return
+    abs_start = _soft_stop_abs_start(text, details.get("scanned_text"), start_pos)
+    if abs_start is not None:
+        setattr(ai_message, field, text[:abs_start])
 
 
 # Task-planning rail mirrors todo.json into session state under this key
@@ -3386,11 +3397,18 @@ class ReActAgent(BaseAgent):
                         else:
                             start_iteration = ctx.extra.pop(RESUME_START_ITERATION_KEY, 0)
                 elif step_resume is not None:
-                    # Crash resume: the recorded context already contains the
-                    # original question, so only a genuinely new query is added
-                    # as a user turn.
-                    start_iteration = step_resume.iteration + 1
-                    if not resume_continuation and self._step_query(ctx, user_input) != step_resume.query:
+                    # Crash/soft-stop resume: the recorded context already
+                    # contains the original question. Only the same task may
+                    # continue from ``iteration + 1``; a genuinely new query in
+                    # the same session must start fresh instead of appending to
+                    # the old task's steps (the resume point was consumed by
+                    # ``begin_agent_steps`` and is discarded).
+                    same_task = resume_continuation or (
+                        self._step_query(ctx, user_input) == step_resume.query
+                    )
+                    if same_task:
+                        start_iteration = step_resume.iteration + 1
+                    else:
                         await self._admit_user_message(
                             ctx,
                             context,
@@ -3908,6 +3926,13 @@ class ReActAgent(BaseAgent):
                     session,
                     interrupted=agent_interrupted
                     or (isinstance(step_result, dict) and step_result.get("result_type") == "interrupt"),
+                    # Soft-stop recovery exhaustion is a recoverable stop: keep
+                    # the last step record so a retry of the same task resumes
+                    # from iteration + 1 instead of restarting the whole task.
+                    preserve_resume=(
+                        isinstance(step_result, dict)
+                        and bool(step_result.get("soft_stop_recovery_exhausted"))
+                    ),
                 )
             if need_cleanup:
                 if not abort_persisted:
@@ -4235,13 +4260,23 @@ class ReActAgent(BaseAgent):
                 exc_info=True,
             )
 
-    async def _end_agent_steps(self, session, *, interrupted: bool) -> None:
+    async def _end_agent_steps(
+        self, session, *, interrupted: bool, preserve_resume: bool = False,
+    ) -> None:
         """Close step records without masking the exception that got us here."""
         end = getattr(session, "end_agent_steps", None)
         if not callable(end):
             return
         try:
-            result = end(interrupted)
+            try:
+                supports_resume = "preserve_resume" in inspect.signature(end).parameters
+            except (TypeError, ValueError):
+                supports_resume = False
+            result = (
+                end(interrupted, preserve_resume=preserve_resume)
+                if supports_resume
+                else end(interrupted)
+            )
             if inspect.isawaitable(result):
                 await asyncio.shield(result)
         except (Exception, asyncio.CancelledError):

@@ -92,6 +92,25 @@ class TestStepLifecycle:
         assert kit.contents(reader) == ["q", "a"]
         assert restarted.peek_agent_step_resume(reader) is None
 
+    async def test_preserve_resume_keeps_last_step_record(self, make_cp, kit):
+        """Soft-stop exhaustion keeps the resume point instead of finalizing."""
+        cp = make_cp()
+        session = kit.agent_session()
+        await cp.pre_agent_execute(session, None)
+        cp.begin_agent_steps(session)
+        kit.set_msgs(session, ["q", "a"])
+        await cp.save_agent_step(session, 0, query="q")
+
+        await cp.end_agent_steps(session, interrupted=False, preserve_resume=True)
+
+        assert cp.peek_agent_step_resume(session) == StepResume(iteration=0, query="q")
+        await cp.close()
+
+        restarted = make_cp()
+        reader = kit.agent_session()
+        await restarted.pre_agent_execute(reader, None)
+        assert restarted.begin_agent_steps(reader) == StepResume(iteration=0, query="q")
+
     async def test_failed_append_keeps_baseline_so_next_record_covers_both_rounds(self, make_cp, kit, monkeypatch):
         cp = make_cp()
         session = kit.agent_session()

@@ -1086,8 +1086,12 @@ class PersistenceCheckpointer(Checkpointer):
     def peek_agent_step_resume(self, session: BaseSession) -> StepResume | None:
         return self._step_storage.peek_resume(session)
 
-    async def end_agent_steps(self, session: BaseSession, interrupted: bool) -> None:
-        await self._step_storage.end(session, interrupted=interrupted)
+    async def end_agent_steps(
+        self, session: BaseSession, interrupted: bool, preserve_resume: bool = False,
+    ) -> None:
+        await self._step_storage.end(
+            session, interrupted=interrupted, preserve_resume=preserve_resume,
+        )
 
 
 def _enable_sqlite_wal(engine: AsyncEngine) -> None:

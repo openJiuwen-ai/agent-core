@@ -262,9 +262,11 @@ class Session:
         """Read the pending step resume point without consuming it."""
         return self._inner.checkpointer().peek_agent_step_resume(self._inner)
 
-    async def end_agent_steps(self, interrupted: bool) -> None:
+    async def end_agent_steps(self, interrupted: bool, preserve_resume: bool = False) -> None:
         """Close this run's step records, marking how it stopped."""
-        await self._inner.checkpointer().end_agent_steps(self._inner, interrupted)
+        await self._inner.checkpointer().end_agent_steps(
+            self._inner, interrupted, preserve_resume=preserve_resume,
+        )
 
     def create_workflow_session(self) -> WorkflowSession:
         return WorkflowSession(parent=self._inner, session_id=self.get_session_id())

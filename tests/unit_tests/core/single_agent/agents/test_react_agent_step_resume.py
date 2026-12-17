@@ -112,7 +112,7 @@ async def test_resume_with_different_query_admits_new_message(monkeypatch):
     await agent.invoke({"query": "继续"}, session=session)
 
     assert any(_role(m) == "user" and _content(m) == "继续" for m in llm.call_history[0])
-    assert ("save", 1, "继续", True) in recorder.events
+    assert ("save", 0, "继续", True) in recorder.events
 
 
 @pytest.mark.asyncio
@@ -169,7 +169,7 @@ async def test_resume_ignores_stale_raw_query_not_in_current_input(monkeypatch):
     )
 
     assert any(_role(m) == "user" and _content(m) == wrapped_new for m in llm.call_history[0])
-    assert recorder.step_events() == [("save", 1, wrapped_new, True), ("end", False)]
+    assert recorder.step_events() == [("save", 0, wrapped_new, True), ("end", False)]
 
 
 @pytest.mark.asyncio
@@ -239,6 +239,38 @@ async def test_run_that_never_starts_does_not_close_steps(monkeypatch):
         await agent.invoke({"query": ""}, session=session)
 
     assert not any(isinstance(e, tuple) and e[0] == "end" for e in recorder.events)
+
+
+@pytest.mark.asyncio
+async def test_resume_with_different_query_starts_fresh(monkeypatch):
+    """A genuinely new question must not continue the old task's steps."""
+    llm = MockLLMModel()
+    llm.set_responses([create_text_response("ok")])
+    agent, session, recorder = await _run(
+        monkeypatch, llm=llm, query="继续", begin=lambda: StepResume(iteration=0, query="原问题")
+    )
+
+    await agent.invoke({"query": "继续"}, session=session)
+
+    assert any(_role(m) == "user" and _content(m) == "继续" for m in llm.call_history[0])
+    assert ("save", 0, "继续", True) in recorder.events
+    assert ("save", 1, "继续", True) not in recorder.events
+
+
+@pytest.mark.asyncio
+async def test_end_agent_steps_forwards_preserve_resume():
+    """Soft-stop exhaustion must reach the checkpointer as preserve_resume."""
+    calls = []
+
+    class _Session:
+        def end_agent_steps(self, interrupted, preserve_resume=False):
+            calls.append((interrupted, preserve_resume))
+
+    agent = make_step_agent("step-preserve")
+    await agent._end_agent_steps(
+        _Session(), interrupted=False, preserve_resume=True,
+    )
+    assert calls == [(False, True)]
 
 
 @pytest.mark.asyncio
