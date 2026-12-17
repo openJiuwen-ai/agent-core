@@ -23,7 +23,7 @@ _DESCRIPTIONS = {
         "id": "会话内唯一的简短语义 ID。",
         "content": "可验证的阶段成果，用简短行动语句描述。",
         "status": "pending 待开始，in_progress 进行中，completed 已完成，cancelled 已取消并保留记录。",
-        "description": "验收标准、约束或并行子项。省略时保留原值。",
+        "description": "新任务必填，写明验收标准、约束或并行子项，不要重复标题。已有任务传空字符串保留原描述。",
         "selected_model_id": "当前会话提供的可用模型 ID。省略时保留原值。",
     },
     "en": {
@@ -49,7 +49,10 @@ _DESCRIPTIONS = {
         "id": "Short, meaningful, session-unique ID.",
         "content": "Brief action phrase describing a verifiable milestone outcome.",
         "status": "pending (not started), in_progress (active), completed (done), cancelled (dropped, record kept).",
-        "description": "Acceptance criteria, constraints or parallel subtasks. Omitting preserves the existing value.",
+        "description": (
+            "For new tasks, specify acceptance criteria, constraints or parallel subtasks beyond the title. "
+            "For existing IDs, send an empty string to keep the description."
+        ),
         "selected_model_id": "An available model ID from this session. Omitting preserves the existing value.",
     },
 }
@@ -70,7 +73,7 @@ class TodoWriteMetadataProvider(ToolMetadataProvider):
                 name: {"type": "string", "description": descriptions[name]}
                 for name in ("id", "content", "status", "description", "selected_model_id")
             },
-            "required": ["id", "content", "status"],
+            "required": ["id", "content", "status", "description"],
             "additionalProperties": False,
         }
         item["properties"]["status"]["enum"] = [status.value for status in TodoStatus]
