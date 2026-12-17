@@ -30,6 +30,10 @@ _TRANSIENT_TYPE_MARKERS = (
     "remotedisconnected",
     "connectionreseterror",
     "brokenpipeerror",
+    # 流式响应中途对端断连（httpx/httpcore RemoteProtocolError）。注意只收
+    # "remote" 前缀的完整类型名，不收裸 "protocolerror"——h11 LocalProtocolError
+    # （本地构造的畸形请求）是确定性错误，不能进重试。
+    "remoteprotocolerror",
 )
 _TRANSIENT_MESSAGE_MARKERS = (
     "connection error",
@@ -39,6 +43,11 @@ _TRANSIENT_MESSAGE_MARKERS = (
     "read timeout",
     "connect timeout",
     "timed out while awaiting",
+    # MaaS 网关/模型实例把长思考流的 chunked 响应中途掐断时的 httpx 固定措辞。
+    # 此前两类标记都不命中，整轮任务不做任何重试直接终态中止
+    # （OA.05000010，2026-12-16）。
+    "peer closed connection",
+    "incomplete chunked read",
 )
 _NON_RETRYABLE_MESSAGE_MARKERS = (
     "too many requests",

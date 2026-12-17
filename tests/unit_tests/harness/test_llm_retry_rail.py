@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import h11
+import httpx
 import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -233,10 +235,71 @@ async def test_transient_invoke_exception_retries_twice_then_resets():
         ("Request timed out.", True),
         ("Too many requests", False),
         ("maximum context length is 128000", False),
+        # Regression (OA.05000010, 2026-12-16): the gateway closes the chunked
+        # stream mid-body on long thinking turns; the wording must classify as
+        # transient so the call is retried instead of aborting the whole round.
+        (
+            "openAI API async stream error: RemoteProtocolError: peer closed connection "
+            "without sending complete message body (incomplete chunked read)",
+            True,
+        ),
+        ("incomplete chunked read", True),
+        # Non-retryable precedence holds even when transport wording co-occurs.
+        ("rate limit exceeded: peer closed connection", False),
+        ("error code: 429; incomplete chunked read", False),
     ],
 )
 def test_is_transient_invoke_exception(message, expected):
     assert LLMRetryRail._is_transient_invoke_exception(RuntimeError(message)) is expected
+
+
+def test_remote_protocol_error_matches_by_type_name():
+    """httpx mid-stream disconnect matches via the type marker alone.
+
+    The message half ("stream ended unexpectedly") deliberately carries none of
+    the message markers, so this pins the ``remoteprotocolerror`` type entry.
+    """
+    assert LLMRetryRail._looks_transient_exception(
+        httpx.RemoteProtocolError("stream ended unexpectedly")
+    ) is True
+
+
+def test_local_protocol_error_stays_non_retryable():
+    """h11 LocalProtocolError is a malformed client request — deterministic.
+
+    The type marker must be the full ``remoteprotocolerror`` name, not the bare
+    ``protocolerror`` substring, so this sibling class never becomes retryable.
+    """
+    assert LLMRetryRail._looks_transient_exception(
+        h11.LocalProtocolError("invalid request line")
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_disconnect_wrapped_error_retries_twice_then_resets():
+    """Regression: the exact agent-core wrapper from the incident retries."""
+    rail = LLMRetryRail(max_retries=2, backoff_seconds=[0.5, 1.0, 2.0])
+    ctx = _make_ctx()
+    ctx.request_retry = MagicMock()
+    wrapped = build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        error_msg=(
+            "openAI API async stream error: RemoteProtocolError: peer closed connection "
+            "without sending complete message body (incomplete chunked read)"
+        ),
+    )
+    wrapped.__cause__ = httpx.RemoteProtocolError(
+        "peer closed connection without sending complete message body (incomplete chunked read)"
+    )
+    ctx.exception = wrapped
+
+    await rail.on_model_exception(ctx)
+    await rail.on_model_exception(ctx)
+    await rail.on_model_exception(ctx)
+
+    assert ctx.request_retry.call_count == 2
+    assert [call.kwargs["delay_seconds"] for call in ctx.request_retry.call_args_list] == [0.5, 1.0]
+    assert rail.transient_invoke_retry_count == 0
 
 
 @pytest.mark.asyncio
