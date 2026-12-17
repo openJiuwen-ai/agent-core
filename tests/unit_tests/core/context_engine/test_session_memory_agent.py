@@ -336,3 +336,101 @@ async def test_session_memory_agent_uses_react_agent_and_preserves_request_tools
     assert result.response["output"] == "done"
     assert [tool.name for tool in model.calls[0]["tools"]] == ["read_file", "edit_file"]
     assert model.calls[0]["messages"][-1].content == "update the notes"
+
+
+def _memory_window(message_count: int, tool_count: int = 0) -> ContextWindow:
+    return ContextWindow(
+        system_messages=[],
+        context_messages=[UserMessage(content=f"m{i}") for i in range(message_count)],
+        tools=[ToolInfo(name=f"t{i}", description="d", parameters={}) for i in range(tool_count)],
+    )
+
+
+def test_transient_failure_backs_off_exponentially(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A gateway hiccup must not re-send the same big request on every turn."""
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    window = _memory_window(2)
+
+    # A 504 is the real production case: one blip used to stop updates for 30 min.
+    manager._record_failure("s1", RuntimeError("InternalServerError: Error code: 504"))
+    state = manager._failure_state["s1"]
+    assert state.kind == "server_unstable"
+    assert state.permanent is False
+    assert state.retry_at - __import__("time").monotonic() > 0
+    assert manager._failure_blocks_schedule("s1", window) is True
+
+    # Second consecutive failure doubles the delay instead of retrying at once.
+    first_delay = state.retry_at - __import__("time").monotonic()
+    manager._record_failure("s1", RuntimeError("Error code: 504"))
+    second_delay = manager._failure_state["s1"].retry_at - __import__("time").monotonic()
+    assert second_delay > first_delay
+
+    assert manager._failure_state["s1"].attempts == 2
+
+
+def test_transient_failure_retries_after_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    window = _memory_window(2)
+    manager._record_failure("s1", TimeoutError("read timeout"))
+
+    clock = [manager._failure_state["s1"].retry_at + 1.0]
+    monkeypatch.setattr(
+        "openjiuwen.core.context_engine.context.session_memory_manager.time.monotonic",
+        lambda: clock[0],
+    )
+
+    assert manager._failure_blocks_schedule("s1", window) is False
+
+
+def test_permanent_failure_waits_for_context_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request the endpoint rejects must not be retried until the window changes."""
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    window = _memory_window(2)
+    manager._record_failure(
+        "s1",
+        RuntimeError("BadRequestError: this model's maximum context length is 200000 tokens"),
+    )
+    assert manager._failure_state["s1"].permanent is True
+
+    # Time passing does not help, and the first check pins the rejected shape.
+    clock = [10**9]
+    monkeypatch.setattr(
+        "openjiuwen.core.context_engine.context.session_memory_manager.time.monotonic",
+        lambda: clock[0],
+    )
+    assert manager._failure_blocks_schedule("s1", window) is True
+    assert manager._failure_blocks_schedule("s1", window) is True
+
+    # A changed context earns exactly one retry.
+    assert manager._failure_blocks_schedule("s1", _memory_window(4)) is False
+
+
+def test_success_clears_failure_state() -> None:
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    manager._record_failure("s1", RuntimeError("Error code: 503"))
+    assert "s1" in manager._failure_state
+
+    class _DoneTask:
+        def cancelled(self) -> bool:
+            return False
+
+        def exception(self):
+            return None
+
+    manager._on_task_done("s1", _DoneTask())  # type: ignore[arg-type]
+    assert "s1" not in manager._failure_state
+
+
+def test_task_failure_records_backoff_state() -> None:
+    manager = SessionMemoryManager(SessionMemoryConfig())
+
+    class _FailedTask:
+        def cancelled(self) -> bool:
+            return False
+
+        def exception(self):
+            return RuntimeError("Error code: 504")
+
+    manager._on_task_done("s1", _FailedTask())  # type: ignore[arg-type]
+    assert manager._failure_state["s1"].attempts == 1
+    assert manager._failure_state["s1"].kind == "server_unstable"
