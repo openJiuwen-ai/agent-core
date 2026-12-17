@@ -337,7 +337,10 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         reasoning_params: dict[str, Any] = {}
         apply_reasoning_plan(reasoning_params, reasoning_plan)
         reasoning = reasoning_params.get("reasoning")
-        # Neither the call nor the model config sets reasoning: send this backend's default.
+        # This backend's default is sent only when the reasoning plan has no entry and neither the call
+        # nor the model config sets reasoning. Thinking off on a model that never stops plans
+        # reasoning=None, which is an entry, so the default is not added back; a switch that only turns
+        # thinking on plans no entry and keeps the default.
         reasoning_left_unset = (
             explicit_reasoning is UNSET_REASONING and getattr(self.model_config, "reasoning", None) is None
         )

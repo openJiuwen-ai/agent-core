@@ -220,6 +220,33 @@ def test_chatgpt_login_default_yields_to_an_off_switch():
 
 
 @pytest.mark.parametrize(
+    "model, setting, sent",
+    [
+        ("gpt-6-astra", {"thinking": {"type": "disabled"}}, None),
+        ("gpt-6-astra", {"enable_thinking": False}, None),
+        ("gpt-6-astra", {"reasoning_effort": "none"}, None),
+        ("gpt-5.6-luna", {"enable_thinking": False}, _OFF),
+        ("gpt-6-astra", {"enable_thinking": True}, {"effort": "medium", "summary": "auto"}),
+    ],
+    ids=["thinking_disabled", "enable_thinking_false", "effort_none", "model_that_can_stop", "on_switch"],
+)
+@pytest.mark.parametrize("where", ["call keyword", "call extra_body", "config"])
+def test_thinking_off_switch_keeps_the_chatgpt_login_default_out(model, setting, sent, where):
+    """Thinking off on a model that never stops sends no reasoning: the plan's ``reasoning=None`` keeps the
+    ChatGPT-login default out. A model that can stop gets ``effort: "none"``; an on switch keeps the default.
+    """
+    config = setting if where == "config" else {}
+    client = ResponsesModelClient(ModelRequestConfig(model=model, **config), _client_config())
+    client._request_defaults = lambda: _ACCOUNT_REQUEST_DEFAULTS
+    call = {"call keyword": setting, "call extra_body": {"extra_body": setting}}.get(where, {})
+
+    body = _build(client, **call)
+
+    assert body.get("reasoning") == sent
+    assert not setting.keys() & body.keys()
+
+
+@pytest.mark.parametrize(
     "configured, call, sent",
     [
         ({"enable_thinking": False}, {"reasoning_effort": "high"}, {"effort": "high"}),
