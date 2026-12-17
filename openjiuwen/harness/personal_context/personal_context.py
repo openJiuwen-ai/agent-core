@@ -520,6 +520,10 @@ class PersonalContext:
         self._pipeline_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=_QUEUE_CAPACITY)
         self._publication_plans: dict[tuple[str, str], dict[str, object]] = {}
         self._pipeline_service: ContextPipelineService | None = None
+        self._knowledge_maintenance_access = False
+        self._knowledge_maintenance_task: asyncio.Task[None] | None = None
+        self._knowledge_maintenance_stop: asyncio.Event | None = None
+        self._knowledge_maintenance_report: dict[str, object] = {}
 
         self._fetch_lock = asyncio.Lock()
         self._history_write_tasks: dict[str, asyncio.Task[None]] = {}
@@ -635,7 +639,12 @@ class PersonalContext:
                 raise _state_error("PersonalContext has not been configured")
             if not config.collection_enabled:
                 self._config = config.model_copy(update={"collection_enabled": True})
+            resume_schedulers = not config.collection_enabled and self._state == "RUNNING"
         await self.activate_runtime()
+        if resume_schedulers:
+            for service in config.fetch_services:
+                if service.enabled:
+                    await self.start_fetch_service(service.service_id)
 
     async def stop_collection(self, *, timeout_seconds: float = 30.0) -> None:
         """Disable collection and cancel every active round before stopping the Pipeline."""
@@ -652,7 +661,119 @@ class PersonalContext:
             timeout_seconds=timeout_seconds,
             cancel_authorization=False,
             cancel_fetch_runs=True,
+            keep_pipeline=self._knowledge_maintenance_access,
         )
+
+    # Internal lifecycle bridge for the embedding PCS host.
+    def _set_knowledge_maintenance_access(self, permitted: bool) -> None:
+        """Reflect the Host-owned PCS master switch, independent of collection."""
+        self._knowledge_maintenance_access = permitted
+        if not permitted and self._knowledge_maintenance_stop is not None:
+            self._knowledge_maintenance_stop.set()
+
+    async def _knowledge_maintenance_status(self) -> dict[str, object]:
+        """Read the active or most recent independent knowledge maintenance result."""
+        from copy import deepcopy
+        from .knowledge_maintenance import read_state
+
+        task = self._knowledge_maintenance_task
+        if self._knowledge_maintenance_report:
+            report = deepcopy(self._knowledge_maintenance_report)
+            report["active"] = task is not None and not task.done()
+            return report
+        state = await self._run_query(read_state, self._home)
+        result = deepcopy(state["result"] or {"status": "idle", "directories": 0, "documents": 0})
+        result["active"] = False
+        return result
+
+    async def _automatic_knowledge_maintenance_due(self) -> bool:
+        """Allow the Host to avoid preflight retries or counting a second daily run."""
+        from .knowledge_maintenance import automatic_due
+
+        if not self._knowledge_maintenance_access:
+            return False
+        task = self._knowledge_maintenance_task
+        if task is not None and not task.done():
+            return False
+        return await self._run_query(automatic_due, self._home)
+
+    async def _start_knowledge_maintenance(
+        self, *, max_directories: int, max_documents: int, automatic: bool = False,
+        foreground_busy: Callable[[], bool] | None = None,
+        automation_enabled: Callable[[], bool] | None = None,
+    ) -> dict[str, object]:
+        """Schedule one maintenance round using the existing Pipeline."""
+        from .knowledge_maintenance import limits
+
+        limits(max_directories, max_documents)
+        async with _control_lock(self._state_lock):
+            if self._config is None or not self._knowledge_maintenance_access:
+                raise _state_error("PersonalContext knowledge maintenance is disabled")
+            if self._knowledge_maintenance_task is None or self._knowledge_maintenance_task.done():
+                self._knowledge_maintenance_stop = asyncio.Event()
+                self._knowledge_maintenance_report = {
+                    "status": "waiting", "automatic": automatic, "directories": 0, "documents": 0,
+                    "details": [],
+                }
+                self._knowledge_maintenance_task = asyncio.create_task(
+                    self._run_knowledge_maintenance(
+                        self._config, max_directories, max_documents, automatic, foreground_busy, automation_enabled,
+                    ), name="personal-context-knowledge-maintenance",
+                )
+        return await self._knowledge_maintenance_status()
+
+    async def _stop_knowledge_maintenance(self) -> dict[str, object]:
+        """Do not start another batch; let an already-admitted batch finish safely."""
+        task = self._knowledge_maintenance_task
+        stopped = self._knowledge_maintenance_stop
+        if task is not None and not task.done() and stopped is not None:
+            stopped.set()
+            self._knowledge_maintenance_report["status"] = "stopping"
+        return await self._knowledge_maintenance_status()
+
+    async def _run_knowledge_maintenance(
+        self, config: PersonalContextConfig, directory_limit: int, document_limit: int,
+        automatic: bool, foreground_busy: Callable[[], bool] | None,
+        automation_enabled: Callable[[], bool] | None,
+    ) -> None:
+        from .knowledge_maintenance import run_round
+
+        stopped = self._knowledge_maintenance_stop
+        if stopped is None:
+            return
+        report = self._knowledge_maintenance_report
+
+        def enabled() -> bool:
+            if automatic and automation_enabled is not None and not automation_enabled():
+                return False
+            return self._knowledge_maintenance_access and self._state not in {"STOPPING", "FAILED"}
+
+        def idle() -> bool:
+            return not self._active_fetch_run_tasks and not (foreground_busy is not None and foreground_busy())
+
+        async def submit(execute):
+            if self._pipeline_service is None or not self._pipeline_service.is_running():
+                return {"status": "deferred"}
+            return await self._submit_pipeline_event(
+                "knowledge_maintenance", "knowledge-maintenance", "maintenance", {"execute": execute},
+            )
+
+        try:
+            if stopped.is_set() or not enabled():
+                report["status"] = "stopped"
+                return
+            await self._activate_runtime(allow_maintenance=True)
+            await run_round(
+                home=self._home, config=config, model_factory=self._model_factory, retry=self._model_retry_factory,
+                submit=submit, collection_idle=idle, enabled=enabled, stopped=stopped, report=report,
+                automatic=automatic, directory_limit=directory_limit, document_limit=document_limit,
+            )
+        except asyncio.CancelledError:
+            report["status"] = "stopped"
+            raise
+        except Exception as exc:
+            logger.warning("PersonalContext knowledge maintenance could not run (%s)", type(exc).__name__)
+            report.update(status="failed", reason="maintenance_runtime_error")
 
     async def start_agent_use(self) -> None:
         """Enable Agent use without starting collection work."""
@@ -1009,14 +1130,17 @@ class PersonalContext:
         return await self._run_query(read_source_detail, source_root, source_id)
 
     async def activate_runtime(self) -> None:
-        """Start the one Pipeline and all enabled provider scheduler tasks."""
+        """Start the one Pipeline and all enabled collection scheduler tasks."""
+        await self._activate_runtime()
+
+    async def _activate_runtime(self, *, allow_maintenance: bool = False) -> None:
         async with _control_lock(self._state_lock):
             if self._config is None:
                 raise _state_error("PersonalContext has not been configured")
             if not self._config.collection_enabled:
-                # Host normally does not call activate_runtime for a disabled
-                # configuration.  Treat an accidental call as a safe no-op.
-                return
+                if not allow_maintenance or not self._knowledge_maintenance_access:
+                    # A disabled collection must not accidentally start providers or the pipeline.
+                    return
             if self._state == "RUNNING":
                 return
             if self._state == "STARTING" and self._activation_task is not None:
@@ -1731,6 +1855,9 @@ class PersonalContext:
     async def deactivate_runtime(self, *, timeout_seconds: float = 30.0) -> None:
         """Stop the complete Core runtime, including a pending authorization task."""
 
+        maintenance = self._knowledge_maintenance_task
+        if maintenance is not None and not maintenance.done():
+            maintenance.cancel()
         await self._deactivate_runtime(
             timeout_seconds=timeout_seconds,
             cancel_authorization=True,
@@ -1742,6 +1869,7 @@ class PersonalContext:
         timeout_seconds: float = 30.0,
         cancel_authorization: bool = True,
         cancel_fetch_runs: bool = False,
+        keep_pipeline: bool = False,
     ) -> None:
         """Stop all provider tasks and the single pipeline under one deadline."""
         if timeout_seconds <= 0:
@@ -1755,7 +1883,8 @@ class PersonalContext:
                 return
             if cancel_authorization:
                 await self._cancel_authorization()
-            self._state = "STOPPING"
+            if not (keep_pipeline and self._state == "RUNNING"):
+                self._state = "STOPPING"
             activation = self._activation_task
         stop_error: BaseError | None = None
         if cancel_fetch_runs:
@@ -1841,6 +1970,13 @@ class PersonalContext:
                     except BaseError as exc:
                         stop_error = stop_error or exc
         pipeline = self._pipeline_service
+        if keep_pipeline and pipeline is not None and pipeline.is_running():
+            async with _control_lock(self._state_lock):
+                if self._knowledge_maintenance_access:
+                    self._state = "RUNNING"
+                    if stop_error is not None:
+                        raise stop_error
+                    return
         if pipeline is not None:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:

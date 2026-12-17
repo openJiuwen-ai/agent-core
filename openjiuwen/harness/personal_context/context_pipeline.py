@@ -8575,7 +8575,7 @@ class ContextPipelineService:
             self._active_completion = _queue_item_completion(item)
             event_task: asyncio.Task[None] | None = None
             try:
-                if isinstance(item, tuple) and len(item) == 5:
+                if isinstance(item, tuple) and len(item) == 5 and item[0] != "knowledge_maintenance":
                     service_id = item[1]
                     run_id = item[2]
                     if isinstance(service_id, str) and isinstance(run_id, str):
@@ -8626,7 +8626,12 @@ class ContextPipelineService:
         safe_service = _safe_segment(service_id, name="service_id")
         safe_run = _safe_segment(run_id, name="run_id")
         outcome = None
-        if tag == "batch":
+        if tag == "knowledge_maintenance":
+            # Only the runtime submits these private, bounded admission/commit operations.
+            if not isinstance(payload, dict) or not callable(payload.get("execute")):
+                raise _pipeline_error("invalid knowledge maintenance operation")
+            outcome = await payload["execute"]()
+        elif tag == "batch":
             if not isinstance(payload, FetchBatch):
                 raise _pipeline_error("batch event payload must be a FetchBatch")
             await self._process_batch_event(safe_service, safe_run, payload)
