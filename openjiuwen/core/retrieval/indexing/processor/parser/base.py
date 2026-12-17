@@ -24,7 +24,7 @@ class Parser(Processor):
 
         Args:
             doc: Document source (file path, URL, etc.)
-            doc_id: Document ID
+            doc_id: Document ID. An empty value uses the Document model's default ID.
             llm_client: Optional LLM client for captioning or other LLM-based processing
             **kwargs: Additional parameters
 
@@ -32,9 +32,11 @@ class Parser(Processor):
             Document list
         """
         content = await self._parse(doc, llm_client=llm_client)
-        if content:
-            return [Document(id_=doc_id, text=content, metadata={})]
-        return []
+        if not content:
+            return []
+        if doc_id:
+            return [Document(id_=doc_id, text=content)]
+        return [Document(text=content)]
 
     async def _parse(self, file_path: str, llm_client: Optional[Model] = None) -> Optional[str]:
         pass
