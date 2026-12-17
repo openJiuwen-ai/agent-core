@@ -189,6 +189,13 @@ class TodoWriteTool(Tool):
             if in_progress > 1:
                 raise ValueError("At most one todo can be in_progress")
             previous = existing.get(todo_id)
+            description = item.get("description", "")
+            if not isinstance(description, str):
+                raise ValueError(f"Todo {todo_id} needs a string description")
+            if not description.strip():
+                if previous is None:
+                    raise ValueError(f"New todo {todo_id} needs a nonempty description with task details")
+                item = {**item, "description": previous.description}
             data = previous.to_dict() if previous else {"activeForm": content}
             todos.append(TodoItem.model_validate({**data, **item}))
             seen.add(todo_id)
