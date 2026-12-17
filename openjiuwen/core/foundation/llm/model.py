@@ -99,6 +99,8 @@ class Model:
         self.model_config = model_config
         self.model_client_config = model_client_config
         self._client: Optional[BaseModelClient] = None
+        # Set once stream() has warned that the client gives no typed stream updates.
+        self._stream_events_warned = False
 
         if model_client_config is not None:
             self._client = create_model_client(client_config=model_client_config, model_config=self.model_config)
