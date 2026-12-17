@@ -2256,18 +2256,14 @@ class EditFileTool(Tool):
         # ---- Write back ----------------------------------------------------------
         write_kwargs = {
             "prepend_newline": False,
-            # This was part of the ordinary EditFileTool contract before
-            # PA-16.  Keep it for personal/DeepAgent callers; Persistent
-            # callers replace it with their per-call preflight condition.
-            "options": {"expected_content_sha256": hashlib.sha256(raw).hexdigest()},
         }
-        if self.enable_conditional_writes:
-            conditional_supported = getattr(self.operation.fs(), "supports_conditional_write", False) is True
-            if not conditional_supported:
-                return ToolOutput(
-                    success=False,
-                    error="Conditional writes are not supported by the configured filesystem backend.",
-                )
+        conditional_supported = getattr(self.operation.fs(), "supports_conditional_write", False) is True
+        if self.enable_conditional_writes and not conditional_supported:
+            return ToolOutput(
+                success=False,
+                error="Conditional writes are not supported by the configured filesystem backend.",
+            )
+        if conditional_supported:
             write_kwargs["options"] = {
                 "expected_content_sha256": persistent_expected_hash
                 if persistent_expected_hash is not None
