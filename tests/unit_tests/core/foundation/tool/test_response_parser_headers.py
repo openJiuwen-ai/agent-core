@@ -54,3 +54,13 @@ class TestResponseParserCaseInsensitiveHeaders:
         assert text_parser.can_parse("", _HTTP_OK, accept="text/plain") is True
         assert text_parser.can_parse("", _HTTP_OK, ACCEPT="text/html") is True
         assert text_parser.can_parse("", _HTTP_OK, Accept=None) is False
+
+
+    @staticmethod
+    @pytest.mark.parametrize("media_type,payload,expected", [
+        ("text/plain", "café", "café"),
+        ("application/json", '{"msg": "café"}', {"msg": "café"}),
+    ])
+    def test_unrecognized_charset_uses_utf8(media_type, payload, expected):
+        headers = {"content-type": f"{media_type}; charset=unknown-test-codec"}
+        assert ParserRegistry().parse(headers, payload.encode("utf-8"), _HTTP_OK) == expected
