@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.harness.personal_context.visual_assets import (
     read_visual_asset,
     text_without_images,
@@ -122,6 +123,7 @@ def _question(item: RawChangeItem, image: dict[str, object]) -> str:
 async def _read_image(
     item: RawChangeItem,
     image: dict[str, object],
+    raw: bytes,
     *,
     config: PersonalContextConfig,
     home: Path,
@@ -133,9 +135,6 @@ async def _read_image(
     from openjiuwen.core.foundation.tool.function.function import LocalFunction
     from openjiuwen.harness.tools.multimodal.vision import VisualQuestionAnsweringTool
 
-    raw = await run_visual_io(
-        read_visual_asset, image, home=home, service_id=service_id, run_id=run_id,
-    )
     image_data_url = f"data:{image['mime_type']};base64,{base64.b64encode(raw).decode('ascii')}"
     image_content = {"type": "image_url", "image_url": {"url": image_data_url}}
     prompt = _question(item, image)
@@ -242,6 +241,10 @@ async def resolve_visual_config(
     return config.model_copy(update={"native_image_support": supported is True})
 
 
+def _is_local_text_document(item: RawChangeItem) -> bool:
+    return bool(item.metadata.get("root_dir")) and Path(item.original_ref).suffix.lower() in {".md", ".html", ".htm"}
+
+
 async def prepare_visual_batch(
     batch: FetchBatch,
     *,
@@ -250,6 +253,7 @@ async def prepare_visual_batch(
     service_id: str,
     run_id: str,
     model_factory: Callable[..., Any] | None = None,
+    resolve_config: Callable[[], Awaitable[PersonalContextConfig]] | None = None,
 ) -> tuple[FetchBatch, dict[str, object]]:
     """Finalize image outcomes before registering any source or consuming its cursor."""
 
@@ -263,7 +267,7 @@ async def prepare_visual_batch(
     }
     if not any(item.images for item in batch.items):
         return batch, stats
-    config = await resolve_visual_config(config, model_factory=model_factory)
+    resolved = False
     items = []
     success = []
     skipped = list(batch.skipped_offsets)
@@ -279,18 +283,43 @@ async def prepare_visual_batch(
         facts = []
         item_failed = False
         for image in item.images:
-            stats["images_total"] += 1
-            if not enabled:
-                stats["images_skipped"] += 1
+            if not enabled or image.get("error") or not image.get("path"):
                 continue
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
             try:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise TimeoutError("visual batch budget exhausted")
+                async with asyncio.timeout(min(remaining, _IMAGE_SECONDS)):
+                    raw = await run_visual_io(
+                        read_visual_asset, image, home=home, service_id=service_id, run_id=run_id,
+                    )
+            except (OSError, ValueError) as exc:
+                # Validation, missing files, and timeouts have not entered visual processing.
+                logger.debug("PersonalContext image input unavailable (%s)", type(exc).__name__)
+                continue
+            except Exception as exc:
+                # Optional image input must not interrupt collection of usable text.
+                logger.warning("PersonalContext image input read failed before visual processing (%s)",
+                               type(exc).__name__)
+                continue
+            if not resolved:
+                if resolve_config is None:
+                    config = await resolve_visual_config(config, model_factory=model_factory)
+                else:
+                    config = await resolve_config()
+                resolved = True
+                enabled = vision_enabled(config)
+                if not enabled:
+                    break
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            stats["images_total"] += 1
+            try:
                 async with asyncio.timeout(min(remaining, _IMAGE_SECONDS)):
                     with model_usage_phase("vision"):
                         answer = await _read_image(
-                            item, image, config=config, home=home, service_id=service_id,
+                            item, image, raw, config=config, home=home, service_id=service_id,
                             run_id=run_id, usage=stats["usage"], model_factory=model_factory,
                         )
                 label = f"图中信息 {image['id']}"
@@ -312,7 +341,8 @@ async def prepare_visual_batch(
                 stats.setdefault("_text_image_failed_ids", []).append(item.logical_id)
             items.append(item.model_copy(update={"visual_text": content, "images": ()}))
             success.append(offset)
-        elif not enabled:
+        elif not enabled or (not item_failed and _is_local_text_document(item)):
+            # A local document containing only unavailable references has no collectible content.
             skipped.append(offset)
         else:
             failures.append({

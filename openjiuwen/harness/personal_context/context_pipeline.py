@@ -8544,13 +8544,14 @@ class ContextPipelineService:
         config: PersonalContextConfig,
         service_id: str,
         run_id: str,
+        resolve_config: Callable[[], Awaitable[PersonalContextConfig]] | None = None,
     ) -> tuple[FetchBatch, dict[str, object]]:
         """Prepare run-owned visual inputs outside the shared publication queue."""
         from openjiuwen.harness.personal_context.visual_input import prepare_visual_batch
 
         return await prepare_visual_batch(
             batch, config=config, home=self._home, service_id=service_id, run_id=run_id,
-            model_factory=self._model_factory,
+            model_factory=self._model_factory, resolve_config=resolve_config,
         )
 
     async def _consume(self) -> None:

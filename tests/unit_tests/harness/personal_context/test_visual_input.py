@@ -2,10 +2,13 @@
 
 import asyncio
 import json
+from pathlib import Path
+
 import httpx
 import pytest
 from PIL import Image
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 from openjiuwen.harness.personal_context.config import PersonalContextConfig
 from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
@@ -132,8 +135,7 @@ def test_no_vision_keeps_text_and_skips_image_only(tmp_path, monkeypatch, profil
     assert result.skipped_offsets == (1,)
     assert result.items[0].visual_text == mixed.text_content
     assert result.items[0].content == mixed.content
-    assert stats["images_skipped"] == 2
-    assert stats["images_failed"] == 0
+    assert stats["images_total"] == stats["images_skipped"] == stats["images_failed"] == 0
 
 
 @pytest.mark.parametrize("supported", [True, False, None])
@@ -154,7 +156,15 @@ def test_unknown_native_capability_reuses_probe_only_for_image_input(tmp_path, m
     monkeypatch.setattr(visual, "_model", lambda *_a, **_k: model)
     monkeypatch.setattr(visual, "_read_image", read)
     config = _config(native=None)
-    _prepare(tmp_path, [_item(tmp_path, image=False)], config)
+    stale = _item(tmp_path, logical_id="stale")
+    Path(stale.images[0]["path"]).unlink()
+    unavailable = stale.model_copy(update={
+        "images": (*stale.images, {"id": "outside", "path": "", "mime_type": "image/png",
+                                   "error": "image_unavailable"}),
+    })
+    batch, stats = _prepare(tmp_path, [_item(tmp_path, image=False), unavailable], config)
+    assert batch.items[1].visual_text == stale.text_content
+    assert stats["images_total"] == 0
     assert not probes
     batch, stats = _prepare(tmp_path, [_item(tmp_path, text="")], config)
     assert probes == [model]
@@ -173,12 +183,17 @@ def test_failures_preserve_text_but_do_not_succeed_image_only(tmp_path, monkeypa
         raise failure("network failure with private detail")
 
     monkeypatch.setattr(visual, "_read_image", fail)
-    result, stats = _prepare(tmp_path, [_item(tmp_path), _item(tmp_path, logical_id="pure", text="")], _config())
+    mixed = _item(tmp_path)
+    mixed = mixed.model_copy(update={
+        "images": (*mixed.images, {"id": "outside", "path": "", "mime_type": "image/png",
+                                   "error": "image_unavailable"}),
+    })
+    result, stats = _prepare(tmp_path, [mixed, _item(tmp_path, logical_id="pure", text="")], _config())
     assert result.success_offsets == (0,)
     assert result.items[0].visual_text == "本文说明了测试系统。"
     assert result.failures[0]["offset"] == 1
     assert "private detail" not in str(result)
-    assert stats["images_failed"] == 2
+    assert stats["images_total"] == stats["images_failed"] == 2
     assert stats["text_succeeded_image_failed_items"] == 0
     assert stats["_text_image_failed_ids"] == [result.items[0].logical_id]
 
@@ -226,6 +241,22 @@ def test_cancel_propagates_without_partial_batch(tmp_path, monkeypatch):
     monkeypatch.setattr(visual, "_read_image", cancelled)
     with pytest.raises(asyncio.CancelledError):
         _prepare(tmp_path, [_item(tmp_path)], _config())
+
+
+def test_unexpected_image_input_error_keeps_text_and_logs_only_error_kind(tmp_path, monkeypatch):
+    async def fail(*_args, **_kwargs):
+        raise RuntimeError("private path or provider detail")
+
+    warnings = []
+    monkeypatch.setattr(visual, "run_visual_io", fail)
+    monkeypatch.setattr(logger, "warning", lambda message, *args: warnings.append(message % args))
+    monkeypatch.setattr(visual, "_model", lambda *_a, **_k: pytest.fail("model must not be created"))
+    item = _item(tmp_path)
+    result, stats = _prepare(tmp_path, [item], _config())
+
+    assert result.success_offsets == (0,) and result.items[0].visual_text == item.text_content
+    assert not result.failures and stats["images_total"] == stats["images_failed"] == 0
+    assert warnings == ["PersonalContext image input read failed before visual processing (RuntimeError)"]
 
 
 def test_plain_text_batch_does_not_touch_models_or_assets(tmp_path, monkeypatch):
