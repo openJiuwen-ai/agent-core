@@ -800,7 +800,7 @@ class PersistenceCheckpointer(Checkpointer):
         await self._step_storage.end(session, interrupted=True)
 
     async def post_agent_execute(self, session: BaseSession):
-        """Save agent state after execution completes."""
+        """Save completed state, or append state-only changes during active steps."""
         agent_id = safe_agent_id(session)
         session_logger.info(
             "Agent checkpoint save on completion",
@@ -819,11 +819,12 @@ class PersistenceCheckpointer(Checkpointer):
             status = self._step_storage.status(session)
             if status in ("active", "resume_pending"):
                 session_logger.debug(
-                    "Agent steps still in progress, skipping commit",
+                    "Persisting state while preserving the active agent step",
                     event_type=LogEventType.CHECKPOINT_SAVE,
                     **log_base,
                     metadata={"reason": "step_active", "storage_type": "persistence"},
                 )
+                await self._step_storage.flush_state(session)
                 return
             if status in ("interrupted", "idle"):
                 if status == "interrupted":

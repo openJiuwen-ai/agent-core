@@ -276,6 +276,8 @@ An `OpenAIModelClient` with `api_mode="responses"` is deprecated: it hands its c
 
 A stream that breaks before its closing event (cut off, dropped or garbled) fails with a `MODEL_CALL_FAILED` error caused by `ResponsesStreamInterruptedError`.
 
+Each reply keeps the model's output items in `metadata["responses_items"]` (on the message from `invoke`, and on the closing chunk of `stream`). Chat Completions requests and model logs leave the value out.
+
 **Parameters**:
 
 * **model_config** (ModelRequestConfig): Model request parameters.

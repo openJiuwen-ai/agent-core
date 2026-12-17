@@ -15,11 +15,13 @@ generated: true
 | 模块 |
 |---|
 | [agent-teams](#module-agent-teams) |
+| [agent-evolving](#module-agent-evolving) |
 | [agent_teams](#module-agent_teams) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
 | [agent_teams/tools](#module-agent_teams-tools) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
+| [context-engine](#module-context-engine) |
 | [core](#module-core) |
 | [core.extension](#module-core-extension) |
 | [core/common/security](#module-core-common-security) |
@@ -59,6 +61,7 @@ generated: true
 | [harness/tools/worktree](#module-harness-tools-worktree) |
 | [harness_providers](#module-harness_providers) |
 | [observability](#module-observability) |
+| [session](#module-session) |
 | [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
 | [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
@@ -71,6 +74,13 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
+<a id="module-agent-evolving"></a>
+
+## agent-evolving
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_2050_ppo-cancellation-ownership](agent-evolving/B_20261215_2050_ppo-cancellation-ownership.md) | B | PPO 取消与产物及样本归属一致性 | alan_cheng | 无独立 D：修正既有取消和固定样本批次的实现，保留 Run 枚举与序列化格式。 |
 
 <a id="module-agent_teams"></a>
 
@@ -146,6 +156,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261102_1120_avatar-child-session-trace-root](agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
 
+<a id="module-context-engine"></a>
+
+## context-engine
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_2030_interrupted-round-offload](context-engine/B_20261215_2030_interrupted-round-offload.md) | B | 中断历史缺少最终回复时的旧轮卸载 | alan_cheng | 无独立 D：修复 keep_last_round 既有约束，无新增公开契约。 |
+
 <a id="module-core"></a>
 
 ## core
@@ -204,6 +222,7 @@ generated: true
 | [B_20261203_1653_empty-text-provider-boundary](core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
 | [B_20261204_1124_affinity-stream-usage](core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
 | [B_20261210_1741_shared-client-loop-ownership](core_runtime/B_20261210_1741_shared-client-loop-ownership.md) | B | 多个事件循环共用 LLM 连接配置时的连接池回收 | wangjianyu | 无独立 D：修复 OpenAI 和 Anthropic 共享异步客户端的生命周期。 |
+| [B_20261216_1309_responses-session-header](core_runtime/B_20261216_1309_responses-session-header.md) | B | Agent runs in Responses mode never sent the session id | AlbertYulius | 无独立 D：No design covers this fix. The bug was found while working on the Responses API (issue #2898), and this fix is separate from that work. |
 
 <a id="module-core-foundation-llm-model_clients"></a>
 
@@ -300,6 +319,7 @@ generated: true
 | [B_20261203_1653_empty-text-provider-boundary](core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
 | [B_20261204_1124_affinity-stream-usage](core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
 | [B_20261210_0038_agent-stream-mode-selection](harness/B_20261210_0038_agent-stream-mode-selection.md) | B | Agent stream subscriptions returned unselected writer channels | wangjianyu | 无独立 D：Restores the existing native stream subscription contract. |
+| [B_20261216_1309_responses-session-header](core_runtime/B_20261216_1309_responses-session-header.md) | B | Agent runs in Responses mode never sent the session id | AlbertYulius | 无独立 D：No design covers this fix. The bug was found while working on the Responses API (issue #2898), and this fix is separate from that work. |
 
 <a id="module-core-sys_operation"></a>
 
@@ -409,6 +429,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_0012_windows-test-env-platform-gating](core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
+| [B_20261216_1530_registry-regex-backtracking](harness/B_20261216_1530_registry-regex-backtracking.md) | B | shell_registry_delete 正则嵌套量词导致指数回溯，阻塞权限判定 | liangfuqi | 无独立 D：只修正内置命令行规则的写法，不改权限三态、规则集合、严重度或判定优先级，无独立设计。 |
 
 <a id="module-harness-subagents"></a>
 
@@ -491,6 +512,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261212_1248_optional-otlp-exporter](observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
+
+<a id="module-session"></a>
+
+## session
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_2040_active-step-state-commit](session/B_20261215_2040_active-step-state-commit.md) | B | 活跃步骤期间目标用量的持久化 | alan_cheng | 无独立 D：恢复 Session.commit 的既有状态持久化承诺，复用现有 step 格式，无新增公开 API。 |
 
 <a id="module-symphony"></a>
 

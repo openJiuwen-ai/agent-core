@@ -102,6 +102,16 @@ def provider_identity(client_config: ModelClientConfig) -> str:
     return str(_value(provider) or "").strip()
 
 
+def provider_key(client_config: ModelClientConfig) -> str:
+    """Short, lowercase provider name of a model config, as the per-provider rules use it.
+
+    The endpoint profile when it names a provider (``deepseek``, ``openrouter``, ...); else the
+    provider whose host ``api_base`` points at; else the profile or the provider name. For
+    example ``"openai"`` for ``client_provider="OpenAI"`` on ``api.openai.com``.
+    """
+    return _provider_key(client_config)
+
+
 def _provider_key(client_config: ModelClientConfig) -> str:
     return _provider_key_from_values(
         provider=provider_identity(client_config),
@@ -112,11 +122,11 @@ def _provider_key(client_config: ModelClientConfig) -> str:
 
 def _provider_key_from_values(*, provider: Any, endpoint_profile: Any, api_base: Any) -> str:
     profile = str(endpoint_profile or "").strip().lower().replace("_", "-")
-    provider_key = str(_value(provider) or "").strip().lower().replace("_", "-")
+    provider_name = str(_value(provider) or "").strip().lower().replace("_", "-")
     if profile not in _GENERIC_ENDPOINT_PROFILES:
         return profile
     inferred = _provider_from_api_base(api_base)
-    return inferred or profile or provider_key
+    return inferred or profile or provider_name
 
 
 def _provider_from_api_base(api_base: Any) -> str:
@@ -166,12 +176,12 @@ def get_reasoning_capability(
         protocol_key = LLMApiMode.AnthropicMessages.value
     elif protocol_key in {"openai", "chat", "chat-completions"}:
         protocol_key = LLMApiMode.ChatCompletions.value
-    provider_key = _provider_key_from_values(
+    resolved_provider = _provider_key_from_values(
         provider=provider,
         endpoint_profile=endpoint_profile,
         api_base=api_base,
     )
-    profile = find_reasoning_profile(provider_key, model)
+    profile = find_reasoning_profile(resolved_provider, model)
     if profile is not None:
         return profile_reasoning_capability(profile, protocol_key)
     return standard_reasoning_capability(protocol_key)
@@ -191,7 +201,7 @@ def get_provider_reasoning_rules(
     ``get_reasoning_capability_catalog()``.
     """
 
-    provider_key = _provider_key_from_values(
+    resolved_provider = _provider_key_from_values(
         provider=provider,
         endpoint_profile=endpoint_profile,
         api_base=api_base,
@@ -211,7 +221,7 @@ def get_provider_reasoning_rules(
             },
         }
         for profile in REASONING_PROFILES
-        if profile.provider == provider_key
+        if profile.provider == resolved_provider
     ]
 
 

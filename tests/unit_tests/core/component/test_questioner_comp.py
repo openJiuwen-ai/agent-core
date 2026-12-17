@@ -1,3 +1,5 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import asyncio
 import os
 import time
@@ -1130,3 +1132,31 @@ class TestQuestionerStream:
         assert "name" in second_result, f"name should be in second result, got keys: {second_result.keys()}"
         assert first_result['name'] == "Bob", f"first name should be 'Bob', got '{first_result['name']}'"
         assert second_result['name'] == "Alice", f"second name should be 'Alice', got '{second_result['name']}'"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["None", " null ", 0, 0.0, False])
+async def test_explicit_defaults_survive_initial_and_repeated_extraction(value: object) -> None:
+    """Explicit defaults survive model absence markers and state serialization."""
+    from unittest.mock import AsyncMock
+    from openjiuwen.core.workflow.components.llm.questioner_comp import (
+        OutputCache,
+        QuestionerDirectReplyHandler,
+        QuestionerState,
+    )
+
+    config = QuestionerConfig(field_names=[FieldInfo(
+        field_name="value", description="Value", required=True, default_value=value,
+    )])
+    handler = QuestionerDirectReplyHandler().config(config).state(QuestionerState())
+    handler._build_llm_inputs = lambda chat_history: []
+    handler._invoke_llm_for_extraction = AsyncMock(return_value={"value": "null", "unknown": "invented"})
+    output = OutputCache()
+    assert not await handler._initial_extract_from_chat_history([], output)
+    assert output.key_fields == {"value": value}
+    restored = QuestionerState.model_validate(handler.get_state().serialize())
+    assert restored.extracted_key_fields == {"value": value}
+    handler.state(restored)
+    repeated = OutputCache()
+    assert not await handler._repeat_extract_from_chat_history([], repeated)
+    assert repeated.key_fields == {"value": value}

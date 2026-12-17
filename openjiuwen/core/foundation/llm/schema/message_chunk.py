@@ -129,6 +129,15 @@ def merge_pydantic_models(left: Any, right: Any) -> Any:
         return right
 
 
+def merge_reply_metadata(left: dict, right: dict) -> dict:
+    """Merge the ``metadata`` of two chunks of one reply, key by key; ``right`` wins for a shared key.
+
+    A reply's metadata may come from more than one writer (the Responses item collector,
+    a provider's own keys), so neither side's keys are dropped. Values are not merged.
+    """
+    return {**(left or {}), **(right or {})}
+
+
 class BaseMessageChunk(BaseMessage):
     model_config = ConfigDict(arbitrary_types_allowed=True, json_encoders={type(None): lambda _: None})
 
@@ -232,7 +241,7 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
         return AssistantMessageChunk(
             role=self.role,
             content=combined_content,
-            metadata=other.metadata or self.metadata,
+            metadata=merge_reply_metadata(self.metadata, other.metadata),
             tool_calls=merged_tool_calls if merged_tool_calls else None,
             usage_metadata=other.usage_metadata or self.usage_metadata,
             finish_reason=merged_finish_reason,

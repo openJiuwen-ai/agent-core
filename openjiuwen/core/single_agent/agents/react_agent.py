@@ -66,6 +66,7 @@ from openjiuwen.core.foundation.llm import (
     UsageMetadata,
     UserMessage,
 )
+from openjiuwen.core.foundation.llm.model_clients import uses_responses_api
 from openjiuwen.core.foundation.llm.schema.config import (
     ModelClientConfig,
     ModelRequestConfig,
@@ -78,6 +79,7 @@ from openjiuwen.core.foundation.tool.base import tool_result_image_items
 from openjiuwen.core.kv_cache.kv_cache_config import KVCacheAffinityConfig
 from openjiuwen.core.kv_cache.kv_cache_metadata import (
     KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV,
+    resolve_session_lineage,
 )
 from openjiuwen.core.session import with_session
 from openjiuwen.core.session.agent import Session, create_agent_session
@@ -190,6 +192,32 @@ _IMAGE_INPUT_UNSUPPORTED_ERROR_PATTERNS = (
     "unsupported image",
     "vision is not supported",
 )
+
+
+_SESSION_HEADER_MAX_LENGTH = 256
+
+
+def _responses_session_kwargs(llm: Any, session: Any, context_session_id: Any) -> dict[str, str]:
+    """``session_id`` for a model call in Responses mode, so the provider can reuse its prompt cache.
+
+    The id is the session's cache identity: the session's own id, or a team member's own id
+    (all members of a team share one session). Without a session it is the context's session id.
+    The client sends it as the ``session_id`` header only to OpenAI's own hosts and the ChatGPT
+    login. Chat clients get nothing, because there a ``session_id`` turns on KV-cache affinity
+    hints. The id is stripped, and a blank id is left out. An id that can't go out as it is
+    (non-ASCII or control characters, or more than 256 characters) goes as a short hash of it,
+    so the same id always gives the same header.
+    """
+    config = getattr(llm, "model_client_config", None)
+    if not isinstance(config, ModelClientConfig) or not uses_responses_api(config):
+        return {}
+    session_id = resolve_session_lineage(session)[0] or context_session_id
+    if not isinstance(session_id, str) or not session_id.strip():
+        return {}
+    session_id = session_id.strip()
+    if not (session_id.isascii() and session_id.isprintable() and len(session_id) <= _SESSION_HEADER_MAX_LENGTH):
+        session_id = "sha256-" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+    return {"session_id": session_id}
 
 
 def _summarize_tool_call(tc: Any) -> str:
@@ -2206,6 +2234,7 @@ class ReActAgent(BaseAgent):
             parent_session_id=parent_session_id,
             turn_num=turn_num,
         )
+        extra_kwargs.update(_responses_session_kwargs(llm, session, ctx.context.session_id()))
 
         if self._config.llm_return_token_ids:
             extra_kwargs["return_token_ids"] = True
@@ -2344,6 +2373,10 @@ class ReActAgent(BaseAgent):
                 prompt_token_ids=accumulated_chunk.prompt_token_ids,
                 completion_token_ids=accumulated_chunk.completion_token_ids,
                 logprobs=accumulated_chunk.logprobs,
+                response_id=accumulated_chunk.response_id,
+                response_model=accumulated_chunk.response_model,
+                provider_metadata=accumulated_chunk.provider_metadata,
+                provider_content=accumulated_chunk.provider_content,
             )
         ctx.inputs.response = ai_message
         await self._report_model_response(ctx, context_window, ai_message)
@@ -3347,6 +3380,7 @@ class ReActAgent(BaseAgent):
         )
         ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
         abort_persisted = False
+        invocation_accepted = False
         steps_started = False
         steps_closed = False
         agent_interrupted = False
@@ -3405,6 +3439,7 @@ class ReActAgent(BaseAgent):
                 resume_continuation = bool(ctx.extra.get("_resume_continuation"))
                 if not user_input and not resume_continuation:
                     raise ValueError("Input must contain 'query'")
+                invocation_accepted = True
 
                 # Invoke preparation runs between BEFORE_INVOKE and the first
                 # ReAct iteration with no events of its own; stage timings turn
@@ -3601,6 +3636,10 @@ class ReActAgent(BaseAgent):
                                 reasoning_content=ai_message.reasoning_content,
                                 usage_metadata=ai_message.usage_metadata,
                                 finish_reason=ai_message.finish_reason,
+                                response_id=ai_message.response_id,
+                                response_model=ai_message.response_model,
+                                provider_metadata=ai_message.provider_metadata,
+                                provider_content=ai_message.provider_content,
                             )
                         )
 
@@ -3740,7 +3779,7 @@ class ReActAgent(BaseAgent):
         except asyncio.CancelledError:
             # 外部取消（非工具级 CancelledError）。工具级 CancelledError
             # 在 AbilityManager.execute 中会被转成 ToolMessage，不会传播到这里。
-            if stream_lifecycle_owner:
+            if stream_lifecycle_owner or not invocation_accepted:
                 raise
             abort_result = await self._handle_context_abort(
                 session,
@@ -3757,7 +3796,7 @@ class ReActAgent(BaseAgent):
             # already been appended to the in-memory context. Preserve the same
             # safe prefix used for cancellation instead of falling back to the
             # last persisted snapshot on the next invocation.
-            if stream_lifecycle_owner:
+            if stream_lifecycle_owner or not invocation_accepted:
                 raise
             abort_result = await self._handle_context_abort(
                 session,
@@ -3786,10 +3825,10 @@ class ReActAgent(BaseAgent):
                 )
             try:
                 if need_cleanup and not stream_lifecycle_owner:
-                    if not abort_persisted:
+                    if invocation_accepted and not abort_persisted:
                         await self.context_engine.save_contexts(session)
                     await session.close_stream()
-                    if not abort_persisted:
+                    if invocation_accepted and not abort_persisted:
                         await session.commit()
             finally:
                 # The invoke scope (reset, classification, exception

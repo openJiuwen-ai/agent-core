@@ -13,7 +13,7 @@ import pytest
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import LogEventType
-from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig, UserMessage
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
     DEFAULT_OPENAI_ACCOUNT_BASE_URL,
     OpenAIAccountModelClient,
@@ -307,6 +307,39 @@ async def test_responses_invoke_error_does_not_log_success(monkeypatch):
 
     assert _info_calls(logger, "Responses API response received.") == []
     logger.error.assert_called_once()
+
+
+_SEALED_STREAM = (
+    "event: response.output_text.delta\n"
+    'data: {"delta":"Kyoto"}\n\n'
+    "event: response.completed\n"
+    'data: {"response":{"id":"resp-2","status":"completed","output":['
+    '{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"gAAAA-sealed"},'
+    '{"type":"message","id":"msg_2","role":"assistant","status":"completed",'
+    '"content":[{"type":"output_text","text":"Kyoto","annotations":[]}]}]}}\n\n'
+)
+
+
+# The logs leave out saved reply items: sealed reasoning stays in the session, out of log files.
+@pytest.mark.asyncio
+async def test_responses_logs_leave_out_saved_reply_items(monkeypatch):
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return _sse(_SEALED_STREAM) if len(bodies) == 1 else httpx.Response(429, json=_OPENROUTER_429)
+
+    bodies = _use_mock_transport(monkeypatch, handler)
+    model = _model()
+    with patch("openjiuwen.core.foundation.llm.model_clients.responses_model_client.llm_logger") as logger:
+        reply = await model.invoke("Name a city.")
+        with pytest.raises(BaseError):
+            await model.invoke([UserMessage(content="Name a city."), reply, UserMessage(content="Another one.")])
+
+    success = _info_calls(logger, "Responses API response received.")
+    error = [call.kwargs for call in logger.error.call_args_list]
+    assert len(success) == len(error) == 1
+    for logged in (str(success[0]), str(error[0])):
+        assert "Kyoto" in logged
+        assert "responses_items" not in logged and "gAAAA" not in logged
+    assert reply.metadata["responses_items"]["items"][0]["encrypted_content"] == "gAAAA-sealed"
 
 
 @pytest.mark.asyncio
