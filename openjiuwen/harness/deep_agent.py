@@ -33,6 +33,7 @@ from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.context_engine import ContextEngine
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
@@ -2792,10 +2793,19 @@ class DeepAgent(BaseAgent):
         self._invoke_active = True
         try:
             result: Dict[str, Any]
+            emit_timing(
+                "deepagent_invoke_start", ctx=ctx,
+                agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id, parent_session_id=invoke_inputs.parent_session_id,
+            )
             async with ctx.lifecycle(
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                emit_timing(
+                    "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
                 if (
                     self._deep_config is not None
                     and self._deep_config.enable_task_loop
@@ -2805,6 +2815,14 @@ class DeepAgent(BaseAgent):
                 else:
                     result = await self._run_single_round_invoke(ctx, session)
                 invoke_inputs.result = result
+                emit_timing(
+                    "deepagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
+            emit_timing(
+                "deepagent_invoke_end", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id,
+            )
 
             if session is not None:
                 self.save_state(session)
@@ -2836,10 +2854,19 @@ class DeepAgent(BaseAgent):
         try:
             stream_result: Optional[Dict[str, Any]] = None
             stream_output_parts: List[str] = []
+            emit_timing(
+                "deepagent_invoke_start", ctx=ctx,
+                agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id, parent_session_id=invoke_inputs.parent_session_id,
+            )
             async with ctx.lifecycle(
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                emit_timing(
+                    "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
                 if (
                     self._deep_config is not None
                     and self._deep_config.enable_task_loop
@@ -2878,6 +2905,14 @@ class DeepAgent(BaseAgent):
                         }
                 if stream_result is not None:
                     invoke_inputs.result = stream_result
+                emit_timing(
+                    "deepagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
+            emit_timing(
+                "deepagent_invoke_end", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id,
+            )
 
             if session is not None:
                 self.save_state(session)
@@ -3078,10 +3113,19 @@ class DeepAgent(BaseAgent):
             ctx = AgentCallbackContext(
                 agent=self, inputs=invoke_inputs, session=session
             )
+            emit_timing(
+                "deepagent_invoke_start", ctx=ctx,
+                agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id, parent_session_id=invoke_inputs.parent_session_id,
+            )
             async with ctx.lifecycle(
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                emit_timing(
+                    "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
                 if is_resume_input:
                     result = await self._run_single_round_invoke(
                         ctx,
@@ -3116,6 +3160,14 @@ class DeepAgent(BaseAgent):
                         controller=controller,
                     )
                 )
+                emit_timing(
+                    "deepagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
+            emit_timing(
+                "deepagent_invoke_end", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id,
+            )
 
             self.save_state(session)
             self.clear_state(session)

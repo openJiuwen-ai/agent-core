@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from openjiuwen.core.common.constants.constant import RESUME_SIGNAL
 from openjiuwen.core.common.exception.errors import BaseError, Termination
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.runner.callback.errors import AbortError
 from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.single_agent.schema.steering import SteeringInput
@@ -1287,7 +1288,12 @@ class ReActAgent(BaseAgent):
             react_iteration=int(ctx.extra.get("_react_iteration", 0) or 0),
         )
 
+        emit_timing("model_round_start", ctx=ctx, agent_id=self.card.id)
         ai_message = await self._railed_model_call(ctx)
+        emit_timing(
+            "model_round_end", ctx=ctx, agent_id=self.card.id,
+            context_usage_request_id=ctx.context_usage_request_id,
+        )
 
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
@@ -1827,6 +1833,10 @@ class ReActAgent(BaseAgent):
         falls back to llm.invoke() otherwise.
         """
         self._begin_context_usage_request(ctx)
+        emit_timing(
+            "before_model_call_done", ctx=ctx, agent_id=self.card.id,
+            retry_attempt=ctx.retry_attempt, context_usage_request_id=ctx.context_usage_request_id,
+        )
         # --- Finalize system message and context window (post-rails) ---
         final_system = [SystemMessage(content=self.prompt_builder.build())]
         llm = self._get_llm()
@@ -2049,6 +2059,11 @@ class ReActAgent(BaseAgent):
             if call_first_token_time is not None and call_last_token_time is not None and output_tokens > 1:
                 perf_metrics["tpot_ms"] = round(
                     (call_last_token_time - call_first_token_time) / (output_tokens - 1) * 1000, 2
+                )
+                emit_timing(
+                    "llm_tpot", ctx=ctx, agent_id=self.card.id,
+                    context_usage_request_id=ctx.context_usage_request_id, tpot_ms=perf_metrics["tpot_ms"],
+                    output_tokens=output_tokens,
                 )
 
             await session.write_stream(OutputSchema(
@@ -3214,7 +3229,15 @@ class ReActAgent(BaseAgent):
         agent_interrupted = False
         steps_started = False
         try:
+            emit_timing(
+                "reactagent_invoke_start", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id, parent_session_id=invoke_inputs.parent_session_id,
+            )
             async with ctx.lifecycle(AgentCallbackEvent.BEFORE_INVOKE, AgentCallbackEvent.AFTER_INVOKE):
+                emit_timing(
+                    "reactagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
                 user_input = ctx.inputs.query
                 # A continuation round carries no new query: it picks the
                 # preserved context of a paused round back up in place.
@@ -3818,8 +3841,16 @@ class ReActAgent(BaseAgent):
                             if self._config.on_max_iterations == "return_observations":
                                 result["observations"] = self._iteration_observations_from_context(context)
                             invoke_inputs.result = result
+                emit_timing(
+                    "reactagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
 
             # after_invoke rails have fired; return result (possibly adapted by rails via ctx.extra)
+            emit_timing(
+                "reactagent_invoke_end", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id,
+            )
             return ctx.extra.get("invoke_result", invoke_inputs.result)
         except asyncio.CancelledError:
             if kwargs.get("_stream_lifecycle_owner"):
