@@ -18,6 +18,7 @@ legacy_module_refs:
 related:
 - D-20261106-1713-persistent-agent-execution-and-confirmation
 - D-20261106-1713-persistent-agent-workspace-and-tool-effects
+- jiuwenswarm/D-20261106-1713-jiuwenmate-im-ingress-and-result-delivery
 - D-20261106-1641-persistent-agent-execution-and-context
 plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
 files: []
@@ -30,9 +31,6 @@ lifecycle_history:
   basis: 此日记录文档资产的归档管理操作；原始归档日期未载。
 source_path_date: '2026-10-14'
 source_path_date_note: 原设计输入摘自 F_18_output-handoff，来源记录日期一致。
-related_pending:
-- jiuwenswarm/D-20261106-1713-jiuwenmate-im-ingress-and-result-delivery
-related_note: 这些专题原稿的身份已核实，待配套专题落地后补正式 related；本次仅保留可独立核验的当前关联。
 history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作为当时记录。原稿缺少 reviewers、approved-date、archived-date，正式历史审批及验收仍待凭据核实。
 source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-output-and-file-handoff
 ---
@@ -139,7 +137,7 @@ Registration、output_id、target_ref、share_mode、文件摘要与原 event_id
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
-协作与契约阅读入口：[Persistent Agent 执行入口与原生确认恢复](../D_20261106_1713_persistent-agent-execution-and-confirmation/design.md)、[Persistent Agent 工作空间访问与工具副作用](../D_20261106_1713_persistent-agent-workspace-and-tool-effects/design.md)、JiuwenMate IM 接入与候选结果投递（原入口待配套交付）。跨仓契约在其归属仓维护，不把对端内部机制复制成另一份相同方案。
+协作与契约阅读入口：[Persistent Agent 执行入口与原生确认恢复](../D_20261106_1713_persistent-agent-execution-and-confirmation/design.md)、[Persistent Agent 工作空间访问与工具副作用](../D_20261106_1713_persistent-agent-workspace-and-tool-effects/design.md)、[JiuwenMate IM 接入与候选结果投递](../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-im-ingress-delivery/design.md)。跨仓契约在其归属仓维护，不把对端内部机制复制成另一份相同方案。
 
 ### 6.2 文档与交付同步
 
@@ -199,11 +197,6 @@ F_18 中暂缓的极端确认事件容量遗留仍保留；本次只按用户指
 
 
 ## 补整理时的来源核对
-
-下列原入口涉及后续类型或配套专题，当前保留原定位及边界，交付后补可用链接。
-
-- `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-im-ingress-delivery/design.md`
-
 
 ### 原始 F 资料的固定版本
 

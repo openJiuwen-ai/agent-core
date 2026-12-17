@@ -20,6 +20,8 @@ files: []
 related:
 - D-20261106-1713-persistent-agent-construction-and-isolation
 - D-20261106-1713-persistent-agent-execution-and-confirmation
+- jiuwenswarm/D-20261106-1713-jiuwenmate-request-dispatch-and-control
+- jiuwenswarm/D-20261106-1713-jiuwenmate-workspace-resources-and-knowledge
 archived-date: null
 legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
 path_topic: persistent-agent-execution-context
@@ -38,10 +40,6 @@ related_history:
   basis: 宿主契约合并到请求执行运行时，当前关联改指承接 D，原 related 列表完整保留。
 source_path_date: null
 source_path_date_note: 原设计输入 F_06_window-assembly、F_11_window-management、F_12_session-history-search、F_17_session-state-record 未提供唯一原日期。
-related_pending:
-- jiuwenswarm/D-20261106-1713-jiuwenmate-request-dispatch-and-control
-- jiuwenswarm/D-20261106-1713-jiuwenmate-workspace-resources-and-knowledge
-related_note: 这些专题原稿的身份已核实，待配套专题落地后补正式 related；本次仅保留可独立核验的当前关联。
 history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作为当时记录。原稿缺少 reviewers、approved-date、archived-date，正式历史审批及验收仍待凭据核实。
 source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1641-persistent-agent-execution-and-context
 ---
@@ -166,7 +164,7 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
-协作与契约阅读入口：[Persistent Agent 构造、协议与调用隔离](../D_20261106_1713_persistent-agent-construction-and-isolation/design.md)、[Persistent Agent 执行入口与原生确认恢复](../D_20261106_1713_persistent-agent-execution-and-confirmation/design.md)、JiuwenMate Core 宿主契约适配（原入口待配套交付）、JiuwenMate 工作空间、资源与知识装配（原入口待配套交付）。跨仓契约在其归属仓维护，不把对端内部机制复制成另一份相同方案。
+协作与契约阅读入口：[Persistent Agent 构造、协议与调用隔离](../D_20261106_1713_persistent-agent-construction-and-isolation/design.md)、[Persistent Agent 执行入口与原生确认恢复](../D_20261106_1713_persistent-agent-execution-and-confirmation/design.md)、[JiuwenMate Core 宿主契约适配](../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1641_jiuwenmate-persistent-agent-host/design.md)（合并前原文，现行设计见该页首节）、[JiuwenMate 工作空间、资源与知识装配](../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-workspace-and-knowledge/design.md)。跨仓契约在其归属仓维护，不把对端内部机制复制成另一份相同方案。
 
 ### 6.2 文档与交付同步
 
@@ -242,12 +240,6 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 
 ## 补整理时的来源核对
-
-下列原入口涉及后续类型或配套专题，当前保留原定位及边界，交付后补可用链接。
-
-- `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1641_jiuwenmate-persistent-agent-host/design.md`
-- `../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20261106_1713_jiuwenmate-workspace-and-knowledge/design.md`
-
 
 <a id="source-scope-persistent-agent-f-06-window-assembly-design"></a>
 
