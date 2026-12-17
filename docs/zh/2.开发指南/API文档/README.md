@@ -5,7 +5,7 @@
 | 包/模块 | 说明 |
 |---|---|
 | [`openjiuwen.core`](./openjiuwen.core.README.md) | 核心能力：workflow、session、runner、retrieval、memory 等。 |
-| [`openjiuwen.agent_teams`](./openjiuwen.agent_teams.README.md) | 多智能体团队协作框架：Leader/Teammate 协作、传输层、持久化存储。 |
+| [`openjiuwen.agent_teams`](./openjiuwen.agent_teams/README.md) | 多智能体团队协作框架：Leader/Teammate 协作、传输层、持久化存储。 |
 | [`openjiuwen.dev_tools`](./openjiuwen.dev_tools.README.md) | 开发工具：prompt_builder、tune（提示词生成/优化与调优）、[agent_builder](./openjiuwen.dev_tools/agent_builder.README.md)（Agent 构建）。 |
 | [`openjiuwen.harness`](./openjiuwen.harness.README.md) | Agent Harness 框架：DeepAgent，内置规划、上下文管理、子智能体生成、Rails、工具和长期记忆。 |
 | [`openjiuwen.agent_evolving`](./openjiuwen.agent_evolving.README.md) | 自演化框架：在线 RL 训练、经验库、信号采集与轨迹管理。 |
