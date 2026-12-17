@@ -28,6 +28,8 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Union
 
+from pydantic import BaseModel
+
 from openjiuwen.core.common.logging import LogEventType, session_logger
 from openjiuwen.core.graph.store import (
     JsonSerializer,
@@ -48,6 +50,7 @@ from openjiuwen.core.session.checkpointer.step_delta import (
     restore_full_state,
     split_step_state,
 )
+from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.session import BaseSession
 from openjiuwen.core.session.vcs.models import MessageDelta, StateDelta
 
@@ -108,6 +111,105 @@ def _resolve_track_max() -> int | None:
 
 class _StepSerializerMismatchError(ValueError):
     """Raised when a step record belongs to an incompatible custom serializer."""
+
+
+_STRUCTURED_TYPE_KEY = "__structured_type__"
+_STRUCTURED_DATA_KEY = "data"
+_INTERACTIVE_INPUT_TAG = "InteractiveInput"
+
+
+def is_builtin_serializer(serializer: Serializer) -> bool:
+    """Return True when ``serializer`` is an exact built-in Json/PickleSerializer."""
+    return serializer.__class__ in (JsonSerializer, PickleSerializer)
+
+
+def loads_typed_with_fallback(
+    configured: Serializer,
+    dump_type_str: str,
+    blob_bytes: bytes,
+) -> Any:
+    """Deserialize typed payload, preferring a custom Serializer before built-in fallback.
+
+    When a custom ``Serializer`` reuses ``"json"`` or ``"pickle"`` as its ``dump_type``,
+    ``configured.loads_typed`` is attempted first so custom decoding is not bypassed;
+    if it raises or returns ``None``, decoding falls back to the built-in serializer
+    for smooth migration from legacy records.
+    """
+    if dump_type_str in ("json", "pickle"):
+        builtin_cls = JsonSerializer if dump_type_str == "json" else PickleSerializer
+        if configured.__class__ is builtin_cls:
+            return configured.loads_typed((dump_type_str, blob_bytes))
+        if not is_builtin_serializer(configured):
+            try:
+                loaded = configured.loads_typed((dump_type_str, blob_bytes))
+            except Exception:
+                loaded = None
+            if loaded is not None:
+                return loaded
+        return builtin_cls().loads_typed((dump_type_str, blob_bytes))
+    return configured.loads_typed((dump_type_str, blob_bytes))
+
+
+def encode_structured_value(value: Any) -> Any:
+    """Non-destructively encode InteractiveInput and Pydantic BaseModel values for JSON."""
+    if isinstance(value, InteractiveInput):
+        return {
+            _STRUCTURED_TYPE_KEY: _INTERACTIVE_INPUT_TAG,
+            _STRUCTURED_DATA_KEY: encode_structured_value(value.model_dump(mode="python")),
+        }
+    if isinstance(value, BaseModel):
+        return encode_structured_value(value.model_dump(mode="json"))
+    if isinstance(value, dict):
+        changed = False
+        encoded_dict: dict[Any, Any] = {}
+        for key, item in value.items():
+            encoded_item = encode_structured_value(item)
+            if encoded_item is not item:
+                changed = True
+            encoded_dict[key] = encoded_item
+        return encoded_dict if changed else value
+    if isinstance(value, (list, tuple)):
+        changed = False
+        encoded_items: list[Any] = []
+        for item in value:
+            encoded_item = encode_structured_value(item)
+            if encoded_item is not item:
+                changed = True
+            encoded_items.append(encoded_item)
+        if changed:
+            return tuple(encoded_items) if isinstance(value, tuple) else encoded_items
+    return value
+
+
+def decode_structured_value(value: Any) -> Any:
+    """Restore tagged InteractiveInput instances after structured deserialization."""
+    if isinstance(value, dict):
+        if (
+            value.get(_STRUCTURED_TYPE_KEY) == _INTERACTIVE_INPUT_TAG
+            and _STRUCTURED_DATA_KEY in value
+            and len(value) == 2
+        ):
+            payload = decode_structured_value(value[_STRUCTURED_DATA_KEY])
+            if isinstance(payload, dict):
+                return InteractiveInput.model_validate(payload)
+        changed = False
+        decoded_dict: dict[Any, Any] = {}
+        for key, item in value.items():
+            decoded_item = decode_structured_value(item)
+            if decoded_item is not item:
+                changed = True
+            decoded_dict[key] = decoded_item
+        return decoded_dict if changed else value
+    if isinstance(value, list):
+        changed = False
+        decoded_list: list[Any] = []
+        for item in value:
+            decoded_item = decode_structured_value(item)
+            if decoded_item is not item:
+                changed = True
+            decoded_list.append(decoded_item)
+        return decoded_list if changed else value
+    return value
 
 
 @dataclass(frozen=True)
@@ -596,14 +698,20 @@ class AgentStepStorage:
                 encoded_context.append(asdict(delta))
             else:
                 encoded_context.append(delta.model_dump())
+        encoded_state: dict[str, Any] = {
+            "set": encode_structured_value(record.state.set),
+            "removed": list(record.state.removed),
+        }
+        if record.state.path_encoding != 1:
+            encoded_state["path_encoding"] = record.state.path_encoding
         return {
             "seq": record.seq,
             "iteration": record.iteration,
             "kind": record.kind,
             "query": record.query,
             "context": encoded_context,
-            "state": record.state.model_dump(),
-            "state_full": record.state_full,
+            "state": encoded_state,
+            "state_full": encode_structured_value(record.state_full),
         }
 
     @staticmethod
@@ -616,7 +724,8 @@ class AgentStepStorage:
                 context.append(RangeDelta(**item))
             else:
                 context.append(MessageDelta.model_validate(item))
-        state = StateDelta.model_validate(data.get("state") or {})
+        raw_state = decode_structured_value(data.get("state") or {})
+        state = StateDelta.model_validate(raw_state)
         return StepRecord(
             seq=data["seq"],
             iteration=data["iteration"],
@@ -624,16 +733,16 @@ class AgentStepStorage:
             query=data["query"],
             context=context,
             state=state,
-            state_full=data.get("state_full"),
+            state_full=decode_structured_value(data.get("state_full")),
         )
 
     def _serialize(self, record: StepRecord) -> str | bytes:
-        if isinstance(self._serde, PickleSerializer):
+        if self._serde.__class__ is PickleSerializer:
             _, blob = self._serde.dumps_typed(record)
             return blob
         dump_type, blob = self._serde.dumps_typed(self._encode_record_json(record))
         dump_type_str = dump_type.decode("utf-8") if isinstance(dump_type, bytes) else str(dump_type)
-        if dump_type_str == "json":
+        if self._serde.__class__ is JsonSerializer and dump_type_str == "json":
             return blob.decode("utf-8") if isinstance(blob, (bytes, bytearray)) else str(blob)
         if isinstance(blob, str):
             envelope = {
@@ -674,18 +783,13 @@ class AgentStepStorage:
                     if enc == "str"
                     else base64.b64decode(payload_val)
                 )
-                if dump_type_str == "json":
-                    loaded = JsonSerializer().loads_typed(("json", payload_bytes))
-                elif dump_type_str == "pickle":
-                    loaded = PickleSerializer().loads_typed(("pickle", payload_bytes))
-                else:
-                    try:
-                        loaded = self._serde.loads_typed((dump_type_str, payload_bytes))
-                    except Exception as exc:
-                        raise _StepSerializerMismatchError(
-                            f"Configured serializer raised while decoding step record "
-                            f"dump_type={dump_type_str!r}: {exc}"
-                        ) from exc
+                try:
+                    loaded = loads_typed_with_fallback(self._serde, dump_type_str, payload_bytes)
+                except Exception as exc:
+                    raise _StepSerializerMismatchError(
+                        f"Configured serializer raised while decoding step record "
+                        f"dump_type={dump_type_str!r}: {exc}"
+                    ) from exc
                 if loaded is None:
                     raise _StepSerializerMismatchError(
                         f"Configured serializer cannot decode step record dump_type={dump_type_str!r}"
@@ -695,12 +799,12 @@ class AgentStepStorage:
                 if isinstance(loaded, dict):
                     return self._decode_record_json(loaded)
                 raise ValueError("Invalid custom step record payload")
-            data = JsonSerializer().loads_typed(("json", raw_bytes))
+            data = loads_typed_with_fallback(self._serde, "json", raw_bytes)
             if not isinstance(data, dict):
                 raise ValueError("Invalid JSON step record payload")
             return self._decode_record_json(data)
 
-        record = PickleSerializer().loads_typed(("pickle", raw_bytes))
+        record = loads_typed_with_fallback(self._serde, "pickle", raw_bytes)
         if not isinstance(record, StepRecord):
             raise ValueError("Invalid pickle step record payload")
         return record

@@ -43,7 +43,6 @@ from openjiuwen.core.graph.pregel.base import (
 from openjiuwen.core.graph.store import (
     create_serializer,
     GraphState,
-    JsonSerializer,
     PickleSerializer,
     Serializer,
     Store,
@@ -61,7 +60,13 @@ from openjiuwen.core.session.checkpointer import (
     WORKFLOW_NAMESPACE_GRAPH,
 )
 from openjiuwen.core.session.checkpointer.base import safe_agent_id
-from openjiuwen.core.session.checkpointer.step_storage import AgentStepStorage, StepResume
+from openjiuwen.core.session.checkpointer.step_storage import (
+    AgentStepStorage,
+    StepResume,
+    decode_structured_value,
+    encode_structured_value,
+    loads_typed_with_fallback,
+)
 from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
 from openjiuwen.core.session.checkpointer.base import Checkpointer
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
@@ -81,19 +86,13 @@ def _resolve_serializer(serializer: str | Serializer = "pickle") -> Serializer:
     raise ValueError(f"Unsupported serializer configuration: {type(serializer).__name__}")
 
 
-def _serializer_for_dump_type(configured: Serializer, dump_type_str: str) -> Serializer:
-    """Dispatch deserialization by persisted dump_type for smooth pickle/json migration."""
-    if dump_type_str == "json":
-        return configured if isinstance(configured, JsonSerializer) else JsonSerializer()
-    if dump_type_str == "pickle":
-        return configured if isinstance(configured, PickleSerializer) else PickleSerializer()
-    return configured
-
-
 def _encode_blob_for_store(dump_type_str: str, blob: Any) -> str | bytes:
-    """Encode a serialized blob for KV storage; keep JSON payloads as plain UTF-8 text."""
+    """Encode a serialized blob for KV storage; keep UTF-8 JSON payloads as plain text."""
     if dump_type_str == "json" and isinstance(blob, (bytes, bytearray)):
-        return bytes(blob).decode("utf-8")
+        try:
+            return bytes(blob).decode("utf-8")
+        except UnicodeDecodeError:
+            return bytes(blob)
     return blob
 
 
@@ -122,9 +121,9 @@ def _encode_pregel_message(msg: Any) -> Any:
             "__msg_type__": type(msg).__name__,
             "sender": msg.sender,
             "target": msg.target,
-            "payload": msg.payload,
+            "payload": encode_structured_value(msg.payload),
         }
-    return msg
+    return encode_structured_value(msg)
 
 
 def _decode_pregel_message(item: Any) -> Any:
@@ -134,9 +133,9 @@ def _decode_pregel_message(item: Any) -> Any:
         return cls(
             sender=item["sender"],
             target=item["target"],
-            payload=item.get("payload"),
+            payload=decode_structured_value(item.get("payload")),
         )
-    return item
+    return decode_structured_value(item)
 
 
 def _encode_pending_node(node: PendingNode) -> dict[str, Any]:
@@ -181,7 +180,7 @@ def _encode_graph_state_dict(graph_state: GraphState) -> dict[str, Any]:
     return {
         "ns": graph_state.ns,
         "step": graph_state.step,
-        "channel_values": graph_state.channel_values,
+        "channel_values": encode_structured_value(graph_state.channel_values),
         "pending_buffer": [_encode_pregel_message(m) for m in (graph_state.pending_buffer or [])],
         "pending_node": {
             k: _encode_pending_node(v)
@@ -204,7 +203,7 @@ def _decode_graph_state_dict(loaded: dict[str, Any]) -> GraphState:
     return GraphState(
         ns=loaded["ns"],
         step=loaded["step"],
-        channel_values=loaded.get("channel_values") or {},
+        channel_values=decode_structured_value(loaded.get("channel_values") or {}),
         pending_buffer=pending_buffer,
         pending_node=pending_node,
         node_version=node_version,
@@ -253,47 +252,63 @@ def _decode_context_entry(entry: Any) -> Any:
 def _transform_context_map(contexts: Any, transform) -> Any:
     if not isinstance(contexts, dict):
         return contexts
-    return {cid: transform(cstate) for cid, cstate in contexts.items()}
+    changed = False
+    result: dict[Any, Any] = {}
+    for cid, cstate in contexts.items():
+        transformed = transform(cstate)
+        if transformed is not cstate:
+            changed = True
+        result[cid] = transformed
+    return result if changed else contexts
 
 
 def _encode_state_for_structured(state: Any) -> Any:
-    """Non-destructively encode BaseMessage context entries for JSON/structured serializers."""
+    """Non-destructively encode context BaseMessages, InteractiveInput, and Pydantic models for JSON."""
     if not isinstance(state, dict):
-        return state
-    if CONTEXT_KEY in state and isinstance(state.get(CONTEXT_KEY), dict):
-        copied = dict(state)
-        copied[CONTEXT_KEY] = _transform_context_map(state[CONTEXT_KEY], _encode_context_entry)
-        return copied
-    global_state = state.get(GLOBAL_STATE_KEY)
+        return encode_structured_value(state)
+    result = state
+    if CONTEXT_KEY in result and isinstance(result.get(CONTEXT_KEY), dict):
+        encoded_ctx = _transform_context_map(result[CONTEXT_KEY], _encode_context_entry)
+        if encoded_ctx is not result[CONTEXT_KEY]:
+            result = dict(result)
+            result[CONTEXT_KEY] = encoded_ctx
+    global_state = result.get(GLOBAL_STATE_KEY)
     if isinstance(global_state, dict) and isinstance(global_state.get(CONTEXT_KEY), dict):
-        copied = dict(state)
-        copied_global = dict(global_state)
-        copied_global[CONTEXT_KEY] = _transform_context_map(
+        encoded_global_ctx = _transform_context_map(
             global_state[CONTEXT_KEY], _encode_context_entry
         )
-        copied[GLOBAL_STATE_KEY] = copied_global
-        return copied
-    return state
+        if encoded_global_ctx is not global_state[CONTEXT_KEY]:
+            if result is state:
+                result = dict(result)
+            copied_global = dict(global_state)
+            copied_global[CONTEXT_KEY] = encoded_global_ctx
+            result[GLOBAL_STATE_KEY] = copied_global
+    return encode_structured_value(result)
 
 
 def _decode_state_from_structured(state: Any) -> Any:
-    """Restore encoded BaseMessage context entries after JSON/structured deserialization."""
-    if not isinstance(state, dict):
-        return state
-    if CONTEXT_KEY in state and isinstance(state.get(CONTEXT_KEY), dict):
-        copied = dict(state)
-        copied[CONTEXT_KEY] = _transform_context_map(state[CONTEXT_KEY], _decode_context_entry)
-        return copied
-    global_state = state.get(GLOBAL_STATE_KEY)
+    """Restore encoded context BaseMessages and InteractiveInput instances after deserialization."""
+    decoded = decode_structured_value(state)
+    if not isinstance(decoded, dict):
+        return decoded
+    result = decoded
+    if CONTEXT_KEY in result and isinstance(result.get(CONTEXT_KEY), dict):
+        decoded_ctx = _transform_context_map(result[CONTEXT_KEY], _decode_context_entry)
+        if decoded_ctx is not result[CONTEXT_KEY]:
+            result = dict(result)
+            result[CONTEXT_KEY] = decoded_ctx
+    global_state = result.get(GLOBAL_STATE_KEY)
     if isinstance(global_state, dict) and isinstance(global_state.get(CONTEXT_KEY), dict):
-        copied = dict(state)
-        copied_global = dict(global_state)
-        copied_global[CONTEXT_KEY] = _transform_context_map(
+        decoded_global_ctx = _transform_context_map(
             global_state[CONTEXT_KEY], _decode_context_entry
         )
-        copied[GLOBAL_STATE_KEY] = copied_global
-        return copied
-    return state
+        if decoded_global_ctx is not global_state[CONTEXT_KEY]:
+            if result is decoded:
+                result = dict(result)
+            copied_global = dict(global_state)
+            copied_global[CONTEXT_KEY] = decoded_global_ctx
+            result[GLOBAL_STATE_KEY] = copied_global
+    return result
 
 
 class BaseStorage(Storage, ABC):
@@ -317,7 +332,7 @@ class BaseStorage(Storage, ABC):
 
     def _serialize_state(self, state: Any) -> Optional[Tuple[str, bytes]]:
         """Serialize state and return (dump_type, blob) tuple."""
-        payload = state if isinstance(self._serde, PickleSerializer) else _encode_state_for_structured(state)
+        payload = state if self._serde.__class__ is PickleSerializer else _encode_state_for_structured(state)
         try:
             return self._serde.dumps_typed(payload)
         except TypeError as e:
@@ -344,11 +359,10 @@ class BaseStorage(Storage, ABC):
         dump_type_str = self._decode_dump_type(dump_type)
         try:
             blob_bytes = _decode_blob_bytes(dump_type_str, blob)
-            serde = _serializer_for_dump_type(self._serde, dump_type_str)
-            loaded = serde.loads_typed((dump_type_str, blob_bytes))
-            if dump_type_str != "pickle":
-                return _decode_state_from_structured(loaded)
-            return loaded
+            loaded = loads_typed_with_fallback(self._serde, dump_type_str, blob_bytes)
+            if loaded is None:
+                return None
+            return _decode_state_from_structured(loaded)
         except Exception as e:
             session_logger.error(
                 "Failed to deserialize state",
@@ -835,7 +849,7 @@ class GraphStore(Store):
     def _serialize_graph_state(self, graph_state: GraphState) -> Optional[Tuple[str, bytes]]:
         """Serialize graph state and return (dump_type, blob) tuple."""
         try:
-            if isinstance(self._serde, PickleSerializer):
+            if self._serde.__class__ is PickleSerializer:
                 return self._serde.dumps_typed(graph_state)
             return self._serde.dumps_typed(_encode_graph_state_dict(graph_state))
         except TypeError as e:
@@ -861,12 +875,7 @@ class GraphStore(Store):
         dump_type_str = self._decode_dump_type(dump_type)
         try:
             blob_bytes = _decode_blob_bytes(dump_type_str, blob)
-            serde = _serializer_for_dump_type(self._serde, dump_type_str)
-            loaded = serde.loads_typed((dump_type_str, blob_bytes))
-            if loaded is None:
-                return None
-            if isinstance(loaded, GraphState):
-                return loaded
+            loaded = loads_typed_with_fallback(self._serde, dump_type_str, blob_bytes)
             if isinstance(loaded, dict):
                 return _decode_graph_state_dict(loaded)
             return loaded

@@ -7,7 +7,9 @@ import sqlite3
 from unittest.mock import Mock
 
 import pytest
+from pydantic import BaseModel
 
+from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm.schema.message import (
     AssistantMessage,
@@ -534,4 +536,210 @@ async def test_agent_storage_json_roundtrip_with_real_base_messages_and_sqlite(t
         assert ctx["offload_messages"]["h1"][0].content == "归档上下文片段"
     finally:
         await cp_reader._kv_store.engine.dispose()
+
+
+class _DemoPydanticPayload(BaseModel):
+    title: str
+    score: int
+
+
+@pytest.mark.asyncio
+async def test_interactive_input_and_pydantic_models_roundtrip_in_json_mode():
+    """InteractiveInput and generic Pydantic models injected into state must persist cleanly in JSON mode."""
+    kv_store = MockKVStore()
+    cp = PersistenceCheckpointer(kv_store, serializer="json")
+
+    addressed = InteractiveInput()
+    addressed.update("approval_node", {"decision": "approve"})
+    addressed.answer("int-42", "confirmed")
+    raw_input = InteractiveInput(raw_inputs={"text": "continue"})
+
+    # 1. Agent interactive resume -> step save -> completion save -> fresh restore
+    session = AgentSession(session_id="sess-inter-json", config=Config())
+    session.agent_id = Mock(return_value="agent-inter")
+    await cp.pre_agent_execute(session, inputs=addressed)
+    session.state().update(
+        {
+            "custom_model": _DemoPydanticPayload(title="plan-A", score=95),
+            "raw_resume": raw_input,
+        }
+    )
+    await cp.save_agent_step(session, iteration=1, query="resume-query")
+
+    # Verify step replay restores concrete InteractiveInput instances
+    step_reader = AgentStepStorage(kv_store, serializer="json")
+    step_replayed = AgentSession(session_id="sess-inter-json", config=Config())
+    step_replayed.agent_id = Mock(return_value="agent-inter")
+    await step_reader.recover(step_replayed)
+    replayed_inputs = step_replayed.state().get(INTERACTIVE_INPUT)
+    assert isinstance(replayed_inputs, list) and len(replayed_inputs) == 1
+    assert isinstance(replayed_inputs[0], InteractiveInput)
+    assert replayed_inputs[0].user_inputs == {"approval_node": {"decision": "approve"}}
+    assert replayed_inputs[0].interrupt_answers == {"int-42": "confirmed"}
+    assert isinstance(step_replayed.state().get("raw_resume"), InteractiveInput)
+    assert step_replayed.state().get("raw_resume").raw_inputs == {"text": "continue"}
+    assert step_replayed.state().get("custom_model") == {"title": "plan-A", "score": 95}
+
+    # Complete agent execution so AgentStorage persists full state blob in JSON
+    await cp.interrupt_agent_execute(session)
+    await cp.post_agent_execute(session)
+
+    cp_reader = PersistenceCheckpointer(kv_store, serializer="json")
+    restored = AgentSession(session_id="sess-inter-json", config=Config())
+    restored.agent_id = Mock(return_value="agent-inter")
+    await cp_reader.pre_agent_execute(restored, inputs=None)
+    restored_inputs = restored.state().get(INTERACTIVE_INPUT)
+    assert isinstance(restored_inputs, list) and isinstance(restored_inputs[0], InteractiveInput)
+    assert restored_inputs[0].user_inputs == {"approval_node": {"decision": "approve"}}
+    assert restored_inputs[0].interrupt_answers == {"int-42": "confirmed"}
+    assert restored.state().get("custom_model") == {"title": "plan-A", "score": 95}
+
+    # 2. GraphStore JSON round-trip with InteractiveInput in channel_values & Message payload
+    gstate = GraphState(
+        ns="wf-inter",
+        step=2,
+        channel_values={"resume": addressed, "meta": _DemoPydanticPayload(title="g", score=1)},
+        pending_buffer=[TriggerMessage(sender="n1", target="n2", payload=raw_input)],
+        pending_node={"n2": PendingNode(node_name="n2", status="waiting")},
+        node_version=defaultdict(int, {"n1": 1}),
+    )
+    await cp.graph_store().save("sess-inter-json", "wf-inter", gstate)
+    loaded_g = await cp_reader.graph_store().get("sess-inter-json", "wf-inter")
+    assert loaded_g is not None
+    assert isinstance(loaded_g.channel_values["resume"], InteractiveInput)
+    assert loaded_g.channel_values["resume"].interrupt_answers == {"int-42": "confirmed"}
+    assert loaded_g.channel_values["meta"] == {"title": "g", "score": 1}
+    assert isinstance(loaded_g.pending_buffer[0].payload, InteractiveInput)
+    assert loaded_g.pending_buffer[0].payload.raw_inputs == {"text": "continue"}
+
+
+class _PrefixedJsonSerializer(Serializer):
+    """Custom Serializer that reuses dump_type='json' with a custom wire prefix."""
+
+    _PREFIX = b"CUSTOMJSONv1:"
+
+    def __init__(self) -> None:
+        self.loads_calls = 0
+
+    def dumps_typed(self, obj):
+        return "json", self._PREFIX + json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+    def loads_typed(self, data):
+        self.loads_calls += 1
+        if data is None or data[0] != "json":
+            return None
+        raw = data[1]
+        raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        if not raw_bytes.startswith(self._PREFIX):
+            return None
+        return json.loads(raw_bytes[len(self._PREFIX):].decode("utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_custom_serializer_reusing_builtin_json_dump_type_is_preferred_with_fallback():
+    """Custom Serializer reusing dump_type='json' must be tried before built-in fallback."""
+    kv_store = MockKVStore()
+    writer_serde = _PrefixedJsonSerializer()
+    cp_custom = PersistenceCheckpointer(kv_store, serializer=writer_serde)
+
+    # 1. Write Agent, Graph, and Step records via custom serializer reusing dump_type='json'
+    s_custom = AgentSession(session_id="sess-same-dt", config=Config())
+    s_custom.agent_id = Mock(return_value="agent-same-dt")
+    s_custom.state().update({"origin": "custom-prefixed"})
+    await cp_custom.post_agent_execute(s_custom)
+    await cp_custom.save_agent_step(s_custom, iteration=1, query="prefixed-step")
+
+    gs = GraphState(
+        ns="wf-same-dt",
+        step=1,
+        channel_values={"flag": True},
+        pending_buffer=[TriggerMessage(sender="a", target="b", payload="ok")],
+        pending_node={"b": PendingNode(node_name="b", status="waiting")},
+        node_version=defaultdict(int, {"a": 1}),
+    )
+    await cp_custom.graph_store().save("sess-same-dt", "wf-same-dt", gs)
+
+    # Read back with custom serializer -> custom loads_typed must be used (built-in JsonSerializer would fail)
+    reader_serde = _PrefixedJsonSerializer()
+    cp_reader = PersistenceCheckpointer(kv_store, serializer=reader_serde)
+    s_restored = AgentSession(session_id="sess-same-dt", config=Config())
+    s_restored.agent_id = Mock(return_value="agent-same-dt")
+    await cp_reader.pre_agent_execute(s_restored, inputs=None)
+    assert s_restored.state().get("origin") == "custom-prefixed"
+    resume = cp_reader.peek_agent_step_resume(s_restored)
+    assert resume is not None and resume.query == "prefixed-step"
+    gs_restored = await cp_reader.graph_store().get("sess-same-dt", "wf-same-dt")
+    assert gs_restored is not None and gs_restored.channel_values == {"flag": True}
+    assert reader_serde.loads_calls >= 3
+
+    # Built-in JSON step reader must raise mismatch error without deleting custom step records
+    step_keys_before = {k for k in kv_store._store if ":agent-step:" in k}
+    builtin_step_reader = AgentStepStorage(kv_store, serializer="json")
+    s_mismatch = AgentSession(session_id="sess-same-dt", config=Config())
+    s_mismatch.agent_id = Mock(return_value="agent-same-dt")
+    with pytest.raises(ValueError, match="dump_type='json'"):
+        await builtin_step_reader.recover(s_mismatch)
+    assert step_keys_before.issubset(set(kv_store._store.keys()))
+
+    # 2. Fallback: custom serializer reading legacy plain JSON records written by built-in JsonSerializer
+    legacy_kv = MockKVStore()
+    cp_builtin = PersistenceCheckpointer(legacy_kv, serializer="json")
+    s_legacy = AgentSession(session_id="sess-legacy-json", config=Config())
+    s_legacy.agent_id = Mock(return_value="agent-legacy-json")
+    s_legacy.state().update({"legacy": "plain-json"})
+    await cp_builtin.post_agent_execute(s_legacy)
+    await cp_builtin.save_agent_step(s_legacy, iteration=2, query="legacy-step")
+
+    fallback_serde = _PrefixedJsonSerializer()
+    cp_fallback = PersistenceCheckpointer(legacy_kv, serializer=fallback_serde)
+    s_fb = AgentSession(session_id="sess-legacy-json", config=Config())
+    s_fb.agent_id = Mock(return_value="agent-legacy-json")
+    await cp_fallback.pre_agent_execute(s_fb, inputs=None)
+    assert fallback_serde.loads_calls >= 2
+    assert s_fb.state().get("legacy") == "plain-json"
+    fb_resume = cp_fallback.peek_agent_step_resume(s_fb)
+    assert fb_resume is not None and fb_resume.query == "legacy-step"
+
+
+class _PickleTaggedJsonSerializer(Serializer):
+    """Custom Serializer emitting dump_type='pickle' over JSON to verify symmetric context decoding."""
+
+    def dumps_typed(self, obj):
+        return "pickle", b"PTAG:" + json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+    def loads_typed(self, data):
+        if data is None or data[0] != "pickle":
+            return None
+        raw = bytes(data[1])
+        if not raw.startswith(b"PTAG:"):
+            return None
+        return json.loads(raw[5:].decode("utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_custom_serializer_with_pickle_dump_type_decodes_context_symmetrically():
+    """Structured context encoding and decoding must remain symmetric even when dump_type=='pickle'."""
+    kv_store = MockKVStore()
+    cp = PersistenceCheckpointer(kv_store, serializer=_PickleTaggedJsonSerializer())
+    session = AgentSession(session_id="sess-sym", config=Config())
+    session.agent_id = Mock(return_value="agent-sym")
+    session.state().update_global(
+        {
+            "context": {
+                "ctx-sym": {
+                    "messages": [UserMessage(content="对称检查")],
+                    "offload_messages": {},
+                }
+            }
+        }
+    )
+    await cp.post_agent_execute(session)
+
+    restored = AgentSession(session_id="sess-sym", config=Config())
+    restored.agent_id = Mock(return_value="agent-sym")
+    await cp.pre_agent_execute(restored, inputs=None)
+    msgs = restored.state().get_global("context")["ctx-sym"]["messages"]
+    assert isinstance(msgs[0], UserMessage)
+    assert msgs[0].content == "对称检查"
+
 
