@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-09 |
+| 最近一次修订日期 | 2026-12-17 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -321,6 +321,14 @@ class WorktreeLifecyclePolicy(str, Enum): ...
   依次识别 `main/master/develop`、最后才是当前分支）→ 缺失时 fetch → fetch 成功也须再次
   解析 `origin/<branch>`，失败回退本地 HEAD，不用不受控的 `FETCH_HEAD`。两种解析都以已
   解析的固定 SHA 创建工作树，展示元数据保留基线引用名，不切换或修改用户分支。
+
+### EditFileTool 后端条件写
+
+普通编辑仅在文件系统明确声明 `supports_conditional_write=True` 时传入
+`expected_content_sha256`；未声明支持的后端使用普通写入，保留读前检查、文件变更检查及原有编辑锁。
+普通写入的检查与写入之间仍有竞争窗口，不承诺跨进程原子比较更新。
+显式配置 `enable_conditional_writes=True` 的调用仍要求后端支持条件写，否则失败且不执行写入。
+支持条件写的后端继续使用 SHA 校验，版本冲突不得覆盖其他写入者的内容。
 
 ## 数据结构
 
