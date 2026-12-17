@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import AgentError
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
 from openjiuwen.core.foundation.llm.schema.tool_call import serialize_tool_call_arguments
 from openjiuwen.core.foundation.tool import ToolInfo
@@ -2069,6 +2070,10 @@ class AbilityManager:
         # This scope encloses execution itself: after-tool callbacks are skipped
         # on cancellation/retry, so they cannot own ContextVar cleanup.
         with bind_outbound_permission_key(ctx.extra.get(OUTBOUND_PERMISSION_KEY)):
+            emit_timing(
+                "tool_execute_start", ctx=ctx, tool_name=tool_call.name, tool_call_id=tool_call.id,
+                retry_attempt=ctx.retry_attempt,
+            )
             result, tool_msg = await self._execute_single_tool_call(
                 tool_call=tool_call,
                 session=session,
@@ -2079,6 +2084,10 @@ class AbilityManager:
                     and not isinstance(runtime_tool_args, str)
                     else None
                 ),
+            )
+            emit_timing(
+                "tool_execute_end", ctx=ctx, tool_name=tool_call.name, tool_call_id=tool_call.id,
+                retry_attempt=ctx.retry_attempt,
             )
 
         if isinstance(ctx.inputs, ToolCallInputs):

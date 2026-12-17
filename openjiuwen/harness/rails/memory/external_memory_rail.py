@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Dict, Optional
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
@@ -198,6 +199,7 @@ class ExternalMemoryRail(DeepAgentRail):
 
         if not self._initialized:
             try:
+                emit_timing("memory_init_start", ctx=ctx, session_id=self._session_id)
                 await self._provider.initialize(
                     user_id=self._user_id,
                     scope_id=self._scope_id,
@@ -205,6 +207,7 @@ class ExternalMemoryRail(DeepAgentRail):
                     thread_id=self._thread_id,
                 )
                 self._initialized = True
+                emit_timing("memory_init_end", ctx=ctx, session_id=self._session_id, provider=self._provider.name)
                 logger.info(f"[ExternalMemoryRail] Provider '{self._provider.name}' initialized")
             except Exception as e:
                 logger.error(f"[ExternalMemoryRail] Provider initialize failed: {e}")
@@ -221,6 +224,7 @@ class ExternalMemoryRail(DeepAgentRail):
         raw_context = await self._get_prefetched_context(ctx)
 
         if raw_context:
+            emit_timing("memory_attach_start", ctx=ctx, session_id=self._session_id)
             fenced = self._build_memory_context_block(raw_context)
             if self.attachment_manager is None:
                 logger.warning(
@@ -238,6 +242,7 @@ class ExternalMemoryRail(DeepAgentRail):
                     metadata={"provider": self._provider.name},
                     content_kind="text/markdown",
                 )
+                emit_timing("memory_attach_end", ctx=ctx, session_id=self._session_id, provider=self._provider.name)
             except ValueError as exc:
                 logger.warning("[ExternalMemoryRail] skip prefetch prompt attachment: %s", exc)
         else:
@@ -263,6 +268,7 @@ class ExternalMemoryRail(DeepAgentRail):
             if not query:
                 return None
             state.searched_at = time.monotonic()
+            emit_timing("memory_recall_start", ctx=ctx, session_id=self._session_id)
             task = asyncio.create_task(self._prefetch_with_retry(query))
             state.task = task
             self._pending_prefetch_tasks.add(task)
@@ -271,10 +277,12 @@ class ExternalMemoryRail(DeepAgentRail):
                 # wait() leaves the request running when the foreground budget
                 # expires. Only task creation pays this budget, never each round.
                 await asyncio.wait({task}, timeout=self.PREFETCH_WAIT_BUDGET)
+                emit_timing("memory_wait_done", ctx=ctx, session_id=self._session_id)
             except asyncio.CancelledError:
                 task.cancel()
                 raise
             if not task.done():
+                emit_timing("memory_wait_pending", ctx=ctx, session_id=self._session_id)
                 logger.debug("[ExternalMemoryRail] prefetch continuing in background")
         if not task.done() or task.cancelled():
             return None
@@ -389,6 +397,7 @@ class ExternalMemoryRail(DeepAgentRail):
 
         async def _serialized_sync():
             try:
+                emit_timing("memory_sync_start", session_id=self._session_id, provider=self._provider.name)
                 await self._provider.sync_turn(
                     query,
                     output,
@@ -397,6 +406,7 @@ class ExternalMemoryRail(DeepAgentRail):
                     session_id=self._session_id,
                     thread_id=self._thread_id,
                 )
+                emit_timing("memory_sync_end", session_id=self._session_id, provider=self._provider.name)
                 self._sync_consecutive_failures = 0
             except Exception as e:
                 self._sync_consecutive_failures += 1

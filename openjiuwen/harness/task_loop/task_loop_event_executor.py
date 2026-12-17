@@ -18,6 +18,7 @@ from typing import (
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.security.user_config import UserConfig
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.controller.modules.task_scheduler import (
     TaskExecutor,
     TaskExecutorDependencies,
@@ -177,6 +178,7 @@ class TaskLoopEventExecutor(TaskExecutor):
 
         # Fire BEFORE_TASK_ITERATION.
         # Rails may modify iter_inputs.query here.
+        emit_timing("task_iteration_start", ctx=ctx, session_id=cid, task_id=task_id, task_iteration=iteration)
         await ctx.fire(
             AgentCallbackEvent.BEFORE_TASK_ITERATION
         )
@@ -247,6 +249,7 @@ class TaskLoopEventExecutor(TaskExecutor):
                 AgentCallbackEvent
                 .AFTER_TASK_ITERATION
             )
+            emit_timing("task_iteration_end", ctx=ctx, session_id=cid, task_id=task_id, task_iteration=iteration)
 
             if is_interrupt and tasks:
                 core_task = tasks[0]
@@ -313,6 +316,9 @@ class TaskLoopEventExecutor(TaskExecutor):
                     await ctx.fire(
                         AgentCallbackEvent
                         .AFTER_TASK_ITERATION
+                    )
+                    emit_timing(
+                        "task_iteration_end", ctx=ctx, session_id=cid, task_id=task_id, task_iteration=iteration,
                     )
                 except Exception:
                     logger.error(
