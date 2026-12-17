@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 LEVELS = frozenset({"rules", "balanced", "agent", "unknown"})
+LEGACY_LEVELS_MARKER = "state/context-levels-baseline-v1"
 
 
 def _path(home: Path) -> Path:
@@ -105,6 +106,8 @@ def sandbox_levels(
 def publication_levels(
     home: Path, candidate: Path, *, relocations: Mapping[str, str],
     sandbox_values: Mapping[str, str], sandbox_fingerprints: Mapping[str, str],
+    reviewed_versions: Mapping[str, str] | None = None,
+    legacy_paths: set[str] | None = None,
 ) -> dict[str, str]:
     """Read the latest table under the publication lock after three-way merging."""
     current = read_levels(home)
@@ -112,12 +115,16 @@ def publication_levels(
     old_by_new = {new: old for old, new in relocations.items()}
     result = {}
     for relative, fingerprint in after.items():
-        previous = current.get(old_by_new.get(relative, relative), "unknown")
-        result[relative] = (
-            sandbox_values[relative]
-            if relative in sandbox_values and fingerprint == sandbox_fingerprints.get(relative)
-            else previous
-        )
+        original = old_by_new.get(relative, relative)
+        previous = current.get(original, "unknown")
+        if previous == "unknown" and legacy_paths is not None and original in legacy_paths:
+            previous = "agent"
+        if fingerprint == sandbox_fingerprints.get(relative) and relative in sandbox_values:
+            result[relative] = sandbox_values[relative]
+        elif fingerprint == (reviewed_versions or {}).get(relative) and previous in {"rules", "balanced"}:
+            result[relative] = "agent"
+        else:
+            result[relative] = previous
     return result
 
 

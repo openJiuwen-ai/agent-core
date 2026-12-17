@@ -854,6 +854,45 @@ def _make_recluster_context_tool(plan: _ReclusterPlan, apply: _ReclusterApply) -
     )
 
 
+_ReviewContext = Callable[[str, str | None, str | None], Awaitable[Mapping[str, object]]]
+
+
+def _make_review_context_tool(review: _ReviewContext) -> LocalFunction:
+    async def review_context(action: str, path: str | None = None, replacement: str | None = None) -> ToolOutput:
+        try:
+            return ToolOutput(success=True, data=await review(action, path, replacement))
+        except ValueError as exc:
+            return ToolOutput(success=False, error=str(exc)[:300])
+        except Exception:
+            # Optional review must never fail the normal material collection.
+            return ToolOutput(success=False, error="This optional review is unavailable; continue collection.")
+
+    return LocalFunction(
+        card=ToolCard(
+            id="personal_context_review_context",
+            name="review_context",
+            description=(
+                "Optional review of old low-level pages after placing the new sources. "
+                "List candidates, read the complete page, then approve only a sound page, "
+                "or supply a revision preserving its facts, sources and headings. A proposal does not publish."
+            ),
+            input_params={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "read", "approve", "revise"]},
+                    "path": {"type": "string", "description": "Exact Context-relative page from list."},
+                    "replacement": {"type": "string", "description": "Full bounded Markdown for revise."},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+            parallel_safe=False,
+            idempotent=False,
+        ),
+        func=review_context,
+    )
+
+
 def make_personal_context_file_tools(
     operation: SysOperation,
     sandbox: Path,
@@ -861,6 +900,7 @@ def make_personal_context_file_tools(
     recluster_plan: _ReclusterPlan | None = None,
     recluster_apply: _ReclusterApply | None = None,
     relocations: dict[str, str] | None = None,
+    review_context: _ReviewContext | None = None,
 ) -> list[Tool | ToolCard]:
     """Return the exact model-visible file tool set for PersonalContext."""
 
@@ -875,6 +915,8 @@ def make_personal_context_file_tools(
     ]
     if recluster_plan is not None and recluster_apply is not None:
         tools.append(_make_recluster_context_tool(recluster_plan, recluster_apply))
+    if review_context is not None:
+        tools.append(_make_review_context_tool(review_context))
     return tools
 
 

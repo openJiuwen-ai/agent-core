@@ -62,6 +62,9 @@ from openjiuwen.harness.personal_context.context_usage import (
     context_update_lock,
     publish_with_usage,
 )
+from openjiuwen.harness.personal_context.collection_governance import (
+    CollectionPolicy, collection_policy, direct_children, preflight_local_moves, projected_direct_children,
+)
 from openjiuwen.harness.personal_context.file_tools import _ReclusterApply, _ReclusterPlan
 from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
 from openjiuwen.harness.personal_context.path_safety import (
@@ -1976,6 +1979,7 @@ def _validate_context_capacities(
     relocations: Mapping[str, str] | None = None,
     baseline_path_by_candidate: Mapping[str, str] | None = None,
     governance_sink: list[dict[str, str]] | None = None,
+    organization: CollectionPolicy | None = None,
 ) -> None:
     """Validate direct page and child-directory capacities throughout Context."""
 
@@ -2062,7 +2066,16 @@ def _validate_context_capacities(
             if baseline_subdirectories is not None:
                 allowed_subdirectories = max(allowed_subdirectories, baseline_subdirectories)
             if subdirectories > allowed_subdirectories:
-                exceed("subdirectory", directory, subdirectories, max_subdirectories, baseline_subdirectories)
+                relative = _relative_directory(context_root, directory)
+                baseline_directory = sources.get(relative) if sources is not None else None
+                can_buffer = False
+                if organization is not None and baseline_root is not None and baseline_directory is not None:
+                    can_buffer = organization["check_first_overflow"](
+                        context_root, directory, baseline=baseline_root,
+                        baseline_directory=baseline_directory, limit=max_subdirectories, moved=relocations,
+                    )
+                if not can_buffer:
+                    exceed("subdirectory", directory, subdirectories, max_subdirectories, baseline_subdirectories)
             record_pending("subdirectories", directory, subdirectories, max_subdirectories, baseline_subdirectories)
 
 
@@ -3663,6 +3676,7 @@ async def _finalize_semantic_context_hybrid(
     capacity_baseline_root: Path | None = None,
     capacity_relocations: Mapping[str, str] | None = None,
     capacity_baseline_path_by_candidate: Mapping[str, str] | None = None,
+    organization: CollectionPolicy | None = None,
 ) -> set[str]:
     if refresh_related_documents:
         changed = await _refresh_related_documents_hybrid(context_root, embed_texts=embed_texts)
@@ -3691,6 +3705,7 @@ async def _finalize_semantic_context_hybrid(
         baseline_root=capacity_baseline_root,
         relocations=capacity_relocations,
         baseline_path_by_candidate=capacity_baseline_path_by_candidate,
+        organization=organization,
     )
     return changed
 
@@ -9651,6 +9666,7 @@ class ContextPipelineService:
 
     def _agent_recluster_hooks(
         self, sandbox: Path, relocations: dict[str, str] | None = None,
+        *, organization: CollectionPolicy | None = None,
     ) -> tuple[_ReclusterPlan, _ReclusterApply]:
         """Bind the recluster_context tool to this run's sandbox and embedder."""
 
@@ -9664,7 +9680,11 @@ class ContextPipelineService:
             scope_paths: Sequence[str],
             group_names: Sequence[str] | None = None,
         ) -> Mapping[str, object]:
-            return await _agent_recluster_plan(
+            local = (
+                (await _cancel_safe_to_thread(organization["scope"], scope_paths))[0]
+                if organization is not None else None
+            )
+            result = await _agent_recluster_plan(
                 context_root,
                 scope_paths,
                 embed_texts=embed_texts,
@@ -9672,8 +9692,32 @@ class ContextPipelineService:
                 max_subdirectories_per_directory=max_subdirectories,
                 group_names=group_names,
             )
+            if organization is not None and local is not None:
+                def bounded_plan() -> tuple[Mapping[str, object], bool]:
+                    plan_mapping = cast(Mapping[str, str], result["mapping"])
+                    if plan_mapping:
+                        try:
+                            _preflight_agent_recluster_mapping(context_root, plan_mapping, [context_root / local])
+                            preflight_local_moves(context_root, plan_mapping, [local])
+                        except (BaseError, ValueError):
+                            # An inadmissible proposal does not prove that no
+                            # local plan can free space. Keep the limit in force.
+                            return {**result, "mapping": {}, "unassigned": list(plan_mapping)}, False
+                    children = direct_children(context_root / local)
+                    projected = projected_direct_children(local, children, plan_mapping)
+                    no_space = len(children) >= max_subdirectories and (
+                        len(projected) > max_subdirectories or len(children) == len(projected) == max_subdirectories
+                    )
+                    return result, no_space
+
+                result, no_space = await _cancel_safe_to_thread(bounded_plan)
+                if group_names is None and no_space:
+                    organization["record_full_scope_check"](local)
+            return result
 
         async def apply(mapping: Mapping[str, str], scope_paths: Sequence[str]) -> set[str]:
+            if organization is not None:
+                return await _cancel_safe_to_thread(organization["apply_local"], mapping, scope_paths)
             return await _agent_recluster_apply(
                 context_root,
                 mapping,
@@ -9842,6 +9886,7 @@ class ContextPipelineService:
             validate_agent_result = None
             completed_candidate = None
             completed_relocations: dict[str, str] = {}
+            completed_capacity_evidence: set[str] = set()
             completed_integrity_error: BaseException | None = None
             agent_start: Path | None = None
             rollback_candidate: Path | None = None
@@ -9856,6 +9901,7 @@ class ContextPipelineService:
                 preserve_existing_paths = requested == "agent" and candidate in {"balanced", "rules"}
                 processed["_filesystem_preserve_existing_paths"] = preserve_existing_paths
                 processed["_filesystem_capacity_exempt"] = preserve_existing_paths
+                processed.pop("_collection_organization", None)
                 relocations.clear()
                 await _cancel_safe_to_thread(_reset_filesystem_sandbox, sandbox)
                 await _cancel_safe_to_thread(
@@ -9931,6 +9977,22 @@ class ContextPipelineService:
 
                 changed_paths: set[str]
                 balanced_accepted_count = 0
+                organization: CollectionPolicy | None = None
+                if candidate == "agent" and effective_source_ids:
+                    from .context_levels import read_levels
+
+                    try:
+                        starting_levels = await _cancel_safe_to_thread(read_levels, self._home)
+                    except (OSError, ValueError):
+                        starting_levels = {}
+                    organization = collection_policy(
+                        sandbox / "context", start=context_baseline,
+                        original_paths=baseline_path_by_candidate, relocations=relocations,
+                        levels=starting_levels, final_context=self._context_root, source_root=self._source_meta_root,
+                        source_ids=set(effective_source_ids.values()), alias_targets=alias_targets,
+                        max_pages=self._config.max_pages_per_directory,
+                        max_children=self._config.max_subdirectories_per_directory,
+                    )
                 if candidate == "agent":
                     # The Agent owns the candidate filesystem.  It writes
                     # Markdown/descriptions; the return value is only a
@@ -9987,6 +10049,22 @@ class ContextPipelineService:
                             f"If a directory has {self._config.max_subdirectories_per_directory} or more direct "
                             "child directories, do not create another child there; choose another parent or add a "
                             "deeper grouping. "
+                        )
+                    collection_guidance = ""
+                    if organization is not None:
+                        collection_guidance = (
+                            "For local organization, first stage the new-source pages in the sandbox. "
+                            "Use recluster_context with one affected directory to plan a dry-run grouping, then "
+                            "apply only a valid local mapping. No recursive rewrites inside child directories. "
+                            "For a new topic under a full parent, try the automatic plan before asking its "
+                            "temporary overflow allowance; no extra subdirectory is allowed without actual "
+                            "new-source output and a qualifying plan. This does not change the ordinary page limit. "
+                            "After organizing new sources, optionally use review_context for old low-level pages. "
+                            "Read and explicitly approve or propose a revision; never directly edit old pages just "
+                            "for review. Skip unavailable or out-of-budget optional work. "
+                        )
+                        subdirectory_capacity_instruction += (
+                            "Only a validated first-overflow allowance can make an exception for a new topic. "
                         )
                     over_limit_entries, over_limit_omitted = _over_limit_prompt_directories(
                         sandbox / "context",
@@ -10066,6 +10144,7 @@ class ContextPipelineService:
                             + page_capacity_instruction
                             + subdirectory_capacity_instruction
                             + over_limit_instruction
+                            + collection_guidance
                             + "You may use move_path to move or rename Markdown files and directories "
                             "inside context/ without overwriting. After a move, manually update every affected "
                             "relative link and description.md navigation. Never delete, copy, or modify a "
@@ -10101,7 +10180,14 @@ class ContextPipelineService:
                             "only.\n" + json.dumps(payload, ensure_ascii=False, sort_keys=True)
                         )
                     )
-                    recluster_plan, recluster_apply = self._agent_recluster_hooks(sandbox, relocations)
+                    recluster_plan, recluster_apply = self._agent_recluster_hooks(
+                        sandbox, relocations, organization=organization,
+                    )
+
+                    async def review_context(action: str, path: str | None, replacement: str | None) -> Mapping[str, object]:
+                        assert organization is not None
+                        return await _cancel_safe_to_thread(organization["review"], action, path, replacement)
+
                     run_documents = _processed_documents(processed)
                     expected_turns = min(120, max(30, 3 * len(run_documents)))
 
@@ -10137,6 +10223,7 @@ class ContextPipelineService:
                             baseline_partition_path_by_identity=baseline_partitions,
                             relocations=relocations,
                             baseline_original_by_candidate=baseline_origins,
+                            organization=organization,
                         )
 
                     def validate_agent_result(
@@ -10144,6 +10231,7 @@ class ContextPipelineService:
                         check_result: Callable[[str, Path], list[str]] = check_agent_result,
                     ) -> list[str]:
                         nonlocal completed_candidate, completed_relocations, completed_integrity_error
+                        nonlocal completed_capacity_evidence
                         try:
                             errors = check_result(text, candidate_path)
                         except BaseError as error:
@@ -10159,6 +10247,8 @@ class ContextPipelineService:
                                 _remove_tree_entry(completed_candidate)
                             _copy_tree(candidate_path / "context", completed_candidate)
                             completed_relocations = dict(relocations)
+                            if organization is not None:
+                                completed_capacity_evidence = organization["snapshot_capacity_evidence"]()
                             completed_integrity_error = error
                             raise
                         if errors:
@@ -10173,6 +10263,8 @@ class ContextPipelineService:
                                 _remove_tree_entry(completed_candidate)
                             _copy_tree(candidate_path / "context", completed_candidate)
                             completed_relocations = dict(relocations)
+                            if organization is not None:
+                                completed_capacity_evidence = organization["snapshot_capacity_evidence"]()
                         return errors
 
                     if agent_start is not None:
@@ -10194,6 +10286,10 @@ class ContextPipelineService:
                         recluster_apply=recluster_apply,
                         relocations=relocations,
                         progress_hook=report_agent_turn,
+                        **({
+                            "review_context": review_context,
+                            "reset_organization": organization["reset_attempt"],
+                        } if organization is not None else {}),
                     )
                     agent_completed = True
                     del output
@@ -10254,6 +10350,7 @@ class ContextPipelineService:
                     alias_targets=alias_targets,
                     require_description=candidate == "agent",
                     require_single_h1=candidate == "agent",
+                    organization=organization,
                 )
                 if (
                     candidate == "agent"
@@ -10288,6 +10385,8 @@ class ContextPipelineService:
                         alias_targets=alias_targets,
                         repairable=True,
                     )
+                if organization is not None:
+                    processed["_collection_organization"] = organization
                 processed["_agent_changed_context_paths"] = changed_paths
                 processed["_agent_candidate_prepared"] = True
                 processed["_filesystem_candidate_prepared"] = True
@@ -10319,6 +10418,8 @@ class ContextPipelineService:
                             _copy_tree(completed_candidate, sandbox / "context")
                             relocations.clear()
                             relocations.update(completed_relocations)
+                            if organization is not None:
+                                organization["restore_capacity_evidence"](completed_capacity_evidence)
                         if rollback_candidate is not None:
                             _remove_tree_entry(rollback_candidate)
                         rollback_candidate = Path(tempfile.mkdtemp(
@@ -10341,6 +10442,9 @@ class ContextPipelineService:
                             processed["_agent_changed_context_paths"] = _changed_context_paths(
                                 sandbox / "context", context_baseline,
                             )
+                            if organization is not None:
+                                organization["discard_reviews"]()
+                                processed["_collection_organization"] = organization
                             return "agent"
                         if outcome == "rejected":
                             raise error
@@ -10360,6 +10464,8 @@ class ContextPipelineService:
                         _copy_tree(completed_candidate, sandbox / "context")
                         relocations.clear()
                         relocations.update(completed_relocations)
+                        if organization is not None:
+                            organization["restore_capacity_evidence"](completed_capacity_evidence)
                     partial = _select_agent_partial(
                         processed, sandbox=sandbox, baseline_root=baseline_root,
                         context_baseline=context_baseline, source_root=self._source_meta_root,
@@ -10373,6 +10479,9 @@ class ContextPipelineService:
                         processed["_agent_changed_context_paths"] = _changed_context_paths(
                             sandbox / "context", context_baseline,
                         )
+                        if organization is not None:
+                            organization["discard_reviews"]()
+                            processed["_collection_organization"] = organization
                         return "agent"
                     retry_documents = [
                         document for document in stage_documents
@@ -10887,6 +10996,7 @@ class ContextPipelineService:
                     capacity_baseline_path_by_candidate=cast(
                         Mapping[str, str] | None, processed.get("_baseline_path_by_candidate"),
                     ),
+                    organization=processed.get("_collection_organization"),
                 )
             await _cancel_safe_to_thread(
                 resolve_source_links,
@@ -10958,7 +11068,7 @@ class ContextPipelineService:
                 await _cancel_safe_to_thread(prepare_context_merge, baseline_root, candidate_context)
                 if baseline_root is not None else None
             )
-            from .context_levels import fingerprints, publication_levels
+            from .context_levels import LEGACY_LEVELS_MARKER, fingerprints, publication_levels
 
             sandbox_fingerprints = await _cancel_safe_to_thread(fingerprints, candidate_context)
             async with contextlib.nullcontext() if update_lock_held else context_update_lock(self._home):
@@ -11003,6 +11113,11 @@ class ContextPipelineService:
                         if migrated:
                             merged_fingerprints = await _cancel_safe_to_thread(fingerprints, candidate_context)
                             sandbox_fingerprints.update({path: merged_fingerprints[path] for path in migrated})
+                organization = processed.get("_collection_organization")
+                reviewed_versions = (
+                    await _cancel_safe_to_thread(organization["apply_reviews"])
+                    if isinstance(organization, Mapping) else {}
+                )
                 before_usage = {}
                 before = await _cancel_safe_to_thread(
                     _snapshot_context_nodes, self._context_root, relocations=relocations, usage=before_usage,
@@ -11034,6 +11149,7 @@ class ContextPipelineService:
                     baseline_path_by_candidate=live_path_by_candidate,
                     capacity_baseline_root=self._context_root,
                     governance_sink=governance_sink,
+                    organization=processed.get("_collection_organization"),
                 )
                 if governance_sink:
                     logger.info(
@@ -11058,9 +11174,12 @@ class ContextPipelineService:
                 if self._profile_callback is not None and isinstance(actual_profile, str):
                     self._profile_callback(service_id, run_id, actual_profile)
                 result = _count_published_nodes(before, after, relocations=relocations)
+                first_levels_publication = not _path_exists(self._home / LEGACY_LEVELS_MARKER)
                 levels = await _cancel_safe_to_thread(
-                    publication_levels, self._home, candidate_context, relocations=relocations,
+                    publication_levels, self._home, candidate_context, relocations=live_relocations,
                     sandbox_values=processed.get("_sandbox_levels", {}), sandbox_fingerprints=sandbox_fingerprints,
+                    reviewed_versions=reviewed_versions,
+                    legacy_paths=set(before) if first_levels_publication else None,
                 )
                 committed = False
 
@@ -11080,6 +11199,7 @@ class ContextPipelineService:
                             for source_id, previous in run_state.get("source_metadata_before", {}).items()
                         },
                         retry_cursor=processed.get("_publication_retry_cursor"),
+                        finish_legacy_levels=first_levels_publication,
                     )
                     committed = True
 
@@ -13149,6 +13269,7 @@ def _validate_filesystem_agent_result(
     baseline_partition_path_by_identity: Mapping[str, str] | None = None,
     relocations: Mapping[str, str] | None = None,
     baseline_original_by_candidate: Mapping[str, str] | None = None,
+    organization: CollectionPolicy | None = None,
 ) -> list[str]:
     """Validate one real Filesystem DeepAgent turn.
 
@@ -13194,6 +13315,7 @@ def _validate_filesystem_agent_result(
             baseline_original_by_candidate=baseline_original_by_candidate,
             alias_targets=alias_targets,
             require_single_h1=True,
+            organization=organization,
         )
         if (
             _processed_documents(processed)
@@ -13334,6 +13456,7 @@ def _validate_agent_candidate(
     relocations: Mapping[str, str] | None = None,
     baseline_original_by_candidate: Mapping[str, str] | None = None,
     alias_targets: Mapping[str, str] | None = None,
+    organization: CollectionPolicy | None = None,
 ) -> None:
     """Bound Agent-created Context files and reject unsafe files or deletions."""
 
@@ -13668,6 +13791,7 @@ def _validate_agent_candidate(
         baseline_root=baseline_root,
         relocations=relocations,
         baseline_path_by_candidate=baseline_original_by_candidate,
+        organization=organization,
     )
     _validate_description_navigation(
         context_root,
@@ -13988,6 +14112,7 @@ def _validate_candidate(
     baseline_path_by_candidate: Mapping[str, str] | None = None,
     capacity_baseline_root: Path | None = None,
     governance_sink: list[dict[str, str]] | None = None,
+    organization: CollectionPolicy | None = None,
 ) -> None:
     _assert_no_symlinks(context_root)
     if changed_paths is not None:
@@ -14017,6 +14142,7 @@ def _validate_candidate(
         relocations=relocations,
         baseline_path_by_candidate=baseline_path_by_candidate,
         governance_sink=governance_sink,
+        organization=organization,
     )
     _validate_description_navigation(
         context_root,

@@ -48,6 +48,12 @@ def test_publication_does_not_apply_candidate_level_to_concurrent_winner(tmp_pat
         tmp_path, candidate, relocations={}, sandbox_values={"主题/正文.md": "agent"},
         sandbox_fingerprints=fingerprints,
     ) == {"主题/正文.md": "balanced"}
+    # An approval of the pre-concurrency version cannot upgrade the winner.
+    assert context_levels.publication_levels(
+        tmp_path, candidate, relocations={}, sandbox_values={},
+        sandbox_fingerprints=context_levels.fingerprints(candidate), reviewed_versions=fingerprints,
+        legacy_paths={"主题/正文.md"},
+    ) == {"主题/正文.md": "balanced"}
 
 
 def test_agent_move_only_attributes_descriptions_that_actually_changed(tmp_path: Path) -> None:
@@ -94,8 +100,22 @@ def test_interrupted_publication_restores_body_levels_and_cursor_without_sandbox
         _write(tmp_path, "workspace/context/主题/正文.md", "新正文")
         _write(tmp_path, "workspace/context/主题/新页.md", "新页面")
 
+    # The same interruption fixture also exercises rollback after the legacy
+    # marker was written, but before the cursor commits.
+    from openjiuwen.harness.personal_context import context_pipeline
+
+    atomic = context_pipeline._atomic_write
+
+    def fail_cursor(path: Path, data: bytes) -> None:
+        if path == tmp_path / "state/cursors/source.json" and data == b"new-cursor":
+            raise OSError("interrupted after writing the legacy marker")
+        atomic(path, data)
+
     with monkeypatch.context() as patch:
-        patch.setattr(context_levels, "write_levels", fail_levels)
+        if concurrent_metadata:
+            patch.setattr(context_pipeline, "_atomic_write", fail_cursor)
+        else:
+            patch.setattr(context_levels, "write_levels", fail_levels)
         with pytest.raises(OSError):
             _publication.commit_publication(
                 tmp_path, changed_paths={"主题/正文.md", "主题/新页.md"},
@@ -103,11 +123,14 @@ def test_interrupted_publication_restores_body_levels_and_cursor_without_sandbox
                 cursor=("state/cursors/source.json", b"new-cursor"),
                 source_metadata={source_id: (b"old-source-version", b"new-source-version")},
                 retry_cursor=("state/cursors/source.json", b"old-progress-with-pending-version"),
+                finish_legacy_levels=True,
             )
     assert (tmp_path / "workspace/context/主题/正文.md").read_text(encoding="utf-8") == "新正文"
     if concurrent_metadata:
+        assert (tmp_path / context_levels.LEGACY_LEVELS_MARKER).is_file()
         _write(tmp_path, f"workspace/source-meta/{source_id}.md", "other-service-version")
     recover(tmp_path)
+    assert not (tmp_path / context_levels.LEGACY_LEVELS_MARKER).exists()
     recover(tmp_path)
     assert (tmp_path / "workspace/context/主题/正文.md").read_text(encoding="utf-8") == "旧正文"
     assert not (tmp_path / "workspace/context/主题/新页.md").exists()

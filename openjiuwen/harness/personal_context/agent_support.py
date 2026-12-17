@@ -60,6 +60,7 @@ from openjiuwen.harness.personal_context.file_tools import (
     _directory_snapshot,
     _ReclusterApply,
     _ReclusterPlan,
+    _ReviewContext,
 )
 from openjiuwen.harness.personal_context.file_tools import (
     make_personal_context_file_tools as _make_personal_context_file_tools,
@@ -703,6 +704,7 @@ def _make_agent(
     recluster_plan: _ReclusterPlan | None = None,
     recluster_apply: _ReclusterApply | None = None,
     relocations: dict[str, str] | None = None,
+    review_context: _ReviewContext | None = None,
 ) -> tuple[object, list[AgentRail]]:
     sys_operation = _make_sys_operation(sandbox)
     file_tools = _make_personal_context_file_tools(
@@ -711,6 +713,7 @@ def _make_agent(
         recluster_plan=recluster_plan,
         recluster_apply=recluster_apply,
         relocations=relocations,
+        review_context=review_context,
     )
     page_near_start = max(1, (max_pages_per_directory * 4 + 4) // 5)
     subdirectory_near_start = max(1, (max_subdirectories_per_directory * 4 + 4) // 5)
@@ -753,6 +756,20 @@ def _make_agent(
     else:
         tool_listing = "read_file, write_file, edit_file, glob, list_files, grep, and move_path"
         recluster_guidance = ""
+    overflow_rule = "do not create another child there. "
+    review_rule = ""
+    if review_context is not None:
+        tool_listing += ", and review_context"
+        overflow_rule = (
+            "do not assume spare capacity. Plan a local regroup first. A temporary new-topic child may be "
+            "allowed at validation only within the bounded first-overflow rule and with real source evidence. "
+        )
+        review_rule = (
+            "After staging the new-source results, use review_context to list and read relevant old low-level pages. "
+            "Approve only a whole page you checked, or propose a concise revision retaining facts and source links. "
+            "Do not edit old pages directly for optional review. Unavailable, over-budget, or uncertain reviews "
+            "can be skipped. This does not change the new-source results. "
+        )
     # Pass an explicit empty Workspace instead of a path string.  The factory
     # expands a string into the generic DeepAgent workspace schema (AGENT.md,
     # SOUL.md, memory, skills, ...), which is outside the PersonalContext sandbox contract.
@@ -795,10 +812,10 @@ def _make_agent(
             f"{max_pages_per_directory} or more ordinary Markdown pages, do not add another ordinary page there; "
             "choose another directory or create a focused child directory. "
             f"{subdirectory_near_guidance}When it contains "
-            f"{max_subdirectories_per_directory} or more, do not create another child there. "
+            f"{max_subdirectories_per_directory} or more, {overflow_rule}"
             "You may use move_path to move or rename Markdown files and directories inside context/ without "
             "overwriting. After a move, manually update affected relative links and description.md navigation. "
-            f"{recluster_guidance}"
+            f"{recluster_guidance}{review_rule}"
             "Never delete, copy, or modify a personal-context-managed-source marker; moving its complete page is "
             "allowed. Every newly created user-visible directory name and ordinary Markdown file stem must be "
             "NFC-normalized and use at most 20 Unicode characters. The final .md extension does not count. Keep "
@@ -1281,6 +1298,8 @@ async def run_personal_context_agent(
     recluster_apply: _ReclusterApply | None = None,
     relocations: dict[str, str] | None = None,
     progress_hook: Callable[[int], None] | None = None,
+    review_context: _ReviewContext | None = None,
+    reset_organization: Callable[[], None] | None = None,
 ) -> str:
     """Run a real DeepAgent with one in-place repair and one clean redo."""
 
@@ -1315,6 +1334,7 @@ async def run_personal_context_agent(
             recluster_plan=recluster_plan,
             recluster_apply=recluster_apply,
             relocations=relocations,
+            **({"review_context": review_context} if review_context is not None else {}),
         )
         return model, agent, rails
 
@@ -1404,6 +1424,8 @@ async def run_personal_context_agent(
             if relocations is not None:
                 relocations.clear()
                 relocations.update(initial_relocations)
+            if reset_organization is not None:
+                reset_organization()
         except Exception as exc:
             raise _agent_error("agent sandbox restore failed", fallback_allowed=False) from exc
         messages[:] = original_messages
