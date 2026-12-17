@@ -374,11 +374,13 @@ def test_session_memory_update_agent_keeps_caches_when_model_unchanged():
     from openjiuwen.core.context_engine.context.session_memory_manager import SessionMemoryUpdateAgent
 
     update_agent = SessionMemoryUpdateAgent(SessionMemoryConfig())
-    update_agent.bind_model_defaults(*_model_pair("dsv41"))
+    model, client = _model_pair("dsv41")
+    update_agent.bind_model_defaults(model, client)
     cached_agent = object()
     update_agent._agent = cached_agent
 
-    update_agent.rebind_model(*_model_pair("dsv41"))
+    # Same live binding (identical objects in production) keeps the caches.
+    update_agent.rebind_model(model, client)
 
     assert update_agent._agent is cached_agent
 
@@ -386,12 +388,35 @@ def test_session_memory_update_agent_keeps_caches_when_model_unchanged():
 def test_session_memory_manager_rebinds_shared_config_and_update_agent():
     manager = SessionMemoryManager(SessionMemoryConfig())
     manager.bind_model_defaults(*_model_pair("glm-52"))
+    manager._update_agent._agent = object()
+    manager._update_agent._direct_model = object()
 
     manager.rebind_model(*_model_pair("dsv41"))
 
     assert manager.config.model.model_name == "dsv41"
     assert manager._update_agent._config is manager.config
     assert manager._update_agent._config.model.model_name == "dsv41"
+    # The manager and update agent share one config object, so the update
+    # agent's change detection must still see the pre-switch binding and drop
+    # the caches built from it.
+    assert manager._update_agent._agent is None
+    assert manager._update_agent._direct_model is None
+
+
+def test_session_memory_update_agent_rebuilds_caches_on_client_change():
+    from openjiuwen.core.context_engine.context.session_memory_manager import SessionMemoryUpdateAgent
+
+    update_agent = SessionMemoryUpdateAgent(SessionMemoryConfig())
+    update_agent.bind_model_defaults(*_model_pair("glm-52"))
+    update_agent._agent = object()
+
+    model, client = _model_pair("glm-52")
+    client.api_key = "other-key"
+    update_agent.rebind_model(model, client)
+
+    # Same model name but a different client binding still invalidates caches.
+    assert update_agent._agent is None
+    assert update_agent._config.model_client is client
 
 
 def test_context_processor_rail_syncs_session_memory_model_from_live_agent():
@@ -420,14 +445,16 @@ def test_context_processor_rail_syncs_processor_configs_for_new_contexts():
     )
     from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
 
+    default_model, default_client = _model_pair("glm-52")
     memory = SessionMemoryConfig()
-    memory.model, memory.model_client = _model_pair("glm-52")
+    memory.model, memory.model_client = default_model, default_client
     compressor_cfg = SessionMemoryCompressorConfig(enabled=True, memory=memory)
 
     rail = ContextProcessorRail(preset=False)
     rail._all_processors = [("SessionMemoryCompressor", compressor_cfg)]
+    rail._default_model_binding = (default_model, default_client)
     rail._session_memory_mgr = SessionMemoryManager(memory)
-    rail._session_memory_mgr.bind_model_defaults(*_model_pair("glm-52"))
+    rail._session_memory_mgr.bind_model_defaults(default_model, default_client)
     rail._agent = SimpleNamespace(
         react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=_model_pair("dsv41")[0],
                                                             model_client_config=_model_pair("dsv41")[1]))
@@ -435,5 +462,60 @@ def test_context_processor_rail_syncs_processor_configs_for_new_contexts():
 
     rail._sync_session_memory_model()
 
+    assert compressor_cfg.memory.model.model_name == "dsv41"
+    assert compressor_cfg.memory.model_client.model_name == "dsv41"
+
+
+def test_context_processor_rail_keeps_explicit_processor_model_on_switch():
+    from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+        SessionMemoryCompressorConfig,
+    )
+    from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
+
+    default_model, default_client = _model_pair("glm-52")
+    explicit_model, explicit_client = _model_pair("dsv41")
+    memory = SessionMemoryConfig()
+    memory.model, memory.model_client = explicit_model, explicit_client
+    compressor_cfg = SessionMemoryCompressorConfig(enabled=True, memory=memory)
+
+    rail = ContextProcessorRail(preset=False)
+    rail._all_processors = [("SessionMemoryCompressor", compressor_cfg)]
+    rail._default_model_binding = (default_model, default_client)
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=_model_pair("glm5.3")[0],
+                                                            model_client_config=_model_pair("glm5.3")[1]))
+    )
+
+    rail._sync_session_memory_model()
+
+    # An explicit model binding is a user choice; the session switch must not
+    # override it, even when the user's model happens to equal the old or new
+    # session model by name.
+    assert compressor_cfg.memory.model is explicit_model
+    assert compressor_cfg.memory.model_client is explicit_client
+
+
+def test_context_processor_rail_fills_unset_processor_model_on_switch():
+    from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+        SessionMemoryCompressorConfig,
+    )
+    from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
+
+    default_model, default_client = _model_pair("glm-52")
+    memory = SessionMemoryConfig()
+    compressor_cfg = SessionMemoryCompressorConfig(enabled=True, memory=memory)
+
+    rail = ContextProcessorRail(preset=False)
+    rail._all_processors = [("SessionMemoryCompressor", compressor_cfg)]
+    rail._default_model_binding = (default_model, default_client)
+    rail._session_memory_mgr = SessionMemoryManager(memory)
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=_model_pair("dsv41")[0],
+                                                            model_client_config=_model_pair("dsv41")[1]))
+    )
+
+    rail._sync_session_memory_model()
+
+    # Configs with no model at all pick up the switched session model.
     assert compressor_cfg.memory.model.model_name == "dsv41"
     assert compressor_cfg.memory.model_client.model_name == "dsv41"
