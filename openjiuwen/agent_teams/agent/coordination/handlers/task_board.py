@@ -181,7 +181,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
             payload.task_id,
             is_self_human,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_unless_exhausted(content)
 
     async def on_task_revoked(self, event: EventMessage) -> None:
         """A task this member held was reassigned away by the leader.
@@ -215,7 +215,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
             member_name,
             payload.task_id,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_unless_exhausted(content)
 
     async def on_task_cancelled(self, event: EventMessage) -> None:
         """A task was cancelled; steer its assignee off it if that's me.
@@ -247,7 +247,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
             member_name,
             payload.task_id,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_unless_exhausted(content)
 
     async def on_task_updated(self, event: EventMessage) -> None:
         """A task's content was edited; tell its assignee to re-read if me.
@@ -279,7 +279,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
             member_name,
             payload.task_id,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_unless_exhausted(content)
 
     async def on_task_plan_decision(self, event: EventMessage) -> None:
         """Notify a member when the leader approves or rejects its plan."""
@@ -308,7 +308,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
             ),
             task_id=payload.task_id,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_unless_exhausted(content)
 
     async def on_task_submitted_for_review(self, event: EventMessage) -> None:
         """A task entered the verify gate; wake its reviewers to act.
@@ -343,7 +343,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
             member_name,
             payload.task_id,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_unless_exhausted(content)
 
     async def on_task_revision_requested(self, event: EventMessage) -> None:
         """A reviewer failed the task; steer its author back to rework.
@@ -375,7 +375,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
             member_name,
             payload.task_id,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_unless_exhausted(content)
 
     async def on_task_verified(self, event: EventMessage) -> None:
         """A reviewer passed the task; free its author to pick up new work.
@@ -404,7 +404,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
             member_name,
             payload.task_id,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_unless_exhausted(content)
 
     async def on_task_board_event(self, event: EventMessage) -> None:
         """Nudge idle agent on TASK_CREATED/UPDATED/COMPLETED/CANCELLED/UNBLOCKED/RELEASED.
@@ -487,6 +487,14 @@ class TaskBoardHandler(BaseCoordinationHandler):
                 prompts arrive via the TASK_EVENTS path so polling
                 should not re-trigger them.
         """
+        # 耗尽成员已被摘牌回池：看板 survey 只会让它再跑一轮死在同一个模型错误上。
+        # 闸与 stale-claim 自愈清扫同口径，leader / 未接线宿主为 False 不受影响。
+        if self._member_exhausted():
+            team_logger.info(
+                "[{}] skip idle nudge: member exhausted this dispatch cycle",
+                member_name,
+            )
+            return
 
         async def render_board() -> str | None:
             all_tasks = await self._infra.task_manager.list_tasks()
