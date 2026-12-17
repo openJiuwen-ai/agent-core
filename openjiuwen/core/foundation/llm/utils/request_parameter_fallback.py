@@ -158,12 +158,14 @@ class RequestParameterFallback:
         scoped = is_disabled_thinking_fallback_allowed()
         retry_temperature = scoped or self._retry_without_temperature
         retry_disabled_thinking = scoped or self._retry_without_disabled_reasoning
-        if (
-            not retry_temperature
-            and not retry_disabled_thinking
-            and not self._retry_without_stop
-            and not self._retry_without_top_p
-            and not self._retry_fields
+        if not any(
+            (
+                retry_temperature,
+                retry_disabled_thinking,
+                self._retry_without_stop,
+                self._retry_without_top_p,
+                self._retry_fields,
+            )
         ):
             return await create(**params)
 
@@ -179,6 +181,7 @@ class RequestParameterFallback:
             try:
                 result = await create(**request_params)
             except Exception as exc:
+                rejected_field = self._refused_retry_field(request_params, exc)
                 if self._retry_without_stop and "stop" in request_params and self._rejects_stop(exc):
                     request_params = self._without_stop(request_params)
                     rejected_stop = True
@@ -195,7 +198,7 @@ class RequestParameterFallback:
                     rejected_sampling["top_p"] = self._sent_value(request_params, "top_p")
                     request_params = self._without_field(request_params, "top_p")
                     rejected_option = "top_p"
-                elif (rejected_field := self._refused_retry_field(request_params, exc)) is not None:
+                elif rejected_field is not None:
                     rejected_fields.append(rejected_field)
                     request_params = self._without_field(request_params, rejected_field)
                     rejected_option = rejected_field
