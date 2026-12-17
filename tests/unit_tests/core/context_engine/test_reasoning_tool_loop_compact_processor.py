@@ -357,6 +357,27 @@ class TestReasoningToolLoopCompactProcessor:
         assert not _loop_summary_messages(messages)
 
     @pytest.mark.asyncio
+    async def test_disabled_config_skips_compaction_on_active_compress(self):
+        config = ReasoningToolLoopCompactProcessorConfig(
+            enabled=False,
+            consecutive_threshold=3,
+            bailout_threshold=2,
+        )
+        ctx = await _create_context(config)
+        session = _FakeSession()
+        ctx.set_session_ref(session)
+        await ctx.add_messages(UserMessage(content="请生成研究想法"))
+        for index in range(1, 4):
+            await ctx.add_messages(_todo_round(index))
+
+        await ctx.compress_context()
+
+        messages = ctx.get_messages()
+        assert sum(1 for msg in messages if isinstance(msg, AssistantMessage) and msg.tool_calls) == 3
+        assert not _loop_summary_messages(messages)
+        assert session.get_state(LOOP_COMPACT_BAILOUT_STATE_KEY) is None
+
+    @pytest.mark.asyncio
     async def test_reasoning_rule_preferred_when_both_rules_match(self):
         """When both rules are simultaneously satisfied, the reasoning+tools rule wins.
 
