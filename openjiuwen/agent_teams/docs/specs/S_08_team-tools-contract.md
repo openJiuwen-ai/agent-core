@@ -234,9 +234,10 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
       源态 CAS）完成，阈值/轮数/停摆语义见 `S_22`。
     `view_task(action=in_review)` 是 reviewer 拉取待验证任务的入口。
 21. **dispatch_mode 是静态 spec 配置，`build_team` 不选择协调模式**（F_62）。系统提示词与
-    工具描述按模式在构建期装配、每套一份、互不混写；`build_team` 的运行时开关只有
-    `enable_hitt` / `enable_task_verification`（后者是提示词驱动的"验证预期"开关，覆盖值
-    随 spec 记录的 `dispatch_mode` 一起写进 `team_info` 行——行是记录，spec 是运行时真相）。
+    工具描述按模式在构建期装配、每套一份、互不混写；`build_team` 向模型暴露的运行时开关只有
+    `enable_hitt`。`enable_task_verification` 仍写在 `team_info` 行上（spec 默认，行是记录），
+    模型传入的同名参数被忽略，返回值也不再带 `task_verification=`。是否指定验收人由派单提示决定，
+    不由这个开关决定。
 22. **`send_message` 的 `content` 有硬上限，超限即拒、且提示如何改走文件通道**（F_64）。
     `tool_message.MAX_CONTENT_CHARS`（当前 2000）以**字符**计——不依赖 tokenizer、不按语言
     分支，这个界只需量级正确。校验落在 `_SendMessageBase.invoke` 里、**`_dispatch` 之前**：

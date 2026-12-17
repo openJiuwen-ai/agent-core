@@ -537,6 +537,70 @@ class TeamAgent(BaseAgent):
         """Adopt a shared workspace manager (in-process member share)."""
         self._configurator.workspace_manager = manager
 
+    async def _maybe_persist_user_request(self, query: str | None) -> None:
+        """Write ``USER_REQUEST.md`` into the shared team workspace when possible.
+
+        Leader-only; no-op without a workspace or empty query. Failures are
+        logged and never raise — missing baseline must not block the round.
+
+        After the local write, acquires the workspace file lock (best-effort)
+        and calls ``TeamWorkspaceManager.auto_commit`` so DISTRIBUTED mode
+        pushes the baseline for remote members (S_13). Version-control-off
+        workspaces still get the on-disk file.
+        """
+        if self.role != TeamRole.LEADER:
+            return
+        ws = self._configurator.workspace_manager
+        if ws is None:
+            return
+        from openjiuwen.agent_teams.user_request import (
+            USER_REQUEST_FILENAME,
+            write_user_request,
+        )
+
+        member = self._member_name() or "leader"
+        locked = False
+        try:
+            try:
+                locked = await ws.acquire_lock(
+                    USER_REQUEST_FILENAME,
+                    member,
+                    member,
+                )
+            except Exception as exc:  # noqa: BLE001 — lock is best-effort
+                team_logger.debug(
+                    "[{}] USER_REQUEST lock skipped: {}",
+                    member,
+                    exc,
+                )
+            path = write_user_request(ws.workspace_path, query)
+            if path:
+                try:
+                    await ws.auto_commit(USER_REQUEST_FILENAME, member)
+                except Exception as exc:  # noqa: BLE001 — sync must not break round
+                    team_logger.warning(
+                        "[{}] USER_REQUEST auto_commit failed: {}",
+                        member,
+                        exc,
+                    )
+                team_logger.info(
+                    "[{}] USER_REQUEST baseline at {}",
+                    member,
+                    path,
+                )
+        except Exception as exc:  # noqa: BLE001 — never break the round
+            team_logger.warning(
+                "[{}] USER_REQUEST persist skipped: {}",
+                member,
+                exc,
+            )
+        finally:
+            if locked:
+                try:
+                    await ws.release_lock(USER_REQUEST_FILENAME, member)
+                except Exception:  # noqa: BLE001
+                    pass
+
     def share_checkpoints_with(self, other: "TeamAgent") -> None:
         """Share the leader's checkpoint namespace with another agent.
 
@@ -966,6 +1030,7 @@ class TeamAgent(BaseAgent):
         routed_payloads = self._initial_leader_route_payloads(raw_query)
         with self._observability_execution_scope(session):
             await self._coordination.start(session)
+            await self._maybe_persist_user_request(raw_query)
             try:
                 if routed_payloads is not None:
                     await self._dispatch_initial_leader_route(routed_payloads)
@@ -1024,6 +1089,7 @@ class TeamAgent(BaseAgent):
 
         with self._observability_execution_scope(session):
             await self._coordination.start(session)
+            await self._maybe_persist_user_request(raw_query)
             try:
                 if routed_payloads is not None:
                     await self._dispatch_initial_leader_route(routed_payloads)
