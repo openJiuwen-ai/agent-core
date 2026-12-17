@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from pathlib import Path
+
 import httpx
 import pytest
 from PIL import Image
@@ -132,8 +134,7 @@ def test_no_vision_keeps_text_and_skips_image_only(tmp_path, monkeypatch, profil
     assert result.skipped_offsets == (1,)
     assert result.items[0].visual_text == mixed.text_content
     assert result.items[0].content == mixed.content
-    assert stats["images_skipped"] == 2
-    assert stats["images_failed"] == 0
+    assert stats["images_total"] == stats["images_skipped"] == stats["images_failed"] == 0
 
 
 @pytest.mark.parametrize("supported", [True, False, None])
@@ -154,7 +155,15 @@ def test_unknown_native_capability_reuses_probe_only_for_image_input(tmp_path, m
     monkeypatch.setattr(visual, "_model", lambda *_a, **_k: model)
     monkeypatch.setattr(visual, "_read_image", read)
     config = _config(native=None)
-    _prepare(tmp_path, [_item(tmp_path, image=False)], config)
+    stale = _item(tmp_path, logical_id="stale")
+    Path(stale.images[0]["path"]).unlink()
+    unavailable = stale.model_copy(update={
+        "images": (*stale.images, {"id": "outside", "path": "", "mime_type": "image/png",
+                                   "error": "image_unavailable"}),
+    })
+    batch, stats = _prepare(tmp_path, [_item(tmp_path, image=False), unavailable], config)
+    assert batch.items[1].visual_text == stale.text_content
+    assert stats["images_total"] == 0
     assert not probes
     batch, stats = _prepare(tmp_path, [_item(tmp_path, text="")], config)
     assert probes == [model]
@@ -173,12 +182,17 @@ def test_failures_preserve_text_but_do_not_succeed_image_only(tmp_path, monkeypa
         raise failure("network failure with private detail")
 
     monkeypatch.setattr(visual, "_read_image", fail)
-    result, stats = _prepare(tmp_path, [_item(tmp_path), _item(tmp_path, logical_id="pure", text="")], _config())
+    mixed = _item(tmp_path)
+    mixed = mixed.model_copy(update={
+        "images": (*mixed.images, {"id": "outside", "path": "", "mime_type": "image/png",
+                                   "error": "image_unavailable"}),
+    })
+    result, stats = _prepare(tmp_path, [mixed, _item(tmp_path, logical_id="pure", text="")], _config())
     assert result.success_offsets == (0,)
     assert result.items[0].visual_text == "本文说明了测试系统。"
     assert result.failures[0]["offset"] == 1
     assert "private detail" not in str(result)
-    assert stats["images_failed"] == 2
+    assert stats["images_total"] == stats["images_failed"] == 2
     assert stats["text_succeeded_image_failed_items"] == 0
     assert stats["_text_image_failed_ids"] == [result.items[0].logical_id]
 
