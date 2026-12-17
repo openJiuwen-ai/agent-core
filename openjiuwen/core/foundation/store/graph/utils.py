@@ -147,8 +147,12 @@ def safe_datetime_from_timestamp(timestamp: int | float, tz: Optional[tzinfo] = 
     except (OSError, OverflowError, ValueError):
         dt_utc = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=timestamp)
         if tz is None:
-            local_tz = datetime.now(timezone.utc).astimezone().tzinfo
-            return dt_utc.astimezone(local_tz).replace(tzinfo=None)
+            try:
+                return dt_utc.astimezone().replace(tzinfo=None)
+            except (OSError, OverflowError, ValueError):
+                # Some platforms also reject historical timestamps during local conversion.
+                local_tz = datetime.now(timezone.utc).astimezone().tzinfo
+                return dt_utc.astimezone(local_tz).replace(tzinfo=None)
         return dt_utc.astimezone(tz)
 
 

@@ -3,6 +3,7 @@
 
 """Unit tests for graph store utils."""
 
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
@@ -243,6 +244,28 @@ class TestSafeDatetimeFromTimestamp:
         assert graph_utils.safe_datetime_from_timestamp(-86400, tz=timezone.utc) == datetime(
             1969, 12, 31, 0, 0, 0, tzinfo=timezone.utc
         )
+
+
+    @staticmethod
+    @pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires POSIX TZ support")
+    def test_naive_fallback_uses_historical_dst(monkeypatch):
+        class FailingDatetime(datetime):
+            @classmethod
+            def fromtimestamp(cls, timestamp, tz=None):
+                raise OSError("native conversion unavailable")
+
+        monkeypatch.setattr(graph_utils, "datetime", FailingDatetime)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setenv("TZ", "America/New_York")
+                time.tzset()
+                for month, hour in [(1, 7), (7, 8)]:
+                    utc = datetime(1969, month, 15, 12, tzinfo=timezone.utc)
+                    assert graph_utils.safe_datetime_from_timestamp(
+                        utc.timestamp(), tz=None
+                    ) == datetime(1969, month, 15, hour)
+        finally:
+            time.tzset()
 
 
 class TestGetCurrentUtcTimestamp:
