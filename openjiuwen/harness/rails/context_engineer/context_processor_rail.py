@@ -544,6 +544,10 @@ class ContextProcessorRail(DeepAgentRail):
 
     def _rebind_processor_configs(self, model_config, model_client_config) -> None:
         old_model, old_client = self._default_model_binding or (model_config, model_client_config)
+        # Advance the "riding the default" tracking to the new binding so a
+        # second switch keeps propagating: after this call every followed
+        # config points at model_config, which is the new de-facto default.
+        self._default_model_binding = (model_config, model_client_config)
         for _key, cfg in self._all_processors:
             for target in (cfg, getattr(cfg, "memory", None)):
                 if target is None:
