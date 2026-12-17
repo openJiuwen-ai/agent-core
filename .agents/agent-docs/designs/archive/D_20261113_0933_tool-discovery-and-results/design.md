@@ -21,7 +21,8 @@ files:
 - openjiuwen/core/single_agent/ability_manager.py
 - openjiuwen/harness/tools/tool_discovery/tool_call.py
 - openjiuwen/harness/cli/rails/tool_tracker.py
-related: []
+related:
+- jiuwenswarm/D-20261123-1625-bilingual-progressive-tool-discovery
 archived-date: null
 lifecycle_history:
 - date: '2026-11-19'
@@ -34,9 +35,6 @@ lifecycle_history:
 path_topic: tool-discovery-and-results
 source_path_date: null
 source_path_date_note: 依据既有代码和实施资料补录，未发现这份设计的原始日期。
-related_pending:
-- jiuwenswarm/D-20261123-1625-bilingual-progressive-tool-discovery
-related_note: 这些专题原稿的身份已核实，待配套专题落地后补正式 related；本次仅保留可独立核验的当前关联。
 history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作为当时记录。原稿缺少 reviewers、approved-date、archived-date，正式历史审批及验收仍待凭据核实。
 ---
 

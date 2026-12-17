@@ -17,6 +17,7 @@ tags: []
 scope: 文件 Rail 的通用构造、绑定及注册失败回滚，附 TTSE 关闭交接入口
 related:
 - D-20261113-0933-experience-bank
+- jiuwenswarm/D-20261123-1040-plugin-runtime-lifecycle
 files: []
 module_note: Harness 负责文件 Rail 构造与绑定，TTSE 负责后台任务关闭与写入安全。按 Harness 入口命名。
 archived-date: null
@@ -31,9 +32,6 @@ lifecycle_history:
 path_topic: ttse-plugin-lifecycle
 source_path_date: null
 source_path_date_note: 依据既有代码和实施资料补录，未发现这份设计的原始日期。
-related_pending:
-- jiuwenswarm/D-20261123-1040-plugin-runtime-lifecycle
-related_note: 这些专题原稿的身份已核实，待配套专题落地后补正式 related；本次仅保留可独立核验的当前关联。
 history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作为当时记录。原稿缺少 reviewers、approved-date、archived-date，正式历史审批及验收仍待凭据核实。
 ---
 
