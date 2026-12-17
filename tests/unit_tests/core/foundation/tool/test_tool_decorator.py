@@ -628,3 +628,24 @@ class TestLocalFunctionPublicIdentity:
         assert schema["type"] == "object"
         assert "name" in schema["properties"]
         assert "child" in schema["properties"]
+
+    def test_schema_extractor_expands_mutual_references_per_path(self):
+        from pydantic import BaseModel
+        from openjiuwen.core.foundation.tool.utils.callable_schema_extractor import CallableSchemaExtractor
+
+        class Left(BaseModel):
+            right: "Right | None" = None
+
+        class Right(BaseModel):
+            left: Left | None = None
+
+        class Root(BaseModel):
+            left_root: Left
+            right_root: Right
+
+        properties = CallableSchemaExtractor.get_base_model_schema(Root)["properties"]
+        left_from_right = properties["right_root"]["properties"]["left"]["anyOf"][0]
+        right_from_left = properties["left_root"]["properties"]["right"]["anyOf"][0]
+
+        assert "right" in left_from_right["properties"]
+        assert "left" in right_from_left["properties"]
