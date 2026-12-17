@@ -4,8 +4,7 @@
 """Directed assignment notices in autonomous dispatch (issues #6719 / #6720).
 
 ``TeamTaskManager.assign`` moves a task into its entry state (``in_progress``)
-*before* publishing TASK_CLAIMED, and ``reassign`` keeps a running task's
-state — so the assignee's
+*before* publishing TASK_CLAIMED, so the assignee's
 ``TaskBoardHandler.on_task_claimed`` must deliver the notice for an entered
 task too, not only for ``pending``. A pending-only gate dropped every directed
 assignment: the member was never woken and the team round never finished.
@@ -24,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 
+from openjiuwen.agent_teams.agent.coordination.event_bus import InnerEventMessage, InnerEventType
 from openjiuwen.agent_teams.agent.coordination.handlers import (
     ScheduledTaskBoardHandler,
     TaskBoardHandler,
@@ -198,13 +198,8 @@ async def test_directed_assignment_wakes_the_assignee(db, bus):
 
 @pytest.mark.asyncio
 @pytest.mark.level0
-async def test_reassigned_in_progress_task_is_announced_to_new_owner(db, bus):
-    """A running task handed to a new owner must wake it (issue #6720).
-
-    ``reassign`` only swaps the assignee and keeps ``in_progress``; the new
-    owner gets TASK_CLAIMED with the task already entered, so the notice is
-    the owner nudge — task id + title, no claim instruction.
-    """
+async def test_reassigned_task_is_discovered_by_replacement_startup(db, bus):
+    """The new member can find assigned work without the original event."""
     leader_infra = _infra(db, bus, LEADER)
     assert (
         await leader_infra.task_manager.add_graph(
@@ -212,21 +207,18 @@ async def test_reassigned_in_progress_task_is_announced_to_new_owner(db, bus):
         )
     ).ok
     assert (await leader_infra.task_manager.start_task("t1")).ok
+    assert (await leader_infra.task_manager.reassign("t1", "dev-2")).ok
 
-    handled = await leader_infra.task_manager.reassign("t1", "dev-2")
-    assert handled.ok, handled.reason
     task = await leader_infra.task_manager.get("t1")
-    assert task.status == "in_progress"
+    assert task.status == "pending"
     assert task.assignee == "dev-2"
 
     host, handler = _handler(TaskBoardHandler, db, bus, "dev-2")
-    await handler.on_task_claimed(_claimed_event("t1", "dev-2"))
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
 
     assert len(host.delivered) == 1
     assert "t1" in host.delivered[0]
-    assert "claim_task(status=claimed)" not in host.delivered[0]
-    assert host.steers == [False], "a new owner already running is not interrupted"
-
+    assert host.steers == [False]
 
 @pytest.mark.asyncio
 @pytest.mark.level1

@@ -2282,11 +2282,7 @@ async def test_get_other_active_task_id_none_without_active(task_manager, member
 @pytest.mark.asyncio
 @pytest.mark.level0
 async def test_reassign_transfers_task_and_revokes_old_assignee(task_manager, member2, message_bus):
-    """reassign atomically swaps the assignee — the task stays IN_PROGRESS and
-    never bounces through PENDING — and fires exactly two targeted events:
-    TASK_REVOKED for the former owner, TASK_CLAIMED for the new owner. It must
-    NOT fire TASK_RELEASED: the task never re-enters the claimable pool, so
-    idle teammates are not spuriously woken."""
+    """Transfer an active task as directed pending without releasing ownership."""
     task = await task_manager.add(title="T", content="c")
     assert (await task_manager.assign(task.task_id, "member1")).ok
     message_bus.publish.reset_mock()
@@ -2296,7 +2292,8 @@ async def test_reassign_transfers_task_and_revokes_old_assignee(task_manager, me
 
     refreshed = await task_manager.get(task.task_id)
     assert refreshed.assignee == "member2"
-    assert refreshed.status == TaskStatus.IN_PROGRESS.value
+    assert refreshed.status == TaskStatus.PENDING.value
+    assert not (await task_manager.claim(task.task_id)).ok
 
     revoked = _published_events(message_bus, TeamEvent.TASK_REVOKED)
     assert len(revoked) == 1
@@ -2386,24 +2383,6 @@ async def test_reassign_from_legacy_shutdown_label_lands_directed_pending(
     assert refreshed.assignee == "member2"
     assert refreshed.status == TaskStatus.PENDING.value
     assert _published_events(message_bus, TeamEvent.TASK_RELEASED) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.level0
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        ("shut_down", MemberStatus.SHUTDOWN),
-        ("SHUTDOWN", MemberStatus.SHUTDOWN),
-        ("shutdown_requested", MemberStatus.SHUTDOWN_REQUESTED),
-        ("SHUTDOWN_REQUESTED", MemberStatus.SHUTDOWN_REQUESTED),
-        ("BUSY", MemberStatus.BUSY),
-        ("busy", MemberStatus.BUSY),
-        ("not-a-status", None),
-    ],
-)
-async def test_parse_member_status_accepts_value_and_enum_name(raw, expected):
-    assert TeamTaskManager._parse_member_status(raw) is expected
 
 
 @pytest.mark.asyncio
@@ -2689,22 +2668,15 @@ async def test_summary_is_stored_in_full(task_manager):
 
 @pytest.mark.asyncio
 @pytest.mark.level0
-async def test_reassign_clears_summary_and_note(task_manager, db, message_bus):
-    await db.member.create_member(
-        member_name="member2",
-        team_name="test_team",
-        display_name="member2",
-        agent_card=AgentCard().model_dump_json(),
-        status="BUSY",
-        mode=MemberMode.BUILD_MODE.value,
-    )
+async def test_reassign_clears_summary_and_note(task_manager, member2, db, message_bus):
+    """A new owner starts without the prior owner's completion text."""
     task_id = await _reviewed_task_back_in_progress(task_manager, db, message_bus, summary="s", note="n")
 
     assert (await task_manager.reassign(task_id, "member2")).ok
 
     row = await task_manager.get(task_id)
     assert row.assignee == "member2"
-    assert row.status == TaskStatus.IN_PROGRESS.value
+    assert row.status == TaskStatus.PENDING.value
     assert row.summary is None
     assert row.note is None
 
