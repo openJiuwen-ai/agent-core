@@ -277,6 +277,40 @@ class TestRestFulApi:
                 assert result["headers"]["Content-Type"] == "application/json"
                 assert result["data"] == response_data
 
+    @pytest.mark.parametrize(("key", "aliases"), [
+        ("itemId", {"alias": "itemId"}),
+        ("itemId", {"validation_alias": "itemId"}),
+        ("item_id", {"serialization_alias": "wire_id"}),
+        ("itemId", {"validation_alias": "itemId", "serialization_alias": "wire_id"}),
+    ])
+    async def test_invoke_substitutes_pydantic_path_alias(self, key, aliases):
+        class Params(BaseModel):
+            item_id: int = Field(**aliases, json_schema_extra={"location": "path"})
+            page: int = Field(default=2, json_schema_extra={"location": "query"})
+
+        card = RestfulApiCard(
+            name="get_item", method="GET", url=f"https://example.com/items/{{{key}}}", input_params=Params
+        )
+        session = self._create_mocked_session_context(self._create_json_response({"ok": True}))
+        with patch("aiohttp.ClientSession", return_value=session), self._ssl_mock_context():
+            await RestfulApi(card).invoke({key: 7})
+
+        assert session.request.call_args.args[1] == "https://example.com/items/7?page=2"
+
+    async def test_invoke_keeps_path_and_query_values_when_serialization_aliases_swap(self):
+        class Params(BaseModel):
+            item_id: int = Field(serialization_alias="page", json_schema_extra={"location": "path"})
+            page: int = Field(serialization_alias="item_id", json_schema_extra={"location": "query"})
+
+        card = RestfulApiCard(
+            name="get_item", method="GET", url="https://example.com/items/{item_id}", input_params=Params
+        )
+        session = self._create_mocked_session_context(self._create_json_response({"ok": True}))
+        with patch("aiohttp.ClientSession", return_value=session), self._ssl_mock_context():
+            await RestfulApi(card).invoke({"item_id": 7, "page": 2})
+
+        assert session.request.call_args.args[1] == "https://example.com/items/7?page=2"
+
     @pytest.mark.asyncio
     async def test_invoke_passes_proxy_to_request(self, restful_api):
         """Test proxy resolution is applied to the actual aiohttp request."""
