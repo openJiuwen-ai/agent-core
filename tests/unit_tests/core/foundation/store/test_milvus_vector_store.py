@@ -579,8 +579,11 @@ class TestMilvusVectorStoreAddDocs:
 
         await store.add_docs("milvus_vs_test_collection", docs)
 
-        # Verify client methods were called
-        mock_cli.describe_collection.assert_called_once_with(collection_name="milvus_vs_test_collection")
+        # add_docs now resolves full metadata via get_collection_metadata
+        # (describe_collection + describe_index), so it may be called more
+        # than once; assert the cached metadata instead of the call count.
+        meta = store._collection_metadata["milvus_vs_test_collection"]
+        assert meta["vector_field"] == "embedding"
         mock_cli.insert.assert_called_once()
         mock_cli.flush.assert_called_once_with(collection_name="milvus_vs_test_collection")
 
@@ -646,6 +649,57 @@ class TestMilvusVectorStoreAddDocs:
         # Verify client methods were called
         mock_cli.insert.assert_called_once()
         mock_cli.flush.assert_called_once_with(collection_name="milvus_vs_test_collection")
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.foundation.store.vector.milvus_vector_store.AsyncMilvusClient")
+    async def test_add_docs_enum_field_type_caches_metric(self, mock_milvus_cli):
+        """pymilvus >= 2.6 describe_collection returns DataType enums for "type".
+        The cached metadata must carry the real metric from describe_index
+        instead of leaving search to fall back to COSINE on L2/IP collections."""
+        mock_cli = AsyncMock()
+        mock_cli.list_databases.return_value = ["default"]
+        mock_milvus_cli.return_value = mock_cli
+        mock_cli.describe_collection.return_value = {
+            "fields": [
+                {"name": "id", "type": MilvusDataType.VARCHAR},
+                {"name": "embedding", "type": MilvusDataType.FLOAT_VECTOR},
+                {"name": "text", "type": MilvusDataType.VARCHAR},
+            ]
+        }
+        mock_cli.describe_index.return_value = {"metric_type": "IP"}
+
+        store = MilvusVectorStore(milvus_uri="http://vector-host:19530")
+        docs = [{"id": "doc1", "embedding": [0.1, 0.2], "text": "Test document"}]
+        await store.add_docs("milvus_vs_enum_collection", docs)
+
+        meta = store._collection_metadata["milvus_vs_enum_collection"]
+        assert meta["vector_field"] == "embedding"
+        assert meta["distance_metric"] == "IP"
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.foundation.store.vector.milvus_vector_store.AsyncMilvusClient")
+    async def test_add_docs_string_field_type_still_detects_vector_field(self, mock_milvus_cli):
+        """Older pymilvus versions return plain strings for "type"; detection
+        must still work and cache the vector field."""
+        mock_cli = AsyncMock()
+        mock_cli.list_databases.return_value = ["default"]
+        mock_milvus_cli.return_value = mock_cli
+        mock_cli.describe_collection.return_value = {
+            "fields": [
+                {"name": "id", "type": "VARCHAR"},
+                {"name": "embedding", "type": "FLOAT_VECTOR"},
+                {"name": "text", "type": "VARCHAR"},
+            ]
+        }
+        mock_cli.describe_index.return_value = {"metric_type": "COSINE"}
+
+        store = MilvusVectorStore(milvus_uri="http://vector-host:19530")
+        docs = [{"id": "doc1", "embedding": [0.1, 0.2], "text": "Test document"}]
+        await store.add_docs("milvus_vs_str_collection", docs)
+
+        meta = store._collection_metadata["milvus_vs_str_collection"]
+        assert meta["vector_field"] == "embedding"
+        assert meta["distance_metric"] == "COSINE"
 
 
 class TestMilvusVectorStoreSearch:
@@ -875,6 +929,7 @@ class TestMilvusVectorStoreSearch:
                 {"name": "embedding", "type": "FLOAT_VECTOR"},
             ]
         }
+        mock_cli.describe_index.return_value = {"metric_type": "COSINE"}
 
         # Milvus COSINE returns similarity in [-1, 1] (larger = more similar)
         # distance=1.0 (most similar, cos_sim=1.0) -> score = (1.0 + 1.0) / 2.0 = 1.0
@@ -900,6 +955,36 @@ class TestMilvusVectorStoreSearch:
         assert results[0].score == 1.0
         assert results[1].score == 0.5
         assert results[2].score == 0.0
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.foundation.store.vector.milvus_vector_store.AsyncMilvusClient")
+    async def test_search_backfills_collection_metadata_cache(self, mock_milvus_cli):
+        """A cold cache must be backfilled on the read path too: without the
+        get_collection_metadata call, search() silently searched with the
+        COSINE default even when the collection index uses another metric."""
+        mock_cli = AsyncMock()
+        mock_cli.list_databases.return_value = ["default"]
+        mock_milvus_cli.return_value = mock_cli
+        mock_cli.describe_collection.return_value = {
+            "fields": [
+                {"name": "id", "type": "VARCHAR"},
+                {"name": "embedding", "type": "FLOAT_VECTOR"},
+                {"name": "text", "type": "VARCHAR"},
+            ]
+        }
+        mock_cli.describe_index.return_value = {"metric_type": "L2"}
+        mock_cli.search.return_value = [
+            [{"id": "doc1", "distance": 0.5, "score": 0.8, "entity": {"text": "T"}}]
+        ]
+
+        store = MilvusVectorStore(milvus_uri="http://vector-host:19530")
+        await store.search("milvus_vs_cold_collection", [0.1, 0.2], "embedding", top_k=1)
+
+        meta = store._collection_metadata["milvus_vs_cold_collection"]
+        assert meta["distance_metric"] == "L2"
+        assert meta["vector_field"] == "embedding"
+        # The actual search must use the real metric, not the COSINE default
+        assert mock_cli.search.call_args.kwargs["search_params"]["metric_type"] == "L2"
 
 
 class TestMilvusVectorStoreDeleteDocsByIds:
