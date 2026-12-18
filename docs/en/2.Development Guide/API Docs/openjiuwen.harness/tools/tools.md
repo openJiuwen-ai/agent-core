@@ -25,6 +25,14 @@ The tools of the [browser sub-agent](../subagents/browser_agent.md) (Playwright 
 | `PowerShellTool` | Execute a PowerShell command and return its output. |
 | `CodeTool` | Execute a code snippet in a sandboxed environment. |
 
+On local Windows, foreground PowerShell (including BashTool in auto or powershell mode)
+observes a single explicit `Start-Process -Verb RunAs` with a literal program and optional
+single argument string. Existing permission checks still apply. In `data.windows_elevation`,
+`cancelled`, `access_denied` and `launch_failed` describe launch errors; `exited_ok` and
+`command_failed` reflect the child exit code. Background requests return `not_started`;
+missing results and timeouts are `unknown`. Elevated console output is not captured.
+Stop on cancellation. Otherwise verify the target read-only; outer shell success is not proof.
+
 ### Audio
 
 | Tool | Description |

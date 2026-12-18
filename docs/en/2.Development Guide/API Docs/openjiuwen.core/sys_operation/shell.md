@@ -33,6 +33,9 @@ Asynchronously execute Shell command.
 * **environment** (Dict[str, str], optional): Custom environment variables.
 * **options** (Dict[str, Any], optional): Extended configuration options. Supports the following keys:
   * **encoding** (str, optional): Character encoding for the output stream. Default value: `"utf-8"`.
+  * **observe_windows_elevation** (bool, optional): Local Windows only. For an explicitly authorized,
+    standalone literal PowerShell `Start-Process -Verb RunAs`, wait and report launch or child
+    status as JSON in stdout. The normal exit code still refers to the outer shell. Default: `False`.
 
 **Returns**:
 
