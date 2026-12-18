@@ -18,7 +18,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/spawn/`、`openjiuwen/agent_teams/agent/spawn_manager.py`、`openjiuwen/agent_teams/agent/stream_controller.py`、`openjiuwen/agent_teams/agent/payload.py`、`openjiuwen/agent_teams/agent/agent_configurator.py`、`openjiuwen/agent_teams/worktree/`、`openjiuwen/agent_teams/context.py` |
-| 最近一次修订日期 | 2026-10-28 |
+| 最近一次修订日期 | 2026-12-17 |
 | 关联 feature | F_38_team-teammate-worktree-isolation-agenttool.md、F_28_native-harness-team-adoption.md、F_60_native-harness-pause-abort-resume.md、F_69_cwd-workspace-project-root-separation.md、F_74_leader-member-activity-and-team-idle.md、F_77_team-idle-requires-a-settled-task-board.md、F_79_team-scoped-skill-library-and-visibility.md、F_80_fork-identity-conversion.md、F_84_task-creation-starts-members.md、F_125_team-expert-catalog-and-spawn.md；bugfix B_10_task-assigned-to-retired-member-stalls.md |
 
 ## 范围 / 边界
@@ -237,8 +237,9 @@ author_email: chengshuo5@huawei.com
     与 `StreamController.stop()`（均 `suppress(asyncio.CancelledError, Exception)`，
     await 已 cancel 的 task）里的 suppress 是 invariant——caller 已经表态要拆掉这
     条链，再把异常往外抛会污染上层 shutdown。重构清理路径时必须保留，并检查
-    `import contextlib` 还在（之前漏过一次）。`shutdown_all_handles` 自己不 suppress，
-    它逐个走 `cleanup_teammate` 并 `try/except` 记日志后继续。
+    `import contextlib` 还在（之前漏过一次）。`shutdown_all_handles` 对本次关闭的成员并发调用
+    `cleanup_teammate`，等所有成员清理结束后按成员记录异常。单个成员退出慢不能阻塞其他成员开始清理。
+    见[多成员收尾回归记录](../../bugfix/agent_teams/B_20261217_1113_concurrent-teammate-shutdown.md)。
 13. **transient-retry 状态是 per-cycle 私有**：`_retry_attempt` /
     `_swallow_failed_round` 由 `StreamController.start()` 在每个 run cycle 入口重置，
     `_swallow_failed_round` 另在每个 round `started` 事件上清零（`_map_round`）。

@@ -130,3 +130,62 @@ async def test_wire_skips_when_leader_or_agent_ref_missing() -> None:
     handle_no_ref = InProcessSpawnHandle(process_id="inproc-test", agent_ref=None)
     sm._wire_inprocess_chunk_forward(handle_no_ref)
     assert handle_no_ref.chunk_forward is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_shutdown_all_handles_waits_for_concurrent_cleanup(monkeypatch) -> None:
+    """A blocked teammate must not delay the others or let shutdown return early."""
+    sm = _make_spawn_manager_with(_make_stream_controller("leader", role=TeamRole.LEADER))
+    release = asyncio.Event()
+    slow_started = asyncio.Event()
+    other_started = asyncio.Event()
+
+    async def stop_slow() -> None:
+        slow_started.set()
+        await release.wait()
+
+    async def stop_other() -> None:
+        other_started.set()
+
+    slow = _make_handle_with(_make_stream_controller("slow"))
+    other = _make_handle_with(_make_stream_controller("other"))
+    monkeypatch.setattr(slow, "stop_health_check", stop_slow)
+    monkeypatch.setattr(other, "stop_health_check", stop_other)
+    sm.spawned_handles.update(slow=slow, other=other)
+
+    shutdown = asyncio.create_task(sm.shutdown_all_handles())
+    try:
+        await asyncio.wait_for(slow_started.wait(), timeout=1)
+        await asyncio.wait_for(other_started.wait(), timeout=1)
+        assert not shutdown.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(shutdown, timeout=1)
+
+    assert not sm.spawned_handles
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_shutdown_all_handles_isolates_cleanup_failure(monkeypatch) -> None:
+    """A failed cleanup must not skip a sibling or run again on repeated shutdown."""
+    sm = _make_spawn_manager_with(_make_stream_controller("leader", role=TeamRole.LEADER))
+    sm.spawned_handles.update(
+        broken=_make_handle_with(_make_stream_controller("broken")),
+        healthy=_make_handle_with(_make_stream_controller("healthy")),
+    )
+    cleanup = sm.cleanup_teammate
+    attempted: list[str] = []
+
+    async def fail_one(member_name: str) -> None:
+        attempted.append(member_name)
+        if member_name == "broken":
+            raise RuntimeError("cleanup failed")
+        await cleanup(member_name)
+
+    monkeypatch.setattr(sm, "cleanup_teammate", fail_one)
+    await sm.shutdown_all_handles()
+    assert not sm.spawned_handles
+    await sm.shutdown_all_handles()
+    assert sorted(attempted) == ["broken", "healthy"]
