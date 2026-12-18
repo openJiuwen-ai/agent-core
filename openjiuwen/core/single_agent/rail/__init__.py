@@ -1,6 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """Rail & Callback public API."""
+
 from openjiuwen.core.single_agent.rail.base import (
     EVENT_METHOD_MAP,
     AgentCallback,
@@ -22,7 +23,6 @@ from openjiuwen.core.single_agent.rail.base import (
     rail,
     termination_reason_of,
 )
-
 from openjiuwen.core.single_agent.rail.tool_budget_audit import (
     ToolAuditEntry,
     ToolBudgetAuditConfig,
