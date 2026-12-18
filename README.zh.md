@@ -29,6 +29,16 @@
 pip install -U openjiuwen
 ```
 
+在 Windows PowerShell 中，可以使用虚拟环境安装。下列命令通过虚拟环境中的 Python 调用 pip，无需先激活环境。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -U openjiuwen
+.\.venv\Scripts\python.exe -m pip show openjiuwen
+```
+
+检查输出中的 `Location`，确认 openJiuwen 安装在该虚拟环境的 `Lib\site-packages` 中。
+
 ### 样例
 
 #### WorkflowAgent
