@@ -24,6 +24,7 @@ from openjiuwen.core.foundation.tool.base import Tool
 from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.shell._windows_elevation import observe_elevation
 from openjiuwen.harness.tools.shell.bash._output import (
     CommandOutput,
     render_partial_on_failure,
@@ -251,6 +252,13 @@ class BashTool(Tool):
         if p.workdir and not os.path.isdir(resolved_cwd):
             return ToolOutput(success=False, error=f"workdir does not exist: {resolved_cwd}")
 
+        observation = await observe_elevation(
+            self._operation, p.command, cwd=resolved_cwd, timeout=p.timeout,
+            background=p.run_in_background, shell_type=p.shell_type,
+        )
+        if observation is not None:
+            return observation
+
         warning = get_destructive_warning(p.command)
 
         if p.description:
@@ -352,6 +360,14 @@ class BashTool(Tool):
             if guard is not None:
                 yield guard
                 return
+
+        observation = await observe_elevation(
+            self._operation, p.command, cwd=resolved_cwd, timeout=p.timeout,
+            background=p.run_in_background, shell_type=p.shell_type,
+        )
+        if observation is not None:
+            yield observation
+            return
 
         warning = get_destructive_warning(p.command)
 
