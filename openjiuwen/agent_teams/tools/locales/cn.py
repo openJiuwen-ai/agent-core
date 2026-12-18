@@ -25,11 +25,6 @@ STRINGS: dict[str, str] = {
         "predefined_members 中声明的 HUMAN_AGENT 成员也会被跳过。"
         "用户表达「我要加入团队」时设为 true；明确不需要人类协作时设为 false"
     ),
-    "build_team.enable_task_verification": (
-        "本团队实例是否要求任务校验。可选 true / false / 不传（继承 TeamAgentSpec 配置）。"
-        "开启后你在创建任务时应按自己的判断为任务指派 0~N 个 reviewer（关键交付必配、"
-        "琐碎任务可不配）；带 reviewer 的任务完成后进入验收，通过才算完成"
-    ),
     # ===== clean_team ==========================================================
     # clean_team._desc lives in descs/cn/clean_team.md
     # ===== spawn_teammate ======================================================

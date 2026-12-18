@@ -60,6 +60,7 @@ from openjiuwen.agent_teams.prompts.messages import (
     diff_roster,
 )
 from openjiuwen.agent_teams.schema.team import TeamRole
+from openjiuwen.agent_teams.user_request import user_request_path
 from openjiuwen.core.common.logging import team_logger
 
 if TYPE_CHECKING:
@@ -72,8 +73,23 @@ TEAM_CONTEXT_STATE_KEY = "team_prompt_context"
 _IDENTITY_EMITTED = "identity_emitted"
 _TEAM_INFO_MTIME = "team_info_mtime"
 _TEAM_WORKSPACE_REFERENCE = "team_workspace_reference"
+_USER_REQUEST_PRESENT = "user_request_present"
 _ROSTER_MTIME = "roster_mtime"
 _ROSTER = "roster"
+
+
+def _user_request_present(workspace_path: str | None) -> int:
+    """1 when ``USER_REQUEST.md`` exists, else 0.
+
+    The team-info line is only the path. A Follow-up changes the file's
+    mtime and body, not that line, so it must not re-announce team info.
+    """
+    if not workspace_path:
+        return 0
+    try:
+        return 1 if user_request_path(workspace_path).is_file() else 0
+    except OSError:
+        return 0
 
 # Stable contract tokens for the <team-event> ``kind`` attribute.
 ROSTER_EVENT_KIND = "roster"
@@ -232,10 +248,18 @@ class TeamContextTracker:
         )
 
     async def _team_info_body(self, baseline: dict[str, Any], updated: dict[str, Any]) -> str | None:
-        """Render team metadata when its ``updated_at`` probe has moved.
+        """Render team metadata when its probes have moved.
 
         Re-announced rather than replaced on change: the previous block stays in
         history as the fact it was at the time.
+
+        Probes (all must stay put to skip):
+
+        * team row ``updated_at``
+        * workspace path / mount reference
+        * whether ``USER_REQUEST.md`` exists, for members other than the
+          leader (the path line appears or disappears; a Follow-up does not
+          re-announce). The leader is not told the filename.
 
         **Nothing is announced until the team row exists.** A leader has no team
         on its first model calls -- ``build_team`` has not run yet -- while the
@@ -249,10 +273,19 @@ class TeamContextTracker:
             return None
         mtime = await self._team_backend.get_team_updated_at()
         reference = self._team_workspace_path or self._team_workspace_mount
-        if mtime == baseline.get(_TEAM_INFO_MTIME) and reference == baseline.get(_TEAM_WORKSPACE_REFERENCE):
+        mention_user_request = self._role != TeamRole.LEADER
+        request_present = (
+            _user_request_present(self._team_workspace_path) if mention_user_request else 0
+        )
+        if (
+            mtime == baseline.get(_TEAM_INFO_MTIME)
+            and reference == baseline.get(_TEAM_WORKSPACE_REFERENCE)
+            and request_present == baseline.get(_USER_REQUEST_PRESENT, 0)
+        ):
             return None
         updated[_TEAM_INFO_MTIME] = mtime
         updated[_TEAM_WORKSPACE_REFERENCE] = reference
+        updated[_USER_REQUEST_PRESENT] = request_present
         info = await self._team_backend.get_team_info()
         if info is None:
             return None
@@ -265,6 +298,7 @@ class TeamContextTracker:
             team_workspace_mount=self._team_workspace_mount,
             team_workspace_path=self._team_workspace_path,
             language=self._language,
+            include_user_request=mention_user_request,
         )
 
     async def _roster_block(self, baseline: dict[str, Any], updated: dict[str, Any]) -> str | None:

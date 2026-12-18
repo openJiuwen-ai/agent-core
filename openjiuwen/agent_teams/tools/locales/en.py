@@ -32,13 +32,6 @@ STRINGS: dict[str, str] = {
         "Use true when the user wants to join the team; false when human collaboration is "
         "explicitly out of scope"
     ),
-    "build_team.enable_task_verification": (
-        "Whether task verification is expected for this instance; accepts true / false / "
-        "omitted (inherit the TeamAgentSpec setting). When on, assign 0..N reviewers per task "
-        "by your own judgement when creating tasks (critical deliverables should carry "
-        "reviewers; trivial chores may skip them); a reviewed task only completes after "
-        "verification passes"
-    ),
     # ===== clean_team ==========================================================
     # clean_team._desc lives in descs/en/clean_team.md
     # ===== spawn_teammate ======================================================

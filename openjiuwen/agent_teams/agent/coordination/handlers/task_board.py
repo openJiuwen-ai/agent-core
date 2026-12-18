@@ -24,6 +24,7 @@ from openjiuwen.agent_teams.agent.coordination.handlers.base import BaseCoordina
 from openjiuwen.agent_teams.external.format import render_task_line
 from openjiuwen.agent_teams.i18n import t
 from openjiuwen.agent_teams.inbound_render import render_event
+from openjiuwen.agent_teams.review_delivery import build_review_request_body
 from openjiuwen.agent_teams.schema.events import EventMessage, TeamEvent
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.agent_teams.tools.database.engine import get_current_time
@@ -88,13 +89,14 @@ class TaskBoardHandler(BaseCoordinationHandler):
         super().__init__(host, blueprint, infra, poll_ctrl)
         # Per-run-cycle dedup for review steers: live
         # ``TASK_SUBMITTED_FOR_REVIEW`` and the startup replay share one
-        # key space so the same open ``(task_id, review_round)`` is not
-        # double-delivered between two ``INITIAL_POLL_TASK`` surveys
-        # (F_87). Cleared at the start of each ``on_initial_task_poll``
-        # — the same run-cycle boundary as ``team_completion.rearm()`` —
-        # so resume/recover that re-enqueues the survey can still replay
-        # an open IN_REVIEW after a prior live steer in this handler.
-        self._delivered_review_keys: set[tuple[str, int]] = set()
+        # key space so the same open ``(task_id, review_round, member)``
+        # is not double-delivered between two ``INITIAL_POLL_TASK``
+        # surveys (F_87 / F_90). Cleared at the start of each
+        # ``on_initial_task_poll`` — the same run-cycle boundary as
+        # ``team_completion.rearm()`` — so resume/recover that re-enqueues
+        # the survey can still replay an open IN_REVIEW after a prior
+        # live steer in this handler.
+        self._delivered_review_keys: set[tuple[str, int, str]] = set()
 
     async def _lookup_review_round(self, task_id: str) -> int:
         """Best-effort ``review_round`` for dedup keys (F_87).
@@ -116,6 +118,22 @@ class TaskBoardHandler(BaseCoordinationHandler):
             return 0
         return int(getattr(task, "review_round", 0) or 0)
 
+    async def _lookup_task_content(self, task_id: str) -> str:
+        """Best-effort task card. A DB glitch must not drop the review."""
+        try:
+            task = await self._infra.task_manager.get(task_id)
+        except Exception as exc:
+            team_logger.warning(
+                "[{}] task content lookup failed for {}: {}",
+                self._blueprint.member_name,
+                task_id,
+                exc,
+            )
+            return ""
+        if task is None:
+            return ""
+        return str(getattr(task, "content", "") or "")
+
     async def _deliver_review_request(
         self,
         *,
@@ -125,30 +143,49 @@ class TaskBoardHandler(BaseCoordinationHandler):
     ) -> bool:
         """Feed one ``task-review-request`` to the current member.
 
-        Returns ``False`` when this ``(task_id, review_round)`` was already
-        steered in the current run cycle (since the last
+        Returns ``False`` when this ``(task_id, review_round, member)`` was
+        already steered in the current run cycle (since the last
         ``INITIAL_POLL_TASK``). Callers that already know the member is a
         reviewer of ``task_id`` use this; identity checks stay at the call
         site so the live event can still fall through to the board survey
         for non-reviewers.
         """
-        key = (task_id, int(review_round or 0))
+        member_name = self._blueprint.member_name or ""
+        key = (task_id, int(review_round or 0), member_name)
         if key in self._delivered_review_keys:
             team_logger.debug(
                 "[{}] review request for {} round={} already delivered this run cycle",
-                self._blueprint.member_name,
+                member_name,
                 task_id,
                 key[1],
             )
             return False
         self._delivered_review_keys.add(key)
         await self._poll.resume_polls()
+        workspace = None
+        version_control = None
+        manager = getattr(self._infra, "workspace_manager", None)
+        if manager is not None:
+            workspace = getattr(manager, "workspace_path", None)
+            config = getattr(manager, "config", None)
+            if isinstance(config, dict):
+                version_control = config.get("version_control")
+            else:
+                version_control = getattr(config, "version_control", None)
+            if not isinstance(version_control, bool):
+                version_control = None
+        language = getattr(self._blueprint, "language", None) or "cn"
         content = render_event(
             kind="task-review-request",
-            body=t(
-                "dispatcher.task_submitted_for_review_to_reviewer",
+            body=build_review_request_body(
+                member_name=member_name,
                 task_id=task_id,
-                author=author or "?",
+                author=author,
+                review_round=key[1],
+                workspace_path=workspace,
+                language=language,
+                version_control=version_control,
+                task_content=await self._lookup_task_content(task_id),
             ),
             task_id=task_id,
         )

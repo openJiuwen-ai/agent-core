@@ -100,7 +100,7 @@ PostgreSQL / MySQL 后端（`engine.py`），不要用 SQLite。
 
 | 工具 | Leader | Teammate | 说明 |
 |---|---|---|---|
-| `build_team` | ✓ | | 入口工具 —— 描述里承载完整工作流。F_62：`enable_task_verification` 参数可覆盖 spec 默认（提示词驱动的"验证预期"开关）；dispatch_mode 是静态 spec 配置，**不在此选择**，spec 值随行记录进 `team_info` |
+| `build_team` | ✓ | | 入口工具 —— 描述里承载完整工作流。模型侧运行时开关只有 `enable_hitt`。`enable_task_verification` 不再作为参数或返回值出现，列仍留在 `team_info`。dispatch_mode 是静态 spec 配置，**不在此选择**，spec 值随行记录进 `team_info` |
 | `clean_team` | ✓（仅 temporary） | | 要求先关停每个 teammate；`lifecycle="persistent"` 时不接线（那类团队由 operator 经 SDK facade 拆除） |
 | `spawn_teammate` | ✓ | | 拉起一个普通 LLM teammate；可选 `model_config_allocator` 回调；扁平 schema `member_name`/`display_name`/`desc`/`prompt?`/`model_name?`。始终接线 |
 | `spawn_human_agent` | ✓ | | 拉起一个 HITT 人类成员；schema 仅 `member_name`/`display_name`/`desc`（无 `model_name`/`prompt`）；仅 `hitt_enabled()` 时接线 |

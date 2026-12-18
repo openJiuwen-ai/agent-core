@@ -6,7 +6,7 @@
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/prompts/`, `openjiuwen/agent_teams/rails/` |
-| 最近一次修订日期 | 2026-11-17 |
+| 最近一次修订日期 | 2026-12-17 |
 | 关联 feature | `F_18_hide-human-agent-role-from-teammate.md`、`F_25_external-cli-hardening-and-gemini.md`、`F_50_hitt-contract-roster-split-and-finish-md-externalization.md`、`F_51_external-cli-inbound-xml-and-tag-notice-relocation.md`、`F_52_unify-member-roster-and-static-sections.md`、`F_68_member-identity-out-of-prompt-prefix.md`、`F_70_team-context-into-history.md`、`F_72_nested-team-note-inside-annotated-block.md`、`F_73_team-debate-single-wrapup.md` |
 
 ## 范围 / 边界
@@ -70,6 +70,7 @@
     - **投递进度基线必须持久化在成员自己的 child `AgentSession`**（state key `team_prompt_context`，字段 `identity_emitted` / `team_info_mtime` / `roster_mtime` / `roster`）。`TeamPolicyRail` **每一轮都会被重建**（round 结束 native 进 TERMINATED，下次 start 重新 `RailSpec.build`），基线留内存等于每轮重发；pause/resume、stop→start 只是更严重的版本。该 state 与成员的对话历史存在同一个 agent-session 桶里，由同一次 `AgentStorage.save` 落盘，故两者不会漂移。
     - **先投递、后 `commit`**：`pending_text()` 只渲染不推进，`commit()` 由调用方在投递成功后调用；反过来写会在投递失败时永久丢掉一条公告。tracker **不持锁**——一个成员的 rail 钩子、CLI `send` 与事件补偿都在同一条协程上。
     - **名册消息必带 `<team-note kind="announcement-only">`**（文案 `i18n.team_context.roster_announcement_note`，嵌在该 `<team-event>` 内部，见不变量 28）：否则成员看到"有人加入"就会礼节性寒暄，白烧一轮 LLM + 一轮邮箱投递并连锁触发对方。
+    - **用户原话正文不经本通道注入**。`TeamContextTracker` 不因成员名是 `contract-verifier` 写入 `USER_REQUEST.md` 正文。自主模式在送审时由 `review_delivery.build_review_request_body` 读取该文件（[[F_90]]）。Leader 的 `team_info` 不写这个文件名。其他成员的 `team_info` 在文件存在时仍可带上路径。
 
 13a. **被覆盖的快照类输入整条剔除，只剔 teammate 的（[[F_71]]）**：`TeamPolicyRail.on_user_message` 在折入团队状态**之前**先给这批输入做减法——同一批里出现多条同 kind 的快照事件时，只留最后一条。四条硬约束：
     - **只有全量幂等快照才算快照**：`inbound_render.SNAPSHOT_EVENT_KINDS` 当前只有 `task-board`。增量（`roster-change`）与按主体分片的事件（`stale-claim` 带 `task_id`）丢掉早的那条就是丢信息，**不得**加进这个集合。
@@ -77,12 +78,17 @@
     - **只对非 LEADER 生效**：teammate 的板子是可认领工作队列，只有当前那份可执行；leader 的板子是全团队未完成工作，它读的正是相邻两份之间的差异（哪个任务出现、哪个动了）来决定重规划还是收尾，压掉就等于删掉它要看的信号。
     - **只作用于尚未写入的这一批**，历史一个字都不改——与不变量 13 的"只插入，不删除、不重写"同源。
 
-14. **探针语义**：`team_info` 用 `get_team_updated_at()`，名册用 `get_members_max_updated_at()`（状态变化不 bump，只有名册变动才 bump）；`identity` 恒定、无探针，靠基线里的一次性标志。**`team_info` 在团队行不存在时（leader 跑 `build_team` 之前，探针读 0）什么都不发**——工作区路径是 rail 构造参数、恒有值，不加这道闸就会渲染出一个「没有团队的团队信息」块，而真正完整的那条紧随其后，等于把同一件事说两遍、第一遍还是错的。名册同理只在有 peer 时才发：`list_members` 排除调用者本人，故 `build_team` 只写了 leader 自己那行时名册为空，不产出消息。探针推进但渲染为空时，基线在 `pending_text` 内部直接推进并落盘——没有东西会投递失败，不推进只会让每次调用重复读 DB。新增状态通道必须提供单调递增的探针；缺少探针的内容不应走这条路径。`MtimeSectionCache`（`prompts/section_cache.py`）作为通用原语保留，当前团队侧无使用者。
+14. **探针语义**：`team_info` 用 `get_team_updated_at()`，另加 `USER_REQUEST.md` 是否存在（0/1）：非 Leader 的路径行从无到有或从有到无时再发，Follow-up 不改路径、不因此重发。Leader 的这项探针固定为 0，团队说明不写文件名。名册用 `get_members_max_updated_at()`（状态变化不 bump，只有名册变动才 bump）；`identity` 恒定、无探针，靠基线里的一次性标志。**`team_info` 在团队行不存在时（leader 跑 `build_team` 之前，探针读 0）什么都不发**——工作区路径是 rail 构造参数、恒有值，不加这道闸就会渲染出一个「没有团队的团队信息」块，而真正完整的那条紧随其后，等于把同一件事说两遍、第一遍还是错的。名册同理只在有 peer 时才发：`list_members` 排除调用者本人，故 `build_team` 只写了 leader 自己那行时名册为空，不产出消息。探针推进但渲染为空时，基线在 `pending_text` 内部直接推进并落盘——没有东西会投递失败，不推进只会让每次调用重复读 DB。新增状态通道必须提供单调递增的探针；缺少探针的内容不应走这条路径。`MtimeSectionCache`（`prompts/section_cache.py`）作为通用原语保留，当前团队侧无使用者。
 
 ### 自主任务交接与验收提示
 
 - 通用 `leader_policy` 维护稳定验收标准、接受独立验证结果的职责；模式专属参数放在 `dispatch_autonomous_leader`，不在通用 policy 无条件指引 `create_task(reviewer=...)`。
-- 关键交付默认由一名现有且非 author 的成员验证；缺人时仅在团队模式允许时新增，否则报告验证能力缺口。Leader 创建任务后立即用 `update_task(reviewer=[member_name])` 设置，先于广播启动或执行中的 author 提交；reviewer 不领取被验任务。
+- 验收人只绑在产生用户所要文件的那条任务上，不计入执行者人数。原文句子以 `dispatch_autonomous_leader.md` 为准，本条只保留条件。
+- 指定：可检查的验收目标；规格（skill、手册、附件，或任务卡里的可检查标准；用户原话不算规格）；第二种读法会改变单位、归因、形状、路径或禁项；标准仍不确定。规格写得清楚不是省略理由。
+- 不指定：不产生要留下的文件，且没有上述第二种读法；或只做讨论且没有可检查交付。讨论后再交付时，产生文件的那条任务仍指定。
+- 人选：共用派单只写从现有名册选一名非作者，且不是 assignee。`spawn_teammate(member_name="contract-verifier", display_name=...)` 且不传 `prompt` 只写在带该工具的 `leader_workflow_autonomous` 与 `leader_workflow_hybrid_autonomous`，并优先于派单里的另选非作者。预定义工作流不写这个调用。不把 assignee 写入 `reviewer`。Leader 写「已验收通过」不算验收。角色链包括最后一环照常执行。
+- 裁决顺序：用户原话 > 【验收规格路径】> 任务 content。`fail` 只表示产物本身不符合用户原话或规格路径。规格路径列了却读不到或为空时 fail，类别写规格不可用。产物已符合用户原话时直接 pass；自主模式的 pass 不保留 feedback。`USER_REQUEST.md` 由运行时在 Leader 这一轮之前写入，后续原话追加为 Follow-up。Leader 的系统提示、任务工具说明和团队说明都不写这个文件名，编排只看本轮对话里的用户原话。正文由送审消息带给验收人。落盘前去掉 `[Team collaboration SOP]` 标记之间的协作说明。非默认席的送审条文是 `temp_verifier.md`，不写常驻席身份；契约路径只在该文件被截断时写出。常驻席人设仍是 `contract_verifier.md`。送审贴出的用户原话去掉文首 `---`。用户后续原话仍追加为 Follow-up。用户没规定的篇幅、小节数、次数不要写进通过条件。送审时若任务 content 含【验收规格路径】，消息列出这些路径在送审时的读取结果；读不到或内容为空时写明 `verify_task(decision='fail')`，类别规格不可用。没有该小节则不写这一段。版本控制关闭且本轮读不到基准文件时，送审消息写明基准未同步，不要据此 fail。`leader_policy.md`、`create_task.md`、`contract_verifier.md` 和送审第一句使用裁决顺序。调度模式的 `create_task_scheduled.md` 不写这套顺序，临时验收流程不改。
+- 自主模式 `create_task` 不接受 `reviewer`，创建后立即 `update_task(reviewer=[member_name])`，先于广播启动或执行中的 author 提交；reviewer 不领取被验任务。处于思辨阶段时不使用任务看板（禁止 `view_task` / `create_task`）。
 - `dispatch_autonomous_*` 要求相关成员直接交接，Leader 仅处理执行中的阻塞、目标冲突与协商僵局，接受 `verify_task` 的通过结果，不重复验收。
 - 同一交付物最多一轮集中复核、一次修订，之后仅检查已列问题及修改影响范围，阻塞缺陷仍判未通过；更换任务 ID、名称或版本不重置轮数。仍未通过时如实报告阻塞，停止自动返工，不伪报通过。此为提示词约束，不是运行时强制限制。
 - 验收只依据用户要求和既定标准，新增优化建议不变为通过条件；用户明确追加的要求继续按现有用户补充契约处理。Native / external Teammate 均在任务实际 `completed` 后汇报完成，`in_review` 只表示已提交。
