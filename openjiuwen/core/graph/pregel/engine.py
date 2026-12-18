@@ -150,8 +150,22 @@ class PregelLoop:
 
         try:
             await self.executor.wait_all()
-        except asyncio.CancelledError:
-            await self.executor.cancel_all()
+        except asyncio.CancelledError as exc:
+            if self.executor.running_tasks:
+                # The caller cancelled the graph while wait_all was still waiting.
+                await self.executor.cancel_all()
+            else:
+                # A cancelled node left a drained step with its retry set and completed messages.
+                try:
+                    await self._save_state_on_error(exc)
+                except Exception as save_error:
+                    graph_logger.error(
+                        "Failed to save graph checkpoint after node cancellation",
+                        event_type=LogEventType.GRAPH_SUPER_STEP_ERROR,
+                        exception=save_error,
+                        graph_id=self.config.get(NS),
+                        session_id=self.config.get(SESSION_ID),
+                    )
             raise
 
         # 3. Summarize results
@@ -170,7 +184,7 @@ class PregelLoop:
         self.step += 1
         return True
 
-    async def _save_state_on_error(self, exception: Exception):
+    async def _save_state_on_error(self, exception: Exception | asyncio.CancelledError):
         graph_logger.debug(
             f"Failed to run graph super-step[{self.step}], caused by save state",
             event_type=LogEventType.GRAPH_SUPER_STEP_ERROR,
