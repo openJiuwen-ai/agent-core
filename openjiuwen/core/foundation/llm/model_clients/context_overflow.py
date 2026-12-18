@@ -127,6 +127,25 @@ def _is_pinned(message: Any) -> bool:
     return role.endswith("system") or role.endswith("developer")
 
 
+def _is_tool_result(message: Any) -> bool:
+    return _role_of(message).endswith("tool")
+
+
+def _kept_tail(rounds: Sequence[Any], keep: int) -> List[Any]:
+    """Return the newest ``keep`` rounds starting on a self-contained boundary.
+
+    A ``tool`` message is only legal immediately after the ``assistant`` message
+    that requested it, so slicing by count can leave the tail starting on an
+    orphaned tool result. OpenAI-compatible gateways reject that with a 400 —
+    the very failure this retry exists to escape — so advance the start past any
+    orphaned tool results until the tail begins on a message that stands alone.
+    """
+    start = max(0, len(rounds) - keep)
+    while start < len(rounds) and _is_tool_result(rounds[start]):
+        start += 1
+    return list(rounds[start:])
+
+
 def _estimate_message_tokens(message: Any) -> int:
     content = _content_of(message)
     text = "" if content is None else str(content)
@@ -174,7 +193,10 @@ def trim_messages_for_limit(
         # Halve the droppable head each round: few calls, and the tail (the
         # actual request) survives.
         keep = max(MIN_KEEP_MESSAGES, keep // 2)
-        trimmed = pinned + rounds[-keep:]
+        tail = _kept_tail(rounds, keep)
+        if not tail:
+            continue
+        trimmed = pinned + tail
         if estimate_tokens(trimmed) <= budget:
             return trimmed
     return trimmed if trimmed is not None and estimate_tokens(trimmed) <= budget else None
