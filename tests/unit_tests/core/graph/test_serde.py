@@ -5,6 +5,7 @@ import builtins
 import collections
 import datetime
 import decimal
+import importlib
 import io
 import pathlib
 import pickle
@@ -156,3 +157,37 @@ def test_restricted_unpickler_loads_repo_data_models():
 def test_loads_typed_ignores_none_and_other_type():
     assert _SERDE.loads_typed(None) is None
     assert _SERDE.loads_typed(("json", b"{}")) is None
+
+
+def test_allowlist_entries_are_importable_types():
+    """白名单里的每个 (module, name) 必须能真实导入且是类，否则就是死条目。"""
+    from openjiuwen.core.graph.store.serde import _ALLOWED_GLOBALS
+
+    for module, name in _ALLOWED_GLOBALS:
+        obj = getattr(importlib.import_module(module), name)
+        assert isinstance(obj, type), f"{module}.{name} 不是类"
+
+
+_CHECKPOINT_STATE_TYPES = [
+    ("openjiuwen.core.single_agent.interrupt.state", "ToolInterruptionState"),
+    ("openjiuwen.core.workflow.components.llm.questioner_comp", "ExecutionStatus"),
+    ("openjiuwen.core.controller.schema.task", "TaskStatus"),
+    ("openjiuwen.core.single_agent.agents.react_agent", "InterruptionState"),
+    ("openjiuwen.core.common.constants.enums", "TaskType"),
+    ("openjiuwen.core.context_engine.schema.messages", "OffloadUserMessage"),
+]
+
+
+@pytest.mark.parametrize("module,name", _CHECKPOINT_STATE_TYPES,
+                         ids=[name for _, name in _CHECKPOINT_STATE_TYPES])
+def test_restricted_unpickler_loads_checkpoint_state_globals(module, name):
+    """中断恢复状态里真实出现的类必须能被 find_class 解析，否则 checkpoint 会被静默丢弃。
+
+    直接构造枚举成员或一个最小实例会因各模型必填字段不同而脆弱；
+    这里用 GLOBAL opcode 精确验证白名单解析路径，实例往返由全量 UT 的
+    中断恢复用例覆盖。
+    """
+    payload = f"c{module}\n{name}\n.".encode()
+    assert _RestrictedUnpickler(io.BytesIO(payload)).load() is getattr(
+        importlib.import_module(module), name
+    )

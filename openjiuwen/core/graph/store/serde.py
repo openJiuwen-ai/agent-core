@@ -115,6 +115,15 @@ _ALLOWED_GLOBALS = frozenset({
     ("openjiuwen.core.foundation.llm.schema.message_chunk", "BaseMessageChunk"),
     ("openjiuwen.core.foundation.llm.schema.message_chunk", "AssistantMessageChunk"),
     ("openjiuwen.core.foundation.llm.schema.message_chunk", "ToolMessageChunk"),
+    # 中断恢复状态：这些类会随 checkpoint 落入 pickle blob，缺一个就会让
+    # 恢复流程抛 Forbidden pickle global，被上层静默吞掉并丢状态。
+    # 必须是精确 (module, name)，不能退回 openjiuwen.* 前缀放行。
+    ("openjiuwen.core.single_agent.interrupt.state", "ToolInterruptionState"),
+    ("openjiuwen.core.workflow.components.llm.questioner_comp", "ExecutionStatus"),
+    ("openjiuwen.core.controller.schema.task", "TaskStatus"),
+    ("openjiuwen.core.single_agent.agents.react_agent", "InterruptionState"),
+    ("openjiuwen.core.common.constants.enums", "TaskType"),
+    ("openjiuwen.core.context_engine.schema.messages", "OffloadUserMessage"),
 })
 
 
