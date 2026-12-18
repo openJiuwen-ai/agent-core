@@ -1,0 +1,536 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""UnifiedEvolutionRail: single EvolutionRail mount point backed by EvolutionManager."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import json
+import re
+from typing import Any
+
+from openjiuwen.agent_evolving.trajectory.model import Trajectory
+from openjiuwen.core.common.logging import logger
+from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
+from openjiuwen.harness.prompts.builder import PromptSection
+from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentKind
+from openjiuwen.harness.prompts.sections import SectionName
+from openjiuwen.harness.rails.evolution.evolution_rail import (
+    EvolutionRail,
+    EvolutionTriggerPoint,
+    _InvokeCapture,
+)
+from openjiuwen.harness.rails.evolution.manager.manager import EvolutionManager
+from openjiuwen.harness.rails.evolution.manager.types import TrajectoryViewKind
+
+_SKILL_PATH_RE = re.compile(r"[/\\]([^/\\]+)[/\\]SKILL\.md", re.IGNORECASE)
+_SKILL_READ_TOOLS = frozenset({"read", "read_file", "read_file_stream"})
+
+
+def _extract_skill_name_from_tool(tool_name: str, tool_args: Any) -> str | None:
+    parsed = tool_args
+    if isinstance(tool_args, str):
+        try:
+            parsed = json.loads(tool_args)
+        except Exception:
+            parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    if tool_name == "skill_tool":
+        name = parsed.get("skill_name") or parsed.get("name")
+        return str(name).strip() if name else None
+
+    if tool_name in _SKILL_READ_TOOLS:
+        path = str(parsed.get("file_path") or parsed.get("path") or "")
+        match = _SKILL_PATH_RE.search(path)
+        if match:
+            return match.group(1).strip() or None
+    return None
+
+
+def _is_tool_result_failure(tool_result: Any) -> bool:
+    if tool_result is None:
+        return False
+    success = getattr(tool_result, "success", None)
+    if success is False:
+        return True
+    if isinstance(tool_result, dict):
+        if tool_result.get("success") is False or tool_result.get("ok") is False:
+            return True
+    error = getattr(tool_result, "error", None)
+    return bool(error)
+
+
+class UnifiedEvolutionRail(EvolutionRail):
+    """Single mount-point rail bridging DeepAgent lifecycle hooks to EvolutionManager.
+
+    Owns the single ``TrajectorySpanProcessor`` subscription, feeds increments
+    into ``SharedTrajectoryHub`` (maintaining both session and invoke views),
+    injects the unified standing routing prompt, routes ``after_tool_call`` to
+    registered modules, runs ``UnifiedTriggerGate`` at ``after_task_iteration``
+    to enqueue at most one merged fallback follow-up, and ticks maintenance.
+    """
+
+    priority = 80
+
+    def __init__(
+        self,
+        manager: EvolutionManager,
+        *,
+        max_trajectory_spans: int | None = 200,
+    ) -> None:
+        super().__init__(
+            evolution_trigger=EvolutionTriggerPoint.NONE,
+            async_evolution=True,
+            trajectory_span_processor=manager.trajectory_span_processor,
+            max_trajectory_spans=max_trajectory_spans,
+        )
+        self._manager = manager
+        self._manager.bind_rail(self)
+        self._system_prompt_builder: Any | None = None
+        self._fallback_enqueued_this_invoke: bool = False
+        self._iteration_handled_this_invoke: bool = False
+
+    def set_sys_operation(self, sys_operation: Any) -> None:
+        """Propagate SysOperation to base EvolutionRail and all registered modules."""
+        super().set_sys_operation(sys_operation)
+        self._manager.set_sys_operation(sys_operation)
+
+    @property
+    def manager(self) -> EvolutionManager:
+        """Return the backing EvolutionManager."""
+        return self._manager
+
+    @property
+    def auto_save(self) -> bool:
+        return self._manager.auto_save
+
+    @auto_save.setter
+    def auto_save(self, value: bool) -> None:
+        self._manager.set_auto_save(value, defer_if_pending=False)
+
+    def resolve_active_capture(
+        self,
+        *,
+        session_id: str | None = None,
+        member_id: str | None = None,
+        team_id: str | None = None,
+    ) -> _InvokeCapture | None:
+        """Expose active capture resolution for modules needing frozen session trajectories."""
+        return self._resolve_capture(
+            session_id=session_id,
+            member_id=member_id,
+            team_id=team_id,
+        )
+
+    def has_active_captures(self) -> bool:
+        """Return True when at least one invoke trajectory capture is currently active."""
+        with self._subscription_lock:
+            return bool(self._active_captures)
+
+    # ---- Rail lifecycle ----
+
+    def init(self, agent: Any) -> None:
+        super().init(agent)
+        self._system_prompt_builder = getattr(agent, "system_prompt_builder", None)
+        self._manager.attach_agent(agent)
+
+    def uninit(self, agent: Any) -> None:
+        try:
+            self._manager.detach_agent(agent)
+        finally:
+            self._system_prompt_builder = None
+            super().uninit(agent)
+
+    # ---- Dual-view increment hook ----
+
+    def _merge_clean_increment(
+        self,
+        capture: _InvokeCapture,
+        increment: Trajectory,
+    ) -> Trajectory:
+        session_traj = super()._merge_clean_increment(capture, increment)
+        self._manager.trajectory_hub.merge_increment(
+            capture.scope_key,
+            increment,
+            self._scope_metadata(capture),
+        )
+        return session_traj
+
+    # ---- Model call injection ----
+
+    def _resolve_runtime_language(self, ctx: AgentCallbackContext, builder: Any | None = None) -> str:
+        resolved_builder = builder if builder is not None else self._get_prompt_builder(ctx)
+        return str(getattr(resolved_builder, "language", "") or self._manager.language)
+
+    async def before_model_call(self, ctx: AgentCallbackContext) -> None:
+        builder = self._get_prompt_builder(ctx)
+        if builder is None:
+            return
+
+        language = self._resolve_runtime_language(ctx, builder)
+        profiles = self._manager.registry.get_routing_profiles(language)
+        section = self._manager.prompt_builder.build_routing_section(profiles, language=language)
+        if section is not None:
+            builder.add_section(section)
+        else:
+            builder.remove_section(SectionName.UNIFIED_EVOLUTION_ROUTING)
+
+        for module in self._manager.list_modules(enabled_only=True):
+            for contribution in module.get_prompt_contributions(ctx, language):
+                builder.add_section(
+                    PromptSection(
+                        name=contribution.section_name,
+                        content=dict(contribution.content),
+                        priority=contribution.priority,
+                    )
+                )
+                self._manager.registry.record_module_prompt_section(
+                    module.module_id,
+                    contribution.section_name,
+                )
+
+        await self._sync_history_attachments(ctx, language=language)
+
+    async def _sync_history_attachments(
+        self,
+        ctx: AgentCallbackContext,
+        *,
+        language: str,
+    ) -> None:
+        """Sync module-declared HistoryAttachmentContributions with prompt_attachment_manager."""
+        agent = getattr(ctx, "agent", None) or self._manager.attached_agent
+        attachment_manager = getattr(agent, "prompt_attachment_manager", None) if agent is not None else None
+        if attachment_manager is None:
+            return
+        session_id = self._resolve_session_id(ctx)
+        if not session_id:
+            return
+
+        add_section = getattr(attachment_manager, "add_section", None)
+        clear_section = getattr(attachment_manager, "clear_section", None)
+
+        for module in self._manager.list_modules(enabled_only=True):
+            contributions = list(module.get_history_attachments(ctx, language))
+            active_sections: set[str] = set()
+            for item in contributions:
+                section = item.section
+                if not section:
+                    continue
+                if not item.content:
+                    if callable(clear_section):
+                        try:
+                            await clear_section(session_id=session_id, section=section)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "[UnifiedEvolutionRail] clear empty attachment failed module=%s section=%s: %s",
+                                module.module_id,
+                                section,
+                                exc,
+                            )
+                    self._manager.registry.forget_module_history_attachment(
+                        module.module_id, session_id, section
+                    )
+                    continue
+                if callable(add_section):
+                    try:
+                        await add_section(
+                            session_id=session_id,
+                            section=section,
+                            content=item.content,
+                            kind=PromptAttachmentKind.TEXT,
+                            source=item.source or f"evolution:{module.module_id}",
+                            priority=item.priority,
+                            content_kind=item.content_kind,
+                        )
+                        active_sections.add(section)
+                        self._manager.registry.record_module_history_attachment(
+                            module.module_id, session_id, section
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[UnifiedEvolutionRail] add history attachment failed module=%s section=%s: %s",
+                            module.module_id,
+                            section,
+                            exc,
+                        )
+
+            # Clear any previously tracked sections for this session that the module stopped emitting.
+            previously_tracked = self._manager.registry.get_module_history_attachments(
+                module.module_id, session_id=session_id
+            )
+            for sid, old_section in previously_tracked:
+                if old_section in active_sections:
+                    continue
+                if callable(clear_section):
+                    try:
+                        await clear_section(session_id=sid, section=old_section)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "[UnifiedEvolutionRail] clear stale attachment failed module=%s section=%s: %s",
+                            module.module_id,
+                            old_section,
+                            exc,
+                        )
+                self._manager.registry.forget_module_history_attachment(
+                    module.module_id, sid, old_section
+                )
+
+    # ---- Invoke & tool hooks ----
+
+    async def _on_before_invoke(self, ctx: AgentCallbackContext) -> None:
+        self._fallback_enqueued_this_invoke = False
+        self._iteration_handled_this_invoke = False
+        capture = self._resolve_capture(ctx=ctx)
+        if capture is not None:
+            self._manager.trajectory_hub.on_before_invoke(
+                capture.scope_key,
+                session_id=capture.session_id,
+            )
+        for module in self._manager.list_modules(enabled_only=True):
+            try:
+                await module.on_before_invoke(ctx)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[UnifiedEvolutionRail] on_before_invoke failed for module=%s: %s",
+                    module.module_id,
+                    exc,
+                    exc_info=True,
+                )
+
+    async def _on_after_tool_call(
+        self,
+        ctx: AgentCallbackContext,
+        trajectory: Trajectory | None,
+    ) -> None:
+        inputs = ctx.inputs
+        if not isinstance(inputs, ToolCallInputs):
+            return
+        tool_name = str(getattr(inputs, "tool_name", "") or "")
+        # ProgressiveToolRail wraps deferred tools in `tool_call(name=..., args=...)`
+        # and fires AFTER_TOOL_CALL for both the inner real tool and outer wrapper.
+        # Skip the pass-through wrapper to avoid double-counting tool metrics/hooks.
+        if tool_name == "tool_call":
+            return
+        tool_args = getattr(inputs, "tool_args", None)
+        tool_result = getattr(inputs, "tool_result", None)
+
+        capture = self._resolve_capture(ctx=ctx)
+        if capture is not None:
+            self._manager.trajectory_hub.record_tool_event(
+                session_id=capture.session_id,
+                tool_name=tool_name,
+                failed=_is_tool_result_failure(tool_result),
+                skill_name=_extract_skill_name_from_tool(tool_name, tool_args),
+            )
+
+        for module in self._manager.list_modules(enabled_only=True):
+            try:
+                await module.on_after_tool_call(
+                    ctx,
+                    tool_name=tool_name,
+                    tool_args=tool_args,
+                    tool_result=tool_result,
+                    trajectory=trajectory,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[UnifiedEvolutionRail] on_after_tool_call failed for module=%s: %s",
+                    module.module_id,
+                    exc,
+                    exc_info=True,
+                )
+
+    async def _on_after_task_iteration(
+        self,
+        ctx: AgentCallbackContext,
+        trajectory: Trajectory | None,
+    ) -> None:
+        self._iteration_handled_this_invoke = True
+        if self._is_interrupted_turn(ctx):
+            return
+        capture = self._resolve_capture(ctx=ctx)
+        if capture is None:
+            session_id = self._resolve_session_id(ctx)
+            scope_key = ("agent", session_id, "")
+        else:
+            session_id = capture.session_id
+            scope_key = capture.scope_key
+
+        session_traj = trajectory or self._manager.trajectory_hub.get_view(
+            scope_key, TrajectoryViewKind.SESSION_WINDOW
+        )
+        invoke_traj = self._manager.trajectory_hub.get_view(
+            scope_key, TrajectoryViewKind.INVOKE_LOCAL
+        )
+        summary = self._manager.trajectory_hub.extract_turn_summary(
+            ctx,
+            scope_key=scope_key,
+            session_id=session_id,
+            session_trajectory=session_traj,
+            invoke_trajectory=invoke_traj,
+        )
+
+        enabled_modules = self._manager.list_modules(enabled_only=True)
+        for module in enabled_modules:
+            try:
+                await module.on_turn_completed(summary)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[UnifiedEvolutionRail] on_turn_completed failed for module=%s: %s",
+                    module.module_id,
+                    exc,
+                    exc_info=True,
+                )
+
+        decision = self._manager.trigger_gate.evaluate(summary, enabled_modules)
+        if decision.skipped_reason in {"already_silent_dispatched", "already_proposed_in_reply"}:
+            self._manager.notify_check_completed(
+                session_id,
+                turn_index=summary.turn_index,
+                triggered_fallback=False,
+            )
+            logger.debug(
+                "[UnifiedEvolutionRail] fallback follow-up skipped (%s): session_id=%s",
+                decision.skipped_reason,
+                session_id,
+            )
+        elif decision.should_trigger and not self._fallback_enqueued_this_invoke:
+            self._enqueue_unified_fallback_follow_up(ctx, session_id=session_id, reasons=decision.reasons)
+            self._manager.notify_check_completed(
+                session_id,
+                turn_index=summary.turn_index,
+                triggered_fallback=True,
+            )
+
+        if not summary.is_follow_up and summary.run_kind not in {"background", "heartbeat", "cron"}:
+            await self._manager.notify_maintenance_tick(summary)
+
+    async def _on_after_invoke(
+        self,
+        ctx: AgentCallbackContext,
+        trajectory: Trajectory | None,
+    ) -> None:
+        """Fallback turn/maintenance notification when enable_task_loop=False skipped task iterations."""
+        if self._iteration_handled_this_invoke or self._is_interrupted_turn(ctx):
+            return
+        capture = self._resolve_capture(ctx=ctx)
+        if capture is None:
+            session_id = self._resolve_session_id(ctx)
+            scope_key = ("agent", session_id, "")
+        else:
+            session_id = capture.session_id
+            scope_key = capture.scope_key
+
+        session_traj = trajectory or self._manager.trajectory_hub.get_view(
+            scope_key, TrajectoryViewKind.SESSION_WINDOW
+        )
+        invoke_traj = self._manager.trajectory_hub.get_view(
+            scope_key, TrajectoryViewKind.INVOKE_LOCAL
+        )
+        summary = self._manager.trajectory_hub.extract_turn_summary(
+            ctx,
+            scope_key=scope_key,
+            session_id=session_id,
+            session_trajectory=session_traj,
+            invoke_trajectory=invoke_traj,
+        )
+        enabled_modules = self._manager.list_modules(enabled_only=True)
+        for module in enabled_modules:
+            try:
+                await module.on_turn_completed(summary)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[UnifiedEvolutionRail] after_invoke on_turn_completed failed for module=%s: %s",
+                    module.module_id,
+                    exc,
+                    exc_info=True,
+                )
+        if summary.is_follow_up or summary.run_kind in {"background", "heartbeat", "cron"}:
+            for module in enabled_modules:
+                module.on_blocked_turn(summary)
+            return
+        await self._manager.notify_maintenance_tick(summary)
+
+    @staticmethod
+    def _is_interrupted_turn(ctx: AgentCallbackContext) -> bool:
+        """Return True when the current turn paused on a user/approval interrupt."""
+        inputs = getattr(ctx, "inputs", None)
+        result = getattr(inputs, "result", None)
+        if isinstance(result, Mapping) and str(result.get("result_type") or "").lower() == "interrupt":
+            return True
+        session = getattr(ctx, "session", None)
+        get_state = getattr(session, "get_state", None)
+        if callable(get_state):
+            try:
+                if get_state(INTERRUPTION_KEY) is not None:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    def _resolve_session_id(ctx: AgentCallbackContext) -> str:
+        session = getattr(ctx, "session", None)
+        if session is not None:
+            getter = getattr(session, "get_session_id", None)
+            if callable(getter):
+                sid = getter()
+                if sid:
+                    return str(sid)
+            sid = getattr(session, "session_id", None)
+            if callable(sid):
+                sid = sid()
+            if sid:
+                return str(sid)
+        inputs = getattr(ctx, "inputs", None)
+        cid = getattr(inputs, "conversation_id", None)
+        return str(cid or "")
+
+    def _enqueue_unified_fallback_follow_up(
+        self,
+        ctx: AgentCallbackContext,
+        *,
+        session_id: str,
+        reasons: tuple[str, ...],
+    ) -> bool:
+        agent = getattr(ctx, "agent", None)
+        controller = getattr(agent, "_loop_controller", None)
+        if controller is None:
+            logger.warning(
+                "[UnifiedEvolutionRail] fallback follow-up dropped: no TaskLoopController (session_id=%s)",
+                session_id,
+            )
+            return False
+
+        language = self._resolve_runtime_language(ctx)
+        profiles = self._manager.registry.get_routing_profiles(language)
+        if not profiles:
+            return False
+        prompt = self._manager.prompt_builder.build_fallback_follow_up(
+            profiles,
+            language=language,
+        )
+        controller.enqueue_follow_up(prompt)
+        self._fallback_enqueued_this_invoke = True
+        logger.info(
+            "[UnifiedEvolutionRail] unified fallback follow-up enqueued: session_id=%s reasons=%s",
+            session_id,
+            ",".join(reasons),
+        )
+        return True
+
+    def _get_prompt_builder(self, ctx: AgentCallbackContext) -> Any | None:
+        builder = getattr(getattr(ctx, "inputs", None), "system_prompt_builder", None)
+        if builder is None:
+            builder = self._system_prompt_builder or getattr(getattr(ctx, "agent", None), "system_prompt_builder", None)
+        return builder
+
+    async def cleanup_background_tasks(self) -> None:
+        """Drain background tasks through the owning EvolutionManager."""
+        await self._manager.aclose()
+
+
+__all__ = ["UnifiedEvolutionRail"]
