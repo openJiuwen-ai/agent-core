@@ -10,7 +10,7 @@ import io
 import shutil
 import tempfile
 import unittest
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -424,6 +424,83 @@ async def test_personal_edit_file_tool_preserves_existing_version_option(sys_op,
 
     assert result.success is True
     assert seen_options == {"expected_content_sha256": hashlib.sha256(original).hexdigest()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", [False, None])
+async def test_edit_file_tool_uses_plain_write_without_backend_support(sys_op, temp_dir, monkeypatch, capability):
+    file_path = os.path.join(temp_dir, "plain_edit.txt")
+    with open(file_path, "w", encoding="utf-8") as fh:
+        fh.write("old content")
+    assert (await ReadFileTool(sys_op).invoke({"file_path": file_path})).success
+
+    fs = sys_op.fs()
+    original_write = fs.write_file
+    writes = []
+    monkeypatch.setattr(fs, "supports_conditional_write", capability)
+
+    async def write_without_conditions(path, content, **kwargs):
+        writes.append(kwargs)
+        if (kwargs.get("options") or {}).get("expected_content_sha256") is not None:
+            return SimpleNamespace(code=-1, message="ADX file.write does not support conditional writes")
+        return await original_write(path, content, **kwargs)
+
+    monkeypatch.setattr(fs, "write_file", write_without_conditions)
+    result = await EditFileTool(sys_op).invoke(
+        {"file_path": file_path, "old_string": "old", "new_string": "new"}
+    )
+
+    assert result.success is True, result.error
+    assert len(writes) == 1 and "options" not in writes[0]
+    with open(file_path, encoding="utf-8") as fh:
+        assert fh.read() == "new content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_state", ["unread", "stale"])
+async def test_edit_file_tool_plain_write_preserves_read_checks(sys_op, temp_dir, monkeypatch, read_state):
+    file_path = os.path.join(temp_dir, "guarded_plain_edit.txt")
+    with open(file_path, "w", encoding="utf-8") as fh:
+        fh.write("old content")
+    monkeypatch.setattr(sys_op.fs(), "supports_conditional_write", False)
+    expected = "old content"
+    if read_state == "stale":
+        assert (await ReadFileTool(sys_op).invoke({"file_path": file_path})).success
+        expected = "old content changed externally"
+        with open(file_path, "w", encoding="utf-8") as fh:
+            fh.write(expected)
+
+    result = await EditFileTool(sys_op).invoke(
+        {"file_path": file_path, "old_string": "old", "new_string": "new"}
+    )
+
+    assert result.success is False
+    assert ("must be read before editing" if read_state == "unread" else "modified since read") in result.error
+    with open(file_path, encoding="utf-8") as fh:
+        assert fh.read() == expected
+
+
+@pytest.mark.asyncio
+async def test_edit_file_tool_required_conditional_write_does_not_fall_back(sys_op, temp_dir, monkeypatch):
+    file_path = os.path.join(temp_dir, "required_conditional_edit.txt")
+    with open(file_path, "w", encoding="utf-8") as fh:
+        fh.write("old content")
+    assert (await ReadFileTool(sys_op).invoke({"file_path": file_path})).success
+    fs = sys_op.fs()
+    monkeypatch.setattr(fs, "supports_conditional_write", False)
+
+    async def unexpected_write(*args, **kwargs):
+        pytest.fail("An explicitly required conditional edit must not use a plain write")
+
+    monkeypatch.setattr(fs, "write_file", unexpected_write)
+    result = await EditFileTool(sys_op, enable_conditional_writes=True).invoke(
+        {"file_path": file_path, "old_string": "old", "new_string": "new"}
+    )
+
+    assert result.success is False
+    assert "Conditional writes are not supported" in result.error
+    with open(file_path, encoding="utf-8") as fh:
+        assert fh.read() == "old content"
 
 
 @pytest.mark.asyncio
@@ -923,11 +1000,12 @@ async def test_edit_file_tool_full_workflow(sys_op, temp_dir):
 
 
 @pytest.mark.asyncio
-async def test_edit_file_tool_rejects_change_between_edit_read_and_write(sys_op, temp_dir):
+@pytest.mark.parametrize("require_conditional_write", [False, True])
+async def test_edit_file_tool_rejects_change_between_edit_read_and_write(sys_op, temp_dir, require_conditional_write):
     """The write-time compare-and-swap must prevent a lost concurrent update."""
     write_tool = WriteFileTool(sys_op)
     read_tool = ReadFileTool(sys_op)
-    edit_tool = EditFileTool(sys_op, enable_conditional_writes=True)
+    edit_tool = EditFileTool(sys_op, enable_conditional_writes=require_conditional_write)
     file_path = os.path.join(temp_dir, "concurrent_edit.txt")
     await write_tool.invoke({"file_path": file_path, "content": "alpha beta"})
     await read_tool.invoke({"file_path": file_path})
@@ -955,8 +1033,12 @@ async def test_edit_file_tool_rejects_change_between_edit_read_and_write(sys_op,
         fs.write_file = original_write_file
 
     assert result.success is False
-    assert "changed while preparing" in result.error
-    assert result.data == {"status": "version_conflict"}
+    if require_conditional_write:
+        assert "changed while preparing" in result.error
+        assert result.data == {"status": "version_conflict"}
+    else:
+        assert "Write failed" in result.error
+    assert injected is True
     with open(file_path, encoding="utf-8") as fh:
         assert fh.read() == "alpha changed-by-another-agent"
 
