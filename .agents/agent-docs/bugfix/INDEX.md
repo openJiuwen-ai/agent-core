@@ -14,8 +14,8 @@ generated: true
 
 | 模块 |
 |---|
-| [agent-teams](#module-agent-teams) |
 | [agent-evolving](#module-agent-evolving) |
+| [agent-teams](#module-agent-teams) |
 | [agent_teams](#module-agent_teams) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
@@ -67,13 +67,6 @@ generated: true
 | [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
 | [tooling](#module-tooling) |
 
-<a id="module-agent-teams"></a>
-
-## agent-teams
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 <a id="module-agent-evolving"></a>
 
 ## agent-evolving
@@ -81,6 +74,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_2050_ppo-cancellation-ownership](agent-evolving/B_20261215_2050_ppo-cancellation-ownership.md) | B | PPO 取消与产物及样本归属一致性 | alan_cheng | 无独立 D：修正既有取消和固定样本批次的实现，保留 Run 枚举与序列化格式。 |
+
+<a id="module-agent-teams"></a>
+
+## agent-teams
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 
 <a id="module-agent_teams"></a>
 
@@ -123,6 +124,7 @@ generated: true
 | [B_20261204_1057_external-leader-runs-incompatible-pool-model](agent_teams/B_20261204_1057_external-leader-runs-incompatible-pool-model.md) | B | 三方 harness Leader 拿到协议不兼容的池模型，CLI 报模型不存在 | alan_cheng | 无独立 D：把成员侧既有的 CLI 协议过滤补到 Leader 的模型解析上，模型分配契约不变，无需独立设计。 |
 | [B_20261207_1449_reliability-deferred-build-defects](agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) |
 | [B_20261211_1651_meeting-mysql-longtext](agent_teams/B_20261211_1651_meeting-mysql-longtext.md) | B | Widen meeting text columns on MySQL and MariaDB | Chu Phan Hien | 无独立 D：Targeted storage fix covered by the existing agent teams schema spec. |
+| [B_20261214_2030_trajectory_window_reclamation](openjiuwen/observability/B_20261214_2030_trajectory_window_reclamation.md) | B | #2691 轨迹窗口驻留与续聊恢复 | zhanglongmin | 无独立 D：本文记录 Core 轨迹窗口回收、续聊协议、OTel 导出过滤和待验证项。 |
 
 <a id="module-agent_teams-group_chat"></a>
 
@@ -360,6 +362,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261102_1120_avatar-child-session-trace-root](agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
+| [B_20261214_2030_trajectory_window_reclamation](openjiuwen/observability/B_20261214_2030_trajectory_window_reclamation.md) | B | #2691 轨迹窗口驻留与续聊恢复 | zhanglongmin | 无独立 D：本文记录 Core 轨迹窗口回收、续聊协议、OTel 导出过滤和待验证项。 |
 
 <a id="module-extensions-tracer_otel"></a>
 
@@ -385,6 +388,7 @@ generated: true
 | [B_20261210_0038_agent-stream-mode-selection](harness/B_20261210_0038_agent-stream-mode-selection.md) | B | Agent stream subscriptions returned unselected writer channels | wangjianyu | 无独立 D：Restores the existing native stream subscription contract. |
 | [B_20261211_1126_extension-hot-load-cancel-rollback](harness/B_20261211_1126_extension-hot-load-cancel-rollback.md) | B | 插件热加载取消后回滚已绑定资源 | liangfuqi | 无独立 D：对现有 S_13 绑定/撤销契约内失败语义的小范围修复，未建立独立 D 文档。 |
 | [B_20261214_1722_subagent-hot-reload](harness/B_20261214_1722_subagent-hot-reload.md) | B | 子智能体热重载残留旧配置、能力绑定和待登记项 | 聪 | [D-20261204-1106-subagent-catalog-extension](../designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
+| [B_20261214_2030_trajectory_window_reclamation](openjiuwen/observability/B_20261214_2030_trajectory_window_reclamation.md) | B | #2691 轨迹窗口驻留与续聊恢复 | zhanglongmin | 无独立 D：本文记录 Core 轨迹窗口回收、续聊协议、OTel 导出过滤和待验证项。 |
 | [B_20261215_0954_powershell-grep-rg](harness/B_20261215_0954_powershell-grep-rg.md) | B | Windows PowerShell 下 GrepTool 调用 ripgrep 失败 | yangzequ | 无独立 D：明确的 Windows PowerShell 兼容性修复，属于现有 GrepTool 工具契约内的失败语义修正，未建立独立 D 文档。 |
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 

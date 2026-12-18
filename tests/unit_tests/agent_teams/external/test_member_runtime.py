@@ -25,6 +25,13 @@ from openjiuwen.agent_teams.external.member_runtime import (
 from openjiuwen.agent_teams.agent.team_agent import team_member_execution_subject
 from openjiuwen.core.sys_operation.execution_environment import ExecutionEnvironment
 from openjiuwen.extensions.observability.semconv import AT_MEMBER_NAME, AT_TEAM_NAME
+from openjiuwen.extensions.observability.span_context import (
+    advance_context_window,
+    begin_trajectory_execution,
+    current_context_window_messages,
+    current_trajectory_execution,
+    finish_trajectory_execution,
+)
 from openjiuwen.harness_protocol import (
     AbortMode,
     DeliveryMode,
@@ -676,6 +683,14 @@ class _RecordingTrajectoryRecorder:
     """Capture what the runtime hands to a trajectory recorder, in order."""
 
     def __init__(self) -> None:
+        from openjiuwen.harness.execution_subject import ExecutionSubject
+
+        self.subject = ExecutionSubject(
+            session_id="context-session",
+            subject_id="external-member",
+            display_name="external-member",
+            kind="team_member",
+        )
         self.calls: list[tuple[str, Any]] = []
         self.observed = asyncio.Event()
 
@@ -777,6 +792,160 @@ async def test_runtime_without_recorder_does_not_request_model_observation() -> 
     await runtime.stop()
 
     assert HostCapability.MODEL_REQUEST_OBSERVATION not in harness.start_contexts[0].host_capabilities
+
+
+@pytest.mark.asyncio
+async def test_external_window_survives_idle_and_is_released_after_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _FakeHarness()
+    runtime = ExternalHarnessMemberRuntime(harness=harness, context=_context())
+    recorder = _RecordingTrajectoryRecorder()
+    original_observer = recorder.observe
+    key = {"session_id": recorder.subject.session_id, "subject_id": recorder.subject.subject_id}
+    idle = asyncio.Event()
+
+    def observe(envelope: HarnessEvent) -> None:
+        event = envelope.event
+        if isinstance(event, TurnLifecycleEvent) and event.kind is TurnEventKind.STARTED:
+            assert current_trajectory_execution() is not None
+            assert advance_context_window(
+                **key,
+                window_id="external-window",
+                messages=[{"message_id": "user", "origin": "external_user"}],
+            ) is not None
+        original_observer(envelope)
+
+    async def on_state(new: HarnessState) -> None:
+        if new is HarnessState.IDLE:
+            idle.set()
+
+    teardown_state = []
+
+    async def capture_teardown_state() -> None:
+        teardown_state.append((("close", None) in recorder.calls, current_context_window_messages(**key)))
+
+    monkeypatch.setattr(recorder, "observe", observe)
+    runtime.add_teardown_hook(capture_teardown_state)
+    runtime.bind_trajectory_recorder(recorder)  # type: ignore[arg-type]
+    try:
+        await runtime.start(team_session=_FakeTeamSession())
+        await runtime.subscribe(on_state=on_state)
+        await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED), turn_id="turn-1")
+        await harness.emit(StateChangedEvent(old=HarnessState.RUNNING, new=HarnessState.IDLE))
+        await asyncio.wait_for(idle.wait(), timeout=1)
+        assert current_context_window_messages(**key) is not None
+        await runtime.stop()
+        assert teardown_state == [(True, [{"message_id": "user", "origin": "external_user"}])]
+        assert current_context_window_messages(**key) is None
+    finally:
+        await runtime.stop()
+        finish_trajectory_execution(begin_trajectory_execution(**key))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", ["provider_error", "provider_error_after_exit", "provider_cancelled", "pump_wait_cancelled"],
+)
+async def test_external_stop_failure_preserves_cleanup_and_allows_trajectory_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    harness = _FakeHarness()
+    runtime = ExternalHarnessMemberRuntime(harness=harness, context=_context())
+    recorder = _RecordingTrajectoryRecorder()
+    key = {"session_id": recorder.subject.session_id, "subject_id": recorder.subject.subject_id}
+    window_written = asyncio.Event()
+    pump_blocked = asyncio.Event()
+    resume_pump = asyncio.Event()
+    provider_stop_entered = asyncio.Event()
+    provider_stopped = asyncio.Event()
+    teardown = asyncio.Event()
+    provider_stop = harness.stop
+    record_event = runtime._record_event
+    provider_stop_calls = 0
+
+    async def stop_provider() -> None:
+        nonlocal provider_stop_calls
+        provider_stop_calls += 1
+        first_attempt = provider_stop_calls == 1
+        provider_stop_entered.set()
+        if first_attempt and failure == "provider_error":
+            raise RuntimeError("provider stop failed")
+        if first_attempt and failure == "provider_cancelled":
+            await provider_stopped.wait()
+        await provider_stop()
+        provider_stopped.set()
+        if first_attempt and failure == "provider_error_after_exit":
+            raise RuntimeError("provider stop failed")
+
+    async def record(envelope: HarnessEvent) -> None:
+        if isinstance(envelope.event, TurnLifecycleEvent) and envelope.event.kind is TurnEventKind.STARTED:
+            assert advance_context_window(
+                **key,
+                window_id="external-stop-retry",
+                messages=[{"message_id": "user", "origin": "harness_internal"}],
+            ) is not None
+            window_written.set()
+            if failure == "pump_wait_cancelled":
+                pump_blocked.set()
+                await resume_pump.wait()
+        await record_event(envelope)
+
+    async def teardown_hook() -> None:
+        teardown.set()
+
+    monkeypatch.setattr(harness, "stop", stop_provider)
+    monkeypatch.setattr(runtime, "_record_event", record)
+    runtime.add_teardown_hook(teardown_hook)
+    runtime.bind_trajectory_recorder(recorder)  # type: ignore[arg-type]
+    await runtime.start(team_session=_FakeTeamSession())
+    execution = runtime._trajectory_execution
+    pump = runtime._adapter._event_task
+    assert execution is not None and pump is not None
+    try:
+        await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED), turn_id="turn-1")
+        await asyncio.wait_for(window_written.wait(), timeout=2)
+        if failure in ("provider_error", "provider_error_after_exit"):
+            with pytest.raises(RuntimeError, match="provider stop failed"):
+                await runtime.stop()
+            if failure == "provider_error_after_exit":
+                done, _ = await asyncio.wait((pump,), timeout=2)
+                assert done
+        else:
+            if failure == "pump_wait_cancelled":
+                await asyncio.wait_for(pump_blocked.wait(), timeout=2)
+            task = asyncio.create_task(runtime.stop())
+            ready = provider_stopped if failure == "pump_wait_cancelled" else provider_stop_entered
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        pump_cancelled = failure == "pump_wait_cancelled"
+        assert pump.cancelled() == pump_cancelled
+        if pump_cancelled:
+            assert runtime._trajectory_execution is None
+            assert current_context_window_messages(**key) is None
+        else:
+            assert runtime._trajectory_execution is execution
+            assert current_context_window_messages(**key) is not None
+        assert teardown.is_set()
+        assert runtime._member_session is None
+        with pytest.raises(HarnessStateError, match="not finished stopping"):
+            await runtime.start(team_session=_FakeTeamSession())
+
+        await asyncio.wait_for(runtime.stop(), timeout=2)
+        await asyncio.wait_for(runtime.dispose(), timeout=2)
+        assert pump.done()
+        assert runtime._trajectory_execution is None
+        assert current_context_window_messages(**key) is None
+        assert provider_stop_calls == (1 if pump_cancelled else 2)
+        assert recorder.calls.count(("close", None)) == 1
+    finally:
+        resume_pump.set()
+        await asyncio.wait_for(runtime.stop(), timeout=2)
+        finish_trajectory_execution(execution)
 
 
 @pytest.mark.level1

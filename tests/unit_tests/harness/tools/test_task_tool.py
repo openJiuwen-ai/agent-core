@@ -10,16 +10,30 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.tool import McpServerConfig, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
+from openjiuwen.core.single_agent.rail.base import InvokeInputs
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.extensions.observability.semconv import GEN_AI_CONVERSATION_ID, OJ_EXECUTION_SUBJECT_ID
+from openjiuwen.extensions.observability.span_context import (
+    clear_root_span,
+    current_context_window_messages,
+    current_trajectory_execution,
+    get_current_agent_span,
+    set_root_span,
+)
+from openjiuwen.extensions.observability.trajectory_events import emit_context_window_commit
 from openjiuwen.harness import create_deep_agent
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.execution_subject import current_execution_subject
+from openjiuwen.harness.observability.rail import AgentObservabilityRail
 from openjiuwen.harness.schema.config import DeepAgentConfig, SubAgentConfig
 from openjiuwen.harness.tools import TaskTool, create_task_tool
 from openjiuwen.harness.tools.subagent.task_tool import (
@@ -27,6 +41,7 @@ from openjiuwen.harness.tools.subagent.task_tool import (
     SUBAGENT_TASK_TIMEOUT_ENV,
     resolve_subagent_task_timeout_s,
 )
+from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response
 
 
 def _create_dummy_model() -> Model:
@@ -1090,3 +1105,81 @@ class TestTaskToolSync(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+@pytest.mark.asyncio
+async def test_default_task_tool_releases_subagent_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default dispatch releases the child subject under the parent trace session."""
+    child_card = AgentCard(name="code", description="subagent")
+    parent = DeepAgent(AgentCard(name="parent", description="test")).configure(
+        DeepAgentConfig(subagents=[SubAgentConfig(agent_card=child_card, system_prompt="child")])
+    )
+    provider = TracerProvider()
+    tracer = provider.get_tracer(__name__)
+    child = DeepAgent(child_card).configure(DeepAgentConfig(rails=[AgentObservabilityRail(tracer=tracer)]))
+    tool = TaskTool(card=ToolCard(id="task", name="task", description="test"), parent_agent=parent)
+    parent_session = Session(session_id="task-tool-parent")
+    llm = MockLLMModel()
+    llm.set_responses([create_text_response("done")])
+    observed_keys: list[tuple[str, str]] = []
+    prepare = child._prepare_single_round_session
+
+    async def check_default_session(inputs: InvokeInputs, session: Session | None) -> Session:
+        assert session is None
+        prepared = await prepare(inputs, session)
+        assert prepared is not None
+        assert prepared.get_session_id() != parent_session.get_session_id()
+        return prepared
+
+    async def commit_window(_session: Session, *, interrupted: bool) -> None:
+        assert not interrupted
+        agent_span = get_current_agent_span()
+        execution = current_trajectory_execution()
+        subject = current_execution_subject()
+        assert agent_span is not None and execution is not None and subject is not None
+        assert execution.key == (parent_session.get_session_id(), subject.subject_id)
+        assert subject.subject_id.startswith("subagent:")
+        observed_keys.append(execution.key)
+
+        with tracer.start_as_current_span(
+            "test.inference",
+            attributes={
+                GEN_AI_CONVERSATION_ID: agent_span.attributes[GEN_AI_CONVERSATION_ID],
+                OJ_EXECUTION_SUBJECT_ID: agent_span.attributes[OJ_EXECUTION_SUBJECT_ID],
+            },
+        ) as llm_span:
+            assert emit_context_window_commit(
+                tracer=tracer,
+                llm_span=llm_span,
+                messages=[{"message_id": "child-user", "role": "user", "content": "run task"}],
+                request_purpose="inference",
+            ) is not None
+        assert current_context_window_messages(session_id=execution.session_id, subject_id=execution.subject_id)
+
+    monkeypatch.setattr(parent, "create_subagent", lambda *_args, **_kwargs: child)
+    monkeypatch.setattr(child, "_prepare_single_round_session", check_default_session)
+    monkeypatch.setattr(child._react_agent, "_get_llm", lambda: llm)
+    monkeypatch.setattr(child._react_agent, "_end_agent_steps", commit_window)
+
+    await Runner.start()
+    try:
+        with tracer.start_as_current_span(
+            "task-tool-root",
+            attributes={GEN_AI_CONVERSATION_ID: parent_session.get_session_id(), OJ_EXECUTION_SUBJECT_ID: "main"},
+        ) as root:
+            set_root_span(root)
+            try:
+                result = await tool.invoke(
+                    {"subagent_type": "code", "task_description": "run task"}, session=parent_session,
+                )
+            finally:
+                clear_root_span(expected_span=root)
+        assert result.success
+        assert result.data["output"] == "done"
+        assert len(observed_keys) == 1
+        session_id, subject_id = observed_keys[0]
+        assert current_context_window_messages(session_id=session_id, subject_id=subject_id) is None
+    finally:
+        await Runner.stop()
+        provider.shutdown()
