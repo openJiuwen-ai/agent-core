@@ -108,7 +108,8 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      `EnterWorktreeTool` / `ExitWorktreeTool`（`tools/worktree/`）。
    - shell：`BashTool` / `PowerShellTool` / `CodeTool`（`tools/shell/` + `code.py`）。
      本地 Windows 前台 Bash（auto / powershell）及 PowerShell 对可识别的单条字面量
-     `Start-Process -Verb RunAs` 等待一次子进程结果。原命令先经权限、白名单、沙箱检查；
+     `Start-Process -Verb RunAs` 即使省略 `-Wait` 也等待子进程退出，不在启动时返回。
+     超时不代表提权进程已停止。原命令先经权限、白名单、沙箱检查；
      invoke 与 stream 末态使用同一 `data.windows_elevation`，启动错误码与子进程退出码分离。
      仅启动阶段的 Win32 1223 表示取消，5 表示访问被拒；无有效状态或等待超时为 unknown。
      不从普通失败自动提权，不重试，不处理密码。见 [修复记录](../../bugfix/harness/B_20261218_1144_windows-uac-result.md)。

@@ -34,8 +34,11 @@ Asynchronously execute Shell command.
 * **options** (Dict[str, Any], optional): Extended configuration options. Supports the following keys:
   * **encoding** (str, optional): Character encoding for the output stream. Default value: `"utf-8"`.
   * **observe_windows_elevation** (bool, optional): Local Windows only. For an explicitly authorized,
-    standalone literal PowerShell `Start-Process -Verb RunAs`, wait and report launch or child
-    status as JSON in stdout. The normal exit code still refers to the outer shell. Default: `False`.
+    standalone literal PowerShell `Start-Process -Verb RunAs`, enabling this option waits for process
+    exit even without `-Wait` and reports launch or child status as JSON in stdout. The normal exit
+    code still refers to the outer shell. Default: `False`. The Bash and PowerShell tools enable it
+    for supported foreground calls. If a long-running program outlives `timeout`, `execute_cmd`
+    reports a timeout, the tools return `unknown`, and the program may still be running.
 
 **Returns**:
 

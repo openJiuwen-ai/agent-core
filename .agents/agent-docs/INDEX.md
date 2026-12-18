@@ -56,6 +56,7 @@ generated: true
 | [harness/moa](#module-harness-moa) |
 | [harness/observability](#module-harness-observability) |
 | [harness/personal_context](#module-harness-personal_context) |
+| [harness/prompts/tools](#module-harness-prompts-tools) |
 | [harness/rails](#module-harness-rails) |
 | [harness/rails/evolution](#module-harness-rails-evolution) |
 | [harness/rails/memory](#module-harness-rails-memory) |
@@ -814,6 +815,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261210_1429_capacity-worker-cancellation](bugfix/harness/B_20261210_1429_capacity-worker-cancellation.md) | B | PersonalContext 容量维护须向调用方传播取消 | ShowHsiang | 无独立 D：恢复现有取消与子进程回收契约，不改变维护策略或浏览器任务时限。 |
+
+<a id="module-harness-prompts-tools"></a>
+
+## harness/prompts/tools
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1144_windows-uac-result](bugfix/harness/B_20261218_1144_windows-uac-result.md) | B | Windows 授权启动与子进程结果混淆 | ShowHsiang | 无独立 D：用户确认按现有工具和权限契约修复，无独立设计。 |
 
 <a id="module-harness-rails"></a>
 

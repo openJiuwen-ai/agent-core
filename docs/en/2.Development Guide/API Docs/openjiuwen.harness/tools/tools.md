@@ -27,7 +27,12 @@ The tools of the [browser sub-agent](../subagents/browser_agent.md) (Playwright 
 
 On local Windows, foreground PowerShell (including BashTool in auto or powershell mode)
 observes a single explicit `Start-Process -Verb RunAs` with a literal program and optional
-single argument string. Existing permission checks still apply. In `data.windows_elevation`,
+single argument string. Existing permission checks still apply.
+Even without `-Wait`, the tool now waits for the elevated process to exit instead of returning
+on launch. If an editor stays open past `timeout`, the tool reports `unknown`. The editor may
+still be running, so check its state without launching it again.
+
+In `data.windows_elevation`,
 `cancelled`, `access_denied` and `launch_failed` describe launch errors; `exited_ok` and
 `command_failed` reflect the child exit code. Background requests return `not_started`;
 missing results and timeouts are `unknown`. Elevated console output is not captured.
