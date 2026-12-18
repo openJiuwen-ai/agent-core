@@ -8,7 +8,7 @@
 | 编号 / slug | S_02 / events-and-result-handoff |
 | 关联模块 | [events.py](../../schema/events.py)、[emitter.py](../../execution/emitter.py)、[CommitPort](../../ports.py) |
 | 最近一次修订日期 | 2026-10-28 |
-| 关联 feature | [F_02](../features/F_02_execution-protocol.md)、[F_04](../features/F_04_contract-convergence.md)、[F_05](../features/F_05_execution-entries.md)、[F_15](../features/F_15_tool-intent-before-side-effect.md)、[F_18](../features/F_18_output-handoff.md)、[F_19](../features/F_19_execution-log-record.md)、[F_20](../features/F_20_continuation.md) |
+| 关联 feature | [F_02](../../../../../.agents/agent-docs/feature-impl/F_20260929_persistent-agent-construction-and-isolation_execution-protocol.md)、[F_04](../../../../../.agents/agent-docs/feature-impl/F_20261007_persistent-agent-construction-and-isolation_contract-convergence.md)、[F_05](../../../../../.agents/agent-docs/feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md)、[F_15](../../../../../.agents/agent-docs/feature-impl/F_20261010_persistent-agent-workspace-and-tool-effects_tool-intent-before-side-effect.md)、[F_18](../../../../../.agents/agent-docs/feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md)、[F_19](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_execution-log-record.md)、[F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md) |
 | 设计依据 | [架构设计：事件与确认](../designs/persistent-agent-architecture.md#62-事件传递确认与流量边界)、[结果交接](../designs/persistent-agent-architecture.md#63-完成与结果交接)、[日志读取](../designs/persistent-agent-architecture.md#833-执行日志的读取整理与能力边界) |
 
 本规约唯一维护事件 Schema、序号与可靠性、CommitPort、候选输出及其持久化 / 投递边界。
@@ -72,7 +72,7 @@ ConfirmReply 回复；native interrupt_id/owner 的内部定址见 S_05。普通
 
 宿主只允许读取同一 Session、同一 Request 下的执行，按 local_seq 返回已保存事件的 tuple；允许缺口，非空不保证完整，失败直接抛异常。
 
-消费方（[F_19](../features/F_19_execution-log-record.md) 的 `read_snapshot`）逐条使用：返回值应为 tuple，list 作为容错接受，不代表宿主符合契约；其他类型、读取失败或空日志判为不可用。每项重新 model_validate，租户、Agent、Session、Request 须与当前执行一致，execution_id 须为读取目标；不满足的项跳过，无法校验的按返回序列中的位置记录、不采信其自带序号，不属于读取目标的不输出任何内容。同一 local_seq 有内容不同的事件时整组跳过，完全相同的重复只保留一条；source_ref 可以与当前执行不同，日志内不一致时保留并标记。其余事件照常使用，没有一条可用事件时判为不可用；不可用只表示没有取得可用日志，不表示上一次没有执行。诊断只含类别、数量与定位身份：读取失败与空日志记 warning，跳过项与其他契约不符记 error。execution_id 不是合法标识时在读取前抛参数错误，不转为不可用。
+消费方（[F_19](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_execution-log-record.md) 的 `read_snapshot`）逐条使用：返回值应为 tuple，list 作为容错接受，不代表宿主符合契约；其他类型、读取失败或空日志判为不可用。每项重新 model_validate，租户、Agent、Session、Request 须与当前执行一致，execution_id 须为读取目标；不满足的项跳过，无法校验的按返回序列中的位置记录、不采信其自带序号，不属于读取目标的不输出任何内容。同一 local_seq 有内容不同的事件时整组跳过，完全相同的重复只保留一条；source_ref 可以与当前执行不同，日志内不一致时保留并标记。其余事件照常使用，没有一条可用事件时判为不可用；不可用只表示没有取得可用日志，不表示上一次没有执行。诊断只含类别、数量与定位身份：读取失败与空日志记 warning，跳过项与其他契约不符记 error。execution_id 不是合法标识时在读取前抛参数错误，不转为不可用。
 
 一次读取只代表那一刻已保存的事件：普通事件可能迟到，续做在一次执行内共用同一份快照（F_20 D-08）。不可用、跳过项与序号缺口都写进记录说明，不据此启动整段重放；记录与预览的格式见 F_19，查证与续做由 S_05 定义。
 
@@ -80,7 +80,7 @@ ConfirmReply 回复；native interrupt_id/owner 的内部定址见 S_05。普通
 
 宿主在派发 Execution 之前保存它的前序关系，覆盖确认恢复、崩溃续做与非确认暂停后继续，只限同一 Session、同一 Request。该方法由提交端口提供（协议 `ExecutionLinkPort`；该协议与返回 DTO `ExecutionLink` 均由包级 API 懒导出），只读，失败抛异常；构造时不检查，续做开放时由入口在任何事件之前检查（S_05 第 4.4 节）。前序关系是执行元数据，不能由允许缺失的普通事件推出。
 
-`ExecutionLink` 含四项归属（namespace_id、agent_id、session_id、request_id）、`execution_id`、`predecessor_id` 与 `relation`（`first` / `confirmation_resume` / `continuation`）：`first` 没有前序，其他关系必须有前序，不能以自身为前序。消费方（[F_20](../features/F_20_continuation.md) D-06）逐步核对归属与目标执行，拒绝循环和指向当前执行的关联；链接读取失败或不可用只停止继续追溯，不影响已读到的日志；达到配置的追溯上限时写明未查完，不当作链首。
+`ExecutionLink` 含四项归属（namespace_id、agent_id、session_id、request_id）、`execution_id`、`predecessor_id` 与 `relation`（`first` / `confirmation_resume` / `continuation`）：`first` 没有前序，其他关系必须有前序，不能以自身为前序。消费方（[F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md) D-06）逐步核对归属与目标执行，拒绝循环和指向当前执行的关联；链接读取失败或不可用只停止继续追溯，不影响已读到的日志；达到配置的追溯上限时写明未查完，不当作链首。
 
 ### 4.4 候选输出交接
 

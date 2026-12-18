@@ -1,6 +1,6 @@
 # State 事件与持久化契约
 
-最近修订：2026-11-03。实现与验证记录见 [F_15 State](../features/F_15_ops-state.md)；本文维护当前接口和不变量。
+最近修订：2026-11-03。实现与验证记录见 [F_15 State](../../../../../.agents/agent-docs/feature-impl/F_20261103_events_ops-state.md)；本文维护当前接口和不变量。
 
 ## 范围与调用
 

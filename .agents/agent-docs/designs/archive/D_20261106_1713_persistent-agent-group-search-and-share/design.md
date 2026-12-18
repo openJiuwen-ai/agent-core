@@ -23,7 +23,7 @@ related:
 plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
 files: []
 archived-date: null
-legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
+legacy_plan: ../../../feature-impl/persistent-agent-development-plan.md
 path_topic: persistent-agent-group-search-and-share
 lifecycle_history:
 - date: '2026-11-07'
@@ -63,8 +63,8 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 实施单元 | 当前代码输入 | 适用边界 |
 | --- | --- | --- |
-| [F_23](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md) | 注入 group_chat 端口时装配 PersistentGroupMessageSearchTool 和分享 Rail；群背景读取由 ExecutionGroupMessageReader 负责。 | 搜索、来源授权及内容释放由宿主端口配合；当前群读取与跨群分享批准不能互相替代。 |
-| [F_25](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md) | GroupContentApprovalRequired 与 PersistentGroupShareRail 区分业务分享确认和普通工具许可，并对读取或原 Bash 调用进行前置处理。 | 本记录覆盖 Core 执行侧；引用的其他宿主实现和历史整包通过数不能证明 JiuwenMate 当前真实渠道已验收。 |
+| [F_23](../../../feature-impl/F_20261016_persistent-agent-group-search-and-share_group-chat-history-retrieval.md) | 注入 group_chat 端口时装配 PersistentGroupMessageSearchTool 和分享 Rail；群背景读取由 ExecutionGroupMessageReader 负责。 | 搜索、来源授权及内容释放由宿主端口配合；当前群读取与跨群分享批准不能互相替代。 |
+| [F_25](../../../feature-impl/F_20261028_persistent-agent-group-search-and-share_group-sharing-confirmation.md) | GroupContentApprovalRequired 与 PersistentGroupShareRail 区分业务分享确认和普通工具许可，并对读取或原 Bash 调用进行前置处理。 | 本记录覆盖 Core 执行侧；引用的其他宿主实现和历史整包通过数不能证明 JiuwenMate 当前真实渠道已验收。 |
 
 ## 4. 总体方案与设计取舍
 
@@ -123,8 +123,8 @@ GroupMessageQuery、平台范围、来源标识和分页完整性由端口契约
 
 | 实施单元 | 实施记录与独立边界 | 现有回归入口 |
 | --- | --- | --- |
-| F_23 | [F_23 Persistent Agent 群聊历史读取与跨群检索：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md) | [test_group_history.py](../../../../../tests/unit_tests/harness/persistent_agent/test_group_history.py)、[test_platform_search.py](../../../../../tests/unit_tests/harness/persistent_agent/test_platform_search.py) |
-| F_25 | [F_25 Persistent Agent 跨群分享原生确认与等待现场结清：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md) | [test_group_sharing.py](../../../../../tests/unit_tests/harness/persistent_agent/test_group_sharing.py) |
+| F_23 | [F_23 Persistent Agent 群聊历史读取与跨群检索：实施与决策记录](../../../feature-impl/F_20261016_persistent-agent-group-search-and-share_group-chat-history-retrieval.md) | [test_group_history.py](../../../../../tests/unit_tests/harness/persistent_agent/test_group_history.py)、[test_platform_search.py](../../../../../tests/unit_tests/harness/persistent_agent/test_platform_search.py) |
+| F_25 | [F_25 Persistent Agent 跨群分享原生确认与等待现场结清：实施与决策记录](../../../feature-impl/F_20261028_persistent-agent-group-search-and-share_group-sharing-confirmation.md) | [test_group_sharing.py](../../../../../tests/unit_tests/harness/persistent_agent/test_group_sharing.py) |
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
@@ -166,7 +166,7 @@ GroupMessageQuery、平台范围、来源标识和分页完整性由端口契约
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-23 及 F_25 及 [F_23_group-chat-history-retrieval](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md)、[F_25_group-sharing-confirmation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md)，仅校准已有专题的管理阶段。专用检索与分享等待已有实现和本地证据；F_23 仍记录批量关键词扩展未验证及跨仓闭环待验证，F_25 的执行侧证据不等于 JiuwenMate 的真实来源授权与渠道验收，整体交付尚未确认。
+依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-23 及 F_25 及 [F_23_group-chat-history-retrieval](../../../feature-impl/F_20261016_persistent-agent-group-search-and-share_group-chat-history-retrieval.md)、[F_25_group-sharing-confirmation](../../../feature-impl/F_20261028_persistent-agent-group-search-and-share_group-sharing-confirmation.md)，仅校准已有专题的管理阶段。专用检索与分享等待已有实现和本地证据；F_23 仍记录批量关键词扩展未验证及跨仓闭环待验证，F_25 的执行侧证据不等于 JiuwenMate 的真实来源授权与渠道验收，整体交付尚未确认。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 
@@ -180,8 +180,8 @@ GroupMessageQuery、平台范围、来源标识和分页完整性由端口契约
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_23_group-chat-history-retrieval | [F_23_group-chat-history-retrieval.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_23 Persistent Agent 群聊历史读取与跨群检索：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_23_group-chat-history-retrieval.md) |
-| F_25_group-sharing-confirmation | [F_25_group-sharing-confirmation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md#%E8%83%8C%E6%99%AF%E8%8C%83%E5%9B%B4%E4%B8%8E%E7%BA%A6%E6%9D%9F) | [F_25 Persistent Agent 跨群分享原生确认与等待现场结清：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_25_group-sharing-confirmation.md) |
+| F_23_group-chat-history-retrieval | [F_23_group-chat-history-retrieval.md](../../../feature-impl/F_20261016_persistent-agent-group-search-and-share_group-chat-history-retrieval.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_23 Persistent Agent 群聊历史读取与跨群检索：实施与决策记录](../../../feature-impl/F_20261016_persistent-agent-group-search-and-share_group-chat-history-retrieval.md) |
+| F_25_group-sharing-confirmation | [F_25_group-sharing-confirmation.md](../../../feature-impl/F_20261028_persistent-agent-group-search-and-share_group-sharing-confirmation.md#%E8%83%8C%E6%99%AF%E8%8C%83%E5%9B%B4%E4%B8%8E%E7%BA%A6%E6%9D%9F) | [F_25 Persistent Agent 跨群分享原生确认与等待现场结清：实施与决策记录](../../../feature-impl/F_20261028_persistent-agent-group-search-and-share_group-sharing-confirmation.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 

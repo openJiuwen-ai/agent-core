@@ -23,7 +23,7 @@ related:
 plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
 files: []
 archived-date: null
-legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
+legacy_plan: ../../../feature-impl/persistent-agent-development-plan.md
 path_topic: persistent-agent-result-handoff
 lifecycle_history:
 - date: '2026-11-07'
@@ -63,7 +63,7 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 实施单元 | 当前代码输入 | 适用边界 |
 | --- | --- | --- |
-| [F_18](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_18_output-handoff.md) | ShareFileTool、候选登记与 handoff 检查，以及执行收尾的候选交接实现均已存在。 | 候选交给宿主不等于平台已送达；宿主确认、文件来源和真实渠道需要独立验证。 |
+| [F_18](../../../feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md) | ShareFileTool、候选登记与 handoff 检查，以及执行收尾的候选交接实现均已存在。 | 候选交给宿主不等于平台已送达；宿主确认、文件来源和真实渠道需要独立验证。 |
 
 ## 4. 总体方案与设计取舍
 
@@ -133,7 +133,7 @@ Registration、output_id、target_ref、share_mode、文件摘要与原 event_id
 
 | 实施单元 | 实施记录与独立边界 | 现有回归入口 |
 | --- | --- | --- |
-| F_18 | [F_18 Persistent Agent 候选回复与文件结果的可靠交接：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_18_output-handoff.md) | [test_handoff.py](../../../../../tests/unit_tests/harness/persistent_agent/test_handoff.py)、[test_share_file.py](../../../../../tests/unit_tests/harness/persistent_agent/test_share_file.py) |
+| F_18 | [F_18 Persistent Agent 候选回复与文件结果的可靠交接：实施与决策记录](../../../feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md) | [test_handoff.py](../../../../../tests/unit_tests/harness/persistent_agent/test_handoff.py)、[test_share_file.py](../../../../../tests/unit_tests/harness/persistent_agent/test_share_file.py) |
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
@@ -175,7 +175,7 @@ Registration、output_id、target_ref、share_mode、文件摘要与原 event_id
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-08 及 [F_18_output-handoff](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_18_output-handoff.md)，仅校准已有专题的管理阶段。F_18 的候选形成与重交已有组件证据，但开发计划及 F 明确保持进行中；宿主候选可靠保存保证 PA-08-V-15 和约定联调仍待关闭。代码提交与组件通过不能替代这项交付确认。
+依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-08 及 [F_18_output-handoff](../../../feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md)，仅校准已有专题的管理阶段。F_18 的候选形成与重交已有组件证据，但开发计划及 F 明确保持进行中；宿主候选可靠保存保证 PA-08-V-15 和约定联调仍待关闭。代码提交与组件通过不能替代这项交付确认。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 
@@ -191,7 +191,7 @@ F_18 中暂缓的极端确认事件容量遗留仍保留；本次只按用户指
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_18_output-handoff | [F_18_output-handoff.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_18_output-handoff.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_18 Persistent Agent 候选回复与文件结果的可靠交接：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_18_output-handoff.md) |
+| F_18_output-handoff | [F_18_output-handoff.md](../../../feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_18 Persistent Agent 候选回复与文件结果的可靠交接：实施与决策记录](../../../feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 

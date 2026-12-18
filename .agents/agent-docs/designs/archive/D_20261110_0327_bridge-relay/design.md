@@ -111,5 +111,5 @@ F_07 记录了早期通用 spawn 入口、描述字段约束和超时设想。�
 
 ## 11. 参考与交接
 
-- [F_07 Bridge Agent](../../../features/agent_teams/F_07_bridge-agent.md)直接记录 Bridge 成员、适配器协议和远端文本往返的历史实现。当前入口、宿主责任和异常语义以 §5 为准。
+- [F_07 Bridge Agent](../../../feature-impl/F_20260513_bridge-agent.md)直接记录 Bridge 成员、适配器协议和远端文本往返的历史实现。当前入口、宿主责任和异常语义以 §5 为准。
 - 普通入站消息及时间字段见[入站消息渲染与时间语义](../D_20261110_0034_inbound-rendering/design.md)。本地 Bridge 角色提示与其他 Rails 的边界见 [Prompts 与 Team Rails](../../../specs/agent_teams/S_09_prompts-and-rails.md)。

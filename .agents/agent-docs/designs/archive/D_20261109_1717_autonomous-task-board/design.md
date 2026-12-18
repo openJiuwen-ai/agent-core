@@ -129,16 +129,16 @@ Leader 从任务行获得完成结果，再决定是否调整计划。成员优�
 
 ### 直接实施
 
-- [F_120 自主完成摘要与详情（F_20261107_1732_agent-teams-autonomous-completion-summary-and-note）](../../../features/agent_teams/F_120_autonomous-completion-summary-and-note.md)。对应自主模式任务行完成交接、Leader 完成提示和下游认领摘要。
-- [F_121 Leader 看板事件过滤（F_20261107_1732_agent-teams-autonomous-leader-quiet-board-events）](../../../features/agent_teams/F_121_autonomous-leader-quiet-board-events.md)。对应自主模式 Leader 普通看板的唤醒过滤和任务解锁分流。
-- [F_65 运行时空闲时钟（F_20261107_1732_agent-teams-runtime-idle-clock-stall-nudge）](../../../features/agent_teams/F_65_runtime-idle-clock-stall-nudge.md)。对应自主模式的运行时空闲计时、恢复重置、自催节流和升级。
-- [F_53 自催归属与后续输入（F_20261107_1732_agent-teams-self-only-stale-nudge-minimal-and-append）](../../../features/agent_teams/F_53_self-only-stale-nudge-minimal-and-append.md)。对应任务承担者自催、精简载荷及非 steer 投递。
-- [F_69 未开工指派和首次巡视（F_20261107_1732_agent-teams-stale-sweep-covers-assigned-unstarted-tasks）](../../../features/agent_teams/F_69_stale-sweep-covers-assigned-unstarted-tasks.md)。对应已指派 PENDING 的自催兜底和成员启动巡视。
+- [F_120 自主完成摘要与详情（F_20261107_1732_agent-teams-autonomous-completion-summary-and-note）](../../../feature-impl/F_20261014_autonomous-completion-summary-and-note.md)。对应自主模式任务行完成交接、Leader 完成提示和下游认领摘要。
+- [F_121 Leader 看板事件过滤（F_20261107_1732_agent-teams-autonomous-leader-quiet-board-events）](../../../feature-impl/F_20261014_autonomous-leader-quiet-board-events.md)。对应自主模式 Leader 普通看板的唤醒过滤和任务解锁分流。
+- [F_65 运行时空闲时钟（F_20261107_1732_agent-teams-runtime-idle-clock-stall-nudge）](../../../feature-impl/F_20260716_runtime-idle-clock-stall-nudge.md)。对应自主模式的运行时空闲计时、恢复重置、自催节流和升级。
+- [F_53 自催归属与后续输入（F_20261107_1732_agent-teams-self-only-stale-nudge-minimal-and-append）](../../../feature-impl/F_20260707_self-only-stale-nudge-minimal-and-append.md)。对应任务承担者自催、精简载荷及非 steer 投递。
+- [F_69 未开工指派和首次巡视（F_20261107_1732_agent-teams-stale-sweep-covers-assigned-unstarted-tasks）](../../../feature-impl/F_20260728_stale-sweep-covers-assigned-unstarted-tasks.md)。对应已指派 PENDING 的自催兜底和成员启动巡视。
 
 ### 章节背景
 
-- F_71 的 [D1 看板走后续输入](../../../features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md#d1-板子改走-follow-upuse_steerfalse)、[D5 纯快照裁剪](../../../features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md#d5-只有全量幂等快照可以被剔除)及 [D6 Leader 豁免](../../../features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md#d6-只剔-teammate-的板子leader-保持现状)说明看板进入模型前的消费方式。只裁剪可被更新替代的纯 `task-board`，`stale-claim`、`stale-pending`、`all-done` 保留。
-- F_78 的 [D1 消费前钩子](../../../features/agent_teams/F_78_steering-batch-quota-hook.md#d1-消费点开一个-rail-钩子而不是加一个静态配额)、[D2 余量保留 FIFO](../../../features/agent_teams/F_78_steering-batch-quota-hook.md#d2-在-drain-之前决定而不是全取之后回塞)及 [D3 后续模型调用继续消费](../../../features/agent_teams/F_78_steering-batch-quota-hook.md#d3-不新增续跑机制已有的-has_pending_steering-就是)说明 steering 消息的消费顺序。[D5 Leader 豁免](../../../features/agent_teams/F_78_steering-batch-quota-hook.md#d5-生效范围--所有非-leader-成员复用-_drop_superseded-那道门)及 [D6 默认配额](../../../features/agent_teams/F_78_steering-batch-quota-hook.md#d6-配额进-teamagentspec默认-2)说明 TeamPolicyRail 默认对非 Leader 每次取两条。该配额与看板后续输入、自催阈值分开。
+- F_71 的 [D1 看板走后续输入](../../../feature-impl/F_20260731_input-batch-hook-and-superseded-board-drop.md#d1-板子改走-follow-upuse_steerfalse)、[D5 纯快照裁剪](../../../feature-impl/F_20260731_input-batch-hook-and-superseded-board-drop.md#d5-只有全量幂等快照可以被剔除)及 [D6 Leader 豁免](../../../feature-impl/F_20260731_input-batch-hook-and-superseded-board-drop.md#d6-只剔-teammate-的板子leader-保持现状)说明看板进入模型前的消费方式。只裁剪可被更新替代的纯 `task-board`，`stale-claim`、`stale-pending`、`all-done` 保留。
+- F_78 的 [D1 消费前钩子](../../../feature-impl/F_20260811_steering-batch-quota-hook.md#d1-消费点开一个-rail-钩子而不是加一个静态配额)、[D2 余量保留 FIFO](../../../feature-impl/F_20260811_steering-batch-quota-hook.md#d2-在-drain-之前决定而不是全取之后回塞)及 [D3 后续模型调用继续消费](../../../feature-impl/F_20260811_steering-batch-quota-hook.md#d3-不新增续跑机制已有的-has_pending_steering-就是)说明 steering 消息的消费顺序。[D5 Leader 豁免](../../../feature-impl/F_20260811_steering-batch-quota-hook.md#d5-生效范围--所有非-leader-成员复用-_drop_superseded-那道门)及 [D6 默认配额](../../../feature-impl/F_20260811_steering-batch-quota-hook.md#d6-配额进-teamagentspec默认-2)说明 TeamPolicyRail 默认对非 Leader 每次取两条。该配额与看板后续输入、自催阈值分开。
 
 <a id="related-bugfix-records"></a>
 ## 相关修复记录

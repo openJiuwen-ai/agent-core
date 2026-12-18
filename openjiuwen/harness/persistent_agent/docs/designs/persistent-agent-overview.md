@@ -210,11 +210,11 @@ PersonalContext 的授权与版本在 Execution 开始时解析一次，执行�
 
 现有 [DeepAgent](../../../deep_agent.py)、[构造工厂](../../../factory.py)、[PersonalContext](../../../personal_context/personal_context.py)、Rails、权限引擎与 Workspace 是可复用基础；可靠执行仍依赖宿主兑现持久化、隔离、记账、输出交接及独立流消费等保证。
 
-**已实现的组件。** 构造与实例隔离、执行上下文及端口契约已按各自范围实现，见[调用与执行规约](../specs/S_01_public-api-and-execution.md)。[执行、恢复与控制入口](../../execution/entries.py)已有实现，并完成组件验收，见 [F_05](../features/F_05_execution-entries.md)；群消息参与判断也已完成组件验收，见 [F_07](../features/F_07_group-participation.md)。群消息的忽略路径在构造 DeepAgent 和加载窗口之前结束。
+**已实现的组件。** 构造与实例隔离、执行上下文及端口契约已按各自范围实现，见[调用与执行规约](../specs/S_01_public-api-and-execution.md)。[执行、恢复与控制入口](../../execution/entries.py)已有实现，并完成组件验收，见 [F_05](../../../../../.agents/agent-docs/feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md)；群消息参与判断也已完成组件验收，见 [F_07](../../../../../.agents/agent-docs/feature-impl/F_20261009_persistent-agent-group-participation_group-participation.md)。群消息的忽略路径在构造 DeepAgent 和加载窗口之前结束。
 
-**待接入的能力。** PA-06 窗口装配已接入，容量验收仍待完成；PA-10 现有代码已实现 schema_version=1 的会话状态加载与 Execution 终态保存，相关组件验证通过，真实宿主联调未完成。PA-11 的逐轮 checkpoint、最终 V1 结构、主动换窗、容量兜底、归档与精确状态恢复已在 agent-core 组件实现并通过测试（见 [F_11](../features/F_11_window-management.md) 与 [F_17](../features/F_17_session-state-record.md) D-11）；真实 BaseKVStore、旧结构数据检查及 JiuwenSwarm 联调仍待完成。PA-11 的新 ReAct 请求重建接缝只在 Persistent Agent 配置后使用，通用 ReAct 默认行为保留。交互适配（PA-09）仍通过[接入点](../../execution/seams.py)等待接入，确认恢复在此之前拒绝；入口组件测试使用替身验证尚未接入的协作。依赖接入并完成 M1 集成前，不声明完整原生业务执行闭环或 execution 能力已开放。PA-18 崩溃续做与非确认暂停后继续尚未接入，当前入口明确拒绝带 recovery_ref 的执行。
+**待接入的能力。** PA-06 窗口装配已接入，容量验收仍待完成；PA-10 现有代码已实现 schema_version=1 的会话状态加载与 Execution 终态保存，相关组件验证通过，真实宿主联调未完成。PA-11 的逐轮 checkpoint、最终 V1 结构、主动换窗、容量兜底、归档与精确状态恢复已在 agent-core 组件实现并通过测试（见 [F_11](../../../../../.agents/agent-docs/feature-impl/F_20261013_persistent-agent-execution-context_window-management.md) 与 [F_17](../../../../../.agents/agent-docs/feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md) D-11）；真实 BaseKVStore、旧结构数据检查及 JiuwenSwarm 联调仍待完成。PA-11 的新 ReAct 请求重建接缝只在 Persistent Agent 配置后使用，通用 ReAct 默认行为保留。交互适配（PA-09）仍通过[接入点](../../execution/seams.py)等待接入，确认恢复在此之前拒绝；入口组件测试使用替身验证尚未接入的协作。依赖接入并完成 M1 集成前，不声明完整原生业务执行闭环或 execution 能力已开放。PA-18 崩溃续做与非确认暂停后继续尚未接入，当前入口明确拒绝带 recovery_ref 的执行。
 
-**验证边界。** 模型调用和工具执行中途停止、取消或报错时的窗口保存已有组件验证（PA-10，内存后端），真实宿主联调未完成。候选交接（PA-08，见 [F_18](../features/F_18_output-handoff.md)）已有组件实现与验证，服务端的候选留存、核对与投递保证待联调。组件验收、真实宿主端口与跨仓联调分别确认，具体状态和证据以统一开发计划及对应 feature 为准。
+**验证边界。** 模型调用和工具执行中途停止、取消或报错时的窗口保存已有组件验证（PA-10，内存后端），真实宿主联调未完成。候选交接（PA-08，见 [F_18](../../../../../.agents/agent-docs/feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md)）已有组件实现与验证，服务端的候选留存、核对与投递保证待联调。组件验收、真实宿主端口与跨仓联调分别确认，具体状态和证据以统一开发计划及对应 feature 为准。
 
 ### 5.2 能力开放条件
 
