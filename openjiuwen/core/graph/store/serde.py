@@ -33,32 +33,102 @@ class JsonSerializer(Serializer):
         return json.loads(data[1].decode())
 
 
-class _RestrictedUnpickler(pickle.Unpickler):
-    """只反序列化状态数据用到的基础类型，拒绝任意类/函数构造。"""
+# 状态数据允许反序列化的 builtins 基础类型与常见异常类型。
+_ALLOWED_BUILTIN_NAMES = frozenset({
+    "dict",
+    "list",
+    "tuple",
+    "set",
+    "frozenset",
+    "str",
+    "bytes",
+    "bytearray",
+    "int",
+    "float",
+    "bool",
+    "complex",
+    "slice",
+    "range",
+    "Exception",
+    "BaseException",
+    "RuntimeError",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "AttributeError",
+    "OSError",
+    "TimeoutError",
+    "StopIteration",
+})
 
-    _ALLOWED = {
-        "dict",
-        "list",
-        "tuple",
-        "set",
-        "frozenset",
-        "str",
-        "bytes",
-        "bytearray",
-        "int",
-        "float",
-        "bool",
-        "complex",
-        "slice",
-    }
+# 显式白名单：只允许精确的 (module, name) 数据模型/安全值类型，禁止按模块前缀放行。
+# 不能只判断 openjiuwen.* 前缀：pickle 的 GLOBAL/REDUCE 可以调用任意模块级函数。
+_ALLOWED_GLOBALS = frozenset({
+    # 标准库安全值类型（只构造数据，不执行任意代码）
+    ("collections", "OrderedDict"),
+    ("collections", "defaultdict"),
+    ("collections", "deque"),
+    ("collections", "Counter"),
+    ("datetime", "datetime"),
+    ("datetime", "date"),
+    ("datetime", "time"),
+    ("datetime", "timedelta"),
+    ("datetime", "timezone"),
+    ("decimal", "Decimal"),
+    ("uuid", "UUID"),
+    ("pathlib", "PurePosixPath"),
+    ("pathlib", "PureWindowsPath"),
+    ("pathlib", "PosixPath"),
+    ("pathlib", "WindowsPath"),
+    ("asyncio", "TimeoutError"),
+    ("asyncio", "CancelledError"),
+    # 本仓库持久化的数据模型
+    ("openjiuwen.core.graph.store.base", "GraphState"),
+    ("openjiuwen.core.graph.store.base", "PendingNode"),
+    ("openjiuwen.core.graph.pregel.base", "Interrupt"),
+    ("openjiuwen.core.graph.pregel.base", "GraphInterrupt"),
+    ("openjiuwen.core.graph.pregel.base", "Message"),
+    ("openjiuwen.core.graph.pregel.base", "TriggerMessage"),
+    ("openjiuwen.core.graph.pregel.base", "BarrierMessage"),
+    ("openjiuwen.core.session.checkpointer.step_delta", "StepRecord"),
+    ("openjiuwen.core.session.checkpointer.step_delta", "RangeDelta"),
+    ("openjiuwen.core.session.vcs.models", "MessageDelta"),
+    ("openjiuwen.core.session.vcs.models", "StateDelta"),
+    ("openjiuwen.core.session.vcs.models", "LogEntry"),
+    ("openjiuwen.core.session.vcs.models", "Commit"),
+    ("openjiuwen.core.session.vcs.models", "Snapshot"),
+    ("openjiuwen.core.session.vcs.models", "Head"),
+    ("openjiuwen.core.session.vcs.models", "ForkResult"),
+    # 会话/图状态中可能保存的 LLM 数据模型
+    ("openjiuwen.core.foundation.llm.schema.message", "UsageMetadata"),
+    ("openjiuwen.core.foundation.llm.schema.message", "BaseMessage"),
+    ("openjiuwen.core.foundation.llm.schema.message", "AssistantMessage"),
+    ("openjiuwen.core.foundation.llm.schema.message", "UserMessage"),
+    ("openjiuwen.core.foundation.llm.schema.message", "SystemMessage"),
+    ("openjiuwen.core.foundation.llm.schema.message", "ToolMessage"),
+    ("openjiuwen.core.foundation.llm.schema.tool_call", "ToolCall"),
+    ("openjiuwen.core.foundation.llm.schema.generation_response", "GenerationResponse"),
+    ("openjiuwen.core.foundation.llm.schema.generation_response", "ImageGenerationResponse"),
+    ("openjiuwen.core.foundation.llm.schema.generation_response", "AudioGenerationResponse"),
+    ("openjiuwen.core.foundation.llm.schema.generation_response", "VideoGenerationResponse"),
+    ("openjiuwen.core.foundation.llm.schema.message_chunk", "BaseMessageChunk"),
+    ("openjiuwen.core.foundation.llm.schema.message_chunk", "AssistantMessageChunk"),
+    ("openjiuwen.core.foundation.llm.schema.message_chunk", "ToolMessageChunk"),
+})
+
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    """只反序列化显式白名单内的基础类型、标准库值类型和仓库数据模型。"""
 
     def find_class(self, module: str, name: str):
-        if module == "builtins" and name in self._ALLOWED:
+        if module == "builtins" and name in _ALLOWED_BUILTIN_NAMES:
             return getattr(builtins, name)
-        # 状态数据只包含本仓库定义的数据模型；拒绝其它任意类/函数（含 builtins 危险项）。
-        if module.startswith("openjiuwen."):
-            return getattr(importlib.import_module(module), name)
-        raise pickle.UnpicklingError(f"Forbidden pickle class: {module}.{name}")
+        if (module, name) in _ALLOWED_GLOBALS:
+            obj = getattr(importlib.import_module(module), name)
+            if isinstance(obj, type):
+                return obj
+        raise pickle.UnpicklingError(f"Forbidden pickle global: {module}.{name}")
 
 
 class PickleSerializer(Serializer):
