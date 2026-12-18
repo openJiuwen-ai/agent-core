@@ -127,6 +127,24 @@ _ALLOWED_GLOBALS = frozenset({
     # pre_agent_execute 把 callers 传入的 InteractiveInput 写进 session state，
     # HITL 中断时随 checkpoint 落盘，恢复时同样需要反序列化。
     ("openjiuwen.core.session.interaction.interactive_input", "InteractiveInput"),
+    # 中断状态内嵌的模型/枚举：ToolInterruptionState 持有 ToolInterruptEntry，
+    # 后者再持有 InterruptAnswer 与 InterruptRequest（含子类）；
+    # InterruptionState 持有 WorkflowInterruptEntry 与 WorkflowOutput；
+    # llm_controller 的 session state 里 remaining_tasks 以 model_dump 落盘，
+    # 仍保留 legacy 枚举对象。缺任意一项都会让恢复在下一层抛 Forbidden。
+    ("openjiuwen.core.single_agent.interrupt.state", "ToolInterruptEntry"),
+    ("openjiuwen.core.single_agent.interrupt.state", "InterruptAnswer"),
+    ("openjiuwen.core.single_agent.interrupt.response", "InterruptRequest"),
+    ("openjiuwen.core.single_agent.interrupt.response", "ClientToolRequest"),
+    ("openjiuwen.core.single_agent.interrupt.response", "ToolCallInterruptRequest"),
+    ("openjiuwen.harness.rails.interrupt.ask_user_rail", "AskUserRequest"),
+    ("openjiuwen.core.single_agent.agents.react_agent", "WorkflowInterruptEntry"),
+    ("openjiuwen.core.workflow.base", "WorkflowOutput"),
+    ("openjiuwen.core.workflow.base", "WorkflowExecutionState"),
+    ("openjiuwen.core.session.stream.base", "OutputSchema"),
+    ("openjiuwen.core.session.interaction.interaction", "InteractionOutput"),
+    ("openjiuwen.core.controller.legacy.task.task", "TaskStatus"),
+    ("openjiuwen.core.controller.legacy.task.task", "DependencyType"),
 })
 
 

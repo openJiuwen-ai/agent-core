@@ -181,6 +181,76 @@ def test_restricted_unpickler_round_trips_session_state_interactive_input():
     assert [item.raw_inputs for item in loaded[INTERACTIVE_INPUT]] == ["confirm", {"a": 1}]
 
 
+def test_restricted_unpickler_round_trips_tool_interruption_state():
+    """ToolInterruptionState 的嵌套条目（ToolInterruptEntry/InterruptAnswer/Request）必须能往返。"""
+    from openjiuwen.core.foundation.llm.schema.message import AssistantMessage
+    from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+    from openjiuwen.core.single_agent.interrupt.response import ToolCallInterruptRequest
+    from openjiuwen.core.single_agent.interrupt.state import (
+        InterruptAnswer,
+        ToolInterruptEntry,
+        ToolInterruptionState,
+    )
+
+    call = ToolCall(id="c1", type="function", name="read", arguments="{}")
+    # 非空 interrupt_id：__setstate__ 只给历史空 id 补值，避免往返后与原对象不等。
+    request = ToolCallInterruptRequest(interrupt_id="intr_c1", tool_name="read", tool_call_id="c1")
+    answer = InterruptAnswer(owner="confirm", kind="confirm", value=True, request=request)
+    entry = ToolInterruptEntry(
+        tool_call=call,
+        interrupt_requests={"c1": request},
+        carried_answers={"c1": {"confirm": answer}},
+    )
+    state = ToolInterruptionState(
+        ai_message=AssistantMessage(content="", tool_calls=[call]),
+        iteration=1,
+        interrupted_tools={"c1": entry},
+    )
+
+    loaded = _round_trip(state)
+
+    assert loaded == state
+    assert isinstance(loaded.interrupted_tools["c1"], ToolInterruptEntry)
+    assert isinstance(loaded.interrupted_tools["c1"].carried_answers["c1"]["confirm"], InterruptAnswer)
+
+
+def test_restricted_unpickler_round_trips_workflow_interruption_state():
+    """InterruptionState 的嵌套条目（WorkflowInterruptEntry/WorkflowOutput/OutputSchema）必须能往返。"""
+    from openjiuwen.core.foundation.llm.schema.message import AssistantMessage
+    from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+    from openjiuwen.core.session.interaction.interaction import InteractionOutput
+    from openjiuwen.core.session.stream.base import OutputSchema
+    from openjiuwen.core.single_agent.agents.react_agent import InterruptionState, WorkflowInterruptEntry
+    from openjiuwen.core.workflow.base import WorkflowExecutionState, WorkflowOutput
+
+    call = ToolCall(id="c1", type="function", name="weather", arguments="{}")
+    output = WorkflowOutput(
+        result=[OutputSchema(type="__interaction__", index=0, payload=InteractionOutput(id="ask", value="weather?"))],
+        state=WorkflowExecutionState.INPUT_REQUIRED,
+    )
+    entry = WorkflowInterruptEntry(tool_call=call, component_ids=["ask"], workflow_execution_state=output)
+    state = InterruptionState(
+        ai_message=AssistantMessage(content="", tool_calls=[call]),
+        iteration=1,
+        interrupted_workflows={"wf": entry},
+        pending_workflow_id="wf",
+        pending_component_id="ask",
+    )
+
+    loaded = _round_trip(state)
+
+    assert loaded == state
+    assert loaded.interrupted_workflows["wf"].workflow_execution_state.state == WorkflowExecutionState.INPUT_REQUIRED
+
+
+def test_restricted_unpickler_round_trips_legacy_task_enums():
+    """llm_controller 的 session state 里 remaining_tasks 以 model_dump 落盘，枚举对象仍会被 pickle。"""
+    from openjiuwen.core.controller.legacy.task.task import DependencyType, TaskStatus
+
+    assert _round_trip(TaskStatus.INTERRUPTED) is TaskStatus.INTERRUPTED
+    assert _round_trip(DependencyType.SEQUENTIAL) is DependencyType.SEQUENTIAL
+
+
 _CHECKPOINT_STATE_TYPES = [
     ("openjiuwen.core.single_agent.interrupt.state", "ToolInterruptionState"),
     ("openjiuwen.core.workflow.components.llm.questioner_comp", "ExecutionStatus"),
@@ -189,6 +259,19 @@ _CHECKPOINT_STATE_TYPES = [
     ("openjiuwen.core.common.constants.enums", "TaskType"),
     ("openjiuwen.core.context_engine.schema.messages", "OffloadUserMessage"),
     ("openjiuwen.core.session.interaction.interactive_input", "InteractiveInput"),
+    ("openjiuwen.core.single_agent.interrupt.state", "ToolInterruptEntry"),
+    ("openjiuwen.core.single_agent.interrupt.state", "InterruptAnswer"),
+    ("openjiuwen.core.single_agent.interrupt.response", "InterruptRequest"),
+    ("openjiuwen.core.single_agent.interrupt.response", "ClientToolRequest"),
+    ("openjiuwen.core.single_agent.interrupt.response", "ToolCallInterruptRequest"),
+    ("openjiuwen.harness.rails.interrupt.ask_user_rail", "AskUserRequest"),
+    ("openjiuwen.core.single_agent.agents.react_agent", "WorkflowInterruptEntry"),
+    ("openjiuwen.core.workflow.base", "WorkflowOutput"),
+    ("openjiuwen.core.workflow.base", "WorkflowExecutionState"),
+    ("openjiuwen.core.session.stream.base", "OutputSchema"),
+    ("openjiuwen.core.session.interaction.interaction", "InteractionOutput"),
+    ("openjiuwen.core.controller.legacy.task.task", "TaskStatus"),
+    ("openjiuwen.core.controller.legacy.task.task", "DependencyType"),
 ]
 
 
