@@ -886,8 +886,13 @@ class TestSimpleMemoryIndexCorruptRecords:
 
     @staticmethod
     @pytest.mark.asyncio
-    async def test_list_memories_skips_pathological_timestamp(kv, vec, emb):
-        """An out-of-range numeric timestamp must not abort the batch listing."""
+    async def test_list_memories_keeps_pathological_timestamp_with_stable_sentinel(kv, vec, emb):
+        """An out-of-range numeric timestamp must not abort the batch listing,
+        and the record itself survives: semantic split with the corrupt-record
+        handling — structurally broken fields skip the record (see
+        TestSimpleMemoryIndexCorruptRecords), while numeric-but-unusable
+        timestamps degrade to the stable epoch sentinel so the content stays
+        readable with a forensic timestamp_raw field."""
         idx = SimpleMemoryIndex(kv, vec, emb)
         good_id, bad_id = _make_id(1), _make_id(2)
         docs = [
@@ -901,7 +906,11 @@ class TestSimpleMemoryIndexCorruptRecords:
             {"id": bad_id, "mem": "x", "mem_type": _MEM_TYPE, "timestamp": 1e308}))
 
         results = await idx.list_memories(_UID, _SID)
-        assert [d.id for d in results] == [good_id]
+        ids = [d.id for d in results]
+        assert good_id in ids and bad_id in ids
+        bad_doc = next(d for d in results if d.id == bad_id)
+        assert bad_doc.timestamp == datetime.fromtimestamp(0, tz=timezone.utc)
+        assert bad_doc.fields["timestamp_raw"] == 1e308
 
 
 class TestSimpleMemoryIndexCorruptTrackingIndex:
@@ -1013,6 +1022,51 @@ class TestSimpleMemoryIndexCorruptTrackingIndex:
         ids_raw = await kv.get(ids_key)
         ids_val = ids_raw.decode("utf-8") if isinstance(ids_raw, bytes) else ids_raw
         assert ids_val == _make_id(1) + _make_id(2)
+
+
+class TestKVDataToMemoryDocTimestamps:
+    """Corrupted numeric timestamps must not crash the read-back path."""
+
+    @staticmethod
+    def test_millisecond_timestamp_is_recovered():
+        """A timestamp stored in milliseconds is losslessly recoverable (/1000)."""
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1700000000000}, "m1")
+        assert doc.timestamp == datetime.fromtimestamp(1700000000, tz=timezone.utc)
+        assert "timestamp_raw" not in doc.fields
+
+    @staticmethod
+    def test_out_of_range_timestamp_falls_back_to_stable_epoch():
+        # Truly unreadable numerics (e.g. 1e15 ms => ~year 33000 in seconds)
+        # fall back to a stable epoch sentinel, not now(): list_memories sorts
+        # by timestamp, so a per-read now() would float the dirty record above
+        # every real memory with an ever-changing value.
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1")
+        assert isinstance(doc.timestamp, datetime)
+        assert doc.timestamp.tzinfo is not None
+        assert doc.timestamp == datetime.fromtimestamp(0, tz=timezone.utc)
+        assert doc.fields["timestamp_raw"] == 1e15
+
+    @staticmethod
+    def test_sentinel_timestamp_is_stable_across_reads():
+        """The fallback must not change between reads (dedup / incremental sync)."""
+        first = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1").timestamp
+        second = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1").timestamp
+        assert first == second
+
+    @staticmethod
+    def test_bool_timestamp_keeps_stable_sentinel():
+        # bool is an int subclass and lands in the numeric branch: True/False
+        # resolve to the same stable epoch-adjacent sentinel as before, never
+        # to a per-read now() that would float the record above real memories.
+        doc_true = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": True}, "m1")
+        doc_false = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": False}, "m2")
+        assert doc_true.timestamp == datetime.fromtimestamp(1, tz=timezone.utc)
+        assert doc_false.timestamp == datetime.fromtimestamp(0, tz=timezone.utc)
+
+    @staticmethod
+    def test_valid_numeric_timestamp_still_converts():
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1700000000}, "m1")
+        assert doc.timestamp == datetime.fromtimestamp(1700000000, tz=timezone.utc)
 
 
 if __name__ == "__main__":
