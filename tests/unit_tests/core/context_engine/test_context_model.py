@@ -1058,3 +1058,24 @@ class TestModelContext:
         window = await context.get_context_window(dialogue_round=4)
         assert window.context_messages == messages
         await context.clear_messages()
+
+    @pytest.mark.asyncio
+    async def test_get_and_pop_messages_without_history_when_window_trims_history(self):
+        """When max_buffer_size clips leading history, with_history=False must not drop new messages."""
+        history = [UserMessage(content=f"h-{i}") for i in range(3)]
+        added = [UserMessage(content=f"m-{i}") for i in range(4)]
+        context = await self.create_context(history, max_context_message_num=5)
+        await context.add_messages(added)
+
+        assert context.get_messages(with_history=True) == [history[2], *added]
+        assert context.get_messages(with_history=False) == added
+        assert context.get_messages(size=3, with_history=False) == added[-3:]
+
+        all_history = [UserMessage(content=f"h-{i}") for i in range(5)]
+        two_added = [UserMessage(content=f"m-{i}") for i in range(2)]
+        ctx2 = await self.create_context(all_history, max_context_message_num=5)
+        await ctx2.add_messages(two_added)
+
+        assert ctx2.get_messages(with_history=False) == two_added
+        assert ctx2.pop_messages(size=1, with_history=False) == [two_added[-1]]
+        assert ctx2.get_messages(with_history=False) == [two_added[0]]
