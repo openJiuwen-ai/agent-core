@@ -549,6 +549,7 @@ class ShellOperation(BaseShellOperation):
                     exec_env["LANG"] = f"C.{lang_encoding}"
             # Apply policy and sandbox checks to the original, unmodified command.
             launch = command
+            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
             if (options or {}).get("observe_windows_elevation"):
                 if os.name != "nt" or shell_type_enum not in (ShellType.AUTO, ShellType.POWERSHELL):
                     return _create_exec_cmd_err("Windows elevation requires PowerShell")
@@ -556,10 +557,11 @@ class ShellOperation(BaseShellOperation):
                 if launch is None:
                     return _create_exec_cmd_err("Expected one literal Start-Process with explicit -Verb RunAs")
                 shell_type_enum = ShellType.POWERSHELL
+                # The observation script writes UTF-8 JSON, not the console code page.
+                encoding = "utf-8"
             proc = await self._create_subprocess(launch, actual_cwd, exec_env, shell_type=shell_type_enum)
             track_sid = _track_shell_process(proc)
 
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
             process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
             try:
                 invoke_data = await process_handler.invoke()

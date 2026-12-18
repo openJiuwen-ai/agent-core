@@ -11,6 +11,14 @@ _LITERAL = re.compile(r"""'(?:[^'\r\n]|'')*'|"[^"$\x60\r\n]*"|[a-zA-Z0-9_./:\\-]
 _PROJECTION = re.compile(r"\|\s*Select-Object\s+-ExpandProperty\s+ExitCode\s*$", re.I)
 
 
+def _literal_value(token: str) -> str:
+    if token.startswith("'"):
+        return token[1:-1].replace("''", "'")
+    if token.startswith('"'):
+        return token[1:-1]
+    return token
+
+
 def observed_launch(command: str) -> str | None:
     """Add completion reporting to a standalone, explicitly elevated Start-Process."""
     command = command.strip()
@@ -49,22 +57,35 @@ def observed_launch(command: str) -> str | None:
             return None
         if index >= len(tokens) or tokens[index].startswith("-"):
             return None
-        arguments[name] = tokens[index].strip("'\"")
+        arguments[name] = _literal_value(tokens[index])
         index += 1
 
-    if not arguments.get("-filepath") or arguments.get("-verb", "").lower() != "runas":
+    program = arguments.get("-filepath", "")
+    if not program.strip() or arguments.get("-verb", "").lower() != "runas":
         return None
-    for flag in ("-Wait", "-PassThru"):
-        if flag.lower() not in flags:
-            launch += " " + flag
-    # Keep the approved executable and arguments intact. No temp scripts, second
-    # launch, credential handling, or stdout redirection across integrity levels.
-    return _OBSERVE.replace("__LAUNCH__", launch)
+    # Bind only the two approved literals. PowerShell single-quoted strings
+    # escape apostrophes by doubling them and never interpolate expressions.
+    args = arguments.get("-argumentlist", "")
+    return _OBSERVE % (program.replace("'", "''"), args.replace("'", "''"))
 
 
+# Start-Process can discard the native error inside InvalidOperationException.
+# Use the same Windows consent UI once, but retain the Win32Exception on failure.
 _OBSERVE = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$info = [System.Diagnostics.ProcessStartInfo]::new('%s', '%s')
+# Resolve bare names as PowerShell applications before using the shell verb.
+if ($info.FileName -notmatch '[/\\:]') {
+    $types = [System.Management.Automation.CommandTypes]'Application,ExternalScript'
+    $target = $ExecutionContext.InvokeCommand.GetCommand($info.FileName, $types)
+    if ($null -ne $target) { $info.FileName = $target.Path }
+}
+$info.UseShellExecute = $true
+$info.Verb = 'RunAs'
+$info.WorkingDirectory = $PWD.ProviderPath
 try {
-    $child = __LAUNCH__ -ErrorAction Stop
+    $child = [System.Diagnostics.Process]::Start($info)
 } catch {
     $failure = $_.Exception
     $native = $failure
@@ -74,5 +95,14 @@ try {
     @{stage='launch'; code=$native.NativeErrorCode; message=$failure.Message} | ConvertTo-Json -Compress
     exit 0
 }
-@{stage='child'; code=$child.ExitCode} | ConvertTo-Json -Compress
+if ($null -eq $child) {
+    @{stage='child'; code=$null} | ConvertTo-Json -Compress
+    exit 0
+}
+try {
+    $child.WaitForExit()
+    @{stage='child'; code=$child.ExitCode} | ConvertTo-Json -Compress
+} finally {
+    $child.Dispose()
+}
 """
