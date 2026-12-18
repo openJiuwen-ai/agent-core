@@ -376,8 +376,27 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
 
+        old_types_by_id: dict[str, str] = {}
+        for m in memories:
+            if m.id in old_types_by_id:
+                continue
+            stored = await self._kv_store.get(self._kv_mem_key(user_id, scope_id, m.id))
+            if stored is None:
+                continue
+            raw = self._read_kv_value(stored)
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            old_type = data.get("mem_type") if isinstance(data, dict) else None
+            if old_type and old_type != m.type:
+                old_types_by_id[m.id] = old_type
+
         await self._preflight_tracking(
-            user_id, scope_id, {memory.type for memory in memories}, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+            user_id, scope_id, {memory.type for memory in memories} | set(old_types_by_id.values()),
+            StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
         )
         by_type: dict[str, list[MemoryDoc]] = {}
         for m in memories:
@@ -419,6 +438,12 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                     self._write_kv_value(json.dumps(kv_data)),
                 )
                 await self._add_id_to_tracking(user_id, scope_id, doc.id, mem_type)
+
+        for mem_id, old_type in old_types_by_id.items():
+            await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, old_type)
+            old_col = self._get_collection_name(user_id, scope_id, old_type)
+            if await self._vector_store.collection_exists(old_col):
+                await self._vector_store.delete_docs_by_ids(old_col, [mem_id])
 
     async def search(
         self,

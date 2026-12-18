@@ -459,6 +459,32 @@ class TestSimpleMemoryIndexWriteOperations:
         all_docs = await idx.list_memories(_UID, _SID, 0, 100)
         assert len(all_docs) == 3
 
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_add_memories_clears_old_type_indexes_when_mem_type_changes(kv, vec, emb):
+        """A same-id upsert with a new type leaves no stale type index or vector."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        mem_id = _make_id(1)
+        ts = datetime.now(timezone.utc).astimezone()
+
+        await idx.add_memories(_UID, _SID, [
+            MemoryDoc(id=mem_id, text="first version", type="semantic", timestamp=ts),
+        ])
+        await idx.add_memories(_UID, _SID, [
+            MemoryDoc(id=mem_id, text="second version", type="episodic", timestamp=ts),
+        ])
+
+        # The old per-type index no longer points at the id; the global index still does.
+        assert await kv.get(f"UMD/{_UID}/{_SID}/semantic/ids") is None
+        assert await kv.get(f"UMD/{_UID}/{_SID}/ids") == mem_id.encode()
+
+        # The old collection no longer returns it, and untyped search has no duplicate.
+        assert await idx.search(_UID, _SID, "version", mem_types=["semantic"], top_k=5) == []
+        all_hits = await idx.search(_UID, _SID, "version", mem_types=None, top_k=5)
+        assert len(all_hits) == 1
+        assert all_hits[0][0].id == mem_id
+        assert all_hits[0][0].type == "episodic"
+
 
 # ===========================================================================
 #  Phase 3: SimpleMemoryIndex with AesStorageCodec
