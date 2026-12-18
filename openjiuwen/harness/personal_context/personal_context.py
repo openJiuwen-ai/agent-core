@@ -522,6 +522,7 @@ class PersonalContext:
         self._pipeline_service: ContextPipelineService | None = None
         self._knowledge_maintenance_access = False
         self._knowledge_maintenance_task: asyncio.Task[None] | None = None
+        self._knowledge_maintenance_entered = False
         self._knowledge_maintenance_stop: asyncio.Event | None = None
         self._knowledge_maintenance_report: dict[str, object] = {}
 
@@ -709,6 +710,7 @@ class PersonalContext:
             if self._config is None or not self._knowledge_maintenance_access:
                 raise _state_error("PersonalContext knowledge maintenance is disabled")
             if self._knowledge_maintenance_task is None or self._knowledge_maintenance_task.done():
+                self._knowledge_maintenance_entered = False
                 self._knowledge_maintenance_stop = asyncio.Event()
                 self._knowledge_maintenance_report = {
                     "status": "waiting", "automatic": automatic, "directories": 0, "documents": 0,
@@ -735,8 +737,9 @@ class PersonalContext:
         automatic: bool, foreground_busy: Callable[[], bool] | None,
         automation_enabled: Callable[[], bool] | None,
     ) -> None:
-        from .knowledge_maintenance import run_round
+        from .knowledge_maintenance import record_interrupted_stop, run_round
 
+        self._knowledge_maintenance_entered = True
         stopped = self._knowledge_maintenance_stop
         if stopped is None:
             return
@@ -757,18 +760,22 @@ class PersonalContext:
                 "knowledge_maintenance", "knowledge-maintenance", "maintenance", {"execute": execute},
             )
 
+        owns_result = False
         try:
             if stopped.is_set() or not enabled():
-                report["status"] = "stopped"
+                owns_result = True
+                await record_interrupted_stop(self._home, report, automatic=automatic)
                 return
             await self._activate_runtime(allow_maintenance=True)
+            owns_result = True
             await run_round(
                 home=self._home, config=config, model_factory=self._model_factory, retry=self._model_retry_factory,
                 submit=submit, collection_idle=idle, enabled=enabled, stopped=stopped, report=report,
                 automatic=automatic, directory_limit=directory_limit, document_limit=document_limit,
             )
         except asyncio.CancelledError:
-            report["status"] = "stopped"
+            if not owns_result:
+                await record_interrupted_stop(self._home, report, automatic=automatic)
             raise
         except Exception as exc:
             logger.warning("PersonalContext knowledge maintenance could not run (%s)", type(exc).__name__)
@@ -1856,7 +1863,11 @@ class PersonalContext:
 
         maintenance = self._knowledge_maintenance_task
         if maintenance is not None and not maintenance.done():
-            maintenance.cancel()
+            if self._knowledge_maintenance_entered:
+                maintenance.cancel()
+            elif self._knowledge_maintenance_stop is not None:
+                # Let an unscheduled round enter its stop handler instead of cancelling before it can run.
+                self._knowledge_maintenance_stop.set()
         await self._deactivate_runtime(
             timeout_seconds=timeout_seconds,
             cancel_authorization=True,

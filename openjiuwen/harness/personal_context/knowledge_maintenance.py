@@ -46,6 +46,8 @@ MIN_RECHECK_MINUTES = 30
 _DEFAULT_BATCH = 4
 _MAX_STATE_RECORDS = 10000
 _STATE_NAME = "knowledge_maintenance.json"
+_STATE_READ_FAILED = "maintenance_state_read_failed"
+_STATE_SAVE_FAILED = "maintenance_state_save_failed"
 _RANK_PENALTY = timedelta(days=3)
 
 MaintenanceApply = Callable[[], Awaitable[dict]]
@@ -60,7 +62,8 @@ _PROMPT = (
     "is semantically sound and likely to decrease an overloaded count; preserve different conditions "
     "and contradictory facts. For ordinary review, approve only if complete and already clear. "
     "A revision keeps every original content block and source in the same order; use it only to "
-    "add structure or a source-supported overview. For a marked long page choose split and optionally "
+    "add structure or a source-supported overview. When also applying a group move, revise with the "
+    "original link targets; the publisher rebases them. For a marked long page choose split and optionally "
     "name its consecutive parts with short topic labels. Exact existing content is retained by the "
     "publisher, including inseparable code and tables. If you cannot confirm an action, skip it."
 )
@@ -94,30 +97,80 @@ def limits(directories: int, documents: int) -> tuple[int, int]:
     return directories, documents
 
 
-def read_state(home: Path) -> dict:
+def _new_state() -> dict:
+    return {"version": 1, "pending": {}, "exceptions": {}, "result": {}}
+
+
+def _load_round_state(home: Path) -> dict:
     path = home / "state" / _STATE_NAME
     try:
         assert_plain_path(path)
         value = json.loads(extended_path(path).read_text(encoding="utf-8"))
-        if isinstance(value, dict) and value.get("version") == 1:
-            for key in ("pending", "exceptions", "result"):
-                if not isinstance(value.get(key), dict):
-                    value[key] = {}
-            return value
     except FileNotFoundError:
-        pass
+        return _new_state()
+    if not isinstance(value, dict) or value.get("version") != 1:
+        raise ValueError("invalid knowledge maintenance state")
+    for key in ("pending", "exceptions", "result"):
+        if not isinstance(value.get(key), dict):
+            value[key] = {}
+    return value
+
+
+def read_state(home: Path) -> dict:
+    """Best-effort read for display; admission requires a valid state snapshot."""
+    try:
+        return _load_round_state(home)
     except (BaseError, OSError, ValueError) as exc:
         logger.warning("PersonalContext maintenance state could not be loaded (%s)", type(exc).__name__)
-    return {"version": 1, "pending": {}, "exceptions": {}, "result": {}}
+        return _new_state()
 
 
-def _save(home: Path, state: dict) -> None:
+def _save(home: Path, state: dict) -> bool:
     path = home / "state" / _STATE_NAME
     try:
         assert_plain_path(path)
         atomic_write(path, json.dumps(state, ensure_ascii=False).encode("utf-8"))
     except (BaseError, OSError) as exc:
         logger.warning("PersonalContext maintenance state could not be saved (%s)", type(exc).__name__)
+        return False
+    return True
+
+
+def _report_state_failure(report: dict, reason: str, *, published: bool = False) -> None:
+    if report["status"] != "stopped":
+        report["status"] = "partial" if published else "failed"
+    report["reason"] = reason
+
+
+def _finish_round_state(
+    home: Path, report: dict, *, automatic: bool, state: dict | None = None, published: bool = False,
+) -> None:
+    status = report["status"]
+    if state is None:
+        try:
+            state = _load_round_state(home)
+        except (BaseError, OSError, ValueError) as exc:
+            logger.warning("PersonalContext stop state could not be loaded (%s)", type(exc).__name__)
+            _report_state_failure(report, _STATE_READ_FAILED)
+            return
+    if automatic:
+        if status == "stopped":
+            state["last_auto_stop_day"] = _now().date().isoformat()
+        if status == "model_unavailable":
+            state["next_auto_check_at"] = (_now() + timedelta(minutes=MIN_RECHECK_MINUTES)).isoformat()
+        else:
+            state.pop("next_auto_check_at", None)
+    state["result"] = report
+    if not _save(home, state):
+        _report_state_failure(report, _STATE_SAVE_FAILED, published=published)
+
+
+async def record_interrupted_stop(home: Path, report: dict, *, automatic: bool) -> None:
+    """Finish a stopped round that has not entered the maintenance worker."""
+    report["status"] = "stopped"
+    report["token_usage"], _ = summarize_run_usage({})
+    report["ended_at"] = _now().isoformat()
+    await cancel_safe_to_thread(_finish_round_state, home, report, automatic=automatic)
 
 
 def _directories(home: Path, config: PersonalContextConfig, state: dict) -> list[dict]:
@@ -287,7 +340,7 @@ async def _draft_one(
     *, home: Path, task: dict, paths: list[str], config: PersonalContextConfig,
     model: Model, retry: ModelRetryFactory | None, submit: QueueSubmission,
     may_work: Callable[[], bool], may_start: Callable[[], bool],
-    report_started: Callable[[], Awaitable[None]], already_started: bool,
+    report_started: Callable[[], Awaitable[bool]], already_started: bool,
 ) -> dict:
     live = home / "workspace" / "context"
     source = home / "workspace" / "source-meta"
@@ -327,7 +380,10 @@ async def _draft_one(
         if not may_start():
             return {"status": "deferred"}
         if not already_started:
-            await report_started()
+            if not await report_started():
+                return {"status": "state_error"}
+            if not may_start():
+                return {"status": "deferred"}
         fields = {
             "folder": relative,
             "overflows": task["pressure"],
@@ -393,18 +449,14 @@ async def run_round(
     """Re-plan after each result; there is never a list of queued maintenance jobs."""
     directory_limit, document_limit = limits(directory_limit, document_limit)
     meter: RunUsage = {}
-    state = await cancel_safe_to_thread(read_state, home)
+    state: dict | None = None
     seen, audited, attempted = set(), set(), set()
     failed, processed, hard_errors, aliases = set(), set(), set(), {}
     started = False
+    published = False
 
-    async def start() -> None:
-        nonlocal started
-        started = True
-        report["status"] = "running"
-        if automatic:
-            state["last_auto_day"] = _now().date().isoformat()
-            await cancel_safe_to_thread(_save, home, state)
+    def stopping() -> bool:
+        return stopped.is_set() or not enabled()
 
     def available() -> bool:
         return enabled() and collection_idle()
@@ -413,7 +465,7 @@ async def run_round(
         return available() and not stopped.is_set()
 
     async def wait_for_idle() -> bool:
-        while enabled() and not stopped.is_set():
+        while not stopping():
             if collection_idle():
                 return True
             report["status"] = "waiting"
@@ -424,7 +476,28 @@ async def run_round(
         return False
 
     try:
-        if not may_start() and automatic:
+        try:
+            state = await cancel_safe_to_thread(_load_round_state, home)
+        except (BaseError, OSError, ValueError) as exc:
+            logger.warning("PersonalContext maintenance state could not be loaded (%s)", type(exc).__name__)
+            _report_state_failure(report, _STATE_READ_FAILED)
+            return
+
+        async def start(round_state: dict) -> bool:
+            nonlocal started
+            if automatic:
+                reserved = {**round_state, "last_auto_day": _now().date().isoformat()}
+                if not await cancel_safe_to_thread(_save, home, reserved):
+                    return False
+                round_state["last_auto_day"] = reserved["last_auto_day"]
+            started = True
+            report["status"] = "running"
+            return True
+
+        if stopping():
+            report["status"] = "stopped"
+            return
+        if automatic and not collection_idle():
             report["status"] = "waiting"
             return
         if not await wait_for_idle():
@@ -434,12 +507,19 @@ async def run_round(
             report["status"] = "daily_limit"
             return
         tasks = await cancel_safe_to_thread(_directories, home, config, state)
+        if stopping():
+            report["status"] = "stopped"
+            return
         if not tasks:
             report["status"] = "no_work"
             return
         report["status"] = "checking"
         if config.model_client is None or config.model_request is None:
             report["status"] = "model_unavailable"
+            return
+        # Check durable state before any model call without using the automatic daily slot.
+        if not await cancel_safe_to_thread(_save, home, state):
+            _report_state_failure(report, _STATE_SAVE_FAILED)
             return
         with run_usage_scope(meter, phase="maintenance"):
             try:
@@ -486,14 +566,18 @@ async def run_round(
                 try:
                     outcome = await _draft_one(
                         home=home, task=task, paths=paths, config=config, model=model, retry=retry, submit=submit,
-                        may_work=available, may_start=may_start, report_started=start, already_started=started,
+                        may_work=available, may_start=may_start,
+                        report_started=partial(start, state), already_started=started,
                     )
                 except (BaseError, OSError, ValueError) as exc:
                     outcome = {"status": "prepare_error", "reason": maintenance_failure_reason(exc),
                                "attempted": []}
                 category = outcome["status"]
+                if category == "state_error":
+                    _report_state_failure(report, _STATE_SAVE_FAILED, published=published)
+                    return
                 if category == "deferred" and not outcome.get("attempted"):
-                    if stopped.is_set() or not enabled():
+                    if stopping():
                         break
                     # Skip a racing snapshot in this round, without blaming the model.
                     failed.add(relative)
@@ -507,6 +591,7 @@ async def run_round(
                     "path": relative, **{k: v for k, v in outcome.items() if k != "exceptions"},
                 })
                 if category == "completed":
+                    published = True
                     relocations = outcome.get("moved")
                     new_exceptions = outcome.get("exceptions")
                     if not isinstance(relocations, dict) or not isinstance(new_exceptions, dict):
@@ -530,7 +615,7 @@ async def run_round(
         report["remaining_directories"] = len(left)
         report["remaining_documents"] = sum(len(record["documents"]) for record in left)
         report["limit_reached"] = bool(left) and (len(seen) >= directory_limit or len(audited) >= document_limit)
-        if stopped.is_set() or not enabled():
+        if stopping():
             report["status"] = "stopped"
         elif hard_errors:
             report["status"] = "partial" if processed - failed else "failed"
@@ -540,6 +625,9 @@ async def run_round(
             report["status"] = "deferred"
         else:
             report["status"] = "completed"
+    except asyncio.CancelledError:
+        report["status"] = "stopped"
+        raise
     except Exception as exc:
         logger.warning("PersonalContext knowledge maintenance failed (%s)", type(exc).__name__)
         report["status"] = "partial" if processed - failed else "failed"
@@ -548,13 +636,8 @@ async def run_round(
         tokens, _ = summarize_run_usage(meter)
         report["token_usage"] = tokens
         report["ended_at"] = _now().isoformat()
-        if report["status"] not in {"waiting", "daily_limit"}:
-            if automatic and report["status"] == "stopped":
-                state["last_auto_stop_day"] = _now().date().isoformat()
-            if automatic:
-                if report["status"] == "model_unavailable":
-                    state["next_auto_check_at"] = (_now() + timedelta(minutes=MIN_RECHECK_MINUTES)).isoformat()
-                else:
-                    state.pop("next_auto_check_at", None)
-            state["result"] = report
-            await cancel_safe_to_thread(_save, home, state)
+        should_save = report["status"] not in {"waiting", "daily_limit"}
+        if should_save and report.get("reason") != _STATE_READ_FAILED:
+            await cancel_safe_to_thread(
+                _finish_round_state, home, report, automatic=automatic, state=state, published=published,
+            )

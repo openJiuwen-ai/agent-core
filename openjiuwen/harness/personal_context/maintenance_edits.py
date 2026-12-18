@@ -183,7 +183,7 @@ def _split_page(
     return created
 
 
-def _review_replacement(root: Path, path: str, before: str, after: object) -> None:
+def _review_revision(path: str, before: str, after: object) -> str:
     """Only accept a rewrite that retains every source and original content block."""
     if not isinstance(after, str) or not after.strip() or len(after) > PAGE_CHARS:
         raise ValueError(f"review revision is not a bounded Markdown page: {path}")
@@ -196,7 +196,7 @@ def _review_replacement(root: Path, path: str, before: str, after: object) -> No
             if start < 0:
                 raise ValueError(f"review revision would discard original information: {path}")
             start += len(block)
-    atomic_write(root / path, after.encode("utf-8"))
+    return after
 
 
 def apply_plan(
@@ -235,8 +235,12 @@ def apply_plan(
         if kind == "approve" and not long:
             reviewed.add(current)
         elif kind == "revise" and not long and PurePosixPath(current).name != "description.md":
-            before = extended_path(candidate / current).read_text(encoding="utf-8")
-            _review_replacement(candidate, current, before, action.get("revision"))
+            revision = _review_revision(relative, original, action.get("revision"))
+            if relocation:
+                revision = knowledge["rebase_revision"](baseline, revision, relative, current, relocation)
+            if len(revision) > PAGE_CHARS:
+                raise ValueError(f"the rebased revision exceeds the page budget: {relative}")
+            atomic_write(candidate / current, revision.encode("utf-8"))
             reviewed.add(current)
         elif kind == "split" and long:
             labels = action.get("labels", [])

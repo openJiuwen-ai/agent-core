@@ -13902,11 +13902,17 @@ def knowledge_candidate(
             root, affected_directories={directory}, rebuild_roots=[directory], prune_empty=False,
         )
 
-    def link_split_section(root: Path, part: str, origin: str, child: str) -> tuple[str, str, str]:
-        rewritten = _rewrite_context_markdown_links(
-            part, context_root=root, source_root=source_root,
-            old_page_relative=origin, new_page_relative=child, mapping={},
+    def rebase_revision(
+        baseline: Path, text: str, origin: str, destination: str, relocations: Mapping[str, str],
+    ) -> str:
+        """Resolve links using the pre-move tree and render them in the approved destination."""
+        return _rewrite_context_markdown_links(
+            text, context_root=baseline, source_root=source_root,
+            old_page_relative=origin, new_page_relative=destination, mapping=relocations,
         )
+
+    def link_split_section(root: Path, part: str, origin: str, child: str) -> tuple[str, str, str]:
+        rewritten = rebase_revision(root, part, origin, child, {})
         if _top_level_heading_count(rewritten):
             raise ValueError(f"the document has headings that cannot be safely split: {origin}")
         backlink = _relative_markdown_target(root / origin, from_directory=(root / child).parent)
@@ -13923,6 +13929,7 @@ def knowledge_candidate(
         "validate_maintenance_edits": validate_maintenance_edits,
         "suggest_regroup": suggest_regroup,
         "rebuild_scope_navigation": rebuild_scope_navigation,
+        "rebase_revision": rebase_revision,
         "link_split_section": link_split_section,
     }
 

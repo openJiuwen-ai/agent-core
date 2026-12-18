@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from openjiuwen.harness.personal_context import PersonalContext, context_levels, context_pipeline
+from openjiuwen.harness.personal_context import (
+    PersonalContext, context_levels, context_pipeline, knowledge_maintenance,
+)
 from openjiuwen.harness.personal_context.context_guidance import PAGE_CHARS
 from openjiuwen.harness.personal_context.maintenance_edits import is_long
 from tests.unit_tests.harness.personal_context.test_context_pipeline_profiles import (
@@ -194,5 +197,157 @@ async def test_maintenance_regroup_defers_a_stale_candidate_then_keeps_origins(t
         moved = (live / "主题/相关/A.md").read_text(encoding="utf-8")
         assert "新版本" in moved and "source-meta/" in moved
         assert context_levels.read_levels(tmp_path)["主题/相关/A.md"] == "agent"
+    finally:
+        await owner.deactivate_runtime()
+
+
+@pytest.mark.asyncio
+async def test_automatic_stop_persists_across_startup_and_worker_boundaries(tmp_path, monkeypatch) -> None:
+    for scenario in ("queued", "startup_stop", "startup_cancel", "preflight_cancel", "busy"):
+        home = tmp_path / scenario
+        _library(home, {"Topic/page.md": "Retain this source."})
+        context_levels.write_levels(home, {"Topic/page.md": "rules"})
+
+        async def invoke(messages):
+            assert scenario == "preflight_cancel" and messages[-1].content == "Reply READY."
+            raise asyncio.CancelledError()
+
+        owner = await _runtime(home, invoke)
+
+        async def activate(**_kwargs):
+            if scenario == "startup_cancel":
+                raise asyncio.CancelledError()
+            await owner._stop_knowledge_maintenance()
+
+        try:
+            with monkeypatch.context() as patch:
+                if scenario in {"startup_stop", "startup_cancel"}:
+                    patch.setattr(owner, "_activate_runtime", activate)
+                await owner._start_knowledge_maintenance(
+                    automatic=True, max_directories=1, max_documents=1,
+                    foreground_busy=lambda: scenario == "busy",
+                )
+                if scenario == "queued":
+                    await owner.deactivate_runtime()
+                task = owner._knowledge_maintenance_task
+                if scenario in {"startup_cancel", "preflight_cancel"}:
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    await task
+            saved = knowledge_maintenance.read_state(home)
+            report = await owner._knowledge_maintenance_status()
+            if scenario == "busy":
+                assert report["status"] == "waiting" and saved["result"] == {}
+                assert "last_auto_stop_day" not in saved
+            else:
+                assert report["status"] == saved["result"]["status"] == "stopped"
+                assert "last_auto_stop_day" in saved
+                assert context_levels.read_levels(home)["Topic/page.md"] == "rules"
+        finally:
+            await owner.deactivate_runtime()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_state_failure_controls_admission_and_reports_partial_publish(tmp_path, monkeypatch) -> None:
+    for failure in ("read", "preflight", "reserve", "final"):
+        home = tmp_path / failure
+        target = "Topic/page.md"
+        _library(home, {target: "Retain this source."})
+        context_levels.write_levels(home, {target: "rules"})
+        calls = []
+        real_write = knowledge_maintenance.atomic_write
+
+        def write(path, data):
+            value = json.loads(data)
+            rejected = {
+                "read": True,
+                "preflight": True,
+                "reserve": "last_auto_day" in value,
+                "final": value["result"].get("status") == "completed",
+            }
+            if rejected[failure]:
+                raise PermissionError("test state destination is unavailable")
+            real_write(path, data)
+
+        async def invoke(messages):
+            payload = messages[-1].content
+            calls.append("ready" if payload == "Reply READY." else "review")
+            if payload == "Reply READY.":
+                return "READY"
+            return json.dumps({"documents": {target: {"action": "approve"}}})
+
+        owner = await _runtime(home, invoke)
+        cursor = home / "state/cursors/local.json"
+        cursor.parent.mkdir(parents=True, exist_ok=True)
+        cursor.write_bytes(b"source cursor remains unchanged")
+        state_path = home / "state/knowledge_maintenance.json"
+        if failure == "read":
+            state_path.write_bytes(b"unreadable state must not be overwritten")
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(knowledge_maintenance, "atomic_write", write)
+                report = await _finish(owner, auto=True)
+            levels = context_levels.read_levels(home)
+            stored = knowledge_maintenance.read_state(home)
+            if failure == "read":
+                assert report["reason"] == "maintenance_state_read_failed"
+                assert report["status"] == "failed" and not calls
+                assert state_path.read_bytes() == b"unreadable state must not be overwritten"
+            elif failure == "final":
+                assert report["reason"] == "maintenance_state_save_failed"
+                assert report["status"] == "partial" and levels[target] == "agent"
+                assert calls == ["ready", "review"] and "last_auto_day" in stored
+            else:
+                assert report["reason"] == "maintenance_state_save_failed"
+                assert report["status"] == "failed" and levels[target] == "rules"
+                assert calls == ([] if failure == "preflight" else ["ready"])
+                assert "last_auto_day" not in stored
+            assert cursor.read_bytes() == b"source cursor remains unchanged"
+        finally:
+            await owner.deactivate_runtime()
+
+
+@pytest.mark.asyncio
+async def test_regroup_with_revision_rebases_sources_and_other_moved_targets(tmp_path, monkeypatch) -> None:
+    first, peer, remaining = "Topic/A.md", "Topic/B.md", "Topic/C.md"
+    moved, moved_peer = "Topic/Group/A.md", "Topic/Group/B.md"
+    live = _library(tmp_path, {
+        first: "Keep A and its [peer](B.md).", peer: "Keep B.", remaining: "Keep C and its [peer](B.md).",
+    })
+    context_levels.write_levels(tmp_path, {first: "rules", peer: "agent", remaining: "rules"})
+
+    async def clusters(*_args, **_kwargs):
+        return {"mapping": {first: moved, peer: moved_peer}}
+
+    calls = []
+
+    async def invoke(messages):
+        content = messages[-1].content
+        if content == "Reply READY.":
+            return "READY"
+        plan = json.loads(content)
+        calls.append(set(plan["documents"]))
+        return json.dumps({"use_groups": True, "documents": {
+            path: {"action": "revise", "revision": item["markdown"] + "\n## Earlier material\n"}
+            for path, item in plan["documents"].items()
+        }})
+
+    monkeypatch.setattr(context_pipeline, "_agent_recluster_plan", clusters)
+    owner = await _runtime(tmp_path, invoke)
+    await owner.set_configuration(_config("agent", max_pages_per_directory=2).model_copy(
+        update={"collection_enabled": False},
+    ))
+    try:
+        result = await _finish(owner, directories=1)
+        assert result["status"] == "completed" and calls == [{first, remaining}], result
+        assert not (live / first).exists() and (live / moved_peer).exists()
+        moved_body = (live / moved).read_text(encoding="utf-8")
+        remaining_body = (live / remaining).read_text(encoding="utf-8")
+        assert "Keep A" in moved_body and "../../../source-meta/" in moved_body
+        assert "[peer](Group/B.md)" in remaining_body
+        assert "## Earlier material" in moved_body and "## Earlier material" in remaining_body
+        levels = context_levels.read_levels(tmp_path)
+        assert levels[moved] == levels[remaining] == "agent"
     finally:
         await owner.deactivate_runtime()
