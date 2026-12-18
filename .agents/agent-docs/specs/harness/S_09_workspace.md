@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/workspace/`（3 文件） |
-| 最近一次修订日期 | 2026-08-23 |
+| 最近一次修订日期 | 2026-12-04 |
 | 关联 feature | N/A |
 
 ## 范围 / 边界
@@ -34,7 +34,7 @@ author_email: yangzequ1@huawei.com
 - `workspace/__init__.py`（空导出面）。
 
 不在本规约范围内：
-- 工作目录与项目根分离的语义（cwd / project_root）—— `S_02`（`_apply_inherited_artifact_cwd`）
+- 工作目录与项目根分离的语义（cwd / project_root）—— `S_02`（`_bind_execution_cwd`）
   与 `tools/worktree/`（`S_05`）。
 - worktree 自身（git worktree 管理）—— `S_05` / `S_12`。
 

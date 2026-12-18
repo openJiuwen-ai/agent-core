@@ -27,11 +27,10 @@ from openjiuwen.agent_teams.worktree.member_state import (
 from openjiuwen.agent_teams.worktree.session_scope import (
     WorktreeOwnerScope,
     build_worktree_owner_scope,
-    enter_project_worktree_context,
     manager_for_worktree_scope,
-    restore_project_worktree_context,
 )
 from openjiuwen.core.common.logging import team_logger
+from openjiuwen.core.sys_operation.cwd import get_team_workspace, scoped_cwd
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.agent.agent_configurator import AgentConfigurator
@@ -254,14 +253,16 @@ class TeammateWorktreeLifecycle:
             )
 
         manager = manager_for_worktree_scope(self._get_worktree_manager(), scope)
-        snapshot = enter_project_worktree_context(scope.project_dir, scope.managed_root)
-        try:
+        with scoped_cwd(
+            scope.project_dir,
+            project_root=scope.project_dir,
+            workspace=scope.managed_root,
+            team_workspace=get_team_workspace(),
+        ):
             result = await manager.create_owner_worktree(
                 scope.worktree_name,
                 source_dir=scope.project_dir,
             )
-        finally:
-            restore_project_worktree_context(snapshot)
 
         await team_backend.db.member.update_member_worktree(
             teammate.member_name,
