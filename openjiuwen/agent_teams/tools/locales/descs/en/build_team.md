@@ -4,6 +4,27 @@ Assemble a team and register yourself as Leader. Call as soon as you have a goal
 build_team → spawn_teammate → create_task → put the members to work (how depends on the team's dispatch mode). Members exist before tasks, so work lands on named people.
 No other team tool may be called before build_team.
 
+## Delivery topology
+`build_team` argument `topology`: `solo` | `reviewed` | `multi`. This is the **team delivery composition** (LLM members; **Leader not counted**). Leader only coordinates and closes — **never** implement, edit deliverables, or vote as verifier. Omit → `reviewed`.
+
+| Value | Roster (excl. Leader) | Verification |
+|---|---|---|
+| `solo` | Exactly 1 worker | No independent reviewer |
+| `reviewed` | Exactly 1 worker + 1 verifier | Main deliverable must attach that verifier |
+| `multi` | Bounded expert workers + default 1 verifier | Main deliverable defaults to that verifier |
+
+**Debate / brainstorming / multi-party opinions / discussion-only wrap-up: do NOT pass `topology`.** Use the existing debate path.
+
+### Selection (in order)
+- **Q1** Need a checkable / on-disk deliverable? No → omit `topology`. Yes → Q2.
+- **Q2** Would a second reasonable reading change the deliverable (units, attribution, output shape/fields, paths, bans)? No / weak → prefer `solo`. Yes / unsure → Q3.
+- **Q3** Multiple parallel primary products, or clearly distinct domains that must split people? No (single coupled line) → `reviewed`. Yes → `multi`.
+- **Deliverable + unsure → default `reviewed`.** Never default to `multi` when unsure. Never have the Leader implement and call it `solo`.
+
+### Post-build actions
+- `solo`: `spawn_teammate` exactly 1 worker; no reviewer; do not pad headcount.
+- `reviewed` / `multi`: first `spawn_teammate` using returned `verifier_spawn_recipe` for standing `contract-verifier` (fixed `member_name`/`desc`/`prompt`; do not strip red-team clauses), then spawn worker(s); attach main deliverable with `reviewer=["contract-verifier"]`. Exactly 1 verifier by default.
+
 ## HITT (Human in the Team)
 HITT is a layered switch: `TeamAgentSpec.enable_hitt` is the spec-level capability ceiling (must be True for HITT to be available); `build_team(enable_hitt=...)` is the per-instance runtime flag.
 
