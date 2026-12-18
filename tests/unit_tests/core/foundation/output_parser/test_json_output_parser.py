@@ -22,10 +22,11 @@ class TestJsonOutputParser:
         result = await self.parser.parse(json_str)
         assert (result == {"name": "test", "value": 123})
 
-    async def test_parse_valid_json_in_markdown(self):
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+    async def test_parse_valid_json_in_markdown(self, newline):
         """测试解析Markdown代码块中的JSON"""
         markdown_json = "Here is some info:\n```json\n{\"item\": \"apple\", \"price\": 1.5}\n```\nThanks!"
-        result = await self.parser.parse(markdown_json)
+        result = await self.parser.parse(markdown_json.replace("\n", newline))
         assert (result == {"item": "apple", "price": 1.5})
 
     async def test_parse_valid_json_in_aimessage(self):
@@ -99,6 +100,14 @@ class TestJsonOutputParser:
 
         assert (len(parsed_objects) == 1)
         assert (parsed_objects[0] == expected_result)
+
+    async def test_stream_parse_crlf_fences(self):
+        chunks = [
+            "```json\r",
+            '\n{"a": 1}\r\n```\r\n```json\r\n{"b": 2}\r\n```',
+        ]
+        results = [result async for result in self.parser.stream_parse(self._async_iter(chunks))]
+        assert results == [{"a": 1}, {"b": 2}]
 
     async def test_stream_parse_fragmented_json_chunks(self):
         """测试流式解析分片的JSON块"""
