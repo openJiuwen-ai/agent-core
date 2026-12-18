@@ -124,6 +124,9 @@ _ALLOWED_GLOBALS = frozenset({
     ("openjiuwen.core.single_agent.agents.react_agent", "InterruptionState"),
     ("openjiuwen.core.common.constants.enums", "TaskType"),
     ("openjiuwen.core.context_engine.schema.messages", "OffloadUserMessage"),
+    # pre_agent_execute 把 callers 传入的 InteractiveInput 写进 session state，
+    # HITL 中断时随 checkpoint 落盘，恢复时同样需要反序列化。
+    ("openjiuwen.core.session.interaction.interactive_input", "InteractiveInput"),
 })
 
 

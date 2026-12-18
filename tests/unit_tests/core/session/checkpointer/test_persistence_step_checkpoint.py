@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.sql.elements import TextClause
 
+from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.session.checkpointer import CheckpointerFactory
@@ -20,6 +21,7 @@ from openjiuwen.core.session.checkpointer.persistence import (
 from openjiuwen.core.session.checkpointer.step_storage import SESSION_NAMESPACE_AGENT_STEP, StepResume
 from openjiuwen.core.session.config.base import Config
 from openjiuwen.core.session.internal.agent import AgentSession
+from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent import AgentCard
 from tests.unit_tests.core.session.checkpointer.test_persistence_storage import MockKVStore
 from tests.unit_tests.core.session.checkpointer.test_step_storage import contents, keys, load, set_msgs
@@ -71,6 +73,29 @@ async def test_interrupt_appends_record_and_skips_blob():
     await restarted.pre_agent_execute(reader, None)
     assert restarted._step_storage.status(reader) == "interrupted"
     assert restarted.peek_agent_step_resume(reader) is None
+
+
+@pytest.mark.asyncio
+async def test_interactive_input_survives_interrupt_save_and_restore():
+    """HITL 中断恢复的 InteractiveInput 随 checkpoint 落盘后必须能读回来。"""
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+    session = make_session()
+
+    # pre_agent_execute 把调用方的 InteractiveInput 写进 session state，
+    # 中断后的轮次结束提交会把这份 state 连同它一起 pickle 进 blob。
+    interactive_input = InteractiveInput(raw_inputs="确认")
+    await cp.pre_agent_execute(session, interactive_input)
+    assert session.state().get(INTERACTIVE_INPUT) == [interactive_input]
+
+    await cp.post_agent_execute(session)
+    assert await cp._agent_storage.exists(session) is True
+
+    reader = make_session()
+    restarted = PersistenceCheckpointer(kv)
+    await restarted.pre_agent_execute(reader, None)
+
+    assert reader.state().get(INTERACTIVE_INPUT) == [interactive_input]
 
 
 @pytest.mark.asyncio

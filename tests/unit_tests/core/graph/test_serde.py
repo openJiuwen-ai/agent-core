@@ -168,6 +168,19 @@ def test_allowlist_entries_are_importable_types():
         assert isinstance(obj, type), f"{module}.{name} 不是类"
 
 
+def test_restricted_unpickler_round_trips_session_state_interactive_input():
+    """中断后 session state 里的 InteractiveInput 必须能经 pickle 完整往返。"""
+    from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
+    from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+
+    state = {INTERACTIVE_INPUT: [InteractiveInput(raw_inputs="confirm"), InteractiveInput(raw_inputs={"a": 1})]}
+    loaded = _round_trip(state)
+
+    assert loaded == state
+    assert isinstance(loaded[INTERACTIVE_INPUT][0], InteractiveInput)
+    assert [item.raw_inputs for item in loaded[INTERACTIVE_INPUT]] == ["confirm", {"a": 1}]
+
+
 _CHECKPOINT_STATE_TYPES = [
     ("openjiuwen.core.single_agent.interrupt.state", "ToolInterruptionState"),
     ("openjiuwen.core.workflow.components.llm.questioner_comp", "ExecutionStatus"),
@@ -175,6 +188,7 @@ _CHECKPOINT_STATE_TYPES = [
     ("openjiuwen.core.single_agent.agents.react_agent", "InterruptionState"),
     ("openjiuwen.core.common.constants.enums", "TaskType"),
     ("openjiuwen.core.context_engine.schema.messages", "OffloadUserMessage"),
+    ("openjiuwen.core.session.interaction.interactive_input", "InteractiveInput"),
 ]
 
 
