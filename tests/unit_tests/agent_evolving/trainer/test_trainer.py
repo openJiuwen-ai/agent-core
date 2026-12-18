@@ -161,6 +161,56 @@ class TestTrainerApplyUpdates:
         op.set_parameter.assert_not_called()
 
 
+class _RecordingOperator:
+    """Minimal operator double tracking parameter state transitions."""
+
+    def __init__(self, operator_id: str, base: dict):
+        self.operator_id = operator_id
+        self.state = dict(base)
+
+    def get_state(self):
+        return dict(self.state)
+
+    def load_state(self, state):
+        self.state = dict(state)
+
+    def set_parameter(self, name, value):
+        self.state = {**self.state, name: value}
+
+
+class TestSelectBestCandidateOnVal:
+    """Candidate evaluation must leave operator state consistent on failure."""
+
+    @staticmethod
+    def test_failed_candidate_evaluation_restores_base_state():
+        """A candidate whose evaluation crashes must not leave its mutations applied."""
+        trainer = Trainer(updater=create_mock_updater(), evaluator=create_mock_evaluator())
+        op = _RecordingOperator("llm_op", {"system_prompt": "base"})
+        operators = {"llm_op": op}
+        base_state = trainer._snapshot_operators_state(operators)
+
+        calls = {"n": 0}
+
+        def flaky_evaluate(agent, cases):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise RuntimeError("judge crashed")
+            return 0.5, []
+
+        trainer.evaluate = flaky_evaluate
+        candidates = [
+            {("llm_op", "system_prompt"): "cand-1"},
+            {("llm_op", "system_prompt"): "cand-2"},
+        ]
+
+        with pytest.raises(RuntimeError, match="judge crashed"):
+            trainer._select_best_candidate_on_val(
+                agent=object(), operators=operators, candidates=candidates, val_cases=None,
+            )
+
+        assert op.state == base_state["llm_op"]
+
+
 class TestTrainerPredict:
     """Test predict, predict_only, and evaluate methods (public API)."""
 
