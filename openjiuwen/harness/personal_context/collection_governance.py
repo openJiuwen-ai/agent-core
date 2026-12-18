@@ -42,13 +42,11 @@ def _local_moves(mapping: Mapping[str, str], scope_paths: Sequence[str]) -> set[
         walk = before.relative_to(scope)
         if scope not in after.parents or len(after.relative_to(scope).parts) > 2:
             raise ValueError("local organization target must stay within the same directory and its direct children")
-        if len(walk.parts) > 1 and (
-            len(walk.parts) != 2
-            or before.suffix.casefold() != ".md"
-            or len(after.relative_to(scope).parts) != 2
-            or before.parent == after.parent
-        ):
-            raise ValueError("local organization cannot rewrite a descendant's directory structure")
+        if len(walk.parts) > 1:
+            direct_page = len(walk.parts) == 2 and before.suffix.casefold() == ".md"
+            peer_page = direct_page and len(after.relative_to(scope).parts) == 2 and before.parent != after.parent
+            if not peer_page:
+                raise ValueError("local organization cannot rewrite a descendant's directory structure")
         matched.add(scope.as_posix())
     return matched
 
@@ -325,8 +323,9 @@ def collection_policy(
         previous = reads.get(original)
         if previous is None or previous[0] != path:
             raise ValueError("read this version with review_context before approving it")
-        if action == "revise" and (replacement is None or not replacement.strip() or len(replacement) > PAGE_CHARS):
-            raise ValueError("a revised page must be non-empty and fit the normal page budget")
+        if action == "revise":
+            if replacement is None or not replacement.strip() or len(replacement) > PAGE_CHARS:
+                raise ValueError("a revised page must be non-empty and fit the normal page budget")
         approved[original] = (path, previous[1], replacement if action == "revise" else None)
         return {"path": path, "pending_validation": True}
 

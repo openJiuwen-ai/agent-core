@@ -36,11 +36,10 @@ def recover_publication(home: Path, *, retry_pending: bool = True) -> None:
         if record.get("committed") is not True:
             for item in record["files"]:
                 relative = _validated_relative_path(item["path"], name="publication recovery path")
+                published_prefixes = ("workspace/context/", "workspace/source-meta/", "state/cursors/")
                 if not (
-                    item["path"].startswith("workspace/context/")
-                    or item["path"].startswith("workspace/source-meta/")
+                    item["path"].startswith(published_prefixes)
                     or item["path"] in {"state/context_levels.json", LEGACY_LEVELS_MARKER}
-                    or item["path"].startswith("state/cursors/")
                 ):
                     raise ValueError("publication recovery path is outside its owned files")
                 target = home / relative

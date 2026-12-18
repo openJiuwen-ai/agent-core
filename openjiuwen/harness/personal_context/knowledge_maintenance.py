@@ -71,10 +71,16 @@ def _stamp(value: object) -> datetime | None:
         return None
 
 
+def _valid_limit(value: object, maximum: int) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return 1 <= value <= maximum
+
+
 def limits(directories: int, documents: int) -> tuple[int, int]:
-    if isinstance(directories, bool) or not isinstance(directories, int) or not 1 <= directories <= MAX_DIRECTORIES:
+    if not _valid_limit(directories, MAX_DIRECTORIES):
         raise ValueError("maintenance directory limit is invalid")
-    if isinstance(documents, bool) or not isinstance(documents, int) or not 1 <= documents <= MAX_DOCUMENTS:
+    if not _valid_limit(documents, MAX_DOCUMENTS):
         raise ValueError("maintenance document limit is invalid")
     return directories, documents
 
