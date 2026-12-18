@@ -95,6 +95,43 @@ def test_trim_declines_when_nothing_can_be_dropped() -> None:
     assert context_overflow.trim_messages_for_limit(_messages(2), 200000) is None
 
 
+def _tool_rounds(pairs: int, chars_per_message: int = 3000) -> list[dict]:
+    """Rounds shaped like a tool-using agent: user, assistant(tool_calls), tool."""
+    body = "x" * chars_per_message
+    messages: list[dict] = [{"role": "system", "content": "instructions"}]
+    for index in range(pairs):
+        messages.append({"role": "user", "content": f"task-{index}:{body}"})
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": f"call-{index}", "type": "function",
+                                "function": {"name": "f", "arguments": "{}"}}],
+            }
+        )
+        messages.append({"role": "tool", "tool_call_id": f"call-{index}", "content": body})
+    return messages
+
+
+def test_trim_never_starts_the_tail_on_an_orphaned_tool_result() -> None:
+    messages = _tool_rounds(10)
+    # Every tail size that lands mid-group must be shifted to a legal boundary.
+    for limit in (4000, 6000, 9000, 15000):
+        trimmed = context_overflow.trim_messages_for_limit(messages, limit)
+        if trimmed is None:
+            continue
+        assert trimmed[0]["role"] == "system"
+        first_round = trimmed[1]
+        assert first_round["role"] != "tool", f"tail starts on an orphaned tool result at limit={limit}"
+        # A tool message still in the tail must follow its own assistant call.
+        for position, message in enumerate(trimmed):
+            if message["role"] == "tool":
+                previous = trimmed[position - 1]
+                assert previous["role"] in ("assistant", "tool")
+                if previous["role"] == "assistant":
+                    assert previous["tool_calls"][0]["id"] == message["tool_call_id"]
+
+
 @pytest.mark.asyncio
 async def test_overflow_retries_once_with_trimmed_prompt() -> None:
     client, fallback = _client(failures=1)
