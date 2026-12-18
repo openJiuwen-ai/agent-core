@@ -642,6 +642,10 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 f"raw_samples={raw_samples!r}"
             )
 
+    def supports_stream_events(self) -> bool:
+        """Whether ``Model.stream(stream_events=True)`` gets typed updates: in Responses mode only."""
+        return self._uses_responses_api()
+
     def supports_kv_cache_affinity(self) -> bool:
         if self._uses_responses_api():
             # The affinity gateway speaks Chat Completions only; the Responses client says so once.

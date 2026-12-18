@@ -351,7 +351,7 @@ Asynchronously streams calls to the large model, returning response content bloc
 
 **Parameters**:
 
-Parameters are the same as the `invoke` method, including the optional `custom_headers`.
+Parameters are the same as the `invoke` method, including the optional `custom_headers`, plus `stream_events` (bool, default `False`, OpenAI Responses API mode only): with `True`, the chunks also carry typed updates, and chunks that hold only updates come too. See [ModelStreamEvent](../API%20Docs/openjiuwen.core/foundation/llm/llm.md#class-openjiuwencorefoundationllmschemastream_eventmodelstreamevent).
 
 **Returns**:
 
@@ -362,6 +362,7 @@ Parameters are the same as the `invoke` method, including the optional `custom_h
 - `usage_metadata`: Usage statistics (usually only included in the last chunk).
 - `finish_reason`: Completion reason.
 - `metadata`: In Responses mode, the closing event's chunk carries `metadata["responses_items"]`.
+- `stream_events`: With `stream_events=True`, the typed updates (`ModelStreamEvent`) the chunk carries; empty otherwise.
 
 **Example**:
 

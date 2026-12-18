@@ -40,7 +40,7 @@ from openjiuwen.core.foundation.llm.utils.responses_transport import (
     OpenAIAccountResponsesTransport,
     SharedResponsesClients,
 )
-from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body
+from openjiuwen.core.foundation.llm.utils.responses_utils import OpenAIAccountResponsesError, build_request_body
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -192,6 +192,10 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         closed = await cls._responses_client_cache.aclose({cls.connection_key(cfg) for cfg in configs})
         if closed:
             llm_logger.info("Closed %s Responses HTTP client(s) for removed/updated model config", closed)
+
+    def supports_stream_events(self) -> bool:
+        """Always True: the Responses stream gives typed updates (``Model.stream(stream_events=True)``)."""
+        return True
 
     def supports_kv_cache_affinity(self) -> bool:
         """Always False: the KV-cache affinity gateway speaks Chat Completions only.
@@ -414,6 +418,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             timeout: Optional[float],
             session_id: Optional[str],
             extra_headers: dict[str, str],
+            stream_events: bool = False,
     ) -> AsyncIterator[AssistantMessageChunk]:
         """Send the request body and yield the reply's chunks as they arrive."""
         transport = self._make_responses_transport(timeout=timeout)
@@ -425,6 +430,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                 session_id=session_id,
                 extra_headers=extra_headers,
                 reply_origin=self._reply_origin(body),
+                **self._stream_event_kwargs(stream_events),
             )) as chunks:
                 async for chunk in chunks:
                     yield chunk
@@ -432,6 +438,15 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             # Closes only a client the transport owns (fallback path); a
             # borrowed shared client stays open.
             await transport.aclose()
+
+    @staticmethod
+    def _stream_event_kwargs(stream_events: bool) -> dict[str, bool]:
+        """``{"stream_events": True}`` when a caller asked for typed updates, else nothing.
+
+        A ``_stream_response`` override or a custom transport written before typed updates
+        existed doesn't take the keyword, so it is passed on only when asked for.
+        """
+        return {"stream_events": True} if stream_events else {}
 
     async def _parse_responses_content(self, content: str, output_parser: BaseOutputParser) -> Any:
         try:
@@ -473,6 +488,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         session_id = kwargs.pop("session_id", None)
         kwargs.pop("request_purpose", None)
         kwargs.pop("context_operation_id", None)
+        kwargs.pop("stream_events", None)  # Typed stream updates are for stream() only; never sent.
 
         body = self._build_responses_request_body(
             messages=messages,
@@ -558,10 +574,16 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             timeout: Optional[float] = None,
             **kwargs
     ) -> AsyncIterator[AssistantMessageChunk]:
-        """Call the Responses endpoint and yield the reply as it streams."""
+        """Call the Responses endpoint and yield the reply as it streams.
+
+        ``stream_events=True`` (a keyword) adds typed updates to the chunks; it is never sent.
+        When the stream fails after its first event, the failure is reported first, then its
+        update comes, and then the error is raised.
+        """
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
         session_id = kwargs.pop("session_id", None)
+        stream_events = bool(kwargs.pop("stream_events", False))
         kwargs.pop("request_purpose", None)
         kwargs.pop("context_operation_id", None)
 
@@ -602,8 +624,13 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                 timeout=timeout,
                 session_id=session_id if self._forward_session_headers() else None,
                 extra_headers=request_headers,
+                **self._stream_event_kwargs(stream_events),
             )) as chunks:
                 async for chunk in chunks:
+                    if chunk.carries_only_stream_events():
+                        # Updates alone are no reply data: nothing was received, parsed or merged.
+                        yield chunk
+                        continue
                     await trigger(
                         LLMCallEvents.LLM_RESPONSE_RECEIVED,
                         model_name=body.get("model"),
@@ -621,6 +648,10 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                     yield chunk
         except Exception as exc:
             await self._emit_responses_error(body, messages, tools, exc, is_stream=True)
+            update = exc.stream_update if isinstance(exc, OpenAIAccountResponsesError) else None
+            if update is not None:
+                # Sent once the failure is reported: a caller may stop reading at this update.
+                yield update
             raise self._wrap_model_error(exc, "stream") from exc
 
         if tracer_record_data:

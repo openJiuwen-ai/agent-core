@@ -12,6 +12,8 @@ from openjiuwen.core.foundation.llm import (
     Model,
     ModelClientConfig,
     ModelRequestConfig,
+    ModelStreamEvent,
+    ModelStreamEventKind,
     ProviderType,
 )
 
@@ -164,6 +166,35 @@ async def test_model_stream_role_only_delta_does_not_satisfy_first_token_timeout
     assert "stage=first_token" in message
     assert "chunk_count=1" in message
     assert "token_chunk_count=0" in message
+
+
+@pytest.mark.asyncio
+async def test_update_only_chunks_neither_start_nor_extend_the_stream_clock():
+    updates = AssistantMessageChunk(stream_events=(ModelStreamEvent(kind=ModelStreamEventKind.RESPONSE_STARTED),))
+
+    async def updates_then_stall_stream(**kwargs):
+        for _ in range(3):
+            yield updates
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.2)
+        yield AssistantMessageChunk(content="late-token")
+
+    model = _build_model_with_stream(
+        updates_then_stall_stream,
+        first_timeout=0.1,
+        idle_timeout=1.0,
+    )
+    received = []
+
+    with pytest.raises(BaseError) as exc_info:
+        async for chunk in model.stream(messages=[]):
+            received.append(chunk)
+
+    # The caller gets the updates, but they are no output and no chunk in the timeout's count.
+    message = str(exc_info.value)
+    assert received == [updates] * 3
+    assert "stage=first_token" in message
+    assert re.search(r"\bchunk_count=0\b", message)  # not token_chunk_count
 
 
 @pytest.mark.asyncio
