@@ -2441,7 +2441,13 @@ class ReActAgent(BaseAgent):
             )
             return await self._stopped_stream_message(ctx, context_window, ai_message, stop_reason)
         ctx.inputs.response = ai_message
-        await self._report_model_response(ctx, context_window, ai_message)
+        try:
+            await self._report_model_response(ctx, context_window, ai_message)
+        except Exception as exc:
+            # The stream ended but its response failed the check: a retry restarts what was shown too.
+            if shown:
+                ctx.extra[_model_stream.RESTART_REASON_KEY] = _model_stream.stream_failure_reason(exc)
+            raise
         if ai_message.usage_metadata:
             perf_metrics = {}
             call_latency = (time.monotonic() - call_start_time) * 1000

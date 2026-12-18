@@ -31,6 +31,7 @@ from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccou
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.rail.base import AgentRail, AgentTerminationReason
+from openjiuwen.core.single_agent.rail.model_backup import ModelBackupRail
 from tests.unit_tests.fixtures.fake_llm_servers import StreamFault, faulty_stream
 
 _MODEL = "gpt-5.6-luna"
@@ -450,6 +451,56 @@ async def test_a_tool_call_shown_alone_gets_the_restart_notice_too():
     assert deltas[-1][0]["arguments"] == '{"city":'
     assert frames[restart].payload == {"reason": "connection_lost", "retry": 1, "result_type": "answer"}
     assert _final(frames)["output"] == "Sunny."
+
+
+class _ScriptedChunks:
+    """A model streaming the same chunks on every request; keeps each request's messages."""
+
+    def __init__(self, *chunks: AssistantMessageChunk):
+        self._chunks = chunks
+        self.requests = []
+
+    async def stream(self, **kwargs):
+        self.requests.append(kwargs["messages"])
+        for chunk in self._chunks:
+            yield chunk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shown",
+    [
+        # A reasoning model runs out of output tokens before it answers.
+        [
+            AssistantMessageChunk(reasoning_content="Light"),
+            AssistantMessageChunk(reasoning_content=" scatters", finish_reason="length", usage_metadata=_USAGE),
+        ],
+        # The provider ends the stream with an error after some text.
+        [
+            AssistantMessageChunk(content="Sunny"),
+            AssistantMessageChunk(content=" in", finish_reason="error", usage_metadata=_USAGE),
+        ],
+    ],
+    ids=["reasoning", "text"],
+)
+async def test_a_response_rejected_after_its_stream_ended_gets_the_restart_notice_too(shown):
+    # The stream ends normally, the response check then fails it, and the backup model is asked.
+    first = _ScriptedChunks(*shown)
+    backup = _ScriptedChunks(AssistantMessageChunk(content="Sunny in Paris.", usage_metadata=_USAGE))
+    agent = _agent(first)
+    await agent.register_rail(ModelBackupRail([backup]))
+    frames = await _frames(agent, _inputs("weather?"))
+
+    kinds = [frame.type for frame in frames]
+    assert kinds.count("llm_stream_restart") == 1
+    restart = kinds.index("llm_stream_restart")
+    assert frames[restart].payload == {"reason": "model_error", "retry": 1, "result_type": "answer"}
+    before = [frame.payload["content"] for frame in frames[:restart] if frame.type in ("llm_reasoning", "llm_output")]
+    assert before == [chunk.reasoning_content or chunk.content for chunk in shown]
+    assert _texts(frames[restart:]) == ["Sunny in Paris."]
+    assert _final(frames)["output"] == "Sunny in Paris."
+    # The rejected answer never reached the stored conversation.
+    assert [message.role for message in backup.requests[0]] == ["system", "user"]
 
 
 @pytest.mark.asyncio
