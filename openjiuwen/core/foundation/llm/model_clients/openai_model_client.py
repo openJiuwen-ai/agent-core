@@ -1299,8 +1299,8 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         Built on first use, and again once ``model_config`` or ``model_client_config``
         is replaced, so calls always use this client's current configs. A rebuilt
         client keeps what the previous one learned: the parameters the model refused
-        (this client kept them before the hand-off too), and whether the KV-cache
-        affinity warning was logged. Any OpenAIModelClient with ``api_mode="responses"`` gets
+        (this client kept them before the hand-off too), and which warnings it logged
+        once (KV-cache affinity, settings not sent). Any OpenAIModelClient with ``api_mode="responses"`` gets
         here: one built directly, or a subclass that ``Model`` and ``create_model_client``
         find in the client registry by its ``__client_name__``. Its overrides (headers,
         ``connection_key``, request body, transport) don't apply to these calls.
@@ -1325,6 +1325,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 # pylint: disable=protected-access
                 client._responses_request_fallback = previous._responses_request_fallback
                 client._affinity_warning_logged = previous._affinity_warning_logged
+                client._warned_settings = previous._warned_settings
         return client
 
     async def invoke(

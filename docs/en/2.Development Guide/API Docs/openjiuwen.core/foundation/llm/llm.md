@@ -281,6 +281,15 @@ With `Model.stream(..., stream_events=True)` the chunks also carry typed updates
 
 Each reply keeps the model's output items in `metadata["responses_items"]` (on the message from `invoke`, and on the closing chunk of `stream`). Chat Completions requests and model logs leave the value out.
 
+Settings written for Chat Completions are translated:
+
+* **Thinking switches** (`thinking`, `enable_thinking`, `reasoning_effort`, ...) become `reasoning`. The call beats the model config; within each, a `reasoning` dict beats a switch, which beats a `ReasoningConfig`.
+* **`max_completion_tokens`** is the output limit when `max_tokens` is not set.
+* **Other Chat fields** (`seed`, `logit_bias`, `presence_penalty`, `logprobs`, ...) are sent as given. If the provider refuses one, the request is sent again without it, and it is left out for that model from then on.
+* **Never sent:** `n` and the thinking budgets (`thinking_budget`, `thinking.budget_tokens`, ...).
+
+Tools of a type other than `function` (`web_search`, `mcp`, ...) are sent unchanged; whether they work depends on the provider.
+
 **Parameters**:
 
 * **model_config** (ModelRequestConfig): Model request parameters.

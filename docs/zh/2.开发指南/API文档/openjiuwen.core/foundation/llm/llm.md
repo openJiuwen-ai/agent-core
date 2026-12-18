@@ -285,6 +285,15 @@ class openjiuwen.core.foundation.llm.model_clients.responses_model_client.Respon
 
 每次回复都会在 `metadata["responses_items"]` 中保存模型返回的输出项（`invoke` 返回的消息上，以及 `stream` 的结束块上）。Chat Completions 请求与模型日志不包含该值。
 
+为 Chat Completions 编写的设置会被转换：
+
+* **思考开关**（`thinking`、`enable_thinking`、`reasoning_effort` 等）转换为 `reasoning`。调用优先于模型配置；在两者内部，`reasoning` 字典优先于开关，开关优先于 `ReasoningConfig`。
+* **`max_completion_tokens`** 在未设置 `max_tokens` 时作为输出上限。
+* **其他 Chat 字段**（`seed`、`logit_bias`、`presence_penalty`、`logprobs` 等）按原样发送。provider 拒绝其中某个字段时，请求会去掉它再发送一次，此后对该模型不再发送它。
+* **从不发送**：`n` 与思考预算（`thinking_budget`、`thinking.budget_tokens` 等）。
+
+类型不是 `function` 的工具（`web_search`、`mcp` 等）按原样发出；是否可用取决于 provider。
+
 **参数**：
 
 * **model_config**(ModelRequestConfig)：模型请求参数。

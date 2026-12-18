@@ -3,7 +3,7 @@
 
 """Model client for the OpenAI Responses API (``api_mode="responses"``) with an API key."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, AsyncIterator, Iterable, List, Mapping, Optional, Tuple, Union
 
@@ -17,6 +17,7 @@ from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseM
 from openjiuwen.core.foundation.llm.model_clients.dashscope_media import DashScopeMediaMixin
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.reasoning import (
+    REASONING_CONFIG_IGNORED,
     UNSET_REASONING,
     apply_reasoning_plan,
     provider_key,
@@ -36,6 +37,11 @@ from openjiuwen.core.foundation.llm.utils.provider_utils import (
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.responses_items import reply_origin, without_reply_items
 from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_plan
+from openjiuwen.core.foundation.llm.utils.responses_settings import (
+    TRIED_FIELDS,
+    choose_reasoning,
+    take_chat_only_settings,
+)
 from openjiuwen.core.foundation.llm.utils.responses_transport import (
     OpenAIAccountResponsesTransport,
     SharedResponsesClients,
@@ -110,15 +116,20 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         # Unlike Chat mode, a refused temperature or top_p is retried even outside disabled_thinking_fallback_scope:
         # Responses mode used to drop both, so callers that set one must keep working. max_output_tokens is not
         # retried, as max_tokens isn't in Chat mode: dropping it would send the request with no output limit.
+        # The Chat-only fields in TRIED_FIELDS and a refused "thinking off" are retried the same way.
         self._responses_request_fallback = RequestParameterFallback(
             model_client_config.client_provider,
             "OpenAI Responses",
             retry_without_stop=True,
             retry_without_temperature=True,
             retry_without_top_p=True,
+            retry_without_fields=TRIED_FIELDS,
+            retry_without_disabled_reasoning=True,
         )
         # Set once this client has warned that KV-cache affinity is off.
         self._affinity_warning_logged = False
+        # Settings this client has already warned it does not send.
+        self._warned_settings: set[str] = set()
 
     def _get_client_name(self) -> str:
         """Get client name."""
@@ -203,14 +214,25 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         With ``extensions.kv_cache.mode="affinity"`` the client logs one warning. ``Model``
         then adds no affinity fields to requests and makes no gateway calls.
         """
-        kv_cache = getattr(getattr(self.model_client_config, "extensions", None), "kv_cache", None)
-        if getattr(kv_cache, "mode", None) == "affinity" and not self._affinity_warning_logged:
+        if getattr(self._kv_cache_config(), "mode", None) == "affinity":
+            self._warn_affinity_off()
+        return False
+
+    def _kv_cache_config(self) -> Any:
+        return getattr(getattr(self.model_client_config, "extensions", None), "kv_cache", None)
+
+    def _warn_affinity_off(self) -> None:
+        if not self._affinity_warning_logged:
             self._affinity_warning_logged = True
             self._logger().warning(
                 "KV-cache affinity is off: the affinity gateway supports Chat Completions only, "
                 "not the Responses API."
             )
-        return False
+
+    def _warn_once(self, name: str, message: str, *args: Any) -> None:
+        if name not in self._warned_settings:
+            self._warned_settings.add(name)
+            self._logger().warning(message, *args)
 
     def _build_responses_request_body(
             self,
@@ -224,7 +246,12 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             stop: Union[Optional[str], None],
             **kwargs
     ) -> dict[str, Any]:
-        """Build a Responses API request body from OpenAI client parameters."""
+        """Build a Responses API request body from OpenAI client parameters.
+
+        Chat-only settings are handled first (see ``responses_settings``): the old thinking
+        switches become the reasoning setting, ``max_completion_tokens`` the output limit, and
+        settings Responses has no use for are left out.
+        """
         final_model = model or self.model_config.model_name
         if not final_model:
             raise build_error(StatusCode.MODEL_CONFIG_ERROR, error_msg="The model cannot be empty.")
@@ -255,9 +282,6 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         final_stop = stop if stop is not None else self.model_config.stop
 
         explicit_reasoning = kwargs.pop("reasoning", UNSET_REASONING)
-        reasoning_kwargs = dict(kwargs)
-        if explicit_reasoning is not UNSET_REASONING:
-            reasoning_kwargs["reasoning"] = explicit_reasoning
         extra_body = kwargs.pop("extra_body", None)
         tool_choice = kwargs.pop("tool_choice", "auto")
         parallel_tool_calls = kwargs.pop("parallel_tool_calls", True)
@@ -265,32 +289,62 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             "include_reasoning_encrypted_content", defaults.include_reasoning_encrypted_content
         )
 
-        request_extra = self.model_config.model_dump(
-            exclude={
-                "model_name",
-                "model",
-                "temperature",
-                "top_p",
-                "max_tokens",
-                "stop",
-                "context_window",
-                "reasoning",
-            },
-            exclude_none=True,
-        )
-        request_extra.update(kwargs)
-        reasoning_params: dict[str, Any] = {}
-        apply_reasoning_plan(
-            reasoning_params,
-            resolve_reasoning_plan(
-                self.model_client_config,
-                self.model_config,
-                request_model=model,
-                explicit_kwargs=reasoning_kwargs,
+        settings = take_chat_only_settings(
+            kwargs,
+            extra_body,
+            self.model_config.model_dump(
+                exclude={
+                    "model_name",
+                    "model",
+                    "temperature",
+                    "top_p",
+                    "max_tokens",
+                    "stop",
+                    "context_window",
+                    "reasoning",
+                },
+                exclude_none=True,
             ),
+            affinity_field=getattr(self._kv_cache_config(), "affinity_field", None),
         )
+        for name in settings.dropped:
+            self._warn_once(name, "%s is not sent: the Responses API has no such setting.", name)
+        for name in settings.unread_switches:
+            self._warn_once(f"{name} value", "%s is not sent: its value is not understood.", name)
+        if settings.affinity_fields_removed:
+            self._warn_affinity_off()
+        if settings.max_completion_tokens is not None:
+            if configured_max_tokens is None:
+                configured_max_tokens = settings.max_completion_tokens
+            elif send_max_output_tokens and configured_max_tokens != settings.max_completion_tokens:
+                self._warn_once(
+                    "max_completion_tokens",
+                    "max_completion_tokens (%s) is not sent: max_tokens (%s) sets the output limit.",
+                    settings.max_completion_tokens,
+                    configured_max_tokens,
+                )
+        extra_body = settings.call_extra_body
+        request_extra = dict(settings.config_extra)
+        request_extra.update(settings.call_kwargs)
+
+        planned_reasoning, reasoning_config_ignored = choose_reasoning(
+            explicit_reasoning, getattr(self.model_config, "reasoning", None), settings
+        )
+        reasoning_plan = resolve_reasoning_plan(
+            self.model_client_config,
+            self.model_config,
+            request_model=model,
+            explicit_kwargs={"reasoning": planned_reasoning},
+        )
+        if reasoning_config_ignored:
+            reasoning_plan = replace(reasoning_plan, warnings=[*reasoning_plan.warnings, REASONING_CONFIG_IGNORED])
+        reasoning_params: dict[str, Any] = {}
+        apply_reasoning_plan(reasoning_params, reasoning_plan)
         reasoning = reasoning_params.get("reasoning")
-        # Neither the call nor the model config sets reasoning: send this backend's default.
+        # This backend's default is sent only when the reasoning plan has no entry and neither the call
+        # nor the model config sets reasoning. Thinking off on a model that never stops plans
+        # reasoning=None, which is an entry, so the default is not added back; a switch that only turns
+        # thinking on plans no entry and keeps the default.
         reasoning_left_unset = (
             explicit_reasoning is UNSET_REASONING and getattr(self.model_config, "reasoning", None) is None
         )

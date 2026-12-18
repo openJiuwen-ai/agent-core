@@ -129,7 +129,7 @@ No spec or module `AGENTS.md` describes the model clients, so none changed.
 
 | Item | Nature | Impact and handling | Follow-up |
 | --- | --- | --- | --- |
-| Affinity fields passed by hand to `invoke` / `stream` still reach the Responses body | accepted for phase 1 | OpenAI refuses such a request, but nothing in the repository passes them; see the deviations | removed by the provider-settings change (roadmap PR 6) |
+| Affinity fields passed by hand to `invoke` / `stream` reached the Responses body | done in a later phase | OpenAI refused such a request, but nothing in the repository passes them; see the deviations | removed by the provider-settings change (roadmap PR 6); see `F_20261217_0952_responses-shared-building-blocks` |
 | The `OpenAIModelClient` hand-off has no removal release | accepted | code that builds it directly keeps working; one warning per process | remove in a later release |
 | Subclass overrides do not apply to Responses calls through the hand-off | accepted behaviour change, documented in `llm.md` | the warning names `ResponsesModelClient` | put the overrides in a `ResponsesModelClient` subclass |
 | The hand-off client is built without a lock | accepted | threads that share one client can build two at once: at most one extra refused request; answers are never wrong | none planned |
