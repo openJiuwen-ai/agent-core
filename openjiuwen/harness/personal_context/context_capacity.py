@@ -513,6 +513,7 @@ def _remove_retired_links(markdown: str, relative: str, removed: set[str]) -> st
 
 def _prepare_capacity_candidate(
     root: Path, candidate: Path, removed: set[str], sizes: dict[str, int],
+    *, affected_topics_only: bool = False,
 ) -> tuple[dict[str, int], set[str]]:
     """Write only changed navigation and backlinks; never copy retained bodies."""
     _assert_canonical_description_names(root)
@@ -532,6 +533,10 @@ def _prepare_capacity_candidate(
         directory = Path(current).relative_to(extended_root)
         directories.add(directory)
         if any(Path(name).suffix.casefold() != ".md" for name in files):
+            retain_directory(directory)
+    if affected_topics_only:
+        affected = {parent for relative in removed for parent in Path(relative).parents}
+        for directory in directories - affected:
             retain_directory(directory)
     removed = removed | {
         (directory / "description.md").as_posix() for directory in directories - active
