@@ -459,6 +459,32 @@ class TestSimpleMemoryIndexWriteOperations:
         all_docs = await idx.list_memories(_UID, _SID, 0, 100)
         assert len(all_docs) == 3
 
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_add_memories_clears_old_type_indexes_when_mem_type_changes(kv, vec, emb):
+        """A same-id upsert with a new type leaves no stale type index or vector."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        mem_id = _make_id(1)
+        ts = datetime.now(timezone.utc).astimezone()
+
+        await idx.add_memories(_UID, _SID, [
+            MemoryDoc(id=mem_id, text="first version", type="semantic", timestamp=ts),
+        ])
+        await idx.add_memories(_UID, _SID, [
+            MemoryDoc(id=mem_id, text="second version", type="episodic", timestamp=ts),
+        ])
+
+        # The old per-type index no longer points at the id; the global index still does.
+        assert await kv.get(f"UMD/{_UID}/{_SID}/semantic/ids") is None
+        assert await kv.get(f"UMD/{_UID}/{_SID}/ids") == mem_id.encode()
+
+        # The old collection no longer returns it, and untyped search has no duplicate.
+        assert await idx.search(_UID, _SID, "version", mem_types=["semantic"], top_k=5) == []
+        all_hits = await idx.search(_UID, _SID, "version", mem_types=None, top_k=5)
+        assert len(all_hits) == 1
+        assert all_hits[0][0].id == mem_id
+        assert all_hits[0][0].type == "episodic"
+
 
 # ===========================================================================
 #  Phase 3: SimpleMemoryIndex with AesStorageCodec
@@ -860,8 +886,13 @@ class TestSimpleMemoryIndexCorruptRecords:
 
     @staticmethod
     @pytest.mark.asyncio
-    async def test_list_memories_skips_pathological_timestamp(kv, vec, emb):
-        """An out-of-range numeric timestamp must not abort the batch listing."""
+    async def test_list_memories_keeps_pathological_timestamp_with_stable_sentinel(kv, vec, emb):
+        """An out-of-range numeric timestamp must not abort the batch listing,
+        and the record itself survives: semantic split with the corrupt-record
+        handling — structurally broken fields skip the record (see
+        TestSimpleMemoryIndexCorruptRecords), while numeric-but-unusable
+        timestamps degrade to the stable epoch sentinel so the content stays
+        readable with a forensic timestamp_raw field."""
         idx = SimpleMemoryIndex(kv, vec, emb)
         good_id, bad_id = _make_id(1), _make_id(2)
         docs = [
@@ -875,7 +906,11 @@ class TestSimpleMemoryIndexCorruptRecords:
             {"id": bad_id, "mem": "x", "mem_type": _MEM_TYPE, "timestamp": 1e308}))
 
         results = await idx.list_memories(_UID, _SID)
-        assert [d.id for d in results] == [good_id]
+        ids = [d.id for d in results]
+        assert good_id in ids and bad_id in ids
+        bad_doc = next(d for d in results if d.id == bad_id)
+        assert bad_doc.timestamp == datetime.fromtimestamp(0, tz=timezone.utc)
+        assert bad_doc.fields["timestamp_raw"] == 1e308
 
 
 class TestSimpleMemoryIndexCorruptTrackingIndex:
@@ -989,5 +1024,125 @@ class TestSimpleMemoryIndexCorruptTrackingIndex:
         assert ids_val == _make_id(1) + _make_id(2)
 
 
+class TestKVDataToMemoryDocTimestamps:
+    """Corrupted numeric timestamps must not crash the read-back path."""
+
+    @staticmethod
+    def test_millisecond_timestamp_is_recovered():
+        """A timestamp stored in milliseconds is losslessly recoverable (/1000)."""
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1700000000000}, "m1")
+        assert doc.timestamp == datetime.fromtimestamp(1700000000, tz=timezone.utc)
+        assert "timestamp_raw" not in doc.fields
+
+    @staticmethod
+    def test_out_of_range_timestamp_falls_back_to_stable_epoch():
+        # Truly unreadable numerics (e.g. 1e15 ms => ~year 33000 in seconds)
+        # fall back to a stable epoch sentinel, not now(): list_memories sorts
+        # by timestamp, so a per-read now() would float the dirty record above
+        # every real memory with an ever-changing value.
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1")
+        assert isinstance(doc.timestamp, datetime)
+        assert doc.timestamp.tzinfo is not None
+        assert doc.timestamp == datetime.fromtimestamp(0, tz=timezone.utc)
+        assert doc.fields["timestamp_raw"] == 1e15
+
+    @staticmethod
+    def test_sentinel_timestamp_is_stable_across_reads():
+        """The fallback must not change between reads (dedup / incremental sync)."""
+        first = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1").timestamp
+        second = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1").timestamp
+        assert first == second
+
+    @staticmethod
+    def test_bool_timestamp_keeps_stable_sentinel():
+        # bool is an int subclass and lands in the numeric branch: True/False
+        # resolve to the same stable epoch-adjacent sentinel as before, never
+        # to a per-read now() that would float the record above real memories.
+        doc_true = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": True}, "m1")
+        doc_false = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": False}, "m2")
+        assert doc_true.timestamp == datetime.fromtimestamp(1, tz=timezone.utc)
+        assert doc_false.timestamp == datetime.fromtimestamp(0, tz=timezone.utc)
+
+    @staticmethod
+    def test_valid_numeric_timestamp_still_converts():
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1700000000}, "m1")
+        assert doc.timestamp == datetime.fromtimestamp(1700000000, tz=timezone.utc)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "index_kind"), [
+    ("add", "global"), ("add", "old_type"), ("add", "new_type"),
+    ("update", "global"), ("update", "old_type"), ("update", "new_type"),
+    ("delete", "global"), ("delete", "old_type"),
+])
+async def test_corrupt_tracking_preflight_preserves_all_legacy_data(
+    kv: InMemoryKVStore,
+    vec: _MemVectorStore,
+    emb: FakeEmbedding,
+    operation: str,
+    index_kind: str,
+) -> None:
+    """Reject the whole batch before mutation; repair then retry remains possible."""
+    import copy
+
+    await _write_via_old_framework(kv, vec, emb)
+    idx = SimpleMemoryIndex(kv, vec, emb)
+    key = idx._kv_ids_key(_UID, _SID, {
+        "global": None, "old_type": _MEM_TYPE, "new_type": "replacement",
+    }[index_kind])
+    if operation == "add" and index_kind == "old_type":
+        target_type = _MEM_TYPE
+    else:
+        target_type = "replacement"
+    original = await kv.get(key)
+    await kv.set(key, b"\xffbroken-index")
+    before_kv = await kv.get_by_prefix("UMD/")
+    before_vectors = copy.deepcopy(vec._docs)
+    doc = MemoryDoc(id=_OLD_RECORDS[0][0], text="updated", type=target_type)
+    if operation == "add":
+        action = idx.add_memories(_UID, _SID, [doc])
+    elif operation == "update":
+        action = idx.update_memories(_UID, _SID, [doc])
+    else:
+        action = idx.delete_memories(_UID, _SID, [doc.id])
+    with pytest.raises(BaseError):
+        await action
+    assert await kv.get_by_prefix("UMD/") == before_kv
+    assert vec._docs == before_vectors
+    assert (await idx.get_by_id(_UID, _SID, doc.id)).text == _OLD_RECORDS[0][1]
+    if original is None:
+        await kv.delete(key)
+    else:
+        await kv.set(key, original)
+    if operation == "delete":
+        await idx.delete_memories(_UID, _SID, [doc.id])
+        assert await idx.get_by_id(_UID, _SID, doc.id) is None
+    else:
+        await getattr(idx, operation + "_memories")(_UID, _SID, [doc])
+        assert (await idx.get_by_id(_UID, _SID, doc.id)).text == "updated"
+
+
+@pytest.mark.asyncio
+async def test_missing_id_delete_ignores_unrelated_corrupt_type_and_deletes_healthy_batch(
+    kv: InMemoryKVStore,
+    vec: _MemVectorStore,
+    emb: FakeEmbedding,
+) -> None:
+    """Missing IDs need global cleanup, whereas corrupt records need type recovery."""
+    await _write_via_old_framework(kv, vec, emb)
+    idx = SimpleMemoryIndex(kv, vec, emb)
+    unrelated_key = idx._kv_ids_key(_UID, _SID, "unrelated")
+    await kv.set(unrelated_key, b"\xffunrelated")
+    missing = _make_id(999)
+    await idx.delete_memories(_UID, _SID, [missing, _OLD_RECORDS[0][0]])
+    assert await kv.get(unrelated_key) == b"\xffunrelated"
+    assert await idx.get_by_id(_UID, _SID, _OLD_RECORDS[0][0]) is None
+    assert await idx.get_by_id(_UID, _SID, _OLD_RECORDS[1][0]) is not None
+    collection = idx._get_collection_name(_UID, _SID, _MEM_TYPE)
+    assert _OLD_RECORDS[0][0] not in [doc["id"] for doc in vec._docs[collection]]
+    await idx.delete_memories(_UID, _SID, [missing])
+    assert await kv.get(unrelated_key) == b"\xffunrelated"

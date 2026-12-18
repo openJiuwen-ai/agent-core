@@ -16,6 +16,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from openjiuwen.extensions.observability.config import ObservabilityConfig
 from openjiuwen.extensions.observability.runtime import ObservabilityRuntime
+from openjiuwen.extensions.observability.semconv import OJ_TRAJECTORY_EVENT_KIND
 
 
 class _RecordingProcessor(SpanProcessor):
@@ -86,6 +87,54 @@ def test_exporter_runs_before_additional_processor() -> None:
 
         assert list(exporter.get_finished_spans()) == processor.spans
         assert events == ["exporter", "extra"]
+    finally:
+        runtime.shutdown()
+
+
+def test_window_commits_are_captured_locally_but_not_exported() -> None:
+    runtime = ObservabilityRuntime()
+    local = _RecordingProcessor()
+    exporter = InMemorySpanExporter()
+    late_exporter = InMemorySpanExporter()
+    try:
+        runtime.initialize(
+            _config("window-capture-test"),
+            span_exporter_override=exporter,
+            additional_span_processors=(local,),
+        )
+        runtime.initialize(_config("window-capture-test"), span_exporter_override=late_exporter)
+        tracer = runtime.get_tracer("window-capture-test")
+        tracer.start_span(
+            "context.window.commit",
+            attributes={OJ_TRAJECTORY_EVENT_KIND: "context.window.commit"},
+        ).end()
+        tracer.start_span("model.invoke").end()
+        assert [span.name for span in local.spans] == ["context.window.commit", "model.invoke"]
+        assert [span.name for span in exporter.get_finished_spans()] == ["model.invoke"]
+        assert [span.name for span in late_exporter.get_finished_spans()] == ["model.invoke"]
+    finally:
+        runtime.shutdown()
+
+
+def test_configured_exporter_also_filters_window_commits(monkeypatch: pytest.MonkeyPatch) -> None:
+    import openjiuwen.extensions.observability.runtime as runtime_module
+
+    runtime = ObservabilityRuntime()
+    exporter = InMemorySpanExporter()
+    local = _RecordingProcessor()
+    monkeypatch.setattr(runtime_module, "build_span_exporter", lambda config: exporter)
+    monkeypatch.setattr(runtime_module, "is_export_enabled", lambda: True)
+    try:
+        runtime.initialize(_config("configured-window-capture"), additional_span_processors=(local,))
+        tracer = runtime.get_tracer("configured-window-capture")
+        tracer.start_span(
+            "context.window.commit",
+            attributes={OJ_TRAJECTORY_EVENT_KIND: "context.window.commit"},
+        ).end()
+        tracer.start_span("model.invoke").end()
+        runtime.force_flush()
+        assert [span.name for span in local.spans] == ["context.window.commit", "model.invoke"]
+        assert [span.name for span in exporter.get_finished_spans()] == ["model.invoke"]
     finally:
         runtime.shutdown()
 

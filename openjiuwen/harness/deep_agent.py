@@ -94,6 +94,22 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.extensions.observability.semconv import (
+    DEFAULT_EXECUTION_SUBJECT_ID,
+    GEN_AI_CONVERSATION_ID,
+    OJ_EXECUTION_SUBJECT_ID,
+)
+from openjiuwen.extensions.observability.span_context import (
+    TrajectoryExecution,
+    claim_trajectory_execution,
+    current_trajectory_execution,
+    finish_trajectory_execution,
+    get_root_span,
+    is_trajectory_execution_active,
+    is_trajectory_subject_suppressed,
+    trajectory_producer,
+)
+from openjiuwen.harness.execution_subject import current_execution_subject
 from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.image_modality_probe import (
@@ -368,6 +384,7 @@ class DeepAgent(BaseAgent):
         self._registered_rails: List[AgentRail] = []
         self._loop_coordinator: Optional[LoopCoordinator] = None
         self._loop_controller: Optional[TaskLoopController] = None
+        self._retired_controller_cleanups: set[asyncio.Task[None]] = set()
         self._loop_session: Optional[Session] = None
         self._task_completion_rail: Optional[TaskCompletionRail] = None
         self._initialized = False
@@ -399,6 +416,8 @@ class DeepAgent(BaseAgent):
         self._interaction_supervisor_task: Optional[asyncio.Task[None]] = None
         self._interaction_forwarder_task: Optional[asyncio.Task[None]] = None
         self._interaction_round_task: Optional[asyncio.Task[None]] = None
+        self._interaction_trajectory_execution: TrajectoryExecution | None = None
+        self._retained_trajectory_execution: TrajectoryExecution | None = None
         self._interaction_emit_tasks: set[asyncio.Task[Any]] = set()
         self._interaction_round_forwarded: Optional[asyncio.Event] = None
         self._interaction_start_lock = asyncio.Lock()
@@ -1789,7 +1808,12 @@ class DeepAgent(BaseAgent):
                 if result.is_err():
                     raise result.msg()
             else:
-                if existing_config.model_dump() != mcp_config.model_dump():
+                # Connection identity only: ``allowed_tools`` is a per-agent policy,
+                # so two agents may share one server_id with different allowlists.
+                if (
+                    existing_config.model_dump(exclude={"allowed_tools"})
+                    != mcp_config.model_dump(exclude={"allowed_tools"})
+                ):
                     raise build_error(
                         StatusCode.RESOURCE_MCP_SERVER_ADD_ERROR,
                         server_config=mcp_config,
@@ -2601,6 +2625,89 @@ class DeepAgent(BaseAgent):
         """Bind this agent to a concrete session when one is available."""
         if session is not None:
             get_agent_runtime().bind(session.get_session_id(), self)
+
+    @staticmethod
+    def _trajectory_subject_key(session: Session) -> tuple[str, str]:
+        subject = current_execution_subject()
+        session_id = (subject.session_id if subject is not None else "") or session.get_session_id()
+        root = get_root_span(session_id=session_id)
+        root_subject_id = ""
+        if root is not None:
+            session_id = str(root.attributes.get(GEN_AI_CONVERSATION_ID) or session_id)
+            root_subject_id = str(root.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "")
+        subject_id = subject.subject_id if subject is not None else (root_subject_id or DEFAULT_EXECUTION_SUBJECT_ID)
+        return session_id, subject_id
+
+    @contextmanager
+    def _direct_trajectory_execution(self, session: Session | None) -> Iterator[None]:
+        if session is None:
+            yield
+            return
+        key = self._trajectory_subject_key(session)
+        if is_trajectory_subject_suppressed(key):
+            yield
+            return
+        current = current_trajectory_execution()
+        if current is not None and current.key == key and is_trajectory_execution_active(current):
+            yield
+            return
+        execution = None
+        retained = self._retained_trajectory_execution
+        if retained is not None and retained.key == key:
+            self._retained_trajectory_execution = None
+            if is_trajectory_execution_active(retained):
+                execution = retained
+        if execution is None:
+            execution = claim_trajectory_execution(*key)
+        if execution is None:
+            with trajectory_producer(None, suppress_key=key):
+                yield
+            return
+        try:
+            with trajectory_producer(execution):
+                yield
+        finally:
+            if self._has_pending_session_spawn() and is_trajectory_execution_active(execution):
+                displaced = self._retained_trajectory_execution
+                self._retained_trajectory_execution = execution
+                if displaced != execution:
+                    # Finishing the displaced owner lets its registered producers drain.
+                    self._finish_retained_trajectory_execution(displaced)
+            else:
+                finish_trajectory_execution(execution)
+
+    def _ensure_interaction_trajectory_execution(self, session: Session) -> TrajectoryExecution | None:
+        key = self._trajectory_subject_key(session)
+        if is_trajectory_subject_suppressed(key):
+            return None
+        execution = self._interaction_trajectory_execution
+        if execution is not None and execution.key == key and is_trajectory_execution_active(execution):
+            return execution
+        self._finish_interaction_trajectory_execution(execution)
+        execution = claim_trajectory_execution(*key)
+        self._interaction_trajectory_execution = execution
+        return execution
+
+    def _finish_interaction_trajectory_execution(self, execution: TrajectoryExecution | None) -> None:
+        if execution is not None:
+            if self._interaction_trajectory_execution == execution:
+                self._interaction_trajectory_execution = None
+            finish_trajectory_execution(execution)
+
+    def _finish_retained_trajectory_execution(self, execution: TrajectoryExecution | None) -> None:
+        if execution is not None:
+            if self._retained_trajectory_execution == execution:
+                self._retained_trajectory_execution = None
+            finish_trajectory_execution(execution)
+
+    async def _run_trajectory_round(
+        self,
+        work: RoundWorkItem,
+        execution: TrajectoryExecution | None,
+        suppress_key: tuple[str, str] | None,
+    ) -> None:
+        with trajectory_producer(execution, suppress_key=suppress_key):
+            await self._execute_round(work)
 
     def add_rail(self, rail: AgentRail) -> "DeepAgent":
         """Synchronously queue a rail for registration.
@@ -3610,22 +3717,33 @@ class DeepAgent(BaseAgent):
 
     async def _force_cleanup_controller(self) -> None:
         """Force cleanup of existing controller (on session switch)."""
-        if self._loop_controller is None:
+        controller = self._loop_controller
+        if controller is None:
             return
 
         self._log_loop("forcing controller cleanup due to session switch")
 
         loop_session = self._loop_session
+        retained_execution = self._retained_trajectory_execution
         if loop_session is not None:
             try:
-                await self._loop_controller.unbind_session(loop_session)
+                await controller.unbind_session(loop_session)
             except Exception as e:
                 logger.warning(f"unbind_session failed during force cleanup: {e}")
 
         try:
-            await self._loop_controller.stop()
+            await controller.stop()
         except Exception as e:
             logger.warning(f"controller.stop() failed during force cleanup: {e}")
+            if retained_execution is not None:
+                # Transfer responsibility for the old token to the shutdown task.
+                if self._retained_trajectory_execution == retained_execution:
+                    self._retained_trajectory_execution = None
+                cleanup = asyncio.create_task(self._release_trajectory_after_shutdown(controller, retained_execution))
+                self._retired_controller_cleanups.add(cleanup)
+                cleanup.add_done_callback(self._retired_controller_cleanups.discard)
+        else:
+            self._finish_retained_trajectory_execution(retained_execution)
 
         if loop_session is not None:
             get_agent_runtime().unbind(loop_session.get_session_id(), self)
@@ -3633,6 +3751,21 @@ class DeepAgent(BaseAgent):
         self._loop_controller = None
         self._loop_session = None
         self._bound_session_id = None
+
+    @staticmethod
+    async def _release_trajectory_after_shutdown(
+        controller: TaskLoopController,
+        execution: TrajectoryExecution,
+    ) -> None:
+        """Finish the captured trajectory only after the retired scheduler drains."""
+        scheduler = controller.task_scheduler
+        if scheduler is not None:
+            try:
+                await scheduler.stop_and_wait_for_tasks()
+            except Exception:
+                logger.warning("Could not confirm task shutdown during force cleanup", exc_info=True)
+                return
+        finish_trajectory_execution(execution)
 
     @staticmethod
     def _log_loop(msg: str, detail: str = "") -> None:
@@ -3761,6 +3894,7 @@ class DeepAgent(BaseAgent):
                         run_kind=modified.run_kind,
                         run_context=round_run_context,
                         turn_number=modified.turn_number,
+                        trajectory_key=self._trajectory_subject_key(session),
                     )
                 finally:
                     if origin_token is not None:
@@ -4159,7 +4293,7 @@ class DeepAgent(BaseAgent):
             and self._deep_config.enable_task_loop
             and host_iteration_limit is None
         )
-        with self._invocation_log_context(session):
+        with self._invocation_log_context(session), self._direct_trajectory_execution(session):
             ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
             if self._deep_config is not None and not self._deep_config.enable_task_loop:
                 ctx.bind_steering_queue(asyncio.Queue())
@@ -4251,7 +4385,7 @@ class DeepAgent(BaseAgent):
             and self._deep_config.enable_task_loop
             and host_iteration_limit is None
         )
-        with self._invocation_log_context(session):
+        with self._invocation_log_context(session), self._direct_trajectory_execution(session):
             ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
             if self._deep_config is not None and not self._deep_config.enable_task_loop:
                 ctx.bind_steering_queue(asyncio.Queue())
@@ -4632,6 +4766,7 @@ class DeepAgent(BaseAgent):
                         run_context=invoke_inputs.run_context,
                         task_id=task_id,
                         turn_number=invoke_inputs.turn_number,
+                        trajectory_key=self._trajectory_subject_key(session),
                     )
                     timeout = (
                         self._deep_config.completion_timeout
@@ -4860,6 +4995,7 @@ class DeepAgent(BaseAgent):
         idempotent, so hosts that already stopped before calling ``aclose``
         are fine.
         """
+        retained_execution = self._retained_trajectory_execution
         try:
             await self.stop()
         except Exception as exc:  # noqa: BLE001 - 释放路径不抛出
@@ -4893,6 +5029,8 @@ class DeepAgent(BaseAgent):
             logger.warning(
                 "[DeepAgent] aclose: subagent control release failed: %s", exc
             )
+        if not self._has_pending_session_spawn():
+            self._finish_retained_trajectory_execution(retained_execution)
 
     async def stop(self) -> None:
         """Serialize teardown with start and terminate this interaction runtime."""
@@ -4908,6 +5046,7 @@ class DeepAgent(BaseAgent):
         if not self._interaction_started:
             return
         interaction_session = self._interaction_session
+        execution = self._interaction_trajectory_execution
         try:
             self._event_manager.discard_all_work()
             await self._interaction_output.shutdown()
@@ -4946,6 +5085,8 @@ class DeepAgent(BaseAgent):
             self._active_interaction_round = None
             self._interaction_round_task = None
         finally:
+            # Admission is closed. Existing producers keep the window until they exit.
+            self._finish_interaction_trajectory_execution(execution)
             if interaction_session is not None:
                 get_agent_runtime().unbind(interaction_session.get_session_id(), self)
 
@@ -5350,7 +5491,14 @@ class DeepAgent(BaseAgent):
                     await self._interaction_wakeup.wait()
                     continue
 
-                self._interaction_round_task = asyncio.create_task(self._execute_round(work))
+                session = self._interaction_session
+                execution = self._ensure_interaction_trajectory_execution(session) if session is not None else None
+                suppress_key = (
+                    self._trajectory_subject_key(session) if session is not None and execution is None else None
+                )
+                self._interaction_round_task = asyncio.create_task(
+                    self._run_trajectory_round(work, execution, suppress_key)
+                )
                 await asyncio.wait({self._interaction_round_task})
                 if self._interaction_round_forwarded is not None:
                     with suppress(asyncio.TimeoutError):
@@ -5385,7 +5533,10 @@ class DeepAgent(BaseAgent):
                 return
             if self._should_keep_interaction_open_locked():
                 return
+            execution = self._interaction_trajectory_execution
             await self._interaction_output.finish_current()
+            if not self._has_pending_session_spawn():
+                self._finish_interaction_trajectory_execution(execution)
 
     def _should_keep_interaction_open_locked(self) -> bool:
         """Return whether the current output stream still owns live work.

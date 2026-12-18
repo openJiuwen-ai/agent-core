@@ -25,6 +25,7 @@ generated: true
 | [extensions/a2a](#module-extensions-a2a) |
 | [harness](#module-harness) |
 | [harness/rails](#module-harness-rails) |
+| [symphony](#module-symphony) |
 
 <a id="module-agent_evolving-ttse"></a>
 
@@ -162,3 +163,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_02_session-step-checkpoints](core_runtime/S_02_session-step-checkpoints.md) | S | S_02 单 Agent 按 Step 断点续跑 | n993577028 | — |
+
+<a id="module-symphony"></a>
+
+## symphony
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_taxonomy-build-budget](symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |

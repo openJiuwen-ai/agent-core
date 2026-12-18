@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_02 / registry-and-bus` |
 | 关联模块 | `openjiuwen/core/extension/`；九类事件登记模块在 `openjiuwen/core/events/builtins/` |
-| 最近一次修订日期 | 2026-12-12 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联 feature | [F_03](../features/F_03_registry.md)、[F_04](../features/F_04_bus-wiring.md)、[F_06](../features/F_06_package-enable.md) |
 | 设计依据 | [开发计划](../designs/extension-development-plan.md)、[架构](../designs/extension-architecture.md) |
 
@@ -38,7 +38,16 @@
 | `reload(package_id)` | `package.reload` | 一个 `ActivationReport` |
 | `set_enabled(package_id, enabled, *, root=None)` | 内部复用安装或卸载编排 | 一个 `ActivationReport` |
 
-`set_enabled` 不新增管理事件。`enabled=True` 先将受管副本写为启用，再按安装的 plan/apply 路径发布；失败时恢复为禁用。`enabled=False` 采用卸载的依赖、在途调用、注销和资源清理约束，但不删除受管安装副本，最后写入禁用状态。成功结果的 `operation` 为 `enable` 或 `disable`。
+`set_enabled` 复用现有管理事件。返回的 `operation` 为 `enable` 或 `disable`。
+
+| 操作 | 开关与运行状态 |
+| --- | --- |
+| 启用，开关由宿主保存 | 先检查依赖并准备插件，保存开关后才向 Bus 注册处理函数。保存失败时返回失败，插件不会接收请求。注册失败时恢复原开关。若恢复写入也失败，报告存储错误，插件保持未发布 |
+| 再次启用正在运行的插件 | 宿主记录已开启时直接成功。若记录仍为关闭，只补写正在运行的那个版本，写入失败会返回失败 |
+| 启用，开关由清单保存 | 沿用原流程，先修改安装副本，再按安装流程发布。失败时恢复禁用 |
+| 关闭 | 先检查依赖和在途调用，再注销、清理资源并保存关闭状态。保留安装副本 |
+
+只有显式启用宿主管理的插件时，`ApplyRequest.previous_host_enable` 才携带原开关值。正常安装、启动加载和重载都使用默认值 `None`，不会借此修改用户选择。
 
 宿主若限定了已接纳的安装副本，可传入 `root=独立包根目录`，避免运行期间新复制的同名高版本被选中。宿主负责判断副本是否已接纳。Core 校验目录、清单、包身份和宿主域。目标为组合包成员、目标与已注册成员共用同一 ID 和版本、或其他副本正在运行时，拒绝操作并保留原状态。不传 `root` 时按 ID 选版。启用冲突检测后，若无运行实例且最高版本已关闭、旧版仍开启，按 ID 关闭会返回 `EXTENSION_PACKAGE_BUSY`，要求指定副本。所有副本都已关闭时重复关闭仍成功。
 

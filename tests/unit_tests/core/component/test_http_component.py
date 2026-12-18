@@ -25,6 +25,7 @@ from openjiuwen.core.workflow import (
 )
 from openjiuwen.core.common.exception.errors import BaseError, ExecutionError
 from openjiuwen.core.workflow.base import WorkflowCard
+from openjiuwen.core.workflow.components.tool.http.http_request_component import HTTPRequestExecutable
 
 # Set up logging for the test module
 logger = logging.getLogger(__name__)
@@ -395,3 +396,26 @@ async def test_http_comp_013():
     assert http_response_json == {'location': '杭州', 'temperature': '18℃ - 26℃', 'condition': '晴', 'score': 88.8,
                                     'scenic': '西湖十景'}
     assert outer_dict.get("ok") == True
+
+
+@pytest.mark.asyncio
+async def test_process_inputs_resolves_body_template_on_every_call():
+    """A shared executable must render the body template again on each invocation."""
+    config = HttpComponentConfig(
+        request_params=HttpRequestParamConfig(
+            url="https://example.test/echo",
+            method="POST",
+            body=HttpRequestBodyConfig(
+                content_type=HttpContentType.JSON,
+                json_data='{"query": "{{query}}"}',
+            ),
+        )
+    )
+    executable = HTTPRequestExecutable(config)
+
+    first = await executable.process_inputs({"query": "first"})
+    second = await executable.process_inputs({"query": "second"})
+
+    assert first["body"].json_data == {"query": "first"}
+    assert second["body"].json_data == {"query": "second"}
+    assert config.request_params.body.json_data == '{"query": "{{query}}"}'

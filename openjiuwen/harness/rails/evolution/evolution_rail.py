@@ -143,6 +143,7 @@ class _InvokeCapture:
     member_id: str | None
     team_id: str | None = None
     context_token: Any = None
+    background: bool = False
 
 
 class _TeamTrajectoryCaptureMixin:

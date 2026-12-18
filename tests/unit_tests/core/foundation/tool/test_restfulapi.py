@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import aiohttp
 import pytest
+from pydantic import BaseModel, Field
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, ValidationError
@@ -1723,6 +1724,39 @@ class TestRestfulApiHttpMethods:
 
 class TestRestfulApiPathParameterValidation:
     """Test path parameter validation"""
+
+    @staticmethod
+    def test_pydantic_path_parameter_matches_url_alias():
+        class Params(BaseModel):
+            item_id: int = Field(alias="itemId", json_schema_extra={"location": "path"})
+
+        card = RestfulApiCard(name="get_item", url="https://example.com/items/{itemId}", input_params=Params)
+
+        assert card.input_params is Params
+        assert RestfulApi.get_parameters_by_location(card)["path"] == [
+            {"name": "itemId", "type": "integer", "description": "", "required": True, "default": None}
+        ]
+
+    @staticmethod
+    def test_pydantic_query_parameters_without_url_placeholders():
+        class Params(BaseModel):
+            page: int = Field(default=2, description="Page number", json_schema_extra={"location": "query"})
+
+        card = RestfulApiCard(name="list_items", url="https://example.com/items", input_params=Params)
+
+        assert RestfulApi.get_parameters_by_location(card)["query"] == [
+            {"name": "page", "type": "integer", "description": "Page number", "required": False, "default": 2}
+        ]
+
+    @staticmethod
+    def test_pydantic_query_field_cannot_satisfy_path_parameter():
+        class Params(BaseModel):
+            item_id: int = Field(json_schema_extra={"location": "query"})
+
+        with pytest.raises(ValidationError) as exc_info:
+            RestfulApiCard(name="get_item", url="https://example.com/items/{item_id}", input_params=Params)
+
+        assert exc_info.value.code == StatusCode.TOOL_RESTFUL_API_CARD_CONFIG_INVALID.code
 
     @staticmethod
     def test_url_with_path_param_but_no_schema_raises_error():

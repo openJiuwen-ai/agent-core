@@ -63,6 +63,10 @@ class CharSplitter(TextSplitter):
                     metadata=meta,
                 )
             )
+            # The current chunk already reached the end of the text; advancing by
+            # ``step`` would only emit a trailing chunk fully contained in it.
+            if end >= len(text):
+                break
             start += step
         return res
 

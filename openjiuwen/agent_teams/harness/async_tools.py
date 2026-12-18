@@ -37,6 +37,7 @@ from openjiuwen.agent_teams.id_generator import generate_id
 from openjiuwen.agent_teams.tools.tool_base import TeamTool
 from openjiuwen.agent_teams.workflow.engine.errors import BudgetExhausted
 from openjiuwen.core.common.logging import team_logger
+from openjiuwen.extensions.observability.span_context import TrajectoryExecution, track_trajectory_task
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 # A completion-injection callback: hand the harness the model-facing text. Wired
@@ -182,6 +183,12 @@ class AsyncToolRuntime:
     # blocking ``wait`` the moment the record reaches a terminal state.
     _tasks: "dict[str, asyncio.Task]" = field(default_factory=dict)
     _events: "dict[str, asyncio.Event]" = field(default_factory=dict)
+    on_trajectory_task_done: Callable[[TrajectoryExecution], None] | None = field(default=None, kw_only=True)
+    _trajectory_tasks: dict[asyncio.Task[Any], TrajectoryExecution] = field(default_factory=dict, init=False)
+
+    def has_trajectory_tasks(self, execution: TrajectoryExecution) -> bool:
+        """Check for producers still running or delivering their result."""
+        return execution in self._trajectory_tasks.values()
 
     def has_running(self, tool_name: str) -> bool:
         """Return whether a task for ``tool_name`` is currently running."""
@@ -221,8 +228,18 @@ class AsyncToolRuntime:
         )
         self._events[task_id] = asyncio.Event()
         task = asyncio.create_task(self._run(task_id, coro_factory, tool_name))
+        execution = track_trajectory_task(task)
+        if execution is not None:
+            self._trajectory_tasks[task] = execution
         self._tasks[task_id] = task
-        task.add_done_callback(lambda _t, _id=task_id: self._tasks.pop(_id, None))
+        task.add_done_callback(lambda finished: self._on_task_done(task_id, finished))
+
+    def _on_task_done(self, task_id: str, task: asyncio.Task[Any]) -> None:
+        if self._tasks.get(task_id) is task:
+            self._tasks.pop(task_id)
+        execution = self._trajectory_tasks.pop(task, None)
+        if execution is not None and self.on_trajectory_task_done is not None:
+            self.on_trajectory_task_done(execution)
 
     async def _run(
         self,

@@ -19,6 +19,7 @@ import portalocker
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension.errors import ExtensionFailure
+from openjiuwen.core.extension.install_state import InstallState
 from openjiuwen.core.extension.package_manager import _assert_no_symlinks
 from openjiuwen.core.extension.schema.manifest import Manifest
 from openjiuwen.core.extension.versions import parse_version, specifier_matches
@@ -301,20 +302,29 @@ def _cyclic_components(graph: Mapping[str, Sequence[str]]) -> tuple[tuple[str, .
 class ConflictDiagnostics:
     """Persist each host's pending issues next to the shared install report."""
 
-    def __init__(self, report_path: Path) -> None:
+    def __init__(self, report_path: Path, *, install_state: InstallState | None = None) -> None:
+        # Keep staging files and the diagnostics lock next to the report. Only the
+        # JSON payload moves, so staged operations survive a host migration.
+        self.install_state = install_state
         path = Path(report_path).expanduser().resolve()
         self.path = path.with_name(path.stem + "-conflicts.json")
 
     def _read(self) -> dict[str, Any]:
-        if not self.path.is_file():
+        if self.install_state is not None:
+            data = self.install_state.read().get("conflicts", {"domains": {}})
+        elif self.path.is_file():
+            with self.path.open("r", encoding="utf-8") as stream:
+                data = json.load(stream)
+        else:
             return {"domains": {}}
-        with self.path.open("r", encoding="utf-8") as stream:
-            data = json.load(stream)
         if not isinstance(data, dict) or not isinstance(data.get("domains"), dict):
             raise ValueError("invalid conflict diagnostics snapshot")
         return data
 
     def _write(self, data: Mapping[str, Any]) -> None:
+        if self.install_state is not None:
+            self.install_state.update(lambda state: state.update(conflicts=data))
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, name = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=self.path.parent)
         try:
@@ -455,6 +465,8 @@ class ConflictDiagnostics:
                         "root": str(target / member_root.relative_to(source)),
                         "container_root": str(target),
                     })
+                    if self.install_state is not None and not manifest.enable:
+                        rows[-1]["disabled"] = "1"
                 shutil.copytree(source, target)
             with portalocker.Lock(str(self.path) + ".lock", mode="a+b", timeout=5):
                 data = self._read()
@@ -564,10 +576,15 @@ class ConflictDiagnostics:
             return tuple(self._read().get("cancelled_operations", ()))
 
     def disable_candidate(self, domain: str, package_id: str) -> bool:
-        """Change only a staged managed copy, leaving the uploaded source intact."""
+        """Disable a staged copy without editing the uploaded source.
+
+        With shared install state, the host reads the candidate's disabled marker
+        through its switch policy on replay. Legacy hosts use the staged manifest.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with portalocker.Lock(str(self.path) + ".lock", mode="a+b", timeout=5):
-            rows = self._valid_candidate_rows(self._read().get("candidates", {}).get(domain, ()))
+            data = self._read()
+            rows = self._valid_candidate_rows(data.get("candidates", {}).get(domain, ()))
             matches = [Path(row["root"]).resolve() for row in rows if row["package_id"] == package_id]
             if len(matches) > 1:
                 raise ExtensionFailure(
@@ -575,6 +592,12 @@ class ConflictDiagnostics:
                 )
             if not matches:
                 return False
+            if self.install_state is not None:
+                for row in rows:
+                    if row["package_id"] == package_id:
+                        row["disabled"] = "1"
+                self._write(data)
+                return True
             root = matches[0]
             manifest_path = root / "manifest.json"
             with manifest_path.open("r", encoding="utf-8") as stream:

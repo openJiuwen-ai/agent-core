@@ -133,6 +133,9 @@ async def execute_single_component(
     except GraphInterrupt as e:
         exception = e
         return e.value[0].value
+    except Exception as e:
+        exception = e
+        raise
     finally:
         # 9. Commit all state updates
         node_session.state().commit()

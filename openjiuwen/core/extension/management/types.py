@@ -140,6 +140,8 @@ class ApplyRequest:
     manifest: Manifest
     operation_token: PackageOperationToken
     store_copy_created: bool = False
+    #: Only an explicit host-managed enable needs a switch commit before publication.
+    previous_host_enable: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

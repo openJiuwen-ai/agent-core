@@ -2,8 +2,8 @@
 
 `openjiuwen.core.foundation.llm` 是 openJiuwen 中统一的**大模型调用与管理模块**，负责：
 
-- 提供 `Model` 统一调用入口，根据 `client_provider` 选择协议实现（OpenAI 兼容或 Anthropic）；
-- 定义 `BaseModelClient` 抽象基类及 `OpenAIModelClient`、`AnthropicModelClient` 实现；旧厂商名是别名，见[LLM 协议收敛](../../../基础功能/LLM协议收敛.md)；
+- 提供 `Model` 统一调用入口，根据 `client_provider` 选择协议实现（OpenAI 兼容或 Anthropic），`api_mode="responses"` 时使用 OpenAI Responses API；
+- 定义 `BaseModelClient` 抽象基类及 `OpenAIModelClient`、`ResponsesModelClient`、`AnthropicModelClient` 实现；旧厂商名是别名，见[LLM 协议收敛](../../../基础功能/LLM协议收敛.md)；
 - 提供独立的轻量 `JevSystemOneClient`，用于 System One 类型化评估；
 - 提供模型请求/客户端配置（`ModelRequestConfig`、`ModelClientConfig`）及消息、流式块、工具调用等 Schema；
 - 提供输出解析器抽象（`BaseOutputParser`）及 `JsonOutputParser`实现。
@@ -115,7 +115,7 @@ class openjiuwen.core.foundation.llm.model.Model(model_client_config: ModelClien
 你好！我是一个AI助手，可以帮助你解答问题和完成各种任务。
 ```
 
-### async stream(messages: Union[str, List[BaseMessage], List[dict]], *, tools: Union[List[ToolInfo], List[dict], None] = None, temperature: Optional[float] = None, top_p: Optional[float] = None, max_tokens: Optional[int] = None, stop: Union[Optional[str], None] = None, model: str = None, output_parser: Optional[BaseOutputParser] = None, timeout: float = None, **kwargs) -> AsyncIterator[AssistantMessageChunk]
+### async stream(messages: Union[str, List[BaseMessage], List[dict]], *, tools: Union[List[ToolInfo], List[dict], None] = None, temperature: Optional[float] = None, top_p: Optional[float] = None, max_tokens: Optional[int] = None, stop: Union[Optional[str], None] = None, model: str = None, output_parser: Optional[BaseOutputParser] = None, timeout: float = None, stream_events: bool = False, **kwargs) -> AsyncIterator[AssistantMessageChunk]
 
 异步流式调用 LLM，逐块返回助手消息。
 
@@ -130,6 +130,7 @@ class openjiuwen.core.foundation.llm.model.Model(model_client_config: ModelClien
 * **model**(str，可选)：模型名，优先于 model_config 中的 model_name。默认值：`None`。
 * **output_parser**(BaseOutputParser，可选)：输出解析器，用于解析模型返回的内容。默认值：`None`。
 * **timeout**(float，可选)：请求超时，单位：秒。默认值：`None`。
+* **stream_events**(bool，可选)：为 `True` 时，块还会携带类型化更新（`ModelStreamEvent`），并会出现只含更新的块（`carries_only_stream_events()`）：统计输出或为其计时时须跳过这类块。仅 OpenAI Responses API 模式支持；对其他客户端，`Model.stream` 会丢弃该参数，并为每个模型记录一条警告。默认值：`False`。
 * **kwargs**：可变参数，透传给 ModelClient。
 
 **返回**：
@@ -182,7 +183,7 @@ class openjiuwen.core.foundation.llm.model.Model(model_client_config: ModelClien
 
 ### async generate_image(...) -> ImageGenerationResponse
 
-生成图像（文本生图或图生图）。**注意**：仅在 `client_provider="DashScope"` 或 `endpoint_profile="dashscope"` 时可用，由 `OpenAIModelClient` 实现。
+生成图像（文本生图或图生图）。**注意**：仅在 `client_provider="DashScope"` 或 `endpoint_profile="dashscope"` 时可用，由 `OpenAIModelClient` 实现（`api_mode="responses"` 时由 `ResponsesModelClient` 实现）。
 
 ### async generate_speech(...) -> AudioGenerationResponse
 
@@ -261,7 +262,37 @@ class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIMod
 
 该客户端维护进程级的长连接 HTTP 客户端缓存，按 `api_key`、`api_base`、`verify_ssl`、`ssl_cert` 分桶（Responses 模式下每个事件循环各一个），调用之间复用连接。可通过 `connection_key` 计算连接标识，通过 `aclose` / `aclose_connections` 关闭缓存的客户端；其他事件循环中仍打开的 Responses 客户端会交给其所属事件循环关闭（不等待关闭完成），所属事件循环已关闭的客户端只会被丢弃。设置 `use_shared_llm_http_client=False` 时，每次调用新建客户端并在调用结束后关闭。
 
-Responses 模式下，流在 `response.completed` 之前中断（被截断、连接断开或数据损坏）时，调用以 `MODEL_CALL_FAILED` 错误失败，其原因为 `ResponsesStreamInterruptedError`（位于 `openjiuwen.core.foundation.llm.utils`，含 `reason` 与 `partial`）；`OpenAIAccountModelClient` 同样如此。
+**参数**：
+
+* **model_config**(ModelRequestConfig)：模型请求参数。
+* **model_client_config**(ModelClientConfig)：客户端配置。
+
+---
+
+## class openjiuwen.core.foundation.llm.model_clients.responses_model_client.ResponsesModelClient
+
+```
+class openjiuwen.core.foundation.llm.model_clients.responses_model_client.ResponsesModelClient(model_config: ModelRequestConfig, model_client_config: ModelClientConfig)
+```
+
+继承 `BaseModelClient`，调用 OpenAI Responses API（`POST {api_base}/responses`）；实现 `invoke`、`stream`，支持 tool_calls、output_parser。当 `client_provider="OpenAI"`（或映射到它的 provider 名称）且 `api_mode="responses"` 时，`Model` 使用该客户端；Anthropic 与 IntelliRouter 客户端忽略该模式。直接构造时，`api_mode` 须未设置或为 `"responses"`。它与 `OpenAIModelClient` 共用 HTTP 客户端缓存，在 DashScope 别名下提供 `generate_image`、`generate_speech` 与 `generate_video`，不支持 KV Cache 亲和。`OpenAIAccountModelClient` 继承以下全部行为。
+
+`api_mode="responses"` 的 `OpenAIModelClient` 已弃用：它将调用交给本类，且不应用自身的重写；Responses 模式的重写请放在 `ResponsesModelClient` 的子类中。
+
+流在结束事件之前中断（被截断、连接断开或事件损坏）时，调用以 `MODEL_CALL_FAILED` 错误失败，其原因为 `ResponsesStreamInterruptedError`。
+
+使用 `Model.stream(..., stream_events=True)` 时，块还会携带类型化更新，见 `ModelStreamEvent`。
+
+每次回复都会在 `metadata["responses_items"]` 中保存模型返回的输出项（`invoke` 返回的消息上，以及 `stream` 的结束块上）。Chat Completions 请求与模型日志不包含该值。
+
+为 Chat Completions 编写的设置会被转换：
+
+* **思考开关**（`thinking`、`enable_thinking`、`reasoning_effort` 等）转换为 `reasoning`。调用优先于模型配置；在两者内部，`reasoning` 字典优先于开关，开关优先于 `ReasoningConfig`。
+* **`max_completion_tokens`** 在未设置 `max_tokens` 时作为输出上限。
+* **其他 Chat 字段**（`seed`、`logit_bias`、`presence_penalty`、`logprobs` 等）按原样发送。provider 拒绝其中某个字段时，请求会去掉它再发送一次，此后对该模型不再发送它。
+* **从不发送**：`n` 与思考预算（`thinking_budget`、`thinking.budget_tokens` 等）。
+
+类型不是 `function` 的工具（`web_search`、`mcp` 等）按原样发出；是否可用取决于 provider。
 
 **参数**：
 
@@ -282,7 +313,7 @@ Responses 模式下，流在 `response.completed` 之前中断（被截断、连
 class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.OpenAIAccountModelClient(model_config: ModelRequestConfig, model_client_config: ModelClientConfig)
 ```
 
-继承 `BaseModelClient`，对接 OpenAI 账户后端（`chatgpt.com/backend-api/codex`）。该 provider 不要求在 `ModelClientConfig` 中配置 `api_key`，而是在请求时通过 `OpenAIAccountAuthManager` 从本地 OAuth 凭据存储中解析访问令牌，并在令牌过期时自动刷新；实现 `invoke`、`stream`，支持 tool_calls、output_parser。
+继承 `ResponsesModelClient`，对接 OpenAI 账户后端（`chatgpt.com/backend-api/codex`）。该 provider 不要求在 `ModelClientConfig` 中配置 `api_key`，而是在请求时通过 `OpenAIAccountAuthManager` 从本地 OAuth 凭据存储中解析访问令牌，并在令牌过期时自动刷新；实现 `invoke`、`stream`，支持 tool_calls、output_parser。
 
 该客户端维护进程级 httpx 长连接客户端缓存，每个基础地址、`verify_ssl`、`ssl_cert`、令牌存储（`auth_path`）和事件循环各一个，因此位于不同令牌存储中的账户不会共用客户端。这些客户端不保存 Cookie，因此同一令牌存储改为登录其他账户后，不会发送前一账户的 Cookie。`connection_key`、`aclose`、`aclose_connections` 与 `use_shared_llm_http_client` 的用法与 `OpenAIModelClient` 相同。对于未配置 auth manager 的配置，`aclose_connections` 还会关闭默认令牌存储解析到其他文件时创建的客户端（例如 `OPENJIUWEN_AUTH_FILE` 或 `OPENJIUWEN_HOME` 变更之前创建的客户端，或相对路径在其他工作目录下解析时创建的客户端）。
 
@@ -295,7 +326,7 @@ class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.O
 
 ## DashScopeModelClient（已删除）
 
-请使用 `Model` + `client_provider="DashScope"`。多模态接口由 `OpenAIModelClient` 在 DashScope 别名下提供。
+请使用 `Model` + `client_provider="DashScope"`。多模态接口由 `OpenAIModelClient`（`api_mode="responses"` 时由 `ResponsesModelClient`）在 DashScope 别名下提供。
 
 ---
 ## class openjiuwen.core.foundation.llm.schema.config.ProviderType
@@ -411,6 +442,38 @@ class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.O
 ## class openjiuwen.core.foundation.llm.schema.message_chunk.AssistantMessageChunk
 
 助手消息的流式块，继承自 `AssistantMessage` 和 `BaseMessageChunk`。支持与另一 `AssistantMessageChunk` 合并（content、tool_calls 按 id 合并片段，usage_metadata、finish_reason 等取后者或合并）。
+
+`stream_events`（tuple[ModelStreamEvent, ...]）保存调用方通过 `Model.stream(stream_events=True)` 请求的类型化更新。它不出现在 `model_dump()` 与 `repr` 中，两个块相加时会被丢弃。`carries_only_stream_events()` 在块只含更新、不含其他内容时返回 `True`。
+
+---
+
+## class openjiuwen.core.foundation.llm.schema.stream_event.ModelStreamEvent
+
+类型化的流式更新（不可变，但 `provider_event` 更新不可哈希）。使用 `Model.stream(..., stream_events=True)` 时，provider 事件的更新附在该事件对应的块上，位于 `AssistantMessageChunk.stream_events` 中；不产生文本、推理或工具调用的事件对应一个只含更新的块。流式超时计时不把这类块算作输出，轨迹也会跳过它们。块的其他字段与不开启该选项时相同。
+
+更新携带 provider 原样返回的输出：修改块文本的 `LLM_STREAM_OUTPUT` 变换必须同时修改或丢弃该块的增量；基于 `model_dump()` 构建新块的变换必须把 `stream_events` 复制过去。
+
+* **kind**(ModelStreamEventKind)：发生了什么，见下文。
+* **response_id**、**model**(str，可选)：响应的 id 与模型。
+* **item_id**、**item_type**、**output_index**(可选)：条目更新所属的输出项。函数调用还带有 **call_id**、**name** 与 **tool_call_index**（即其块中 `ToolCall.index` 的值）。
+* **delta**(str)：增量添加的文本；**refusal**(bool) 标记拒答文本。
+* **part**(`text` 或 `summary`)、**part_index**(int，可选)：推理增量来自哪一部分。
+* **status**、**reason**、**message**(str，可选)：输出项或响应的状态、未完成或失败的原因，以及错误消息。
+* **open_item_ids**(tuple[str, ...])：流失败时已开始但尚未结束的输出项。
+* **event_type**、**data**：用于 `provider_event`，即事件类型及收到的原始事件。
+
+`ModelStreamEventKind` 的取值按出现顺序为：
+
+* `response_started`，一次。
+* 每个输出项：
+  * `item_started`。
+  * 其 `reasoning_delta`、`text_delta` 或 `arguments_delta` 更新。仅在输出项结束时、或仅在结束事件的输出列表中才到达的文本、推理与参数，会作为一个增量发出，因此拼接各增量即得到合并后的块所含内容。
+  * `item_done`，携带输出项的状态，不携带其内容。
+* 最后是一个结束更新：
+  * `response_done`，位于 `response.completed` 或 `response.incomplete` 对应的块上。
+  * `response_failed`（`response.failed`、`error` 或 `response.cancelled`）或 `stream_interrupted`（带有 `ResponsesStreamInterruptedError` 的 `reason`）：先上报错误（`LLM_CALL_ERROR` 回调与错误日志），再单独用一个块发出该更新，然后抛出错误；在该更新处停止读取的调用方不会收到异常。
+
+`Model.stream` 超时或调用方提前停止读取时，流结束时没有结束更新。`provider_event` 按流中的顺序携带解析器不读取的事件，例如 `response.metadata` 与托管工具事件；`content_part.*`、`reasoning_summary_part.*` 以及文本、推理与参数的 `.done` 事件不产生更新。
 
 ---
 

@@ -466,7 +466,9 @@ class TestLongTermMemoryIndexIntegration:
         """WriteManager.update_mem_by_id -> memory_index.get_by_id + delete + add"""
         import json
 
-        mock_kv_store = AsyncMock(spec=BaseKVStore)
+        from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
+
+        kv_store = InMemoryKVStore()
         mock_vector_store = Mock(spec=BaseVectorStore)
         mock_embedding = Mock(spec=BaseEmbedding)
         mock_embedding.embed_documents.return_value = [[0.1, 0.2, 0.3]]
@@ -480,8 +482,8 @@ class TestLongTermMemoryIndexIntegration:
             "timestamp": _TEST_DT.strftime("%Y-%m-%d %H-%M-%S"),
             "source_id": "src_1",
         }).encode()
-        # First calls return data (for get_by_id), later calls return None (for ID tracking during add)
-        mock_kv_store.get.side_effect = [kv_data, kv_data, None, None, None, None]
+        key = "UMD/user_ltm/scope_ltm/ltm_update_id_1"
+        await kv_store.set(key, kv_data)
 
         # SimpleMemoryIndex.delete_memories uses list_collection_names
         mock_vector_store.list_collection_names.return_value = [
@@ -489,7 +491,7 @@ class TestLongTermMemoryIndexIntegration:
         ]
 
         ltm = TestLongTermMemoryIndexIntegration._setup_ltm(
-            mock_kv_store, mock_vector_store, mock_embedding, mock_db_store,
+            kv_store, mock_vector_store, mock_embedding, mock_db_store,
         )
 
         await ltm.write_manager.update_mem_by_id(
@@ -499,8 +501,10 @@ class TestLongTermMemoryIndexIntegration:
             memory="Updated memory content",
         )
 
-        # Should delete old data and add new data
-        assert mock_kv_store.delete.call_count >= 1
+        # Validate the stored result rather than a fixed number of preflight reads.
+        stored = json.loads(await kv_store.get(key))
+        assert stored["mem"] == "Updated memory content"
+        assert stored["source_id"] == "src_1"
         assert mock_vector_store.delete_docs_by_ids.call_count >= 1
         assert mock_vector_store.add_docs.call_count >= 1
 

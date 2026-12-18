@@ -232,6 +232,41 @@ class TestCurrentRoundCompressor:
             assert len(memory_blocks) >= 1
 
     @pytest.mark.asyncio
+    async def test_compression_prompt_leaves_out_saved_reply_items(self):
+        """A stored Responses reply keeps its saved items in metadata; the compression prompt gets none of them."""
+        saved = {"responses_items": {"version": 1, "items": [{"type": "reasoning", "encrypted_content": "gAAAA"}]}}
+        mock_response = MagicMock()
+        mock_response.content = "Compressed."
+
+        with patch(
+            "openjiuwen.core.context_engine.processor.compressor.current_round_compressor.Model"
+        ) as mock_model_cls:
+            mock_model = MagicMock()
+            mock_model.invoke = AsyncMock(return_value=mock_response)
+            mock_model_cls.return_value = mock_model
+
+            config = CurrentRoundCompressorConfig(
+                messages_to_keep=1,
+                tokens_threshold=100,
+                min_selected_tokens_for_compression=1,
+            )
+            ctx = await create_context_with_compressor(config, token_counter=create_length_token_counter())
+            # Replies before the current query, in the compressed span and in the kept tail.
+            await ctx.add_messages([
+                UserMessage(content="Hello"),
+                AssistantMessage(content="Hi there.", metadata=saved),
+                UserMessage(content="Calculate 10 + 20"),
+                AssistantMessage(content="", tool_calls=[create_tool_call("tc-1", "_add_2025")], metadata=saved),
+                ToolMessage(content="The result is -6. " * 20, tool_call_id="tc-1"),
+                AssistantMessage(content="The answer is -6.", metadata=saved),
+            ])
+
+        prompt = mock_model.invoke.await_args.args[0][0].content
+        assert "gAAAA" not in prompt
+        for kept in ("content:Hi there.", '"name": "_add_2025"', "tool_call_id:tc-1", "content:The answer is -6."):
+            assert kept in prompt
+
+    @pytest.mark.asyncio
     async def test_compression_with_multi_assistant_and_tool_messages(self):
         """Compression should handle assistant and tool messages correctly."""
         mock_response = MagicMock()

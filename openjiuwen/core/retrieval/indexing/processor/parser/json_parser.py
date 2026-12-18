@@ -22,7 +22,7 @@ class JSONParser(Parser):
     async def _parse(self, file_path: str, *args, **kwargs) -> Optional[str]:
         """Parse JSON file"""
         try:
-            async with aiofiles.open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            async with aiofiles.open(file_path, "r", encoding="utf-8-sig", errors="ignore") as f:
                 raw_content = await f.read()
 
             def _format_json() -> str:

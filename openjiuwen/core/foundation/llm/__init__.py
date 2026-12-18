@@ -56,6 +56,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
 from openjiuwen.core.foundation.llm.schema.message_chunk import (
     AssistantMessageChunk,
 )
+from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent, ModelStreamEventKind
 
 from openjiuwen.core.foundation.llm.schema.reference_stream import (
     ReferenceStreamContract,
@@ -70,6 +71,7 @@ from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 # Built-in implementations
 from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import AnthropicModelClient
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.output_parsers.json_output_parser import JsonOutputParser
 from openjiuwen.core.foundation.llm.output_parsers.markdown_output_parser import MarkdownOutputParser
 
@@ -146,6 +148,8 @@ _MESSAGE_METADATA_CONSTANTS = [
 # Streaming message classes
 _MESSAGE_CHUNK_CLASSES = [
     "AssistantMessageChunk",
+    "ModelStreamEvent",
+    "ModelStreamEventKind",
 ]
 
 # Tool-related classes
@@ -157,6 +161,7 @@ _TOOL_CLASSES = [
 _PREBUILT_MODEL_CLIENTS = [
     "AnthropicModelClient",
     "OpenAIModelClient",
+    "ResponsesModelClient",
 ]
 
 # Built-in OutputParser implementations

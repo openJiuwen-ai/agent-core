@@ -202,12 +202,17 @@ async def test_temperature_and_disabled_thinking_each_retry_once(make_model, rou
 @pytest.mark.parametrize("route", _ROUTES)
 async def test_temperature_cache_is_scoped_to_the_model_value_and_thinking(make_model, route):
     temperatures = []
-    disabled = {"thinking": {"type": "disabled"}}
+    # Responses mode turns thinking off with reasoning.effort "none"; it no longer sends a Chat thinking switch.
+    if route.startswith("responses"):
+        disabled = {"reasoning": {"effort": "none"}}
+    else:
+        disabled = {"thinking": {"type": "disabled"}}
+    [(thinking_key, thinking_off)] = disabled.items()
 
     def respond(body):
         temperature = body.get("temperature")
         temperatures.append(temperature)
-        if body["model"] == "fixture-model" and body.get("thinking") == disabled["thinking"] and temperature == 0:
+        if body["model"] == "fixture-model" and body.get(thinking_key) == thinking_off and temperature == 0:
             return _gateway_error(route, "This model does not support custom sampling.",
                                   param="temperature", code="unsupported_parameter")
         return _completion(route, body["model"])

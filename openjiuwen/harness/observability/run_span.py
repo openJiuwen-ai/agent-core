@@ -96,6 +96,7 @@ def open_agent_run_span(
         from opentelemetry.trace import SpanKind
 
         from openjiuwen.extensions.observability.semconv import (
+            DEFAULT_EXECUTION_SUBJECT_ID,
             GEN_AI_CONVERSATION_ID,
             GEN_AI_OPERATION_NAME,
             OJ_AGENT_MODE,
@@ -134,7 +135,7 @@ def open_agent_run_span(
             OJ_TRAJECTORY_SCHEMA_VERSION: TRAJECTORY_SPAN_SCHEMA_VERSION,
             GEN_AI_OPERATION_NAME: "invoke_agent",
             OJ_TRAJECTORY_RECORD_KIND: "turn",
-            OJ_EXECUTION_SUBJECT_ID: subject.subject_id if subject is not None else "main",
+            OJ_EXECUTION_SUBJECT_ID: subject.subject_id if subject is not None else DEFAULT_EXECUTION_SUBJECT_ID,
             OJ_EXECUTION_SUBJECT_DISPLAY_NAME: (
                 subject.display_name if subject is not None else "Main Agent"
             ),

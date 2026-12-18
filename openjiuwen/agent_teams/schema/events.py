@@ -139,6 +139,8 @@ class TeamEvent:
     MEMBER_EXECUTION_CHANGED = "member_execution_changed"
     MEMBER_SHUTDOWN = "member_shutdown"
     MEMBER_CANCELED = "member_canceled"
+    MEMBER_PAUSED = "member_paused"
+    MEMBER_RESUMED = "member_resumed"
 
     # Collaboration events
     PLAN_APPROVAL = "plan_approval"
@@ -283,6 +285,16 @@ class MemberShutdownEvent(BaseEventMessage):
 
 class MemberCanceledEvent(BaseEventMessage):
     """Event published when a member is canceled"""
+
+
+class MemberPausedEvent(BaseEventMessage):
+    """Event published when a single member's execution is paused by user."""
+    reason: str = Field(default="user_paused", description="Pause reason")
+
+
+class MemberResumedEvent(BaseEventMessage):
+    """Event published when a paused member's execution is resumed."""
+    query: Optional[str] = Field(default=None, description="Optional resume prompt for cold resume")
 
 
 class PlanApprovalEvent(BaseEventMessage):
@@ -805,6 +817,8 @@ _EVENT_TYPE_MAP: Dict[str, Type[BaseEventMessage]] = {  # event_type -> model cl
     TeamEvent.MEMBER_EXECUTION_CHANGED: MemberExecutionChangedEvent,
     TeamEvent.MEMBER_SHUTDOWN: MemberShutdownEvent,
     TeamEvent.MEMBER_CANCELED: MemberCanceledEvent,
+    TeamEvent.MEMBER_PAUSED: MemberPausedEvent,
+    TeamEvent.MEMBER_RESUMED: MemberResumedEvent,
     TeamEvent.PLAN_APPROVAL: PlanApprovalEvent,
     TeamEvent.TOOL_APPROVAL_RESULT: ToolApprovalResultEvent,
     TeamEvent.CHECKPOINT_CREATED: CheckpointCreatedEvent,

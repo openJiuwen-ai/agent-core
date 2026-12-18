@@ -210,6 +210,44 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         else:
             await self._kv_store.delete(tkey)
 
+    async def _preflight_tracking(
+        self,
+        user_id: str,
+        scope_id: str,
+        mem_types: set[str],
+        status: StatusCode,
+    ) -> None:
+        """Reject corrupt tracking values before any record or vector mutation."""
+        await self._read_tracking_value(self._kv_ids_key(user_id, scope_id), status)
+        for mem_type in mem_types:
+            await self._read_tracking_value(self._kv_ids_key(user_id, scope_id, mem_type), status)
+
+    async def _preflight_delete(self, user_id: str, scope_id: str, ids: list[str]) -> None:
+        """Resolve every index touched by a batch before deleting its first item."""
+        mem_types: set[str] = set()
+        scan_types = False
+        for mid in ids:
+            stored = await self._kv_store.get(self._kv_mem_key(user_id, scope_id, mid))
+            if stored is None:
+                continue
+            raw = self._read_kv_value(stored)
+            try:
+                data = json.loads(raw) if raw else None
+            except json.JSONDecodeError:
+                data = None
+            mem_type = data.get("mem_type") if isinstance(data, dict) else None
+            if mem_type:
+                mem_types.add(mem_type)
+            else:
+                scan_types = True
+        if scan_types:
+            prefix = f"{self._KV_PREFIX}{self._KV_SEP}{user_id}{self._KV_SEP}{scope_id}{self._KV_SEP}"
+            for key in await self._kv_store.get_by_prefix(prefix):
+                parts = key.split(self._KV_SEP)
+                if len(parts) == 5 and parts[4] == self._IDS_SUFFIX:
+                    mem_types.add(parts[3])
+        await self._preflight_tracking(user_id, scope_id, mem_types, StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR)
+
     # ------------------------------------------------------------------ #
     #  Data conversion                                                    #
     # ------------------------------------------------------------------ #
@@ -236,8 +274,31 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                 except ValueError:
                     timestamp = datetime.now(timezone.utc).astimezone()
         elif isinstance(ts_raw, (int, float)):
-            timestamp = datetime.fromtimestamp(ts_raw, tz=timezone.utc)
+            # Unit-normalize before giving up: a value stored in milliseconds
+            # (abs >= 1e11) is losslessly recoverable by scaling to seconds.
+            # bool is an int subclass, so True/False also land here and resolve
+            # to the same stable epoch-adjacent sentinel they produced before.
+            seconds = ts_raw / 1000 if abs(ts_raw) >= 1e11 else ts_raw
+            try:
+                timestamp = datetime.fromtimestamp(seconds, tz=timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                # Corrupted or out-of-range numeric timestamps must not poison
+                # the whole read-back path for this user/scope. Fall back to a
+                # stable sentinel (epoch) instead of now(): list_memories sorts
+                # by timestamp, so a per-read now() would float the dirty record
+                # above every real memory AND return a different value on each
+                # read, breaking downstream dedup / incremental-sync logic.
+                # Keep the raw value in extra for forensics.
+                timestamp = datetime.fromtimestamp(0, tz=timezone.utc)
+                extra["timestamp_raw"] = ts_raw
+                memory_logger.warning(
+                    "Unreadable numeric timestamp in memory record; "
+                    "falling back to epoch sentinel.",
+                    event_type=LogEventType.MEMORY_RETRIEVE,
+                    metadata={"mem_id": mem_id, "timestamp_raw": str(ts_raw)},
+                )
         else:
+            # Missing/None/empty timestamps keep the pre-existing now() default.
             timestamp = datetime.now(timezone.utc).astimezone()
 
         return MemoryDoc(
@@ -338,6 +399,28 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
 
+        old_types_by_id: dict[str, str] = {}
+        for m in memories:
+            if m.id in old_types_by_id:
+                continue
+            stored = await self._kv_store.get(self._kv_mem_key(user_id, scope_id, m.id))
+            if stored is None:
+                continue
+            raw = self._read_kv_value(stored)
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            old_type = data.get("mem_type") if isinstance(data, dict) else None
+            if old_type and old_type != m.type:
+                old_types_by_id[m.id] = old_type
+
+        await self._preflight_tracking(
+            user_id, scope_id, {memory.type for memory in memories} | set(old_types_by_id.values()),
+            StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+        )
         by_type: dict[str, list[MemoryDoc]] = {}
         for m in memories:
             by_type.setdefault(m.type, []).append(m)
@@ -378,6 +461,12 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                     self._write_kv_value(json.dumps(kv_data)),
                 )
                 await self._add_id_to_tracking(user_id, scope_id, doc.id, mem_type)
+
+        for mem_id, old_type in old_types_by_id.items():
+            await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, old_type)
+            old_col = self._get_collection_name(user_id, scope_id, old_type)
+            if await self._vector_store.collection_exists(old_col):
+                await self._vector_store.delete_docs_by_ids(old_col, [mem_id])
 
     async def search(
         self,
@@ -447,6 +536,10 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
         ids = [m.id for m in memories]
+        await self._preflight_tracking(
+            user_id, scope_id, {memory.type for memory in memories}, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+        )
+        await self._preflight_delete(user_id, scope_id, ids)
         await self.delete_memories(user_id, scope_id, ids)
         await self.add_memories(user_id, scope_id, memories)
 
@@ -455,9 +548,14 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not ids:
             return
 
+        await self._preflight_delete(user_id, scope_id, ids)
         for mid in ids:
             kv_key = self._kv_mem_key(user_id, scope_id, mid)
-            raw = self._read_kv_value(await self._kv_store.get(kv_key))
+            stored = await self._kv_store.get(kv_key)
+            if stored is None:
+                await self._remove_id_from_global_tracking(user_id, scope_id, mid)
+                continue
+            raw = self._read_kv_value(stored)
 
             mem_type = None
             if raw:

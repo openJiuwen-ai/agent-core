@@ -26,6 +26,7 @@ legacy_module_anchors:
 | `agent-teams` | `openjiuwen/agent_teams`（历史模块声明） | [agent_swarm_overview](architecture/agent-teams/overview.md) | overview | Agent Swarm（Agent Team）特性文档 | alan_cheng | — |
 | <a id="module-persistent-agent"></a><a id="module-harness-persistent_agent"></a>`harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [persistent-agent-architecture](architecture/harness/persistent-agent/architecture.md) | architecture | Persistent Agent 详细架构设计 | henry hu | — |
 | `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [persistent-agent-overview](architecture/harness/persistent-agent/overview.md) | overview | Persistent Agent 设计概览 | henry hu | — |
+| <a id="module-agent-evolving"></a>`agent-evolving` | `openjiuwen/agent_evolving/agent_rl/online/backends/rl/ppo_engine.py`（files）<br>`openjiuwen/agent_evolving/agent_rl/online/backends/rl/trainer.py`（files）<br>`openjiuwen/agent_evolving/agent_rl/online/training_runner.py`（files）<br>`tests/unit_tests/agent_evolving/agent_rl/online/test_ppo_cancellation_lifecycle.py`（files） | [B_20261215_2050_ppo-cancellation-ownership](bugfix/agent-evolving/B_20261215_2050_ppo-cancellation-ownership.md) | B | PPO 取消与产物及样本归属一致性 | alan_cheng | 无独立 D：修正既有取消和固定样本批次的实现，保留 Run 枚举与序列化格式。 |
 | <a id="module-core-runner-callback"></a>`agent-foundation/runner-callback`（文档级关联） | `openjiuwen/core/runner/callback/framework.py`（files）<br>`openjiuwen/core/runner/callback/decorator.py`（files）<br>`tests/unit_tests/core/runner/callback/test_signature_cache_no_retention.py`（files）<br>`openjiuwen/core/runner/callback`（历史模块声明） | [B_20261203_0832_signature-cache-pins-rails](bugfix/agent_rl/B_20261203_0832_signature-cache-pins-rails.md) | B | 回调签名缓存以 bound method 为 key，钉住 rail 导致长跑 OOM | TronZhang | 无独立 D：迁移期定位到的宿主内存泄漏，与 verl 版本无关，随离线 RL 迁移一并修复。 |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams`（历史模块声明） | [B_01_team-root-adopts-foreign-session-root](bugfix/agent_teams/B_01_team-root-adopts-foreign-session-root.md) | B | Team 根 span 误认并发会话的 root，导致整条团队轨迹丢失 | alan_cheng | 待核实 |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams`（历史模块声明） | [B_02_native-harness-interrupt-checkpoint-before-output](bugfix/agent_teams/B_02_native-harness-interrupt-checkpoint-before-output.md) | B | NativeHarness 中断结果输出前未持久化恢复状态 | wangcan103 | 待核实 |
@@ -62,8 +63,10 @@ legacy_module_anchors:
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams/spawn/external_cli_spawn.py`（files）<br>`tests/unit_tests/agent_teams/external/test_external_cli_model_provider.py`（files）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261204_1057_external-leader-runs-incompatible-pool-model](bugfix/agent_teams/B_20261204_1057_external-leader-runs-incompatible-pool-model.md) | B | 三方 harness Leader 拿到协议不兼容的池模型，CLI 报模型不存在 | alan_cheng | 无独立 D：把成员侧既有的 CLI 协议过滤补到 Leader 的模型解析上，模型分配契约不变，无需独立设计。 |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams/agent/agent_configurator.py`（files）<br>`openjiuwen/agent_teams/agent/team_agent.py`（files）<br>`openjiuwen/agent_teams/reliability/pending_rail.py`（files）<br>`openjiuwen/agent_teams/extensions/events.py`（files）<br>`openjiuwen/agent_teams/extensions/models.py`（files）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261207_1449_reliability-deferred-build-defects](bugfix/agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams/tools/models.py`（files）<br>`tests/unit_tests/agent_teams/test_database.py`（files）<br>`tests/unit_tests/agent_teams/test_meeting_publication_ids.py`（files）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261211_1651_meeting-mysql-longtext](bugfix/agent_teams/B_20261211_1651_meeting-mysql-longtext.md) | B | Widen meeting text columns on MySQL and MariaDB | Chu Phan Hien | 无独立 D：Targeted storage fix covered by the existing agent teams schema spec. |
+| <a id="module-harness"></a><a id="module-symphony"></a>`agent-teams`<br>`harness`<br>`symphony` | `openjiuwen/agent_teams/_member_io.py`（files）<br>`openjiuwen/agent_teams/agent/agent_configurator.py`（files）<br>`openjiuwen/agent_teams/agent/team_agent.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/agent_teams/harness/team_harness.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/agent_teams/schema/blueprint.py`（files）<br>`openjiuwen/agent_teams/spawn/inprocess_spawn.py`（files）<br>`openjiuwen/agent_teams/tools/team.py`（files）<br>`openjiuwen/harness/rails/skills/skill_use_rail.py`（files）<br>`openjiuwen/harness/schema/deep_agent_spec.py`（files）<br>`openjiuwen/symphony/discovery/directory_toolkit.py`（files）<br>`openjiuwen/symphony/discovery/skillfs.py`（files）<br>`openjiuwen/symphony/inventory.py`（files）<br>`openjiuwen/symphony/tree_engine.py`（files）<br>`tests/unit_tests/agent_teams/extensions/test_inprocess_member_wiring.py`（files）<br>`tests/unit_tests/agent_teams/test_team.py`（files）<br>`tests/unit_tests/harness/test_skill_mount.py`（files）<br>`tests/unit_tests/symphony/test_runtime_config_integration.py`（files） | [B_20261216_1145_skill-retrieval-loop](bugfix/agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
+| <a id="module-context-engine"></a>`agent-foundation/context-engine` | `openjiuwen/core/context_engine/context/context_utils.py`（files）<br>`openjiuwen/core/context_engine/processor/offloader/message_offloader.py`（files）<br>`tests/unit_tests/core/context_engine/test_message_offloader.py`（files） | [B_20261215_2030_interrupted-round-offload](bugfix/context-engine/B_20261215_2030_interrupted-round-offload.md) | B | 中断历史缺少最终回复时的旧轮卸载 | alan_cheng | 无独立 D：修复 keep_last_round 既有约束，无新增公开契约。 |
 | <a id="module-core-session"></a><a id="module-core-context_engine"></a><a id="module-core-controller"></a><a id="module-core-runner-drunner-dmessage_queue"></a><a id="module-extensions-a2a"></a>`agent-foundation/session`（历史登记映射）<br>`agent-foundation/context-engine`（历史登记映射）<br>`agent-foundation/controller`（历史登记映射）<br>`agent-foundation/message-queue`（历史登记映射）<br>`a2a`（历史登记映射） | `openjiuwen/core/session/session_controller/scope.py`（files）<br>`openjiuwen/core/session/session_controller/chain_session.py`（files）<br>`openjiuwen/core/session/vcs/models.py`（files）<br>`openjiuwen/core/session/vcs/delta.py`（files）<br>`openjiuwen/core/session/vcs/adapter.py`（files）<br>`openjiuwen/core/context_engine/context_engine.py`（files）<br>`openjiuwen/core/controller/modules/intent_recognizer.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_serializer.py`（files）<br>`openjiuwen/core/runner/runner_config.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_queue_factory.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_queue_fake.py`（files）<br>`openjiuwen/extensions/message_queue/message_queue_pulsar.py`（files）<br>`openjiuwen/extensions/a2a/a2a_agent_executor.py`（files）<br>`openjiuwen/core/session`（历史模块声明）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/core/controller`（历史模块声明）<br>`openjiuwen/core/runner/drunner/dmessage_queue`（历史模块声明）<br>`openjiuwen/extensions/a2a`（历史模块声明） | [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
-| <a id="module-harness"></a>`agent-foundation/context-engine`（历史登记映射）<br>`harness`（历史登记映射）<br>`agent-teams`（历史登记映射） | `openjiuwen/core/context_engine/context/cancellation.py`（files）<br>`openjiuwen/core/context_engine/context/context.py`（files）<br>`openjiuwen/core/context_engine/context/processor_state_recorder.py`（files）<br>`openjiuwen/core/context_engine/context/context_state.py`（files）<br>`openjiuwen/core/context_engine/context_engine/__init__.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/extensions/observability/runtime.py`（files）<br>`tests/unit_tests/core/context_engine/test_cancellation_cause.py`（files）<br>`tests/unit_tests/core/context_engine/test_context_compression_state_stream.py`（files）<br>`tests/unit_tests/harness/test_deep_agent_abort_cancellation_cause.py`（files）<br>`tests/unit_tests/agent_teams/runtime/test_manager.py`（files）<br>`tests/unit_tests/agent_teams/harness/test_abort.py`（files）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/harness`（历史模块声明）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261104_2030_cancellation-cause-lifecycle](bugfix/core_runtime/B_20261104_2030_cancellation-cause-lifecycle.md) | B | 压缩取消一律误报 failed 及标记生命周期残留窗口缺陷 | CharlesWang2030 | 无独立 D：c4e52b7c 引入 cancellation cause 注册表属于常规缺陷修复，未归档独立设计；本次为对该提交检视发现的标记生命周期缺陷的后续修复，沿用注册表现有契约（TTL、非消费式 resolve、前缀继承）。 |
+| `agent-foundation/context-engine`（历史登记映射）<br>`harness`（历史登记映射）<br>`agent-teams`（历史登记映射） | `openjiuwen/core/context_engine/context/cancellation.py`（files）<br>`openjiuwen/core/context_engine/context/context.py`（files）<br>`openjiuwen/core/context_engine/context/processor_state_recorder.py`（files）<br>`openjiuwen/core/context_engine/context/context_state.py`（files）<br>`openjiuwen/core/context_engine/context_engine/__init__.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/extensions/observability/runtime.py`（files）<br>`tests/unit_tests/core/context_engine/test_cancellation_cause.py`（files）<br>`tests/unit_tests/core/context_engine/test_context_compression_state_stream.py`（files）<br>`tests/unit_tests/harness/test_deep_agent_abort_cancellation_cause.py`（files）<br>`tests/unit_tests/agent_teams/runtime/test_manager.py`（files）<br>`tests/unit_tests/agent_teams/harness/test_abort.py`（files）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/harness`（历史模块声明）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261104_2030_cancellation-cause-lifecycle](bugfix/core_runtime/B_20261104_2030_cancellation-cause-lifecycle.md) | B | 压缩取消一律误报 failed 及标记生命周期残留窗口缺陷 | CharlesWang2030 | 无独立 D：c4e52b7c 引入 cancellation cause 注册表属于常规缺陷修复，未归档独立设计；本次为对该提交检视发现的标记生命周期缺陷的后续修复，沿用注册表现有契约（TTL、非消费式 resolve、前缀继承）。 |
 | <a id="module-core-foundation-llm"></a>`agent-foundation/llm`（历史登记映射） | `openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/anthropic_model_client.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_openai_model_client.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_anthropic_model_client.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明） | [B_20261105_1628_llm-usage-model-name-response-first](bugfix/core_runtime/B_20261105_1628_llm-usage-model-name-response-first.md) | B | LLM usage.model_name 改为响应体 model 优先 | yidaaichixia | 无独立 D：语义纠错类修复；依据 GenAI 语义约定对 gen_ai.response.model 的定义（生成响应的模型名）与同文件 response_model 既有响应体优先取法，无独立方案取舍需要设计文档。 |
 | <a id="module-extensions-tracer_otel"></a><a id="module-core-session-tracer"></a>`observability/legacy-tracing`（文档级关联）<br>`agent-foundation/session`（历史登记映射） | `openjiuwen/extensions/tracer_otel/otel_rail.py`（files）<br>`openjiuwen/core/session/tracer/decorator.py`（files）<br>`tests/unit_tests/extensions/tracer_otel/test_otel_rail.py`（files）<br>`tests/unit_tests/core/session/tracer/test_decorator.py`（files）<br>`openjiuwen/extensions/tracer_otel`（历史模块声明）<br>`openjiuwen/core/session/tracer`（历史模块声明） | [B_20261108_2028_llm-span-model-display-name](bugfix/core_runtime/B_20261108_2028_llm-span-model-display-name.md) | B | llm span 的 gen_ai.request.model 与 span 名显示网关服务 ID 而非模型名缺陷 | yidaaichixia | 无独立 D：常规缺陷修复（遥测展示层纯增量可选字段），无方案取舍与公开契约变更，未归档独立设计。 |
 | `agent-foundation/llm`（历史登记映射） | `openjiuwen/core/foundation/llm/model_clients/_disabled_thinking.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/anthropic_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_anthropic_model_client.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明） | [B_20261110_2112_anthropic-disabled-thinking-fallback](bugfix/core_runtime/B_20261110_2112_anthropic-disabled-thinking-fallback.md) | B | Anthropic Messages 支持图谱关闭思考失败后的回退 | lin-xiaoyu | 无独立 D：补齐已有请求级关闭思考回退在 Anthropic 非流式调用中的接入。 |
@@ -82,6 +85,7 @@ legacy_module_anchors:
 | `agent-foundation/llm`（历史登记映射）<br>`single-agent`（文档级关联） | `openjiuwen/core/foundation/llm/model_clients/base_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_openai_affinity_gateway.py`（files）<br>`tests/unit_tests/core/single_agent/test_context_usage_events.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明） | [B_20261204_1124_affinity-stream-usage](bugfix/core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
 | <a id="module-core-foundation-store-kv"></a>待映射（原声明：`openjiuwen/core/foundation/store/kv`） | `openjiuwen/core/foundation/store/kv/db_based_kv_store.py`（files）<br>`tests/unit_tests/core/foundation/store/kv/test_db_based_kv_store.py`（files）<br>`openjiuwen/core/foundation/store/kv`（历史模块声明） | [B_20261211_1635_kv-exclusive-set-plain-json-payload](bugfix/core_runtime/B_20261211_1635_kv-exclusive-set-plain-json-payload.md) | B | exclusive_set 在键持有普通 JSON 值时崩溃或错误接管 | chenghui0417 | 无独立 D：对既有 exclusive_set 契约的防御性修复，与同仓 get() / ShelveStore 的既有口径对齐，无独立设计。 |
 | <a id="module-core-graph"></a>待映射（原声明：`openjiuwen/core/graph`） | `openjiuwen/core/graph/vertex.py`（files）<br>`tests/unit_tests/core/graph/test_vertex_retry.py`（files）<br>`docs/zh/2.开发指南/工作流/构建工作流.md`（files）<br>`openjiuwen/core/graph`（历史模块声明） | [B_20261215_1459_vertex-zero-timeout-contract](bugfix/core_runtime/B_20261215_1459_vertex-zero-timeout-contract.md) | B | 节点 timeout=0 被判为立即超时，与零值及负值表示不限制超时的契约不一致 | huangyuzhe | 无独立 D：实现向已文档化契约对齐的局部修复，不改变公开契约，无需独立设计。 |
+| 待映射（原声明：`openjiuwen/core/single_agent`）<br>`agent-foundation/llm`（历史登记映射） | `openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/__init__.py`（files）<br>`tests/unit_tests/agent/react_agent/test_react_agent_session_header.py`（files）<br>`openjiuwen/core/single_agent`（历史模块声明）<br>`openjiuwen/core/foundation/llm`（历史模块声明） | [B_20261216_1309_responses-session-header](bugfix/core_runtime/B_20261216_1309_responses-session-header.md) | B | Agent runs in Responses mode never sent the session id | AlbertYulius | 无独立 D：No design covers this fix. The bug was found while working on the Responses API (issue #2898), and this fix is separate from that work. |
 | <a id="module-harness-subagents"></a><a id="module-harness-tools-subagent"></a><a id="module-harness-tools-browser_move-decision"></a>`harness/subagents`（历史登记映射）<br>`harness/browser-automation`（历史登记映射） | `openjiuwen/harness/subagents/browser_agent.py`（files）<br>`openjiuwen/harness/tools/subagent/task_tool.py`（files）<br>`tests/unit_tests/harness/test_deep_agent_terminal_stream.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_fact_handoff.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_shared_state_delivery.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_local_intent_readers.py`（files）<br>`openjiuwen/harness/subagents`（历史模块声明）<br>`openjiuwen/harness/tools/subagent`（历史模块声明）<br>`openjiuwen/harness/tools/browser_move/decision`（历史模块声明） | [B_20261102_1733_browser-pr-contract-review](bugfix/harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
 | `harness`（历史登记映射） | `openjiuwen/core/sys_operation/sys_operation.py`（files）<br>`openjiuwen/harness/tools/shell/_output_directory.py`（files）<br>`openjiuwen/harness/tools/shell/bash/_output.py`（files）<br>`openjiuwen/harness/tools/shell/bash/_tool.py`（files）<br>`openjiuwen/harness/tools/shell/powershell/_output.py`（files）<br>`openjiuwen/harness/tools/shell/powershell/_tool.py`（files）<br>`tests/unit_tests/harness/tools/test_shell_output_sandbox.py`（files）<br>`tests/unit_tests/harness/tools/test_bash/test_output.py`（files）<br>`tests/unit_tests/harness/tools/test_powershell/test_output.py`（files）<br>`tests/unit_tests/core/sys_operation/test_sys_operation.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261111_2006_sandbox-shell-output](bugfix/harness/B_20261111_2006_sandbox-shell-output.md) | B | 本地沙箱内回读 Shell 超长输出 | 羿寒 王 | 无独立 D：按已确认的沙箱内存储方案修复现有工具结果回读契约。 |
 | `harness`（历史登记映射） | `openjiuwen/harness/rails/memory/jiuwen_memory_rail.py`（files）<br>`tests/unit_tests/harness/rails/test_jiuwen_memory_rail.py`（files）<br>`tests/unit_tests/harness/rails/test_jiuwen_memory_interrupts.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261114_1107_interactive-memory-turn](bugfix/harness/B_20261114_1107_interactive-memory-turn.md) | B | 交互式中断恢复后记忆丢失修复 | robin1217 | 无独立 D：本次按对话中确认的 D3 收敛方案修复，未建立独立 D 文档；外部 F08 的 D3 是决策编号，不是设计资产标识。 |
@@ -99,15 +103,19 @@ legacy_module_anchors:
 | `harness`（历史登记映射） | `openjiuwen/harness/extension_binder.py`（files）<br>`tests/unit_tests/harness/test_extension_binder_cancellation.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261211_1126_extension-hot-load-cancel-rollback](bugfix/harness/B_20261211_1126_extension-hot-load-cancel-rollback.md) | B | 插件热加载取消后回滚已绑定资源 | liangfuqi | 无独立 D：对现有 S_13 绑定/撤销契约内失败语义的小范围修复，未建立独立 D 文档。 |
 | `harness`（历史登记映射） | `openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/harness/manifest/meta_elements.py`（files）<br>`openjiuwen/harness/subagent_compose.py`（files）<br>`openjiuwen/harness/schema/config.py`（files）<br>`openjiuwen/harness/schema/deep_agent_spec.py`（files）<br>`openjiuwen/harness/rails/sys_operation_rail.py`（files）<br>`tests/unit_tests/harness/test_subagent_compose.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261214_1722_subagent-hot-reload](bugfix/harness/B_20261214_1722_subagent-hot-reload.md) | B | 子智能体热重载残留旧配置、能力绑定和待登记项 | 聪 | [D-20261204-1106-subagent-catalog-extension](designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
 | `harness`（历史登记映射） | `openjiuwen/harness/tools/filesystem.py`（files）<br>`tests/unit_tests/harness/tools/test_rg_binary.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261215_0954_powershell-grep-rg](bugfix/harness/B_20261215_0954_powershell-grep-rg.md) | B | Windows PowerShell 下 GrepTool 调用 ripgrep 失败 | yangzequ | 无独立 D：明确的 Windows PowerShell 兼容性修复，属于现有 GrepTool 工具契约内的失败语义修正，未建立独立 D 文档。 |
+| `harness`（历史登记映射） | `openjiuwen/harness/resources/builtin_rules.yaml`（files）<br>`tests/unit_tests/harness/security/test_builtin_rules.py`（files）<br>`openjiuwen/harness/security`（历史模块声明） | [B_20261216_1530_registry-regex-backtracking](bugfix/harness/B_20261216_1530_registry-regex-backtracking.md) | B | shell_registry_delete 正则嵌套量词导致指数回溯，阻塞权限判定 | liangfuqi | 无独立 D：只修正内置命令行规则的写法，不改权限三态、规则集合、严重度或判定优先级，无独立设计。 |
 | <a id="module-observability"></a>`observability` | `openjiuwen/extensions/observability/otlp_codec.py`（files）<br>`tests/unit_tests/extensions/observability/test_import_boundary.py`（files） | [B_20261212_1248_optional-otlp-exporter](bugfix/observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
 | <a id="module-extensions"></a>`agent-foundation/sandbox`（文档级关联） | `openjiuwen/extensions/sys_operation/sandbox/providers/aio.py`（files）<br>`tests/unit_tests/core/sys_operation/sandbox/test_aio_provider_contract.py`（files）<br>`openjiuwen/extensions`（历史模块声明） | [B_20261126_2140_aio-provider-contract](bugfix/openjiuwen/B_20261126_2140_aio-provider-contract.md) | B | AIO sandbox provider 忽略 overwrite 与 cwd 契约并用 chunk_size 截断读取 | linghb | 无独立 D：对 AIO provider 与兄弟 provider 契约对齐的修复,不改变公共接口,无需独立设计。 |
 | `agent-foundation/sandbox`（文档级关联） | `openjiuwen/extensions/sys_operation/sandbox/providers/jiuwenbox.py`（files）<br>`tests/unit_tests/extensions/sys_operation/sandbox/test_jiuwenbox_kill_process_group.py`（files）<br>`openjiuwen/extensions`（历史模块声明） | [B_20261126_2165_jiuwenbox-windows-killpg](bugfix/openjiuwen/B_20261126_2165_jiuwenbox-windows-killpg.md) | B | jiuwenbox 本地超时清理在 Windows 上因 AttributeError 失效留下孤儿进程 | linghb | 无独立 D：单点异常类型修正,不改变任何契约,无需独立设计。 |
 | <a id="module-core-foundation-llm-model_clients"></a><a id="module-harness-moa"></a>`agent-foundation/llm`（历史登记映射）<br>`single-agent`（文档级关联）<br>`harness`（历史登记映射） | `openjiuwen/core/foundation/llm/model_clients/anthropic_model_client.py`（files）<br>`openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`openjiuwen/harness/moa/proposal.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_anthropic_model_client.py`（files）<br>`tests/unit_tests/agent/react_agent/test_react_agent_provider_error.py`（files）<br>`tests/unit_tests/agent/react_agent/test_react_agent_streaming.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_reasoning_resolver.py`（files）<br>`tests/unit_tests/harness/moa/test_moa_proposal.py`（files）<br>`core/foundation/llm/model_clients`（历史模块声明）<br>`core/single_agent`（历史模块声明）<br>`harness/moa`（历史模块声明） | [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
 | `agent-foundation/runner-callback`（文档级关联） | `openjiuwen/core/runner/callback/framework.py`（files）<br>`tests/unit_tests/core/runner/callback/test_framework_triggers.py`（files）<br>`core/runner/callback`（历史模块声明） | [B_20261127_2030_trigger-parallel-session-injection](bugfix/openjiuwen/core/B_20261127_2030_trigger-parallel-session-injection.md) | B | trigger_parallel 回调会话注入串用修复 | zhangzj | 无独立 D：对既有 AsyncCallbackFramework 契约的小范围实现缺陷修复，未形成独立设计文档。 |
 | `harness`（历史登记映射） | `openjiuwen/harness/rails/progressive_tool_rail.py`（files）<br>`tests/unit_tests/harness/test_progressive_tool_rail.py`（files）<br>`openjiuwen/harness/rails`（历史模块声明） | [B_20261201_1604_progressive-tool-rejection-state](bugfix/openjiuwen/harness/rails/B_20261201_1604_progressive-tool-rejection-state.md) | B | 渐进式工具拒绝结果显式报告失败 | ToNy_St4rk | 无独立 D：依据 jiuwenswarm Issue 7320 修复既有拒绝结果契约，无独立设计。 |
+| `observability`（历史登记映射）<br>`harness`<br>`agent-teams`（历史登记映射） | `openjiuwen/extensions/observability/span_context.py`（files）<br>`openjiuwen/extensions/observability/trajectory_events.py`（files）<br>`openjiuwen/extensions/observability/runtime.py`（files）<br>`openjiuwen/harness/observability/run_span.py`（files）<br>`openjiuwen/harness_providers/trajectory.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/core/controller/modules/task_scheduler.py`（files）<br>`tests/unit_tests/core/controller/test_task_scheduler_race.py`（files）<br>`extensions/observability`（历史模块声明）<br>`agent_teams`（历史模块声明） | [B_20261214_2030_trajectory_window_reclamation](bugfix/openjiuwen/observability/B_20261214_2030_trajectory_window_reclamation.md) | B | #2691 轨迹窗口驻留与续聊恢复 | zhanglongmin | 无独立 D：本文记录 Core 轨迹窗口回收、续聊协议、OTel 导出过滤和待验证项。 |
 | <a id="module-symphony-shared-fingerprint"></a>`symphony`（文档级关联） | `openjiuwen/symphony/shared/fingerprint/scanner.py`（files）<br>`tests/unit_tests/symphony/test_scanner.py`（files）<br>`openjiuwen/symphony/shared/fingerprint`（历史模块声明） | [B_20261109_1721_symphony-hidden-skill-scan](bugfix/openjiuwen/symphony/B_20261109_1721_symphony-hidden-skill-scan.md) | B | Symphony 忽略技能归档和隐藏资产 | lin-xiaoyu | 无独立 D：技能文件夹扫描的局部修复。 |
-| <a id="module-symphony"></a>`symphony`（文档级关联） | `openjiuwen/symphony/inventory.py`（files）<br>`openjiuwen/symphony/observation/service.py`（files）<br>`tests/unit_tests/symphony/test_runtime_config_integration.py`（files）<br>`openjiuwen/symphony`（历史模块声明） | [B_20261202_1123_symphony-first-graph-binding](bugfix/openjiuwen/symphony/B_20261202_1123_symphony-first-graph-binding.md) | B | 首次技能图谱构建前的目录绑定 | lin-xiaoyu | 无独立 D：修复首次绑定前读取图谱快照的文件副作用，并兼容旧版本留下的目录。 |
+| `symphony`（文档级关联） | `openjiuwen/symphony/inventory.py`（files）<br>`openjiuwen/symphony/observation/service.py`（files）<br>`tests/unit_tests/symphony/test_runtime_config_integration.py`（files）<br>`openjiuwen/symphony`（历史模块声明） | [B_20261202_1123_symphony-first-graph-binding](bugfix/openjiuwen/symphony/B_20261202_1123_symphony-first-graph-binding.md) | B | 首次技能图谱构建前的目录绑定 | lin-xiaoyu | 无独立 D：修复首次绑定前读取图谱快照的文件副作用，并兼容旧版本留下的目录。 |
+| <a id="module-session"></a>`agent-foundation/session` | `openjiuwen/core/session/checkpointer/persistence.py`（files）<br>`openjiuwen/core/session/checkpointer/step_storage.py`（files）<br>`tests/unit_tests/harness/goal/test_goal_manager.py`（files）<br>`tests/unit_tests/core/session/checkpointer/test_persistence_step_checkpoint.py`（files）<br>`openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py`（files） | [B_20261215_2040_active-step-state-commit](bugfix/session/B_20261215_2040_active-step-state-commit.md) | B | 活跃步骤期间目标用量的持久化 | alan_cheng | 无独立 D：恢复 Session.commit 的既有状态持久化承诺，复用现有 step 格式，无新增公开 API。 |
 | <a id="module-tooling"></a>`agent-foundation/tooling` | `openjiuwen/core/common/utils/schema_utils.py`（files）<br>`tests/unit_tests/core/common/utils/test_schema_utils.py`（files）<br>`tests/unit_tests/core/component/test_tool_comp.py`（files） | [B_20261212_1414_preserve-empty-tool-inputs](bugfix/tooling/B_20261212_1414_preserve-empty-tool-inputs.md) | B | 工具参数过滤None时丢失显式空容器 | yangchunwanwusheng | 无独立 D：依照现有参数校验契约修复显式空容器丢失，保留过滤None后的折叠语义。 |
+| `agent-foundation/tooling` | `openjiuwen/core/foundation/tool/service_api/restful_api.py`（files）<br>`tests/unit_tests/core/foundation/tool/test_restfulapi.py`（files） | [B_20261216_1914_rest-pydantic-parameters](bugfix/tooling/B_20261216_1914_rest-pydantic-parameters.md) | B | RestfulApiCard忽略Pydantic模型中的参数位置 | yangchunwanwusheng | 无独立 D：恢复RestfulApiCard已有的模型类输入支持，保留原有路径校验和请求参数校验。 |
 | <a id="module-core-events"></a><a id="module-jiuwenswarm-server-runtime"></a><a id="module-jiuwenswarm-agents-swarm"></a>待映射（原声明：`core/events`）<br>待映射（原声明：`core/extension`）<br>`harness`<br>待映射（原声明：`jiuwenswarm/server/runtime`）<br>待映射（原声明：`jiuwenswarm/agents/swarm`） | `core/events`（历史模块声明）<br>`core/extension`（历史模块声明）<br>`jiuwenswarm/server/runtime`（历史模块声明）<br>`jiuwenswarm/agents/swarm`（历史模块声明） | [D-20261204-1106-subagent-catalog-extension](designs/active/D-20261204-1106-subagent-catalog-extension/design.md) | D | 扩展包增删 SubAgent 的事件扩展方案 | 聪 | — |
 | `agent-teams/swarmflow`（历史登记映射） | `agent_teams/workflow`（历史模块声明） | [SDD-0014](designs/active/D_20260817_swarmflow-session-fork/design.md) | D | SwarmFlow 有状态会话 fork（agent_session 上下文继承） | @sodawlh | — |
 | `agent-teams`（历史登记映射）<br>`harness`（文档级关联）<br>`external-harness`（文档级关联） | `agent_teams`（历史模块声明）<br>`harness_providers`（历史模块声明） | [D-20261110-1839-leader-external-harness](designs/active/D_20261110_1839_leader-external-harness/design.md) | D | Leader 三方 Harness 插拔设计方案 | alan_cheng | — |
@@ -129,6 +137,54 @@ legacy_module_anchors:
 | `agent-teams`（历史登记映射） | `agent_teams`（历史模块声明） | [SDD-0016](designs/archive/D_20260821_third-party-agent-reliability/design.md) | D | 三方 Agent 可靠性设计 | @zhanglongmin | — |
 | `agent-teams/swarmflow`（历史登记映射）<br>`agent-teams`（历史登记映射） | `agent_teams/workflow`（历史模块声明）<br>`agent_teams`（历史模块声明） | [SDD-0018](designs/archive/D_20260905_swarmflow-team-runtime-binding/design.md) | D | Swarmflow 启停与 Team 生命周期联动（小飞机控灯 / 恢复裁决 / 冷启动续跑） | @chenchunzhou | — |
 | `agent-teams/swarmflow`（历史登记映射） | `agent_teams/workflow`（历史模块声明） | [SDD-0027](designs/archive/D_20260916_swarmflow-per-run-journal-wal-split/design.md) | D | Swarmflow Journal/WAL 按 run 拆分与 WAL 日志化治理 | @xiajing | — |
+| `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [D-20261106-1641-persistent-agent-execution-and-context](designs/archive/D_20261106_1641_persistent-agent-execution-context/design.md) | D | Persistent Agent 上下文、窗口与会话历史 | henry hu | — |
+| `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [D-20261106-1713-persistent-agent-construction-and-isolation](designs/archive/D_20261106_1713_persistent-agent-construction-and-isolation/design.md) | D | Persistent Agent 构造、协议与调用隔离 | henry hu | — |
+| `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [D-20261106-1713-persistent-agent-execution-and-confirmation](designs/archive/D_20261106_1713_persistent-agent-execution-and-confirmation/design.md) | D | Persistent Agent 执行入口与原生确认恢复 | henry hu | — |
+| `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [D-20261106-1713-persistent-agent-execution-log-and-continuation](designs/archive/D_20261106_1713_persistent-agent-execution-log-and-resume/design.md) | D | Persistent Agent 执行日志与续做 | henry hu | — |
+| `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [D-20261106-1713-persistent-agent-group-participation](designs/archive/D_20261106_1713_persistent-agent-group-participation/design.md) | D | Persistent Agent 群消息参与判断 | henry hu | — |
+| `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [D-20261106-1713-persistent-agent-group-history-and-sharing](designs/archive/D_20261106_1713_persistent-agent-group-search-and-share/design.md) | D | Persistent Agent 群历史检索与分享确认 | henry hu | — |
+| `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [D-20261106-1713-persistent-agent-output-and-file-handoff](designs/archive/D_20261106_1713_persistent-agent-result-handoff/design.md) | D | Persistent Agent 结果与文件交接 | henry hu | — |
+| `harness/persistent-agent` | `openjiuwen/harness/persistent_agent`（历史模块声明） | [D-20261106-1713-persistent-agent-workspace-and-tool-effects](designs/archive/D_20261106_1713_persistent-agent-workspace-and-tool-effects/design.md) | D | Persistent Agent 工作空间访问与工具副作用 | henry hu | — |
+| <a id="module-browser-automation"></a>`harness/browser-automation` | —（未声明） | [D-20261109-1247-execution-and-recovery](designs/archive/D_20261109_1247_browser-execution-and-recovery/design.md) | D | 浏览器执行与恢复 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-1431-external-harness-members](designs/archive/D_20261109_1431_external-harness-members/design.md) | D | Team 外部 Harness 成员接入 | henry hu | — |
+| <a id="module-external-harness"></a>`harness`<br>`external-harness` | `harness`（历史模块声明） | [D-20261109-1431-protocol-and-providers](designs/archive/D_20261109_1431_harness-protocol-and-providers/design.md) | D | Harness 协议与 Provider 扩展 | henry hu | — |
+| `agent-teams`<br>`harness` | `agent-teams`（历史模块声明） | [D-20261109-1431-native-harness-runtime](designs/archive/D_20261109_1431_native-harness-runtime/design.md) | D | NativeHarness 执行与恢复 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-1458-hitt-human-members](designs/archive/D_20261109_1458_hitt-human-members/design.md) | D | HITT 人类成员与交互 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-1544-subtask-resume](designs/archive/D_20261109_1544_subtask-resume/design.md) | D | 调度成员子任务与父任务恢复 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-1609-member-fork](designs/archive/D_20261109_1609_member-fork/design.md) | D | Team 成员 Fork 与上下文继承 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-1717-autonomous-task-board](designs/archive/D_20261109_1717_autonomous-task-board/design.md) | D | 自主模式任务板与唤醒 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-1735-org-task-summary](designs/archive/D_20261109_1735_org-task-summary/design.md) | D | 跨团队任务协作与汇总 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-2238-idle-completion](designs/archive/D_20261109_2238_idle-completion/design.md) | D | Team 空闲、完成与自动暂停 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-2248-runtime-lifecycle](designs/archive/D_20261109_2248_runtime-lifecycle/design.md) | D | Team 运行会话与生命周期 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-2306-member-stream](designs/archive/D_20261109_2306_member-stream/design.md) | D | Team 成员流与诊断日志 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-2328-message-delivery](designs/archive/D_20261109_2328_message-delivery/design.md) | D | Team 消息投递契约 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261109-2345-member-startup](designs/archive/D_20261109_2345_member-startup/design.md) | D | Team 成员登记与启动 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261110-0005-member-context](designs/archive/D_20261110_0005_member-context/design.md) | D | Team 成员身份与上下文投递 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261110-0034-inbound-rendering](designs/archive/D_20261110_0034_inbound-rendering/design.md) | D | Team 入站消息渲染与时间语义 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261110-0110-input-batching](designs/archive/D_20261110_0110_input-batching/design.md) | D | Team 输入批次与消费配额 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261110-0131-member-reliability](designs/archive/D_20261110_0131_member-reliability/design.md) | D | Team 成员行为异常检测与处置 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261110-0327-bridge-relay](designs/archive/D_20261110_0327_bridge-relay/design.md) | D | Team Bridge 成员与远端文本中继 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261110-0327-external-direct-access](designs/archive/D_20261110_0327_external-direct-access/design.md) | D | Team 外部直连接入 | henry hu | — |
+| `agent-teams`<br>`agent-evolving`<br>`harness` | —（未声明） | [D-20261110-0548-review-feedback-evolution](designs/archive/D_20261110_0548_review-feedback-evolution/design.md) | D | Team 审核反馈与 Skill 演进 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261110-0548-skill-visibility](designs/archive/D_20261110_0548_skill-visibility/design.md) | D | Team Skill 单库与可见性 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261110-2146-tiny-agent](designs/archive/D_20261110_2146_tiny-agent/design.md) | D | Team Tiny Agent 执行与生命周期 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261111-1704-member-execution-boundaries](designs/archive/D_20261111_1704_member-execution-boundaries/design.md) | D | Team 成员权限与执行隔离 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261111-1704-plan-and-approval](designs/archive/D_20261111_1704_plan-and-approval/design.md) | D | Team 计划与成员审批 | henry hu | — |
+| <a id="module-swarmflow"></a>`agent-teams/swarmflow` | —（未声明） | [D-20261111-1704-progress-events](designs/archive/D_20261111_1704_progress-events/design.md) | D | SwarmFlow 验证与 Fork 进度事件 | henry hu | — |
+| <a id="module-ttse"></a>`harness`<br>`agent-evolving/ttse` | —（未声明） | [D-20261111-1704-ttse-plugin-lifecycle](designs/archive/D_20261111_1704_ttse-plugin-lifecycle/design.md) | D | TTSE 文件 Rail 装配与关闭 | henry hu | — |
+| <a id="module-llm"></a>`agent-foundation/llm`<br>`agent-teams`<br>`observability`<br>`harness` | —（未声明） | [D-20261111-1708-routed-model-identity](designs/archive/D_20261111_1708_routed-model-identity/design.md) | D | 模型组实际路由模型标识 | henry hu | — |
+| `agent-teams` | —（未声明） | [D-20261111-1712-tool-assembly-and-policy](designs/archive/D_20261111_1712_tool-assembly-and-policy/design.md) | D | Team 工具装配与准则披露 | henry hu | — |
+| `agent-teams` | `openjiuwen/agent_teams/agent/agent_configurator.py`（files）<br>`openjiuwen/agent_teams/team_workspace/rails.py`（files）<br>`openjiuwen/agent_teams/team_context.py`（files）<br>`openjiuwen/agent_teams/spawn/external_cli_spawn.py`（files）<br>`openjiuwen/harness/schema/build_context.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/agent_teams/worktree/lifecycle.py`（files）<br>`openjiuwen/agent_teams/rails/team_permission_rail.py`（files）<br>`openjiuwen/agent_teams/security/narrowing.py`（files）<br>`openjiuwen/agent_teams/tools/tool_member.py`（files）<br>`openjiuwen/agent_teams/tools/team.py`（files）<br>`openjiuwen/agent_teams/agent/coordination/handlers/message.py`（files） | [D-20261113-0907-member-paths-and-deliverables](designs/archive/D_20261113_0907_member-paths-and-deliverables/design.md) | D | Team 成员执行环境与交付 | henry hu | — |
+| `harness` | `openjiuwen/harness/tools/web`（files）<br>`openjiuwen/harness/deep_agent.py`（files） | [D-20261113-0907-web-search-dispatch](designs/archive/D_20261113_0907_web-search-dispatch/design.md) | D | Harness Web 检索配置与派发 | henry hu | — |
+| `harness` | `openjiuwen/harness/schema/deep_agent_spec.py`（files）<br>`openjiuwen/harness/factory.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/harness/cli/agent/factory.py`（files）<br>`openjiuwen/harness/rails/memory/jiuwen_memory_rail.py`（files） | [D-20261113-0933-agent-assembly](designs/archive/D_20261113_0933_agent-assembly/design.md) | D | Harness 声明式装配与可选 Rail | henry hu | — |
+| `harness/browser-automation` | `openjiuwen/harness/tools/browser_move/playwright_runtime/model_usage.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/status_logging.py`（files） | [D-20261113-0933-model-usage](designs/archive/D_20261113_0933_browser-model-usage/design.md) | D | 浏览器模型用量计量 | henry hu | — |
+| `harness` | `openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`openjiuwen/harness/task_loop/task_loop_event_handler.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/harness/tools/subagent/task_tool.py`（files） | [D-20261113-0933-deep-agent-completion](designs/archive/D_20261113_0933_deep-agent-completion/design.md) | D | DeepAgent 执行收尾与结果交付 | henry hu | — |
+| <a id="module-subagents"></a>`harness/subagents` | `openjiuwen/harness/tools/subagent/task_tool.py`（files）<br>`openjiuwen/harness/subagents/cua_agent.py`（files）<br>`openjiuwen/harness/tools/cua/desktop_tools.py`（files）<br>`openjiuwen/harness/tools/cua/rails.py`（files）<br>`openjiuwen/harness/security/permission_engine/core.py`（files） | [D-20261113-0933-desktop-delegation](designs/archive/D_20261113_0933_desktop-delegation/design.md) | D | Harness 桌面委派与续跑 | henry hu | — |
+| `agent-teams` | `openjiuwen/agent_teams/monitor/team_monitor.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/agent_teams/monitor/models.py`（files）<br>`openjiuwen/agent_teams/message_template.py`（files） | [D-20261113-0933-monitor-message-view](designs/archive/D_20261113_0933_monitor-message-view/design.md) | D | Team Monitor 消息可见性与查询投影 | henry hu | — |
+| `agent-teams/swarmflow` | `openjiuwen/agent_teams/workflow/tool_swarmflow.py`（files）<br>`openjiuwen/agent_teams/workflow/runner.py`（files）<br>`openjiuwen/agent_teams/workflow/backends/team_worker_backend.py`（files）<br>`openjiuwen/agent_teams/workflow/backends/expert_specs.py`（files）<br>`openjiuwen/agent_teams/workflow/backends/avatar_session_backend.py`（files）<br>`openjiuwen/agent_teams/workflow/engine/journal.py`（files）<br>`openjiuwen/agent_teams/harness/team_harness.py`（files）<br>`openjiuwen/agent_teams/harness/async_tools.py`（files）<br>`openjiuwen/agent_teams/workflow/worktree.py`（files）<br>`openjiuwen/agent_teams/workspace_layout.py`（files）<br>`openjiuwen/core/session/agent_team.py`（files）<br>`openjiuwen/agent_teams/workflow/engine/primitives.py`（files）<br>`openjiuwen/agent_teams/workflow/engine/progress.py`（files）<br>`openjiuwen/agent_teams/schema/events.py`（files） | [D-20261113-0933-orchestration-and-worker](designs/archive/D_20261113_0933_orchestration-and-worker/design.md) | D | SwarmFlow 编排与单次 Worker 执行 | henry hu | — |
+| `agent-teams` | `openjiuwen/agent_teams/tools/task_manager.py`（files）<br>`openjiuwen/agent_teams/tools/database/task_dao.py`（files）<br>`openjiuwen/agent_teams/tools/tool_task.py`（files）<br>`openjiuwen/agent_teams/team_context.py`（files）<br>`openjiuwen/agent_teams/agent/scheduling/scheduler.py`（files） | [D-20261113-0933-task-revision](designs/archive/D_20261113_0933_task-revision/design.md) | D | Team 任务修订与过期复核 | henry hu | — |
+| `harness` | `openjiuwen/harness/tools/tool_discovery/bm25.py`（files）<br>`openjiuwen/harness/rails/progressive_tool_rail.py`（files）<br>`openjiuwen/core/foundation/tool/base.py`（files）<br>`openjiuwen/core/single_agent/ability_manager.py`（files）<br>`openjiuwen/harness/tools/tool_discovery/tool_call.py`（files）<br>`openjiuwen/harness/cli/rails/tool_tracker.py`（files） | [D-20261113-0933-tool-discovery-and-results](designs/archive/D_20261113_0933_tool-discovery-and-results/design.md) | D | Harness 工具发现与模型侧结果 | henry hu | — |
+| `agent-evolving/ttse` | `openjiuwen/agent_evolving/ttse/stores.py`（files）<br>`openjiuwen/agent_evolving/ttse/config.py`（files）<br>`openjiuwen/agent_evolving/ttse/render.py`（files）<br>`openjiuwen/agent_evolving/ttse/consult.py`（files）<br>`openjiuwen/harness/rails/evolution/ttse_rail.py`（files） | [D-20261113-0933-experience-bank](designs/archive/D_20261113_0933_ttse-experience-bank/design.md) | D | TTSE 经验库写入与按需检索 | henry hu | — |
 | `agent-teams`（历史登记映射） | `agent_teams`（历史模块声明） | [D-20261125-1052-team-reliability-harness-events](designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) | D | Team 可靠性检测器与成员 Harness 创建扩展事件 | zhanglongmin | — |
 | <a id="module-agent_teams-extensions"></a>`agent-teams`（历史登记映射） | `agent_teams/extensions`（历史模块声明） | [D-20261125-1951-team-extension-mechanism](designs/archive/D_20261125_1951_team-extension-mechanism/design.md) | D | Team 扩展机制设计（事件 + Ops + 成员接入） | zhanglongmin | — |
 | <a id="module-unclassified"></a>`agent-teams`（文档级关联） | —（未声明） | [swarmchat_design](designs/archive/SSD-0012-swarmchat-design/swarmchat_design.md) | D | 群聊设计 | 待确认 | — |
@@ -184,6 +240,9 @@ legacy_module_anchors:
 | <a id="module-jiuwenswarm-agents-harness"></a><a id="module-jiuwenswarm-server-runtime-agent_adapter"></a><a id="module-jiuwenswarm-extensions_v2-management"></a>待映射（原声明：`openjiuwen/core/events`）<br>`harness`（历史登记映射）<br>待映射（原声明：`jiuwenswarm/agents/harness`）<br>待映射（原声明：`jiuwenswarm/server/runtime/agent_adapter`）<br>待映射（原声明：`jiuwenswarm/extensions_v2/management`） | `openjiuwen/core/events/builtins/event_types/subagent_events.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/harness/rails/sys_operation_rail.py`（files）<br>`openjiuwen/harness/subagent_compose.py`（files）<br>`openjiuwen/harness/schema/deep_agent_spec.py`（files）<br>`openjiuwen/harness/schema/config.py`（files）<br>`openjiuwen/harness/extension_binder.py`（files）<br>`openjiuwen/harness/resources/extension_resolver.py`（files）<br>`openjiuwen/harness/resources/extension_loader.py`（files）<br>`openjiuwen/harness/manifest/meta_elements.py`（files）<br>`openjiuwen/harness/manifest/builtin_elements.py`（files）<br>`openjiuwen/harness/rails/skills/package_skill_rail.py`（files）<br>`tests/unit_tests/harness/test_subagent_compose.py`（files）<br>`openjiuwen/core/events`（历史模块声明）<br>`openjiuwen/harness`（历史模块声明）<br>`jiuwenswarm/agents/harness`（历史模块声明）<br>`jiuwenswarm/server/runtime/agent_adapter`（历史模块声明）<br>`jiuwenswarm/extensions_v2/management`（历史模块声明） | [F_20261209_1010_subagent-compose-extension](features/F_20261209_1010_subagent-compose-extension.md) | F | 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 | 聪 | [D-20261204-1106-subagent-catalog-extension](designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
 | `harness`（历史登记映射）<br>待映射（原声明：`openjiuwen/core/foundation/tool`） | `openjiuwen/core/foundation/tool/timeout.py`（files）<br>`openjiuwen/harness/browser_task_deadline.py`（files）<br>`openjiuwen/harness/tools/subagent/task_tool.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/runtime.py`（files）<br>`openjiuwen/harness`（历史模块声明）<br>`openjiuwen/core/foundation/tool`（历史模块声明） | [F_20261209_1900_browser-query-deadlines](features/F_20261209_1900_browser-query-deadlines.md) | F | 浏览器 Query 的分档与共享截止时间 | ShowHsiang | 无独立 D：两仓按已确认方案直接实施，无独立设计文档。 |
 | `harness`（历史登记映射）<br>待映射（原声明：`openjiuwen/harness/rails/security`） | `openjiuwen/harness/security/builtin_rules.py`（files）<br>`openjiuwen/harness/rails/security/tool_security_rail.py`（files）<br>`tests/unit_tests/harness/security/test_builtin_rules.py`（files）<br>`.agents/agent-docs/specs/harness/S_08_security-engine.md`（files）<br>`openjiuwen/harness/security`（历史模块声明）<br>`openjiuwen/harness/rails/security`（历史模块声明） | [F_20261212_1936_builtin-permission-data-back-to-core](features/F_20261212_1936_builtin-permission-data-back-to-core.md) | F | 内置权限数据归回 core：loader 恢复与发布副本附带 | GYHHelloworld | 无独立 D：无独立 D：用户口头确认架构定位——agent_shield 只做计算，内置权限数据与读取入口留在 core，宿主经 PermissionManager 的 config 传数据取结果。 |
+| `agent-foundation/llm`（历史登记映射）<br>待映射（原声明：`openjiuwen/core/single_agent`） | `openjiuwen/core/foundation/llm/__init__.py`（files）<br>`openjiuwen/core/foundation/llm/model.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/__init__.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/base_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/dashscope_media.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/intelli_router_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_account_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/responses_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/utils/openai_urls.py`（files）<br>`openjiuwen/core/foundation/llm/utils/provider_utils.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_transport.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_utils.py`（files）<br>`openjiuwen/core/foundation/llm/utils/stream_closing.py`（files）<br>`openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`tests/unit_tests/fixtures/fake_llm_servers.py`（files）<br>`tests/unit_tests/conftest.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明） | [F_20261215_1306_responses-separate-connector](features/F_20261215_1306_responses-separate-connector.md) | F | Responses phase 1: a separate ResponsesModelClient | AlbertYulius | [D-20261127-1102-responses-native-support](designs/active/D_20261127_1102_responses-native-support/design.md) |
+| <a id="module-extension-management"></a>`agent-foundation/extension-management` | `openjiuwen/core/extension/__init__.py`（files）<br>`openjiuwen/core/extension/conflicts.py`（files）<br>`openjiuwen/core/extension/docs/specs/S_01_package-loading.md`（files）<br>`openjiuwen/core/extension/docs/specs/S_02_registry-and-bus.md`（files）<br>`openjiuwen/core/extension/install_report.py`（files）<br>`openjiuwen/core/extension/install_state.py`（files）<br>`openjiuwen/core/extension/management/handlers.py`（files）<br>`openjiuwen/core/extension/management/types.py`（files）<br>`openjiuwen/core/extension/package_manager.py`（files）<br>`tests/unit_tests/core/extension/test_install_state.py`（files） | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | 系统插件开关与只读安装目录 | lizhiyuan | 无独立 D：依据已确认的仓外《内置系统插件设计》，本仓没有单独的设计编号。 |
+| `agent-foundation/llm`（历史登记映射）<br>待映射（原声明：`openjiuwen/core/single_agent`）<br>`agent-foundation/context-engine`（历史登记映射）<br>`agent-foundation/session`（历史登记映射）<br>`observability`（历史登记映射）<br>`harness`（历史登记映射）<br>待映射（原声明：`openjiuwen/harness/moa`） | `openjiuwen/core/foundation/llm/model_clients/base_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_account_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/responses_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/reasoning.py`（files）<br>`openjiuwen/core/foundation/llm/reasoning_profiles.py`（files）<br>`openjiuwen/core/foundation/llm/schema/config.py`（files）<br>`openjiuwen/core/foundation/llm/schema/message_chunk.py`（files）<br>`openjiuwen/core/foundation/llm/utils/__init__.py`（files）<br>`openjiuwen/core/foundation/llm/utils/endpoint_profiles.py`（files）<br>`openjiuwen/core/foundation/llm/utils/request_parameter_fallback.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_items.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_plan.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_settings.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_transport.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_utils.py`（files）<br>`openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`openjiuwen/core/context_engine/processor/compressor/current_round_compressor.py`（files）<br>`openjiuwen/core/session/tracer/handler.py`（files）<br>`openjiuwen/extensions/observability/callback_handler.py`（files）<br>`openjiuwen/harness/rails/model_anomaly_detection_rail.py`（files）<br>`openjiuwen/harness/moa/proposal.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/core/session`（历史模块声明）<br>`openjiuwen/extensions/observability`（历史模块声明）<br>`openjiuwen/harness/rails`（历史模块声明）<br>`openjiuwen/harness/moa`（历史模块声明） | [F_20261217_0952_responses-shared-building-blocks](features/F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](designs/active/D_20261127_1102_responses-native-support/design.md) |
 | `harness`（历史登记映射） | `openjiuwen/harness/subagents/browser_agent.py`（files）<br>`openjiuwen/harness/tools/browser_move/decision/policy_model.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/runtime.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/phase_contract.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/policy_page_action.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_contract_compatibility.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [F_30_browser-output-and-dispatch-contracts](features/F_30_browser-output-and-dispatch-contracts.md) | F | Browser output limits and local dispatch contracts | ShowHsiang | 无独立 D：Implements the approved multiversion analysis section 19 using existing browser contracts. |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams`（历史模块声明） | [F_01_coordination-protocol-cleanup](features/agent_teams/F_01_coordination-protocol-cleanup.md) | F | Coordination Protocol Cleanup | alan_cheng | 待核实 |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams`（历史模块声明） | [F_02_member-attributed-streaming](features/agent_teams/F_02_member-attributed-streaming.md) | F | Member-Attributed Streaming | alan_cheng | 待核实 |
@@ -433,5 +492,647 @@ legacy_module_anchors:
 | `harness`（历史登记映射） | `openjiuwen/harness`（历史模块声明） | [S_17_personal-context](specs/harness/S_17_personal-context.md) | S | S_17 Personal Context | yangzequ | — |
 | `harness`（历史登记映射） | `openjiuwen/harness`（历史模块声明） | [S_18_subagents-and-lifecycle](specs/harness/S_18_subagents-and-lifecycle.md) | S | S_18 SubAgent 预设与生命周期 | yangzequ | — |
 | `harness`（历史登记映射） | `openjiuwen/harness`（历史模块声明） | [S_19_harness-providers](specs/harness/S_19_harness-providers.md) | S | S_19 Harness Providers（协议实现、IO Adapter 与 Manifest 工厂） | alan_cheng | — |
+| `symphony` | `openjiuwen/symphony/tree_engine.py`（files）<br>`openjiuwen/symphony/discovery/skillfs.py`（files） | [S_01_taxonomy-build-budget](specs/symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |
 
 [模块概览与架构](architecture/INDEX.md)
+# D/F/B/S 文档总索引
+
+由 sync_documents.py 从文档 frontmatter 自动生成；请修改源文档后重新生成，不手工维护。
+
+按模块分组；跨模块文档在各相关分组展示。
+
+## 模块导航
+
+| 模块 |
+|---|
+| [agent_evolving](#module-agent_evolving) |
+| [agent_evolving/trajectory](#module-agent_evolving-trajectory) |
+| [agent_evolving/ttse](#module-agent_evolving-ttse) |
+| [agent_teams](#module-agent_teams) |
+| [agent_teams/workflow](#module-agent_teams-workflow) |
+| [core.runner.resources_manager](#module-core-runner-resources_manager) |
+| [core.session.tracer](#module-core-session-tracer) |
+| [core/context_engine](#module-core-context_engine) |
+| [core/controller](#module-core-controller) |
+| [core/foundation/llm](#module-core-foundation-llm) |
+| [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/foundation/tool](#module-core-foundation-tool) |
+| [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
+| [core/session](#module-core-session) |
+| [core/session/tracer](#module-core-session-tracer) |
+| [core/single_agent](#module-core-single_agent) |
+| [core/sys_operation](#module-core-sys_operation) |
+| [core/workflow](#module-core-workflow) |
+| [extensions.tracer_otel](#module-extensions-tracer_otel) |
+| [extensions/a2a](#module-extensions-a2a) |
+| [extensions/observability](#module-extensions-observability) |
+| [extensions/tracer_otel](#module-extensions-tracer_otel) |
+| [harness](#module-harness) |
+| [harness/moa](#module-harness-moa) |
+| [harness/rails](#module-harness-rails) |
+| [harness/subagents](#module-harness-subagents) |
+| [harness/tools/browser_move](#module-harness-tools-browser_move) |
+| [harness/tools/browser_move/decision](#module-harness-tools-browser_move-decision) |
+| [harness/tools/subagent](#module-harness-tools-subagent) |
+| [harness_providers](#module-harness_providers) |
+| [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
+| [未分类](#module-unclassified) |
+
+<a id="module-agent_evolving"></a>
+
+## agent_evolving
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [SDD-0024](designs/proposals/SDD-0024-trajectory-projection-evolution-rl/design.md) | D | 轨迹投影：把 OTel 标准轨迹投影为自演进与在线 AgentRL 输入 | @alan_cheng | — |
+
+<a id="module-agent_evolving-trajectory"></a>
+
+## agent_evolving/trajectory
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
+| [F_20261112_1120_goal-assessment-isolation](features/F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+
+<a id="module-agent_evolving-ttse"></a>
+
+## agent_evolving/ttse
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261029_1036_ttse-consult-prerequisites](features/F_20261029_1036_ttse-consult-prerequisites.md) | F | TTSE 经验检索前置提示词约束 | xinyang_bali | 无独立 D：根据用户明确要求加强复杂任务及使用 skill 前的经验检索提示词，属于局部提示词调整，无独立设计。 |
+| [F_20261031_1022_ttse-unbounded-bank](features/F_20261031_1022_ttse-unbounded-bank.md) | F | 移除 TTSE 经验库条数上限 | xinyang_bali | 无独立 D：用户明确要求取消 max_facts 和 max_tips 上限，属于局部配置和写入策略调整，无独立设计。 |
+| [S_01_ttse-bank](specs/agent_evolving/S_01_ttse-bank.md) | S | TTSE 经验库容量与写入契约 | xinyang_bali | — |
+
+<a id="module-agent_teams"></a>
+
+## agent_teams
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261110-1839-leader-external-harness](designs/active/D-20261110-1839-leader-external-harness/design.md) | D | Leader 三方 Harness 插拔设计方案 | alan_cheng | — |
+| [D-20261110-1903-team-goal-mode](designs/active/D-20261110-1903-team-goal-mode/design.md) | D | Team Leader 与成员 Goal 模式设计方案 | alan_cheng | — |
+| [SDD-0011](designs/archive/SDD-0011-evolvable-team-workspace/design.md) | D | 可演进 Team 工作区 | @xiajing | — |
+| [SDD-0015](designs/proposals/SDD-0015-agent-team-scheduled-dispatch/design.md) | D | AgentTeam 调度模式：任务图驱动的低通信协同与验证闭环 | @alan_cheng | — |
+| [SDD-0016](designs/archive/SDD-0016-third-party-agent-reliability/design.md) | D | 三方 Agent 可靠性设计 | @zhanglongmin | — |
+| [SDD-0018](designs/archive/SDD-0018-swarmflow-team-runtime-binding/design.md) | D | Swarmflow 启停与 Team 生命周期联动（小飞机控灯 / 恢复裁决 / 冷启动续跑） | @chenchunzhou | — |
+| [SDD-0019](designs/proposals/SDD-0019-team-model-group/design.md) | D | Team 模式模型组接入与成员模型分配 | @<huanghao> | — |
+| [SDD-0022](designs/proposals/SDD-0022-trajectory-observability-framework/design.md) | D | 轨迹观测框架：基于 OTel GenAI 语义约定的 Harness 与 Team 轨迹采集和处理 | @alan_cheng | — |
+| [SDD-0030](designs/proposals/SDD-0030-swarmflow-agent-group-expert-worker/design.md) | D | Swarmflow 专家 worker：agent_template 算子参数复用专家团成员 | @chenchunzhou | — |
+| [SDD-0031](designs/proposals/SDD-0031-teammate-swarmflow-orchestration/design.md) | D | 集群模式teammate支持swarmflow工具 | @xiajing | — |
+| [agent_swarm_overview](designs/agent_teams/agent_swarm_overview.md) | D | Agent Swarm（Agent Team）特性文档 | alan_cheng | — |
+| [architecture_cn](designs/agent_teams/architecture_cn.md) | D | AgentTeam 架构文档 | alan_cheng | — |
+| [F_01_coordination-protocol-cleanup](features/agent_teams/F_01_coordination-protocol-cleanup.md) | F | Coordination Protocol Cleanup | alan_cheng | 待核实 |
+| [F_02_member-attributed-streaming](features/agent_teams/F_02_member-attributed-streaming.md) | F | Member-Attributed Streaming | alan_cheng | 待核实 |
+| [F_03_drop-factory-lifecycle-wrappers](features/agent_teams/F_03_drop-factory-lifecycle-wrappers.md) | F | Drop factory.py: lifecycle wrappers fold into runtime/ | alan_cheng | 待核实 |
+| [F_04_hitt-human-in-the-team](features/agent_teams/F_04_hitt-human-in-the-team.md) | F | HITT — Human in the Team | alan_cheng | 待核实 |
+| [F_05_lifecycle-finalize-relocation](features/agent_teams/F_05_lifecycle-finalize-relocation.md) | F | Lifecycle Finalize Relocation: kernel → runtime manager + warm-path removal | alan_cheng | 待核实 |
+| [F_06_name-old-session-recover](features/agent_teams/F_06_name-old-session-recover.md) | F | run_agent_team* input contract collapse to `spec+new_session` / `name+old_session` | alan_cheng | 待核实 |
+| [F_07_bridge-agent](features/agent_teams/F_07_bridge-agent.md) | F | Bridge Agent — 桥接外部独立 Agent | 待确认 | 待核实 |
+| [F_07_team-completion-events](features/agent_teams/F_07_team-completion-events.md) | F | Team Completion Events | alan_cheng | 待核实 |
+| [F_08_default-team-mode-hybrid](features/agent_teams/F_08_default-team-mode-hybrid.md) | F | 默认 team_mode 从 predefined 改为 hybrid | alan_cheng | 待核实 |
+| [F_09_team-stream-logging](features/agent_teams/F_09_team-stream-logging.md) | F | Team Stream Logging | alan_cheng | 待核实 |
+| [F_100_harness-system-prompt-modes](features/agent_teams/F_100_harness-system-prompt-modes.md) | F | Codex / DSH 系统提示词保留与替换模式 | alan_cheng | 待核实 |
+| [F_100_swarmflow-verify-fork-progress-events](features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md) | F | Swarmflow verify/fork 结构化进度事件（VERIFY_STARTED/COMPLETED + fork 父标识） | hwxiajing | 待核实 |
+| [F_100_team-extension-wiring](features/agent_teams/F_100_team-extension-wiring.md) | F | Team 扩展机制接入（契约层 + 成员侧接线） | zhanglongmin | 待核实 |
+| [F_101_portable-skills-for-external-harnesses](features/agent_teams/F_101_portable-skills-for-external-harnesses.md) | F | 三方 Harness 的 Portable Skills | alan_cheng | 待核实 |
+| [F_109_send-message-recipient-parameter-split](features/agent_teams/F_109_send-message-recipient-parameter-split.md) | F | `send_message` 收件参数分离 | alan_cheng | 待核实 |
+| [F_10_temporary-leader-clean-team-stream-end](features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md) | F | 临时团队 leader clean_team 后确定性结束自身 stream | alan_cheng | 待核实 |
+| [F_110_genai-semconv-canonicalization](features/agent_teams/F_110_genai-semconv-canonicalization.md) | F | GenAI Semantic Conventions 全链路统一 | alan_cheng | 待核实 |
+| [F_110_swarmflow-team-runtime-binding](features/agent_teams/F_110_swarmflow-team-runtime-binding.md) | F | Swarmflow stop_all 与 progress script_path（team runtime binding 的 agent-core 侧） | chenchunzhou | 待核实 |
+| [F_111_passive-human-member](features/agent_teams/F_111_passive-human-member.md) | F | F_111 — 被动人类成员与 tool call 透传协议 | alan_cheng | 待核实 |
+| [F_112_group-conversation-and-delegation](features/agent_teams/F_112_group-conversation-and-delegation.md) | F | 群消息文件归档与成员通知 | openJiuwen-bot | 待核实 |
+| [F_112_harness-protocol-trajectory-observation](features/agent_teams/F_112_harness-protocol-trajectory-observation.md) | F | F_112 三方 harness 成员的轨迹观测：协议事件驱动 | alan_cheng | 待核实 |
+| [F_112_swarmflow-live-worker-activity](features/agent_teams/F_112_swarmflow-live-worker-activity.md) | F | Swarmflow 单轮 worker 实时活动（agent_activity） | openJiuwen-bot | 待核实 |
+| [F_113_external-harness-builtin-model-selection](features/agent_teams/F_113_external-harness-builtin-model-selection.md) | F | F_113 三方 harness 成员的内置模型切换与 effort 调整 | alan_cheng | 待核实 |
+| [F_113_swarmflow-worker-progressive-tool](features/agent_teams/F_113_swarmflow-worker-progressive-tool.md) | F | Swarmflow worker 渐进式工具暴露（team 级 opt-in） | chenchunzhou | 待核实 |
+| [F_114_swarmflow-thirdparty-agent](features/agent_teams/F_114_swarmflow-thirdparty-agent.md) | F | Swarmflow 三方 Agent 接入（`options.agent_type` → Claude Code / Codex） | chenchunzhou | 待核实 |
+| [F_114_team-tool-namespace-declaration](features/agent_teams/F_114_team-tool-namespace-declaration.md) | F | F_114 团队工具的命名空间声明：裸名归谁 | alan_cheng | 待核实 |
+| [F_115_external-session-fork](features/agent_teams/F_115_external-session-fork.md) | F | 外部 swarmflow 会话的 fork（provider 原生分支） | chenchunzhou | 待核实 |
+| [F_115_swarmflow-model-hint-fail-fast](features/agent_teams/F_115_swarmflow-model-hint-fail-fast.md) | F | Swarmflow Model Hint Fail-Fast（options-bag 值治理） | wangcan103 | 待核实 |
+| [F_115_team-organization-develop-integration](features/agent_teams/F_115_team-organization-develop-integration.md) | F | Team Organization 合入 develop | ZezeChang | 待核实 |
+| [F_116_summary-submission-closeout](features/agent_teams/F_116_summary-submission-closeout.md) | F | Summary Submission Closeout | ZezeChang | 待核实 |
+| [F_116_swarmflow-thirdparty-model-source](features/agent_teams/F_116_swarmflow-thirdparty-model-source.md) | F | Swarmflow 三方节点的模型来源解析（`model` / `builtin_model` / `effort`，无回退） | chenchunzhou | 待核实 |
+| [F_117_third-party-harness-provider-members](features/agent_teams/F_117_third-party-harness-provider-members.md) | F | F_117 三方 harness provider 作为团队外部成员 | alan_cheng | 待核实 |
+| [F_118_swarmflow-agent-template-expert-worker](features/agent_teams/F_118_swarmflow-agent-template-expert-worker.md) | F | Swarmflow 专家 worker：`agent_template` 复用专家团成员 | chenchunzhou | 待核实 |
+| [F_118_task-scoped-member-lifetime](features/agent_teams/F_118_task-scoped-member-lifetime.md) | F | 调度模式：任务内联成员与成员退场策略（短生命周期成员） | alan_cheng | 待核实 |
+| [F_119_scheduled-completion-handoff-via-note](features/agent_teams/F_119_scheduled-completion-handoff-via-note.md) | F | 调度模式完成交接改走任务行：成员不再汇报完成，完成说明拆为摘要与详情 | alan_cheng | 待核实 |
+| [F_11_leader-member-status-tracking](features/agent_teams/F_11_leader-member-status-tracking.md) | F | Leader Member Status Tracking | alan_cheng | 待核实 |
+| [F_120_autonomous-completion-summary-and-note](features/agent_teams/F_120_autonomous-completion-summary-and-note.md) | F | 自主模式接入完成摘要与详情，两种模式统一取消完成汇报 | alan_cheng | 待核实 |
+| [F_121_autonomous-leader-quiet-board-events](features/agent_teams/F_121_autonomous-leader-quiet-board-events.md) | F | 自主模式 leader 只为需要它决策的看板事件醒来 | alan_cheng | 待核实 |
+| [F_122_framework-bootstrapped-generic-team](features/agent_teams/F_122_framework-bootstrapped-generic-team.md) | F | 调度模式：会话启动即由框架建队（通用团队，任务驱动组员） | alan_cheng | 待核实 |
+| [F_123_team-tools-direct-under-progressive-exposure](features/agent_teams/F_123_team-tools-direct-under-progressive-exposure.md) | F | 团队协作工具在渐进式工具暴露下保持直达 | alan_cheng | 待核实 |
+| [F_124_monitor-message-template-meta](features/agent_teams/F_124_monitor-message-template-meta.md) | F | Monitor 透出框架模板消息的 meta | alan_cheng | 待核实 |
+| [F_125_team-expert-catalog-and-spawn](features/agent_teams/F_125_team-expert-catalog-and-spawn.md) | F | Team 专家目录与按模板拉起专家成员 | alan_cheng | 待核实 |
+| [F_126_scheduled-member-peer-messaging](features/agent_teams/F_126_scheduled-member-peer-messaging.md) | F | 调度模式：可配置的成员间通信 | alan_cheng | 待核实 |
+| [F_127_merge-spawn-external-cli-into-spawn-teammate](features/agent_teams/F_127_merge-spawn-external-cli-into-spawn-teammate.md) | F | `spawn_external_cli` 并入 `spawn_teammate` | alan_cheng | 待核实 |
+| [F_128_scheduled-member-subtasks](features/agent_teams/F_128_scheduled-member-subtasks.md) | F | 调度模式：成员拆分子任务（父任务挂起 / 恢复） | alan_cheng | 待核实 |
+| [F_129_task-revision-and-staleness](features/agent_teams/F_129_task-revision-and-staleness.md) | F | 任务版本与过期感知：任务被修改后，执行者一定能知道 | alan_cheng | 待核实 |
+| [F_12_multicast-full-roster-rejection](features/agent_teams/F_12_multicast-full-roster-rejection.md) | F | 禁止覆盖全员的组播，强制改用广播 | alan_cheng | 待核实 |
+| [F_13_human-agent-send-message](features/agent_teams/F_13_human-agent-send-message.md) | F | Human Agent — User-Driven `send_message` Relay | alan_cheng | 待核实 |
+| [F_14_human-agent-team-event-rendering](features/agent_teams/F_14_human-agent-team-event-rendering.md) | F | Human Agent — Role-Aware Team Event Rendering | alan_cheng | 待核实 |
+| [F_15_human-agent-role-persistence](features/agent_teams/F_15_human-agent-role-persistence.md) | F | Human Agent — Persist Role on Member Row | alan_cheng | 待核实 |
+| [F_16_by-model-name-allocator-list-serialisation](features/agent_teams/F_16_by-model-name-allocator-list-serialisation.md) | F | ByModelNameAllocator List Serialisation | alan_cheng | 待核实 |
+| [F_17_spawn-member-visibility-contract](features/agent_teams/F_17_spawn-member-visibility-contract.md) | F | spawn_member — Public / Private Visibility Contract in Tool Description | alan_cheng | 待核实 |
+| [F_18_hide-human-agent-role-from-teammate](features/agent_teams/F_18_hide-human-agent-role-from-teammate.md) | F | Hide Human-Agent Role from Teammate Prompts (Switchable) | alan_cheng | 待核实 |
+| [F_19_monitor-hide-dm-switch](features/agent_teams/F_19_monitor-hide-dm-switch.md) | F | Monitor `hide_dm` Switch | alan_cheng | 待核实 |
+| [F_20261022_2319_inline-member-worktree-isolation](features/F_20261022_2319_inline-member-worktree-isolation.md) | F | 调度模式内联成员支持 worktree 隔离 | alan_cheng | 无独立 D：对 F_118 内联成员参数遗漏的小范围补齐，复用既有 `isolation` 契约，无独立设计 |
+| [F_20261030_2012_teammate-swarmflow-orchestration](features/agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md) | F | 集群模式teammate支持swarmflow工具（agent-core 侧实现） | @xiajing | [SDD-0031](designs/proposals/SDD-0031-teammate-swarmflow-orchestration/design.md) |
+| [F_20261103_0928_model-group-routed-model](features/F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
+| [F_20261104_1721_session-execution-settings](features/F_20261104_1721_session-execution-settings.md) | F | 成员执行环境与会话设置持久化 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
+| [F_20261110_1851_leader-external-harness](features/F_20261110_1851_leader-external-harness.md) | F | Leader 三方 Harness 插拔实施与决策归档 | alan_cheng | [D-20261110-1839-leader-external-harness](designs/active/D-20261110-1839-leader-external-harness/design.md) |
+| [F_20261110_1912_view-task-names-the-assignee-and-its-status](features/F_20261110_1912_view-task-names-the-assignee-and-its-status.md) | F | view_task 点名负责人及其成员状态 | alan_cheng | 无独立 D：小范围渲染与读取增强，方案在会话中与需求方确认，未单独立 D 文档 |
+| [F_20261110_1922_team-goal-mode](features/F_20261110_1922_team-goal-mode.md) | F | Team Leader 与成员 Goal 模式实施与决策归档 | alan_cheng | [D-20261110-1903-team-goal-mode](designs/active/D-20261110-1903-team-goal-mode/design.md) |
+| [F_20261117_1752_host-managed-group-member](features/F_20261117_1752_host-managed-group-member.md) | F | 宿主管理群成员角色 | weichenhao | jiuwenclaw/D-20261116-1201-colleague-swarmchat-membership（非本仓或待定位） |
+| [F_20_human-agent-mailbox-unread-flip](features/agent_teams/F_20_human-agent-mailbox-unread-flip.md) | F | Human-Agent Mailbox: Flip Auto-Read Off | alan_cheng | 待核实 |
+| [F_21_external-agent-access](features/agent_teams/F_21_external-agent-access.md) | F | External Agent Access: skill+cli / mcp Wrappers | alan_cheng | 待核实 |
+| [F_21_team-completion-auto-pause](features/agent_teams/F_21_team-completion-auto-pause.md) | F | Team Completion Auto-Pause | alan_cheng | 待核实 |
+| [F_21_team-plan](features/agent_teams/F_21_team-plan.md) | F | Team.plan 团队计划模式 | weichenhao | 待核实 |
+| [F_22_external-cli-spawn-member-and-mcp-injection](features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md) | F | External-CLI as a spawn_member Role + Static Spec Config + MCP Auto-Injection | alan_cheng | 待核实 |
+| [F_23_strict-recipient-match-fold-unknown-mentions](features/agent_teams/F_23_strict-recipient-match-fold-unknown-mentions.md) | F | Strict ``@<member>`` Recipient Matching + Fold Unknown Mentions Back to Text | alan_cheng | 待核实 |
+| [F_24_agent-time-awareness](features/agent_teams/F_24_agent-time-awareness.md) | F | Agent Time Awareness — Inject Absolute + Relative Time into Agent-Facing Rendering | alan_cheng | 待核实 |
+| [F_25_external-cli-hardening-and-gemini](features/agent_teams/F_25_external-cli-hardening-and-gemini.md) | F | External CLI Member Hardening, Team-Rail System Prompt, Gemini, and Live Output Surfacing | alan_cheng | 待核实 |
+| [F_26_external-access-operator-member-scopes](features/agent_teams/F_26_external-access-operator-member-scopes.md) | F | External Access Splits Into operator / member Scopes; member Reuses Real TeamTools | alan_cheng | 待核实 |
+| [F_26_spawn-tools-split-by-role](features/agent_teams/F_26_spawn-tools-split-by-role.md) | F | Split `spawn_member` into Four Role-Specific Tools | alan_cheng | 待核实 |
+| [F_27_native-harness-task-loop](features/agent_teams/F_27_native-harness-task-loop.md) | F | F_27 NativeHarness over the full DeepAgent task loop | alan_cheng | 待核实 |
+| [F_27_swarmflow-workflow-orchestration](features/agent_teams/F_27_swarmflow-workflow-orchestration.md) | F | Swarmflow 多 Agent 工作流编排 | alan_cheng | 待核实 |
+| [F_28_native-harness-team-adoption](features/agent_teams/F_28_native-harness-team-adoption.md) | F | F_28 NativeHarness 收编 TeamHarness / StreamController | alan_cheng | 待核实 |
+| [F_29_reliability-framework](features/agent_teams/F_29_reliability-framework.md) | F | F_29 Reliability framework (member health monitoring + remediation) | alan_cheng | 待核实 |
+| [F_30_reliability-self-monitor-and-result-aware-repeat](features/agent_teams/F_30_reliability-self-monitor-and-result-aware-repeat.md) | F | F_30 Reliability follow-ups: leader self-monitor + result-aware repeat | alan_cheng | 待核实 |
+| [F_31_swarmflow-per-call-model-routing](features/agent_teams/F_31_swarmflow-per-call-model-routing.md) | F | Swarmflow Per-Call Model 路由 | alan_cheng | 待核实 |
+| [F_32_declarative-harness-assembly](features/agent_teams/F_32_declarative-harness-assembly.md) | F | DeepAgent 装配体系归一到纯声明式 manifest | alan_cheng | 待核实 |
+| [F_33_spawn-first-start-message-injection](features/agent_teams/F_33_spawn-first-start-message-injection.md) | F | spawn 只在首启注入初始消息，recover/resume 不再自动 send | alan_cheng | 待核实 |
+| [F_34_swarmflow-import-alias-simplification](features/agent_teams/F_34_swarmflow-import-alias-simplification.md) | F | Swarmflow Import 别名机制简化 | alan_cheng | 待核实 |
+| [F_35_native-harness-async-tool-framework](features/agent_teams/F_35_native-harness-async-tool-framework.md) | F | NativeHarness 异步工具框架（起步版）+ swarmflow 接入 | alan_cheng | 待核实 |
+| [F_36_swarmflow-worker-teamharness-and-run-once](features/agent_teams/F_36_swarmflow-worker-teamharness-and-run-once.md) | F | F_36 swarmflow worker 改用 TeamHarness + TeamHarness.run_once 非流式接口 | alan_cheng | 待核实 |
+| [F_37_observability-otel-trace](features/agent_teams/F_37_observability-otel-trace.md) | F | F_37: Observability OTel Trace | hwxiajing | 待核实 |
+| [F_37_swarmflow-stateful-sessions-and-human](features/agent_teams/F_37_swarmflow-stateful-sessions-and-human.md) | F | Swarmflow 有状态会话（agent_session / human_session）与 human 参与点 | alan_cheng | 待核实 |
+| [F_38_swarmflow-journal-persistence](features/agent_teams/F_38_swarmflow-journal-persistence.md) | F | Swarmflow Resume Journal 落盘接线与 sessions/workflows 目录布局 | alan_cheng | 待核实 |
+| [F_38_team-permission-system](features/agent_teams/F_38_team-permission-system.md) | F | Team Permission System — leader-mediated ASK resolution | zhanglongmin | 待核实 |
+| [F_38_team-teammate-worktree-isolation-agenttool](features/agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md) | F | Team teammate worktree 隔离对齐 AgentTool isolation | openJiuwen-bot | 待核实 |
+| [F_39_swarmflow-agent-worktree-isolation](features/agent_teams/F_39_swarmflow-agent-worktree-isolation.md) | F | SwarmFlow agent 支持 worktree isolation | openJiuwen-bot | 待核实 |
+| [F_39_swarmflow-e2e-hardening](features/agent_teams/F_39_swarmflow-e2e-hardening.md) | F | Swarmflow 端到端验证与四项健壮性修复 | alan_cheng | 待核实 |
+| [F_40_swarmflow-journal-wal-and-program-order](features/agent_teams/F_40_swarmflow-journal-wal-and-program-order.md) | F | Swarmflow Journal:program-order 落盘 + 崩溃durable WAL + 原子/异步 I/O | alan_cheng | 待核实 |
+| [F_41_async-tool-control-and-spill](features/agent_teams/F_41_async-tool-control-and-spill.md) | F | 异步工具框架路线一：统一 ID + 管控工具 + 磁盘溢写（DAB） | alan_cheng | 待核实 |
+| [F_42_swarmflow-tool-claude-code-alignment](features/agent_teams/F_42_swarmflow-tool-claude-code-alignment.md) | F | Swarmflow 工具对齐 Claude Code:提示词集中化 + 接口扩展 | alan_cheng | 待核实 |
+| [F_43_swarmflow-pause-resume](features/agent_teams/F_43_swarmflow-pause-resume.md) | F | Swarmflow 真实 pause/resume 中断恢复 | alan_cheng | 待核实 |
+| [F_44_swarmflow-worker-not-teammate-no-db](features/agent_teams/F_44_swarmflow-worker-not-teammate-no-db.md) | F | Swarmflow Worker 不是 Teammate：移除 DB roster 写入与 team_backend 注入 | alan_cheng | 待核实 |
+| [F_45_tiny-agent](features/agent_teams/F_45_tiny-agent.md) | F | Tiny Agent：随时唤起的极简 native harness | alan_cheng | 待核实 |
+| [F_46_info-layering-attachment-and-inbound-xml](features/agent_teams/F_46_info-layering-attachment-and-inbound-xml.md) | F | 信息分层优化：动态 section 改挂 attachment + 入站消息 XML 化 | alan_cheng | 待核实 |
+| [F_47_swarmflow-concurrency-governor](features/agent_teams/F_47_swarmflow-concurrency-governor.md) | F | Swarmflow 三层并发治理（ConcurrencyGovernor） | chenchunzhou | 待核实 |
+| [F_48_swarmflow-inline-script-execution](features/agent_teams/F_48_swarmflow-inline-script-execution.md) | F | Swarmflow 内联 script 执行 | alan_cheng | 待核实 |
+| [F_49_member-desc-prompt-split-and-spec-unification](features/agent_teams/F_49_member-desc-prompt-split-and-spec-unification.md) | F | 成员 desc/prompt 二分与 spec 归一 | alan_cheng | 待核实 |
+| [F_50_hitt-contract-roster-split-and-finish-md-externalization](features/agent_teams/F_50_hitt-contract-roster-split-and-finish-md-externalization.md) | F | HITT 契约/名册按生命周期拆分 + 补完 HITT/Bridge 外置化 | alan_cheng | 待核实 |
+| [F_51_external-cli-inbound-xml-and-tag-notice-relocation](features/agent_teams/F_51_external-cli-inbound-xml-and-tag-notice-relocation.md) | F | 外部 CLI 入站渲染统一为 XML + tag 说明就近归属 build_team_static_sections | alan_cheng | 待核实 |
+| [F_52_unify-member-roster-and-static-sections](features/agent_teams/F_52_unify-member-roster-and-static-sections.md) | F | 统一成员名册 + 团队 section 全静态化 | alan_cheng | 待核实 |
+| [F_53_self-only-stale-nudge-minimal-and-append](features/agent_teams/F_53_self-only-stale-nudge-minimal-and-append.md) | F | Self-Only Stale-Task Nudge：收敛渲染、精简载荷、接续投递 | alan_cheng | 待核实 |
+| [F_54_reassign-via-revoke-event-and-one-active-claim](features/agent_teams/F_54_reassign-via-revoke-event-and-one-active-claim.md) | F | 基于 TASK_REVOKED 事件的任务改派 + 一成员一活跃认领 | alan_cheng | 待核实 |
+| [F_55_create-task-atomic-graph-and-depended-by-contract](features/agent_teams/F_55_create-task-atomic-graph-and-depended-by-contract.md) | F | create_task 原子图创建 + depended_by 仅指已有任务的契约 | alan_cheng | 待核实 |
+| [F_56_task-level-signals-replace-member-cancel](features/agent_teams/F_56_task-level-signals-replace-member-cancel.md) | F | 任务级信号取代 member 级 cancel（改派原子化 + 取消/编辑轻量化） | alan_cheng | 待核实 |
+| [F_57_tool-variants-and-templated-descriptions](features/agent_teams/F_57_tool-variants-and-templated-descriptions.md) | F | Tool Variants + Templated Descriptions（dispatch_mode 进入工具装配） | alan_cheng | 待核实 |
+| [F_59_condition-named-task-state-machine-with-verify-gate](features/agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md) | F | 条件命名任务状态机 + 验证闸（设计稿，待评审） | alan_cheng | 待核实 |
+| [F_60_native-harness-pause-abort-resume](features/agent_teams/F_60_native-harness-pause-abort-resume.md) | F | F_60 NativeHarness pause / abort / resume：iteration 级语义与原地续跑 | alan_cheng | 待核实 |
+| [F_61_cold-resume-across-stop-start](features/agent_teams/F_61_cold-resume-across-stop-start.md) | F | F_61 pause → stop → start 的冷恢复续跑 | alan_cheng | 待核实 |
+| [F_62_scheduled-dispatch-runtime-and-review-voting](features/agent_teams/F_62_scheduled-dispatch-runtime-and-review-voting.md) | F | 调度模式 runtime + 评审投票 | alan_cheng | 待核实 |
+| [F_63_scheduler-message-templating-and-delivery-render](features/agent_teams/F_63_scheduler-message-templating-and-delivery-render.md) | F | 调度器消息模板 + 投递时渲染 | alan_cheng | 待核实 |
+| [F_64_message-channel-policy-and-content-size-guard](features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md) | F | 消息通道纪律：按内容形态分流 + `content` 硬上限 | alan_cheng | 待核实 |
+| [F_65_runtime-idle-clock-stall-nudge](features/agent_teams/F_65_runtime-idle-clock-stall-nudge.md) | F | 运行时 idle 计时驱动的停滞唤醒（autonomous） | alan_cheng | 待核实 |
+| [F_66_swarmflow-real-token-budget-enforcement](features/agent_teams/F_66_swarmflow-real-token-budget-enforcement.md) | F | Swarmflow token budget：真实用量 + 硬约束落地 | alan_cheng | 待核实 |
+| [F_67_intelli-router-allocation-strategy](features/agent_teams/F_67_intelli-router-allocation-strategy.md) | F | IntelliRouter Allocation Strategy | alan_cheng | 待核实 |
+| [F_68_member-identity-out-of-prompt-prefix](features/agent_teams/F_68_member-identity-out-of-prompt-prefix.md) | F | per-member 内容移出系统提示词前缀（team_identity attachment） | 待确认 | 待核实 |
+| [F_69_cwd-workspace-project-root-separation](features/agent_teams/F_69_cwd-workspace-project-root-separation.md) | F | cwd / workspace / project_root 三层解绑 | alan_cheng | 待核实 |
+| [F_69_stale-sweep-covers-assigned-unstarted-tasks](features/agent_teams/F_69_stale-sweep-covers-assigned-unstarted-tasks.md) | F | 已指派未开工的任务：自催扫描面覆盖 + 首启板巡视 | alan_cheng | 待核实 |
+| [F_70_team-context-into-history](features/agent_teams/F_70_team-context-into-history.md) | F | 团队上下文改走对话历史：数据产生时插入，只插不删，基线持久化 | alan_cheng | 待核实 |
+| [F_71_input-batch-hook-and-superseded-board-drop](features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md) | F | F_71 输入批次钩子与被覆盖看板的剔除 | alan_cheng | 待核实 |
+| [F_72_nested-team-note-inside-annotated-block](features/agent_teams/F_72_nested-team-note-inside-annotated-block.md) | F | 入站 XML 层级化：`<team-note>` 嵌进它所修饰的块 | alan_cheng | 待核实 |
+| [F_73_avatar-controller-channel-separation](features/agent_teams/F_73_avatar-controller-channel-separation.md) | F | Avatar 的控制者通道与团队 `user` 分离 | alan_cheng | 待核实 |
+| [F_73_reviewer-feedback-skill-evolution-boundaries](features/agent_teams/F_73_reviewer-feedback-skill-evolution-boundaries.md) | F | Reviewer Feedback 驱动的 Skill 演进边界 | 2401_87256159 | 待核实 |
+| [F_73_reviewer-role-split-and-flexible-verification](features/agent_teams/F_73_reviewer-role-split-and-flexible-verification.md) | F | 判断者角色拆分与弹性验证 | openJiuwen-bot | 待核实 |
+| [F_74_leader-member-activity-and-team-idle](features/agent_teams/F_74_leader-member-activity-and-team-idle.md) | F | F_74 Leader 侧成员活动登记与 team-idle 信号 | alan_cheng | 待核实 |
+| [F_75_fork-context-inheritance](features/agent_teams/F_75_fork-context-inheritance.md) | F | 团队 Fork 上下文继承 | dunphy1 | 待核实 |
+| [F_76_fork-checkpoint-persistence](features/agent_teams/F_76_fork-checkpoint-persistence.md) | F | Checkpoint 持久化 | dunphy1 | 待核实 |
+| [F_76_leader-progressive-policy-disclosure](features/agent_teams/F_76_leader-progressive-policy-disclosure.md) | F | Leader 协同准则的渐进式披露 | alan_cheng | 待核实 |
+| [F_77_team-idle-requires-a-settled-task-board](features/agent_teams/F_77_team-idle-requires-a-settled-task-board.md) | F | F_77 team.idle 追加任务板条件 | alan_cheng | 待核实 |
+| [F_78_steering-batch-quota-hook](features/agent_teams/F_78_steering-batch-quota-hook.md) | F | F_78 steering 消费配额钩子：每次 drain 取多少由 rail 现场决定 | alan_cheng | 待核实 |
+| [F_79_team-scoped-skill-library-and-visibility](features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md) | F | Team 场景 Skill 单点化：一份库 + 可见性声明 | alan_cheng | 待核实 |
+| [F_80_fork-identity-conversion](features/agent_teams/F_80_fork-identity-conversion.md) | F | Fork 身份转换：继承上下文后显式声明当前身份 | sodawlh | 待核实 |
+| [F_80_task-loop-timeout-contract](features/agent_teams/F_80_task-loop-timeout-contract.md) | F | F_80 Task-loop timeout contract | ldstyle8 | 待核实 |
+| [F_81_agent-template-snapshot-loading](features/agent_teams/F_81_agent-template-snapshot-loading.md) | F | F_81 AgentTemplate 快照加载 | openJiuwen-bot | 待核实 |
+| [F_81_disband-requires-explicit-intent](features/agent_teams/F_81_disband-requires-explicit-intent.md) | F | 解散团队只认显式意图 | alan_cheng | 待核实 |
+| [F_81_session-file-data-store](features/agent_teams/F_81_session-file-data-store.md) | F | Session 文件数据存储（message/task 正文外置） | hwxiajing | 待核实 |
+| [F_81_swarmflow-session-fork](features/agent_teams/F_81_swarmflow-session-fork.md) | F | SwarmFlow 有状态会话 fork（`agent_session` 上下文继承） | sodawlh | 待核实 |
+| [F_82_evolvable-workspace](features/agent_teams/F_82_evolvable-workspace.md) | F | 可演进 workspace（A 提示词 / B DB 值 / C tool 描述 三类文本演进） | hwxiajing | 待核实 |
+| [F_82_reassign-before-a-task-starts](features/agent_teams/F_82_reassign-before-a-task-starts.md) | F | 未开工的任务也能改派 | alan_cheng | 待核实 |
+| [F_83_agent-tier-rail-split](features/agent_teams/F_83_agent-tier-rail-split.md) | F | agent 层 span 与 team 增量拆成两个独立 rail | alan_cheng | 待核实 |
+| [F_83_session-ddl-under-write-lock](features/agent_teams/F_83_session-ddl-under-write-lock.md) | F | Session 动态表 DDL 收编进 DbSessions 写锁 | hwxiajing | 待核实 |
+| [F_84_task-creation-starts-members](features/agent_teams/F_84_task-creation-starts-members.md) | F | 创建任务即拉起成员，round-idle 再对账一次 | alan_cheng | 待核实 |
+| [F_85_block-c-member-directory-linker](features/agent_teams/F_85_block-c-member-directory-linker.md) | F | Block C：成员目录链接器（member-directory linker） | hwxiajing | 待核实 |
+| [F_86_swarmflow-verify-primitive](features/agent_teams/F_86_swarmflow-verify-primitive.md) | F | Swarmflow 验证原语 verify()：把任务验收机制抽象为可脚本调用的原语 | sodawlh | 待核实 |
+| [F_87_swarmflow-run-id-isolation-and-dual-budget](features/agent_teams/F_87_swarmflow-run-id-isolation-and-dual-budget.md) | F | Swarmflow run_id 隔离、缓存重建与双层 Budget | chenchunzhou | 待核实 |
+| [F_88_swarmflow-relaunch-kind-and-seal-pause-semantics](features/agent_teams/F_88_swarmflow-relaunch-kind-and-seal-pause-semantics.md) | F | Swarmflow relaunch_kind 信号与 seal/pause 终态语义 | chenchunzhou | 待核实 |
+| [F_89_team-shared-deliverables-outputs](features/agent_teams/F_89_team-shared-deliverables-outputs.md) | F | F_89：团队共享产物目录（outputs）与 .team 路由废止 | hwxiajing | 待核实 |
+| [F_94_external-harness-protocol](features/agent_teams/F_94_external-harness-protocol.md) | F | Third-party Agent Harness Protocol | alan_cheng | 待核实 |
+| [F_95_dsh-external-harness-adapter](features/agent_teams/F_95_dsh-external-harness-adapter.md) | F | DSH External Harness Adapter | 待确认 | 待核实 |
+| [F_96_protocol-harness-providers-and-member-migration](features/agent_teams/F_96_protocol-harness-providers-and-member-migration.md) | F | Protocol Harness Providers 与 Claude Code / Codex 成员迁移 | alan_cheng | 待核实 |
+| [F_96_swarmflow-worker-name-stability-and-isolation-sig](features/agent_teams/F_96_swarmflow-worker-name-stability-and-isolation-sig.md) | F | Swarmflow worker 成员名稳定化与 isolation 入签名 | hwxiajing | 待核实 |
+| [F_97_native-harness-protocol-adapter](features/agent_teams/F_97_native-harness-protocol-adapter.md) | F | NativeHarness 公共协议适配 | alan_cheng | 待核实 |
+| [F_98_native-checkpoint-and-endpoint-recovery](features/agent_teams/F_98_native-checkpoint-and-endpoint-recovery.md) | F | NativeHarness 冷恢复与原端点重连恢复 | alan_cheng | 待核实 |
+| [F_99_dsh-composition-capabilities](features/agent_teams/F_99_dsh-composition-capabilities.md) | F | DSH 启动能力适配与 SDK 升级 | alan_cheng | 待核实 |
+| [B_01_team-root-adopts-foreign-session-root](bugfix/agent_teams/B_01_team-root-adopts-foreign-session-root.md) | B | Team 根 span 误认并发会话的 root，导致整条团队轨迹丢失 | alan_cheng | 待核实 |
+| [B_02_native-harness-interrupt-checkpoint-before-output](bugfix/agent_teams/B_02_native-harness-interrupt-checkpoint-before-output.md) | B | NativeHarness 中断结果输出前未持久化恢复状态 | wangcan103 | 待核实 |
+| [B_03_task-updated-event-stale-payload](bugfix/agent_teams/B_03_task-updated-event-stale-payload.md) | B | TASK_UPDATED 事件载荷取自写前快照且不携带任务状态 | wangcan103 | 待核实 |
+| [B_04_autonomous-create-task-inline-member-leak](bugfix/agent_teams/B_04_autonomous-create-task-inline-member-leak.md) | B | autonomous 团队的 leader 照着共享文案向 create_task 传 `member`，字段被静默丢弃、任务无主落板 | alan_cheng | 待核实 |
+| [B_04_inbound-relative-time-and-mailbox-order](bugfix/agent_teams/B_04_inbound-relative-time-and-mailbox-order.md) | B | 被唤醒成员倒序读邮箱，入站消息的相对时间写死在历史里 | alan_cheng | 待核实 |
+| [B_05_paused-team-rebuilt-on-every-request](bugfix/agent_teams/B_05_paused-team-rebuilt-on-every-request.md) | B | 同一模型选择被判成"换模型"，paused 团队每次追问都被拆掉重建 | alan_cheng | 待核实 |
+| [B_06_scheduled-reassign-active-task-handoff-gap](bugfix/agent_teams/B_06_scheduled-reassign-active-task-handoff-gap.md) | B | 调度模式：改派一个已开工的任务给尚未启动的成员后，新 owner 永远收不到交接 | alan_cheng | 待核实 |
+| [B_07_team-interrupt-resume-entry-and-leader-ready](bugfix/agent_teams/B_07_team-interrupt-resume-entry-and-leader-ready.md) | B | 团队中断关闭流后无恢复入口：裸文本恢复静默失效，recovery 流伪造 "None" 轮次 | wangcan103 | 待核实 |
+| [B_08_single-branch-worktree-startup-failure](bugfix/agent_teams/B_08_single-branch-worktree-startup-failure.md) | B | 单分支仓库的 worktree 基线失效导致调查成员未启动 | MengHan18 | 待核实 |
+| [B_09_all-done-prompt-stalls-remaining-work](bugfix/agent_teams/B_09_all-done-prompt-stalls-remaining-work.md) | B | 看板清空的收尾提示让 leader 停止建任务，且之后再清空不再提示 | alan_cheng | 待核实 |
+| [B_09_session-db-bind-delete-race](bugfix/agent_teams/B_09_session-db-bind-delete-race.md) | B | Concurrent session cleanup can break another session's bind | 待确认 | 待核实 |
+| [B_09_summary-source-waiting-feedback](bugfix/agent_teams/B_09_summary-source-waiting-feedback.md) | B | Summary 来源待验收时误提示 Owner 结束回合等待 | 待确认 | 待核实 |
+| [B_10_task-assigned-to-retired-member-stalls](bugfix/agent_teams/B_10_task-assigned-to-retired-member-stalls.md) | B | 任务派给已退役的任务级成员后整夜无人执行 | alan_cheng | 待核实 |
+| [B_20261031_1134_org-ddl-bypasses-write-lock](bugfix/agent_teams/B_20261031_1134_org-ddl-bypasses-write-lock.md) | B | 组织表 DDL 绕过写锁导致团队激活写池耗尽 | alan_cheng | 无独立 D：普通缺陷修复，沿用 F_83（DDL 走写锁）与 tools/AGENTS.md「数据库并发」的既有契约，无独立设计 |
+| [B_20261104_2030_cancellation-cause-lifecycle](bugfix/core_runtime/B_20261104_2030_cancellation-cause-lifecycle.md) | B | 压缩取消一律误报 failed 及标记生命周期残留窗口缺陷 | CharlesWang2030 | 无独立 D：c4e52b7c 引入 cancellation cause 注册表属于常规缺陷修复，未归档独立设计；本次为对该提交检视发现的标记生命周期缺陷的后续修复，沿用注册表现有契约（TTL、非消费式 resolve、前缀继承）。 |
+| [B_20261104_2054_recovered-context-seed-and-execution-environment](bugfix/agent_teams/B_20261104_2054_recovered-context-seed-and-execution-environment.md) | B | 冷恢复后成员策略 seed 与执行环境传递修复 | alan_cheng | 无独立 D：无独立 D；修复 F_20261104_1720_tool-execution-environment / F_20261104_1721_session-execution-settings 在冷恢复与远程调用路径上的遗漏。 |
+| [B_20261105_0911_swarmflow-thirdparty-trajectory](bugfix/agent_teams/B_20261105_0911_swarmflow-thirdparty-trajectory.md) | B | Swarmflow 三方 Agent 轨迹未绑定成员身份 | wangcan103 | 无独立 D：小范围补齐既有 HarnessTrajectoryRecorder 的 Swarmflow 接线，不新增协议或公开 API。 |
+| [B_20261117_1240_swarmflow-fork-round-boundary-attachment](bugfix/agent_teams/B_20261117_1240_swarmflow-fork-round-boundary-attachment.md) | B | Swarmflow fork 轮数边界被运行时附件消息整体前移一轮 | chenchunzhou | [SDD-0014](designs/active/SDD-0014-swarmflow-session-fork/design.md) |
+| [B_20261117_1626_directed-assignment-notice-dropped](bugfix/agent_teams/B_20261117_1626_directed-assignment-notice-dropped.md) | B | 定向指派/改派的通知被接收端 pending 判据丢弃，新 owner 永不唤醒 | xiajing | 无独立 D：缺陷修复只改消费端投递判据，不新增契约与机制；依据见 S_03（TASK_CLAIMED 定向投递）与 jiuwenswarm 问题 |
+| [B_20261118_1142_shared-templates-name-leader-only-tools](bugfix/agent_teams/B_20261118_1142_shared-templates-name-leader-only-tools.md) | B | 全员共享提示词模板点名 leader 专属工具误导 teammate | zhanglongmin | 无独立 D：日常文案修复，无独立设计文档；行为依据 F_76（提示词分层与渐进式披露）、F_122（framework 建队的 <team-policy> 投递）与 prompts/AGENTS.md 编辑规则 2。 |
+| [S_01_public-api-and-spec-flow](specs/agent_teams/S_01_public-api-and-spec-flow.md) | S | S_01 公开 API 表面与 Spec 流 | alan_cheng | — |
+| [S_02_team-agent-architecture](specs/agent_teams/S_02_team-agent-architecture.md) | S | TeamAgent 架构规约 | alan_cheng | — |
+| [S_03_coordination-protocol](specs/agent_teams/S_03_coordination-protocol.md) | S | Coordination Protocol | alan_cheng | — |
+| [S_04_session-and-recovery](specs/agent_teams/S_04_session-and-recovery.md) | S | Session and Recovery | alan_cheng | — |
+| [S_05_member-spawn-and-stream](specs/agent_teams/S_05_member-spawn-and-stream.md) | S | Member Spawn 与 Stream 控制 | alan_cheng | — |
+| [S_06_runtime-pool-dispatch](specs/agent_teams/S_06_runtime-pool-dispatch.md) | S | Runtime Pool & Dispatch | alan_cheng | — |
+| [S_07_interaction-views-and-hitt](specs/agent_teams/S_07_interaction-views-and-hitt.md) | S | Interaction Views and HITT Runtime Surface | alan_cheng | — |
+| [S_08_team-tools-contract](specs/agent_teams/S_08_team-tools-contract.md) | S | Team Tools Contract | alan_cheng | — |
+| [S_09_prompts-and-rails](specs/agent_teams/S_09_prompts-and-rails.md) | S | Prompts 与 Team Rails | alan_cheng | — |
+| [S_10_messager-transport](specs/agent_teams/S_10_messager-transport.md) | S | S_10 Messager 传输层与注册表 | alan_cheng | — |
+| [S_11_models-pool-and-allocation](specs/agent_teams/S_11_models-pool-and-allocation.md) | S | Models Pool and Allocation | alan_cheng | — |
+| [S_12_schema-data-models](specs/agent_teams/S_12_schema-data-models.md) | S | Schema Data Models | alan_cheng | — |
+| [S_13_team-workspace](specs/agent_teams/S_13_team-workspace.md) | S | Team Workspace | alan_cheng | — |
+| [S_14_monitor-and-observability](specs/agent_teams/S_14_monitor-and-observability.md) | S | Monitor and Observability | alan_cheng | — |
+| [S_15_cli-tui](specs/agent_teams/S_15_cli-tui.md) | S | Agent Teams CLI / TUI Spec | alan_cheng | — |
+| [S_16_top-level-utilities](specs/agent_teams/S_16_top-level-utilities.md) | S | Top-level Utilities | alan_cheng | — |
+| [S_17_team-plan](specs/agent_teams/S_17_team-plan.md) | S | Team.plan 运行时规约 | weichenhao | — |
+| [S_18_harness-interaction-contract](specs/agent_teams/S_18_harness-interaction-contract.md) | S | S_18 Harness 交互契约（HarnessProtocol / MemberRuntime） | alan_cheng | — |
+| [S_18_swarmflow-engine-and-worker](specs/agent_teams/S_18_swarmflow-engine-and-worker.md) | S | Swarmflow 引擎与 Worker 运行时规约 | alan_cheng | — |
+| [S_19_reliability-framework](specs/agent_teams/S_19_reliability-framework.md) | S | S_19 Reliability framework | alan_cheng | — |
+| [S_20_native-harness-async-tool-framework](specs/agent_teams/S_20_native-harness-async-tool-framework.md) | S | NativeHarness 异步工具框架运行时规约 | alan_cheng | — |
+| [S_21_swarmflow-concurrency-governor](specs/agent_teams/S_21_swarmflow-concurrency-governor.md) | S | Swarmflow 并发治理运行时规约 | chenchunzhou | — |
+| [S_22_scheduling-runtime](specs/agent_teams/S_22_scheduling-runtime.md) | S | Scheduling Runtime（调度模式运行时） | alan_cheng | — |
+| [S_23_agent-template-snapshot-loading](specs/agent_teams/S_23_agent-template-snapshot-loading.md) | S | S_23 AgentTemplate 快照加载 | openJiuwen-bot | — |
+| [S_23_session-file-data-store](specs/agent_teams/S_23_session-file-data-store.md) | S | Session 文件数据存储（message/task 正文外置） | hwxiajing | — |
+| [S_24_evolvable-workspace](specs/agent_teams/S_24_evolvable-workspace.md) | S | 可演进 workspace（A/B/C 三类文本演进机制） | hwxiajing | — |
+| [S_25_swarmflow-verify](specs/agent_teams/S_25_swarmflow-verify.md) | S | Swarmflow verify 原语规约 | sodawlh | — |
+| [S_26_team-shared-deliverables](specs/agent_teams/S_26_team-shared-deliverables.md) | S | 团队共享产物目录（Team Shared Deliverables） | hwxiajing | — |
+| [S_27_external-harness-member-runtime](specs/agent_teams/S_27_external-harness-member-runtime.md) | S | S_27 External Harness Member Runtime | alan_cheng | — |
+| [S_28_group-conversation-and-delegation](specs/agent_teams/S_28_group-conversation-and-delegation.md) | S | S_28 群聊输入与文件归档 | openJiuwen-bot | — |
+| [S_29_team-organization](specs/agent_teams/S_29_team-organization.md) | S | Team Organization | ZezeChang | — |
+
+<a id="module-agent_teams-workflow"></a>
+
+## agent_teams/workflow
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [SDD-0002](designs/archive/SDD-0002-swarmflow-stateful-sessions-and-human/design.md) | D | SwarmFlow 有状态会话与人机交互编排 | @alan_cheng | — |
+| [SDD-0003](designs/archive/SDD-0003-swarmflow-interruption-recovery-and-durable-state/design.md) | D | SwarmFlow 中断恢复与崩溃可恢复状态持久化 | @alan_cheng | — |
+| [SDD-0004](designs/archive/SDD-0004-swarmflow-nested-workflow-and-hardening/design.md) | D | SwarmFlow 嵌套工作流调用与执行加固 | @alan_cheng | — |
+| [SDD-0005](designs/archive/SDD-0005-swarmflow-script-enhancement-and-cc-alignment/design.md) | D | SwarmFlow 脚本定义增强与 Claude Code 工具对齐 | @alan_cheng | — |
+| [SDD-0007](designs/archive/SDD-0007-swarmflow-worker-decouple-from-team-db/design.md) | D | SwarmFlow Worker 去团队成员化与会话存储解耦 | @alan_cheng | — |
+| [SDD-0008](designs/archive/SDD-0008-swarmflow-concurrency-governor/design.md) | D | Swarmflow 并发治理模块（ConcurrencyGovernor） | @chenchunzhou | — |
+| [SDD-0012](designs/proposals/SDD-0012-swarmflow-dual-layer-budget/design.md) | D | Swarmflow 双层 Budget（workflow 级 + session 级）撞顶逻辑 | @wangcan103 | — |
+| [SDD-0013](designs/archive/SDD-0013-swarmflow-runtime-control-intents/design.md) | D | Swarmflow 运行态控制意图（Early-Return / Pause-Resume / Stop） | @chenchunzhou | — |
+| [SDD-0014](designs/active/SDD-0014-swarmflow-session-fork/design.md) | D | SwarmFlow 有状态会话 fork（agent_session 上下文继承） | @sodawlh | — |
+| [SDD-0017](designs/proposals/SDD-0017-swarmflow-verify-primitive/design.md) | D | Swarmflow 验证原语 verify()：把任务验收机制抽象为可脚本调用的原语 | @sodawlh | — |
+| [SDD-0018](designs/archive/SDD-0018-swarmflow-team-runtime-binding/design.md) | D | Swarmflow 启停与 Team 生命周期联动（小飞机控灯 / 恢复裁决 / 冷启动续跑） | @chenchunzhou | — |
+| [SDD-0020](designs/proposals/SDD-0020-swarmflow-operator-options/design.md) | D | Swarmflow 算子 options 参数治理（model 前置校验 + timeout 可观测性） | @wangcan103 | — |
+| [SDD-0021](designs/proposals/SDD-0021-swarmflow-toolsearch-and-thirdparty-agent/design.md) | D | Swarmflow 渐进式工具暴露开关与三方 Agent 接入（tool_search + agent_type） | @chenchunzhou | — |
+| [SDD-0027](designs/archive/SDD-0027-swarmflow-per-run-journal-wal-split/design.md) | D | Swarmflow Journal/WAL 按 run 拆分与 WAL 日志化治理 | @xiajing | — |
+| [SDD-0030](designs/proposals/SDD-0030-swarmflow-agent-group-expert-worker/design.md) | D | Swarmflow 专家 worker：agent_template 算子参数复用专家团成员 | @chenchunzhou | — |
+| [SDD-0031](designs/proposals/SDD-0031-teammate-swarmflow-orchestration/design.md) | D | 集群模式teammate支持swarmflow工具 | @xiajing | — |
+| [B_20261102_1120_avatar-child-session-trace-root](bugfix/agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
+
+<a id="module-core-runner-resources_manager"></a>
+
+## core.runner.resources_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261105_1405_otel-decorator-llm-telemetry](features/F_20261105_1405_otel-decorator-llm-telemetry.md) | F | 装饰器 llm span 遥测纯新增（弃外保内） | yidaaichixia | 无独立 D：方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。 |
+
+<a id="module-core-session-tracer"></a>
+
+## core.session.tracer
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261105_1405_otel-decorator-llm-telemetry](features/F_20261105_1405_otel-decorator-llm-telemetry.md) | F | 装饰器 llm span 遥测纯新增（弃外保内） | yidaaichixia | 无独立 D：方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。 |
+
+<a id="module-core-context_engine"></a>
+
+## core/context_engine
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
+| [B_20261104_2030_cancellation-cause-lifecycle](bugfix/core_runtime/B_20261104_2030_cancellation-cause-lifecycle.md) | B | 压缩取消一律误报 failed 及标记生命周期残留窗口缺陷 | CharlesWang2030 | 无独立 D：c4e52b7c 引入 cancellation cause 注册表属于常规缺陷修复，未归档独立设计；本次为对该提交检视发现的标记生命周期缺陷的后续修复，沿用注册表现有契约（TTL、非消费式 resolve、前缀继承）。 |
+| [B_20261111_2314_clear-messages-window-truncation](bugfix/core_runtime/B_20261111_2314_clear-messages-window-truncation.md) | B | clear_messages 因窗口截断无法清空底层缓冲导致旧消息重回模型上下文 | CharlesWang2030 | 无独立 D：契约违背的常规缺陷修复，未归档独立设计；清空语义以 context_engine/base.py 抽象方法 docstring 为唯一契约依据，修复方向为使实现回归既有契约，无新增契约或方案取舍。 |
+| [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+
+<a id="module-core-controller"></a>
+
+## core/controller
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
+| [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+
+<a id="module-core-foundation-llm"></a>
+
+## core/foundation/llm
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
+| [F_20261103_0928_model-group-routed-model](features/F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
+| [F_20261112_1120_goal-assessment-isolation](features/F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+| [B_20261105_1628_llm-usage-model-name-response-first](bugfix/core_runtime/B_20261105_1628_llm-usage-model-name-response-first.md) | B | LLM usage.model_name 改为响应体 model 优先 | yidaaichixia | 无独立 D：语义纠错类修复；依据 GenAI 语义约定对 gen_ai.response.model 的定义（生成响应的模型名）与同文件 response_model 既有响应体优先取法，无独立方案取舍需要设计文档。 |
+| [B_20261110_2112_anthropic-disabled-thinking-fallback](bugfix/core_runtime/B_20261110_2112_anthropic-disabled-thinking-fallback.md) | B | Anthropic Messages 支持图谱关闭思考失败后的回退 | lin-xiaoyu | 无独立 D：补齐已有请求级关闭思考回退在 Anthropic 非流式调用中的接入。 |
+| [B_20261116_1636_glm53-flash-reasoning-levels](bugfix/core_runtime/B_20261116_1636_glm53-flash-reasoning-levels.md) | B | GLM-5.3-Flash 推理强度与禁用编码修复 | lizhiyuan | 无独立 D：用户已确认继续采用端点/模型族静态能力表；本次仅补齐既有 Zhipu 配置的一个模型族，无独立设计。 |
+| [B_20261116_1708_symphony-temperature-fallback](bugfix/core_runtime/B_20261116_1708_symphony-temperature-fallback.md) | B | Symphony 构图在模型拒绝温度参数后恢复 | lin-xiaoyu | 无独立 D：按已确认的发布线补丁方案扩展已有请求参数回退。 |
+
+<a id="module-core-foundation-llm-model_clients"></a>
+
+## core/foundation/llm/model_clients
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-core-foundation-tool"></a>
+
+## core/foundation/tool
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261118_1133_tool-enum-schema](bugfix/core_runtime/B_20261118_1133_tool-enum-schema.md) | B | 工具枚举参数的 JSON 类型推断修复 | liaojunzhuo-sefonsoft | 无独立 D：单模块修复既有 Enum 类型注解的 Schema 生成错误，不新增公开接口或改变枚举合法值契约。 |
+
+<a id="module-core-runner-drunner-dmessage_queue"></a>
+
+## core/runner/drunner/dmessage_queue
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
+| [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+
+<a id="module-core-session"></a>
+
+## core/session
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
+| [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+
+<a id="module-core-session-tracer"></a>
+
+## core/session/tracer
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261108_2028_llm-span-model-display-name](bugfix/core_runtime/B_20261108_2028_llm-span-model-display-name.md) | B | llm span 的 gen_ai.request.model 与 span 名显示网关服务 ID 而非模型名缺陷 | yidaaichixia | 无独立 D：常规缺陷修复（遥测展示层纯增量可选字段），无方案取舍与公开契约变更，未归档独立设计。 |
+
+<a id="module-core-single_agent"></a>
+
+## core/single_agent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-core-sys_operation"></a>
+
+## core/sys_operation
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261104_1720_tool-execution-environment](features/F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
+| [B_20261104_2054_recovered-context-seed-and-execution-environment](bugfix/agent_teams/B_20261104_2054_recovered-context-seed-and-execution-environment.md) | B | 冷恢复后成员策略 seed 与执行环境传递修复 | alan_cheng | 无独立 D：无独立 D；修复 F_20261104_1720_tool-execution-environment / F_20261104_1721_session-execution-settings 在冷恢复与远程调用路径上的遗漏。 |
+
+<a id="module-core-workflow"></a>
+
+## core/workflow
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261116_2246_subworkflow-stream-batch-mode](bugfix/core_runtime/B_20261116_2246_subworkflow-stream-batch-mode.md) | B | 子工作流默认批式配置被流式边调用时 _sub_stream 必崩的缩进缺陷 | CharlesWang2030 | 无独立 D：常规缺陷修复，未归档独立设计；修复方案在 CORE-02 问题分析归档中确认（缩进修正 + 批式回退），沿用 _sub_invoke 既有批式返回契约，无新增公开 API。 |
+
+<a id="module-extensions-tracer_otel"></a>
+
+## extensions.tracer_otel
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261105_1405_otel-decorator-llm-telemetry](features/F_20261105_1405_otel-decorator-llm-telemetry.md) | F | 装饰器 llm span 遥测纯新增（弃外保内） | yidaaichixia | 无独立 D：方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。 |
+
+<a id="module-extensions-a2a"></a>
+
+## extensions/a2a
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
+| [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+
+<a id="module-extensions-observability"></a>
+
+## extensions/observability
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
+| [SDD-0022](designs/proposals/SDD-0022-trajectory-observability-framework/design.md) | D | 轨迹观测框架：基于 OTel GenAI 语义约定的 Harness 与 Team 轨迹采集和处理 | @alan_cheng | — |
+| [SDD-0023](designs/proposals/SDD-0023-trajectory-export-langfuse-otel/design.md) | D | 轨迹导出：Langfuse 适配与 OTel 兼容平台上报（含文件 WAL 与离线导入） | @alan_cheng | — |
+| [F_20261103_0928_model-group-routed-model](features/F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
+| [F_20261104_1638_drop-llm-span-cost-attrs](features/F_20261104_1638_drop-llm-span-cost-attrs.md) | F | LLM span 去掉 usage cost 属性（openjiuwen.gen_ai.usage.*_cost） | weixin_39960157 | 无独立 D：纯删减类变更（去掉一处已定属性的发射），无方案级取舍需要独立设计；键的引入背景与命名迁移见 |
+| [F_20261112_1120_goal-assessment-isolation](features/F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+| [B_20261102_1120_avatar-child-session-trace-root](bugfix/agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
+
+<a id="module-extensions-tracer_otel"></a>
+
+## extensions/tracer_otel
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261104_1638_drop-llm-span-cost-attrs](features/F_20261104_1638_drop-llm-span-cost-attrs.md) | F | LLM span 去掉 usage cost 属性（openjiuwen.gen_ai.usage.*_cost） | weixin_39960157 | 无独立 D：纯删减类变更（去掉一处已定属性的发射），无方案级取舍需要独立设计；键的引入背景与命名迁移见 |
+| [F_20261104_2034_converge-tpot-attr-key](features/F_20261104_2034_converge-tpot-attr-key.md) | F | TPOT 属性键收敛（inter_token_latency_ms → tpot_ms） | weixin_39960157 | 无独立 D：键名纠错类变更；"one fact, one key / no reader fallback chain" 的规范依据为 observability/semconv.py 成文评注（b0134c30d 引入、544ea2838 重申），无独立方案取舍需要设计文档。 |
+| [B_20261108_2028_llm-span-model-display-name](bugfix/core_runtime/B_20261108_2028_llm-span-model-display-name.md) | B | llm span 的 gen_ai.request.model 与 span 名显示网关服务 ID 而非模型名缺陷 | yidaaichixia | 无独立 D：常规缺陷修复（遥测展示层纯增量可选字段），无方案取舍与公开契约变更，未归档独立设计。 |
+
+<a id="module-harness"></a>
+
+## harness
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261110-1903-team-goal-mode](designs/active/D-20261110-1903-team-goal-mode/design.md) | D | Team Leader 与成员 Goal 模式设计方案 | alan_cheng | — |
+| [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
+| [SDD-0006](designs/archive/SDD-0006-native-harness-async-tool-control-and-spill/design.md) | D | 原生 Harness 异步工具管控框架与磁盘溢写 | @alan_cheng | — |
+| [SDD-0022](designs/proposals/SDD-0022-trajectory-observability-framework/design.md) | D | 轨迹观测框架：基于 OTel GenAI 语义约定的 Harness 与 Team 轨迹采集和处理 | @alan_cheng | — |
+| [SDD-0024](designs/proposals/SDD-0024-trajectory-projection-evolution-rl/design.md) | D | 轨迹投影：把 OTel 标准轨迹投影为自演进与在线 AgentRL 输入 | @alan_cheng | — |
+| [F_01_ask-user-otel-events](features/harness/F_01_ask-user-otel-events.md) | F | F_01 ask_user 跨中断 OTel 事件 | alan_cheng | 待核实 |
+| [F_01_task-scoped-web-research](features/harness/F_01_task-scoped-web-research.md) | F | F_01 任务级 Web 检索配置 | l_x_d | 待核实 |
+| [F_02_configured-paid-search](features/harness/F_02_configured-paid-search.md) | F | F_02 Configured Paid Search | m056838700 | 待核实 |
+| [F_02_genai-semconv-tool-spans](features/harness/F_02_genai-semconv-tool-spans.md) | F | GenAI 工具 Span 标准化 | alan_cheng | 待核实 |
+| [F_03_harness-providers-and-manifest-factory](features/harness/F_03_harness-providers-and-manifest-factory.md) | F | Harness Providers、DeepAgent IO Adapter 与 Manifest 工厂 | alan_cheng | 待核实 |
+| [F_04_authoritative-terminal-stream](features/harness/F_04_authoritative-terminal-stream.md) | F | F_04 Authoritative Terminal Stream | m056838700 | 待核实 |
+| [F_04_tool-result-llm-rendering](features/harness/F_04_tool-result-llm-rendering.md) | F | 工具结果面向模型的纯文本渲染 | alan_cheng | 待核实 |
+| [F_05_browser-task-integrity](features/harness/F_05_browser-task-integrity.md) | F | F_05 Browser Task Integrity | m056838700 | 待核实 |
+| [F_05_claude-turn-boundary-from-delivery-receipts](features/harness/F_05_claude-turn-boundary-from-delivery-receipts.md) | F | F_05 Claude Turn Boundaries from Delivery Receipts | alan_cheng | 待核实 |
+| [F_06_browser-execution-and-completion](features/harness/F_06_browser-execution-and-completion.md) | F | Browser Execution and Completion Boundaries | m056838700 | 待核实 |
+| [F_06_opt-in-stream-task-lifecycle](features/harness/F_06_opt-in-stream-task-lifecycle.md) | F | F_06 可选流式后台任务生命周期 | 待确认 | 待核实 |
+| [F_07_browser-jev-policy](features/harness/F_07_browser-jev-policy.md) | F | Browser Jev Policy with LLM Fallback | 待确认 | 待核实 |
+| [F_07_session-checkpointer-injection](features/harness/F_07_session-checkpointer-injection.md) | F | F_07 Session 级 checkpointer 注入 | 待确认 | 待核实 |
+| [F_07_third-party-harness-provider-packages](features/harness/F_07_third-party-harness-provider-packages.md) | F | 第三方 Harness Provider 包：entry point 发现与生成 skill | alan_cheng | 待核实 |
+| [F_08_browser-jev-handover](features/harness/F_08_browser-jev-handover.md) | F | Browser Jev Segmented Handover | 待确认 | 待核实 |
+| [F_08_provider-owned-model-config](features/harness/F_08_provider-owned-model-config.md) | F | Provider 自有的模型映射：`ModelChoice` + `model_config` | alan_cheng | 待核实 |
+| [F_09_auth-fallback-as-a-protocol-capability](features/harness/F_09_auth-fallback-as-a-protocol-capability.md) | F | 认证回退做成协议能力：`AUTH_FALLBACK` + 骨架统一流程 | alan_cheng | 待核实 |
+| [F_09_browser-runtime-phase-contract](features/harness/F_09_browser-runtime-phase-contract.md) | F | Browser runtime phase contracts and verified handover | 待确认 | 待核实 |
+| [F_10_browser-runtime-simplification](features/harness/F_10_browser-runtime-simplification.md) | F | Browser runtime simplification and shared execution facts | 待确认 | 待核实 |
+| [F_10_hot-replacing-installed-providers](features/harness/F_10_hot-replacing-installed-providers.md) | F | 已安装 provider 的热替换：按 RECORD 指纹重新导入 | alan_cheng | 待核实 |
+| [F_11_browser-p0-closure](features/harness/F_11_browser-p0-closure.md) | F | Browser P0 closure after runtime simplification | 待确认 | 待核实 |
+| [F_12_browser-jev-shared-observation](features/harness/F_12_browser-jev-shared-observation.md) | F | Shared observation and bounded Jev coverage after September 24 replay | 待确认 | 待核实 |
+| [F_13_browser-local-decision-loop](features/harness/F_13_browser-local-decision-loop.md) | F | Browser local decision loop and shared observation lifecycle | 待确认 | 待核实 |
+| [F_14_browser-model-usage-summary](features/harness/F_14_browser-model-usage-summary.md) | F | Browser model usage at task completion | 待确认 | 待核实 |
+| [F_15_browser-jev-decision-context](features/harness/F_15_browser-jev-decision-context.md) | F | Browser Jev decision context and handover repairs | 待确认 | 待核实 |
+| [F_16_browser-lean-guards](features/harness/F_16_browser-lean-guards.md) | F | Browser lean guards: general guarantees instead of special cases | 待确认 | 待核实 |
+| [F_17_browser-runtime-reduction](features/harness/F_17_browser-runtime-reduction.md) | F | Browser runtime reduction | 待确认 | 待核实 |
+| [F_18_browser-receipts-and-local-continuity](features/harness/F_18_browser-receipts-and-local-continuity.md) | F | Browser receipts, observation reuse and local continuity | 待确认 | 待核实 |
+| [F_19_browser-observation-first-results](features/harness/F_19_browser-observation-first-results.md) | F | Browser observation-first results | 待确认 | 待核实 |
+| [F_20261027_1810_ttse-plugin-runtime](features/F_20261027_1810_ttse-plugin-runtime.md) | F | TTSE 插件构造上下文与关闭生命周期 | xinyang_bali | 无独立 D：用户确认执行外部 TTSE Rail 插件适配方案，原文位于 D:/files/自演进/方案/ttse适配code agent。 |
+| [F_20261103_0928_model-group-routed-model](features/F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
+| [F_20261104_1720_tool-execution-environment](features/F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
+| [F_20261110_1922_team-goal-mode](features/F_20261110_1922_team-goal-mode.md) | F | Team Leader 与成员 Goal 模式实施与决策归档 | alan_cheng | [D-20261110-1903-team-goal-mode](designs/active/D-20261110-1903-team-goal-mode/design.md) |
+| [F_20261112_1120_goal-assessment-isolation](features/F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+| [F_20_react-iteration-limit](features/harness/F_20_react-iteration-limit.md) | F | F_20 ReAct 迭代耗尽后的结构化结果 | openJiuwen-bot | 待核实 |
+| [F_21_browser-decision-observation-handoff](features/harness/F_21_browser-decision-observation-handoff.md) | F | Browser decision observation and local handoff | 待确认 | 待核实 |
+| [F_21_cua-desktop-subagent](features/harness/F_21_cua-desktop-subagent.md) | F | cua_agent desktop subagent | kwangyyinc | 待核实 |
+| [F_22_agent-template-card-and-async-loader](features/harness/F_22_agent-template-card-and-async-loader.md) | F | AgentTemplate 卡片与异步加载器 | alan_cheng | 待核实 |
+| [F_22_browser-receipts-and-local-recovery](features/harness/F_22_browser-receipts-and-local-recovery.md) | F | Browser receipts and local recovery | 待确认 | 待核实 |
+| [F_22_cli-jiuwen-memory-rail-mount-and-switch](features/harness/F_22_cli-jiuwen-memory-rail-mount-and-switch.md) | F | F_22 CLI 挂载 JiuwenMemoryRail 与启用开关 | huangyuzhe | 待核实 |
+| [F_23_browser-reader-admission-and-stale-recovery](features/harness/F_23_browser-reader-admission-and-stale-recovery.md) | F | Browser reader admission and stale observation recovery | 待确认 | 待核实 |
+| [F_23_progressive-tool-discovery-metadata](features/harness/F_23_progressive-tool-discovery-metadata.md) | F | 渐进式工具发现元数据 | MengHan18 | 无独立 D：复用现有渐进式工具发现架构，仅增加向后兼容的卡片元数据扩展点 |
+| [F_24_browser-dispatch-facts-and-local-recovery](features/harness/F_24_browser-dispatch-facts-and-local-recovery.md) | F | Browser dispatch facts and local recovery | 待确认 | 待核实 |
+| [F_25_browser-local-capabilities-and-recovery](features/harness/F_25_browser-local-capabilities-and-recovery.md) | F | Browser local capabilities and recovery | 待确认 | 待核实 |
+| [F_26_browser-fact-handoff-and-stream-diagnostics](features/harness/F_26_browser-fact-handoff-and-stream-diagnostics.md) | F | Browser fact handoff and stream diagnostics | ShowHsiang | 待核实 |
+| [F_26_prompt-attachment-event-agent-loop](features/harness/F_26_prompt-attachment-event-agent-loop.md) | F | Prompt Attachment Agent Loop 事件接入 | yangzequ | 待核实 |
+| [F_27_browser-local-intent-and-reader-decisions](features/harness/F_27_browser-local-intent-and-reader-decisions.md) | F | Browser local intent continuity and reader decisions | ShowHsiang | 待核实 |
+| [F_27_tool-registration-event-bridge](features/harness/F_27_tool-registration-event-bridge.md) | F | tool.register 启动工具登记桥接 | 待确认 | 待核实 |
+| [F_28_browser-source-and-local-continuity](features/harness/F_28_browser-source-and-local-continuity.md) | F | Browser source retention and local continuity after develop integration | ShowHsiang | 待核实 |
+| [F_28_subagent-registration-event-bridge](features/harness/F_28_subagent-registration-event-bridge.md) | F | agent.register 启动 SubAgent 登记桥接 | 待确认 | 待核实 |
+| [F_29_browser-shared-state-and-source-delivery](features/harness/F_29_browser-shared-state-and-source-delivery.md) | F | Browser shared-state lifecycle and complete retained-source delivery | ShowHsiang | 待核实 |
+| [F_30_browser-output-and-dispatch-contracts](features/F_30_browser-output-and-dispatch-contracts.md) | F | Browser output limits and local dispatch contracts | ShowHsiang | 无独立 D：Implements the approved multiversion analysis section 19 using existing browser contracts. |
+| [B_20261104_2030_cancellation-cause-lifecycle](bugfix/core_runtime/B_20261104_2030_cancellation-cause-lifecycle.md) | B | 压缩取消一律误报 failed 及标记生命周期残留窗口缺陷 | CharlesWang2030 | 无独立 D：c4e52b7c 引入 cancellation cause 注册表属于常规缺陷修复，未归档独立设计；本次为对该提交检视发现的标记生命周期缺陷的后续修复，沿用注册表现有契约（TTL、非消费式 resolve、前缀继承）。 |
+| [B_20261114_1107_interactive-memory-turn](bugfix/harness/B_20261114_1107_interactive-memory-turn.md) | B | 交互式中断恢复后记忆丢失修复 | robin1217 | 无独立 D：本次按对话中确认的 D3 收敛方案修复，未建立独立 D 文档；外部 F08 的 D3 是决策编号，不是设计资产标识。 |
+| [S_01_public-api-and-construction](specs/harness/S_01_public-api-and-construction.md) | S | S_01 公开 API 表面与构造流 | yangzequ | — |
+| [S_02_deep-agent-architecture](specs/harness/S_02_deep-agent-architecture.md) | S | S_02 DeepAgent 架构 | yangzequ | — |
+| [S_03_task-loop](specs/harness/S_03_task-loop.md) | S | S_03 TaskLoop 事件体系 | yangzequ | — |
+| [S_04_rails-contract](specs/harness/S_04_rails-contract.md) | S | S_04 Rails 契约 | yangzequ | — |
+| [S_05_tools-contract](specs/harness/S_05_tools-contract.md) | S | S_05 工具契约 | yangzequ | — |
+| [S_06_prompts-and-l10n](specs/harness/S_06_prompts-and-l10n.md) | S | S_06 Prompts 与 i18n | yangzequ | — |
+| [S_07_skill-library-state](specs/harness/S_07_skill-library-state.md) | S | S_07 Skill 库开关状态 | yangzequ | — |
+| [S_08_security-engine](specs/harness/S_08_security-engine.md) | S | S_08 安全引擎 | yangzequ | — |
+| [S_09_workspace](specs/harness/S_09_workspace.md) | S | S_09 Workspace | yangzequ | — |
+| [S_10_subagent-runtime](specs/harness/S_10_subagent-runtime.md) | S | S_10 SubAgent 运行时 | yangzequ | — |
+| [S_11_goal-and-evaluation](specs/harness/S_11_goal-and-evaluation.md) | S | S_11 Goal 与评估 | yangzequ | — |
+| [S_12_manifest-declarative-assembly](specs/harness/S_12_manifest-declarative-assembly.md) | S | S_12 Manifest 声明式装配 | yangzequ | — |
+| [S_13_resources-packages](specs/harness/S_13_resources-packages.md) | S | S_13 资源包加载（Plugin / AgentTemplate） | yangzequ | — |
+| [S_14_lsp-integration](specs/harness/S_14_lsp-integration.md) | S | S_14 LSP 集成 | yangzequ | — |
+| [S_15_cli-and-config](specs/harness/S_15_cli-and-config.md) | S | S_15 CLI 与配置 | yangzequ | — |
+| [S_16_kv-cache-subagent-lifecycle](specs/harness/S_16_kv-cache-subagent-lifecycle.md) | S | S_16 KV Cache 子代理生命周期 | MengHan18 | — |
+| [S_17_personal-context](specs/harness/S_17_personal-context.md) | S | S_17 Personal Context | yangzequ | — |
+| [S_18_subagents-and-lifecycle](specs/harness/S_18_subagents-and-lifecycle.md) | S | S_18 SubAgent 预设与生命周期 | yangzequ | — |
+| [S_19_harness-providers](specs/harness/S_19_harness-providers.md) | S | S_19 Harness Providers（协议实现、IO Adapter 与 Manifest 工厂） | alan_cheng | — |
+
+<a id="module-harness-moa"></a>
+
+## harness/moa
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-harness-rails"></a>
+
+## harness/rails
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F-20261107-1700-coding-document-memory](features/F_20261107_1700_coding-document-memory.md) | F | Coding 文档记忆 Rail | Wang Tao | 无独立 D：依据本会话已确认的跨仓 Coding 文档记忆方案及后续交互轮次复用决定；AutoMemory 保留宿主原有开关。 |
+
+<a id="module-harness-subagents"></a>
+
+## harness/subagents
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261029_1852_optional-handoff-and-resume](features/F_20261029_1852_optional-handoff-and-resume.md) | F | Optional browser handoff recovery and invocation-exit lifecycle | ShowHsiang | 无独立 D：Implements the approved consolidated multiversion report section 22 using existing browser contracts. |
+| [B_20261102_1733_browser-pr-contract-review](bugfix/harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
+
+<a id="module-harness-tools-browser_move"></a>
+
+## harness/tools/browser_move
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261029_1852_optional-handoff-and-resume](features/F_20261029_1852_optional-handoff-and-resume.md) | F | Optional browser handoff recovery and invocation-exit lifecycle | ShowHsiang | 无独立 D：Implements the approved consolidated multiversion report section 22 using existing browser contracts. |
+
+<a id="module-harness-tools-browser_move-decision"></a>
+
+## harness/tools/browser_move/decision
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261102_1733_browser-pr-contract-review](bugfix/harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
+
+<a id="module-harness-tools-subagent"></a>
+
+## harness/tools/subagent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261102_1733_browser-pr-contract-review](bugfix/harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
+
+<a id="module-harness_providers"></a>
+
+## harness_providers
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261110-1839-leader-external-harness](designs/active/D-20261110-1839-leader-external-harness/design.md) | D | Leader 三方 Harness 插拔设计方案 | alan_cheng | — |
+| [F_20261104_1638_drop-llm-span-cost-attrs](features/F_20261104_1638_drop-llm-span-cost-attrs.md) | F | LLM span 去掉 usage cost 属性（openjiuwen.gen_ai.usage.*_cost） | weixin_39960157 | 无独立 D：纯删减类变更（去掉一处已定属性的发射），无方案级取舍需要独立设计；键的引入背景与命名迁移见 |
+
+<a id="module-symphony-shared-fingerprint"></a>
+
+## symphony/shared/fingerprint
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261109_1721_symphony-hidden-skill-scan](bugfix/openjiuwen/symphony/B_20261109_1721_symphony-hidden-skill-scan.md) | B | Symphony 忽略技能归档和隐藏资产 | lin-xiaoyu | 无独立 D：技能文件夹扫描的局部修复。 |
+
+<a id="module-unclassified"></a>
+
+## 未分类
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [README](designs/README.md) | D | 设计资产 | 待确认 | — |
+| [REGISTRY](designs/REGISTRY.md) | D | SDD 编号台账 (REGISTRY) | 待确认 | — |
+| [SDD-0001](designs/proposals/SDD-0001-sample-design/design.md) | D | 示例设计文档（脚手架自带，可删除） | @your-handle | — |
+| [legacy-documents](designs/legacy-documents.md) | D | 旧格式设计资料 | 待确认 | — |
+| [migration-20261026](designs/migration-20261026.md) | D | 设计文档迁移与跨仓引用 | 待确认 | — |
+| [swarmchat_design](designs/archive/SSD-0012-swarmchat-design/swarmchat_design.md) | D | 群聊设计 | 待确认 | — |

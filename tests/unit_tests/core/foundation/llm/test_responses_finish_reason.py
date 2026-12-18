@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
-from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     ResponsesStreamInterruptedError,
@@ -143,8 +143,8 @@ async def test_invoke_without_terminal_event_raises_interrupted(events):
     assert exc_info.value.reason == ResponsesStreamInterruptedError.MISSING_CLOSING_EVENT
 
 
-def _responses_client() -> OpenAIModelClient:
-    return OpenAIModelClient(
+def _responses_client() -> ResponsesModelClient:
+    return ResponsesModelClient(
         ModelRequestConfig(model=_MODEL),
         ModelClientConfig(
             client_provider="OpenAI",

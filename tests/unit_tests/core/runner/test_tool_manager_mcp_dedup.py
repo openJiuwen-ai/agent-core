@@ -303,3 +303,37 @@ async def test_refresh_tool_server_replaces_existing_tools_instead_of_failing() 
         f"{cfg.server_id}.{cfg.server_name}.gamma",
     ]
     assert mgr.get_tool(f"{cfg.server_id}.{cfg.server_name}.beta") is None
+
+
+@pytest.mark.asyncio
+async def test_add_tool_server_strips_allowed_tools_from_stored_config() -> None:
+    """The shared registry stores connection identity only.
+
+    ``allowed_tools`` is an agent-level policy; a config carrying it must not
+    leak to other agents that mount the same server_id through configs handed
+    back by ``get_mcp_server_config`` (ops.mcp.connect publish, extension
+    binder, browser tools).
+    """
+    mgr = ToolMgr()
+    cfg = _make_server_config(server_id="allow-srv").model_copy(
+        update={"allowed_tools": ["alpha"]}
+    )
+
+    fake_client = MagicMock()
+    fake_client.connect = AsyncMock(return_value=True)
+    fake_client.list_tools = AsyncMock(
+        return_value=[_make_tool_card("alpha", cfg.server_id, cfg.server_name)]
+    )
+    fake_client.disconnect = AsyncMock(return_value=True)
+
+    with patch.object(ToolMgr, "_create_client", staticmethod(lambda c: fake_client)):
+        await mgr.add_tool_server(cfg)
+
+    stored = mgr.get_mcp_server_config(cfg.server_id)
+    assert stored is not None
+    assert stored.allowed_tools is None
+    # Connection identity survives intact.
+    assert stored.server_id == cfg.server_id
+    assert stored.server_path == cfg.server_path
+    assert stored.params == cfg.params
+

@@ -5,6 +5,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from openjiuwen.core.foundation.llm.model import Model
@@ -15,8 +16,10 @@ from openjiuwen.core.foundation.llm.model_clients.openai_model_client import (
     _parse_gateway_stream_line,
     _should_omit_authorization,
 )
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.config import LLMAuthMode, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.utils.openai_urls import normalize_openai_base_url
+from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 
 
 class _Obj:
@@ -753,3 +756,65 @@ async def test_affinity_stream_keeps_plain_http_error_body(monkeypatch):
             chunk
             async for chunk in client._iter_affinity_gateway_stream({"model": "qwen"})
         ]
+
+
+_RESPONSES_OK_STREAM = (
+    "event: response.output_text.delta\n"
+    'data: {"delta":"ok"}\n\n'
+    "event: response.completed\n"
+    'data: {"response":{"id":"resp-1","status":"completed"}}\n\n'
+)
+
+
+# The affinity gateway speaks Chat Completions only. In Responses mode, however the client is
+# built, affinity is reported as unsupported with one warning, and no affinity fields are sent.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build", ["factory", "direct"])
+async def test_responses_mode_turns_affinity_off_with_one_warning(monkeypatch, build):
+    requests = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=_RESPONSES_OK_STREAM, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(
+        ResponsesModelClient,
+        "_make_responses_transport",
+        lambda self, *, timeout: OpenAIAccountResponsesTransport(transport=httpx.MockTransport(handler)),
+    )
+    client_config = ModelClientConfig(
+        client_provider="OpenAI",
+        api_key="mock-api-key",
+        api_base="https://example.test/v1",
+        api_mode="responses",
+        extensions={"kv_cache": {"mode": "affinity"}},
+        verify_ssl=False,
+    )
+    if build == "factory":
+        model = Model(client_config, ModelRequestConfig(model="qwen"))
+    else:
+        model = object.__new__(Model)
+        model._client = OpenAIModelClient(ModelRequestConfig(model="qwen"), client_config)
+    sdk_client = AsyncMock()
+
+    with patch.object(OpenAIModelClient, "_create_async_openai_client", return_value=sdk_client), patch(
+        "openjiuwen.core.foundation.llm.model_clients.responses_model_client.llm_logger"
+    ) as logger:
+        hint = model.build_kv_cache_affinity_invoke_kwargs(
+            session_id="sess",
+            parent_session_id="parent",
+            turn_num=2,
+            enable_kv_cache_affinity=True,
+        )
+        await model.invoke("hello", **hint)
+        evicted = await model.evict_kvc(session_id="sess", parent_session_id="parent")
+        supported = [model.supports_kv_cache_affinity(), model.supports_kv_cache_affinity()]
+
+    assert hint == {}
+    assert evicted is False
+    assert supported == [False, False]
+    assert len(requests) == 1
+    assert {"parent_session_id", "turn_num", "agent_hint"}.isdisjoint(json.loads(requests[0].content))
+    sdk_client.chat.completions.create.assert_not_called()
+    logger.warning.assert_called_once()
+    assert "Chat Completions only" in logger.warning.call_args.args[0]
