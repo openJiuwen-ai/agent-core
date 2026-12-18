@@ -287,7 +287,13 @@ class LSPServerManager:
         try:
             await asyncio.wait_for(task, timeout=active_config.startup_timeout / 1000)
         except asyncio.TimeoutError:
+            # Let the cancelled startup unwind (its CancelledError branch stops
+            # the already-spawned subprocess) before forgetting the instance.
             task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
             self._log_server_error(
                 active_config.server_id,
                 RuntimeError(f"Server start timeout after {active_config.startup_timeout}ms"),
