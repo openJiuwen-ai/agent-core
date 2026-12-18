@@ -122,7 +122,8 @@ def reply_items_summary(metadata: Any) -> Any:
 
 def saved_items_value(metadata: Any) -> Optional[Mapping[str, Any]]:
     """The saved reply items in ``metadata`` when agent-core can read them (version 1 with an
-    ``items`` list), else None."""
+    ``items`` list), else None.
+    """
     if not isinstance(metadata, Mapping):
         return None
     saved = metadata.get(RESPONSES_ITEMS_KEY)
