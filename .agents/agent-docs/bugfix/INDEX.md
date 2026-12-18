@@ -34,6 +34,7 @@ generated: true
 | [core/graph](#module-core-graph) |
 | [core/runner](#module-core-runner) |
 | [core/runner/callback](#module-core-runner-callback) |
+| [core/foundation/tool](#module-core-foundation-tool) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
 | [core/session](#module-core-session) |
 | [core/session/checkpointer](#module-core-session-checkpointer) |
@@ -274,6 +275,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261127_2030_trigger-parallel-session-injection](openjiuwen/core/B_20261127_2030_trigger-parallel-session-injection.md) | B | trigger_parallel 回调会话注入串用修复 | zhangzj | 无独立 D：对既有 AsyncCallbackFramework 契约的小范围实现缺陷修复，未形成独立设计文档。 |
 | [B_20261203_0832_signature-cache-pins-rails](agent_rl/B_20261203_0832_signature-cache-pins-rails.md) | B | 回调签名缓存以 bound method 为 key，钉住 rail 导致长跑 OOM | TronZhang | 无独立 D：迁移期定位到的宿主内存泄漏，与 verl 版本无关，随离线 RL 迁移一并修复。 |
+| [B_20261118_1133_tool-enum-schema](core_runtime/B_20261118_1133_tool-enum-schema.md) | B | 工具枚举参数的 JSON 类型推断修复 | liaojunzhuo-sefonsoft | 无独立 D：单模块修复既有 Enum 类型注解的 Schema 生成错误，不新增公开接口或改变枚举合法值契约。 |
 
 <a id="module-core-runner-drunner-dmessage_queue"></a>
 
