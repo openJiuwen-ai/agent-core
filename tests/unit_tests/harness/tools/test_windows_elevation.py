@@ -34,22 +34,38 @@ def _output(stdout: str, stderr: str = "", exit_code: int = 0):
     return SimpleNamespace(code=StatusCode.SUCCESS.code, message="", data=data)
 
 
+@pytest.mark.parametrize("tool_class", [BashTool, PowerShellTool])
+@pytest.mark.parametrize("language", ["cn", "en"])
+def test_tool_card_explains_runas_wait_and_timeout(tool_class, language):
+    description = tool_class(MagicMock(), language=language).card.description
+    assert "Start-Process -Verb RunAs" in description
+    assert "-Wait" in description
+    assert "unknown" in description
+
+
 @pytest.mark.parametrize("command", [
     "Get-Service", "Start-Process app", "Start-Process $program -Verb RunAs",
     "Start-Process app -Verb Open -ArgumentList '-Verb RunAs'", "Write-Output '" + _COMMAND + "'",
     _COMMAND + " | Write-Output", _COMMAND + "; other", _COMMAND + "\nother",
     _COMMAND + " -Verb RunAs", _COMMAND + " -Wait -Wait", _COMMAND + " > out",
     'Start-Process app -Verb RunAs -ArgumentList "$args"',
+    """Start-Process app -Verb '"RunAs"'""", "Start-Process ' ' -Verb RunAs",
 ])
 def test_no_rewrite_for_ordinary_or_non_literal_commands(command):
     assert observed_launch(command) is None
 
 
-@pytest.mark.parametrize("command", [_COMMAND, _WAIT, 'Start-Process fixture.exe -Verb "RunAs"'])
-def test_single_literal_launch_preserves_arguments(command):
+@pytest.mark.parametrize(("command", "parameters"), [
+    (_COMMAND, "'fixture.exe', 'check name'"),
+    (_WAIT, "'fixture.exe', 'check name'"),
+    ('Start-Process fixture.exe -Verb "RunAs"', "'fixture.exe', ''"),
+    ("""Start-Process "a'b.exe" -Verb RunAs -ArgumentList 'it''s $literal'""", "'a''b.exe', 'it''s $literal'"),
+])
+def test_single_literal_launch_preserves_arguments(command, parameters):
     script = observed_launch(command)
-    assert script.count("Start-Process") == script.count("-Wait") == script.count("-PassThru") == 1
-    assert command.split(" |")[0] in script
+    assert script.count("[System.Diagnostics.Process]::Start($info)") == script.count("$child.WaitForExit()") == 1
+    assert f"::new({parameters})" in script
+    assert "$info.UseShellExecute = $true" in script and "$info.Verb = 'RunAs'" in script
     assert "Select-Object" not in script
 
 
@@ -129,23 +145,43 @@ async def test_ordinary_failure_does_not_request_elevation(operation):
 
 
 @pytest.mark.parametrize(("response", "expected"), [
-    ("[pscustomobject]@{ExitCode=5}", ("child", 5)),
+    ("return $null", ("child", None)),
     ("throw [System.ComponentModel.Win32Exception]::new(1223)", ("launch", 1223)),
 ])
 def test_generated_script_against_inert_powershell_function(response, expected):
     executable = shutil.which("powershell") or shutil.which("pwsh")
     if not executable:
         pytest.skip("No PowerShell interpreter")
-    script = observed_launch(_COMMAND).replace("Start-Process", "Test-Launch")
-    assert "Start-Process" not in script
+    script = observed_launch(_COMMAND).replace("[System.Diagnostics.Process]::Start($info)", "Test-Launch $info")
+    assert "::Start(" not in script
     stub = """
 function Test-Launch {
-    [CmdletBinding()]param($Verb, $FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru)
-    if (!$Wait -or !$PassThru -or $ArgumentList -ne 'check name') {throw 'Wrong arguments'}
+    param($Info)
+    if ($Info.FileName -ne 'fixture.exe' -or $Info.Arguments -ne 'check name') {throw 'Wrong arguments'}
+    if (!$Info.UseShellExecute -or $Info.Verb -ne 'RunAs') {throw 'Wrong launch settings'}
     """ + response + "\n}\n"
     output = subprocess.run(
         [executable, "-NoProfile", "-NonInteractive", "-Command", stub + script],
         capture_output=True, check=True, timeout=20,
     )
-    report = json.loads(output.stdout.decode("ascii", errors="replace"))
+    report = json.loads(output.stdout.decode("utf-8"))
     assert (report["stage"], report["code"]) == expected
+
+
+def test_native_launch_error_survives_powershell(tmp_path):
+    executable = shutil.which("powershell") or shutil.which("pwsh")
+    if not executable:
+        pytest.skip("No PowerShell interpreter")
+    missing = str(tmp_path / "missing.exe").replace("'", "''")
+    script = observed_launch(f"Start-Process -Verb RunAs -FilePath '{missing}'")
+    script = script.replace("$info.UseShellExecute = $true", "$info.UseShellExecute = $false")
+    script = script.replace("$info.Verb = 'RunAs'", "")
+    assert "RunAs" not in script and "$info.UseShellExecute = $false" in script
+    output = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, check=True, timeout=20,
+    )
+    report = json.loads(output.stdout.decode("utf-8"))
+    assert report["stage"] == "launch"
+    assert report["code"] == 2
+    assert report["message"]

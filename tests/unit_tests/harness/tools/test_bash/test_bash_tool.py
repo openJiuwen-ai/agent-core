@@ -263,17 +263,19 @@ async def test_small_output_not_persisted(sys_op) -> None:
 @pytest.mark.skipif(os.name != "nt", reason="Local Windows PowerShell dispatch")
 async def test_elevated_launch_checks_original_command_and_observes_child(sys_op, monkeypatch):
     shell = sys_op.shell()
-    command = "Start-Process -Verb RunAs -FilePath 'fixture.exe'"
+    command = "Start-Process -Verb RunAs -FilePath 'cmd.exe' -ArgumentList '/d /c exit 5'"
     create_process = shell._create_subprocess
     calls = []
 
-    async def fake_launch(script, *args, **kwargs):
+    async def non_elevated_launch(script, *args, **kwargs):
         calls.append(script)
-        assert script.count("Start-Process") == 1
-        stub = "function Test-Launch { [pscustomobject]@{ExitCode=5} }\n"
-        return await create_process(stub + script.replace("Start-Process", "Test-Launch"), *args, **kwargs)
+        # Exercise a real exit code without ever asking for elevation in CI.
+        script = script.replace("$info.UseShellExecute = $true", "$info.UseShellExecute = $false")
+        script = script.replace("$info.Verb = 'RunAs'", "$info.CreateNoWindow = $true")
+        assert "RunAs" not in script and "$info.UseShellExecute = $false" in script
+        return await create_process(script, *args, **kwargs)
 
-    monkeypatch.setattr(shell, "_create_subprocess", fake_launch)
+    monkeypatch.setattr(shell, "_create_subprocess", non_elevated_launch)
     monkeypatch.setattr(shell, "_check_allowlist", lambda raw, kind: False)
     denied = await BashTool(sys_op).invoke({"command": command})
     assert not denied.success and not calls
@@ -287,13 +289,19 @@ async def test_elevated_launch_checks_original_command_and_observes_child(sys_op
 @pytest.mark.asyncio
 async def test_timeout_returns_collected_output(sys_op) -> None:
     tool = BashTool(sys_op)
-    # echo runs first, then sleep blows the 1s timeout: the kill must not drop
-    # the output already collected before it.
-    # cmd.exe treats a semicolon as literal text, not a command separator.
-    command = "Write-Output partial; Start-Sleep -Seconds 5" if os.name == "nt" else "echo partial; sleep 5"
-    res = await tool.invoke({"command": command, "timeout": 1})
+    if os.name == "nt":
+        # Neither cmdlet triggers automatic PowerShell detection.
+        inputs = {
+            "command": "Write-Output partial; Start-Sleep -Seconds 5",
+            "shell_type": "powershell",
+            "timeout": 2,
+        }
+    else:
+        inputs = {"command": "echo partial; sleep 5", "timeout": 1}
+    res = await tool.invoke(inputs)
     assert res.success is False
-    assert "partial" in res.data["content"]
+    assert "execution timeout" in res.error
+    assert "Stdout: partial" in res.data["content"]
 
 
 # ── empty command ─────────────────────────────────────────────
