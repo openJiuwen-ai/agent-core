@@ -260,11 +260,38 @@ async def test_small_output_not_persisted(sys_op) -> None:
 # ── timeout surfaces collected output ─────────────────────────
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Local Windows PowerShell dispatch")
+async def test_elevated_launch_checks_original_command_and_observes_child(sys_op, monkeypatch):
+    shell = sys_op.shell()
+    command = "Start-Process -Verb RunAs -FilePath 'fixture.exe'"
+    create_process = shell._create_subprocess
+    calls = []
+
+    async def fake_launch(script, *args, **kwargs):
+        calls.append(script)
+        assert script.count("Start-Process") == 1
+        stub = "function Test-Launch { [pscustomobject]@{ExitCode=5} }\n"
+        return await create_process(stub + script.replace("Start-Process", "Test-Launch"), *args, **kwargs)
+
+    monkeypatch.setattr(shell, "_create_subprocess", fake_launch)
+    monkeypatch.setattr(shell, "_check_allowlist", lambda raw, kind: False)
+    denied = await BashTool(sys_op).invoke({"command": command})
+    assert not denied.success and not calls
+    monkeypatch.setattr(shell, "_check_allowlist", lambda raw, kind: raw == command)
+    result = await BashTool(sys_op).invoke({"command": command})
+    assert not result.success
+    assert result.data["windows_elevation"]["child_exit_code"] == 5
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_timeout_returns_collected_output(sys_op) -> None:
     tool = BashTool(sys_op)
     # echo runs first, then sleep blows the 1s timeout: the kill must not drop
     # the output already collected before it.
-    res = await tool.invoke({"command": "echo partial; sleep 5", "timeout": 1})
+    # cmd.exe treats a semicolon as literal text, not a command separator.
+    command = "Write-Output partial; Start-Sleep -Seconds 5" if os.name == "nt" else "echo partial; sleep 5"
+    res = await tool.invoke({"command": command, "timeout": 1})
     assert res.success is False
     assert "partial" in res.data["content"]
 
