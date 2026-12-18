@@ -40,3 +40,15 @@ class GuardrailContentType(Enum):
     MESSAGES = "messages"
     TOOL_CALL = "tool_call"
     RAW = "raw"
+
+
+class GuardrailAction(Enum):
+    """Enforcement action taken when a guardrail detects a risk.
+
+    Attributes:
+        BLOCK: Block execution by raising GuardrailError or AbortError (default)
+        WARN: Log and notify via on_risk callback without interrupting execution
+    """
+
+    BLOCK = "block"
+    WARN = "warn"
