@@ -673,7 +673,6 @@ class PersonalContext:
 
     async def _knowledge_maintenance_status(self) -> dict[str, object]:
         """Read the active or most recent independent knowledge maintenance result."""
-        from copy import deepcopy
         from .knowledge_maintenance import read_state
 
         task = self._knowledge_maintenance_task

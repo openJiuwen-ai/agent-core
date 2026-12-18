@@ -61,6 +61,11 @@ def _fingerprint(root: Path, relative: str, relocations: Mapping[str, str]) -> s
     return body_fingerprint(root, relative, relocations, markdown=markdown)
 
 
+def document_version(root: Path, relative: str) -> str:
+    """The currently readable version, without applying a relocation plan."""
+    return _fingerprint(root, relative, {})
+
+
 def fingerprints(root: Path, relocations: Mapping[str, str] | None = None) -> dict[str, str]:
     from .context_pipeline import _assert_no_symlinks, _path_is_file, _walk_tree_paths
 

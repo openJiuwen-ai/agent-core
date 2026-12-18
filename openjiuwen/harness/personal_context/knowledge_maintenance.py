@@ -9,7 +9,8 @@ import hashlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -20,11 +21,19 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import BaseMessage, Model, SystemMessage, UserMessage
 
 from . import context_levels, maintenance_edits
-from ._model_retry import ModelRetryFactory, invoke_model
+from ._model_retry import ModelRetryFactory, invoke_model, model_result_text
 from ._publication import commit_publication
 from ._run_token_usage import RunUsage, model_usage_phase, run_usage_scope, summarize_run_usage
+from ._workspace_io import (
+    assert_plain_path, atomic_write, cancel_safe_to_thread, copy_tree, extended_path, is_managed_tree_link,
+    is_program_description, path_exists, path_is_dir, path_is_file, remove_tree_entry, snapshot,
+    walk_tree_paths, workspace_digest,
+)
 from .config import PersonalContextConfig
-from .context_guidance import _usage, _visit_count
+from .context_guidance import recent_visits
+from .context_pipeline import (
+    knowledge_candidate, maintenance_decision, maintenance_failure_reason, validate_knowledge_publication_links,
+)
 from .context_retirement import create_run_sandbox, release_sandbox
 from .context_usage import context_update_lock, publish_with_usage
 from .path_safety import service_storage_segment
@@ -39,8 +48,8 @@ _MAX_STATE_RECORDS = 10000
 _STATE_NAME = "knowledge_maintenance.json"
 _RANK_PENALTY = timedelta(days=3)
 
-_QUEUE_APPLY = Callable[[], Awaitable[dict]]
-QueueSubmission = Callable[[_QUEUE_APPLY], Awaitable[dict | None]]
+MaintenanceApply = Callable[[], Awaitable[dict]]
+QueueSubmission = Callable[[MaintenanceApply], Awaitable[dict | None]]
 
 _PROMPT = (
     "You are the PersonalContext knowledge maintenance Agent. Input is a JSON object describing an "
@@ -58,7 +67,7 @@ _PROMPT = (
 
 
 def _now() -> datetime:
-    return datetime.now().astimezone()
+    return datetime.now(UTC).astimezone()
 
 
 def _stamp(value: object) -> datetime | None:
@@ -86,12 +95,10 @@ def limits(directories: int, documents: int) -> tuple[int, int]:
 
 
 def read_state(home: Path) -> dict:
-    from . import context_pipeline as pipeline
-
     path = home / "state" / _STATE_NAME
     try:
-        pipeline._assert_path_chain_no_symlinks(path)
-        value = json.loads(pipeline._extended_path(path).read_text(encoding="utf-8"))
+        assert_plain_path(path)
+        value = json.loads(extended_path(path).read_text(encoding="utf-8"))
         if isinstance(value, dict) and value.get("version") == 1:
             for key in ("pending", "exceptions", "result"):
                 if not isinstance(value.get(key), dict):
@@ -99,69 +106,62 @@ def read_state(home: Path) -> dict:
             return value
     except FileNotFoundError:
         pass
-    except (BaseError, OSError, UnicodeError, ValueError) as exc:
+    except (BaseError, OSError, ValueError) as exc:
         logger.warning("PersonalContext maintenance state could not be loaded (%s)", type(exc).__name__)
     return {"version": 1, "pending": {}, "exceptions": {}, "result": {}}
 
 
 def _save(home: Path, state: dict) -> None:
-    from . import context_pipeline as pipeline
-
     path = home / "state" / _STATE_NAME
     try:
-        pipeline._assert_path_chain_no_symlinks(path)
-        pipeline._atomic_write(path, json.dumps(state, ensure_ascii=False).encode("utf-8"))
+        assert_plain_path(path)
+        atomic_write(path, json.dumps(state, ensure_ascii=False).encode("utf-8"))
     except (BaseError, OSError) as exc:
         logger.warning("PersonalContext maintenance state could not be saved (%s)", type(exc).__name__)
 
 
-def _fingerprint_document(root: Path, relative: str) -> str:
-    return context_levels._fingerprint(root, relative, {})
-
-
 def _directories(home: Path, config: PersonalContextConfig, state: dict) -> list[dict]:
-    from . import context_pipeline as pipeline
-
     root = home / "workspace" / "context"
-    if not pipeline._path_is_dir(root):
+    if not path_is_dir(root):
         return []
-    entries = [root, *pipeline._walk_tree_paths(root)]
+    entries = [root, *walk_tree_paths(root)]
     if not entries:
         return []
     by_directory: dict[Path, dict] = {}
     stored_levels = context_levels.read_levels(home)
-    usage = _usage(home)
+    visit_count = recent_visits(home)
     for path in entries:
-        if pipeline._path_is_link_or_reparse(path):
+        if is_managed_tree_link(path):
             continue
-        if pipeline._path_is_dir(path):
+        if path_is_dir(path):
             item = by_directory.setdefault(path, {"documents": [], "pages": 0, "subdirectories": 0})
             if path != root:
                 parent = by_directory.setdefault(path.parent, {"documents": [], "pages": 0, "subdirectories": 0})
                 parent["subdirectories"] += 1
             continue
-        if path.suffix.casefold() != ".md" or not pipeline._path_is_file(path):
+        if path.suffix.casefold() != ".md" or not path_is_file(path):
             continue
         relative = path.relative_to(root).as_posix()
         item = by_directory.setdefault(path.parent, {"documents": [], "pages": 0, "subdirectories": 0})
-        if not pipeline._is_program_description(path):
+        is_description = is_program_description(path)
+        if not is_description:
             item["pages"] += 1
         try:
             level = stored_levels.get(relative)
-            safe_path = pipeline._extended_path(path)
-            threshold = maintenance_edits.DESCRIPTION_CHARS if pipeline._is_program_description(path) else maintenance_edits.PAGE_CHARS
+            safe_path = extended_path(path)
+            threshold = maintenance_edits.DESCRIPTION_CHARS if is_description else maintenance_edits.PAGE_CHARS
             if level not in {"rules", "balanced"} and safe_path.stat().st_size <= threshold:
                 continue
             markdown = safe_path.read_text(encoding="utf-8")
             long = maintenance_edits.is_long(relative, markdown)
             if not long and level not in {"rules", "balanced"}:
                 continue
-            fingerprint = _fingerprint_document(root, relative)
+            fingerprint = context_levels.document_version(root, relative)
             if long and fingerprint in state["exceptions"]:
                 continue
-            score = _visit_count(usage.get(relative, {}))
+            score = visit_count(relative)
             item["documents"].append((relative, fingerprint, long, score))
-        except (BaseError, OSError, UnicodeError, ValueError):
+        except (BaseError, OSError, ValueError):
             # An unrelated legacy page must not block processing other folders.
             continue
     pending = state["pending"]
@@ -175,7 +175,7 @@ def _directories(home: Path, config: PersonalContextConfig, state: dict) -> list
         if not (pages or children or docs):
             continue
         relative = directory.relative_to(root).as_posix()
-        version = pipeline._digest(repr((pages, children, [(row[0], row[1]) for row in docs])))
+        version = workspace_digest(repr((pages, children, [(row[0], row[1]) for row in docs])))
         previous = pending.get(relative)
         if not isinstance(previous, dict):
             previous = {}
@@ -224,14 +224,12 @@ def _change_failure(state: dict, relative: str, *, failure: bool) -> None:
 
 
 async def _ask(model: Model, retry: ModelRetryFactory | None, content: str, *, system: str) -> str:
-    from . import context_pipeline as pipeline
-
     with model_usage_phase("maintenance"):
         response = await invoke_model(model, cast(list[BaseMessage], [
             SystemMessage(content=system),
             UserMessage(content=content),
         ]), retry)
-    text = pipeline._model_result_text(response)
+    text = model_result_text(response)
     if not text:
         raise ValueError("empty model response")
     return text
@@ -240,32 +238,30 @@ async def _ask(model: Model, retry: ModelRetryFactory | None, content: str, *, s
 async def _publish_batch(
     home: Path, candidate: Path, result: dict, may_work: Callable[[], bool],
 ) -> dict:
-    from . import context_pipeline as pipeline
-
     live = home / "workspace" / "context"
     if not may_work():
         return {"status": "deferred"}
     try:
         async with context_update_lock(home, timeout=0):
-            snapshot = await pipeline._cancel_safe_to_thread(pipeline._snapshot_managed_files, live)
-            if snapshot != result["baseline"] or not may_work():
+            baseline_snapshot = await cancel_safe_to_thread(snapshot, live)
+            if baseline_snapshot != result["baseline"] or not may_work():
                 return {"status": "deferred"}
 
             def commit() -> None:
                 if result["changed"]:
                     # Source metadata may have changed independently while the Agent drafted.
-                    pipeline._validate_reference_graph(
-                        candidate, final_context_root=live, source_root=home / "workspace" / "source-meta",
-                        repairable=False, changed_paths=result["changed"], baseline_root=live,
+                    validate_knowledge_publication_links(
+                        candidate, live=live, source=home / "workspace" / "source-meta",
+                        changed=result["changed"], baseline=live,
                     )
                 previous = context_levels.read_levels(home)
                 versions = context_levels.fingerprints(candidate)
-                first = not pipeline._path_exists(home / context_levels.LEGACY_LEVELS_MARKER)
+                first = not path_exists(home / context_levels.LEGACY_LEVELS_MARKER)
                 new = context_levels.publication_levels(
                     home, candidate, relocations=result["moved"], sandbox_values={},
                     sandbox_fingerprints=versions,
                     reviewed_versions={path: versions[path] for path in result["reviewed"]},
-                    legacy_paths=set(snapshot) if first else None,
+                    legacy_paths=set(baseline_snapshot) if first else None,
                 )
                 if new != previous or result["changed"]:
                     commit_publication(
@@ -274,7 +270,7 @@ async def _publish_batch(
                         finish_legacy_levels=first,
                     )
 
-            await pipeline._cancel_safe_to_thread(commit)
+            await cancel_safe_to_thread(commit)
     except Timeout:
         return {"status": "deferred"}
     return {"status": "published"}
@@ -293,15 +289,13 @@ async def _draft_one(
     may_work: Callable[[], bool], may_start: Callable[[], bool],
     report_started: Callable[[], Awaitable[None]], already_started: bool,
 ) -> dict:
-    from . import context_pipeline as pipeline
-
     live = home / "workspace" / "context"
     source = home / "workspace" / "source-meta"
     scratch = home / "workspace" / "sandboxes"
     requested = scratch / service_storage_segment("knowledge-maintenance") / uuid.uuid4().hex
     relative = requested.relative_to(scratch).as_posix()
     identity = hashlib.sha256(relative.encode("utf-8")).hexdigest() + "-" + uuid.uuid4().hex
-    folder, lease = await pipeline._cancel_safe_to_thread(create_run_sandbox, home, identity, requested)
+    folder, lease = await cancel_safe_to_thread(create_run_sandbox, home, identity, requested)
     baseline = folder / "before"
     candidate = folder / "candidate"
     try:
@@ -312,29 +306,24 @@ async def _draft_one(
 
         if (await submit(admit) or {}).get("status") != "admitted":
             return {"status": "deferred"}
-        await pipeline._cancel_safe_to_thread(pipeline._copy_tree, live, baseline)
+        await cancel_safe_to_thread(copy_tree, live, baseline)
         if not may_start():
             return {"status": "deferred"}
         documents = {}
         expected = {row[0]: row[1] for row in task["documents"]}
         for path in paths:
-            if not pipeline._path_is_file(baseline / path):
+            if not path_is_file(baseline / path):
                 return {"status": "deferred"}
-            markdown = pipeline._extended_path(baseline / path).read_text(encoding="utf-8")
-            if _fingerprint_document(baseline, path) != expected[path]:
+            markdown = extended_path(baseline / path).read_text(encoding="utf-8")
+            if context_levels.document_version(baseline, path) != expected[path]:
                 return {"status": "deferred"}
             documents[path] = markdown
         relative = task["path"]
         suggested: Mapping[str, str] = {}
         if any(task["pressure"]):
-            config_limits = {
-                "max_pages_per_directory": config.max_pages_per_directory,
-                "max_subdirectories_per_directory": config.max_subdirectories_per_directory,
-            }
-            plan = await pipeline._agent_recluster_plan(
-                baseline, [relative], embed_texts=None, **config_limits,
-            )
-            suggested = cast(Mapping[str, str], plan["mapping"])
+            knowledge = knowledge_candidate(live, source, max_pages=config.max_pages_per_directory,
+                                            max_children=config.max_subdirectories_per_directory)
+            suggested = await knowledge["suggest_regroup"](baseline, relative)
         if not may_start():
             return {"status": "deferred"}
         if not already_started:
@@ -351,10 +340,10 @@ async def _draft_one(
         for attempt in range(2):
             try:
                 if attempt:
-                    await pipeline._cancel_safe_to_thread(pipeline._remove_tree_entry, candidate)
-                await pipeline._cancel_safe_to_thread(pipeline._copy_tree, baseline, candidate)
+                    await cancel_safe_to_thread(remove_tree_entry, candidate)
+                await cancel_safe_to_thread(copy_tree, baseline, candidate)
             except OSError as exc:
-                return {"status": "publish_error", "reason": pipeline._bounded_validation_errors(exc)[0],
+                return {"status": "publish_error", "reason": maintenance_failure_reason(exc),
                         "attempted": paths if attempt else []}
             try:
                 text = await _ask(model, retry, json.dumps(fields, ensure_ascii=False), system=_PROMPT)
@@ -362,26 +351,21 @@ async def _draft_one(
                 logger.warning("PersonalContext maintenance model request failed (%s)", type(exc).__name__)
                 return {"status": "model_error", "attempted": paths}
             try:
-                proposal = pipeline._load_agent_json(text, error_message="invalid maintenance plan")
-                if not isinstance(proposal, dict):
-                    raise ValueError("maintenance plan must be an object")
-                result = await pipeline._cancel_safe_to_thread(
+                proposal = maintenance_decision(text)
+                result = await cancel_safe_to_thread(
                     maintenance_edits.apply_plan, candidate=candidate, baseline=baseline,
                     live=live, source_root=source, directory=relative, documents=documents, proposal=proposal,
                     suggested=suggested, max_pages=config.max_pages_per_directory,
                     max_children=config.max_subdirectories_per_directory,
                 )
-            except (BaseError, OSError, UnicodeError, ValueError) as exc:
-                error = pipeline._bounded_validation_errors(exc)[0]
+            except (BaseError, OSError, ValueError) as exc:
+                error = maintenance_failure_reason(exc)
                 fields["validation_error"] = error
                 continue
             try:
-                async def commit() -> dict:
-                    return await _publish_batch(home, candidate, result, may_work)
-
-                publication = await submit(commit)
+                publication = await submit(partial(_publish_batch, home, candidate, result, may_work))
             except (BaseError, OSError, ValueError) as exc:
-                return {"status": "publish_error", "reason": pipeline._bounded_validation_errors(exc)[0],
+                return {"status": "publish_error", "reason": maintenance_failure_reason(exc),
                         "attempted": paths}
             if (publication or {}).get("status") != "published":
                 return {"status": "deferred", "attempted": paths}
@@ -394,7 +378,7 @@ async def _draft_one(
     finally:
         try:
             with contextlib.suppress(OSError):
-                await pipeline._cancel_safe_to_thread(pipeline._remove_tree_entry, folder)
+                await cancel_safe_to_thread(remove_tree_entry, folder)
         finally:
             with contextlib.suppress(OSError):
                 release_sandbox(lease)
@@ -408,10 +392,8 @@ async def run_round(
 ) -> None:
     """Re-plan after each result; there is never a list of queued maintenance jobs."""
     directory_limit, document_limit = limits(directory_limit, document_limit)
-    from . import context_pipeline as pipeline
-
     meter: RunUsage = {}
-    state = await pipeline._cancel_safe_to_thread(read_state, home)
+    state = await cancel_safe_to_thread(read_state, home)
     seen, audited, attempted = set(), set(), set()
     failed, processed, hard_errors, aliases = set(), set(), set(), {}
     started = False
@@ -422,7 +404,7 @@ async def run_round(
         report["status"] = "running"
         if automatic:
             state["last_auto_day"] = _now().date().isoformat()
-            await pipeline._cancel_safe_to_thread(_save, home, state)
+            await cancel_safe_to_thread(_save, home, state)
 
     def available() -> bool:
         return enabled() and collection_idle()
@@ -451,7 +433,7 @@ async def run_round(
         if automatic and not _has_auto_slot(state, _now().date().isoformat()):
             report["status"] = "daily_limit"
             return
-        tasks = await pipeline._cancel_safe_to_thread(_directories, home, config, state)
+        tasks = await cancel_safe_to_thread(_directories, home, config, state)
         if not tasks:
             report["status"] = "no_work"
             return
@@ -486,7 +468,7 @@ async def run_round(
                 if automatic and not started and not _has_auto_slot(state, _now().date().isoformat()):
                     report["status"] = "daily_limit"
                     return
-                tasks = await pipeline._cancel_safe_to_thread(_directories, home, config, state)
+                tasks = await cancel_safe_to_thread(_directories, home, config, state)
                 selected = None
                 for task in tasks:
                     relative = task["path"]
@@ -507,7 +489,7 @@ async def run_round(
                         may_work=available, may_start=may_start, report_started=start, already_started=started,
                     )
                 except (BaseError, OSError, ValueError) as exc:
-                    outcome = {"status": "prepare_error", "reason": pipeline._bounded_validation_errors(exc)[0],
+                    outcome = {"status": "prepare_error", "reason": maintenance_failure_reason(exc),
                                "attempted": []}
                 category = outcome["status"]
                 if category == "deferred" and not outcome.get("attempted"):
@@ -525,10 +507,14 @@ async def run_round(
                     "path": relative, **{k: v for k, v in outcome.items() if k != "exceptions"},
                 })
                 if category == "completed":
-                    for old, new in outcome["moved"].items():
+                    relocations = outcome.get("moved")
+                    new_exceptions = outcome.get("exceptions")
+                    if not isinstance(relocations, dict) or not isinstance(new_exceptions, dict):
+                        raise ValueError("completed maintenance is missing relocation or exception records")
+                    for old, new in relocations.items():
                         aliases[new] = aliases.pop(old, old)
-                    state["exceptions"].update(outcome["exceptions"])
-                    state["exceptions"] = dict(list(state["exceptions"].items())[-_MAX_STATE_RECORDS:])
+                    exceptions = {**state.get("exceptions", {}), **new_exceptions}
+                    state["exceptions"] = dict(list(exceptions.items())[-_MAX_STATE_RECORDS:])
                     _change_failure(state, relative, failure=False)
                 else:
                     failed.add(relative)
@@ -540,7 +526,7 @@ async def run_round(
                     break
         for relative in attempted:
             _change_failure(state, relative, failure=True)
-        left = await pipeline._cancel_safe_to_thread(_directories, home, config, state)
+        left = await cancel_safe_to_thread(_directories, home, config, state)
         report["remaining_directories"] = len(left)
         report["remaining_documents"] = sum(len(record["documents"]) for record in left)
         report["limit_reached"] = bool(left) and (len(seen) >= directory_limit or len(audited) >= document_limit)
@@ -571,4 +557,4 @@ async def run_round(
                 else:
                     state.pop("next_auto_check_at", None)
             state["result"] = report
-            await pipeline._cancel_safe_to_thread(_save, home, state)
+            await cancel_safe_to_thread(_save, home, state)

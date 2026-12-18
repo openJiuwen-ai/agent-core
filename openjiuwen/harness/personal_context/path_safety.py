@@ -77,7 +77,8 @@ def _path_exists(path: Path) -> bool:
     return _extended_path(path).exists()
 
 
-def _path_is_link_or_reparse(path: Path) -> bool:
+def is_link_or_reparse(path: Path) -> bool:
+    """Check both filesystem forms before a portable path enters a workspace."""
     extended = _extended_path(path)
     return path.is_symlink() or is_reparse_point(path) or extended.is_symlink() or is_reparse_point(extended)
 
@@ -124,7 +125,7 @@ def is_reparse_point(path: Path) -> bool:
 def assert_existing_chain_is_plain(path: Path, *, stop: Path) -> None:
     """Reject links and reparse points from ``path`` through the managed root."""
 
-    if _path_is_link_or_reparse(stop):
+    if is_link_or_reparse(stop):
         raise ValueError("managed Context path traverses a link or reparse point")
     try:
         stop_resolved = stop.resolve(strict=True)
@@ -137,7 +138,7 @@ def assert_existing_chain_is_plain(path: Path, *, stop: Path) -> None:
     current = stop_resolved
     for part in relative.parts:
         current /= part
-        if _path_is_link_or_reparse(current):
+        if is_link_or_reparse(current):
             raise ValueError("managed Context path traverses a link or reparse point")
 
 
@@ -158,7 +159,7 @@ def resolve_context_relative_path(root: Path, value: object, *, must_exist: bool
     except OSError as exc:
         raise ValueError("managed Context root is unavailable") from exc
     candidate = root_resolved.joinpath(*pure.parts)
-    chain_start = candidate if _path_exists(candidate) or _path_is_link_or_reparse(candidate) else candidate.parent
+    chain_start = candidate if _path_exists(candidate) or is_link_or_reparse(candidate) else candidate.parent
     assert_existing_chain_is_plain(chain_start, stop=root)
     if must_exist and not _path_exists(candidate):
         raise ValueError("Context path is unavailable")

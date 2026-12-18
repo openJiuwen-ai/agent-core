@@ -13,11 +13,10 @@ import contextlib
 import hashlib
 import json
 import math
-import ntpath
 import os
 import posixpath
 import re
-import shutil
+import shutil as shutil  # Windows cleanup test uses the same module as workspace I/O.
 import stat
 import tempfile
 import threading
@@ -33,14 +32,16 @@ from filelock import FileLock, Timeout
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import logger
-from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage, Model, UserMessage
+from openjiuwen.core.foundation.llm import BaseMessage, Model, UserMessage
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.retrieval.embedding.api_embedding import APIEmbedding
 from openjiuwen.harness.personal_context.agent_support import run_personal_context_agent
 from openjiuwen.harness.personal_context._organization import (
     exhausted_quality, is_quality_error, organization_diagnostic_detail, quality_error, request_balanced_items,
 )
-from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory, gather_model_requests, invoke_model
+from openjiuwen.harness.personal_context._model_retry import (
+    ModelRetryFactory, gather_model_requests, invoke_model, model_result_text as _model_result_text,
+)
 from openjiuwen.harness.personal_context._run_token_usage import (
     RunUsage,
     model_usage_phase,
@@ -63,7 +64,8 @@ from openjiuwen.harness.personal_context.context_usage import (
     publish_with_usage,
 )
 from openjiuwen.harness.personal_context.collection_governance import (
-    CollectionPolicy, collection_policy, direct_children, preflight_local_moves, projected_direct_children,
+    CollectionPolicy, collection_policy, direct_children as governance_direct_children,
+    preflight_local_moves, projected_direct_children,
 )
 from openjiuwen.harness.personal_context.file_tools import _ReclusterApply, _ReclusterPlan
 from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
@@ -74,7 +76,6 @@ from openjiuwen.harness.personal_context.path_safety import (
     SEMANTIC_NAME_MAX_CHARS as _MAX_SEMANTIC_NAME_CHARS,
 )
 from openjiuwen.harness.personal_context.path_safety import (
-    is_reparse_point,
     service_storage_segment,
     service_storage_segment_is_safe,
     validate_service_id,
@@ -110,6 +111,31 @@ from openjiuwen.harness.personal_context.source_metadata import (
 )
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
 from openjiuwen.harness.personal_context.visual_assets import text_without_images
+from openjiuwen.harness.personal_context._workspace_io import (
+    assert_plain_path as _assert_path_chain_no_symlinks,
+    assert_plain_tree as _assert_no_symlinks,
+    atomic_write as _atomic_write,
+    cancel_safe_to_thread as _cancel_safe_to_thread,
+    copy_tree as _copy_tree,
+    extended_path as _extended_path,
+    is_managed_tree_link as _path_is_link_or_reparse,
+    path_exists as _path_exists,
+    path_is_dir as _path_is_dir,
+    path_is_file as _path_is_file,
+    remove_tree as _remove_tree,
+    remove_tree_entry as _remove_tree_entry,
+    replace_path as _replace_path,
+    walk_tree_paths as _walk_tree_paths,
+    changed_markdown_paths as _changed_context_paths,
+    direct_subdirectory_count as _directory_direct_subdirectory_count,
+    hash_file as _hash_file,
+    is_program_description as _is_program_description,
+    ordinary_page_count as _directory_ordinary_markdown_count,
+    ordinary_pages as _context_ordinary_pages,
+    record_relocations as _record_context_relocations,
+    snapshot as _snapshot_managed_files,
+    workspace_digest as _digest,
+)
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PIPELINE_CANCEL_GRACE_SECONDS = 1.0
@@ -213,7 +239,6 @@ _SPARSE_SHORTLIST_LIMIT = 8
 _INITIAL_PROMPT_DOCUMENT_LIMIT = 12
 _SMALL_PROMPT_SUMMARY_CHARS = 1_200
 _LARGE_PROMPT_SUMMARY_CHARS = 600
-_MAX_MODEL_OUTPUT_CHARS = 2_000_000
 _MAX_VALIDATION_ERROR_CHARS = 512
 _PROFILE_RANK = {"rules": 0, "balanced": 1, "agent": 2}
 _RESERVED_CONTEXT_SEGMENTS = frozenset({"sources", "topics", "待整理"})
@@ -1138,32 +1163,6 @@ def _queue_item_completion(item: object) -> asyncio.Future[None] | None:
     return completion if isinstance(completion, asyncio.Future) else None
 
 
-async def _cancel_safe_to_thread(
-    function: Callable[..., _T],
-    /,
-    *args: object,
-    **kwargs: object,
-) -> _T:
-    """Wait for thread I/O to settle before propagating caller cancellation."""
-
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    cancellation: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as error:
-            if cancellation is None:
-                cancellation = error
-        except BaseException:
-            if cancellation is None:
-                raise
-    if cancellation is not None:
-        with contextlib.suppress(BaseException):
-            task.result()
-        raise cancellation
-    return task.result()
-
-
 @contextlib.asynccontextmanager
 async def _publication_lock(lock: asyncio.Lock):
     """Never leave another operation waiting indefinitely for publication."""
@@ -1222,121 +1221,6 @@ async def _cancel_cooperative_to_thread(function: Callable[[Callable[[], bool]],
             _COOPERATIVE_THREAD_CANCELLATIONS.pop(owner, None)
 
 
-def _digest(value: str) -> str:
-    # Keep managed Windows paths comfortably below MAX_PATH while retaining
-    # enough entropy for the bounded, local first-version store.
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
-
-
-def _extended_path(path: Path) -> Path:
-    if os.name != "nt":
-        return path
-    absolute = str(path.absolute())
-    if absolute.startswith("\\\\?\\"):
-        return Path(absolute)
-    if absolute.startswith("\\\\"):
-        return Path(ntpath.join("\\\\?\\UNC", absolute[2:]))
-    drive, tail = ntpath.splitdrive(absolute)
-    namespace_root = f"\\\\?\\{drive}\\"
-    return Path(ntpath.join(namespace_root, tail.lstrip("\\/")))
-
-
-def _path_exists(path: Path) -> bool:
-    return _extended_path(path).exists()
-
-
-def _path_is_file(path: Path) -> bool:
-    return _extended_path(path).is_file()
-
-
-def _path_is_dir(path: Path) -> bool:
-    return _extended_path(path).is_dir()
-
-
-def _path_is_link_or_reparse(path: Path) -> bool:
-    target = _extended_path(path)
-    return target.is_symlink() or is_reparse_point(target)
-
-
-def _walk_tree_paths(root: Path) -> Iterable[Path]:
-    """Yield descendants deterministically without dropping Windows long paths."""
-
-    if not _path_exists(root):
-        return
-    extended_root = _extended_path(root)
-    for current, directories, files in os.walk(extended_root, followlinks=False):
-        directories.sort(key=lambda value: (value.casefold(), value))
-        files.sort(key=lambda value: (value.casefold(), value))
-        relative_parent = Path(current).relative_to(extended_root)
-        parent = root.joinpath(*relative_parent.parts)
-        for name in directories:
-            yield parent / name
-        for name in files:
-            yield parent / name
-
-
-def _replace_path(source: Path, target: Path) -> None:
-    target_parent = _extended_path(target.parent)
-    target_parent.mkdir(parents=True, exist_ok=True)
-    os.replace(_extended_path(source), _extended_path(target))
-
-
-def _atomic_write(path: Path, data: bytes) -> None:
-    target = _extended_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".tmp-", delete=False) as handle:
-            temporary = Path(handle.name)
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-        temporary = None
-    finally:
-        if temporary is not None:
-            with contextlib.suppress(FileNotFoundError):
-                temporary.unlink()
-
-
-def _assert_no_symlinks(root: Path) -> None:
-    _assert_path_chain_no_symlinks(root)
-    if _path_is_link_or_reparse(root):
-        raise _publish_error("managed directory must not contain symlinks")
-    if not _path_exists(root):
-        return
-    for current, directories, files in os.walk(_extended_path(root), followlinks=False):
-        current_path = Path(current)
-        for name in [*directories, *files]:
-            if _path_is_link_or_reparse(current_path / name):
-                raise _publish_error("managed directory must not contain symlinks")
-
-
-def _assert_path_chain_no_symlinks(path: Path) -> None:
-    """Reject symlinks in an existing managed path or any of its parents."""
-    current = path
-    while True:
-        if _path_is_link_or_reparse(current):
-            raise _publish_error("managed path must not traverse symlinks")
-        parent = current.parent
-        if parent == current:
-            return
-        current = parent
-
-
-def _copy_tree(source: Path, target: Path) -> None:
-    if not _path_exists(source):
-        _extended_path(target).mkdir(parents=True, exist_ok=True)
-        return
-    _assert_no_symlinks(source)
-    shutil.copytree(
-        _extended_path(source),
-        _extended_path(target),
-        dirs_exist_ok=True,
-        symlinks=False,
-    )
-
-
 def _relative_file(path: Path, root: Path) -> str:
     try:
         return path.resolve().relative_to(root.resolve()).as_posix()
@@ -1357,13 +1241,6 @@ def _validated_relative_path(value: object, *, name: str) -> Path:
     return Path(normalized)
 
 
-def _is_program_description(relative: str | Path) -> bool:
-    # Every directory-level description is program metadata rather than a
-    # document page.  Filesystem Agent is allowed to curate these files, but
-    # they must never participate in the provenance/page contract.
-    return Path(relative).name.casefold() == "description.md"
-
-
 def _assert_canonical_description_names(context_root: Path, *, repairable: bool = False) -> None:
     """Reject reserved description names whose casing is not canonical."""
 
@@ -1371,44 +1248,6 @@ def _assert_canonical_description_names(context_root: Path, *, repairable: bool 
     for entry in _walk_tree_paths(context_root):
         if entry.name.casefold() == "description.md" and entry.name != "description.md":
             raise error("description.md must use canonical lowercase casing")
-
-
-def _remove_tree_entry(path: Path) -> None:
-    if _path_is_link_or_reparse(path) or _path_is_file(path):
-        os.unlink(_extended_path(path))
-    elif _path_is_dir(path):
-        _remove_tree(path)
-
-
-def _retry_readonly_removal(
-    function: Any,
-    path: str,
-    exc_info: tuple[type[BaseException], BaseException, Any],
-) -> None:
-    error = exc_info[1]
-    if not isinstance(error, PermissionError):
-        raise error
-    try:
-        if stat.S_ISLNK(os.lstat(path).st_mode):
-            raise error
-        os.chmod(path, stat.S_IWRITE)
-        function(path)
-    except OSError:
-        raise error from None
-
-
-def _remove_tree(path: Path) -> None:
-    try:
-        shutil.rmtree(path, onerror=_retry_readonly_removal)
-    except OSError as exc:
-        if (
-            not isinstance(exc, FileNotFoundError)
-            and getattr(exc, "winerror", None) not in (3, 145, 206)
-        ):
-            raise
-        if not _path_exists(path) and not _path_is_link_or_reparse(path):
-            return
-        shutil.rmtree(_extended_path(path), onerror=_retry_readonly_removal)
 
 
 def _make_tree_writable(path: Path) -> None:
@@ -1653,29 +1492,6 @@ def _remove_rules_pages_for_deleted_source_ids(
             _remove_tree_entry(page)
 
 
-def _directory_ordinary_markdown_count(directory: Path) -> int:
-    target = _extended_path(directory)
-    if not target.exists():
-        return 0
-    if target.is_symlink() or not target.is_dir():
-        raise _publish_error("Context directory capacity target is invalid")
-    try:
-        ordinary_page_counts = []
-        for matched_entry in target.iterdir():
-            if matched_entry.suffix.casefold() != ".md":
-                continue
-            if matched_entry.name.casefold() == "description.md":
-                continue
-            if not (_path_is_file(directory / matched_entry.name)):
-                continue
-            if _path_is_link_or_reparse(directory / matched_entry.name):
-                continue
-            ordinary_page_counts.append(1)
-        return sum(ordinary_page_counts)
-    except OSError as exc:
-        raise _publish_error("Context directory capacity could not be inspected") from exc
-
-
 def _default_directory_capacity(field_name: str) -> int:
     """Read a legacy helper default from the single public config model."""
 
@@ -1687,18 +1503,6 @@ def _default_directory_capacity(field_name: str) -> int:
 
 def _capacity_warning_threshold(limit: int) -> int:
     return math.ceil(limit * 0.8)
-
-
-def _directory_direct_subdirectory_count(directory: Path) -> int:
-    target = _extended_path(directory)
-    if not target.exists():
-        return 0
-    if _path_is_link_or_reparse(directory) or not _path_is_dir(directory):
-        raise _publish_error("Context directory capacity target is invalid")
-    try:
-        return sum(1 for child in target.iterdir() if _path_is_dir(child) and not _path_is_link_or_reparse(child))
-    except OSError as exc:
-        raise _publish_error("Context directory capacity could not be inspected") from exc
 
 
 def _directory_accepts_new_page(directory: Path, *, max_pages: int | None = None) -> bool:
@@ -4389,25 +4193,6 @@ def _normalize_context_candidate(
     baseline_paths = {relative: relative for relative in baseline}
     baseline_paths.update({new: old for old, new in mapping.items()})
     return baseline, baseline_paths
-
-
-def _context_ordinary_pages(context_root: Path) -> list[Path]:
-    _assert_no_symlinks(context_root)
-    ordinary_pages = []
-    for matched_page in _walk_tree_paths(context_root):
-        if matched_page.suffix.casefold() != ".md":
-            continue
-        if matched_page.name.casefold() == "description.md":
-            continue
-        if not (_path_is_file(matched_page)):
-            continue
-        if _path_is_link_or_reparse(matched_page):
-            continue
-        ordinary_pages.append(matched_page)
-    return sorted(
-        ordinary_pages,
-        key=lambda path: path.relative_to(context_root).as_posix(),
-    )
 
 
 def _context_directories(context_root: Path) -> list[Path]:
@@ -9708,7 +9493,7 @@ class ContextPipelineService:
                             # An inadmissible proposal does not prove that no
                             # local plan can free space. Keep the limit in force.
                             return {**result, "mapping": {}, "unassigned": list(plan_mapping)}, False
-                    children = direct_children(context_root / local)
+                    children = governance_direct_children(context_root / local)
                     projected = projected_direct_children(local, children, plan_mapping)
                     no_space = len(children) >= max_subdirectories and (
                         len(projected) > max_subdirectories or len(children) == len(projected) == max_subdirectories
@@ -10189,9 +9974,13 @@ class ContextPipelineService:
                         sandbox, relocations, organization=organization,
                     )
 
-                    async def review_context(action: str, path: str | None, replacement: str | None) -> Mapping[str, object]:
-                        assert organization is not None
-                        return await _cancel_safe_to_thread(organization["review"], action, path, replacement)
+                    async def review_context(
+                        action: str, path: str | None, replacement: str | None, *,
+                        review_policy: CollectionPolicy | None = organization,
+                    ) -> Mapping[str, object]:
+                        if review_policy is None:
+                            raise ValueError("collection review requires an active policy")
+                        return await _cancel_safe_to_thread(review_policy["review"], action, path, replacement)
 
                     run_documents = _processed_documents(processed)
                     expected_turns = min(120, max(30, 3 * len(run_documents)))
@@ -10208,6 +9997,7 @@ class ContextPipelineService:
                         baseline_managed_pages: Mapping[str, str] = preexisting_managed_pages_by_source,
                         baseline_partitions: Mapping[str, str] = baseline_partition_path_by_identity,
                         baseline_origins: Mapping[str, str] = baseline_path_by_candidate,
+                        validation_policy: CollectionPolicy | None = organization,
                     ) -> list[str]:
                         return _validate_filesystem_agent_result(
                             text,
@@ -10228,12 +10018,13 @@ class ContextPipelineService:
                             baseline_partition_path_by_identity=baseline_partitions,
                             relocations=relocations,
                             baseline_original_by_candidate=baseline_origins,
-                            organization=organization,
+                            organization=validation_policy,
                         )
 
                     def validate_agent_result(
                         text: str, candidate_path: Path, *,
                         check_result: Callable[[str, Path], list[str]] = check_agent_result,
+                        evidence_policy: CollectionPolicy | None = organization,
                     ) -> list[str]:
                         nonlocal completed_candidate, completed_relocations, completed_integrity_error
                         nonlocal completed_capacity_evidence
@@ -10252,8 +10043,8 @@ class ContextPipelineService:
                                 _remove_tree_entry(completed_candidate)
                             _copy_tree(candidate_path / "context", completed_candidate)
                             completed_relocations = dict(relocations)
-                            if organization is not None:
-                                completed_capacity_evidence = organization["snapshot_capacity_evidence"]()
+                            if evidence_policy is not None:
+                                completed_capacity_evidence = evidence_policy["snapshot_capacity_evidence"]()
                             completed_integrity_error = error
                             raise
                         if errors:
@@ -10268,8 +10059,8 @@ class ContextPipelineService:
                                 _remove_tree_entry(completed_candidate)
                             _copy_tree(candidate_path / "context", completed_candidate)
                             completed_relocations = dict(relocations)
-                            if organization is not None:
-                                completed_capacity_evidence = organization["snapshot_capacity_evidence"]()
+                            if evidence_policy is not None:
+                                completed_capacity_evidence = evidence_policy["snapshot_capacity_evidence"]()
                         return errors
 
                     if agent_start is not None:
@@ -11328,42 +11119,6 @@ def _reset_filesystem_sandbox(sandbox: Path) -> None:
         _remove_tree_entry(entry)
 
 
-def _snapshot_managed_files(root: Path) -> dict[str, tuple[int, str]]:
-    """Record managed files before an Agent attempt so silent edits are rejected."""
-
-    if not _path_exists(root):
-        return {}
-    _assert_no_symlinks(root)
-    result: dict[str, tuple[int, str]] = {}
-    for path in _walk_tree_paths(root):
-        if not _path_is_file(path) or _path_is_link_or_reparse(path):
-            continue
-        try:
-            data_hash = _hash_file(path)
-            size = _extended_path(path).stat().st_size
-        except OSError as exc:
-            raise _publish_error("managed file could not be inspected") from exc
-        result[path.relative_to(root).as_posix()] = (size, data_hash)
-    return result
-
-
-def _record_context_relocations(relocations: dict[str, str] | None, mapping: Mapping[str, str]) -> None:
-    """Compose successful candidate moves back to their original paths."""
-    if relocations is None:
-        return
-    previous_targets = set(relocations.values())
-    for original, current in list(relocations.items()):
-        relocations[original] = mapping.get(current, current)
-    for old, new in mapping.items():
-        if old in previous_targets:
-            continue
-        if relocations.get(old, old) != old:
-            # The source path already tracks another page's move. A page that
-            # now occupies it is a different page and must not erase that record.
-            continue
-        relocations[old] = new
-
-
 def _safe_context_relative_path(value: object) -> str | None:
     """Return one normalized Context-relative POSIX path, or None when unsafe."""
     if not isinstance(value, str):
@@ -12052,33 +11807,6 @@ def _count_published_nodes(
         "updated_node_count": updated,
         "no_new_content": created == 0 and updated == 0 and not (removed - moved),
     }
-
-
-def _changed_context_paths(
-    context_root: Path,
-    baseline: Mapping[str, tuple[int, str]],
-) -> set[str]:
-    """Return created, removed, or materially changed Context Markdown paths."""
-
-    current = _snapshot_managed_files(context_root)
-    changed = {
-        relative
-        for relative, fingerprint in current.items()
-        if relative.casefold().endswith(".md") and baseline.get(relative) != fingerprint
-    }
-    changed.update(relative for relative in baseline if relative.casefold().endswith(".md") and relative not in current)
-    return changed
-
-
-def _hash_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    try:
-        with _extended_path(path).open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError as exc:
-        raise _publish_error("managed file could not be read") from exc
-    return digest.hexdigest()
 
 
 def _validate_unchanged_tree(root: Path, baseline: Mapping[str, tuple[int, str]], *, name: str) -> None:
@@ -13996,34 +13724,6 @@ def _is_sensitive_metadata_key(value: object) -> bool:
     return normalized in _SENSITIVE_METADATA_KEYS or normalized.endswith(_SENSITIVE_METADATA_SUFFIXES)
 
 
-def _model_result_text(result: object) -> str:
-    """Extract a bounded text response from the direct balanced Model call."""
-
-    reason = result.get("finish_reason") if isinstance(result, Mapping) else getattr(result, "finish_reason", None)
-    if isinstance(reason, str) and reason.casefold() in {"length", "max_tokens", "max_output_tokens", "content_filter"}:
-        raise build_error(
-            StatusCode.MODEL_CALL_FAILED, error_msg="balanced model response was not completed",
-            details={"fallback_allowed": False},
-        )
-    if isinstance(result, str):
-        text = result
-    elif isinstance(result, AssistantMessage):
-        text = result.content
-    elif isinstance(result, Mapping):
-        text = result.get("output", result.get("content", result.get("result")))
-    else:
-        text = getattr(result, "output", getattr(result, "content", None))
-    if not isinstance(text, str):
-        raise build_error(
-            StatusCode.MODEL_CALL_FAILED, error_msg="balanced model response has no textual result",
-            details={"fallback_allowed": False},
-        )
-    text = text.strip()
-    if len(text) > _MAX_MODEL_OUTPUT_CHARS:
-        raise _pipeline_error("balanced model output exceeds the configured size limit")
-    return text
-
-
 def _bounded_validation_errors(error: BaseException | object) -> list[str]:
     """Return short, redacted output-validation details for a repair prompt."""
 
@@ -14079,6 +13779,214 @@ def _load_agent_json(text: str, *, error_message: str) -> object:
             if isinstance(value, dict):
                 return value
     raise _pipeline_error(error_message)
+
+
+def _candidate_source_checks(
+    final_root: Path, source_root: Path, alias_targets: Mapping[str, str] | None,
+) -> dict[str, Callable[..., Any]]:
+    """Bind source evidence and graph checks to the candidate's destination."""
+
+    def reachable_sources(
+        root: Path, relative: str, *, result_pages: set[str] | None = None,
+    ) -> set[str]:
+        return _source_ids_reachable_from_page(
+            root, final_context_root=final_root, source_root=source_root,
+            page_relative=relative, alias_targets=alias_targets,
+            result_pages=result_pages, allow_missing_body=result_pages is not None,
+        )
+
+    def collected_output(root: Path, paths: set[str], source_ids: set[str]) -> set[str]:
+        """Recognize ordinary output carrying evidence from this run."""
+        results = set()
+        for relative in sorted(paths):
+            if _is_program_description(relative) or not _path_is_file(root / relative):
+                continue
+            try:
+                sources = reachable_sources(root, relative, result_pages=paths)
+            except (BaseError, OSError, UnicodeError):
+                # Main integrity validation owns errors in ordinary outputs.
+                continue
+            if sources & source_ids:
+                results.add(relative)
+        return results
+
+    def validate_regroup_links(candidate: Path, baseline: Path, changed: set[str]) -> None:
+        """The live collection accepts a regroup only if its changed graph stays intact."""
+        _validate_reference_graph(
+            candidate, final_context_root=final_root, source_root=source_root,
+            alias_targets=alias_targets, repairable=True, changed_paths=changed,
+            baseline_root=baseline, integrity_only=True,
+        )
+
+    def validate_review_revisions(root: Path, expected_sources: Mapping[str, set[str]]) -> bool:
+        _validate_agent_pages(root, sorted(expected_sources))
+        validate_knowledge_publication_links(
+            root, live=final_root, source=source_root, changed=set(expected_sources),
+        )
+        for relative, expected in expected_sources.items():
+            if not expected <= reachable_sources(root, relative):
+                return False
+        return True
+
+    return {
+        "reachable_sources": reachable_sources,
+        "collected_output": collected_output,
+        "validate_regroup_links": validate_regroup_links,
+        "validate_review_revisions": validate_review_revisions,
+    }
+
+
+def knowledge_candidate(
+    final_root: Path, source_root: Path, *,
+    alias_targets: Mapping[str, str] | None = None, max_pages: int, max_children: int,
+) -> Mapping[str, Callable[..., Any]]:
+    """Bind candidate operations, like a collection policy, without owning a service.
+
+    The workflow still decides when to do optional work and when to publish.
+    This bound set owns candidate validation modes, not state or source cursors.
+    """
+    capacity = {
+        "max_pages_per_directory": max_pages,
+        "max_subdirectories_per_directory": max_children,
+    }
+
+    def local_scope(root: Path, scope: str) -> Path:
+        return _agent_recluster_scope_roots(root, [scope])[0]
+
+    def prepare_regroup(root: Path, mapping: Mapping[str, str], scope: str) -> None:
+        """Confirm both portable layout and the local same-topic move boundary."""
+        _preflight_agent_recluster_mapping(root, mapping, [root / scope])
+        preflight_local_moves(root, mapping, [scope])
+
+    def expand_regroup(root: Path, mapping: Mapping[str, str]) -> Mapping[str, str]:
+        return _expand_agent_recluster_mapping(root, mapping)
+
+    def stage_regroup(
+        candidate: Path, scope: str, mapping: Mapping[str, str],
+        relocations: dict[str, str],
+    ) -> set[str]:
+        return _apply_context_reclustering(
+            candidate, source_root=source_root, mapping=mapping,
+            rebuild_roots=[candidate / scope], relocations=relocations,
+        )
+
+    def validate_regroup(
+        candidate: Path, baseline: Path, changed: set[str], relocations: Mapping[str, str],
+    ) -> None:
+        """Reject edits that fail the existing agent structure/capacity contract."""
+        _validate_agent_candidate(
+            candidate, baseline=_snapshot_managed_files(baseline), changed_paths=changed,
+            baseline_root=baseline, final_context_root=final_root, source_root=source_root,
+            alias_targets=alias_targets, baseline_path_by_identity=_context_page_paths_by_identity(baseline),
+            relocations=relocations, **capacity,
+        )
+
+    def validate_maintenance_edits(
+        candidate: Path, baseline: Path, changed: set[str], relocations: Mapping[str, str],
+    ) -> None:
+        _validate_candidate(
+            candidate, final_context_root=final_root, source_root=source_root,
+            changed_paths=changed, relocations=relocations, capacity_baseline_root=baseline, **capacity,
+        )
+        validate_knowledge_publication_links(
+            candidate, live=final_root, source=source_root, changed=changed, baseline=baseline,
+        )
+
+    async def suggest_regroup(root: Path, scope: str) -> Mapping[str, str]:
+        plan = await _agent_recluster_plan(root, [scope], embed_texts=None, **capacity)
+        return cast(Mapping[str, str], plan["mapping"])
+
+    def rebuild_scope_navigation(root: Path, scope: str) -> None:
+        directory = root / scope
+        _render_context_navigation(
+            root, affected_directories={directory}, rebuild_roots=[directory], prune_empty=False,
+        )
+
+    def link_split_section(root: Path, part: str, origin: str, child: str) -> tuple[str, str, str]:
+        rewritten = _rewrite_context_markdown_links(
+            part, context_root=root, source_root=source_root,
+            old_page_relative=origin, new_page_relative=child, mapping={},
+        )
+        if _top_level_heading_count(rewritten):
+            raise ValueError(f"the document has headings that cannot be safely split: {origin}")
+        backlink = _relative_markdown_target(root / origin, from_directory=(root / child).parent)
+        detail_link = _relative_markdown_target(root / child, from_directory=(root / origin).parent)
+        return rewritten, backlink, detail_link
+
+    return {
+        **_candidate_source_checks(final_root, source_root, alias_targets),
+        "local_scope": local_scope,
+        "prepare_regroup": prepare_regroup,
+        "expand_regroup": expand_regroup,
+        "stage_regroup": stage_regroup,
+        "validate_regroup": validate_regroup,
+        "validate_maintenance_edits": validate_maintenance_edits,
+        "suggest_regroup": suggest_regroup,
+        "rebuild_scope_navigation": rebuild_scope_navigation,
+        "link_split_section": link_split_section,
+    }
+
+
+def validate_knowledge_publication_links(
+    candidate: Path, *, live: Path, source: Path, changed: set[str], baseline: Path | None = None,
+) -> None:
+    """Use the strict committed-graph rule for both validation and revalidation under lock."""
+    _validate_reference_graph(
+        candidate, final_context_root=live, source_root=source, repairable=False,
+        changed_paths=changed, baseline_root=baseline,
+    )
+
+
+def collection_review_preserves_outline(previous: str, replacement: str) -> bool:
+    """A bounded collection review must keep its original H1 and source marker text."""
+    return (
+        _top_level_heading_count(replacement) == 1
+        and _MANAGED_SOURCE_MARKER.findall(previous) == _MANAGED_SOURCE_MARKER.findall(replacement)
+        and _markdown_heading(previous, fallback="") == _markdown_heading(replacement, fallback="")
+    )
+
+
+def description_prose(markdown: str) -> str:
+    """Retain user prose separately from the program-owned navigation."""
+    from .context_guidance import guidance_marker_pair
+
+    for start, end in (
+        (_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
+        (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END),
+        guidance_marker_pair(),
+    ):
+        bounds = _managed_block_bounds(markdown, start=start, end=end)
+        if bounds is not None:
+            start_index, end_index = bounds
+            markdown = markdown[:start_index] + markdown[end_index:]
+    return markdown
+
+
+def split_outline(markdown: str, body: str, fallback: str) -> tuple[str, str, list[str]]:
+    """Keep the title and managed sources on the original page, not on each part."""
+    return (
+        _markdown_heading(markdown, fallback=fallback),
+        _without_managed_source_markers(body),
+        [_managed_source_comment(source) for source in _managed_source_ids(markdown)],
+    )
+
+
+def retains_managed_sources(before: str, after: str) -> bool:
+    """Compare only current program source markers; examples remain prose."""
+    return _managed_source_ids(before) == _managed_source_ids(after)
+
+
+def maintenance_decision(text: str) -> dict:
+    """Parse a maintenance decision through the shared bounded Agent JSON contract."""
+    proposal = _load_agent_json(text, error_message="invalid maintenance plan")
+    if not isinstance(proposal, dict):
+        raise ValueError("maintenance plan must be an object")
+    return proposal
+
+
+def maintenance_failure_reason(error: BaseException) -> str:
+    """Keep one redacted validator diagnostic for the maintenance plan/round."""
+    return _bounded_validation_errors(error)[0]
 
 
 def _remove_generated_image_embeds(context_root: Path, changed_paths: set[str]) -> set[str]:

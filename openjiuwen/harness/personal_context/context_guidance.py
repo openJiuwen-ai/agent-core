@@ -175,7 +175,8 @@ def _without_blocks(text: str, blocks: tuple) -> str:
     return text.strip()
 
 
-def _brief(text: str, fallback: str) -> str:
+def brief_page(text: str, fallback: str) -> str:
+    """Select a short overview from existing prose without making new claims."""
     text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
     summary = re.search(r"(?s)## 摘要\s*\n(.+?)(?:\n## |$)", text)
     body = summary.group(1) if summary else text
@@ -205,6 +206,17 @@ def _visit_count(record: dict, today: date | None = None) -> int:
                if isinstance(day, str) and cutoff <= day <= today.isoformat() and isinstance(ids, list))
 
 
+def recent_visits(home: Path) -> Callable[[str], int]:
+    """Read one usage snapshot and score paths as they are visited."""
+    records = _usage(home)
+    return lambda relative: _visit_count(records.get(relative, {}))
+
+
+def guidance_marker_pair() -> tuple[str, str]:
+    """Identify just the program-owned navigation block in a description."""
+    return _START, _END
+
+
 def _entry(root: Path, page: Path, records: dict) -> dict:
     from .context_pipeline import _managed_source_ids, _markdown_heading
     from .context_usage import _fingerprint
@@ -224,7 +236,7 @@ def _entry(root: Path, page: Path, records: dict) -> dict:
         markers = re.findall(r"(?:source-meta/|\[\[ref:)(src_[0-9a-f]{32})", markdown_reference_text(text))
     return {
         "path": page, "relative": relative, "title": _markdown_heading(text, fallback=page.stem),
-        "brief": _brief(text, page.stem), "sources": tuple(dict.fromkeys(markers)) or (relative,),
+        "brief": brief_page(text, page.stem), "sources": tuple(dict.fromkeys(markers)) or (relative,),
         "fingerprint": fingerprint,
         "legacy": "<!-- personal-context:legacy-description -->" in text,
         "updated": record["updated_at"] if valid else page.stat().st_mtime,
