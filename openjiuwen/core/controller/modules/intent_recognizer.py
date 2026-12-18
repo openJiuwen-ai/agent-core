@@ -27,13 +27,17 @@ Supported intent types (see ``IntentType`` for details):
 - UNKNOWN_TASK
 """
 import asyncio
+import inspect
 import json
+import math
 from uuid import uuid4
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, List
 
+from pydantic import ValidationError
+
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import ExecutionError, build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine import ContextEngine, ModelContext
 from openjiuwen.core.controller import DataFrame, TextDataFrame, FileDataFrame, JsonDataFrame, IntentType, TaskStatus, \
@@ -171,25 +175,203 @@ class IntentRecognizer:
         await context.add_messages(response)
 
         intents = []
+        degraded = 0
+        max_tool_rounds = 5
+        tool_rounds = 0
         while True:
             if not response.tool_calls:
                 break
-            else:
-                for tool_call in response.tool_calls:
-                    instance = getattr(toolkits, tool_call.name)
-                    intent, result = await instance(**json.loads(tool_call.arguments))
-                    intents.append(intent)
-                    await context.add_messages(ToolMessage(
-                        tool_call_id=tool_call.id,
-                        content=result
-                    ))
-                response = await model.invoke(
-                    messages=[self._system_message] + context.get_messages(size=max_message_len),
-                    tools=toolkits.get_openai_tool_schemas()
+            if tool_rounds >= max_tool_rounds:
+                # A model that keeps repeating bad tool calls would otherwise
+                # loop forever, appending messages to the context every round.
+                # Stop after the cap: the pending tool_calls still need paired
+                # ToolMessages or the next provider call rejects the unpaired
+                # ids, and they count as degraded so the empty-result fallback
+                # below still fires.
+                logger.warning(
+                    "Intent recognition stopped after %d tool rounds", max_tool_rounds
                 )
-                await context.add_messages(response)
+                for pending_call in response.tool_calls:
+                    await self._degrade_tool_call(
+                        context, pending_call,
+                        f"intent recognition stopped after {max_tool_rounds} tool rounds",
+                    )
+                    degraded += 1
+                break
+            tool_rounds += 1
+            for call_index, tool_call in enumerate(response.tool_calls):
+                try:
+                    handler, args = self._prepare_tool_call(toolkits, tool_call)
+                except ValueError as e:
+                    # LLM output noise caught at the dispatch boundary:
+                    # hallucinated tool name, malformed JSON arguments,
+                    # non-object arguments or an unusable confidence value.
+                    await self._degrade_tool_call(context, tool_call, e)
+                    degraded += 1
+                    continue
+                try:
+                    intent, result = await handler(**args)
+                except Exception as e:
+                    if self._is_intent_validation_noise(e):
+                        # Argument-shape noise raised while turning parseable
+                        # arguments into an Intent: pydantic coercion
+                        # failures, unusable field values rejected by the
+                        # Intent field validator (build_error with
+                        # AGENT_CONTROLLER_RUNTIME_ERROR), unexpected
+                        # keyword arguments. Same single-call degradation as
+                        # the dispatch boundary.
+                        await self._degrade_tool_call(context, tool_call, e)
+                        degraded += 1
+                        continue
+                    # Any other handler-internal failure is not LLM output
+                    # noise: answer the tool_call to keep the context
+                    # consistent, then propagate instead of masking a
+                    # genuine defect as a degraded call.
+                    logger.error(
+                        "Intent tool handler failed: %s (tool=%s)",
+                        e, tool_call.name,
+                    )
+                    await context.add_messages(ToolMessage(
+                        tool_call_id=self._paired_tool_call_id(tool_call),
+                        content=json.dumps({"error": str(e)}, ensure_ascii=False),
+                    ))
+                    # Remaining calls of this round never run: answer them
+                    # too, or the next provider call rejects the unpaired
+                    # ids left in the just-added assistant message.
+                    for pending_call in response.tool_calls[call_index + 1:]:
+                        await self._degrade_tool_call(
+                            context, pending_call,
+                            f"not executed: tool call {tool_call.name} "
+                            f"failed with {e}",
+                        )
+                    raise
+                intents.append(intent)
+                await context.add_messages(ToolMessage(
+                    tool_call_id=self._paired_tool_call_id(tool_call),
+                    content=result
+                ))
+            response = await model.invoke(
+                messages=[self._system_message] + context.get_messages(size=max_message_len),
+                tools=toolkits.get_openai_tool_schemas(self._config.intent_type_list)
+            )
+            await context.add_messages(response)
+
+        if not intents and degraded:
+            # Every tool call of the round failed: an empty result would make
+            # handle_input's gather() run empty and silently drop the user
+            # input (a false success). Surface a clarification request instead,
+            # mirroring the low-confidence fallback in IntentToolkits.
+            intents.append(Intent(
+                intent_type=IntentType.UNKNOWN_TASK,
+                event=event,
+                confidence=0.0,
+                clarification_prompt="Sorry, I couldn't understand your meaning. "
+                                     "Please clarify whether you want to create a new "
+                                     "task or modify an existing one.",
+            ))
 
         return intents
+
+    @staticmethod
+    def _prepare_tool_call(toolkits, tool_call) -> tuple:
+        """Resolve the declared handler and normalized arguments for one
+        model tool call.
+
+        The tool name is matched against the toolkit's declared tools rather
+        than instance attributes, so a hallucinated name cannot invoke
+        toolkit internals. The confidence value is normalized to a finite
+        float inside the schema range before the handler sees it. Raises
+        ValueError for LLM output noise (unknown tool name, malformed JSON,
+        non-object arguments, unusable confidence); the returned handler is
+        invoked outside the degrading except so genuine handler failures
+        keep their own semantics.
+        """
+        handler = toolkits.get_tool_handler(tool_call.name)
+        if handler is None:
+            raise ValueError(f"unknown intent tool: {tool_call.name}")
+        try:
+            args = json.loads(tool_call.arguments)
+        except (json.JSONDecodeError, TypeError) as e:
+            raise ValueError(f"malformed tool arguments JSON: {e}") from e
+        if not isinstance(args, dict):
+            raise ValueError("tool arguments must decode to a JSON object")
+        if "confidence" in args:
+            raw_confidence = args["confidence"]
+            if isinstance(raw_confidence, bool):
+                raise ValueError(
+                    f"confidence is not a finite number in [0.0, 1.0]: {raw_confidence!r}"
+                )
+            try:
+                confidence = float(raw_confidence)
+            except (TypeError, ValueError, OverflowError) as e:
+                # OverflowError: json.loads yields arbitrarily long integers
+                # and math.isfinite/float() overflow the double range. The
+                # value must degrade like any other non-numeric noise
+                # instead of escaping the ValueError boundary and failing
+                # the whole round.
+                raise ValueError(f"confidence is not a number: {raw_confidence!r}") from e
+            if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                raise ValueError(
+                    f"confidence is not a finite number in [0.0, 1.0]: {raw_confidence!r}"
+                )
+            args["confidence"] = confidence
+        try:
+            inspect.signature(handler).bind(**args)
+        except TypeError as e:
+            # Argument-name/count noise caught before the handler runs: a
+            # hallucinated keyword or a missing required one fails the bind
+            # without executing the handler. TypeErrors raised INSIDE a
+            # bound handler are genuine defects and must keep propagating,
+            # so they are not part of the degradable-noise classification.
+            raise ValueError(
+                f"intent tool arguments do not match the handler signature: {e}"
+            ) from e
+        return handler, args
+
+    @staticmethod
+    def _is_intent_validation_noise(error: Exception) -> bool:
+        """Classify one failed handler call as degradable LLM output noise.
+
+        Degradable: pydantic ValidationError raised while turning parseable
+        arguments into an Intent, and the Intent field validator's
+        build_error (AGENT_CONTROLLER_RUNTIME_ERROR, an ExecutionError — the
+        validator does not raise pydantic ValidationError). Argument-name
+        noise never reaches here: it fails the signature bind inside
+        _prepare_tool_call and degrades as ValueError. BaseError or a bare
+        TypeError from inside the handler keeps the propagate path so a
+        genuine defect is not masked as a degraded call.
+        """
+        if isinstance(error, ValidationError):
+            return True
+        return (isinstance(error, ExecutionError)
+                and error.status == StatusCode.AGENT_CONTROLLER_RUNTIME_ERROR)
+
+    @staticmethod
+    def _paired_tool_call_id(tool_call) -> str:
+        """Return a non-empty tool_call_id for the paired ToolMessage.
+
+        A degraded model may emit tool_call.id=None while ToolMessage
+        requires a str: synthesize a unique id so the tolerance paths do
+        not raise a pydantic ValidationError of their own.
+        """
+        return tool_call.id or f"intent-{uuid4().hex[:12]}"
+
+    @staticmethod
+    async def _degrade_tool_call(context, tool_call, error) -> None:
+        """Answer one failed tool_call with an error ToolMessage.
+
+        The assistant message carrying the tool_call ids is already in the
+        context; leaving them unanswered makes the next provider call reject
+        the unpaired ids, so every skipped call gets a paired tool result.
+        """
+        logger.warning(
+            "Intent tool call failed and was skipped: %s (tool=%s)",
+            error, tool_call.name,
+        )
+        await context.add_messages(ToolMessage(
+            tool_call_id=IntentRecognizer._paired_tool_call_id(tool_call),
+            content=json.dumps({"error": str(error)}, ensure_ascii=False),
+        ))
 
 
 class EventHandlerWithIntentRecognition(EventHandler):

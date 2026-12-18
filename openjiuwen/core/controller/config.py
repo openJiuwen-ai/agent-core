@@ -152,7 +152,7 @@ class ControllerConfig(BaseModel):
         ],
         description="List of intent types supported by this controller. "
                     "Supported types: "
-                    "create_task, pause_task, resume_task, cancel_task, unknown_task"
+                    "create_task, pause_task, resume_task, cancel_task, unknown_task, "
                     "create_dependent_task, modify_task, supplement_task"
     )
     default_response: DefaultResponse = Field(default_factory=DefaultResponse)
