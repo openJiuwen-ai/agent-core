@@ -405,6 +405,35 @@ def test_permanent_failure_waits_for_context_change(monkeypatch: pytest.MonkeyPa
     assert manager._failure_blocks_schedule("s1", _memory_window(4)) is False
 
 
+def test_permanent_failure_respects_backoff_on_changed_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normal turns append messages, so a marker-only gate retries every turn."""
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    manager._record_failure(
+        "s1",
+        RuntimeError("BadRequestError: this model's maximum context length is 200000 tokens"),
+    )
+    retry_at = manager._failure_state["s1"].retry_at
+
+    # The rejected shape is pinned on first look.
+    assert manager._failure_blocks_schedule("s1", _memory_window(2)) is True
+
+    # Even though the window grew, the backoff still holds the retry back.
+    monkeypatch.setattr(
+        "openjiuwen.core.context_engine.context.session_memory_manager.time.monotonic",
+        lambda: retry_at - 1.0,
+    )
+    assert manager._failure_blocks_schedule("s1", _memory_window(3)) is True
+
+    # Once the delay elapses the changed context earns a retry.
+    monkeypatch.setattr(
+        "openjiuwen.core.context_engine.context.session_memory_manager.time.monotonic",
+        lambda: retry_at + 1.0,
+    )
+    assert manager._failure_blocks_schedule("s1", _memory_window(3)) is False
+
+
 def test_success_clears_failure_state() -> None:
     manager = SessionMemoryManager(SessionMemoryConfig())
     manager._record_failure("s1", RuntimeError("Error code: 503"))
