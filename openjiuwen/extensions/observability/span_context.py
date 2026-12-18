@@ -80,19 +80,29 @@ def mark_span_forced_close(span: Span, reason: str) -> None:
 class ActiveSpanTracker(SpanProcessor):
     """SpanProcessor that tracks all active spans for reliable cleanup.
 
-    Uses strong references (regular ``set``) to ensure spans survive
-    asyncio task cancellation.  Properly ended spans are removed in
-    ``on_end`` so they don't accumulate; only spans that were never
-    explicitly ended remain in the set and are closed by ``flush_all_spans``.
+    Uses strong references to ensure spans survive asyncio task
+    cancellation.  Properly ended spans are removed in ``on_end`` so they
+    don't accumulate; only spans that were never explicitly ended remain
+    tracked and are closed by ``flush_all_spans``.
+
+    Spans are keyed by span id, never by object identity: the SDK hands
+    ``on_end`` a fresh ``ReadableSpan`` copy instead of the ``Span`` it passed
+    to ``on_start``.  Removing by identity would silently keep every ended
+    span, together with the full prompt in its attributes, until the trace is
+    flushed.
     """
 
     def __init__(self):
-        self._spans_by_trace: dict[int, set[Span]] = {}
+        self._spans_by_trace: dict[int, dict[int, Span]] = {}
         # Open llm.call spans indexed by the id of the LLM request that
         # opened them (see ``openjiuwen.core.foundation.llm.call_scope``).
         # This is the correlation the chunk / usage / completion callbacks
         # resolve against, so a request always writes onto its own span.
         self._llm_spans_by_call_id: dict[str, Span] = {}
+        # Reverse index (trace id, span id) -> call id.  The copy given to
+        # ``on_end`` does not carry ``otel_llm_state``, so the call id has to
+        # be found from the span identity.
+        self._llm_call_ids_by_span: dict[tuple[int, int], str] = {}
         self._lock = threading.Lock()
         self._on_start_count = 0
         self._on_end_count = 0
@@ -103,8 +113,8 @@ class ActiveSpanTracker(SpanProcessor):
             return
         with self._lock:
             total_spans = 0
-            for s_set in self._spans_by_trace.values():
-                total_spans += len(s_set)
+            for trace_spans in self._spans_by_trace.values():
+                total_spans += len(trace_spans)
             logger.debug(
                 "ActiveSpanTracker state: traces={} total_spans={} "
                 "start_calls={} end_calls={}",
@@ -117,7 +127,7 @@ class ActiveSpanTracker(SpanProcessor):
             if hasattr(span, 'context') and span.context:
                 trace_id = span.context.trace_id
                 with self._lock:
-                    self._spans_by_trace.setdefault(trace_id, set()).add(span)
+                    self._spans_by_trace.setdefault(trace_id, {})[span.context.span_id] = span
                 self._on_start_count += 1
                 self._dump_state()
         except Exception as exc:
@@ -128,16 +138,19 @@ class ActiveSpanTracker(SpanProcessor):
         try:
             if hasattr(span, 'context') and span.context:
                 trace_id = span.context.trace_id
-                state = getattr(span, "otel_llm_state", None)
-                call_id = getattr(state, "call_id", "") if state is not None else ""
+                span_id = span.context.span_id
                 with self._lock:
-                    trace_set = self._spans_by_trace.get(trace_id)
-                    if trace_set is not None:
-                        trace_set.discard(cast(Span, span))
+                    trace_spans = self._spans_by_trace.get(trace_id)
+                    if trace_spans is not None:
+                        trace_spans.pop(span_id, None)
+                        if not trace_spans:
+                            self._spans_by_trace.pop(trace_id, None)
                     # An ended span is never a lookup target again; dropping
                     # the index entry here is what keeps the map bounded even
                     # when a close path forgot to pop it.
-                    if call_id and self._llm_spans_by_call_id.get(call_id) is span:
+                    call_id = self._llm_call_ids_by_span.pop((trace_id, span_id), "")
+                    indexed = self._llm_spans_by_call_id.get(call_id) if call_id else None
+                    if indexed is not None and indexed.context.span_id == span_id:
                         self._llm_spans_by_call_id.pop(call_id, None)
                 self._on_end_count += 1
         except Exception as exc:
@@ -151,12 +164,18 @@ class ActiveSpanTracker(SpanProcessor):
                 the span was opened. Empty when the caller reached the callback
                 framework without going through ``Model`` — nothing is indexed
                 then and lookups fall back to parent matching.
-            span: The freshly opened ``llm.call`` span.
+            span: The freshly opened ``llm.call`` span. One that does not record
+                (dropped by the sampler) is not indexed: it has no ``context``
+                to key it by and never reaches ``on_end`` to be released. This
+                is a guard for direct callers only — ``OtelCallbackHandler``
+                reads ``span.context`` before it gets here, so with a sample
+                rate below 1 its unsampled calls still fail earlier.
         """
-        if not call_id:
+        if not call_id or not span.is_recording():
             return
         with self._lock:
             self._llm_spans_by_call_id[call_id] = span
+            self._llm_call_ids_by_span[(span.context.trace_id, span.context.span_id)] = call_id
 
     def peek_current_llm_span(self) -> Span | None:
         return self._find_llm_span(pop=False)
@@ -178,7 +197,7 @@ class ActiveSpanTracker(SpanProcessor):
 
         closed = 0
         with self._lock:
-            spans = list(self._spans_by_trace.get(trace_id, set()))
+            spans = list(self._spans_by_trace.get(trace_id, {}).values())
         for span in spans:
             if span.name != "llm.call" or not span.is_recording():
                 continue
@@ -277,10 +296,10 @@ class ActiveSpanTracker(SpanProcessor):
         trace_id = root_span.context.trace_id
 
         with self._lock:
-            span_set = self._spans_by_trace.get(trace_id)
-            if span_set is None:
+            trace_spans = self._spans_by_trace.get(trace_id)
+            if trace_spans is None:
                 return None
-            all_spans = list(span_set)
+            all_spans = list(trace_spans.values())
 
         exact = [s for s in all_spans if _is_open_llm_call_of(s, parent_id)]
         if len(exact) == 1:
@@ -328,7 +347,7 @@ class ActiveSpanTracker(SpanProcessor):
         root_span = _resolve_root_span() if exclude_root_span else None
 
         with self._lock:
-            spans_to_close = list(self._spans_by_trace.pop(trace_id, set()))
+            spans_to_close = list(self._spans_by_trace.pop(trace_id, {}).values())
 
         for span in spans_to_close:
             try:
@@ -384,8 +403,8 @@ class ActiveSpanTracker(SpanProcessor):
                     ", ".join("{:032x}".format(tid) for tid, _ in all_traces),
                 )
 
-        for trace_id, span_set in all_traces:
-            for span in list(span_set):
+        for trace_id, trace_spans in all_traces:
+            for span in list(trace_spans.values()):
                 try:
                     if not span.is_recording():
                         continue

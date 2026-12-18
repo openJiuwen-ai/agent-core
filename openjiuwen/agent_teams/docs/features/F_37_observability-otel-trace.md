@@ -7,7 +7,7 @@
 | 日期 | 2026-07-23 |
 | 范围 | `openjiuwen/agent_teams/observability/` + `openjiuwen/harness/observability/`（agent 层 span 的归属层） |
 | Refs | #1013 |
-| 修订 | 2026-12-03：补充 file_max_total_bytes 容量上限字段 |
+| 修订 | 2026-12-03：补充 file_max_total_bytes 容量上限字段；2026-12-18：`ActiveSpanTracker` 改为按 span_id 索引，状态表补登记 LLM span 正反两个索引及其生命周期（`on_end` 收到的是副本，按对象身份移除会让已结束 span 一直留到 trace flush） |
 
 ## 设计目标
 
@@ -101,7 +101,9 @@ agent rail 和 `OtelCallbackHandler` 通过两套回调独立工作，二者共�
 | `_current_agent_span` (ContextVar)         | 当前 iteration/invoke agent Span            | `before_task_iteration` 设置 → `AgentSpanScope.close` 恢复/清除 |
 | `_tool_span_map` (ContextVar)              | `dict[str, list[Span]]`，按 `tool_name` 索引 tool span | Tool 调用可嵌套（`task_tool` 触发子流程再调 `bash`），同一时刻可能有多个不同 tool_name 的 recording span。`dict` 按名称区分，`list` 处理同名称多次调用的栈行为。`TOOL_CALL_STARTED` 触发时 push，`TOOL_CALL_FINISHED` 或 `TOOL_CALL_ERROR` 触发时 pop。agent span 关闭时清理未 pop 的残留 |
 | llm.call span 对象上的 `_llm_state`            | 该 LLM span 的运行时状态（`LlmSpanState`—计时、流式标记） | LLM span 创建时附着 → `span.end()` 后随 Span 销毁             |
-| `ActiveSpanTracker._spans_by_trace` (dict) | 按 trace_id 索引的所有活跃 Span 集合                | `on_start` 添加 → `on_end` 或 flush 移除                       |
+| `ActiveSpanTracker._spans_by_trace` (dict) | 按 trace_id → span_id 索引的所有活跃 Span（`on_end` 收到的是只读副本，不能按对象身份移除） | `on_start` 添加 → `on_end` 或 flush 移除                       |
+| `ActiveSpanTracker._llm_spans_by_call_id` (dict) | LLM 请求 call_id → 该请求打开的、仍在进行的 `llm.call` Span；chunk / usage / 完成回调按它找回自己的 span | `register_llm_span` 写入（不在 recording 的 span 不写）→ `pop_current_llm_span` 取走；查找时发现已不在 recording 也会移除；该 span 的 `on_end` 兜底移除 |
+| `ActiveSpanTracker._llm_call_ids_by_span` (dict) | 反向索引 (trace_id, span_id) → call_id。`on_end` 的副本上没有 `otel_llm_state`，只能靠它从 span 身份找回 call_id | `register_llm_span` 写入 → 只在该 span 的 `on_end` 移除（flush 关闭的 span 也走 `on_end`）。改 `on_end` 时两个索引要一起清，漏掉任何一个都会随每次 LLM 调用增长 |
 
 
 ## 公开接口
