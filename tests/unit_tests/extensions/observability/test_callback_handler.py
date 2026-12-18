@@ -12,6 +12,7 @@ import pytest
 from tests.test_logger import logger
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.trace import Span, StatusCode, set_span_in_context
 from pydantic import BaseModel
 
@@ -66,6 +67,9 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_GEN_AI_RESPONSE_PROVIDER_METADATA,
     OJ_GEN_AI_RESPONSE_PROMPT_TOKEN_IDS,
     OJ_INFERENCE_ID,
+    OJ_MODEL_REQUEST_BODY,
+    OJ_MODEL_REQUEST_DISPATCH_SEQUENCE,
+    OJ_MODEL_REQUEST_MANAGEMENT,
     OJ_REQUEST_ID,
     OJ_REQUEST_NUMBER,
     OJ_RUN_ID,
@@ -153,6 +157,65 @@ def test_llm_span_omits_unknown_request_model(monkeypatch: pytest.MonkeyPatch) -
     span.end()
     root.end()
     provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_agent_hint_dispatch_creates_compact_model_request_span() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("model-request-test")
+    reset_state()
+    root = tracer.start_span(
+        "agent.root",
+        attributes={OJ_TRACE_ROOT: True, GEN_AI_CONVERSATION_ID: "session-a"},
+    )
+    set_root_span(root, session_id="session-a")
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="model-request-test"),
+        tracer=tracer,
+    )
+
+    try:
+        await handler.on_llm_request_dispatched(
+            model_name="affinity-model",
+            model_provider="OpenAI",
+            request_body={
+                "model": "affinity-model",
+                "stream": False,
+                "agent_hint": {
+                    "session_id": "session-a",
+                    "context_management": {
+                        "manage_request": True,
+                        "edits": [{"type": "offload", "target": "session"}],
+                    },
+                },
+            },
+        )
+    finally:
+        root.end()
+        clear_root_span(session_id="session-a", expected_span=root)
+        reset_state()
+        provider.shutdown()
+
+    request_span = next(
+        span for span in exporter.get_finished_spans()
+        if span.attributes.get(OJ_TRAJECTORY_RECORD_KIND) == "model_request"
+    )
+    assert request_span.attributes[GEN_AI_CONVERSATION_ID] == "session-a"
+    assert request_span.attributes[OJ_MODEL_REQUEST_DISPATCH_SEQUENCE] == 1
+    assert request_span.attributes[OJ_MODEL_REQUEST_MANAGEMENT] is True
+    assert json.loads(request_span.attributes[OJ_MODEL_REQUEST_BODY]) == {
+        "model": "affinity-model",
+        "stream": False,
+        "agent_hint": {
+            "session_id": "session-a",
+            "context_management": {
+                "manage_request": True,
+                "edits": [{"type": "offload", "target": "session"}],
+            },
+        },
+    }
 
 
 def test_usage_does_not_fallback_to_legacy_cache_fields() -> None:

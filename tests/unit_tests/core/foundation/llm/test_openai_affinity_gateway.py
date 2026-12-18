@@ -162,6 +162,37 @@ def test_normal_affinity_request_keeps_explicit_max_tokens():
     }
 
 
+def test_agent_hint_request_snapshot_matches_wire_shape_without_prompt_payloads():
+    client = _affinity_client()
+    snapshot = client._agent_hint_request_snapshot({
+        "model": "qwen",
+        "messages": [{"role": "user", "content": "large prompt"}],
+        "tools": [{"type": "function"}],
+        "stream": True,
+        "extra_body": {
+            "agent_hint": {
+                "session_id": "sess",
+                "context_management": {
+                    "manage_request": True,
+                    "edits": [{"type": "offload", "target": "messages"}],
+                },
+            },
+        },
+    })
+
+    assert snapshot == {
+        "model": "qwen",
+        "stream": True,
+        "agent_hint": {
+            "session_id": "sess",
+            "context_management": {
+                "manage_request": True,
+                "edits": [{"type": "offload", "target": "messages"}],
+            },
+        },
+    }
+
+
 def test_affinity_invoke_kwargs_keep_explicit_turn_num():
     client = _affinity_client()
 
@@ -314,7 +345,10 @@ async def test_session_affinity_action_builds_one_messages_argument(action):
     sdk_client = AsyncMock()
     sdk_client.chat.completions.create = AsyncMock(return_value=_Obj())
 
-    with patch.object(client, "_create_async_openai_client", return_value=sdk_client):
+    with (
+        patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+        patch.object(client, "_record_agent_hint_request_dispatch", new_callable=AsyncMock) as dispatch,
+    ):
         result = await getattr(model, action)(
             session_id="child",
             parent_session_id="parent",
@@ -324,6 +358,7 @@ async def test_session_affinity_action_builds_one_messages_argument(action):
         )
 
     assert result is True
+    dispatch.assert_awaited_once()
     sent = sdk_client.chat.completions.create.call_args.kwargs
     assert sent["messages"] == []
     assert sent["extra_body"]["agent_hint"] == {

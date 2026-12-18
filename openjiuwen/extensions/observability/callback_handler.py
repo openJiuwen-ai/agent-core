@@ -108,6 +108,10 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_INFERENCE_ID,
     OJ_MODEL_GROUP_ID,
     OJ_MODEL_GROUP_ROUTE_ID,
+    OJ_MODEL_REQUEST_BODY,
+    OJ_MODEL_REQUEST_DISPATCH_SEQUENCE,
+    OJ_MODEL_REQUEST_INPUT_REF,
+    OJ_MODEL_REQUEST_MANAGEMENT,
     OJ_REQUEST_ID,
     OJ_REQUEST_MESSAGE_COUNT,
     OJ_REQUEST_NUMBER,
@@ -190,15 +194,18 @@ from openjiuwen.extensions.observability.sequence_registry import (
 
 _TRACER_NAME = "openjiuwen.extensions.observability"
 _REQUEST_SEQUENCE_LOCK = threading.Lock()
+_MODEL_REQUEST_SEQUENCE_LOCK = threading.Lock()
 # Counter attached to the root span so it dies with the run. Namespaced because
 # the span object belongs to the OpenTelemetry SDK, not to this handler.
 _REQUEST_SEQUENCE_ATTR = "_otel_llm_request_sequence"
+_MODEL_REQUEST_SEQUENCE_ATTR = "_otel_model_request_dispatch_sequence"
 # Fallback LLM request counters for calls made while no root span is
 # resolvable, keyed by session. Bounded because nothing signals when a session
 # is done; the counter for a live session is always among the most recent.
 # Guarded by _REQUEST_SEQUENCE_LOCK.
 _MAX_FALLBACK_REQUEST_SEQUENCES = 256
 _FALLBACK_REQUEST_SEQUENCES: OrderedDict[str, int] = OrderedDict()
+_FALLBACK_MODEL_REQUEST_SEQUENCES: OrderedDict[str, int] = OrderedDict()
 _PROVIDER_METADATA_ALLOWLIST = frozenset({
     "system_fingerprint",
     "service_tier",
@@ -595,6 +602,92 @@ class OtelCallbackHandler:
                 state.context_window_committed = True
         except Exception as exc:
             logger.warning("otel: on_llm_input failed: {}", exc)
+
+    async def on_llm_request_dispatched(self, *args: Any, **kwargs: Any) -> None:
+        """Record one compact span for an actual agent-hint provider request."""
+        span: Span | None = None
+        try:
+            request_body = kwargs.get("request_body")
+            if not isinstance(request_body, Mapping):
+                return
+            agent_hint = request_body.get("agent_hint")
+            if not isinstance(agent_hint, Mapping):
+                return
+
+            current = get_current_llm_span()
+            state = getattr(current, "otel_llm_state", None) if current else None
+            inference_span = state.span if state is not None and state.span.is_recording() else None
+            parent_ctx = (
+                set_span_in_context(inference_span, otel_context.get_current())
+                if inference_span is not None
+                else self._get_parent_context_for_llm_tool()
+            )
+            model_name = str(request_body.get("model") or kwargs.get("model_name") or "").strip()
+            span = self._tracer().start_span(
+                name="agent_hint request",
+                kind=SpanKind.CLIENT,
+                context=parent_ctx,
+            )
+            if not span.is_recording():
+                return
+            span.set_attribute(OJ_TRAJECTORY_SCHEMA_VERSION, TRAJECTORY_SPAN_SCHEMA_VERSION)
+            span.set_attribute(OJ_TRAJECTORY_RECORD_KIND, "model_request")
+            span.set_attribute(GEN_AI_OPERATION_NAME, "chat")
+            span.set_attribute(GEN_AI_REQUEST_STREAM, bool(request_body.get("stream", False)))
+            if model_name:
+                span.set_attribute(GEN_AI_REQUEST_MODEL, model_name)
+            provider_name = str(kwargs.get("model_provider") or "").strip()
+            if provider_name:
+                span.set_attribute(GEN_AI_PROVIDER_NAME, provider_name)
+
+            body_json = json.dumps(
+                _json_compatible(request_body),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            span.set_attribute(OJ_MODEL_REQUEST_BODY, body_json)
+            context_management = agent_hint.get("context_management")
+            management = bool(
+                isinstance(context_management, Mapping)
+                and context_management.get("manage_request") is True
+            )
+            span.set_attribute(OJ_MODEL_REQUEST_MANAGEMENT, management)
+
+            if inference_span is not None:
+                self._copy_correlation_attributes(inference_span, span)
+                input_ref = {
+                    "request_id": inference_span.attributes.get(OJ_REQUEST_ID),
+                    "inference_id": inference_span.attributes.get(OJ_INFERENCE_ID),
+                }
+                input_ref = {key: value for key, value in input_ref.items() if value}
+                if input_ref:
+                    span.set_attribute(
+                        OJ_MODEL_REQUEST_INPUT_REF,
+                        json.dumps(input_ref, ensure_ascii=False, separators=(",", ":")),
+                    )
+            else:
+                self._propagate_session_context(span, include_additive=True)
+                turn_number = agent_hint.get("turn_num")
+                if isinstance(turn_number, int) and not isinstance(turn_number, bool) and turn_number > 0:
+                    span.set_attribute(OJ_TURN_NUMBER, turn_number)
+
+            session_id = str(
+                span.attributes.get(GEN_AI_CONVERSATION_ID)
+                or agent_hint.get("session_id")
+                or get_current_session_id()
+                or ""
+            )
+            if session_id:
+                span.set_attribute(GEN_AI_CONVERSATION_ID, session_id)
+            span.set_attribute(
+                OJ_MODEL_REQUEST_DISPATCH_SEQUENCE,
+                self._next_model_request_dispatch_sequence(session_id),
+            )
+        except Exception as exc:
+            logger.warning("otel: on_llm_request_dispatched failed: {}", exc)
+        finally:
+            if span is not None and span.is_recording():
+                span.end()
 
     async def on_llm_stream_output(self, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -2192,6 +2285,23 @@ class OtelCallbackHandler:
             while len(_FALLBACK_REQUEST_SEQUENCES) > _MAX_FALLBACK_REQUEST_SEQUENCES:
                 _FALLBACK_REQUEST_SEQUENCES.popitem(last=False)
         return request_number
+
+    @staticmethod
+    def _next_model_request_dispatch_sequence(session_id: str) -> int:
+        """Allocate an actual provider-dispatch sequence within one run."""
+        root_span = get_root_span(session_id=session_id) if session_id else get_root_span()
+        with _MODEL_REQUEST_SEQUENCE_LOCK:
+            if root_span is not None:
+                sequence = int(getattr(root_span, _MODEL_REQUEST_SEQUENCE_ATTR, 0) or 0) + 1
+                setattr(root_span, _MODEL_REQUEST_SEQUENCE_ATTR, sequence)
+                return sequence
+            key = session_id or str(get_current_session_id() or "unknown")
+            sequence = _FALLBACK_MODEL_REQUEST_SEQUENCES.get(key, 0) + 1
+            _FALLBACK_MODEL_REQUEST_SEQUENCES[key] = sequence
+            _FALLBACK_MODEL_REQUEST_SEQUENCES.move_to_end(key)
+            while len(_FALLBACK_MODEL_REQUEST_SEQUENCES) > _MAX_FALLBACK_REQUEST_SEQUENCES:
+                _FALLBACK_MODEL_REQUEST_SEQUENCES.popitem(last=False)
+        return sequence
 
     @staticmethod
     def _matching_authoritative_tool_span(

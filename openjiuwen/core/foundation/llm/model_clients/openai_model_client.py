@@ -556,6 +556,42 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         body.pop("extra_headers", None)
         return body
 
+    @staticmethod
+    def _agent_hint_request_snapshot(params: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+        """Return the compact wire view needed to replay one affinity request.
+
+        The OpenAI SDK accepts extension fields under ``extra_body`` but sends
+        them as top-level JSON.  Trajectories therefore store the actual wire
+        shape and intentionally omit messages, tools, headers and credentials.
+        """
+        agent_hint = params.get("agent_hint")
+        if not isinstance(agent_hint, Mapping):
+            extra_body = params.get("extra_body")
+            if isinstance(extra_body, Mapping):
+                agent_hint = extra_body.get("agent_hint")
+        if not isinstance(agent_hint, Mapping):
+            return None
+        return {
+            "model": params.get("model"),
+            "stream": bool(params.get("stream", False)),
+            "agent_hint": deepcopy(dict(agent_hint)),
+        }
+
+    async def _record_agent_hint_request_dispatch(self, params: Mapping[str, Any]) -> None:
+        """Publish one best-effort event immediately before provider dispatch."""
+        snapshot = self._agent_hint_request_snapshot(params)
+        if snapshot is None:
+            return
+        try:
+            await trigger(
+                LLMCallEvents.LLM_REQUEST_DISPATCHED,
+                model_name=snapshot.get("model"),
+                model_provider=self.model_client_config.client_provider,
+                request_body=snapshot,
+            )
+        except Exception as exc:
+            logger.warning("Failed to record agent_hint request dispatch: {}", exc)
+
     async def _iter_affinity_gateway_stream(
             self,
             params: dict,
@@ -580,6 +616,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 verify=verify,
                 timeout=final_timeout,
         ) as http_client:
+            await self._record_agent_hint_request_dispatch(body)
             async with http_client.stream("POST", url, headers=headers, json=body) as response:
                 if response.status_code != 200:
                     error_text = (await response.aread()).decode("utf-8", errors="replace")
@@ -916,6 +953,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 async_client = self._create_async_openai_client(timeout=timeout)
                 if timeout is not None:
                     params["timeout"] = timeout
+                await self._record_agent_hint_request_dispatch(params)
                 await async_client.chat.completions.create(**params)
                 return True
             except Exception as exc:
@@ -1425,6 +1463,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 async_client.chat.completions.create,
                 params,
                 is_stream=False,
+                before_attempt=self._record_agent_hint_request_dispatch,
             )
             llm_logger.info(
                 "OpenAI API response received.",
@@ -1642,6 +1681,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                     async_client.chat.completions.create,
                     params,
                     is_stream=True,
+                    before_attempt=self._record_agent_hint_request_dispatch,
                 )
                 # The awaited create returns once the response headers arrive.
                 failure_stage = _STREAM_STAGE_RESPONSE_STARTED
