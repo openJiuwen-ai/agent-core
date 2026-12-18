@@ -86,6 +86,96 @@ def test_shared_card_exposure_is_fixed_on_first_registration():
     assert card.exposure is ToolExposure.DEFERRED
 
 
+def test_stateless_shared_card_resolves_per_manager_without_mutation():
+    """Stateless exposure stays manager-scoped without writing the shared card."""
+    card = ToolCard(id="read_docx", name="read_docx")
+    card.stateless = True
+
+    early = AbilityManager(owner_id="early")
+    early.set_tool_exposure_policy(False)
+    assert early.add(card).added is True
+    assert early.get("read_docx") is card
+    assert early.get_tool_exposure("read_docx") is ToolExposure.DIRECT
+
+    leader = AbilityManager(owner_id="leader")
+    leader.set_tool_exposure_policy(True)
+    assert leader.add(card).added is True
+    assert leader.get("read_docx") is card
+    assert leader.get_tool_exposure("read_docx") is ToolExposure.DEFERRED
+
+    # Registration and read APIs keep card identity but do not mutate exposure.
+    assert card.exposure is ToolExposure.DIRECT
+    assert {c.name: c for c in early.list()}["read_docx"] is card
+    assert {c.name: c for c in leader.list()}["read_docx"] is card
+    assert card.exposure is ToolExposure.DIRECT
+
+    # Interleaved reads cannot leak one manager's policy into the singleton.
+    leader.get("read_docx")
+    early.list()
+    assert card.exposure is ToolExposure.DIRECT
+    assert leader.get_tool_exposure("read_docx") is ToolExposure.DEFERRED
+    assert early.get_tool_exposure("read_docx") is ToolExposure.DIRECT
+    assert leader.get_tool_exposure("missing") is None
+
+
+def test_stateless_shared_card_hot_reconfigure_resolves_per_manager():
+    """Switching policy updates only this manager's stateless resolution."""
+    card = ToolCard(id="read_docx", name="read_docx")
+    card.stateless = True
+
+    manager = AbilityManager(owner_id="leader")
+    manager.set_tool_exposure_policy(True)
+    assert manager.add(card).added is True
+    assert manager.get_tool_exposure("read_docx") is ToolExposure.DEFERRED
+    assert card.exposure is ToolExposure.DIRECT
+
+    manager.set_tool_exposure_policy(False)
+    assert manager.get_tool_exposure("read_docx") is ToolExposure.DIRECT
+    assert card.exposure is ToolExposure.DIRECT
+
+    manager.set_tool_exposure_policy(True)
+    assert manager.get_tool_exposure("read_docx") is ToolExposure.DEFERRED
+    assert card.exposure is ToolExposure.DIRECT
+
+
+def test_owned_replacement_clears_stale_stateless_exposure():
+    """Replacing a stateless card with an owned card drops stale tracking."""
+    shared = ToolCard(id="read_docx", name="read_docx")
+    shared.stateless = True
+    manager = AbilityManager(owner_id="leader")
+    manager.set_tool_exposure_policy(True)
+    assert manager.add(shared).added is True
+    assert manager.get_tool_exposure("read_docx") is ToolExposure.DEFERRED
+
+    owned = ToolCard(
+        id="read_docx",
+        name="read_docx",
+        exposure=ToolExposure.DIRECT,
+    )
+    result = manager.add(owned)
+
+    assert result.added is True
+    assert result.reason == "refreshed_tool"
+    assert "read_docx" not in manager._stateless_tool_exposures
+    assert manager.get("read_docx") is owned
+    assert manager.get_tool_exposure("read_docx") is ToolExposure.DIRECT
+    assert owned.exposure is ToolExposure.DIRECT
+
+
+def test_stateless_shared_card_remove_clears_per_manager_exposure():
+    """Removing a stateless card clears the per-manager exposure tracking."""
+    card = ToolCard(id="read_docx", name="read_docx")
+    card.stateless = True
+
+    manager = AbilityManager(owner_id="leader")
+    manager.set_tool_exposure_policy(True)
+    assert manager.add(card).added is True
+    assert "read_docx" in manager._stateless_tool_exposures
+
+    assert manager.remove("read_docx") is card
+    assert "read_docx" not in manager._stateless_tool_exposures
+
+
 def test_tool_card_exposure_marker_uses_public_accessors():
     card = ToolCard(id="marker", name="marker")
 

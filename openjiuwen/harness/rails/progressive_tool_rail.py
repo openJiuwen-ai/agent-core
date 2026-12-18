@@ -347,6 +347,16 @@ class ProgressiveToolRail(DeepAgentRail):
         inputs.tools = filtered_tools
 
     @staticmethod
+    def _get_effective_exposure(ability_manager: Any, card: ToolCard) -> ToolExposure:
+        """Return the manager-specific exposure for a registered card."""
+        get_tool_exposure = getattr(ability_manager, "get_tool_exposure", None)
+        if callable(get_tool_exposure):
+            exposure = get_tool_exposure(card.name)
+            if isinstance(exposure, ToolExposure):
+                return exposure
+        return getattr(card, "exposure", ToolExposure.DIRECT)
+
+    @staticmethod
     def _get_direct_tool_names(agent: Any) -> Set[str]:
         """Return registered cards whose exposure policy is direct."""
         ability_manager = getattr(agent, "ability_manager", None)
@@ -364,7 +374,7 @@ class ProgressiveToolRail(DeepAgentRail):
             if not isinstance(card, ToolCard):
                 continue
             name = str(getattr(card, "name", "") or "")
-            exposure = getattr(card, "exposure", ToolExposure.DIRECT)
+            exposure = ProgressiveToolRail._get_effective_exposure(ability_manager, card)
             if name and exposure == ToolExposure.DIRECT:
                 direct_names.add(name)
         return direct_names
@@ -412,7 +422,7 @@ class ProgressiveToolRail(DeepAgentRail):
             if str(getattr(card, "name", "") or "") in self._meta_tool_names:
                 continue
 
-            exposure = getattr(card, "exposure", ToolExposure.DIRECT)
+            exposure = ProgressiveToolRail._get_effective_exposure(ability_manager, card)
             if exposure != ToolExposure.DEFERRED:
                 continue
 
@@ -650,7 +660,11 @@ class ProgressiveToolRail(DeepAgentRail):
                 error=f"Deferred tool '{target_name}' is no longer registered.",
             )
 
-        if isinstance(card, ToolCard) and getattr(card, "exposure", ToolExposure.DIRECT) != ToolExposure.DEFERRED:
+        if (
+            isinstance(card, ToolCard)
+            and ProgressiveToolRail._get_effective_exposure(ability_manager, card)
+            != ToolExposure.DEFERRED
+        ):
             return ToolOutput(
                 success=False,
                 error=f"Tool '{target_name}' is not a deferred search result.",
@@ -868,7 +882,7 @@ class ProgressiveToolRail(DeepAgentRail):
             self._reject_tool_call(ctx, f"Unknown tool '{tool_name}'.")
             return
 
-        exposure = getattr(card, "exposure", ToolExposure.DIRECT)
+        exposure = ProgressiveToolRail._get_effective_exposure(ability_manager, card)
         if exposure == ToolExposure.DIRECT:
             return
 
