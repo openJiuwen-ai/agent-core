@@ -10,17 +10,23 @@ Tests all core functionality of the EventHandlerWithIntentRecognition class incl
 """
 
 import unittest
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock
 
 from openjiuwen.core.controller import JsonDataFrame
-from openjiuwen.core.controller.modules.intent_recognizer import EventHandlerWithIntentRecognition
-from openjiuwen.core.controller.modules.event_handler import EventHandlerInput
-from openjiuwen.core.controller.schema import (
-    Intent, IntentType, Task, TaskStatus, 
-    InputEvent, TaskInteractionEvent, TaskCompletionEvent, TaskFailedEvent,
-    TextDataFrame
-)
 from openjiuwen.core.controller.config import ControllerConfig
+from openjiuwen.core.controller.modules.event_handler import EventHandlerInput
+from openjiuwen.core.controller.modules.intent_recognizer import EventHandlerWithIntentRecognition
+from openjiuwen.core.controller.schema import (
+    InputEvent,
+    Intent,
+    IntentType,
+    Task,
+    TaskCompletionEvent,
+    TaskFailedEvent,
+    TaskInteractionEvent,
+    TaskStatus,
+    TextDataFrame,
+)
 from openjiuwen.core.single_agent import Session
 
 
@@ -200,10 +206,11 @@ class TestEventHandlerWithIntentRecognition(unittest.IsolatedAsyncioTestCase):
         )
         self.mock_task_manager.get_task = AsyncMock(return_value=[dependent_task])
         
-        # Mock context engine
+        # Mock context engine; get_context is a sync API, so it must not be an
+        # AsyncMock (awaiting its result was the bug fixed here).
         mock_context = MagicMock()
         mock_context.get_messages.return_value = []
-        self.mock_context_engine.get_context.return_value = mock_context
+        self.mock_context_engine.get_context = MagicMock(return_value=mock_context)
         
         self.handler.recognizer.recognize = AsyncMock(return_value=[self.sample_continue_intent])
         
