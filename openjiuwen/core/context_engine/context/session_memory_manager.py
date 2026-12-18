@@ -1119,6 +1119,20 @@ class SessionMemoryManager:
                     session_id,
                 )
                 return True
+            # A permanent failure also honours the time backoff: normal turns always
+            # append messages, so the marker changes every turn and a marker-only
+            # gate would re-send the same oversized request each round.
+            remaining = state.retry_at - time.monotonic()
+            if remaining > 0:
+                logger.info(
+                    "[SessionMemory] skip schedule: permanent failure backoff kind=%s "
+                    "attempts=%s retry_in=%.0fs session_id=%s",
+                    state.kind,
+                    state.attempts,
+                    remaining,
+                    session_id,
+                )
+                return True
             if state.marker == current_marker:
                 logger.info(
                     "[SessionMemory] skip schedule: permanent failure kind=%s attempts=%s "
