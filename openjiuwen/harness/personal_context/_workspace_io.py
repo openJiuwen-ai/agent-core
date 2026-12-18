@@ -251,7 +251,7 @@ def direct_subdirectory_count(directory: Path) -> int:
 
 def ordinary_pages(context_root: Path) -> list[Path]:
     assert_plain_tree(context_root)
-    ordinary_pages = []
+    matched_pages = []
     for matched_page in walk_tree_paths(context_root):
         if matched_page.suffix.casefold() != ".md":
             continue
@@ -261,9 +261,9 @@ def ordinary_pages(context_root: Path) -> list[Path]:
             continue
         if is_managed_tree_link(matched_page):
             continue
-        ordinary_pages.append(matched_page)
+        matched_pages.append(matched_page)
     return sorted(
-        ordinary_pages,
+        matched_pages,
         key=lambda path: path.relative_to(context_root).as_posix(),
     )
 

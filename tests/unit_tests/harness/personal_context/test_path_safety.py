@@ -22,8 +22,9 @@ def test_extended_path_preserves_windows_drive_and_unc(
     monkeypatch: pytest.MonkeyPatch, module_name: str, absolute: str, expected: str
 ) -> None:
     module = import_module(f"openjiuwen.harness.personal_context.{module_name}")
-    monkeypatch.setattr(module, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(module, "Path", PureWindowsPath)
+    implementation = import_module(module._extended_path.__module__)
+    monkeypatch.setattr(implementation, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(implementation, "Path", PureWindowsPath)
     path = SimpleNamespace(absolute=lambda: absolute)
 
     assert str(module._extended_path(path)) == expected
