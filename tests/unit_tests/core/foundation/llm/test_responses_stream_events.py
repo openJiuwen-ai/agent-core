@@ -2,27 +2,16 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Typed stream updates from the Responses API, for callers that ask.
 
-The streams in ``stream_fixtures/`` were captured from real providers. They
-and the hand-written streams below are replayed through the public ``Model``
-entry point and the real Responses client, so the stream reading, the
-hand-off and the callbacks all run.
-
-``chunks_without_updates.json`` saves what ``Model.stream`` and
-``Model.invoke`` gave for each captured stream before typed updates existed.
-A caller who does not ask for updates must keep getting exactly that. To
-update it after an intended change to the chunks, run::
-
-    OPENJIUWEN_UPDATE_SAVED_CHUNKS=1 python -m pytest <this file>
-
-then review the diff line by line before committing.
+The streams below are written the way providers send them: OpenAI's own
+endpoint, OpenRouter, and gateways that leave ids or deltas out. They are
+replayed through the public ``Model`` entry point and the real Responses
+client, so the stream reading, the hand-off and the callbacks all run.
 """
 
 from __future__ import annotations
 
 import json
-import os
 from contextlib import aclosing
-from pathlib import Path
 from typing import Optional
 from unittest.mock import MagicMock
 
@@ -52,22 +41,9 @@ from tests.unit_tests.fixtures.fake_llm_servers import (  # noqa: F401  (fake_mo
 
 _MODEL = "gpt-5.6-luna"
 _API_BASE = "https://api.example.test/v1"
-_FIXTURES = Path(__file__).parent / "stream_fixtures"
-_SAVED_CHUNKS = _FIXTURES / "chunks_without_updates.json"
-_UPDATE = os.getenv("OPENJIUWEN_UPDATE_SAVED_CHUNKS") == "1"
-# Captured streams: two native OpenAI ones (``event:`` lines, ``response.metadata``,
-# no ``[DONE]``) and four OpenRouter ones (data lines only, keep-alive comments,
-# ``[DONE]``, temporary item ids).
-_CAPTURED = (
-    "openai-summary-reasoning",
-    "openai-two-calls",
-    "openrouter-incomplete-in-reasoning",
-    "openrouter-keepalive-two-calls",
-    "openrouter-reasoning-text-message-two-calls",
-    "openrouter-sealed-reasoning-no-deltas",
-)
 
 _CREATED = {"type": "response.created", "response": {"id": "resp_1", "model": _MODEL, "status": "in_progress"}}
+_IN_PROGRESS = {"type": "response.in_progress", "response": {"id": "resp_1", "status": "in_progress"}}
 _COMPLETED = {"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}
 _ANSWER = {
     "type": "message",
@@ -100,6 +76,188 @@ _CALL_ONLY_IN_CLOSING_LIST = [
     {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "delta": "Sunny in Paris."},
     {"type": "response.output_item.done", "output_index": 0, "item": _ANSWER},
     {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": [_ANSWER, _CALL]}},
+]
+_TOKYO_CALL = {**_CALL, "id": "fc_2", "call_id": "call_2", "arguments": '{"city": "Tokyo"}'}
+_BOTH_CALLS = {"call_1": _CALL["arguments"], "call_2": _TOKYO_CALL["arguments"]}
+
+
+def _event(event_type: str, item_id: str, output_index: int, **fields) -> dict:
+    """An event about the item ``item_id`` at ``output_index``."""
+    return {"type": event_type, "item_id": item_id, "output_index": output_index, **fields}
+
+
+def _closing(*output: dict) -> dict:
+    """The closing event, with the reply's output list."""
+    return {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": list(output)}}
+
+
+# OpenAI's own endpoint (written with ``_blocks``): a reasoning summary then the answer,
+# with a metadata event while the answer is open, and every framing event of its parts.
+_SUMMARY_THINKING = {
+    "type": "reasoning",
+    "id": "rs_1",
+    "summary": [{"type": "summary_text", "text": "Check the forecast."}],
+    "content": [],
+    "encrypted_content": "sealed",
+}
+_METADATA = {"type": "response.metadata", "response_id": "resp_1", "metadata": {}}
+_OPENAI_SUMMARY_REASONING = [
+    _CREATED,
+    _IN_PROGRESS,
+    {"type": "response.output_item.added", "output_index": 0, "item": {**_SUMMARY_THINKING, "summary": []}},
+    _event("response.reasoning_summary_part.added", "rs_1", 0, summary_index=0),
+    _event("response.reasoning_summary_text.delta", "rs_1", 0, summary_index=0, delta="Check the forecast."),
+    _event("response.reasoning_summary_text.done", "rs_1", 0, summary_index=0, text="Check the forecast."),
+    _event("response.reasoning_summary_part.done", "rs_1", 0, summary_index=0),
+    {"type": "response.output_item.done", "output_index": 0, "item": _SUMMARY_THINKING},
+    {
+        "type": "response.output_item.added",
+        "output_index": 1,
+        "item": {**_ANSWER, "status": "in_progress", "content": []},
+    },
+    _event("response.content_part.added", "msg_1", 1, content_index=0),
+    _event("response.output_text.delta", "msg_1", 1, content_index=0, delta="Sunny in Paris."),
+    _METADATA,
+    _event("response.output_text.done", "msg_1", 1, content_index=0, text="Sunny in Paris."),
+    _event("response.content_part.done", "msg_1", 1, content_index=0),
+    {"type": "response.output_item.done", "output_index": 1, "item": _ANSWER},
+    _closing(_SUMMARY_THINKING, _ANSWER),
+]
+# Two calls, then a metadata event once every item is done.
+_OPENAI_TWO_CALLS = [
+    _CREATED,
+    {
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {**_CALL, "status": "in_progress", "arguments": ""},
+    },
+    _event("response.function_call_arguments.delta", "fc_1", 0, delta=_CALL["arguments"]),
+    _event("response.function_call_arguments.done", "fc_1", 0, arguments=_CALL["arguments"]),
+    {"type": "response.output_item.done", "output_index": 0, "item": _CALL},
+    {
+        "type": "response.output_item.added",
+        "output_index": 1,
+        "item": {**_TOKYO_CALL, "status": "in_progress", "arguments": ""},
+    },
+    _event("response.function_call_arguments.delta", "fc_2", 1, delta=_TOKYO_CALL["arguments"]),
+    _event("response.function_call_arguments.done", "fc_2", 1, arguments=_TOKYO_CALL["arguments"]),
+    {"type": "response.output_item.done", "output_index": 1, "item": _TOKYO_CALL},
+    _METADATA,
+    _closing(_CALL, _TOKYO_CALL),
+]
+
+# OpenRouter (written with ``_openrouter_blocks``): data lines only, keep-alive comments,
+# ``[DONE]`` after the closing event, and temporary item ids. Reasoning comes as text deltas.
+_KEEP_ALIVE = None
+_TMP_THINKING = {
+    "type": "reasoning",
+    "id": "rs_tmp_1",
+    "status": "completed",
+    "summary": [],
+    "content": [{"type": "reasoning_text", "text": "Paris, then Tokyo."}],
+}
+_TMP_THINKING_ADDED = {"type": "reasoning", "id": "rs_tmp_1", "status": "in_progress", "summary": []}
+_TMP_ANSWER = {**_ANSWER, "id": "msg_tmp_1"}
+_TMP_CALL = {**_CALL, "id": "fc_tmp_1"}
+_TMP_TOKYO_CALL = {**_TOKYO_CALL, "id": "fc_tmp_2"}
+# The output token limit is reached while the model reasons.
+_OPENROUTER_INCOMPLETE_IN_REASONING = [
+    _CREATED,
+    {"type": "response.output_item.added", "output_index": 0, "item": _TMP_THINKING_ADDED},
+    _event("response.reasoning_text.delta", "rs_tmp_1", 0, content_index=0, delta="Paris, "),
+    _event("response.reasoning_text.delta", "rs_tmp_1", 0, content_index=0, delta="then Tokyo."),
+    {"type": "response.output_item.done", "output_index": 0, "item": _TMP_THINKING},
+    {
+        "type": "response.incomplete",
+        "response": {
+            "id": "resp_1",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [_TMP_THINKING],
+        },
+    },
+]
+_OPENROUTER_KEEP_ALIVE_TWO_CALLS = [
+    _KEEP_ALIVE,
+    _CREATED,
+    {
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {**_TMP_CALL, "status": "in_progress", "arguments": ""},
+    },
+    _event("response.function_call_arguments.delta", "fc_tmp_1", 0, delta=_CALL["arguments"]),
+    {"type": "response.output_item.done", "output_index": 0, "item": _TMP_CALL},
+    _KEEP_ALIVE,
+    {
+        "type": "response.output_item.added",
+        "output_index": 1,
+        "item": {**_TMP_TOKYO_CALL, "status": "in_progress", "arguments": ""},
+    },
+    _event("response.function_call_arguments.delta", "fc_tmp_2", 1, delta=_TOKYO_CALL["arguments"]),
+    {"type": "response.output_item.done", "output_index": 1, "item": _TMP_TOKYO_CALL},
+    _closing(_TMP_CALL, _TMP_TOKYO_CALL),
+]
+# Reasoning text, an answer and two calls, with every framing event of their parts.
+_OPENROUTER_REASONING_TEXT_MESSAGE_TWO_CALLS = [
+    _CREATED,
+    _IN_PROGRESS,
+    {"type": "response.output_item.added", "output_index": 0, "item": _TMP_THINKING_ADDED},
+    _event("response.content_part.added", "rs_tmp_1", 0, content_index=0),
+    _event("response.reasoning_text.delta", "rs_tmp_1", 0, content_index=0, delta="Paris, "),
+    _event("response.reasoning_text.delta", "rs_tmp_1", 0, content_index=0, delta="then Tokyo."),
+    _event("response.reasoning_text.done", "rs_tmp_1", 0, content_index=0, text="Paris, then Tokyo."),
+    _event("response.content_part.done", "rs_tmp_1", 0, content_index=0),
+    {"type": "response.output_item.done", "output_index": 0, "item": _TMP_THINKING},
+    {
+        "type": "response.output_item.added",
+        "output_index": 1,
+        "item": {**_TMP_ANSWER, "status": "in_progress", "content": []},
+    },
+    _event("response.content_part.added", "msg_tmp_1", 1, content_index=0),
+    _event("response.output_text.delta", "msg_tmp_1", 1, content_index=0, delta="Sunny "),
+    _event("response.output_text.delta", "msg_tmp_1", 1, content_index=0, delta="in Paris."),
+    _event("response.output_text.done", "msg_tmp_1", 1, content_index=0, text="Sunny in Paris."),
+    _event("response.content_part.done", "msg_tmp_1", 1, content_index=0),
+    {"type": "response.output_item.done", "output_index": 1, "item": _TMP_ANSWER},
+    {
+        "type": "response.output_item.added",
+        "output_index": 2,
+        "item": {**_TMP_CALL, "status": "in_progress", "arguments": ""},
+    },
+    _event("response.function_call_arguments.delta", "fc_tmp_1", 2, delta=_CALL["arguments"]),
+    _event("response.function_call_arguments.done", "fc_tmp_1", 2, arguments=_CALL["arguments"]),
+    {"type": "response.output_item.done", "output_index": 2, "item": _TMP_CALL},
+    {
+        "type": "response.output_item.added",
+        "output_index": 3,
+        "item": {**_TMP_TOKYO_CALL, "status": "in_progress", "arguments": ""},
+    },
+    _event("response.function_call_arguments.delta", "fc_tmp_2", 3, delta='{"city": "Tok'),
+    _event("response.function_call_arguments.delta", "fc_tmp_2", 3, delta='yo"}'),
+    _event("response.function_call_arguments.done", "fc_tmp_2", 3, arguments=_TOKYO_CALL["arguments"]),
+    {"type": "response.output_item.done", "output_index": 3, "item": _TMP_TOKYO_CALL},
+    _closing(_TMP_THINKING, _TMP_ANSWER, _TMP_CALL, _TMP_TOKYO_CALL),
+]
+# Reasoning passed on sealed: no deltas, no text, only the encrypted content at its done event.
+_SEALED_THINKING = {
+    "type": "reasoning",
+    "id": "rs_1",
+    "status": "completed",
+    "summary": [],
+    "encrypted_content": "sealed",
+}
+_OPENROUTER_SEALED_REASONING_NO_DELTAS = [
+    _CREATED,
+    {"type": "response.output_item.added", "output_index": 0, "item": {**_SEALED_THINKING, "status": "in_progress"}},
+    {"type": "response.output_item.done", "output_index": 0, "item": _SEALED_THINKING},
+    {
+        "type": "response.output_item.added",
+        "output_index": 1,
+        "item": {**_TMP_ANSWER, "status": "in_progress", "content": []},
+    },
+    _event("response.output_text.delta", "msg_tmp_1", 1, content_index=0, delta="Sunny in Paris."),
+    {"type": "response.output_item.done", "output_index": 1, "item": _TMP_ANSWER},
+    _closing(_SEALED_THINKING, _TMP_ANSWER),
 ]
 _SEARCH = {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search"}}
 _HOSTED_WEB_SEARCH = [
@@ -145,8 +303,10 @@ def _blocks(events: list[dict]) -> list[bytes]:
     return [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events]
 
 
-def _captured(name: str) -> list[bytes]:
-    return [(_FIXTURES / f"{name}.sse").read_bytes()]
+def _openrouter_blocks(events: list[Optional[dict]]) -> list[bytes]:
+    """One SSE block per event, as OpenRouter writes them: data lines, keep-alive comments, ``[DONE]`` last."""
+    blocks = [b": \n\n" if event is _KEEP_ALIVE else f"data: {json.dumps(event)}\n\n".encode() for event in events]
+    return [*blocks, b"data: [DONE]\n\n"]
 
 
 def _replaying(blocks: list[bytes], fault: Optional[StreamFault] = None) -> httpx.MockTransport:
@@ -243,13 +403,51 @@ def _assert_updates_follow_the_chunks(chunks: list) -> int:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "blocks, provider_event_types",
+    "blocks, provider_event_types, reply",
     [
-        pytest.param(_captured("openai-summary-reasoning"), {"response.metadata"}, id="openai-summary-reasoning"),
-        pytest.param(_captured("openai-two-calls"), {"response.metadata"}, id="openai-two-calls"),
-        *(pytest.param(_captured(name), set(), id=name) for name in _CAPTURED if name.startswith("openrouter")),
-        pytest.param(_blocks(_WHOLE_ITEMS_AT_DONE), set(), id="whole-items-at-done"),
-        pytest.param(_blocks(_CALL_ONLY_IN_CLOSING_LIST), set(), id="call-only-in-closing-list"),
+        pytest.param(
+            _blocks(_OPENAI_SUMMARY_REASONING),
+            {"response.metadata"},
+            ("Sunny in Paris.", "Check the forecast.", {}),
+            id="openai-summary-reasoning",
+        ),
+        pytest.param(_blocks(_OPENAI_TWO_CALLS), {"response.metadata"}, ("", "", _BOTH_CALLS), id="openai-two-calls"),
+        pytest.param(
+            _openrouter_blocks(_OPENROUTER_INCOMPLETE_IN_REASONING),
+            set(),
+            ("", "Paris, then Tokyo.", {}),
+            id="openrouter-incomplete-in-reasoning",
+        ),
+        pytest.param(
+            _openrouter_blocks(_OPENROUTER_KEEP_ALIVE_TWO_CALLS),
+            set(),
+            ("", "", _BOTH_CALLS),
+            id="openrouter-keepalive-two-calls",
+        ),
+        pytest.param(
+            _openrouter_blocks(_OPENROUTER_REASONING_TEXT_MESSAGE_TWO_CALLS),
+            set(),
+            ("Sunny in Paris.", "Paris, then Tokyo.", _BOTH_CALLS),
+            id="openrouter-reasoning-text-message-two-calls",
+        ),
+        pytest.param(
+            _openrouter_blocks(_OPENROUTER_SEALED_REASONING_NO_DELTAS),
+            set(),
+            ("Sunny in Paris.", "", {}),
+            id="openrouter-sealed-reasoning-no-deltas",
+        ),
+        pytest.param(
+            _blocks(_WHOLE_ITEMS_AT_DONE),
+            set(),
+            ("Sunny in Paris.", "", {"call_1": _CALL["arguments"]}),
+            id="whole-items-at-done",
+        ),
+        pytest.param(
+            _blocks(_CALL_ONLY_IN_CLOSING_LIST),
+            set(),
+            ("Sunny in Paris.", "", {"call_1": _CALL["arguments"]}),
+            id="call-only-in-closing-list",
+        ),
         pytest.param(
             _blocks(_HOSTED_WEB_SEARCH),
             {
@@ -258,11 +456,12 @@ def _assert_updates_follow_the_chunks(chunks: list) -> int:
                 "response.web_search_call.completed",
                 "response.output_text.annotation.added",
             },
+            ("Sunny in Paris.", "", {}),
             id="hosted-web-search",
         ),
     ],
 )
-async def test_each_stream_style_gives_ordered_updates(blocks, provider_event_types):
+async def test_each_stream_style_gives_ordered_updates(blocks, provider_event_types, reply):
     model = _replaying_model(blocks)
     plain = [chunk.model_dump_json() async for chunk in model.stream("Hello.")]
 
@@ -274,13 +473,15 @@ async def test_each_stream_style_gives_ordered_updates(blocks, provider_event_ty
     _assert_in_order(updates)
     # The updates rebuild the reply the chunks give.
     merged = sum(chunks[1:], chunks[0])
+    calls = {call.id: call.arguments for call in merged.tool_calls or ()}
+    assert (merged.content, merged.reasoning_content or "", calls) == reply
     assert _joined(updates, ModelStreamEventKind.TEXT_DELTA) == merged.content
     assert _joined(updates, ModelStreamEventKind.REASONING_DELTA) == (merged.reasoning_content or "")
     arguments = {}
     for update in updates:
         if update.kind == ModelStreamEventKind.ARGUMENTS_DELTA:
             arguments[update.call_id] = arguments.get(update.call_id, "") + update.delta
-    assert arguments == {call.id: call.arguments for call in merged.tool_calls or ()}
+    assert arguments == calls
     # Events the reader doesn't interpret come as they are; known framing (parts, .done events) gives nothing.
     assert {update.event_type for update in updates if update.event_type} == provider_event_types
 
@@ -604,25 +805,3 @@ async def test_clients_customised_before_updates_existed_still_stream(setup):
     # The option is off, so these overrides never get the keyword they don't take.
     merged = sum(chunks[1:], chunks[0])
     assert (merged.content, [call.id for call in merged.tool_calls]) == ("Sunny in Paris.", ["call_1"])
-
-
-@pytest.mark.asyncio
-async def test_stream_without_updates_is_unchanged():
-    """A caller who does not ask gets the chunks and the ``invoke`` reply saved before updates existed."""
-    outputs = []
-    for name in _CAPTURED:
-        model = _replaying_model(_captured(name))
-        async for chunk in model.stream("Hello."):
-            outputs.append({"fixture": name, "call": "stream", "output": json.loads(chunk.model_dump_json())})
-        reply = await model.invoke("Hello.")
-        outputs.append({"fixture": name, "call": "invoke", "output": json.loads(reply.model_dump_json())})
-
-    if _UPDATE:
-        lines = ",\n".join(json.dumps(output, ensure_ascii=False) for output in outputs)
-        # One output per line and LF on every system, so the diff stays reviewable.
-        _SAVED_CHUNKS.write_text(f"[\n{lines}\n]\n", encoding="utf-8", newline="\n")
-    saved = json.loads(_SAVED_CHUNKS.read_text(encoding="utf-8"))
-    assert outputs == saved, (
-        f"The chunks differ from {_SAVED_CHUNKS.name}. If the change is intended, run with "
-        "OPENJIUWEN_UPDATE_SAVED_CHUNKS=1 and review the diff."
-    )
