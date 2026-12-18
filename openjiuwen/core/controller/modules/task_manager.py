@@ -639,89 +639,123 @@ class TaskManager:
         async with self._lock:
             # Handle the highest priority
             if task_filter.priority is not None and task_filter.priority == "highest":
-                # Find the highest priority (priority with the largest number)
-                if self._priority_index:
-                    task_filter.priority = max(self._priority_index.keys())
-                else:
-                    return []
+                return self._pop_highest_locked(task_filter)
 
-            # Get matching tasks (inline get_task logic since we're already in lock)
-            result_tasks = []
-            candidate_ids = set()
+            tasks = self._query_tasks_locked(task_filter)
+            return self._pop_locked(tasks)
 
-            # Query by task_id
-            if task_filter.task_id is not None:
-                task_ids = [task_filter.task_id] if isinstance(task_filter.task_id, str) else task_filter.task_id
-                candidate_ids.update(task_ids)
+    def _pop_highest_locked(self, task_filter: TaskFilter) -> List["Task"]:
+        """Pop matching tasks from the highest priority bucket that has matches.
 
-            # Query by session_id
-            if task_filter.session_id is not None:
-                for t in self.tasks.values():
-                    if t.session_id == task_filter.session_id:
-                        candidate_ids.add(t.task_id)
+        Iterate priority buckets high to low instead of picking just
+        max(keys()): task removal leaves emptied bucket keys behind (the
+        indexes only drop task ids), so the top bucket can be empty; and a top
+        bucket whose tasks all fail the caller's status/user_id filters must
+        not mask matching tasks in lower buckets. The concrete priority is
+        resolved per bucket on a copy of the filter — mutating
+        ``task_filter.priority`` would pin a reused filter to that level and
+        stop the downgrade scan on the next ``pop_task`` call.
+        """
+        for prio in sorted(self._priority_index.keys(), reverse=True):
+            if not self._priority_index[prio]:
+                continue
+            bucket_filter = task_filter.model_copy(deep=True)
+            bucket_filter.priority = prio
+            matches = self._query_tasks_locked(bucket_filter)
+            if matches:
+                return self._pop_locked(matches)
+        return []
 
-            # Query by priority
-            if task_filter.priority is not None:
-                if isinstance(task_filter.priority, int) and task_filter.priority in self._priority_index:
-                    candidate_ids.update(self._priority_index[task_filter.priority])
+    def _query_tasks_locked(
+            self,
+            task_filter: TaskFilter,
+    ) -> List["Task"]:
+        """Collect tasks matching ``task_filter`` (caller must hold the lock).
 
-            # Query by is_root
-            if task_filter.is_root:
-                candidate_ids.update(self._root_tasks)
+        Same query body as get_task's inline logic: candidates come from the
+        primary conditions (task_id / session_id / priority / is_root); when
+        only secondary filters (status/statuses, user_id) are given, all tasks
+        are candidates. Secondary conditions plus with_children then narrow the
+        result.
+        """
+        result_tasks = []
+        candidate_ids = set()
 
-            # If no primary query conditions are specified (task_id, session_id, priority, is_root),
-            # but status/statuses or user_id filters are provided, we need to check all tasks
-            has_primary_filter = (task_filter.task_id is not None or 
-                                 task_filter.session_id is not None or 
-                                 task_filter.priority is not None or 
-                                 task_filter.is_root)
-            
-            # If we only have status or user_id filters (no primary filters), check all tasks
-            if not has_primary_filter and self._has_secondary_filter(task_filter):
-                candidate_ids = set(self.tasks.keys())
+        # Query by task_id
+        if task_filter.task_id is not None:
+            task_ids = [task_filter.task_id] if isinstance(task_filter.task_id, str) else task_filter.task_id
+            candidate_ids.update(task_ids)
 
-            # Filter tasks
-            for tid in candidate_ids:
-                if tid not in self.tasks:
+        # Query by session_id
+        if task_filter.session_id is not None:
+            for t in self.tasks.values():
+                if t.session_id == task_filter.session_id:
+                    candidate_ids.add(t.task_id)
+
+        # Query by priority
+        if task_filter.priority is not None:
+            if isinstance(task_filter.priority, int) and task_filter.priority in self._priority_index:
+                candidate_ids.update(self._priority_index[task_filter.priority])
+
+        # Query by is_root
+        if task_filter.is_root:
+            candidate_ids.update(self._root_tasks)
+
+        # If no primary query conditions are specified (task_id, session_id, priority, is_root),
+        # but status/statuses or user_id filters are provided, we need to check all tasks
+        has_primary_filter = (task_filter.task_id is not None or
+                              task_filter.session_id is not None or
+                              task_filter.priority is not None or
+                              task_filter.is_root)
+
+        # If we only have status or user_id filters (no primary filters), check all tasks
+        if not has_primary_filter and self._has_secondary_filter(task_filter):
+            candidate_ids = set(self.tasks.keys())
+
+        # Filter tasks
+        for tid in candidate_ids:
+            if tid not in self.tasks:
+                continue
+            task = self.tasks[tid]
+
+            # Apply other filter conditions
+            if not self._status_matches(task, task_filter):
+                continue
+            if task_filter.user_id is not None:
+                # user_id is not in Task model, may be stored in metadata
+                if task.metadata and task.metadata.get("user_id") != task_filter.user_id:
                     continue
-                task = self.tasks[tid]
-
-                # Apply other filter conditions
-                if not self._status_matches(task, task_filter):
+                elif task.metadata is None or "user_id" not in task.metadata:
                     continue
-                if task_filter.user_id is not None:
-                    # user_id is not in Task model, may be stored in metadata
-                    if task.metadata and task.metadata.get("user_id") != task_filter.user_id:
-                        continue
-                    elif task.metadata is None or "user_id" not in task.metadata:
-                        continue
 
-                result_tasks.append(task)
+            result_tasks.append(task)
 
-            # Handle with_children and is_recursive
-            if task_filter.with_children:
-                children_ids = set()
-                for task in result_tasks:
-                    if task.task_id in self._parent_to_children:
-                        self._collect_all_children(task.task_id, children_ids)
+        # Handle with_children and is_recursive
+        if task_filter.with_children:
+            children_ids = set()
+            for task in result_tasks:
+                if task.task_id in self._parent_to_children:
+                    self._collect_all_children(task.task_id, children_ids)
 
-                # Add child tasks
-                for cid in children_ids:
-                    if cid in self.tasks:
-                        result_tasks.append(self.tasks[cid])
+            # Add child tasks
+            for cid in children_ids:
+                if cid in self.tasks:
+                    result_tasks.append(self.tasks[cid])
 
-            tasks = result_tasks
+        return result_tasks
 
-            # Collect all task IDs to remove
-            task_ids_to_remove_set = {task.task_id for task in tasks}
-            
-            # Create deep copies before removing from internal state
-            tasks_to_return = [task.model_copy(deep=True) for task in tasks]
+    def _pop_locked(self, tasks: List["Task"]) -> List["Task"]:
+        """Deep-copy ``tasks`` and remove them from the manager (lock held)."""
+        # Collect all task IDs to remove
+        task_ids_to_remove_set = {task.task_id for task in tasks}
 
-            # Remove tasks from manager
-            self._remove_task_ids_locked(task_ids_to_remove_set)
+        # Create deep copies before removing from internal state
+        tasks_to_return = [task.model_copy(deep=True) for task in tasks]
 
-            return tasks_to_return
+        # Remove tasks from manager
+        self._remove_task_ids_locked(task_ids_to_remove_set)
+
+        return tasks_to_return
 
     async def update_task(self, task: Union[Task, List[Task]]) -> bool:
         """Update task(s)
