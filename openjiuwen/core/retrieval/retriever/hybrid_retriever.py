@@ -60,6 +60,7 @@ class HybridRetriever(Retriever):
             List of retrieval results
         """
         alpha = kwargs.get("alpha", self.alpha)
+        filters = kwargs.get("filters")
 
         if score_threshold is not None and mode != "vector":
             raise build_error(
@@ -78,7 +79,7 @@ class HybridRetriever(Retriever):
                 query_vector=query_vector,
                 top_k=top_k,
                 alpha=alpha,
-                filters=None,
+                filters=filters,
             )
         elif mode == "vector":
             # Pure vector retrieval
@@ -92,20 +93,20 @@ class HybridRetriever(Retriever):
             search_results = await self.vector_store.search(
                 query_vector=query_vector,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
             if not search_results:
                 search_results = await self.vector_store.sparse_search(
                     query_text=query,
                     top_k=top_k,
-                    filters=None,
+                    filters=filters,
                 )
         elif mode == "sparse":
             # Pure sparse retrieval
             search_results = await self.vector_store.sparse_search(
                 query_text=query,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
         else:
             raise build_error(StatusCode.RETRIEVAL_RETRIEVER_MODE_NOT_SUPPORT, error_msg=f"Unsupported mode: {mode}")
@@ -163,6 +164,7 @@ class HybridRetriever(Retriever):
             List of search results
         """
         alpha = kwargs.get("alpha", self.alpha)
+        filters = kwargs.get("filters")
 
         if mode == "hybrid":
             # Hybrid retrieval
@@ -175,7 +177,7 @@ class HybridRetriever(Retriever):
                 query_vector=query_vector,
                 top_k=top_k,
                 alpha=alpha,
-                filters=None,
+                filters=filters,
             )
         elif mode == "vector":
             # Pure vector retrieval
@@ -189,20 +191,20 @@ class HybridRetriever(Retriever):
             search_results = await self.vector_store.search(
                 query_vector=query_vector,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
             if not search_results:
                 search_results = await self.vector_store.sparse_search(
                     query_text=query,
                     top_k=top_k,
-                    filters=None,
+                    filters=filters,
                 )
         elif mode == "sparse":
             # Pure sparse retrieval
             search_results = await self.vector_store.sparse_search(
                 query_text=query,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
         else:
             raise build_error(StatusCode.RETRIEVAL_RETRIEVER_MODE_NOT_SUPPORT, error_msg=f"Unsupported mode: {mode}")

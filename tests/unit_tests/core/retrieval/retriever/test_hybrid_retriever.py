@@ -129,3 +129,67 @@ class TestHybridRetriever:
         queries = ["query 1", "query 2"]
         results_list = await retriever.batch_retrieve(queries, top_k=5)
         assert len(results_list) == 2
+
+
+class TestHybridRetrieverFilters:
+    """Regression: filters kwarg must reach the store in every mode."""
+
+    @staticmethod
+    def _make_store():
+        from unittest.mock import AsyncMock
+
+        return AsyncMock()
+
+    @pytest.mark.asyncio
+    async def test_retrieve_hybrid_forwards_filters_to_store(self):
+        from unittest.mock import AsyncMock
+
+        from openjiuwen.core.retrieval import HybridRetriever
+
+        store = self._make_store()
+        embed_model = AsyncMock()
+        embed_model.embed_query = AsyncMock(return_value=[0.1, 0.2])
+        retriever = HybridRetriever(vector_store=store, embed_model=embed_model)
+
+        await retriever.retrieve("test query", top_k=5, mode="hybrid", filters={"doc_id": "mine"})
+        assert store.hybrid_search.call_args.kwargs["filters"] == {"doc_id": "mine"}
+
+    @pytest.mark.asyncio
+    async def test_retrieve_vector_mode_forwards_filters_to_store(self):
+        from unittest.mock import AsyncMock
+
+        from openjiuwen.core.retrieval import HybridRetriever
+
+        store = self._make_store()
+        embed_model = AsyncMock()
+        embed_model.embed_query = AsyncMock(return_value=[0.1, 0.2])
+        retriever = HybridRetriever(vector_store=store, embed_model=embed_model)
+
+        await retriever.retrieve("test query", top_k=5, mode="vector", filters={"doc_id": "mine"})
+        assert store.search.call_args.kwargs["filters"] == {"doc_id": "mine"}
+
+    @pytest.mark.asyncio
+    async def test_retrieve_sparse_mode_forwards_filters_to_store(self):
+        from unittest.mock import AsyncMock
+
+        from openjiuwen.core.retrieval import HybridRetriever
+
+        store = self._make_store()
+        retriever = HybridRetriever(vector_store=store, embed_model=None)
+
+        await retriever.retrieve("test query", top_k=5, mode="sparse", filters={"doc_id": "mine"})
+        assert store.sparse_search.call_args.kwargs["filters"] == {"doc_id": "mine"}
+
+    @pytest.mark.asyncio
+    async def test_retrieve_search_results_forwards_filters_to_store(self):
+        from unittest.mock import AsyncMock
+
+        from openjiuwen.core.retrieval import HybridRetriever
+
+        store = self._make_store()
+        embed_model = AsyncMock()
+        embed_model.embed_query = AsyncMock(return_value=[0.1, 0.2])
+        retriever = HybridRetriever(vector_store=store, embed_model=embed_model)
+
+        await retriever.retrieve_search_results("test query", top_k=5, mode="hybrid", filters={"doc_id": "mine"})
+        assert store.hybrid_search.call_args.kwargs["filters"] == {"doc_id": "mine"}
