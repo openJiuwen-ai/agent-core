@@ -24,7 +24,7 @@ transformation for both regular functions and generators.
 
 import inspect
 from contextlib import aclosing
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from typing import (
     Any,
     AsyncIterator,
@@ -80,16 +80,40 @@ class WrapHandler(Protocol):
         ...
 
 
+def _signature_cache_key(func: Callable[..., Any]) -> tuple[Callable[..., Any], bool]:
+    """Return ``(instance-free key, drop_first_param)`` for a callable.
+
+    The key must not retain the instance: a bound method maps to its ``__func__``
+    and a callable instance to ``type(func).__call__``, so the cache never pins
+    the owner (see the regression test for this). Callables that publish their
+    own signature -- ``functools.partial`` (reduced parameters) and objects with
+    ``__signature__`` -- keep themselves as the key and are never sliced, because
+    ``type(func).__call__`` would report the generic ``(*args, **kwargs)``.
+    """
+    bound_self = getattr(func, "__self__", None)
+    underlying = getattr(func, "__func__", None)
+    if underlying is not None and bound_self is not None:
+        return underlying, True
+    if not inspect.isfunction(func) and not inspect.isbuiltin(func) and not inspect.isclass(func):
+        if isinstance(func, partial) or getattr(func, "__signature__", None) is not None:
+            return func, False
+        call = getattr(type(func), "__call__", None)
+        if call is not None:
+            return call, True
+    return func, False
+
+
 @lru_cache(maxsize=4096)
-def _sig_param_info(
+def _sig_param_info_cached(
     func: Callable[..., Any],
 ) -> tuple[tuple[str, ...], bool, bool]:
     """Parse and cache a callable's signature facts.
 
     Called from per-invocation wrappers (_bind_args_no_duplicate,
     _remove_session_if_not_needed) that previously ran inspect.signature on
-    every call. The wrapped functions are created once at registration time
-    and reused, so caching by object identity hits ~100% of the time.
+    every call. The key is the instance-free callable (see
+    :func:`_signature_cache_key`), so repeated calls through different bound
+    instances of the same method share one entry.
 
     Returns:
         (param_names, has_var_keyword, has_session): param_names stops at the
@@ -117,6 +141,17 @@ def _sig_param_info(
         elif collect_names:
             param_names.append(name)
     return tuple(param_names), has_var_keyword, has_session
+
+
+def _sig_param_info(
+    func: Callable[..., Any],
+) -> tuple[tuple[str, ...], bool, bool]:
+    """Return ``(param_names, has_var_keyword, has_session)`` for *func*."""
+    key, drop_first = _signature_cache_key(func)
+    param_names, has_var_keyword, has_session = _sig_param_info_cached(key)
+    if drop_first and param_names:
+        param_names = param_names[1:]
+    return param_names, has_var_keyword, has_session
 
 
 def _bind_args_no_duplicate(
@@ -1078,8 +1113,13 @@ def _build_wrap_chain_gen(
 
         def _make_gen_link(handler: WrapHandler, n: Callable) -> Callable:
             async def gen_link(*a: Any, **kw: Any) -> Any:
-                async for item in handler(n, *a, **kw):
-                    yield item
+                # aclose of this generator must cascade into the handler's
+                # generator: a bare ``async for`` leaves it to the asyncio
+                # asyncgen hooks (GC timing, a different contextvars
+                # context), deferring the handler's finally block.
+                async with aclosing(handler(n, *a, **kw)) as source:
+                    async for item in source:
+                        yield item
 
             return gen_link
 
@@ -1136,12 +1176,23 @@ def _make_wrap_decorator(
         @wraps(func)
         async def gen_wrapper(*args: Any, **kwargs: Any) -> Any:
             handlers = get_handlers()
+            # Both branches cascade aclose into the inner chain so a
+            # consumer-side aclose() finalizes the handlers synchronously
+            # here, in the caller's contextvars context, instead of via the
+            # asyncio asyncgen hooks. A bare break without aclose still
+            # defers to those hooks at GC time — but the whole chain then
+            # unwinds inside this one aclosing: a single hook-driven
+            # aclose, not one per chained generator.
             if not handlers:
-                async for item in _inner_gen(*args, **kwargs):
-                    yield item
+                async with aclosing(_inner_gen(*args, **kwargs)) as source:
+                    async for item in source:
+                        yield item
                 return
-            async for item in _build_wrap_chain_gen(_inner_gen, handlers)(*args, **kwargs):
-                yield item
+            async with aclosing(
+                _build_wrap_chain_gen(_inner_gen, handlers)(*args, **kwargs)
+            ) as source:
+                async for item in source:
+                    yield item
 
         return gen_wrapper  # type: ignore[return-value]
 

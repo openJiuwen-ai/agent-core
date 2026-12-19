@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+import filelock._async_read_write as _filelock_async_rw
 from filelock import ReadWriteLock, Timeout as FileLockTimeout
 
 from openjiuwen.core.runner import Runner
@@ -24,6 +25,7 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.sys_operation import SysOperationCard, OperationMode, LocalWorkConfig
 from openjiuwen.core.sys_operation.local._async_read_write_lock import (
     HybridAsyncReadWriteLock,
+    _ManagedAsyncReadWriteLock,
     _ManagedReadWriteLock,
 )
 from openjiuwen.core.sys_operation.local.fs_operation import FsOperation
@@ -880,10 +882,12 @@ def test_read_lock_supports_sqlite_without_schema_alias(work_dir, monkeypatch):
     """Read locking falls back to sqlite_master on SQLite versions before 3.33."""
     lock_file = Path(work_dir) / "legacy_sqlite_lock.db"
 
-    def legacy_configure(lock, mode, _timeout, **kwargs):
-        del kwargs
+    def legacy_configure(self, mode, _timeout, **kwargs):
+        # super() is monkeypatched to mimic filelock's real behaviour: the
+        # BEGIN succeeds on the real connection, then the sqlite_schema probe
+        # fails on pre-3.33. The fallback must then run the sqlite_master probe.
         assert mode == "read"
-        lock._con.execute("BEGIN TRANSACTION;").close()
+        self.__dict__["_con"].execute("BEGIN TRANSACTION;").close()
         raise sqlite3.OperationalError("no such table: sqlite_schema")
 
     monkeypatch.setattr(ReadWriteLock, "_configure_and_begin", legacy_configure)
@@ -893,6 +897,128 @@ def test_read_lock_supports_sqlite_without_schema_alias(work_dir, monkeypatch):
         lock.release()
     finally:
         lock.close()
+
+
+class _FakeLockConnection:
+    """Fake connection injected into the lock for branch testing.
+
+    ``execute`` returns self so the fallback's ``execute(...).close()``
+    chaining works; branch tests assert exactly which SQL the fallback ran.
+    """
+
+    def __init__(self) -> None:
+        self.executed_sql: list[str] = []
+        self.closed = False
+
+    def execute(self, sql: str):
+        self.executed_sql.append(sql)
+        return self
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_compat_lock(work_dir, file_name):
+    """Create a _ManagedReadWriteLock with a fake _con in its __dict__."""
+    lock_file = Path(work_dir) / file_name
+    lock = _ManagedReadWriteLock(lock_file, is_singleton=False)
+    lock.__dict__["_con"] = _FakeLockConnection()
+    return lock, lock.__dict__["_con"]
+
+
+def test_compat_inner_lock_is_subclass_on_real_path(work_dir):
+    """A _ManagedAsyncReadWriteLock instance holds a compat inner lock, while the
+    filelock module global stays untouched (the fix is instance-level, not a
+    process-wide rewrite)."""
+    lock_file = Path(work_dir) / "real_path.db"
+    adapter = _ManagedAsyncReadWriteLock(lock_file, is_singleton=False)
+    try:
+        assert type(adapter.__dict__["_lock"]) is _ManagedReadWriteLock
+        assert _filelock_async_rw.ReadWriteLock is ReadWriteLock
+    finally:
+        adapter.__dict__["_lock"].close()
+
+
+def test_compat_fallback_on_schema_error(work_dir, monkeypatch):
+    """read + missing sqlite_schema -> fallback executes sqlite_master probe."""
+    lock, fake_con = _make_compat_lock(work_dir, "fallback.db")
+
+    def fake_super(self, mode, timeout, **kwargs):
+        if mode == "read":
+            raise sqlite3.OperationalError("no such table: sqlite_schema")
+
+    monkeypatch.setattr(ReadWriteLock, "_configure_and_begin", fake_super)
+    try:
+        lock._configure_and_begin("read", 0, blocking=False, operation=(os.getpid(), time.perf_counter()))
+        assert "SELECT name FROM sqlite_master LIMIT 1;" in fake_con.executed_sql
+        assert fake_con.closed is True
+    finally:
+        lock.__dict__["_con"] = None
+
+
+def test_compat_passthrough_when_schema_ok(work_dir, monkeypatch):
+    """super() succeeds -> no fallback probe runs."""
+    lock, fake_con = _make_compat_lock(work_dir, "passthrough.db")
+
+    def fake_super(self, mode, timeout, **kwargs):
+        pass
+
+    monkeypatch.setattr(ReadWriteLock, "_configure_and_begin", fake_super)
+    try:
+        lock._configure_and_begin("read", 0, blocking=False, operation=(os.getpid(), time.perf_counter()))
+        assert all("sqlite_master" not in s for s in fake_con.executed_sql)
+    finally:
+        lock.__dict__["_con"] = None
+
+
+def test_compat_rejects_write_mode(work_dir, monkeypatch):
+    """write-mode sqlite_schema error -> re-raised, no fallback."""
+    lock, fake_con = _make_compat_lock(work_dir, "write.db")
+
+    def fake_super(self, mode, timeout, **kwargs):
+        raise sqlite3.OperationalError("no such table: sqlite_schema")
+
+    monkeypatch.setattr(ReadWriteLock, "_configure_and_begin", fake_super)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="sqlite_schema"):
+            lock._configure_and_begin("write", 0, blocking=False, operation=(os.getpid(), time.perf_counter()))
+        assert all("sqlite_master" not in s for s in fake_con.executed_sql)
+    finally:
+        lock.__dict__["_con"] = None
+
+
+def test_compat_reraises_unrelated_errors(work_dir, monkeypatch):
+    """non-schema OperationalError -> re-raised, no fallback."""
+    lock, fake_con = _make_compat_lock(work_dir, "unrelated.db")
+
+    def fake_super(self, mode, timeout, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ReadWriteLock, "_configure_and_begin", fake_super)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            lock._configure_and_begin("read", 0, blocking=False, operation=(os.getpid(), time.perf_counter()))
+        assert all("sqlite_master" not in s for s in fake_con.executed_sql)
+    finally:
+        lock.__dict__["_con"] = None
+
+
+def test_compat_module_import_has_no_global_side_effect():
+    """Importing/reloading the module must NOT rewrite filelock's module-global
+    ReadWriteLock: the compat subclass is applied per-instance, not process-wide."""
+    repo_root = Path(__file__).resolve().parents[5]
+    code = (
+        "import importlib, sys\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        "import openjiuwen.core.sys_operation.local._async_read_write_lock as mod\n"
+        "import filelock, filelock._async_read_write as farr\n"
+        "base = filelock.ReadWriteLock\n"
+        "importlib.reload(mod)\n"
+        "assert farr.ReadWriteLock is base, 'module import rewrote the filelock global'\n"
+        "print('no_global_side_effect')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "no_global_side_effect" in result.stdout
 
 
 def _age_file(path: Path, seconds: float) -> None:

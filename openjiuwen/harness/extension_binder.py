@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from openjiuwen.core.foundation.tool import McpServerConfig, Tool, ToolCard
@@ -36,6 +37,9 @@ async def apply_extension_hot(
     - new resource -> bind and record a ref
 
     On failure, unapplies refs already bound in this call, then re-raises.
+    Cancellation counts as failure: the caller's task can be cancelled while a
+    later part (e.g. ``_bind_skill`` awaiting ``reload_skills``) is in flight,
+    and the parts bound before that await must not leak into the agent.
     """
     refs: list[ResourceRef] = []
     try:
@@ -55,10 +59,30 @@ async def apply_extension_hot(
             ensure_ref = await _ensure_subagent_rail_ready(agent)
             if ensure_ref is not None:
                 refs.append(ensure_ref)
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         await unapply_extension_hot(agent, refs)
         raise
     return refs
+
+
+def template_unload_refs(
+    agent: DeepAgent,
+    refs: list[ResourceRef],
+    children: tuple[SubAgentConfig, ...],
+) -> list[ResourceRef]:
+    """Unload only the template's own children and preserve a shared dispatch rail."""
+    current = _require_deep_config(agent).subagents or []
+    owned_ids = {id(child) for child in children}
+    owned_names = {_subagent_key(item) for item in current if id(item) in owned_ids}
+    keep_dispatch_rail = any(id(item) not in owned_ids for item in current)
+    result = []
+    for ref in refs:
+        if ref.kind == ResourceKind.SUBAGENT and ref.identity not in owned_names:
+            continue
+        if keep_dispatch_rail and ref.kind == ResourceKind.RAIL and ref.identity == SubagentRail.__name__:
+            continue
+        result.append(ref)
+    return result
 
 
 async def unapply_extension_hot(
@@ -141,7 +165,7 @@ async def _bind_mcp(agent: DeepAgent, config: McpServerConfig) -> ResourceRef:
         mcps = list(deep_config.mcps or [])
         mcps.append(config)
         deep_config.mcps = mcps
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         await _unbind(agent, ref)
         raise
     return ref
@@ -267,7 +291,7 @@ async def _bind_skill(agent: DeepAgent, skill: ResolvedSkill) -> ResourceRef:
     target.clear_skills()
     try:
         await target.reload_skills()
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         target.skills_dir = previous_dirs
         target.enabled_skills = previous_enabled
         target.enable_cache = False
@@ -296,8 +320,12 @@ def _subagent_key(subagent: SubAgentConfig) -> str:
 def _bind_subagent(agent: DeepAgent, subagent: SubAgentConfig) -> ResourceRef:
     identity = _subagent_key(subagent)
     config = _require_deep_config(agent)
-    if any(_subagent_key(item) == identity for item in config.subagents or []):
-        raise ValueError(f"Subagent already bound: {identity}")
+    for item in config.subagents or []:
+        if _subagent_key(item) != identity:
+            continue
+        bound_origin = getattr(item, "origin", None)
+        suffix = f" (origin: {bound_origin})" if bound_origin else ""
+        raise ValueError(f"Subagent already bound: {identity}{suffix}")
     name = subagent.agent_card.name
     if name and agent.ability_manager.get(name) is not None:
         raise ValueError(f"Subagent ability already bound: {identity}")

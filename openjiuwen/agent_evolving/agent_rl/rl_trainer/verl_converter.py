@@ -132,7 +132,21 @@ class VerlDataProtoConverter:
                 old_log_probs[row_idx, :rl] = torch.tensor(
                     row["response_logprobs"], dtype=torch.float32,
                 )
-                token_level_scores[row_idx, :rl] = row["judge_score"]
+                # An outcome reward belongs to one valid response token, as in
+                # verl's own reward managers. Broadcasting it over every
+                # response token makes a longer response collect more total
+                # reward, so the policy is pushed toward verbosity rather than
+                # toward the outcome.
+                #
+                # Use the last token the mask marks valid rather than the last
+                # position: a padded or masked tail would otherwise receive a
+                # reward that never enters the loss, silently dropping it.
+                valid = (response_mask[row_idx, :rl] != 0).nonzero()
+                # _normalize_sample drops samples with an all-zero response
+                # mask, so this only guards against a converter invariant
+                # break; keep the reward off rather than abort the batch.
+                if valid.numel() > 0:
+                    token_level_scores[row_idx, int(valid[-1])] = row["judge_score"]
 
             active_positions = torch.cumsum(attention_mask[row_idx], dim=0) - 1
             position_ids[row_idx] = torch.clamp(active_positions, min=0)
@@ -254,6 +268,12 @@ class VerlDataProtoConverter:
             response_token_mask = response_token_mask[: self.max_response_length]
             response_truncated = True
         input_ids = prompt_ids + response_ids
+        # A response whose mask is entirely zero contributes nothing to the
+        # loss, and there is no valid position to carry the outcome reward.
+        # Drop it like any other unusable sample instead of failing the batch:
+        # the rest of the batch is still trainable.
+        if response_ids and not any(response_token_mask):
+            return None
         if routed_experts is not None:
             prompt_routing = routed_experts[:original_prompt_len]
             response_routing = routed_experts[slice(original_prompt_len, original_prompt_len + original_response_len)]

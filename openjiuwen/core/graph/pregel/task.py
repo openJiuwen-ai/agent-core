@@ -29,7 +29,7 @@ class TaskExecutorPool:
         async_task = asyncio.create_task(NodeTask(node, self.config, version).run())
         self.running_tasks[async_task] = node
 
-    def _commit_failure(self, node: PregelNode, exc: Exception):
+    def _commit_failure(self, node: PregelNode, exc: Exception | asyncio.CancelledError):
         """Record failed node and exception"""
         name = node.name
         if name not in self.failed:
@@ -37,29 +37,51 @@ class TaskExecutorPool:
             from openjiuwen.core.graph.store.base import PendingNode
             self.failed[name] = PendingNode(node_name=name, status=status, exception=[exc])
 
+    async def _wait_until_done_or_failed(self) -> None:
+        # FIRST_EXCEPTION ignores cancelled tasks. Register once per node, even
+        # when a large fan-out completes one node at a time.
+        remaining = len(self.running_tasks)
+        ready = asyncio.Event()
+
+        def on_done(task: asyncio.Task) -> None:
+            nonlocal remaining
+            remaining -= 1
+            if not remaining or task.cancelled() or task.exception() is not None:
+                ready.set()
+
+        for task in self.running_tasks:
+            task.add_done_callback(on_done)
+        try:
+            await ready.wait()
+        finally:
+            for task in self.running_tasks:
+                task.remove_done_callback(on_done)
+
     async def wait_all(self) -> None:
-        """Wait and process all tasks with FIRST_EXCEPTION semantics"""
+        """Stop on a node failure or cancellation, but let siblings finish on GraphInterrupt."""
         if not self.running_tasks:
             return
 
-        tasks = list(self.running_tasks.keys())
-
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-
+        await self._wait_until_done_or_failed()
         first_err_exc: Optional[Exception] = None
+        cancelled_exc: Optional[asyncio.CancelledError] = None
         interrupt_exc: Optional[GraphInterrupt] = None
 
-        for t in done:
+        for t in list(self.running_tasks):
+            if not t.done():
+                continue
             node = self.running_tasks.pop(t)
-
-            exc = t.exception()
-
-            if exc:
+            try:
+                res = t.result()
+            except asyncio.CancelledError as exc:
+                self._commit_failure(node, exc)
+                if cancelled_exc is None:
+                    cancelled_exc = exc
+            except Exception as exc:
                 self._commit_failure(node, exc)
                 if first_err_exc is None:
                     first_err_exc = exc
             else:
-                res = t.result()
                 if isinstance(res, GraphInterrupt):
                     self._commit_failure(node, res)
                     if interrupt_exc is None:
@@ -67,25 +89,14 @@ class TaskExecutorPool:
                 else:
                     msgs: List[Message] = res
                     self.succeed_messages.extend(msgs)
-        tasks_to_cancel = list(pending)
-        for t in tasks_to_cancel:
-            t.cancel()
-        results = await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
-        for result in results:
-            if isinstance(result, Exception):
-                graph_logger.warning(
-                    "Task cancelled with exception",
-                    event_type=LogEventType.GRAPH_VERTEX_CALL_ERROR,
-                    metadata={"error": str(result)}
-                )
-        for t in tasks_to_cancel:
-            if t in self.running_tasks:
-                node = self.running_tasks.pop(t)
-                self._commit_failure(node, asyncio.CancelledError())
+        if self.running_tasks:
+            await self.cancel_all()
 
-        # Priority: normal exception > interrupt exception
+        # Preserve a concurrent node error ahead of cancellation or interruption.
         if first_err_exc:
             raise first_err_exc
+        elif cancelled_exc:
+            raise cancelled_exc
         elif interrupt_exc:
             raise interrupt_exc
 

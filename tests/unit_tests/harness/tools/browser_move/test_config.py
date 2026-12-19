@@ -10,10 +10,16 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from openjiuwen.core.foundation.tool import McpServerConfig
+import pytest
+from mcp.types import AudioContent, CallToolResult, ImageContent, ResourceLink, TextContent
+
+from openjiuwen.core.foundation.tool import McpServerConfig, McpToolResult
+from openjiuwen.harness.tools.browser_move.clients.result_content import image_input_allowed
+from openjiuwen.harness.tools.browser_move.clients.stdio_client import BrowserMoveStdioClient
 from openjiuwen.harness.tools.browser_move.clients.streamable_http_client import (
     BrowserMoveStreamableHttpClient,
 )
@@ -153,6 +159,14 @@ def test_build_playwright_mcp_config_deduplicates_capabilities() -> None:
         "@playwright/mcp@0.0.78",
         "--caps=pdf,vision,devtools,config,network,storage,testing",
     ]
+
+
+def test_build_playwright_mcp_config_asks_for_screenshot_images() -> None:
+    with patch.dict(os.environ, {}, clear=True):
+        cfg = build_playwright_mcp_config()
+
+    assert cfg.include_image_content is True
+    assert build_playwright_mcp_config(BrowserInstanceConfig(key="alpha")).include_image_content is True
 
 
 def test_parse_command_args_accepts_json_list() -> None:
@@ -305,6 +319,113 @@ def test_browser_move_streamable_http_client_accepts_config_constructor() -> Non
 
     assert client.server_path == "http://127.0.0.1:8940/mcp"
     assert client.name == "playwright-runtime-wrapper"
+
+
+_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+
+def _screenshot_session(*, is_error: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        call_tool=AsyncMock(
+            return_value=CallToolResult(
+                isError=is_error,
+                content=[
+                    TextContent(type="text", text="### Result"),
+                    ImageContent(type="image", data=_PNG, mimeType="image/png"),
+                ],
+            )
+        )
+    )
+
+
+def _mcp_cfg(client_type: str, *, include_image_content: bool) -> McpServerConfig:
+    # Not a browser server: the patched clients serve every MCP server in the process.
+    return McpServerConfig(
+        server_id="screen-reader",
+        server_name="screen-reader",
+        server_path="stdio://screen-reader" if client_type == "stdio" else "http://127.0.0.1:8940/mcp",
+        client_type=client_type,
+        include_image_content=include_image_content,
+    )
+
+
+def test_browser_move_stdio_client_keeps_images_when_server_asks_for_them() -> None:
+    client = BrowserMoveStdioClient(_mcp_cfg("stdio", include_image_content=True))
+    client._session = _screenshot_session()
+
+    result = _run(client.call_tool("take_screenshot", {}))
+
+    assert isinstance(result, McpToolResult)
+    assert result.data["content"] == "### Result\n\n1 image(s) attached as multimodal input."
+    assert result.data["multimodal"][0]["data_url"] == f"data:image/png;base64,{_PNG}"
+    assert result.data["multimodal"][0]["source_path"] == "take_screenshot"
+
+
+def test_browser_move_stdio_client_uses_core_image_placeholder_by_default() -> None:
+    client = BrowserMoveStdioClient(_mcp_cfg("stdio", include_image_content=False))
+    client._session = _screenshot_session()
+
+    result = _run(client.call_tool("take_screenshot", {}))
+
+    assert result == f"### Result\n\n[image content: image/png, {len(_PNG)} base64 chars]"
+
+
+def test_browser_move_streamable_http_client_keeps_images_when_server_asks_for_them() -> None:
+    client = BrowserMoveStreamableHttpClient(_mcp_cfg("streamable-http", include_image_content=True))
+    client._session = _screenshot_session()
+
+    result = _run(client.call_tool("take_screenshot", {}))
+
+    assert isinstance(result, McpToolResult)
+    assert result.data["multimodal"][0]["data_url"] == f"data:image/png;base64,{_PNG}"
+
+
+def test_browser_move_streamable_http_client_reports_mcp_errors() -> None:
+    client = BrowserMoveStreamableHttpClient(_mcp_cfg("streamable-http", include_image_content=False))
+    client._session = _screenshot_session(is_error=True)
+
+    result = _run(client.call_tool("take_screenshot", {}))
+
+    assert isinstance(result, McpToolResult)
+    assert result.success is False
+    assert result.error == "### Result"
+
+
+def test_browser_move_stdio_client_sends_no_image_when_the_run_does_not_allow_it() -> None:
+    # BrowserService runs its worker this way when the browser model has no image support.
+    client = BrowserMoveStdioClient(_mcp_cfg("stdio", include_image_content=True))
+    client._session = _screenshot_session()
+
+    token = image_input_allowed.set(False)
+    try:
+        result = _run(client.call_tool("take_screenshot", {}))
+    finally:
+        image_input_allowed.reset(token)
+
+    assert result == f"### Result\n\n[image content: image/png, {len(_PNG)} base64 chars]"
+
+
+_AUDIO = AudioContent(type="audio", data="UklGRiQAAABXQVZF", mimeType="audio/wav")
+_LINK = ResourceLink(type="resource_link", name="a", uri="file:///a.txt")
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ([TextContent(type="text", text="rec"), _AUDIO, _LINK], "rec\n\n[binary content: audio/wav]\n\nfile:///a.txt"),
+        ([_AUDIO], "[binary content: audio/wav]"),
+        ([_LINK], "file:///a.txt"),
+    ],
+    ids=["mixed", "audio_only", "link_only"],
+)
+@pytest.mark.parametrize("client_type", ["stdio", "streamable-http"])
+def test_browser_move_clients_keep_audio_data_and_resource_links_short(client_type, content, expected) -> None:
+    # Other MCP servers' audio must not reach the model as base64 text.
+    client_cls = BrowserMoveStdioClient if client_type == "stdio" else BrowserMoveStreamableHttpClient
+    client = client_cls(_mcp_cfg(client_type, include_image_content=True))
+    client._session = SimpleNamespace(call_tool=AsyncMock(return_value=CallToolResult(content=content)))
+
+    assert _run(client.call_tool("fetch_files", {})) == expected
 
 
 def test_browser_move_streamable_http_client_reuses_core_transport_connect() -> None:

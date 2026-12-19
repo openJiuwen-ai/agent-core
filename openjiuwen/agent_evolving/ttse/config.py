@@ -26,6 +26,14 @@ CONSULT_RETRIEVE_MODES = ("hybrid", "embed", "bm25")
 ConsultRetrieveMode = Literal["hybrid", "embed", "bm25"]
 
 
+def normalize_ttse_trigger_mode(value: Any) -> str:
+    """Return ``invoke`` or ``review``. Unknown values stay on the review path."""
+    raw = str(value or "").strip().lower()
+    if raw == "invoke":
+        return "invoke"
+    return "review"
+
+
 def normalize_consult_retrieve_mode(value: Any) -> ConsultRetrieveMode:
     """Map yaml/config text to a scoring mode; unknown values become hybrid."""
     raw = str(value or "").strip().lower()
@@ -68,7 +76,13 @@ class TTSEConfig:
         inject_enabled: Inject catalog guidance into the system prompt and
             expose ``ttse_consult``. The category listing is trailed as a
             prompt attachment; FACT/TIP bodies are not dumped into P:45.
-        evolve_enabled: Run induction after each task to grow the bank.
+        evolve_enabled: Allow FACT/TIP induction. With ``trigger_mode="review"``
+            the rail self-checks on the task loop and writes the bank when the
+            model commits. With ``trigger_mode="invoke"`` induction still runs
+            after each invoke.
+        trigger_mode: ``review`` (default) inserts a periodic task-loop
+            self-check and does not induce on ``after_invoke``. ``invoke``
+            keeps the historical every-invoke induction path.
         trajectory_export_enabled: Opt-in snapshot of invoke messages for bench
             post-score induction. Default ``False``; production must leave this
             off. Independent of ``evolve_enabled``.
@@ -147,6 +161,7 @@ class TTSEConfig:
     traj_char_budget: Optional[int] = None
     inject_enabled: bool = True
     evolve_enabled: bool = True
+    trigger_mode: str = "review"
     trajectory_export_enabled: bool = False
     trajectory_export_path: str = ""
     success_threshold: float = 0.999
@@ -209,4 +224,5 @@ __all__ = [
     "ConsultRetrieveMode",
     "TTSEConfig",
     "normalize_consult_retrieve_mode",
+    "normalize_ttse_trigger_mode",
 ]

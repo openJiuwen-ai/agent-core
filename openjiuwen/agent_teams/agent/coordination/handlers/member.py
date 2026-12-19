@@ -58,6 +58,8 @@ class MemberHandler(BaseCoordinationHandler):
         TeamEvent.MEMBER_EXECUTION_CHANGED: "on_member_event",
         TeamEvent.MEMBER_SHUTDOWN: "on_member_event",
         TeamEvent.MEMBER_CANCELED: "on_member_event",
+        TeamEvent.MEMBER_PAUSED: "on_member_event",
+        TeamEvent.MEMBER_RESUMED: "on_member_event",
     }
     TEAM_CONTEXT_EVENTS: ClassVar[frozenset[str]] = frozenset(
         {
@@ -117,6 +119,24 @@ class MemberHandler(BaseCoordinationHandler):
         if event.event_type == TeamEvent.MEMBER_CANCELED:
             await self._round.cancel_agent()
             return
+        if event.event_type == TeamEvent.MEMBER_PAUSED:
+            await self._poll.pause_polls()
+            pause_fn = getattr(self._round, "pause_agent", None)
+            if callable(pause_fn):
+                await pause_fn()
+            return
+        if event.event_type == TeamEvent.MEMBER_RESUMED:
+            await self._poll.resume_polls()
+            harness = getattr(self._round, "harness", None)
+            resume_fn = getattr(self._round, "resume_agent", None)
+            query = getattr(payload, "query", None)
+            if query:
+                # NativeHarness._on_send performs warm-resume + steer when PAUSED,
+                # and cold-starts a round when IDLE.
+                await self._round.deliver_input(query)
+            elif harness is not None and getattr(harness, "state", None) is HarnessState.PAUSED and callable(resume_fn):
+                await resume_fn()
+            return
         if event.event_type == TeamEvent.MEMBER_SHUTDOWN and getattr(payload, "force", False):
             team_logger.info("[{}] forced shutdown; tearing down without a final round", member_name)
             await self._lifecycle.shutdown_self(force=True)
@@ -129,7 +149,16 @@ class MemberHandler(BaseCoordinationHandler):
         await self._announce_external_team_context()
 
     async def on_refresh_team_context(self, _event: CoordinationEvent) -> None:
-        """Announce any team state this member has not been told about yet."""
+        """Announce any team state this member has not been told about yet.
+
+        Not for the leader. A leader is always woken by an input, and the
+        runtime folds the pending team state into that input, the way an
+        in-process leader's tracker rides its next model call. Announcing it
+        on its own would start a turn of its own ahead of the user's message,
+        splitting one request into two turns.
+        """
+        if self._blueprint.role == TeamRole.LEADER:
+            return
         await self._announce_external_team_context()
 
     async def _announce_external_team_context(self) -> None:

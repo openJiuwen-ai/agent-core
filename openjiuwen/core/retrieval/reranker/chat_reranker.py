@@ -26,8 +26,10 @@ class ChatReranker(StandardReranker):
 
     end_point = "/chat/completions"
     doc_template = "<Document>: {doc}"
-    system_instruct = "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
-    'Note that the answer can only be "yes" or "no".'
+    system_instruct = (
+        "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
+        'Note that the answer can only be "yes" or "no".'
+    )
 
     def __init__(
         self,
@@ -91,7 +93,13 @@ class ChatReranker(StandardReranker):
                 StatusCode.RETRIEVAL_RERANKER_REQUEST_CALL_FAILED,
                 error_msg="the service does not support logprobs for chat reranker to function",
             )
-        for token in logprobs.get("content", logprobs)[0].get("top_logprobs", []):
+        logprobs_content = logprobs.get("content", logprobs)
+        if not isinstance(logprobs_content, list) or not logprobs_content:
+            raise build_error(
+                StatusCode.RETRIEVAL_RERANKER_REQUEST_CALL_FAILED,
+                error_msg="the service returned empty or invalid logprobs content",
+            )
+        for token in logprobs_content[0].get("top_logprobs", []):
             token_text = token["token"].strip().casefold()
             if token_text.startswith("yes"):
                 yes_scores.append(math.exp(token["logprob"]))

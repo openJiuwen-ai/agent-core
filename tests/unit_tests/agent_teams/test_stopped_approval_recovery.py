@@ -391,14 +391,23 @@ async def test_ready_claim_completion_and_cancellation_cleanup(tmp_path, monkeyp
         assert await backend.approve_tool("worker", "call-a", True)
         await poll_completion(leader)
 
-        await asyncio.wait_for(ready_written.wait(), 2)
-        handle = manager.spawned_handles["worker"]
-        status = MemberStatus.READY if outcome == "ready" else MemberStatus.RESTARTING
-        assert (await backend.get_member("worker")).status == status.value
-        assert not handle.agent_ref._coordination.is_running
-        stop = asyncio.create_task(leader.stop_coordination()) if cancel_count else None
-        waiter = stop if cancel_count else asyncio.gather(*manager.recovery_tasks)
+        recovery, = manager.recovery_tasks
+
+        async def reached_ready_write():
+            if recovery.done():
+                pytest.fail(f"Recovery exited before the READY transition: {recovery.result()!r}")
+            return ready_written.is_set()
+
+        waiter = recovery
         try:
+            # Worker startup includes database I/O. Use the same bound as the other recovery tests.
+            await eventually(reached_ready_write)
+            handle = manager.spawned_handles["worker"]
+            status = MemberStatus.READY if outcome == "ready" else MemberStatus.RESTARTING
+            assert (await backend.get_member("worker")).status == status.value
+            assert not handle.agent_ref.coordination.is_running
+            stop = asyncio.create_task(leader.stop_coordination()) if cancel_count else None
+            waiter = stop if stop is not None else recovery
             async with asyncio.timeout(2):
                 while cancel_count and not handle._task.cancelling():
                     await asyncio.sleep(0)
@@ -411,7 +420,7 @@ async def test_ready_claim_completion_and_cancellation_cleanup(tmp_path, monkeyp
                     await asyncio.sleep(0)
             await asyncio.sleep(0)
             assert not claims[0].done() and not handle.approval_checkpoint.ready_written
-            assert not handle.agent_ref._coordination.is_running
+            assert not handle.agent_ref.coordination.is_running
         finally:
             finish_ready.set()
             done, _ = await asyncio.wait((waiter,), timeout=2)
@@ -504,6 +513,7 @@ async def test_postclaim_broadcast_before_ready_uses_normal_mailbox(tmp_path, mo
         transition = backend.db.member.try_transition_member_status
         deliver = TeamAgent.deliver_input
         marker = "POSTCLAIM_BROADCAST"
+        successes, errors = [], []
 
         async def gated_ready(member, team, old, new):
             if member == "worker" and old == MemberStatus.RESTARTING and new == MemberStatus.READY:
@@ -512,9 +522,17 @@ async def test_postclaim_broadcast_before_ready_uses_normal_mailbox(tmp_path, mo
             return await transition(member, team, old, new)
 
         async def observe_input(self, *args, **kwargs):
-            if self.member_name == "worker" and marker in str((args, kwargs)):
+            target = self.member_name == "worker" and marker in str((args, kwargs))
+            try:
+                result = await deliver(self, *args, **kwargs)
+            except (asyncio.CancelledError, Exception) as exc:
+                if target:
+                    errors.append(exc)
+                raise
+            if target:
+                successes.append((args, kwargs))
                 delivered.set()
-            return await deliver(self, *args, **kwargs)
+            return result
 
         monkeypatch.setattr(backend.db.member, "try_transition_member_status", gated_ready)
         monkeypatch.setattr(TeamAgent, "deliver_input", observe_input)
@@ -524,12 +542,22 @@ async def test_postclaim_broadcast_before_ready_uses_normal_mailbox(tmp_path, mo
         try:
             await asyncio.wait_for(entered.wait(), 3)
             assert (await backend.get_member("worker")).status == MemberStatus.RESTARTING.value
-            assert await backend.message_manager.broadcast_message(marker)
+            message_id = await backend.message_manager.broadcast_message(marker)
+            assert message_id
         finally:
             release.set()
-        await asyncio.wait_for(asyncio.shield(recovery), 5)
+        assert await asyncio.wait_for(asyncio.shield(recovery), 5) is True
         await asyncio.wait_for(delivered.wait(), 3)
 
+        async def target_read():
+            unread = await backend.message_manager.get_broadcast_messages(member_name="worker", unread_only=True)
+            return message_id not in {message.message_id for message in unread}
+
+        await eventually(target_read)
+        messages = await backend.message_manager.get_broadcast_messages(member_name="worker", unread_only=False)
+        assert message_id in {message.message_id for message in messages}
+        assert successes
+        assert not errors
 
 @pytest.mark.asyncio
 async def test_unexpected_claim_failure_keeps_this_runs_attempt(tmp_path, monkeypatch):

@@ -11,7 +11,7 @@
 ## 对 `for="controller"` 的内容严格禁止任何自主行为
 
 - 禁止主动回复发送方 / 指派方，包括调用 `send_message`；
-- 禁止自主调用 `member_complete_task` / `claim_task` / `verify_task` / 文件 / shell 等任何工具去回应或推进；
+- 禁止自主调用 `member_complete_task` / `claim_task` / 文件 / shell 等任何工具去回应或推进；
 - 禁止用纯文本输出表达意图或作出承诺（对团队"领命"、承诺何时完成等）。
 
 **保持静默**，**只有**控制者随后在 Inbox 里下达明确指令时才能行动。看到任务指派通知也一样：不自动开工、不自动完成、不自动答复，等控制者发话。

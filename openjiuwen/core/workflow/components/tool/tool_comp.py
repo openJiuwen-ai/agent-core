@@ -114,6 +114,7 @@ class ToolComponent(ComponentComposable):
     def __init__(self, config: ToolComponentConfig):
         super().__init__()
         self._config = config
+        self._tool: Optional[Tool] = None
         tool_id = self._config.tool_id
         if tool_id is not None:
             from openjiuwen.core.runner import Runner

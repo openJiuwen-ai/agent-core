@@ -14,6 +14,9 @@ from opentelemetry import context as otel_context
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer, set_span_in_context
 
 from openjiuwen.extensions.observability.semconv import (
+    DEFAULT_EXECUTION_SUBJECT_ID,
+    AT_MEMBER_NAME,
+    GEN_AI_AGENT_NAME,
     GEN_AI_CONVERSATION_ID,
     OJ_REQUEST_ID,
     OJ_RUN_ID,
@@ -73,12 +76,15 @@ def emit_native_trajectory_event(
     if not parent_span.is_recording():
         return None
     session_id = str(parent_span.attributes.get(GEN_AI_CONVERSATION_ID) or "")
-    subject_id = str(parent_span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "main")
+    subject_id = str(parent_span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or DEFAULT_EXECUTION_SUBJECT_ID)
     if subject_sequence is None and sequence_epoch is None:
-        resolved_epoch, sequence = next_trajectory_subject_position(
+        position = next_trajectory_subject_position(
             session_id=session_id,
             subject_id=subject_id,
         )
+        if position is None:
+            return None
+        resolved_epoch, sequence = position
     elif subject_sequence is not None and sequence_epoch is not None:
         resolved_epoch = sequence_epoch
         sequence = subject_sequence
@@ -101,6 +107,8 @@ def emit_native_trajectory_event(
         OJ_TRAJECTORY_RECORD_KIND: "event",
     }
     for routing_key in (
+        AT_MEMBER_NAME,
+        GEN_AI_AGENT_NAME,
         OJ_TURN_ID,
         OJ_STEP_ID,
         OJ_REQUEST_ID,
@@ -135,11 +143,14 @@ def record_native_trajectory_log_event(
     if not parent_span.is_recording():
         return False
     session_id = str(parent_span.attributes.get(GEN_AI_CONVERSATION_ID) or "")
-    subject_id = str(parent_span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "main")
-    sequence_epoch, sequence = next_trajectory_subject_position(
+    subject_id = str(parent_span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or DEFAULT_EXECUTION_SUBJECT_ID)
+    position = next_trajectory_subject_position(
         session_id=session_id,
         subject_id=subject_id,
     )
+    if position is None:
+        return False
+    sequence_epoch, sequence = position
     recorded_at = time.time_ns()
     attributes: dict[str, Any] = {
         OJ_TRAJECTORY_SCHEMA_VERSION: TRAJECTORY_SPAN_SCHEMA_VERSION,
@@ -181,6 +192,8 @@ def emit_context_window_commit(
         The emitted span, or None when this request does not advance the
         chain or the owning span is no longer recording.
     """
+    if not llm_span.is_recording():
+        return None
     if request_purpose in ("compaction", "goal_assessment"):
         # Return before advancing: the advance is what rewrites the subject's
         # canonical state, so letting a compaction reach it would both corrupt
@@ -189,13 +202,16 @@ def emit_context_window_commit(
         # is already recorded by the compaction.completed event.
         return None
     session_id = str(llm_span.attributes.get(GEN_AI_CONVERSATION_ID) or "")
-    subject_id = str(llm_span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "main")
-    sequence_epoch, sequence, payload = _context_window_commit_payload(
+    subject_id = str(llm_span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or DEFAULT_EXECUTION_SUBJECT_ID)
+    commit = _context_window_commit_payload(
         session_id=session_id,
         subject_id=subject_id,
         messages=messages,
         request_purpose=request_purpose,
     )
+    if commit is None:
+        return None
+    sequence_epoch, sequence, payload = commit
     return emit_native_trajectory_event(
         tracer=tracer,
         parent_span=llm_span,
@@ -244,15 +260,20 @@ def emit_compaction_window_commit(
     Returns:
         The emitted span, or None when the parent is no longer recording.
     """
+    if not parent_span.is_recording():
+        return None
     session_id = str(parent_span.attributes.get(GEN_AI_CONVERSATION_ID) or "")
-    subject_id = str(parent_span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "main")
+    subject_id = str(parent_span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or DEFAULT_EXECUTION_SUBJECT_ID)
     previous = current_context_window_messages(session_id=session_id, subject_id=subject_id)
-    sequence_epoch, sequence, payload = _context_window_commit_payload(
+    commit = _context_window_commit_payload(
         session_id=session_id,
         subject_id=subject_id,
         messages=_compacted_window(previous or [], messages),
         request_purpose="compaction",
     )
+    if commit is None:
+        return None
+    sequence_epoch, sequence, payload = commit
     payload.update({
         "caused_by_operation_id": str(operation_id).strip(),
         "input_window_id": payload["base_window_id"],
@@ -318,19 +339,22 @@ def _context_window_commit_payload(
     subject_id: str,
     messages: list[dict[str, Any]],
     request_purpose: str,
-) -> tuple[str, int, dict[str, Any]]:
+) -> tuple[str, int, dict[str, Any]] | None:
     """Advance one subject's window and build the commit that states it.
 
     Returns:
-        The sequence epoch, the subject sequence, and the commit payload.
+        The sequence epoch, subject sequence, and payload, or None for a stale execution.
     """
     window_id = uuid.uuid4().hex
-    sequence_epoch, sequence, base_window_id, delta, is_epoch_baseline = advance_context_window(
+    window = advance_context_window(
         session_id=session_id,
         subject_id=subject_id,
         window_id=window_id,
         messages=messages,
     )
+    if window is None:
+        return None
+    sequence_epoch, sequence, base_window_id, delta, is_epoch_baseline = window
     # Only a baseline carries the complete window. Every later commit is the
     # delta against the one before it, which a consumer applies onto the chain
     # it has already read. Repeating the whole window on each commit made a

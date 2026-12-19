@@ -246,7 +246,7 @@ def test_stream_parser_streams_function_call_arguments_without_duplication():
     assert all(chunk.carries_output_token() for chunk in chunks[:3])
     assert chunks[0].tool_calls[0].name == "write"
     assert chunks[1].tool_calls[0].arguments == '{"path":'
-    assert chunks[3].tool_calls[0].arguments == ""
+    assert chunks[3].tool_calls is None
     assert chunks[3].finish_reason == "tool_calls"
     message = _accumulate(chunks)
     assert len(message.tool_calls) == 1
@@ -316,6 +316,57 @@ def test_stream_parser_ignores_deltas_for_unknown_items():
     assert parser.parse({"type": "response.function_call_arguments.delta", "item_id": "fc_x", "delta": "{"}) is None
 
 
+def _maas_parallel_call_events() -> list[dict]:
+    """Two function calls as the Responses API orders them: both ``added`` and
+    argument deltas first, then both ``output_item.done`` events at the end."""
+    return [
+        {"type": "response.output_item.added", "output_index": 1,
+         "item": _function_call_item("fc_A", "call_A", "get_weather", "")},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_A", "delta": '{"city":"北京"}'},
+        {"type": "response.output_item.added", "output_index": 2,
+         "item": _function_call_item("fc_B", "call_B", "get_time", "")},
+        {"type": "response.function_call_arguments.delta", "output_index": 2, "item_id": "fc_B", "delta": '{"city":"北京"}'},
+        {"type": "response.output_item.done", "output_index": 1,
+         "item": _function_call_item("fc_A", "call_A", "get_weather", '{"city":"北京"}')},
+        {"type": "response.output_item.done", "output_index": 2,
+         "item": _function_call_item("fc_B", "call_B", "get_time", '{"city":"北京"}')},
+    ]
+
+
+def test_stream_parser_omits_empty_done_tool_call_when_calls_interleave():
+    parser = ResponsesStreamParser()
+    chunks = [parser.parse(event) for event in _maas_parallel_call_events()]
+
+    assert chunks[4].tool_calls is None
+    assert chunks[5].tool_calls is None
+    assert chunks[4].finish_reason == "tool_calls"
+    assert chunks[5].finish_reason == "tool_calls"
+    message = _accumulate(chunks)
+    assert [(call.id, call.name, call.arguments, call.index) for call in message.tool_calls] == [
+        ("call_A", "get_weather", '{"city":"北京"}', 0),
+        ("call_B", "get_time", '{"city":"北京"}', 1),
+    ]
+
+
+def test_stream_parser_assigns_sequential_indices_across_deltas():
+    parser = ResponsesStreamParser()
+    chunks = [parser.parse(event) for event in _maas_parallel_call_events()]
+
+    emitted = [chunk.tool_calls[0] for chunk in chunks if chunk.tool_calls]
+    assert [tc.index for tc in emitted] == [0, 0, 1, 1]
+    assert [tc.name for tc in emitted] == ["get_weather", "", "get_time", ""]
+
+
+def test_stream_parser_assigns_sequential_indices_for_done_only_calls():
+    parser = ResponsesStreamParser()
+    chunks = [
+        parser.parse({"type": "response.output_item.done", "item": _function_call_item("fc_1", "call_1", "read", "{}")}),
+        parser.parse({"type": "response.output_item.done", "item": _function_call_item("fc_2", "call_2", "write", "{}")}),
+    ]
+
+    assert [chunk.tool_calls[0].index for chunk in chunks] == [0, 1]
+
+
 @pytest.mark.asyncio
 async def test_create_response_posts_to_openai_account_backend():
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -349,6 +400,42 @@ async def test_create_response_posts_to_openai_account_backend():
 
     assert message.content == "ok"
     assert message.usage_metadata.total_tokens == 3
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        DEFAULT_OPENAI_ACCOUNT_BASE_URL,
+        f"{DEFAULT_OPENAI_ACCOUNT_BASE_URL}/",
+        f"{DEFAULT_OPENAI_ACCOUNT_BASE_URL}/responses",
+        f"{DEFAULT_OPENAI_ACCOUNT_BASE_URL}/chat/completions",
+    ],
+)
+@pytest.mark.asyncio
+async def test_create_response_adds_responses_path_once_and_keeps_session_headers(base_url):
+    """The ChatGPT-login backend gets one /responses path and still gets the session headers."""
+    seen_requests = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return httpx.Response(
+            200,
+            content=(
+                "event: response.completed\n"
+                'data: {"response":{"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n\n'
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    transport = OpenAIAccountResponsesTransport(base_url=base_url, transport=httpx.MockTransport(handler))
+    body = build_request_body(model="gpt-5.4-mini", messages="hello")
+
+    await transport.create_response(body=body, access_token="access-token", session_id="session-1")
+
+    assert [str(request.url) for request in seen_requests] == [f"{DEFAULT_OPENAI_ACCOUNT_BASE_URL}/responses"]
+    assert seen_requests[0].headers["Authorization"] == "Bearer access-token"
+    assert seen_requests[0].headers["session_id"] == "session-1"
+    assert seen_requests[0].headers["x-client-request-id"] == "session-1"
 
 
 @pytest.mark.asyncio

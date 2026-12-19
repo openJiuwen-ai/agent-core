@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 
 from openjiuwen.agent_teams.context import reset_session_id, set_session_id
+from openjiuwen.agent_teams.extensions.events import TEAM_CREATE_HARNESS, register_team_event_types
+from openjiuwen.agent_teams.extensions.models import TeamHarnessCreateOutput
 from openjiuwen.agent_teams.external.cli_agent.backends import available_backends, backend_for
 from openjiuwen.agent_teams.external.cli_agent.spawn import (
     build_cli_runtime,
@@ -36,6 +38,8 @@ from openjiuwen.agent_teams.spawn.external_cli_spawn import (
 )
 from openjiuwen.agent_teams.tools.database import DatabaseConfig, DatabaseType
 from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.core.events import Event, ExtensionEventBus
+from openjiuwen.core.events.types import OPS_BUILD_EVENT_TYPE, HandlerLevel
 from openjiuwen.harness_protocol import HarnessCapability, HarnessCard, McpTransport, ModelChoice, ModelSelection
 from openjiuwen.harness_providers import register_harness_provider, unregister_harness_provider
 from openjiuwen.harness_providers.claudecode import ClaudeCodeHarness
@@ -618,6 +622,159 @@ def test_third_party_provider_is_a_known_backend_and_accepts_cli_path(acme_provi
     assert ExternalCliAgentSpec(cli_agent="acme", cli_path="/opt/acme").cli_path == "/opt/acme"
     with pytest.raises(ValueError, match="adapter-backed"):
         ExternalCliAgentSpec(cli_agent="gemini", cli_path="/opt/gemini")
+
+
+class _SuppliedAgentHarness:
+    """A plugin-supplied harness stand-in: unstarted, carries a card."""
+
+    def __init__(self, config: dict, card: HarnessCard) -> None:
+        self.config = config
+        self.card = card
+
+
+async def _ready_extension_bus() -> ExtensionEventBus:
+    bus = ExtensionEventBus()
+    register_team_event_types(bus)
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    return bus
+
+
+def _register_supply_handler(bus: ExtensionEventBus, card: HarnessCard) -> Any:
+    """Register a plugin supply handler for ``acme.my_agent``; return its id."""
+
+    async def supply(event: Any, ops: Any, next_handler: Any) -> TeamHarnessCreateOutput:
+        del ops, next_handler
+        return TeamHarnessCreateOutput(harness=_SuppliedAgentHarness(dict(event.event_input.config), card))
+
+    return bus.register_event_handler(
+        TEAM_CREATE_HARNESS,
+        supply,
+        {"provider": "acme.my_agent"},
+        handler_level=HandlerLevel.USER,
+    )
+
+
+_PLUGIN_CARD = HarnessCard(
+    name="acme.my_agent",
+    implementation_version="0.1.0",
+    capabilities=frozenset({HarnessCapability.MCP_TOOLS}),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_build_cli_runtime_supplies_plugin_agent_via_create_harness():
+    """A spec-declared name no backend knows resolves through the chain."""
+    bus = await _ready_extension_bus()
+    handler_id = _register_supply_handler(bus, _PLUGIN_CARD)
+    token = set_session_id("sess-1")
+    try:
+        runtime = await build_cli_runtime(
+            _ctx(member="dev-1", cli_agent="acme.my_agent"),
+            extension_bus=bus,
+            cwd="/workspace",
+            inject_mcp=True,
+            mcp_server_name="team",
+            member_agent_id="ext_team_dev-1",
+        )
+    finally:
+        reset_session_id(token)
+        bus.unregister_event_handler(handler_id)
+
+    assert isinstance(runtime, ExternalHarnessMemberRuntime)
+    assert runtime.reliability_agent_kind == "acme.my_agent"
+    assert runtime.harness.card is _PLUGIN_CARD
+    assert runtime.harness.config["cwd"] == "/workspace"
+    assert "OPENJIUWEN_TEAM_JOIN" in runtime.harness.config["env"]
+    (server,) = runtime._extra_mcp_servers
+    assert server.name == "team"
+    assert server.transport is McpTransport.STDIO
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_extension_config_env_carries_only_host_declared_environment(monkeypatch):
+    """The event config never leaks the inherited process environment.
+
+    ``env`` is the host-declared set (join descriptor + spec extra_env +
+    home); credentials living in the process env stay off the event
+    surface — handlers read ``os.environ`` themselves if their harness
+    needs it.
+    """
+    monkeypatch.setenv("JIUWEN_TEST_SECRET", "do-not-leak")
+    bus = await _ready_extension_bus()
+    handler_id = _register_supply_handler(bus, _PLUGIN_CARD)
+    token = set_session_id("sess-1")
+    try:
+        runtime = await build_cli_runtime(
+            _ctx(member="dev-1", cli_agent="acme.my_agent"),
+            extension_bus=bus,
+            extra_env={"ACME_HOST_ONLY": "1"},
+        )
+    finally:
+        reset_session_id(token)
+        bus.unregister_event_handler(handler_id)
+
+    env = runtime.harness.config["env"]
+    assert "OPENJIUWEN_TEAM_JOIN" in env
+    assert env.get("ACME_HOST_ONLY") == "1"
+    assert "JIUWEN_TEST_SECRET" not in env
+    assert "PATH" not in env
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_build_cli_runtime_plugin_agent_without_bus_fails():
+    """A host without the extension bus rejects plugin agents explicitly."""
+    token = set_session_id("sess-1")
+    try:
+        with pytest.raises(BaseError, match="needs the extension bus"):
+            await build_cli_runtime(_ctx(member="dev-1", cli_agent="acme.my_agent"))
+    finally:
+        reset_session_id(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_build_cli_runtime_plugin_agent_without_handler_fails():
+    """No matching handler and no default creator: the CORE's explicit failure."""
+    bus = await _ready_extension_bus()
+    token = set_session_id("sess-1")
+    try:
+        with pytest.raises(BaseError, match="no handler supplied"):
+            await build_cli_runtime(_ctx(member="dev-1", cli_agent="acme.my_agent"), extension_bus=bus)
+    finally:
+        reset_session_id(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_build_cli_runtime_plugin_agent_fails_after_handler_removal():
+    """Removing the supply handler (plugin uninstall) fails the next creation."""
+    bus = await _ready_extension_bus()
+    handler_id = _register_supply_handler(bus, _PLUGIN_CARD)
+    bus.unregister_event_handler(handler_id)
+    token = set_session_id("sess-1")
+    try:
+        with pytest.raises(BaseError, match="no handler supplied"):
+            await build_cli_runtime(_ctx(member="dev-1", cli_agent="acme.my_agent"), extension_bus=bus)
+    finally:
+        reset_session_id(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_build_cli_runtime_plugin_agent_rejects_backend_specific_options():
+    token = set_session_id("sess-1")
+    try:
+        with pytest.raises(BaseError, match="does not support: codex_bin, ssh_transport"):
+            await build_cli_runtime(
+                _ctx(member="dev-1", cli_agent="acme.my_agent"),
+                codex_bin="/opt/codex",
+                ssh_transport=SshTransportConfig(host="remote", agent=True),
+            )
+    finally:
+        reset_session_id(token)
 
 
 class _ModelAwareProvider(_ThirdPartyProvider):

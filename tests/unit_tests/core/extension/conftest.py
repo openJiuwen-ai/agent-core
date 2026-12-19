@@ -129,6 +129,7 @@ async def build_registry(
     *,
     host_version: str | None = None,
     business_events: Sequence[str] = (BUSINESS_EVENT,),
+    conflict_detection: bool = False,
 ) -> tuple[Registry, ExtensionEventBus]:
     """Return a ready Registry and its bus."""
     bus = ExtensionEventBus()
@@ -136,7 +137,10 @@ async def build_registry(
         bus.register_event_type(event_type, match_event_input, echo_core_handler)
     registry = Registry()
     await registry.init(bus)
-    await registry.open_install_dir(install_dir, report_path=install_dir.parent / (install_dir.name + "-report.yaml"), host_version=host_version)
+    await registry.open_install_dir(
+        install_dir, report_path=install_dir.parent / (install_dir.name + "-report.yaml"),
+        host_version=host_version, conflict_detection=conflict_detection,
+    )
     return registry, bus
 
 

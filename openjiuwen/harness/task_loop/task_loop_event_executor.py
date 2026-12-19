@@ -1,5 +1,5 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 """DeepAgent task-executor implementation.
 
 Wraps inner ReActAgent execution as a TaskExecutor
@@ -37,6 +37,12 @@ from openjiuwen.core.controller.schema.event import (
     InputEvent,
 )
 from openjiuwen.core.session.agent import Session
+from openjiuwen.extensions.observability.semconv import DEFAULT_EXECUTION_SUBJECT_ID
+from openjiuwen.extensions.observability.span_context import (
+    TrajectoryExecution,
+    is_trajectory_execution_active,
+    trajectory_producer,
+)
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentCallbackEvent,
@@ -73,7 +79,10 @@ class TaskLoopEventExecutor(TaskExecutor):
         session: Session,
     ) -> AsyncIterator[ControllerOutputChunk]:
         """Restore the trusted MoA work binding across the scheduler boundary."""
-        tasks = await self._task_manager.get_task(task_filter=self._make_filter(task_id))
+        tasks = await self._task_manager.get_task(
+            task_filter=self._make_filter(task_id),
+            deep_copy=False,
+        )
         metadata = (tasks[0].metadata or {}) if tasks else {}
         identity = metadata.get("_moa_work_binding")
         owner = getattr(self._deep_agent, "_moa_scope_owner", None)
@@ -92,8 +101,33 @@ class TaskLoopEventExecutor(TaskExecutor):
                 return
             tokens = owner.activate(identity, internal=metadata.get("_moa_input_origin") == "internal")
         try:
-            async for chunk in self._execute_bound_ability(task_id, session, tasks):
-                yield chunk
+            execution_data = metadata.get("_trajectory_execution")
+            execution = None
+            if execution_data is not None:
+                try:
+                    if not isinstance(execution_data, (list, tuple)) or len(execution_data) != 3:
+                        raise ValueError("expected a list or tuple of three elements")
+                    if not all(isinstance(value, str) for value in execution_data):
+                        raise ValueError("expected string elements")
+                    execution = TrajectoryExecution(*execution_data)
+                except (TypeError, ValueError) as exc:
+                    logger.warning("Ignoring invalid trajectory execution metadata for task {}: {}", task_id, exc)
+            default_key = (session.get_session_id(), DEFAULT_EXECUTION_SUBJECT_ID)
+            target_data = metadata.get("_trajectory_subject_key", default_key)
+            valid_target = (
+                isinstance(target_data, (list, tuple))
+                and len(target_data) == 2
+                and all(isinstance(part, str) for part in target_data)
+            )
+            target_key = (target_data[0], target_data[1]) if valid_target else default_key
+            guarded = metadata.get("_trajectory_execution_rejected") is True or execution is not None
+            if execution is not None:
+                if not valid_target or execution.key != target_key or not is_trajectory_execution_active(execution):
+                    execution = None
+            suppress_key = target_key if guarded and execution is None else None
+            with trajectory_producer(execution, inherit=False, suppress_key=suppress_key):
+                async for chunk in self._execute_bound_ability(task_id, session, tasks):
+                    yield chunk
         finally:
             if tokens is not None:
                 owner.reset(tokens)

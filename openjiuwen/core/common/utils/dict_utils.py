@@ -47,7 +47,8 @@ def extract_leaf_nodes(data: Any, current_path: Optional[List[str]] = None) -> L
 
     This function walks nested dictionaries and lists and returns a list
     of tuples where each tuple contains the path (as a list of keys/indexes)
-    and the leaf value.
+    and the leaf value. None values and empty dictionaries/lists are omitted;
+    other falsy values, such as 0, False, and an empty string, are preserved.
 
     Args:
         data: The nested data structure (dicts/lists/values).
@@ -61,7 +62,7 @@ def extract_leaf_nodes(data: Any, current_path: Optional[List[str]] = None) -> L
         >>> extract_leaf_nodes({'a': [1, {'b': 2}]})
         [(['a', '[0]'], 1), (['a', '[1]', 'b'], 2)]
     """
-    if not data:
+    if data is None:
         return []
     if current_path is None:
         current_path = []
@@ -157,6 +158,10 @@ def rebuild_dict(path_value_pairs: Iterable[Tuple[List[str], Any]]) -> Any:
 
     for path, value in path_value_pairs:
         current = result
+        # Parent container and the key/index that points to `current`, so a
+        # placeholder can be replaced in place when the path needs a list.
+        parent: Any = None
+        parent_key: Any = None
 
         for i, key in enumerate(path[:-1]):
             # Handle list index elements like "[0]"
@@ -164,16 +169,13 @@ def rebuild_dict(path_value_pairs: Iterable[Tuple[List[str], Any]]) -> Any:
                 index = int(key[1:-1])
                 # Ensure current level is a list
                 if not isinstance(current, list):
-                    # If current is an empty placeholder, replace with a list
-                    # Note: if current was a dict with existing keys this
-                    # transformation may be ambiguous; we handle the common
-                    # reconstruction case.
-                    current_parent_ref = current
                     current = []
+                    if parent is not None:
+                        parent[parent_key] = current
                 # Expand list to required length
                 while len(current) <= index:
                     current.append({})
-                current = current[index]
+                parent, parent_key, current = current, index, current[index]
             else:
                 # Handle dictionary keys; if missing create dict or list
                 if key not in current:
@@ -183,7 +185,7 @@ def rebuild_dict(path_value_pairs: Iterable[Tuple[List[str], Any]]) -> Any:
                         current[key] = []
                     else:
                         current[key] = {}
-                current = current[key]
+                parent, parent_key, current = current, key, current[key]
 
         # Set the final value, handling possible list index
         last_key = path[-1]
@@ -191,6 +193,8 @@ def rebuild_dict(path_value_pairs: Iterable[Tuple[List[str], Any]]) -> Any:
             index = int(last_key[1:-1])
             if not isinstance(current, list):
                 current = []
+                if parent is not None:
+                    parent[parent_key] = current
             while len(current) <= index:
                 current.append(None)
             current[index] = value

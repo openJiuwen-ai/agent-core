@@ -26,14 +26,13 @@ from openjiuwen.core.foundation.llm.system_one import (
 )
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.session.agent import Session
-from openjiuwen.core.sys_operation import SysOperation, SysOperationCard
 from openjiuwen.harness.moa import JevConfig, MoAConfig, VerifierConfig
 from openjiuwen.harness.moa.state import MoAState, get_moa_snapshot
 from openjiuwen.harness.moa.verifier.jev_verifier.verifier import _decode_decision, build_jev_state, decide_reference
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.schema.build_context import BuildContext
 from openjiuwen.harness.schema.task import TodoItem, TodoStatus
-from openjiuwen.harness.tools.todo import TodoTool
+from openjiuwen.harness.tools.todo import TodoWriteTool
 from tests.unit_tests.harness.moa.helpers import Echo, _spec, agent, model, primary
 
 
@@ -76,7 +75,7 @@ def _step(index: int, *tool_names: str) -> AssistantMessage:
 def test_jev_config_defaults_are_frozen_keyword_only_and_keep_client_identity():
     client = _client()
     config = JevConfig(client=client)
-    assert (config.interval, config.recent_messages, config.timeout) == (3, 5, 30.0)
+    assert (config.interval, config.recent_messages, config.timeout) == (10, 5, 30.0)
     assert config.max_jev_calls is config.max_reference_calls is None
     assert config.client is client
     with pytest.raises(FrozenInstanceError):
@@ -168,550 +167,389 @@ def test_jev_spec_build_keeps_runtime_client_identity_and_serialized_spec_unchan
     assert "moa" not in serialized
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("consult", [False, True])
-async def test_no_initial_decision_or_verifier_fallback(consult, monkeypatch):
-    scorer = AsyncMock(side_effect=AssertionError("JEV must not run verifier scoring"))
-    monkeypatch.setattr("openjiuwen.harness.rails.moa_rail.score_progress", scorer)
-    client = _client(_response(consult))
-    primary_model = primary(AssistantMessage(content="done"))
-    reference = model()
-    reference.invoke = AsyncMock(return_value=AssistantMessage(content="private JEV proposal"))
-    deep = agent(primary_model, _config(client, reference))
-    result = await deep.invoke("task", session=Session(session_id="jev-initial", card=deep.card))
-    assert result["output"] == "done"
-    client.system_one.assert_not_awaited()
-    scorer.assert_not_awaited()
-    reference.invoke.assert_not_awaited()
-    assert "private JEV proposal" not in str(primary_model.invoke.await_args.kwargs["messages"])
-    assert "private JEV proposal" not in str(
-        deep.react_agent.context_engine.get_context(session_id="jev-initial").get_messages()
+
+def _quality(value):
+    from openjiuwen.core.foundation.llm.system_one import ScoreAnswer
+    return ScoreAnswer(
+        score=2 * value, confidence=0.01, legend={"0": "low", "1": "medium", "2": "high"},
+        probabilities={"0": 1 - value, "1": 0.0, "2": value},
     )
-    client.aclose.assert_not_awaited()
-    assert get_moa_snapshot() is None
 
 
-@pytest.mark.asyncio
-async def test_jev_checks_every_three_completed_turns_and_delivers_to_next_turn():
-    client = _client(_response(True), _response(True))
-    primary_model = primary(*[_step(i) for i in range(1, 7)], AssistantMessage(content="done"))
-    reference = model()
-    reference.invoke = AsyncMock(
-        side_effect=[AssistantMessage(content="third-turn proposal"), AssistantMessage(content="sixth-turn proposal")]
+def _scores(values):
+    return SystemOneResponse(
+        model="jev-test",
+        answers={key: _quality(value) if isinstance(value, (int, float)) else value for key, value in values.items()},
+        usage=SystemOneUsage(input_tokens=2, output_tokens=1),
     )
-    deep = agent(primary_model, _config(client, reference), tools=[Echo()])
-    await deep.invoke("task", session=Session(session_id="jev-cadence", card=deep.card))
-    assert client.system_one.await_count == 2
-    assert reference.invoke.await_count == 2
-    requests = [str(call.kwargs["messages"]) for call in primary_model.invoke.await_args_list]
-    assert ["third-turn proposal" in request for request in requests] == [
-        False,
-        False,
-        False,
-        True,
-        True,
-        True,
-        False,
-    ]
-    assert ["sixth-turn proposal" in request for request in requests] == [False] * 6 + [True]
-    third_state = client.system_one.await_args_list[0].kwargs["state"]
-    assert [message["role"] for message in third_state["messages"]] == [
-        "tool",
-        "assistant",
-        "tool",
-        "assistant",
-        "tool",
-    ]
-    assert [message["content"] for message in third_state["messages"] if message["role"] == "assistant"] == [
-        "step 2",
-        "step 3",
-    ]
-    assistant = third_state["messages"][-2]
-    call = assistant["tool_calls"][0]
-    assert call["id"] == "call-3-0"
-    assert call.get("name", call.get("function", {}).get("name")) == "echo"
-    assert call.get("arguments", call.get("function", {}).get("arguments")) == '{"value": "result"}'
-    assert third_state["messages"][-1]["tool_call_id"] == "call-3-0"
-    assert "third-turn proposal" not in str(client.system_one.await_args_list[1].kwargs["state"])
 
 
-@pytest.mark.asyncio
-async def test_parallel_tool_batch_counts_as_one_completed_turn():
+def _scoring_client(execution=0.35, proposals=None):
     client = _client()
-    primary_model = primary(_step(1, "echo", "echo"), _step(2), AssistantMessage(content="done"))
-    deep = agent(primary_model, _config(client, interval=2), tools=[Echo()])
-    await deep.invoke("task", session=Session(card=deep.card))
-    assert client.system_one.await_count == 1
+
+    async def answer(*, state, questions, **kwargs):
+        del state, kwargs
+        return _scores({
+            key: execution if key == "execution_quality" else (proposals or {}).get(key, 0.9)
+            for key in questions
+        })
+
+    client.system_one = AsyncMock(side_effect=answer)
+    return client
 
 
-def test_state_uses_recent_text_messages_and_detaches_tool_and_todo_data():
-    calls = [
-        ToolCall(id="tool-1", type="function", name="echo", arguments='{"token": "secret123", "value": "original"}')
-    ]
-    assistant = AssistantMessage(content="working", tool_calls=calls)
-    todo = TodoItem(id="investigate", content="Investigate token=secret123", status=TodoStatus.IN_PROGRESS)
-    messages = [
-        UserMessage(content="old"),
-        SystemMessage(content="system-private"),
-        UserMessage(content="reference-private", metadata={"transient": True}),
-        UserMessage(content=[{"type": "text", "text": "visible text"}, {"type": "image_url", "image_url": "secret"}]),
-        assistant,
-        ToolMessage(content='{"password": "result-secret", "value": "result"}', name="echo", tool_call_id="tool-1"),
-    ]
-    before = [message.model_dump() for message in messages]
-    state = build_jev_state(messages, 3, [todo])
-    assert [message["role"] for message in state["messages"]] == ["user", "assistant", "tool"]
-    assert "visible text" in state["messages"][0]["content"]
-    assert "image_url" not in str(state)
-    assert "system-private" not in str(state) and "reference-private" not in str(state)
-    assert "secret123" not in str(state) and "[redacted]" in str(state)
-    assert "result-secret" not in str(state)
-    assert json.loads(state["messages"][1]["tool_calls"][0]["arguments"]) == {
-        "token": "[redacted]",
-        "value": "original",
-    }
-    assert json.loads(state["messages"][2]["content"]) == {"password": "[redacted]", "value": "result"}
-    assert state["todos"][0]["status"] == "in_progress"
-    assert before == [message.model_dump() for message in messages]
-    assistant.tool_calls[0].name = "changed"
-    todo.status = TodoStatus.COMPLETED
-    assert "changed" not in str(state)
-    assert state["todos"][0]["status"] == "in_progress"
-    assert before[-1] == messages[-1].model_dump()
-
-
-def test_unnamed_tool_results_recover_names_when_assistant_is_outside_latest_k():
-    calls = [ToolCall(id=f"call-{index}", type="function", name=f"tool-{index}", arguments="{}") for index in range(6)]
-    messages = [
-        AssistantMessage(content="run tools", tool_calls=calls),
-        *[ToolMessage(content=f"result-{index}", tool_call_id=f"call-{index}") for index in range(6)],
-    ]
-    before = [message.model_dump() for message in messages]
-    state = build_jev_state(messages, 5)
-    assert len(state["messages"]) == 5
-    assert [message["role"] for message in state["messages"]] == ["tool"] * 5
-    assert [message["tool_call_id"] for message in state["messages"]] == [f"call-{index}" for index in range(1, 6)]
-    assert [message["name"] for message in state["messages"]] == [f"tool-{index}" for index in range(1, 6)]
-    assert [message["content"] for message in state["messages"]] == [f"result-{index}" for index in range(1, 6)]
-    assert before == [message.model_dump() for message in messages]
-
-
-@pytest.mark.asyncio
-async def test_k_limits_only_decision_input_and_reference_keeps_consultation_context():
-    client = _client(_response(True))
+def _reference(text="proposal"):
     reference = model()
-    reference.invoke = AsyncMock(return_value=AssistantMessage(content="context proposal"))
-    deep = agent(
-        primary(_step(1), AssistantMessage(content="done")),
-        _config(client, reference, interval=1, recent_messages=1),
-        tools=[Echo()],
-    )
-    await deep.invoke("original task", session=Session(card=deep.card))
-    periodic_messages = client.system_one.await_args.kwargs["state"]["messages"]
-    assert len(periodic_messages) == 1 and periodic_messages[0]["role"] == "tool"
-    assert periodic_messages[0]["name"] == "echo"
-    reference_input = str(reference.invoke.await_args.kwargs["messages"])
-    assert "original task" in reference_input and "step 1" in reference_input
+    reference.invoke = AsyncMock(return_value=AssistantMessage(content=text))
+    return reference
+
+
+@pytest.mark.parametrize("field", ["execution_score_threshold", "proposal_score_threshold"])
+@pytest.mark.parametrize("value", [True, False, -0.1, 1.1, float("nan"), float("inf"), "0.5", None, 10**400])
+def test_thresholds_reject_invalid_numbers(field, value):
+    with pytest.raises(BaseError):
+        JevConfig(client=_client(), **{field: value})
+
+
+@pytest.mark.parametrize("value", [0, 1, 0.5, 0.7])
+def test_thresholds_accept_endpoints(value):
+    config = JevConfig(client=_client(), execution_score_threshold=value, proposal_score_threshold=value)
+    assert config.execution_score_threshold == config.proposal_score_threshold == value
+
+
+@pytest.mark.parametrize("value", [0, 1, "true", None])
+def test_history_configuration_requires_boolean(value):
+    with pytest.raises(BaseError):
+        MoAConfig(reference_models=(model(),), persist_reference_proposals=value)
+
+
+@pytest.mark.parametrize("quality,consult", [(0.49, True), (0.50, False), (0.51, False)])
+def test_execution_boundary_does_not_apply_confidence_gate(quality, consult):
+    assert _decode_decision(_scores({"execution_quality": quality})) is consult
+
+
+@pytest.mark.parametrize("changes", [
+    {"score": True}, {"score": "1.4"}, {"score": float("nan")}, {"score": 3},
+    {"confidence": False}, {"confidence": float("inf")}, {"confidence": -0.1},
+    {"probabilities": {"0": 0.5, "1": 0.5}},
+    {"probabilities": {"0": 0.7, "1": 0.7, "2": 0.7}},
+    {"probabilities": {"0": True, "1": 0.0, "2": 0.0}},
+    {"probabilities": {"0": 10**400, "1": 0, "2": 0}},
+    {"legend": {"0": "low"}}, {"score": 0.0},
+])
+def test_invalid_quality_is_rejected(changes):
+    from openjiuwen.harness.moa.verifier.jev_verifier.scoring import decode_quality
+    with pytest.raises(ValueError):
+        decode_quality(_quality(0.7).model_copy(update=changes))
 
 
 @pytest.mark.asyncio
-async def test_real_core_client_receives_typed_question_and_preserves_wire_context():
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("persist", [False, True])
+async def test_wire_shared_evidence_and_sorted_delivery(active, persist):
+    from openjiuwen.harness.moa.evidence import REFERENCE_METADATA
+    from tests.unit_tests.harness.moa.helpers import consult_call
     requests = []
 
     async def handle(request):
-        requests.append(json.loads(request.content))
-        return httpx.Response(200, json=_response(True).model_dump())
+        wire = json.loads(request.content)
+        requests.append(wire)
+        values = {"execution_quality": 0.35, "reference-1": 0.7, "reference-2": 0.35, "reference-3": 0.9}
+        return httpx.Response(200, json=_scores({key: values[key] for key in wire["questions"]}).model_dump())
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-        client = JevSystemOneClient(api_key="test-key", http_client=http, max_retries=0, model_name="jev-test")
-        original = client.system_one
-        client.system_one = AsyncMock(wraps=original)
-        primary_model = primary(_step(1), AssistantMessage(content="done"))
-        reference = model()
-        reference.invoke = AsyncMock(return_value=AssistantMessage(content="wire proposal"))
-        deep = agent(primary_model, _config(client, reference, interval=1), tools=[Echo()])
-        await deep.invoke("wire task", session=Session(card=deep.card))
-        question = client.system_one.await_args.kwargs["questions"]["consult_reference"]
-        assert isinstance(question, ChoiceQuestion)
-        assert set(question.criteria) == {"CONSULT", "CONTINUE"}
-        assert requests[0]["model"] == "jev-test"
-        assert requests[0]["questions"]["consult_reference"]["type"] == "choice"
-        assert requests[0]["state"]["messages"][0] == {"role": "user", "content": "wire task"}
-        assert requests[0]["state"]["messages"][-1]["role"] == "tool"
-        assert not http.is_closed
+        client = JevSystemOneClient(api_key="test", http_client=http, max_retries=0, model_name="jev-test")
+        references = tuple(_reference(text) for text in ["check retries", "generic advice", "check <keys>&"])
+        primary_model = primary(_step(1), _step(2), consult_call() if active else _step(3), AssistantMessage(content="done"))
+        config = MoAConfig(
+            reference_models=references, mode="jev_routed", jev=JevConfig(client=client, interval=3),
+            persist_reference_proposals=persist,
+        )
+        deep = agent(primary_model, config, tools=[Echo()])
+        session = Session(card=deep.card)
+        await deep.invoke("repair duplicate requests", session=session)
+        assert len(requests) == (1 if active else 2)
+        proposal_request = requests[-1]
+        assert set(proposal_request["state"]) == {"user_input", "recent_messages", "proposals"}
+        assert set(proposal_request["questions"]) == {"reference-1", "reference-2", "reference-3"}
+        assert all(question["type"] == "score" and len(question["criteria"]) == 3
+                   for question in proposal_request["questions"].values())
+        if not active:
+            assert requests[0]["state"] == {
+                key: proposal_request["state"][key] for key in ("user_input", "recent_messages")
+            }
+            assert len(requests[0]["state"]["recent_messages"]) == 5
+            assert requests[0]["state"]["recent_messages"][-1]["tool_call_id"] == "call-3-0"
+        assert "todos" not in str(requests)
+        sent = primary_model.invoke.await_args.kwargs["messages"]
+        deliveries = [message for message in sent if "<reference_proposals>" in str(message.content)]
+        assert len(deliveries) == 1
+        delivery = deliveries[0]
+        assert delivery.role == ("tool" if active and persist else "user")
+        assert delivery.content.index('id="reference-3"') < delivery.content.index('id="reference-1"')
+        assert "generic advice" not in delivery.content and "0.7" not in delivery.content
+        assert "&lt;keys&gt;&amp;" in delivery.content
+        if active and persist:
+            assert delivery.tool_call_id == "consult-1"
+        assert bool(delivery.metadata.get("transient")) is not persist
+        history = deep.react_agent.context_engine.get_context(session_id=session.get_session_id()).get_messages()
+        recorded = [message for message in history if message.metadata.get(REFERENCE_METADATA)]
+        assert len(recorded) == (1 if persist else 0)
+        for reference in references:
+            reference.invoke.assert_awaited_once()
+            assert reference.invoke.await_args.kwargs["tools"] is None
 
 
 @pytest.mark.asyncio
-async def test_choice_near_half_confidence_still_consults_without_extra_threshold():
-    client = _client(_response(True, confidence=0.501, probabilities={"CONSULT": 0.501, "CONTINUE": 0.499}))
-    reference = model()
-    reference.invoke = AsyncMock(return_value=AssistantMessage(content="proposal"))
-    deep = agent(primary(_step(1), AssistantMessage(content="done")), _config(client, reference, interval=1), tools=[Echo()])
+async def test_default_ten_round_cadence_and_active_deduplication():
+    from tests.unit_tests.harness.moa.helpers import consult_call
+    client = _scoring_client(execution=0.9)
+    reference = _reference()
+    responses = [_step(i) if i != 10 else consult_call() for i in range(1, 21)]
+    primary_model = primary(*responses, AssistantMessage(content="done"))
+    deep = agent(primary_model, _config(client, reference), tools=[Echo()])
+    await deep.invoke("task", session=Session(card=deep.card))
+    assert [set(call.kwargs["questions"]) for call in client.system_one.await_args_list] == [
+        {"reference-1"}, {"execution_quality"},
+    ]
+    last_execution = client.system_one.await_args.kwargs["state"]["recent_messages"][-1]
+    assert last_execution["tool_call_id"] == "call-20-0"
+    reference.invoke.assert_awaited_once()
+    assert all("<reference_proposals>" not in str(call.kwargs["messages"]) for call in primary_model.invoke.await_args_list[:10])
+
+
+@pytest.mark.asyncio
+async def test_no_initial_call_and_normal_unfinished_progress_rubric():
+    from openjiuwen.harness.prompts.moa_jev import build_jev_question
+    client = _scoring_client()
+    reference = _reference()
+    deep = agent(primary(AssistantMessage(content="done")), _config(client, reference))
+    await deep.invoke("simple task", session=Session(card=deep.card))
+    client.system_one.assert_not_awaited()
+    reference.invoke.assert_not_awaited()
+    question = build_jev_question()
+    assert "not a completion percentage" in question.instructions
+    assert "unfinished task is not by itself low quality" in question.instructions
+    assert "first time" in question.instructions
+
+
+def test_execution_question_keeps_three_ordered_score_levels():
+    from openjiuwen.harness.prompts.moa_jev import build_jev_question
+
+    question = build_jev_question()
+    wire = question.model_dump(exclude_none=True)
+    assert set(wire) == {"type", "instructions", "criteria"}
+    assert wire["type"] == "score" and len(wire["criteria"]) == 3
+    assert all(isinstance(criterion, str) and criterion.strip() for criterion in question.criteria)
+    assert [criterion.split(":", 1)[0] for criterion in question.criteria] == ["Low", "Medium", "High"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("messages", [[], [AssistantMessage(content="Investigating")]])
+async def test_sparse_execution_evidence_still_uses_the_three_level_question(messages):
+    client = _scoring_client(execution=0.5)
+    state = MoAState(problem="repair duplicate requests")
+    decision = await decide_reference(JevConfig(client=client), state, messages)
+    assert decision is False
+    client.system_one.assert_awaited_once()
+    call = client.system_one.await_args.kwargs
+    assert set(call["questions"]) == {"execution_quality"}
+    assert len(call["state"]["recent_messages"]) == len(messages)
+    assert call["state"]["user_input"] == state.problem
+    assert len(call["questions"]["execution_quality"].criteria) == 3
+
+
+@pytest.mark.asyncio
+async def test_active_is_early_but_requires_one_round_and_a_sole_tool_call():
+    from tests.unit_tests.harness.moa.helpers import consult_call
+    client = _scoring_client()
+    reference = _reference()
+    mixed = AssistantMessage(content="", tool_calls=[
+        ToolCall(id="mixed-echo", type="function", name="echo", arguments="{}"),
+        ToolCall(id="mixed-consult", type="function", name="consult_reference_models", arguments="{}"),
+    ])
+    primary_model = primary(consult_call("too-early"), mixed, consult_call("valid"), AssistantMessage(content="done"))
+    deep = agent(primary_model, _config(client, reference), tools=[Echo()])
     await deep.invoke("task", session=Session(card=deep.card))
     reference.invoke.assert_awaited_once()
+    client.system_one.assert_awaited_once()
+    assert set(client.system_one.await_args.kwargs["questions"]) == {"reference-1"}
+    text = str(primary_model.invoke.await_args.kwargs["messages"])
+    assert "Complete one primary-model turn" in text and "must be called alone" in text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "response",
-    [
-        None,
-        {"answers": {"consult_reference": {"choice": "CONSULT"}}},
-        _response(True, choice="UNKNOWN"),
-        _response(True, probabilities={"CONSULT": 1.0}),
-        _response(True, probabilities={"CONSULT": 0.9, "CONTINUE": 0.9}),
-        _response(True, probabilities={"CONSULT": -0.1, "CONTINUE": 1.1}),
-        _response(True, probabilities={"CONSULT": 0.1, "CONTINUE": 0.9}),
-        _response(True, confidence=float("nan")),
-        _response(True, confidence=float("inf")),
-        _response(True, confidence=True),
-        _response(True, probabilities={"CONSULT": True, "CONTINUE": False}),
-        _response(True, probabilities={"CONSULT": 10**1000, "CONTINUE": 0}),
-        _response().model_copy(update={"answers": {"consult_reference": NoulAnswer(noul=1.0)}}),
-        _response().model_copy(update={"answers": {"unrelated": _response().answers["consult_reference"]}}),
-    ],
-)
-async def test_invalid_jev_response_continues_without_reference_or_verifier(response, monkeypatch):
-    scorer = AsyncMock(side_effect=AssertionError("invalid JEV must not fall back to verifier"))
+@pytest.mark.parametrize("persist", [False, True])
+async def test_low_scores_clear_only_transient_advice_and_history_appends(persist):
+    from openjiuwen.harness.moa.evidence import REFERENCE_METADATA
+    client = _scoring_client()
+    batch = 0
+
+    async def score(*, state, questions, **kwargs):
+        nonlocal batch
+        del state, kwargs
+        if "execution_quality" in questions:
+            return _scores({"execution_quality": 0.35})
+        batch += 1
+        return _scores({"reference-1": 0.9 if batch < 3 else 0.2})
+
+    client.system_one.side_effect = score
+    reference = _reference()
+    reference.invoke.side_effect = [AssistantMessage(content=text) for text in ("advice-A", "advice-B", "advice-C")]
+    primary_model = primary(_step(1), _step(2), _step(3), AssistantMessage(content="done"))
+    deep = agent(primary_model, MoAConfig(
+        reference_models=(reference,), mode="jev_routed", jev=JevConfig(client=client, interval=1),
+        persist_reference_proposals=persist,
+    ), tools=[Echo()])
+    session = Session(card=deep.card)
+    await deep.invoke("task", session=session)
+    final = str(primary_model.invoke.await_args.kwargs["messages"])
+    assert ("advice-A" in final) is persist
+    assert ("advice-B" in final) is persist
+    assert "advice-C" not in final
+    history = deep.react_agent.context_engine.get_context(session_id=session.get_session_id()).get_messages()
+    assert len([m for m in history if m.metadata.get(REFERENCE_METADATA)]) == (2 if persist else 0)
+    for call in client.system_one.await_args_list:
+        assert "advice-A" not in str(call.kwargs["state"]["recent_messages"])
+        assert "advice-B" not in str(call.kwargs["state"]["recent_messages"])
+
+
+def test_evidence_is_detached_redacted_and_excludes_initial_input_and_old_advice():
+    from openjiuwen.harness.moa.evidence import MESSAGE_ID, reference_metadata
+    messages = [
+        UserMessage(content="task token=secret", metadata={MESSAGE_ID: "initial"}),
+        SystemMessage(content="system-private"),
+        UserMessage(content="old-private", metadata=reference_metadata("batch-1")),
+        UserMessage(content="temporary-private", metadata={"transient": True}),
+        AssistantMessage(content="visible", tool_calls=[
+            ToolCall(id="tool-1", type="function", name="echo", arguments='{"token":"secret","value":"ok"}'),
+        ]),
+        ToolMessage(content="password=secret", tool_call_id="tool-1"),
+        UserMessage(content=[{"type": "text", "text": "follow-up"}, {"type": "image_url", "image_url": "private-image"}]),
+        UserMessage(content=[{"type": "image_url", "image_url": "media-only"}]),
+    ]
+    before = [message.model_dump() for message in messages]
+    state = build_jev_state(messages, 5, "task token=secret", input_message_id="initial")
+    assert len(state["recent_messages"]) == 3
+    assert state["recent_messages"][1]["tool_call_id"] == "tool-1"
+    assert state["recent_messages"][1]["name"] == "echo"
+    assert all(term not in str(state) for term in ("secret", "old-private", "temporary-private", "system-private", "private-image", "media-only"))
+    assert before == [message.model_dump() for message in messages]
+    messages[4].tool_calls[0].arguments = "changed"
+    assert "changed" not in str(state)
+
+
+@pytest.mark.asyncio
+async def test_original_input_survives_raw_query_enrichment_and_old_session_history():
+    client = _scoring_client(execution=0.9)
+    primary_model = primary(_step(1), AssistantMessage(content="first"), _step(2), AssistantMessage(content="second"))
+    deep = agent(primary_model, _config(client, interval=1), tools=[Echo()])
+    session = Session(card=deep.card)
+    await deep.invoke({"query": "enriched first", "raw_query": "first original"}, session=session)
+    await deep.invoke({"query": "enriched second", "raw_query": "second original"}, session=session)
+    first, second = [call.kwargs["state"] for call in client.system_one.await_args_list]
+    assert first["user_input"] == "first original"
+    assert second["user_input"] == "second original"
+    assert all(message["role"] != "user" for message in first["recent_messages"])
+    assert "first" not in str(second["recent_messages"])
+
+
+@pytest.mark.asyncio
+async def test_timeout_and_invalid_execution_continue_without_verifier_fallback(monkeypatch):
+    scorer = AsyncMock(side_effect=AssertionError("no fallback"))
     monkeypatch.setattr("openjiuwen.harness.rails.moa_rail.score_progress", scorer)
-    client = _client(response)
-    reference = model()
-    reference.invoke = AsyncMock()
-    deep = agent(primary(_step(1), AssistantMessage(content="done")), _config(client, reference, interval=1), tools=[Echo()])
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done"
+    client = _scoring_client()
+    client.system_one.side_effect = [TimeoutError(), None, ValueError("offline")]
+    reference = _reference()
+    deep = agent(primary(_step(1), _step(2), _step(3), AssistantMessage(content="done")),
+                 _config(client, reference, interval=1), tools=[Echo()])
+    await deep.invoke("task", session=Session(card=deep.card))
+    assert client.system_one.await_count == 3
     reference.invoke.assert_not_awaited()
     scorer.assert_not_awaited()
-    client.system_one.assert_awaited_once()
-
-
-@pytest.mark.parametrize("response", [None, {}, _response(choice=[]), _response(probabilities=None)])
-def test_invalid_jev_response_raises_framework_input_error(response):
-    with pytest.raises(BaseError) as error:
-        _decode_decision(response)
-    assert error.value.status is StatusCode.DEEPAGENT_INPUT_PARAM_ERROR
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "response, reason",
-    [
-        (ValueError("transport failed"), "jev_request_failed"),
-        (TimeoutError(), "jev_timeout"),
-        (None, "invalid_jev_response"),
-        (_response(choice="INVALID"), "invalid_jev_response"),
-        (_response(confidence=10**1000), "invalid_jev_response"),
-    ],
-)
-async def test_request_and_decode_failures_keep_distinct_jev_reasons(response, reason):
-    state = MoAState()
-    config = JevConfig(client=_client(response))
-    assert await decide_reference(config, state, [], None, None) is None
-    assert state.last_jev_reason == reason
-    assert state.jev_calls == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("initial", [_response(), RuntimeError("offline"), None])
-async def test_retry_does_not_trigger_early_decision(initial):
-    class RetryOnce(DeepAgentRail):
-        async def on_model_exception(self, ctx):
-            if ctx.retry_attempt == 0:
-                ctx.request_retry()
-
-    client = _client(initial)
-    primary_model = primary(RuntimeError("retry"), AssistantMessage(content="done"))
-    reference = model()
-    reference.invoke = AsyncMock()
-    deep = agent(primary_model, _config(client, reference), rails=[RetryOnce()])
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done"
-    assert primary_model.invoke.await_count == 2
-    client.system_one.assert_not_awaited()
-    reference.invoke.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_text_only_continuation_does_not_count_completed_tool_round():
-    class ContinueOnce(DeepAgentRail):
-        async def after_model_call(self, ctx):
-            if ctx.inputs.react_iteration == 1:
-                ctx.request_model_continue()
-
-    client = _client(_response())
-    deep = agent(
-        primary(AssistantMessage(content="draft"), AssistantMessage(content="done")),
-        _config(client),
-        rails=[ContinueOnce()],
-    )
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done"
-    client.system_one.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("routing", [{"max_jev_calls": 0}, {"max_reference_calls": 0}])
-async def test_zero_budget_skips_jev_and_reference(routing):
-    client = _client(_response(True))
-    reference = model()
-    reference.invoke = AsyncMock()
-    deep = agent(
-        primary(_step(1), AssistantMessage(content="done")),
-        _config(client, reference, interval=1, **routing),
-        tools=[Echo()],
-    )
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done"
-    client.system_one.assert_not_awaited()
-    reference.invoke.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_failed_attempt_consumes_decision_budget_and_stops_future_checkpoints():
-    client = _client(RuntimeError("offline"))
-    reference = model()
-    reference.invoke = AsyncMock()
-    deep = agent(
-        primary(_step(1), _step(2), AssistantMessage(content="done")),
-        _config(client, reference, interval=1, max_jev_calls=1),
-        tools=[Echo()],
-    )
+async def test_no_native_todo_reads(monkeypatch):
+    reader = AsyncMock(side_effect=AssertionError("must not read Todo"))
+    monkeypatch.setattr(TodoWriteTool, "load_todos", reader)
+    client = _scoring_client(execution=0.9)
+    deep = agent(primary(_step(1), AssistantMessage(content="done")), _config(client, interval=1), tools=[Echo()])
     await deep.invoke("task", session=Session(card=deep.card))
-    client.system_one.assert_awaited_once()
-    reference.invoke.assert_not_awaited()
+    reader.assert_not_awaited()
+    assert set(client.system_one.await_args.kwargs["state"]) == {"user_input", "recent_messages"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reference_response", [AssistantMessage(content="proposal"), RuntimeError("offline")])
-async def test_reference_attempt_budget_stops_jev_even_when_reference_failed(reference_response):
-    client = _client(_response(True))
-    reference = model()
-    reference.invoke = AsyncMock(side_effect=[reference_response])
-    deep = agent(
-        primary(_step(1), _step(2), AssistantMessage(content="done")),
-        _config(client, reference, interval=1, max_reference_calls=1),
-        tools=[Echo()],
-    )
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done"
-    client.system_one.assert_awaited_once()
-    reference.invoke.assert_awaited_once()
+@pytest.mark.parametrize("phase", ["execution", "proposal"])
+async def test_cancellation_propagates_and_does_not_publish(phase):
+    client = _scoring_client()
+    started, cancelled = asyncio.Event(), asyncio.Event()
 
-
-@pytest.mark.asyncio
-async def test_timeout_continues_and_next_checkpoint_can_consult():
-    client = _client()
-    cancelled = asyncio.Event()
-    calls = 0
-
-    async def decide(**kwargs):
-        nonlocal calls
-        del kwargs
-        calls += 1
-        if calls == 1:
-            try:
-                await asyncio.sleep(3600)
-            finally:
-                cancelled.set()
-        return _response(True)
-
-    client.system_one = AsyncMock(side_effect=decide)
-    reference = model()
-    reference.invoke = AsyncMock(return_value=AssistantMessage(content="after timeout"))
-    primary_model = primary(_step(1), _step(2), AssistantMessage(content="done"))
-    deep = agent(primary_model, _config(client, reference, interval=1, timeout=0.02), tools=[Echo()])
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done" and cancelled.is_set()
-    assert client.system_one.await_count == 2
-    assert "after timeout" not in str(primary_model.invoke.await_args_list[0].kwargs["messages"])
-    assert "after timeout" in str(primary_model.invoke.await_args_list[2].kwargs["messages"])
-
-
-class _MemoryTodo(TodoTool):
-    """Registered native todo instance with deterministic in-memory persistence."""
-
-    def __init__(self, todos):
-        super().__init__(
-            ToolCard(
-                id="jev-memory-todo", name="native_todo", description="Update todo", input_params={"type": "object"}
-            ),
-            SysOperation(SysOperationCard(id="jev-memory-todo-operation")),
-        )
-        self.todos = todos
-        self.load_todos = AsyncMock(side_effect=lambda _session_id: self.todos)
-
-    async def invoke(self, inputs, **kwargs):
-        del inputs, kwargs
-        self.todos[0].status = TodoStatus.COMPLETED
-        return {"message": "todo completed"}
-
-
-@pytest.mark.asyncio
-async def test_timeout_bounds_todo_read_and_spends_one_decision_attempt():
-    class CaptureSnapshot(DeepAgentRail):
-        def __init__(self):
-            super().__init__()
-            self.snapshots = []
-
-        async def after_model_call(self, ctx):
-            del ctx
-            self.snapshots.append(get_moa_snapshot())
-
-    cancelled = asyncio.Event()
-    todo = _MemoryTodo([])
-
-    async def stalled(_session_id):
+    async def wait(*, state, questions, **kwargs):
+        del state, kwargs
+        if phase == "proposal" and "execution_quality" in questions:
+            return _scores({"execution_quality": 0.35})
+        started.set()
         try:
             await asyncio.sleep(3600)
         finally:
             cancelled.set()
 
-    todo.load_todos.side_effect = stalled
-    client = _client()
-    capture = CaptureSnapshot()
-    deep = agent(
-        primary(_step(1), AssistantMessage(content="done")),
-        _config(client, interval=1, timeout=0.02, max_jev_calls=1),
-        tools=[todo, Echo()],
-        rails=[capture],
-    )
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done" and cancelled.is_set()
-    client.system_one.assert_not_awaited()
-    snapshot = capture.snapshots[1]
-    assert snapshot.jev_calls == 1 and snapshot.verifier_calls == 0
-    assert snapshot.last_jev_decision is None and snapshot.last_jev_reason == "jev_timeout"
-
-
-@pytest.mark.asyncio
-async def test_todo_input_reads_current_registered_native_state_each_checkpoint():
-    todo = _MemoryTodo([TodoItem(id="check", content="Check result", status=TodoStatus.PENDING)])
-    client = _client()
-    deep = agent(
-        primary(_step(1, "echo"), _step(2, "native_todo"), AssistantMessage(content="done")),
-        _config(client, interval=1),
-        tools=[todo, Echo()],
-    )
-    await deep.invoke("task", session=Session(session_id="jev-todo", card=deep.card))
-    states = [call.kwargs["state"] for call in client.system_one.await_args_list]
-    assert states[0]["todos"][0]["status"] == "pending"
-    assert states[1]["todos"][0]["status"] == "completed"
-    assert [call.args for call in todo.load_todos.await_args_list] == [("jev-todo",), ("jev-todo",)]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["empty", "unreadable"])
-async def test_missing_todo_state_uses_messages_only(kind):
-    todo = _MemoryTodo([])
-    if kind == "unreadable":
-        todo.load_todos.side_effect = RuntimeError("cannot read")
-    client = _client()
-    deep = agent(primary(_step(1), AssistantMessage(content="done")), _config(client, interval=1), tools=[todo, Echo()])
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done"
-    assert set(client.system_one.await_args.kwargs["state"]) == {"messages"}
-    todo.load_todos.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_public_stream_reuses_periodic_proposal_and_keeps_history_private():
-    client = _client(_response(True), _response())
-    primary_model = model()
-    requests = []
-    outputs = [_step(1), _step(2), AssistantMessage(content="done")]
-
-    async def stream(messages, **kwargs):
-        del kwargs
-        requests.append(messages)
-        output = outputs.pop(0)
-        yield AssistantMessageChunk(content=output.content, tool_calls=output.tool_calls)
-
-    primary_model.stream = stream
-    reference = model()
-    reference.invoke = AsyncMock(return_value=AssistantMessage(content="stream proposal"))
-    deep = agent(primary_model, _config(client, reference, interval=1), tools=[Echo()])
-    chunks = [chunk async for chunk in deep.stream("task", session=Session(session_id="jev-stream", card=deep.card))]
-    assert chunks and client.system_one.await_count == 2
-    assert ["stream proposal" in str(request) for request in requests] == [False, True, True]
-    assert "stream proposal" not in str(
-        deep.react_agent.context_engine.get_context(session_id="jev-stream").get_messages()
-    )
-    client.aclose.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_task_loop_keeps_cadence_across_inner_iterations():
-    class FollowUpOnce(DeepAgentRail):
-        async def after_task_iteration(self, ctx):
-            if ctx.inputs.iteration == 1:
-                await ctx.agent.follow_up("continue", session=ctx.session)
-
-    client = _client(_response(True))
-    primary_model = model()
-    requests = []
-    outputs = [_step(1), AssistantMessage(content="first done"), _step(2), AssistantMessage(content="done")]
-
-    async def stream(messages, **kwargs):
-        del kwargs
-        requests.append(messages)
-        output = outputs.pop(0)
-        yield AssistantMessageChunk(content=output.content, tool_calls=output.tool_calls)
-
-    primary_model.stream = stream
-    reference = model()
-    reference.invoke = AsyncMock(return_value=AssistantMessage(content="second-inner proposal"))
-    deep = agent(
-        primary_model,
-        _config(client, reference, interval=2),
-        tools=[Echo()],
-        rails=[FollowUpOnce()],
-        enable_task_loop=True,
-    )
-    result = await deep.invoke("task", session=Session(card=deep.card))
-    assert result["output"] == "done"
-    assert client.system_one.await_count == 1
-    assert ["second-inner proposal" in str(request) for request in requests] == [False, False, False, True]
-
-
-@pytest.mark.asyncio
-async def test_new_outer_invocation_resets_completed_rounds_and_budgets_on_same_session():
-    client = _client(_response(True), _response(True))
-    reference = model()
-    reference.invoke = AsyncMock(
-        side_effect=[AssistantMessage(content="first proposal"), AssistantMessage(content="fresh proposal")]
-    )
-    primary_model = primary(_step(1), AssistantMessage(content="one"), _step(2), AssistantMessage(content="two"))
-    deep = agent(primary_model, _config(client, reference, interval=1, max_jev_calls=1, max_reference_calls=1), tools=[Echo()])
-    session = Session(session_id="jev-reused", card=deep.card)
-    await deep.invoke("first task", session=session)
-    await deep.invoke("second task", session=session)
-    assert client.system_one.await_count == reference.invoke.await_count == 2
-    assert "fresh proposal" in str(primary_model.invoke.await_args_list[3].kwargs["messages"])
-    assert "first proposal" not in str(primary_model.invoke.await_args_list[3].kwargs["messages"])
-
-
-@pytest.mark.asyncio
-async def test_cancelled_jev_propagates_and_next_invocation_starts_fresh():
-    started = asyncio.Event()
-    client = _client()
-
-    async def wait_for_cancel(**kwargs):
-        del kwargs
-        started.set()
-        await asyncio.sleep(3600)
-
-    client.system_one = AsyncMock(side_effect=wait_for_cancel)
-    primary_model = primary(_step(1), _step(2), AssistantMessage(content="fresh"))
-    deep = agent(primary_model, _config(client, interval=1, max_jev_calls=1), tools=[Echo()])
-    task = asyncio.create_task(deep.invoke("cancel", session=Session(session_id="jev-cancel", card=deep.card)))
-    await asyncio.wait_for(started.wait(), timeout=2)
+    client.system_one.side_effect = wait
+    primary_model = primary(_step(1), AssistantMessage(content="done"))
+    deep = agent(primary_model, _config(client, _reference(), interval=1), tools=[Echo()])
+    task = asyncio.create_task(deep.invoke("task", session=Session(card=deep.card)))
+    await asyncio.wait_for(started.wait(), 2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert cancelled.is_set()
     assert primary_model.invoke.await_count == 1
-    assert get_moa_snapshot() is None
-    client.system_one = AsyncMock(return_value=_response())
-    result = await deep.invoke("fresh task", session=Session(session_id="jev-fresh", card=deep.card))
-    assert result["output"] == "fresh"
-    client.system_one.assert_awaited_once()
-    client.aclose.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_active_failure_consumes_shared_budget_and_skips_same_round():
+    from tests.unit_tests.harness.moa.helpers import consult_call
+    client = _scoring_client()
+    reference = _reference()
+    reference.invoke.side_effect = RuntimeError("offline")
+    deep = agent(primary(_step(1), consult_call(), _step(3), consult_call("second"), AssistantMessage(content="done")),
+                 _config(client, reference, interval=2, max_reference_calls=1), tools=[Echo()])
+    await deep.invoke("task", session=Session(card=deep.card))
+    reference.invoke.assert_awaited_once()
+    client.system_one.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_execution_budget_does_not_block_active_consultation():
+    from tests.unit_tests.harness.moa.helpers import consult_call
+    client = _scoring_client()
+    reference = _reference()
+    deep = agent(primary(_step(1), consult_call(), AssistantMessage(content="done")),
+                 _config(client, reference, interval=1, max_jev_calls=0), tools=[Echo()])
+    await deep.invoke("task", session=Session(card=deep.card))
+    reference.invoke.assert_awaited_once()
+    assert set(client.system_one.await_args.kwargs["questions"]) == {"reference-1"}
+
+
+@pytest.mark.asyncio
+async def test_history_model_retry_does_not_append_or_score_twice():
+    from openjiuwen.harness.moa.evidence import REFERENCE_METADATA
+
+    class Retry(DeepAgentRail):
+        async def on_model_exception(self, ctx):
+            if ctx.retry_attempt == 0:
+                ctx.request_retry()
+
+    client = _scoring_client()
+    reference = _reference()
+    primary_model = primary(_step(1), RuntimeError("retry"), AssistantMessage(content="done"), AssistantMessage(content="new"))
+    deep = agent(primary_model, _config(client, reference, interval=1), tools=[Echo()], rails=[Retry()])
+    session = Session(card=deep.card)
+    await deep.invoke("first task", session=session)
+    await deep.invoke("second task", session=session)
+    reference.invoke.assert_awaited_once()
+    assert client.system_one.await_count == 2
+    for call in primary_model.invoke.await_args_list[1:]:
+        assert len([m for m in call.kwargs["messages"] if m.metadata.get(REFERENCE_METADATA)]) == 1

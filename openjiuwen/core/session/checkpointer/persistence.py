@@ -10,6 +10,7 @@ for persistent storage, supporting any KV store implementation (shelve, database
 
 import base64
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from pathlib import Path
 from typing import (
     Any,
@@ -17,7 +18,7 @@ from typing import (
     Tuple,
 )
 
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     create_async_engine,
@@ -27,24 +28,26 @@ from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import session_logger, LogEventType
+from openjiuwen.core.foundation.llm.schema.message import BaseMessage
 from openjiuwen.core.foundation.store import (
     BaseKVStore,
     DbBasedKVStore,
 )
 from openjiuwen.core.foundation.store.kv import ShelveStore
 from openjiuwen.core.graph.pregel import TASK_STATUS_INTERRUPT
+from openjiuwen.core.graph.pregel.base import (
+    BarrierMessage,
+    Message,
+    TriggerMessage,
+)
 from openjiuwen.core.graph.store import (
     create_serializer,
     GraphState,
+    PickleSerializer,
     Serializer,
     Store,
 )
-from openjiuwen.core.session import (
-    BaseSession,
-    Checkpointer,
-    InteractiveInput,
-    NodeSession,
-)
+from openjiuwen.core.graph.store.base import PendingNode
 from openjiuwen.core.session.checkpointer import (
     build_key,
     build_key_with_namespace,
@@ -56,7 +59,256 @@ from openjiuwen.core.session.checkpointer import (
     Storage,
     WORKFLOW_NAMESPACE_GRAPH,
 )
+from openjiuwen.core.session.checkpointer.base import safe_agent_id
+from openjiuwen.core.session.checkpointer.step_storage import (
+    AgentStepStorage,
+    StepResume,
+    decode_structured_value,
+    encode_structured_value,
+    loads_typed_with_fallback,
+)
 from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
+from openjiuwen.core.session.checkpointer.base import Checkpointer
+from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+from openjiuwen.core.session.internal.workflow import NodeSession
+from openjiuwen.core.session.session import BaseSession
+from openjiuwen.core.session.state.base import GLOBAL_STATE_KEY
+from openjiuwen.core.session.vcs.codec import decode_context_state, encode_context_state
+from openjiuwen.core.session.vcs.constants import CONTEXT_KEY
+
+
+def _resolve_serializer(serializer: str | Serializer = "pickle") -> Serializer:
+    """Resolve a serializer name or instance to a concrete Serializer."""
+    if isinstance(serializer, Serializer):
+        return serializer
+    if isinstance(serializer, str):
+        return create_serializer(serializer)
+    raise ValueError(f"Unsupported serializer configuration: {type(serializer).__name__}")
+
+
+def _encode_blob_for_store(dump_type_str: str, blob: Any) -> str | bytes:
+    """Encode a serialized blob for KV storage; keep UTF-8 JSON payloads as plain text."""
+    if dump_type_str == "json" and isinstance(blob, (bytes, bytearray)):
+        try:
+            return bytes(blob).decode("utf-8")
+        except UnicodeDecodeError:
+            return bytes(blob)
+    return blob
+
+
+def _decode_blob_bytes(dump_type_str: str, blob: Any) -> bytes:
+    """Convert a persisted KV blob to bytes for typed deserialization."""
+    if isinstance(blob, (bytes, bytearray)):
+        return bytes(blob)
+    if isinstance(blob, str):
+        if dump_type_str == "pickle":
+            return base64.b64decode(blob)
+        return blob.encode("utf-8")
+    return blob
+
+
+_MESSAGE_TYPE_MAP: dict[str, type[Message]] = {
+    "Message": Message,
+    "TriggerMessage": TriggerMessage,
+    "BarrierMessage": BarrierMessage,
+}
+
+
+def _encode_pregel_message(msg: Any) -> Any:
+    """Encode a Pregel Message instance into a JSON-compatible dictionary."""
+    if isinstance(msg, Message):
+        return {
+            "__msg_type__": type(msg).__name__,
+            "sender": msg.sender,
+            "target": msg.target,
+            "payload": encode_structured_value(msg.payload),
+        }
+    return encode_structured_value(msg)
+
+
+def _decode_pregel_message(item: Any) -> Any:
+    """Restore a Pregel Message subclass from its encoded dictionary."""
+    if isinstance(item, dict) and "__msg_type__" in item:
+        cls = _MESSAGE_TYPE_MAP.get(item["__msg_type__"], Message)
+        return cls(
+            sender=item["sender"],
+            target=item["target"],
+            payload=decode_structured_value(item.get("payload")),
+        )
+    return decode_structured_value(item)
+
+
+def _encode_pending_node(node: PendingNode) -> dict[str, Any]:
+    """Encode a PendingNode dataclass (including exception metadata) for JSON storage."""
+    if node.exception is None:
+        encoded_exceptions = None
+    else:
+        encoded_exceptions = [
+            {"type": type(exc).__name__, "message": str(exc)}
+            if isinstance(exc, BaseException)
+            else exc
+            for exc in node.exception
+        ]
+    return {
+        "node_name": node.node_name,
+        "status": node.status,
+        "exception": encoded_exceptions,
+    }
+
+
+def _decode_pending_node(raw: dict[str, Any]) -> PendingNode:
+    """Restore a PendingNode dataclass (including exception metadata) from a dictionary."""
+    raw_exc = raw.get("exception")
+    if raw_exc is None:
+        decoded_exceptions = None
+    else:
+        decoded_exceptions = [
+            RuntimeError(f"{item['type']}: {item['message']}")
+            if isinstance(item, dict) and "type" in item and "message" in item
+            else item
+            for item in raw_exc
+        ]
+    return PendingNode(
+        node_name=raw["node_name"],
+        status=raw["status"],
+        exception=decoded_exceptions,
+    )
+
+
+def _encode_graph_state_dict(graph_state: GraphState) -> dict[str, Any]:
+    """Convert GraphState into a structured JSON-compatible dictionary."""
+    return {
+        "ns": graph_state.ns,
+        "step": graph_state.step,
+        "channel_values": encode_structured_value(graph_state.channel_values),
+        "pending_buffer": [_encode_pregel_message(m) for m in (graph_state.pending_buffer or [])],
+        "pending_node": {
+            k: _encode_pending_node(v)
+            for k, v in (graph_state.pending_node or {}).items()
+        },
+        "node_version": dict(graph_state.node_version or {}),
+    }
+
+
+def _decode_graph_state_dict(loaded: dict[str, Any]) -> GraphState:
+    """Reconstruct GraphState (with defaultdict(int) node_version and Message objects)."""
+    pending_node = {
+        k: _decode_pending_node(v) if isinstance(v, dict) else v
+        for k, v in (loaded.get("pending_node") or {}).items()
+    }
+    pending_buffer = [
+        _decode_pregel_message(m) for m in (loaded.get("pending_buffer") or [])
+    ]
+    node_version: dict[str, int] = defaultdict(int, loaded.get("node_version") or {})
+    return GraphState(
+        ns=loaded["ns"],
+        step=loaded["step"],
+        channel_values=decode_structured_value(loaded.get("channel_values") or {}),
+        pending_buffer=pending_buffer,
+        pending_node=pending_node,
+        node_version=node_version,
+    )
+
+
+_ENCODED_CONTEXT_FLAG = "__encoded_context__"
+
+
+def _encode_context_entry(entry: Any) -> Any:
+    """Encode BaseMessage entries inside a session context dict while preserving extra keys."""
+    if not isinstance(entry, dict):
+        return entry
+    messages = entry.get("messages")
+    has_messages = isinstance(messages, list) and any(isinstance(m, BaseMessage) for m in messages)
+    offload_raw = entry.get("offload_messages")
+    has_offload = False
+    if isinstance(offload_raw, dict):
+        for msgs in offload_raw.values():
+            if isinstance(msgs, list) and any(isinstance(m, BaseMessage) for m in msgs):
+                has_offload = True
+                break
+    if not has_messages and not has_offload:
+        return entry
+    encoded = dict(entry)
+    encoded_core = encode_context_state(entry)
+    encoded["messages"] = encoded_core["messages"]
+    if "offload_messages" in entry:
+        encoded["offload_messages"] = encoded_core["offload_messages"]
+    encoded[_ENCODED_CONTEXT_FLAG] = True
+    return encoded
+
+
+def _decode_context_entry(entry: Any) -> Any:
+    """Decode an encoded session context dict back to concrete BaseMessage subclasses."""
+    if not isinstance(entry, dict) or not entry.get(_ENCODED_CONTEXT_FLAG):
+        return entry
+    decoded = {k: v for k, v in entry.items() if k != _ENCODED_CONTEXT_FLAG}
+    decoded_core = decode_context_state(decoded)
+    decoded["messages"] = decoded_core["messages"]
+    if "offload_messages" in decoded:
+        decoded["offload_messages"] = decoded_core["offload_messages"]
+    return decoded
+
+
+def _transform_context_map(contexts: Any, transform) -> Any:
+    if not isinstance(contexts, dict):
+        return contexts
+    changed = False
+    result: dict[Any, Any] = {}
+    for cid, cstate in contexts.items():
+        transformed = transform(cstate)
+        if transformed is not cstate:
+            changed = True
+        result[cid] = transformed
+    return result if changed else contexts
+
+
+def _encode_state_for_structured(state: Any) -> Any:
+    """Non-destructively encode context BaseMessages, InteractiveInput, and Pydantic models for JSON."""
+    if not isinstance(state, dict):
+        return encode_structured_value(state)
+    result = state
+    if CONTEXT_KEY in result and isinstance(result.get(CONTEXT_KEY), dict):
+        encoded_ctx = _transform_context_map(result[CONTEXT_KEY], _encode_context_entry)
+        if encoded_ctx is not result[CONTEXT_KEY]:
+            result = dict(result)
+            result[CONTEXT_KEY] = encoded_ctx
+    global_state = result.get(GLOBAL_STATE_KEY)
+    if isinstance(global_state, dict) and isinstance(global_state.get(CONTEXT_KEY), dict):
+        encoded_global_ctx = _transform_context_map(
+            global_state[CONTEXT_KEY], _encode_context_entry
+        )
+        if encoded_global_ctx is not global_state[CONTEXT_KEY]:
+            if result is state:
+                result = dict(result)
+            copied_global = dict(global_state)
+            copied_global[CONTEXT_KEY] = encoded_global_ctx
+            result[GLOBAL_STATE_KEY] = copied_global
+    return encode_structured_value(result)
+
+
+def _decode_state_from_structured(state: Any) -> Any:
+    """Restore encoded context BaseMessages and InteractiveInput instances after deserialization."""
+    decoded = decode_structured_value(state)
+    if not isinstance(decoded, dict):
+        return decoded
+    result = decoded
+    if CONTEXT_KEY in result and isinstance(result.get(CONTEXT_KEY), dict):
+        decoded_ctx = _transform_context_map(result[CONTEXT_KEY], _decode_context_entry)
+        if decoded_ctx is not result[CONTEXT_KEY]:
+            result = dict(result)
+            result[CONTEXT_KEY] = decoded_ctx
+    global_state = result.get(GLOBAL_STATE_KEY)
+    if isinstance(global_state, dict) and isinstance(global_state.get(CONTEXT_KEY), dict):
+        decoded_global_ctx = _transform_context_map(
+            global_state[CONTEXT_KEY], _decode_context_entry
+        )
+        if decoded_global_ctx is not global_state[CONTEXT_KEY]:
+            if result is decoded:
+                result = dict(result)
+            copied_global = dict(global_state)
+            copied_global[CONTEXT_KEY] = decoded_global_ctx
+            result[GLOBAL_STATE_KEY] = copied_global
+    return result
 
 
 class BaseStorage(Storage, ABC):
@@ -66,20 +318,32 @@ class BaseStorage(Storage, ABC):
     This class uses BaseKVStore interface and does not depend on specific implementations.
     """
 
-    def __init__(self, kv_store: BaseKVStore):
+    def __init__(self, kv_store: BaseKVStore, serializer: str | Serializer = "pickle"):
         """
         Initialize BaseStorage with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
-            ttl (Optional[dict[str, Any]]): Optional TTL configuration.
+            serializer (str | Serializer): Serializer name ("pickle" or "json") or
+                custom Serializer instance (default: "pickle").
         """
         self._kv_store = kv_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._serde: Serializer = _resolve_serializer(serializer)
 
     def _serialize_state(self, state: Any) -> Optional[Tuple[str, bytes]]:
         """Serialize state and return (dump_type, blob) tuple."""
-        return self._serde.dumps_typed(state)
+        payload = state if self._serde.__class__ is PickleSerializer else _encode_state_for_structured(state)
+        try:
+            return self._serde.dumps_typed(payload)
+        except TypeError as e:
+            session_logger.error(
+                "Failed to serialize state with %s; ensure all values are compatible with configured serializer",
+                type(self._serde).__name__,
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                error_message=str(e),
+                metadata={"operation": "serialize", "serializer": type(self._serde).__name__},
+            )
+            raise
 
     def _decode_dump_type(self, dump_type: Any) -> str:
         """Decode dump_type from bytes to string if needed."""
@@ -94,13 +358,11 @@ class BaseStorage(Storage, ABC):
         # Decode dump_type if needed
         dump_type_str = self._decode_dump_type(dump_type)
         try:
-            # Convert blob string back to bytes if needed
-            if isinstance(blob, str):
-                # Assume base64 encoding for bytes stored as string
-                blob_bytes = base64.b64decode(blob)
-            else:
-                blob_bytes = blob
-            return self._serde.loads_typed((dump_type_str, blob_bytes))
+            blob_bytes = _decode_blob_bytes(dump_type_str, blob)
+            loaded = loads_typed_with_fallback(self._serde, dump_type_str, blob_bytes)
+            if loaded is None:
+                return None
+            return _decode_state_from_structured(loaded)
         except Exception as e:
             session_logger.error(
                 "Failed to deserialize state",
@@ -169,8 +431,13 @@ class BaseSingleStateStorage(BaseStorage, ABC):
         log_kwargs.update(self._entity_log_extra(entity_id))
         return log_kwargs
 
-    async def save(self, session: BaseSession):
-        """Save state to KV store."""
+    async def save(self, session: BaseSession) -> bool:
+        """Save state to KV store.
+
+        Returns:
+            True when the blob was written, False when it could not be
+            serialized. KV failures still raise.
+        """
         state = self._get_state_to_save(session)
         session_id = session.session_id()
         entity_id = self._get_entity_id(session)
@@ -181,14 +448,15 @@ class BaseSingleStateStorage(BaseStorage, ABC):
                 f"Failed to serialize {self._entity_label} state",
                 **self._log_kwargs(session_id, entity_id, "serialize"),
             )
-            return
+            return False
 
         try:
             dump_type, blob = state_blob
+            dump_type_str = self._decode_dump_type(dump_type)
             pipeline = self._kv_store.pipeline()
             dump_type_key, blob_key = self._build_state_keys(session_id, entity_id)
-            await pipeline.set(dump_type_key, dump_type)
-            await pipeline.set(blob_key, blob)
+            await pipeline.set(dump_type_key, dump_type_str)
+            await pipeline.set(blob_key, _encode_blob_for_store(dump_type_str, blob))
             await pipeline.execute()
             session_logger.debug(
                 f"{self._entity_label.capitalize()} state saved successfully",
@@ -204,6 +472,7 @@ class BaseSingleStateStorage(BaseStorage, ABC):
                 **self._log_kwargs(session_id, entity_id, "save"),
             )
             raise
+        return True
 
     async def recover(self, session: BaseSession, inputs: InteractiveInput = None):
         """Recover state from KV store."""
@@ -361,14 +630,15 @@ class WorkflowStorage(BaseStorage):
         state_blob = self._serialize_state(state)
         if state_blob:
             dump_type, blob = state_blob
+            dump_type_str = self._decode_dump_type(dump_type)
             dump_type_key = build_key_with_namespace(
                 session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, self._STATE_BLOBS_DUMP_TYPE
             )
             blob_key = build_key_with_namespace(
                 session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, self._STATE_BLOBS
             )
-            await pipeline.set(dump_type_key, dump_type)
-            await pipeline.set(blob_key, blob)
+            await pipeline.set(dump_type_key, dump_type_str)
+            await pipeline.set(blob_key, _encode_blob_for_store(dump_type_str, blob))
             has_operations = True
         else:
             session_logger.warning(
@@ -383,14 +653,15 @@ class WorkflowStorage(BaseStorage):
         updates_blob = self._serialize_state(updates)
         if updates_blob:
             dump_type, blob = updates_blob
+            dump_type_str = self._decode_dump_type(dump_type)
             dump_type_key = build_key_with_namespace(
                 session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, self._UPDATE_BLOBS_DUMP_TYPE
             )
             blob_key = build_key_with_namespace(
                 session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, self._UPDATE_BLOBS
             )
-            await pipeline.set(dump_type_key, dump_type)
-            await pipeline.set(blob_key, blob)
+            await pipeline.set(dump_type_key, dump_type_str)
+            await pipeline.set(blob_key, _encode_blob_for_store(dump_type_str, blob))
             has_operations = True
 
         if has_operations:
@@ -563,19 +834,33 @@ class GraphStore(Store):
     _DATA_VALUE = "checkpoint_data_value"
     _KEY_NUMS = 2
 
-    def __init__(self, kv_store: BaseKVStore) -> None:
+    def __init__(self, kv_store: BaseKVStore, serializer: str | Serializer = "pickle") -> None:
         """
         Initialize GraphStore with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
+            serializer (str | Serializer): Serializer name ("pickle" or "json") or
+                custom Serializer instance (default: "pickle").
         """
         self._kv_store = kv_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._serde: Serializer = _resolve_serializer(serializer)
 
     def _serialize_graph_state(self, graph_state: GraphState) -> Optional[Tuple[str, bytes]]:
         """Serialize graph state and return (dump_type, blob) tuple."""
-        return self._serde.dumps_typed(graph_state)
+        try:
+            if self._serde.__class__ is PickleSerializer:
+                return self._serde.dumps_typed(graph_state)
+            return self._serde.dumps_typed(_encode_graph_state_dict(graph_state))
+        except TypeError as e:
+            session_logger.error(
+                "Failed to serialize graph state with %s; channel_values/payload must be JSON-serializable",
+                type(self._serde).__name__,
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                error_message=str(e),
+                metadata={"operation": "serialize", "serializer": type(self._serde).__name__},
+            )
+            raise
 
     def _decode_dump_type(self, dump_type: Any) -> str:
         """Decode dump_type from bytes to string if needed."""
@@ -589,12 +874,11 @@ class GraphStore(Store):
             return None
         dump_type_str = self._decode_dump_type(dump_type)
         try:
-            # Convert blob string back to bytes if needed
-            if isinstance(blob, str):
-                blob_bytes = base64.b64decode(blob)
-            else:
-                blob_bytes = blob
-            return self._serde.loads_typed((dump_type_str, blob_bytes))
+            blob_bytes = _decode_blob_bytes(dump_type_str, blob)
+            loaded = loads_typed_with_fallback(self._serde, dump_type_str, blob_bytes)
+            if isinstance(loaded, dict):
+                return _decode_graph_state_dict(loaded)
+            return loaded
         except Exception as e:
             session_logger.error(
                 "Failed to deserialize graph state",
@@ -671,7 +955,7 @@ class GraphStore(Store):
             key_value = build_key_with_namespace(
                 session_id, WORKFLOW_NAMESPACE_GRAPH, ns, self._DATA_VALUE
             )
-            await pipeline.set(key_value, blob)
+            await pipeline.set(key_value, _encode_blob_for_store(dump_type_str, blob))
             await pipeline.execute()
             session_logger.debug(
                 "Graph state saved successfully",
@@ -730,29 +1014,44 @@ class PersistenceCheckpointer(Checkpointer):
     supporting any KV store implementation (shelve, database, etc.).
     """
 
-    def __init__(self, kv_store: BaseKVStore):
+    def __init__(self, kv_store: BaseKVStore, serializer: str | Serializer = "pickle"):
         """
         Initialize PersistenceCheckpointer with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
+            serializer (str | Serializer): Serializer name ("pickle" or "json") or
+                custom Serializer instance (default: "pickle").
         """
+        resolved_serde = _resolve_serializer(serializer)
         self._kv_store = kv_store
-        self._agent_storage = AgentStorage(kv_store)
-        self._agent_team_storage = AgentTeamStorage(kv_store)
-        self._workflow_storage = WorkflowStorage(kv_store)
-        self._graph_state = GraphStore(kv_store)
+        self._serde = resolved_serde
+        self._agent_storage = AgentStorage(kv_store, serializer=resolved_serde)
+        self._agent_team_storage = AgentTeamStorage(kv_store, serializer=resolved_serde)
+        self._workflow_storage = WorkflowStorage(kv_store, serializer=resolved_serde)
+        self._graph_state = GraphStore(kv_store, serializer=resolved_serde)
+        self._step_storage = AgentStepStorage(kv_store, serializer=resolved_serde)
 
     async def pre_agent_execute(self, session: BaseSession, inputs):
         """Prepare agent execution by recovering agent state."""
+        agent_id = safe_agent_id(session)
         session_logger.info(
             "Agent checkpoint restore initiated",
             event_type=LogEventType.CHECKPOINT_RESTORE,
             session_id=session.session_id(),
-            agent_id=session.agent_id(),
+            agent_id=agent_id,
             metadata={"operation": "pre_execute", "storage_type": "persistence"}
         )
+        if agent_id is None:
+            # No agent id: nothing is keyed for this session, but interaction
+            # inputs still belong to the caller.
+            if inputs is not None:
+                session.state().update({INTERACTIVE_INPUT: [inputs]})
+            return
         await self._agent_storage.recover(session)
+        # Step increments carry the whole state, so they must be applied after
+        # the older blob and before the interaction inputs.
+        await self._step_storage.recover(session)
         if inputs is not None:
             session.state().update({INTERACTIVE_INPUT: [inputs]})
 
@@ -769,25 +1068,81 @@ class PersistenceCheckpointer(Checkpointer):
             session.state().update_global({INTERACTIVE_INPUT: [inputs]})
 
     async def interrupt_agent_execute(self, session: BaseSession):
-        """Save agent state when interaction is required."""
+        """Record the interrupt as a step increment instead of a full blob."""
+        agent_id = safe_agent_id(session)
         session_logger.info(
             "Agent checkpoint save on interrupt",
             event_type=LogEventType.CHECKPOINT_SAVE,
             session_id=session.session_id(),
-            agent_id=session.agent_id(),
+            agent_id=agent_id,
             metadata={"reason": "interaction_required", "storage_type": "persistence"}
         )
-        await self._agent_storage.save(session)
+        if agent_id is None:
+            return
+        await self._step_storage.end(session, interrupted=True)
 
     async def post_agent_execute(self, session: BaseSession):
-        """Save agent state after execution completes."""
+        """Save completed state, or append state-only changes during active steps."""
+        agent_id = safe_agent_id(session)
         session_logger.info(
             "Agent checkpoint save on completion",
             event_type=LogEventType.CHECKPOINT_SAVE,
             session_id=session.session_id(),
-            agent_id=session.agent_id(),
+            agent_id=agent_id,
             metadata={"reason": "agent_finished", "storage_type": "persistence"}
         )
+        if agent_id is None:
+            return
+        log_base = dict(
+            session_id=session.session_id(),
+            agent_id=agent_id,
+        )
+        if self._step_storage.has_records(session):
+            status = self._step_storage.status(session)
+            if status in ("active", "resume_pending"):
+                session_logger.debug(
+                    "Persisting state while preserving the active agent step",
+                    event_type=LogEventType.CHECKPOINT_SAVE,
+                    **log_base,
+                    metadata={"reason": "step_active", "storage_type": "persistence"},
+                )
+                await self._step_storage.flush_state(session)
+                return
+            if status in ("interrupted", "idle"):
+                if status == "interrupted":
+                    # Keep the post-interrupt memory state on disk for a crash
+                    # that lands before the blob is written below.
+                    await self._step_storage.append(session, kind="interrupt")
+                saved = await self._agent_storage.save(session)
+                if saved:
+                    try:
+                        await self._step_storage.clear(session.session_id(), agent_id)
+                    except Exception as exc:
+                        # The blob is already durable, so a cleanup failure
+                        # must not turn a finished task into an error. The
+                        # leftover keys are retried by the next completion.
+                        session_logger.warning(
+                            "Agent steps could not be cleared after completion: %s",
+                            exc,
+                            event_type=LogEventType.CHECKPOINT_ERROR,
+                            **log_base,
+                            metadata={"reason": "step_cleanup_failed", "storage_type": "persistence"},
+                        )
+                    else:
+                        session_logger.info(
+                            "Agent steps cleared after completion",
+                            event_type=LogEventType.CHECKPOINT_CLEAR,
+                            **log_base,
+                            metadata={"reason": "step_cleanup", "storage_type": "persistence"},
+                        )
+                else:
+                    session_logger.warning(
+                        "Agent step records kept: completion state was not saved",
+                        event_type=LogEventType.CHECKPOINT_ERROR,
+                        **log_base,
+                        metadata={"reason": "step_cleanup_skipped", "storage_type": "persistence"},
+                    )
+                return
         await self._agent_storage.save(session)
 
     async def post_agent_team_execute(self, session: BaseSession):
@@ -912,10 +1267,12 @@ class PersistenceCheckpointer(Checkpointer):
         if self._kv_store is None:
             return False
 
-        # Check if any keys exist with the session_id prefix
+        # Check if any keys exist with the session_id prefix. The prefix is
+        # compiled into a LIKE pattern by the KV store, so filter exactly:
+        # ``_`` / ``%`` in a session id would otherwise match other sessions.
         prefix = f"{session_id}:"
         keys = await self._kv_store.get_by_prefix(prefix)
-        return len(keys) > 0
+        return any(key.startswith(prefix) for key in keys)
 
     async def release(self, session_id: str, agent_id: Optional[str] = None):
         """
@@ -943,6 +1300,7 @@ class PersistenceCheckpointer(Checkpointer):
                 metadata={"operation": "release", "storage_type": "persistence"}
             )
             await self._agent_storage.clear(agent_id, session_id)
+            await self._step_storage.clear(session_id, agent_id)
         else:
             session_logger.info(
                 "Session cleared",
@@ -950,9 +1308,15 @@ class PersistenceCheckpointer(Checkpointer):
                 session_id=session_id,
                 metadata={"operation": "release_all", "storage_type": "persistence"}
             )
-            # Delete all keys matching the session prefix
+            # Delete all keys matching the session prefix. Filtered in Python:
+            # ``delete_by_prefix`` compiles the prefix into a LIKE pattern, so a
+            # session id containing ``_`` or ``%`` would also wipe other sessions.
             prefix = f"{session_id}:"
-            await self._kv_store.delete_by_prefix(prefix)
+            keys = await self._kv_store.get_by_prefix(prefix)
+            exact = [key for key in sorted(keys) if key.startswith(prefix)]
+            if exact:
+                await self._kv_store.batch_delete(exact)
+            self._step_storage.forget_session(session_id)
             session_logger.debug(
                 "All session resources released",
                 event_type=LogEventType.CHECKPOINT_CLEAR,
@@ -963,6 +1327,41 @@ class PersistenceCheckpointer(Checkpointer):
     def graph_store(self) -> Store:
         """Return the graph store instance."""
         return self._graph_state
+
+    async def save_agent_step(
+        self,
+        session: BaseSession,
+        iteration: int,
+        query: str = "",
+        final: bool = False,
+    ) -> None:
+        await self._step_storage.append(
+            session,
+            kind="final" if final else "step",
+            iteration=iteration,
+            query=query,
+        )
+
+    def begin_agent_steps(self, session: BaseSession) -> StepResume | None:
+        return self._step_storage.begin(session)
+
+    def peek_agent_step_resume(self, session: BaseSession) -> StepResume | None:
+        return self._step_storage.peek_resume(session)
+
+    async def end_agent_steps(self, session: BaseSession, interrupted: bool) -> None:
+        await self._step_storage.end(session, interrupted=interrupted)
+
+    def settle_agent_steps(self, session: BaseSession) -> None:
+        self._step_storage.settle(session)
+
+    def forget_agent_steps(self, session_id: str) -> None:
+        """Drop idle in-memory step baselines without deleting durable KV records.
+
+        Refuses tracks that are still ``active`` / ``resume_pending`` /
+        ``interrupted`` so ``post_agent_execute`` can still observe
+        ``has_records`` and clear step keys after merging the blob.
+        """
+        self._step_storage.forget_session(session_id, force=False)
 
 
 def _enable_sqlite_wal(engine: AsyncEngine) -> None:
@@ -979,6 +1378,59 @@ def _enable_sqlite_wal(engine: AsyncEngine) -> None:
         cursor.close()
 
 
+def _enable_sqlite_full_sync(engine: AsyncEngine) -> None:
+    """Make SQLite commits durable before ``set`` returns.
+
+    SQLite's default ``synchronous=FULL`` is not something the step checkpoint
+    can rely on across builds, and WAL mode does not change the requirement:
+    a step record must be on disk (fsynced), not merely in the OS cache, before
+    the round counts as complete. Set explicitly on every new connection.
+    """
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_sqlite_full_sync(dbapi_conn, connection_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA synchronous=FULL")
+        cursor.close()
+
+
+async def _commit_durability_issue(engine: AsyncEngine) -> str | None:
+    """Describe why a server-side database may lose committed rows, if it can.
+
+    SQLite is configured by this provider (both its own engine and a
+    host-supplied one), so it is not checked here. MySQL and PostgreSQL are
+    owned by the host: their durability depends on a global setting a DBA
+    controls, so this only reports a problem and never changes server
+    configuration.
+
+    Returns:
+        A human-readable issue, or None when commits are durable or the
+        dialect needs no check.
+    """
+    dialect = getattr(getattr(engine, "dialect", None), "name", "")
+    try:
+        if dialect == "mysql":
+            async with engine.connect() as conn:
+                value = (await conn.execute(text("SELECT @@innodb_flush_log_at_trx_commit"))).scalar()
+            if str(value).strip() != "1":
+                return (
+                    f"innodb_flush_log_at_trx_commit={value}, committed step records "
+                    "may be lost on power failure"
+                )
+            return None
+        if dialect == "postgresql":
+            async with engine.connect() as conn:
+                value = (await conn.execute(text("SHOW synchronous_commit"))).scalar()
+            if str(value).strip().lower() not in ("on", "local"):
+                return (
+                    f"synchronous_commit={value}, committed step records "
+                    "may be lost on power failure"
+                )
+            return None
+    except Exception as exc:
+        return f"cannot read commit durability setting: {exc}"
+    return None
+
+
 @CheckpointerFactory.register("persistence")
 class PersistenceCheckpointerProvider(CheckpointerProvider):
     """
@@ -991,6 +1443,7 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
             "db_client": AsyncEngine,         # Optional: Pre-configured database engine
             "db_timeout": 30,                 # Optional: SQLite lock wait seconds (default: 30)
             "db_enable_wal": True,            # Optional: Enable SQLite WAL mode (default: True)
+            "serializer": "pickle" | "json",  # Optional: Serializer name or Serializer instance (default: "pickle")
         }
     """
 
@@ -1005,16 +1458,37 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
                 - 'db_client': Pre-configured AsyncEngine instance (optional)
                 - 'db_timeout': Seconds to wait when SQLite DB is locked (default: 30)
                 - 'db_enable_wal': Enable SQLite WAL mode for better concurrency (default: True)
+                - 'serializer': Serializer name ("pickle" or "json") or Serializer instance (default: "pickle")
         
         Returns:
             Checkpointer: A PersistenceCheckpointer instance.
         """
         db_type = conf.get("db_type", "sqlite")
         db_path = conf.get("db_path", "checkpointer")
+        serializer = conf.get("serializer", "pickle")
+        try:
+            resolved_serde = _resolve_serializer(serializer)
+        except ValueError as exc:
+            raise build_error(
+                StatusCode.CHECKPOINTER_CONFIG_ERROR,
+                reason=f"serializer[{serializer}] is not supported: {exc}",
+            ) from exc
 
         if db_type == "sqlite":
             db_client = conf.get("db_client")
             if db_client is not None and isinstance(db_client, AsyncEngine):
+                if getattr(getattr(db_client, "dialect", None), "name", "") == "sqlite":
+                    # A host-supplied SQLite engine must meet the same
+                    # "set() returned means fsynced" premise as our own.
+                    _enable_sqlite_full_sync(db_client)
+                issue = await _commit_durability_issue(db_client)
+                if issue:
+                    session_logger.warning(
+                        "Checkpoint database does not guarantee durable commits: %s",
+                        issue,
+                        event_type=LogEventType.CHECKPOINT_ERROR,
+                        metadata={"operation": "durability_check", "storage_type": "persistence"},
+                    )
                 kv_store = DbBasedKVStore(db_client)
             else:
                 if not db_path.endswith(".db"):
@@ -1031,6 +1505,8 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
                 # Enable WAL mode if configured (default: True)
                 if conf.get("db_enable_wal", True):
                     _enable_sqlite_wal(engine)
+                # Step records must be fsynced before the round counts as done.
+                _enable_sqlite_full_sync(engine)
                 kv_store = DbBasedKVStore(engine)
         elif db_type == "shelve":
             if db_path.endswith(".db"):
@@ -1038,4 +1514,4 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
             kv_store = ShelveStore(db_path)
         else:
             raise build_error(StatusCode.CHECKPOINTER_CONFIG_ERROR, reason=f"db type[{db_type}] is not supported")
-        return PersistenceCheckpointer(kv_store)
+        return PersistenceCheckpointer(kv_store, serializer=resolved_serde)

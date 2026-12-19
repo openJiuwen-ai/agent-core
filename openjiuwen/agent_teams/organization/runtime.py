@@ -780,7 +780,9 @@ class OrganizationRuntimeManager:
             for team_id in member_team_ids:
                 key = (session_id, team_id)
                 worker = self._leader_turn_workers.pop(key, None)
-                if worker is not None and not worker.done():
+                # Dissolving from the owner leader's own turn tool must not
+                # cancel the turn that is executing the dissolve.
+                if worker is not None and not worker.done() and worker is not asyncio.current_task():
                     worker.cancel()
                 self._leader_turn_queues.pop(key, None)
                 self._scheduled_leader_messages = {

@@ -99,6 +99,22 @@ class ControllerConfig(BaseModel):
         description="Whether to enable task persistence. When enabled, task states are stored for recovery. "
                     "Defaults to False."
     )
+    task_history_limit: int = Field(
+        default=100,
+        ge=0,
+        description=(
+            "Max number of terminal tasks (COMPLETED/FAILED/CANCELED) retained in memory. "
+            "Older terminal tasks are pruned after status updates. 0 means drop all terminal tasks."
+        ),
+    )
+    task_description_max_chars: int = Field(
+        default=512,
+        ge=0,
+        description=(
+            "When a deep_agent_task enters a terminal status, truncate description to this length. "
+            "0 means clear description."
+        ),
+    )
 
     # ==================== Event queue configuration ====================
     event_queue_size: Optional[int] = Field(

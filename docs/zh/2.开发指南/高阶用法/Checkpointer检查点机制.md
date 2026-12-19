@@ -81,7 +81,8 @@ config = CheckpointerConfig(
         "db_type": "sqlite",
         "db_path": "checkpointer.db",
         "db_timeout": 30,        # SQLite 锁等待超时时间（秒），默认 30
-        "db_enable_wal": True    # 启用 WAL 模式以提高写入性能，默认 True
+        "db_enable_wal": True,   # 启用 WAL 模式以提高写入性能，默认 True
+        "serializer": "pickle"   # 序列化方式："pickle"（默认）或 "json"（明文 JSON 落库）
     }
 )
 checkpointer = await CheckpointerFactory.create(config)
@@ -93,6 +94,7 @@ checkpointer = await CheckpointerFactory.create(config)
 - `db_path`: 数据库文件路径，默认为 `"checkpointer"`
 - `db_timeout`: SQLite 数据库锁等待超时时间（秒），默认 `30`
 - `db_enable_wal`: 是否启用 SQLite WAL（Write-Ahead Logging）模式，默认 `True`。WAL 模式可提高写入性能
+- `serializer`: 序列化方式，可选 `"pickle"`（默认）、`"json"` 或自定义 `Serializer` 实例。选择 `"json"` 时检查点以可读 UTF-8 明文 JSON 落库，且读取侧按 `dump_type` 兼容既有 `"pickle"` 历史数据；注意 `"json"` 模式要求业务状态与图 `channel_values`/`Message.payload` 均为 JSON 可序列化值（`PendingNode.exception` 恢复为保留原异常类名与消息的 `RuntimeError`），若回滚到引入 JSON 序列化之前的旧版本代码，旧版本无法解析 JSON 格式的 step 记录
 
 # 使用 Shelve 存储
 

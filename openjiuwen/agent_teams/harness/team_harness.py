@@ -34,6 +34,7 @@ from typing import (
     Optional,
 )
 
+from openjiuwen.agent_teams._member_io import finish_member_io
 from openjiuwen.agent_teams.harness.native_harness import NativeHarness
 from openjiuwen.agent_teams.harness.state import HarnessState
 from openjiuwen.agent_teams.kv_cache import kv_cache_harness_session_lifecycle_hook
@@ -50,6 +51,7 @@ from openjiuwen.core.single_agent.interrupt.state import (
     match_answers,
     pending_interrupts,
 )
+from openjiuwen.harness.schema.deep_agent_spec import supports_member_preparation
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.schema.build_context import BuildContext
@@ -141,6 +143,7 @@ class TeamHarness:
         role: "TeamRole",
         member_name: Optional[str],
         initial_plan_mode: bool = False,
+        resolved_parts: Any = None,
         build_context: "BuildContext | None" = None,
         task_event_tracker: "TaskOutcomeTracker | TaskRevisionTracker | None" = None,
         goal: "GoalStopConfig | None" = None,
@@ -158,7 +161,10 @@ class TeamHarness:
 
         Set ``track_completed_turn_fork`` for members that can serve as a fork source.
         """
-        native = NativeHarness(agent_spec, build_context, is_team_agent=True)
+        native = (
+            NativeHarness(agent_spec, build_context) if resolved_parts is None
+            else NativeHarness(agent_spec, build_context, resolved_parts=resolved_parts)
+        )
         return cls(
             agent_spec,
             build_context,
@@ -184,6 +190,27 @@ class TeamHarness:
     # Lifecycle (HarnessProtocol-aligned, one cycle per coordination.start)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    async def prepare_visibility_rails(spec: DeepAgentSpec, context: BuildContext) -> dict[int, Any]:
+        """Seed member visibility before host discovery, preserving the declared mount order."""
+        from openjiuwen.agent_teams.rails.elements import TEAM_SKILL_USE
+
+        prepared = {}
+        for index, rail in enumerate(spec.rails or ()):
+            if rail.type == TEAM_SKILL_USE:
+                prepared[index] = await finish_member_io(asyncio.to_thread(
+                    rail.build, language=context.language, workspace=context.workspace, context=context,
+                ))
+        return prepared
+
+    async def _rebuild_native(self) -> NativeHarness:
+        if not supports_member_preparation(self._build_context):
+            return NativeHarness(self._agent_spec, self._build_context)
+        parts = await self._agent_spec.resolve_parts_async(
+            self._build_context, prepare_rails=self.prepare_visibility_rails,
+        )
+        return NativeHarness(self._agent_spec, self._build_context, resolved_parts=parts)
+
     async def start(self, *, team_session: Optional[Any] = None) -> None:
         """Bind a child session and start the supervisor for one run cycle.
 
@@ -195,7 +222,7 @@ class TeamHarness:
         if self._native is None or self._native.state is HarnessState.TERMINATED:
             if self._native is not None:
                 await self._native.close_team_memory()
-            self._native = NativeHarness(self._agent_spec, self._build_context, is_team_agent=True)
+            self._native = await self._rebuild_native()
             self._remount_dynamic_tools()
         if self._goal is not None:
             self._native.enable_goal(self._goal, ready=self._goal_ready)
@@ -302,7 +329,7 @@ class TeamHarness:
         if self._native is None or self._native.state is HarnessState.TERMINATED:
             if self._native is not None:
                 await self._native.close_team_memory()
-            self._native = NativeHarness(self._agent_spec, self._build_context, is_team_agent=True)
+            self._native = await self._rebuild_native()
             self._remount_dynamic_tools()
             # Unlike ``start`` (:meth:`start` re-pushes ``_bg_controller`` onto
             # the rebuilt native), run_once callers (workers, scheduler,
@@ -461,6 +488,15 @@ class TeamHarness:
             )
         return self._native.outputs()
 
+    def active_input_snapshot(self) -> tuple[object, str] | None:
+        """Return the active native round identity and a bounded text excerpt."""
+        active = self._native.active_round if self._native is not None else None
+        if active is None:
+            return None
+        query = active.original_query
+        text = query if isinstance(query, str) else ""
+        return active, text[-1500:]
+
     async def send(
         self,
         content: Any,
@@ -481,6 +517,13 @@ class TeamHarness:
             immediate=immediate,
             run_context=run_context,
         )
+
+    def leader_stop(self) -> dict | None:
+        return self._native.leader_stop() if self._native is not None else None
+
+    def set_leader_stop(self, marker: dict | None) -> None:
+        if self._native is not None:
+            self._native.set_leader_stop(marker)
 
     async def resume_interrupt(
         self, content: Any, *, run_context: RunContext | None = None,

@@ -274,7 +274,7 @@ class SessionMemoryUpdateAgent:
         self._ensure_agent(notes_path)
         if self._agent is None:
             raise RuntimeError("Session memory update agent is not initialized")
-        self._prime_notes_file_as_read(notes_path, current_notes)
+        self._prime_notes_file_as_read(notes_path)
         query = build_session_memory_prompt(str(notes_path), current_notes)
         self._agent.configure_request(tools=tools, allowed_notes_path=notes_path)
         from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
@@ -435,7 +435,7 @@ class SessionMemoryUpdateAgent:
         return tools
 
     @staticmethod
-    def _prime_notes_file_as_read(notes_path: Path, current_notes: str) -> None:
+    def _prime_notes_file_as_read(notes_path: Path) -> None:
         from openjiuwen.harness.tools.filesystem import _FILE_READ_REGISTRY, _FileReadState
 
         try:
@@ -447,7 +447,6 @@ class SessionMemoryUpdateAgent:
             mtime_ns=stat.st_mtime_ns,
             size_bytes=stat.st_size,
             is_partial=False,
-            content=current_notes,
         )
 
     @staticmethod

@@ -12,6 +12,7 @@ from typing import Any
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
+from openjiuwen.extensions.observability.semconv import DEFAULT_EXECUTION_SUBJECT_ID
 from openjiuwen.harness.execution_subject import ExecutionSubject, execution_subject_scope
 from openjiuwen.harness.subagent_lifecycle import (
     cleanup_subagent_task_resources,
@@ -55,7 +56,7 @@ class SubagentInstance:
         display_name: str,
         role: str,
         parent_session_id: str,
-        parent_subject_id: str = "main",
+        parent_subject_id: str = DEFAULT_EXECUTION_SUBJECT_ID,
         agent: Any,
         session_factory: Callable[[], Any],
         running_semaphore: asyncio.Semaphore,

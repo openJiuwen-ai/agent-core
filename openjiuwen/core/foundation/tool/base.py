@@ -7,7 +7,7 @@ from abc import ABCMeta, abstractmethod
 from functools import wraps
 from typing import Any, AsyncIterator, Dict, Type
 from typing import TypeVar
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 from pydantic import PrivateAttr
 
 from openjiuwen.core.common import BaseCard
@@ -16,6 +16,7 @@ from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.foundation.tool.execution import ToolExecution
 from openjiuwen.core.foundation.tool.exposure import ToolExposure
 from openjiuwen.core.foundation.tool.schema import ToolInfo, ToolOutput
+from openjiuwen.core.foundation.tool.timeout import DEFAULT_TOOL_CALL_TIMEOUT
 
 Input = TypeVar('Input', contravariant=True)
 Output = TypeVar('Output', contravariant=True)
@@ -56,6 +57,34 @@ def render_payload_text(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=_json_default)
 
 
+def _is_image_item(item: Any) -> bool:
+    """Whether a multimodal item is an image with a ``data:image/`` URL."""
+    if not isinstance(item, dict) or item.get("type") != "image":
+        return False
+    data_url = item.get("data_url")
+    return isinstance(data_url, str) and data_url.startswith("data:image/")
+
+
+def tool_result_image_items(tool_result: Any) -> list[dict[str, Any]]:
+    """Return the image items of a tool result that the model is shown.
+
+    Images sit in ``data["multimodal"]`` of a ``ToolOutput`` or ``McpToolResult``,
+    or in the ``multimodal`` list of a plain dict result (rails such as
+    ``BrowserRuntimeRail`` unwrap results to dicts). Only items with
+    ``type == "image"`` and a ``data:image/`` URL count.
+
+    Args:
+        tool_result: The tool result.
+
+    Returns:
+        The valid image items, in order; empty when there are none.
+    """
+    data = tool_result if isinstance(tool_result, dict) else getattr(tool_result, "data", None)
+    if not isinstance(data, dict) or not isinstance(data.get("multimodal"), list):
+        return []
+    return [item for item in data["multimodal"] if _is_image_item(item)]
+
+
 def render_tool_output(output: ToolOutput) -> str:
     """Render a ``ToolOutput`` with the default model-facing rules.
 
@@ -72,8 +101,12 @@ def render_tool_output(output: ToolOutput) -> str:
         The model-facing text, never empty.
     """
     if output.success:
-        return render_payload_text(output.data) or EMPTY_SUCCESS_TEXT
-    return output.error or render_payload_text(output.data) or EMPTY_FAILURE_TEXT
+        text = render_payload_text(output.data)
+        return text if text.strip() else EMPTY_SUCCESS_TEXT
+    if output.error and output.error.strip():
+        return output.error
+    text = render_payload_text(output.data)
+    return f"{EMPTY_FAILURE_TEXT}\n{text}" if text.strip() else EMPTY_FAILURE_TEXT
 
 
 class ToolCard(BaseCard):
@@ -98,6 +131,14 @@ class ToolCard(BaseCard):
     )
     input_params: Dict[str, Any] | Type[BaseModel] = Field(default_factory=dict)
     properties: Dict[str, Any] = Field(default_factory=dict)
+    call_timeout: float | None = Field(
+        default=DEFAULT_TOOL_CALL_TIMEOUT,
+        gt=0,
+        allow_inf_nan=False,
+        validate_default=True,
+        description="Tool call timeout in seconds. None disables the per-tool limit; "
+                    "the framework hard-limit fallback still applies.",
+    )
     parallel_safe: bool = Field(
         default=True,
         description=(
@@ -119,8 +160,8 @@ class ToolCard(BaseCard):
         default=False,
         description=(
             "Whether repeated invocations with the same inputs have no additional "
-            "side effects. Non-idempotent tools (write, shell, spawn) are exempt "
-            "from outer call-level timeouts and are never retried by resilience rails. "
+            "side effects. Non-idempotent tools (write, shell, spawn) are never "
+            "retried by resilience rails. Timeouts apply independently. "
             "Defaults to False for secure-by-default: new tools must explicitly opt-in "
             "to idempotency."
         ),
@@ -132,6 +173,15 @@ class ToolCard(BaseCard):
     def get_exposure_declared(self) -> bool | None:
         """Return whether registration already resolved this card's exposure."""
         return self._exposure_declared
+
+    @model_serializer(mode="wrap")
+    def serialize_declared_timeout(self, handler):
+        data = handler(self)
+        # Keep legacy fallback and input-aware defaults intact after a card
+        # round-trip. Only an explicitly declared limit overrides either one.
+        if "call_timeout" not in self.model_fields_set:
+            data.pop("call_timeout", None)
+        return data
 
     def set_exposure_declared(self, value: bool | None) -> None:
         """Record that the registration policy has inspected this card."""
@@ -286,7 +336,9 @@ class Tool(metaclass=_ToolMeta):
         The default renders a ``ToolOutput`` through ``render_tool_output``:
         ``data["content"]`` on success and ``error`` on failure. Results that
         are not a ``ToolOutput`` (plain functions, REST APIs) render as
-        ``str(output)``.
+        ``str(output)``, except a plain dict carrying a ``multimodal`` list:
+        its images reach the model in a separate message, so it renders like a
+        ``ToolOutput`` payload without them.
 
         Args:
             output: The value returned by ``invoke``.
@@ -294,6 +346,9 @@ class Tool(metaclass=_ToolMeta):
         Returns:
             The model-facing text of the tool result.
         """
+        if isinstance(output, dict) and isinstance(output.get("multimodal"), list):
+            text_only = {key: value for key, value in output.items() if key != "multimodal"}
+            return render_payload_text(text_only) or EMPTY_SUCCESS_TEXT
         if not isinstance(output, ToolOutput):
             return str(output)
         return render_tool_output(output)

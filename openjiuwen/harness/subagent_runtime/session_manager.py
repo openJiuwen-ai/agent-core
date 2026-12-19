@@ -12,6 +12,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.kv_cache.kv_cache_metadata import KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.session.checkpointer import CheckpointerFactory
+from openjiuwen.extensions.observability.semconv import DEFAULT_EXECUTION_SUBJECT_ID
 from openjiuwen.harness.execution_subject import current_execution_subject
 from openjiuwen.harness.kv_cache import kv_cache_subagent_lifecycle
 from openjiuwen.harness.kv_cache.kv_cache_subagent_lifecycle import affinity_enabled
@@ -121,7 +122,7 @@ class SubagentSessionManager:
 
         card = subagent.card
         parent_subject = current_execution_subject()
-        parent_subject_id = parent_subject.subject_id if parent_subject is not None else "main"
+        parent_subject_id = parent_subject.subject_id if parent_subject is not None else DEFAULT_EXECUTION_SUBJECT_ID
 
         def session_factory() -> Any:
             return create_agent_session(
@@ -183,6 +184,8 @@ class SubagentSessionManager:
                 if message is not None:
                     await self._transcript_handler(message)
 
+        from openjiuwen.core.foundation.tool.timeout import resolve_subagent_timeout
+
         instance = SubagentInstance(
             subagent_id=subagent_id,
             subagent_type=subagent_type,
@@ -193,7 +196,9 @@ class SubagentSessionManager:
             agent=subagent,
             session_factory=session_factory,
             running_semaphore=self._running_semaphore,
-            turn_timeout_s=self._config.turn_timeout_s,
+            turn_timeout_s=resolve_subagent_timeout(
+                self._parent_agent, subagent_type, "turn_timeout_s", self._config.turn_timeout_s,
+            ),
             include_parent_session_id=affinity_enabled(self._parent_agent),
             on_turn_start=on_turn_start,
             on_turn_finished=on_turn_finished,

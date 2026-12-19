@@ -30,7 +30,7 @@ from openjiuwen.core.sys_operation import SysOperation, OperationMode
 from openjiuwen.core.sys_operation.cwd import get_agent_history_root, get_cwd
 from openjiuwen.harness.prompts.tools import ToolCardBuildOptions, build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
-from openjiuwen.harness.tools.rg_binary import resolve_rg_binary
+from openjiuwen.harness.tools.rg_binary import resolve_rg_binary, resolve_rg_binary_candidates
 
 
 _FILE_EDIT_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
@@ -86,11 +86,11 @@ def _is_decode_error(message: str) -> bool:
     return any(marker in lowered for marker in _DECODE_ERROR_MARKERS)
 
 
-def _read_docx_text(file_path: str) -> str:
-    """Extract paragraphs and tables from a .docx file as Markdown-like text."""
+def _read_docx_text(source: str | bytes) -> str:
+    """Extract paragraphs and tables from a .docx path or raw bytes."""
     from docx import Document
 
-    document = Document(file_path)
+    document = Document(io.BytesIO(source) if isinstance(source, bytes) else source)
     parts: List[str] = []
 
     for paragraph in document.paragraphs:
@@ -124,12 +124,16 @@ def _read_docx_text(file_path: str) -> str:
     return "\n\n".join(parts)
 
 
-def _read_xlsx_text(file_path: str) -> str:
-    """Extract worksheet names, cells and rows from an .xlsx file as text."""
+def _read_xlsx_text(source: str | bytes) -> str:
+    """Extract worksheet names, cells and rows from an .xlsx path or raw bytes."""
     from openpyxl import load_workbook
 
     parts: List[str] = []
-    workbook = load_workbook(file_path, read_only=True, data_only=True)
+    workbook = load_workbook(
+        io.BytesIO(source) if isinstance(source, bytes) else source,
+        read_only=True,
+        data_only=True,
+    )
     try:
         for worksheet in workbook.worksheets:
             table_lines: List[str] = [f"## {worksheet.title}"]
@@ -156,6 +160,8 @@ class _FileReadState:
     mtime_ns: int
     size_bytes: int
     is_partial: bool  # True if only a subset of lines was read (offset > 0 or explicit limit)
+    # Retained so existing constructors keep working. No path stores file text here;
+    # stale checks use mtime and size only.
     content: Optional[str] = None
     # Cumulative coverage tracking for WriteFileTool's full-file overwrite guard.
     # total_lines: total line count of the file, counted once on first read and cached
@@ -605,6 +611,10 @@ class ReadFileTool(Tool):
     MAX_SIZE_BYTES: int = 256 * 1024   # 256 KB
     MAX_OFFICE_DOC_SIZE_BYTES: int = 10 * 1024 * 1024   # 10 MB
     MAX_TOKENS: int = 25_000
+    MAX_IMAGE_SIZE_BYTES: int = 50 * 1024 * 1024
+    MAX_IMAGE_PIXELS: int = 64_000_000
+    MAX_IMAGE_DIMENSION: int = 65_535
+    IMAGE_MAX_EDGE: int = 1536
     PDF_MAX_PAGES_PER_READ: int = 20
     PDF_AT_MENTION_INLINE_THRESHOLD: int = 100
     _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
@@ -760,12 +770,12 @@ class ReadFileTool(Tool):
         )
 
     @staticmethod
-    def _cat_n(text: str) -> str:
+    def _cat_n(text: str, start_line: int = 1) -> str:
         """Format text with cat-style 1-indexed line numbers."""
         if text == "":
             return ""
         lines = text.splitlines()
-        return "\n".join(f"{idx:>6}\t{line}" for idx, line in enumerate(lines, 1))
+        return "\n".join(f"{idx:>6}\t{line}" for idx, line in enumerate(lines, start_line))
 
     def _estimate_tokens(self, text: str) -> int:
         """Rough token estimate: ~4 UTF-8 characters per token."""
@@ -790,7 +800,7 @@ class ReadFileTool(Tool):
         )
 
     async def _read_raw_text_for_edit_state(self, file_path: str) -> Optional[_RawTextState]:
-        """Read raw text content for EditFileTool stale-write checks."""
+        """Read raw text once to count lines. The text is not kept in the registry."""
         try:
             res = await self.operation.fs().read_file(file_path)
             if res.code != StatusCode.SUCCESS.code:
@@ -835,10 +845,9 @@ class ReadFileTool(Tool):
             existing = None
 
         # total_lines: cached on first read (or after a stale reset). Counting
-        # reads the whole file once (content stays out of the agent context);
-        # the cost is paid only once per file per modification.
+        # reads the whole file once; the text is dropped and is not stored.
+        # The cost is paid only once per file per modification.
         total_lines = existing.total_lines if (existing and existing.total_lines) else 0
-        raw_state = None
         if not total_lines:
             raw_state = await self._read_raw_text_for_edit_state(file_path)
             total_lines = raw_state.line_count if raw_state else 0
@@ -853,21 +862,10 @@ class ReadFileTool(Tool):
         if record.line_count > 0:
             read_ranges = _merge_range(read_ranges, (start_line, end_line))
 
-        is_logically_complete = (
-            total_lines > 0 and _ranges_cover(read_ranges, 1, total_lines)
-        )
-
-        # Full-file content snapshot for stale re-check: only keep it once the
-        # whole file has been covered (segmented reads leave content=None, so
-        # stale re-check falls back to mtime/size only — same as today).
-        if is_logically_complete and raw_state is None:
-            raw_state = await self._read_raw_text_for_edit_state(file_path)
-
         _FILE_READ_REGISTRY[file_path] = _FileReadState(
             mtime_ns=record.mtime_ns,
             size_bytes=record.size_bytes,
             is_partial=record.is_partial,
-            content=raw_state.content if raw_state else None,
             total_lines=total_lines,
             read_ranges=read_ranges,
         )
@@ -879,8 +877,8 @@ class ReadFileTool(Tool):
     async def _read_text(self, file_path: str, offset: int, limit: int, apply_size_cap: bool = True) -> str:
         """Read `limit` lines starting after skipping `offset` lines (0-based skip).
 
-        apply_size_cap: apply MAX_SIZE_BYTES check only when reading without an explicit
-        user-supplied limit (mirrors TS: maxSizeBytes is passed only when limit is None).
+        apply_size_cap: Retained for caller compatibility. The selected content
+        always has a byte bound, including explicitly requested windows.
         """
         start = max(0, offset) + 1    # convert 0-based skip to 1-indexed start line
         end = start + max(0, limit) - 1
@@ -902,23 +900,22 @@ class ReadFileTool(Tool):
         if isinstance(content, bytes):
             content = content.decode("utf-8", errors="replace")
 
-        if apply_size_cap:
-            byte_len = len(content.encode("utf-8", errors="replace"))
-            if byte_len > self.MAX_SIZE_BYTES:
-                raise RuntimeError(
-                    f"Error: File content ({byte_len // 1024} KB) exceeds maximum allowed size "
-                    f"({self.MAX_SIZE_BYTES // 1024} KB). "
-                    "Use grep for specific content or read a smaller offset/limit range."
-                )
+        byte_len = len(content.encode("utf-8", errors="replace"))
+        if byte_len > self.MAX_SIZE_BYTES:
+            raise RuntimeError(
+                f"Error: File content ({byte_len // 1024} KB) exceeds maximum allowed size "
+                f"({self.MAX_SIZE_BYTES // 1024} KB). "
+                "Search for specific content or read a smaller offset/limit range."
+            )
 
         tokens = self._estimate_tokens(content)
         if tokens > self.MAX_TOKENS:
             raise MaxFileReadTokenExceededError(tokens, self.MAX_TOKENS)
 
-        rendered = self._cat_n(content)
+        rendered = self._cat_n(content, start_line=start)
 
         # Empty file or offset beyond end-of-file: return an explicit warning string.
-        if not content.strip():
+        if not content:
             if offset == 0:
                 return "Warning: the file exists but the contents are empty."
             else:
@@ -989,14 +986,23 @@ class ReadFileTool(Tool):
 
     async def _read_office_doc(self, file_path: str, offset: int, limit: int) -> str:
         """Parse a .docx/.xlsx document and return its selected lines as text."""
-        try:
-            byte_len = os.stat(file_path).st_size
-        except OSError:
-            byte_len = 0
-        if byte_len > self.MAX_OFFICE_DOC_SIZE_BYTES:
+        # Read through the fs operation so the same sandbox check as text/PDF/image
+        # applies. Ask for at most MAX_OFFICE_DOC_SIZE_BYTES + 1 bytes; the local
+        # backend can then reject an oversized document without reading it in full.
+        res = await self.operation.fs().read_file(
+            file_path,
+            mode="bytes",
+            chunk_size=self.MAX_OFFICE_DOC_SIZE_BYTES + 1,
+        )
+        if res.code != StatusCode.SUCCESS.code:
+            raise RuntimeError(res.message)
+        raw_content = res.data.content if res.data else b""
+        if not isinstance(raw_content, bytes):
+            raise RuntimeError("Office document content is not bytes")
+        if len(raw_content) > self.MAX_OFFICE_DOC_SIZE_BYTES:
             raise RuntimeError(
                 f"Office document '{os.path.basename(file_path)}' "
-                f"({byte_len // 1024 // 1024} MB) exceeds the maximum allowed size "
+                "exceeds the maximum allowed size "
                 f"({self.MAX_OFFICE_DOC_SIZE_BYTES // 1024 // 1024} MB). "
                 "Office documents are parsed in their entirety and cannot be read in portions. "
                 "Consider splitting the document or converting to a smaller format."
@@ -1005,9 +1011,9 @@ class ReadFileTool(Tool):
         ext = os.path.splitext(file_path.lower())[1]
         try:
             if ext == ".docx":
-                content = await asyncio.to_thread(_read_docx_text, file_path)
+                content = await asyncio.to_thread(_read_docx_text, raw_content)
             elif ext == ".xlsx":
-                content = await asyncio.to_thread(_read_xlsx_text, file_path)
+                content = await asyncio.to_thread(_read_xlsx_text, raw_content)
             else:
                 raise RuntimeError(f"Unsupported Office document format: {ext}")
         except ImportError as exc:
@@ -1041,7 +1047,7 @@ class ReadFileTool(Tool):
         if tokens > self.MAX_TOKENS:
             raise MaxFileReadTokenExceededError(tokens, self.MAX_TOKENS)
 
-        return self._cat_n(selected)
+        return self._cat_n(selected, start_line=start + 1)
 
     async def _read_pdf(self, file_path: str, pages: Optional[str]) -> str:
         res = await self.operation.fs().read_file(file_path, mode="bytes")
@@ -1122,9 +1128,23 @@ class ReadFileTool(Tool):
             logger.debug("Failed to compress image bytes: %s", exc)
             return None
 
+    @staticmethod
+    def _encode_image(img: Any, image_type: str, **options: Any) -> bytes:
+        """Report encoding failures separately from corrupt source images."""
+        try:
+            out = io.BytesIO()
+            img.save(out, format=image_type.upper(), **options)
+            return out.getvalue()
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"Cannot encode image as {image_type.upper()}; image bytes were not attached"
+            ) from exc
+
     async def _read_image(self, file_path: str, model_name: str) -> Dict[str, Any]:
 
-        res = await self.operation.fs().read_file(file_path, mode="bytes")
+        res = await self.operation.fs().read_file(
+            file_path, mode="bytes", chunk_size=self.MAX_IMAGE_SIZE_BYTES + 1
+        )
         if res.code != StatusCode.SUCCESS.code:
             raise RuntimeError(res.message)
         raw = res.data.content or b""
@@ -1132,6 +1152,8 @@ class ReadFileTool(Tool):
             raise RuntimeError("Image content is not bytes")
         if not raw:
             raise RuntimeError(f"Image file is empty: {file_path}")
+        if len(raw) > self.MAX_IMAGE_SIZE_BYTES:
+            raise RuntimeError(f"Image exceeds the {self.MAX_IMAGE_SIZE_BYTES}-byte input limit")
 
         _, ext = os.path.splitext(file_path.lower())
         image_type = ext.lstrip(".") or "png"
@@ -1139,42 +1161,62 @@ class ReadFileTool(Tool):
         resized = raw
 
         try:
-            from PIL import Image
+            from PIL import Image, ImageOps
         except ImportError as exc:
-            logger.debug("Pillow is unavailable for image metadata extraction (%s): %s", file_path, exc)
+            raise RuntimeError("Reading images requires Pillow; image bytes were not attached") from exc
         else:
             try:
                 # Decode once; every compression tier below works off this same
                 # image object (via .copy()/.convert(), which never mutate it).
                 with Image.open(io.BytesIO(raw)) as img:
+                    if (
+                        img.width * img.height > self.MAX_IMAGE_PIXELS
+                        or max(img.size) > self.MAX_IMAGE_DIMENSION
+                    ):
+                        raise RuntimeError("Image exceeds the configured input pixel or dimension limit")
+                    img.load()
                     detected_format = (img.format or "PNG").lower()
-                    image_type = detected_format  # prefer format detected from buffer
                     dimensions = f"{img.width}x{img.height}"
-
-                    # Tier 1: standard resize, same format as the source (thumbnail to 1536×1536).
-                    tier1 = img.copy()
-                    tier1.thumbnail((1536, 1536))
-                    out = io.BytesIO()
-                    tier1.save(out, format=detected_format.upper())
-                    candidate = out.getvalue()
-                    if candidate and len(candidate) < len(raw):
-                        resized = candidate
+                    oriented = ImageOps.exif_transpose(img)
+                    has_alpha = "A" in oriented.getbands() or "transparency" in oriented.info
+                    image_type = detected_format if detected_format in {"png", "jpeg", "webp"} else "png"
+                    # Always transmit the normalized first frame. A smaller source
+                    # encoding must never bypass orientation or dimension limits.
+                    tier1 = oriented.copy()
+                    png_modes = {"1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16B"}
+                    if image_type == "png" and tier1.mode not in png_modes:
+                        tier1 = tier1.convert("RGBA" if has_alpha else "RGB")
+                    tier1.thumbnail((self.IMAGE_MAX_EDGE, self.IMAGE_MAX_EDGE))
+                    resized = self._encode_image(tier1, image_type)
 
                     # Tier 2/3: only pay for further compression if tier 1 still busts the budget.
                     # Token budget check uses a byte-length estimate, not a real base64 encode.
                     if self._estimate_base64_tokens(len(resized)) > self.MAX_TOKENS:
-                        compressed = self._compress_image(img, size=(800, 800), quality=40)
+                        if has_alpha:
+                            # JPEG would destroy transparent screenshot content.
+                            tier = oriented.convert("RGBA")
+                            tier.thumbnail((800, 800))
+                            compressed = self._encode_image(tier, "webp", quality=40)
+                        else:
+                            compressed = self._compress_image(oriented, size=(800, 800), quality=40)
                         if compressed and self._estimate_base64_tokens(len(compressed)) <= self.MAX_TOKENS:
                             resized = compressed
-                            image_type = "jpeg"
+                            image_type = "webp" if has_alpha else "jpeg"
                         else:
                             # Final fallback: 400×400 JPEG q=20 (mirrors TS Sharp fallback).
-                            fallback = self._compress_image(img, size=(400, 400), quality=20)
+                            if has_alpha:
+                                tier.thumbnail((400, 400))
+                                fallback = self._encode_image(tier, "webp", quality=20)
+                            else:
+                                fallback = self._compress_image(oriented, size=(400, 400), quality=20)
                             if fallback:
                                 resized = fallback
-                                image_type = "jpeg"
-            except (OSError, ValueError) as exc:
-                logger.debug("Failed to parse image metadata (%s): %s", file_path, exc)
+                                image_type = "webp" if has_alpha else "jpeg"
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise RuntimeError(f"Cannot decode image '{file_path}'; image bytes were not attached") from exc
+
+        if not resized or self._estimate_base64_tokens(len(resized)) > self.MAX_TOKENS:
+            raise RuntimeError("Image cannot fit the configured output budget after downscaling")
 
         mime_type = f"image/{image_type}"
         parts = [
@@ -1217,6 +1259,16 @@ class ReadFileTool(Tool):
     # ------------------------------------------------------------------
     # invoke / stream
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_line_count(value: Any) -> int | None:
+        """Accept integer strings without truncating floats or treating bool as int."""
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            return None
+        try:
+            return int(value)
+        except ValueError:
+            return None
 
     async def invoke(self, inputs: Dict[str, Any], **kwargs) -> ToolOutput:
         file_path = inputs.get("file_path")
@@ -1268,14 +1320,17 @@ class ReadFileTool(Tool):
                           "Please use a smaller or fully-bounded range (e.g. '1-20').",
                 )
 
-        offset: int = int(inputs.get("offset", 0))
+        offset = self._parse_line_count(inputs.get("offset", 0))
         raw_limit = inputs.get("limit")
         user_supplied_limit: bool = raw_limit is not None
-        limit: int = (
-            min(int(raw_limit), self.MAX_LINES_TO_READ)
-            if user_supplied_limit
-            else self.MAX_LINES_TO_READ
-        )
+        if offset is None or offset < 0:
+            return ToolOutput(success=False, error="offset must be a non-negative integer (lines to skip)")
+        limit = self.MAX_LINES_TO_READ
+        if user_supplied_limit:
+            limit = self._parse_line_count(raw_limit)
+            if limit is None or limit < 1:
+                return ToolOutput(success=False, error="limit must be a positive integer")
+            limit = min(limit, self.MAX_LINES_TO_READ)
         model_name: str = self._resolve_model_name(kwargs)
 
         mtime_ns: int = 0
@@ -1311,11 +1366,7 @@ class ReadFileTool(Tool):
             elif self._is_image(file_path):
                 rendered = await self._read_image(file_path, model_name)
             else:
-                # MAX_SIZE_BYTES cap only applies when no explicit limit was given
-                # (mirrors TS: maxSizeBytes passed only when limit is undefined).
-                rendered = await self._read_text(
-                    file_path, offset, limit, apply_size_cap=not user_supplied_limit
-                )
+                rendered = await self._read_text(file_path, offset, limit)
         except MaxFileReadTokenExceededError as exc:
             return ToolOutput(success=False, error=str(exc))
         except Exception as exc:
@@ -1329,6 +1380,9 @@ class ReadFileTool(Tool):
             result_data = {"content": content}
 
         line_count = len(content.splitlines()) if content else 0
+        text_window = self._is_plain_text_candidate(file_path)
+        if text_window and content.startswith(("Warning:", "Error:")):
+            line_count = 0
 
         # Populate read registry for EditFileTool pre-read validation and
         # WriteFileTool cumulative coverage tracking.
@@ -1343,6 +1397,10 @@ class ReadFileTool(Tool):
             ),
         )
 
+        if text_window and line_count:
+            end_line = offset + line_count
+            result_data.update(start_line=offset + 1, end_line=end_line, next_offset=end_line)
+
         return ToolOutput(
             success=True,
             data={
@@ -1351,6 +1409,19 @@ class ReadFileTool(Tool):
                 "file_path": file_path,
                 "line_count": line_count,
             },
+        )
+
+    def render_for_llm(self, output: ToolOutput) -> str:
+        """Keep pagination guidance in model text, leaving structured evidence intact."""
+        rendered = super().render_for_llm(output)
+        if not output.success or not isinstance(output.data, dict):
+            return rendered
+        next_offset = output.data.get("next_offset")
+        if next_offset is None:
+            return rendered
+        return (
+            f"{rendered}\n\n(Showing lines {output.data['start_line']}-{output.data['end_line']}. "
+            f"To continue if needed, use offset={next_offset}.)"
         )
 
     async def stream(self, inputs: Dict[str, Any], **kwargs) -> AsyncIterator[Any]:
@@ -1570,29 +1641,26 @@ class WriteFileTool(Tool):
                             )
                         return ToolOutput(success=False, error=msg)
 
-                    old_content, encoding, observed_bytes = await self._read_existing_text(path)
-                    old_content_lf = old_content.replace("\r\n", "\n")
-
                     if read_state.mtime_ns != stat.st_mtime_ns or read_state.size_bytes != stat.st_size:
-                        content_unchanged = read_state.content is not None and old_content_lf == read_state.content
-                        if not content_unchanged:
-                            _FILE_READ_REGISTRY.pop(path, None)
-                            if self.enable_conditional_writes:
-                                return ToolOutput(
-                                    success=False,
-                                    data={"status": "version_conflict"},
-                                    error=(
-                                        f"Error: File has been modified since read: {path}. "
-                                        "Read it again before attempting to write it."
-                                    ),
-                                )
+                        _FILE_READ_REGISTRY.pop(path, None)
+                        if self.enable_conditional_writes:
                             return ToolOutput(
                                 success=False,
+                                data={"status": "version_conflict"},
                                 error=(
                                     f"Error: File has been modified since read: {path}. "
                                     "Read it again before attempting to write it."
                                 ),
                             )
+                        return ToolOutput(
+                            success=False,
+                            error=(
+                                f"Error: File has been modified since read: {path}. "
+                                "Read it again before attempting to write it."
+                            ),
+                        )
+
+                    old_content, encoding, observed_bytes = await self._read_existing_text(path)
 
                     operation_type = "update"
             except OSError as exc:
@@ -1641,7 +1709,6 @@ class WriteFileTool(Tool):
                     mtime_ns=stat_after.st_mtime_ns,
                     size_bytes=stat_after.st_size,
                     is_partial=False,
-                    content=content.replace("\r\n", "\n"),
                 )
             except OSError:
                 _FILE_READ_REGISTRY.pop(path, None)
@@ -2034,7 +2101,6 @@ class EditFileTool(Tool):
                     mtime_ns=_st.st_mtime_ns,
                     size_bytes=_st.st_size,
                     is_partial=False,
-                    content=new_str.replace("\r\n", "\n"),
                 )
             except OSError:
                 pass
@@ -2091,33 +2157,23 @@ class EditFileTool(Tool):
 
         # ---- External modification check (timestamp + size dual check) -----------
         if not is_unc and (read_state.mtime_ns != current_mtime or read_state.size_bytes != current_size):
-            content_unchanged = False
-            if read_state.content is not None:
-                try:
-                    compare_content, _ = await self._read_existing_text(file_path)
-                    compare_content = compare_content.replace("\r\n", "\n")
-                    content_unchanged = compare_content == read_state.content
-                except OSError:
-                    content_unchanged = False
-
-            if not content_unchanged:
-                _FILE_READ_REGISTRY.pop(file_path, None)
-                if self.enable_conditional_writes:
-                    return ToolOutput(
-                        success=False,
-                        data={"status": "version_conflict"},
-                        error=(
-                            f"Error: File has been modified since read: {file_path}. "
-                            "Read it again before attempting to edit it."
-                        ),
-                    )
+            _FILE_READ_REGISTRY.pop(file_path, None)
+            if self.enable_conditional_writes:
                 return ToolOutput(
                     success=False,
+                    data={"status": "version_conflict"},
                     error=(
                         f"Error: File has been modified since read: {file_path}. "
                         "Read it again before attempting to edit it."
                     ),
                 )
+            return ToolOutput(
+                success=False,
+                error=(
+                    f"Error: File has been modified since read: {file_path}. "
+                    "Read it again before attempting to edit it."
+                ),
+            )
 
         # ---- Read raw bytes to detect EOL style ----------------------------------
         try:
@@ -2188,18 +2244,14 @@ class EditFileTool(Tool):
         # ---- Write back ----------------------------------------------------------
         write_kwargs = {
             "prepend_newline": False,
-            # This was part of the ordinary EditFileTool contract before
-            # PA-16.  Keep it for personal/DeepAgent callers; Persistent
-            # callers replace it with their per-call preflight condition.
-            "options": {"expected_content_sha256": hashlib.sha256(raw).hexdigest()},
         }
-        if self.enable_conditional_writes:
-            conditional_supported = getattr(self.operation.fs(), "supports_conditional_write", False) is True
-            if not conditional_supported:
-                return ToolOutput(
-                    success=False,
-                    error="Conditional writes are not supported by the configured filesystem backend.",
-                )
+        conditional_supported = getattr(self.operation.fs(), "supports_conditional_write", False) is True
+        if self.enable_conditional_writes and not conditional_supported:
+            return ToolOutput(
+                success=False,
+                error="Conditional writes are not supported by the configured filesystem backend.",
+            )
+        if conditional_supported:
             write_kwargs["options"] = {
                 "expected_content_sha256": persistent_expected_hash
                 if persistent_expected_hash is not None
@@ -2225,7 +2277,6 @@ class EditFileTool(Tool):
                 mtime_ns=_st2.st_mtime_ns,
                 size_bytes=_st2.st_size,
                 is_partial=False,
-                content=new_content_lf,
             )
         except OSError:
             _FILE_READ_REGISTRY.pop(file_path, None)
@@ -2450,6 +2501,20 @@ class GrepTool(Tool):
     DEFAULT_HEAD_LIMIT: int = 250
     MAX_COLUMNS: int = 500
     VCS_DIRECTORIES_TO_EXCLUDE: Tuple[str, ...] = (".git", ".svn", ".hg", ".bzr", ".jj", ".sl")
+    _POWERSHELL_RG_NO_MATCH = 3
+
+    def _append_powershell_rg_exit_guard(self, cmd: str) -> str:
+        """Reserve exit 3 for a real ripgrep "no match" under PowerShell.
+
+        PowerShell itself exits 1 on parse errors, which is indistinguishable
+        from a ripgrep exit of 1 (zero matches) without the rewrite; a shell
+        parse failure must surface as an error, not as zero matches.
+        """
+        return (
+            f"{cmd}; "
+            f"if ($LASTEXITCODE -eq 1) {{ exit {self._POWERSHELL_RG_NO_MATCH} }}; "
+            "if ($LASTEXITCODE -eq 0) { exit 0 }; exit 2"
+        )
 
     def __init__(self, operation: SysOperation, language: str = "cn", agent_id: Optional[str] = None):
         super().__init__(
@@ -2464,11 +2529,14 @@ class GrepTool(Tool):
         self.operation = operation
 
     @staticmethod
-    def _shell_quote(value: Any) -> str:
-        text = str(value)
+    def _powershell_quote(value: Any) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    @classmethod
+    def _shell_quote(cls, value: Any) -> str:
         if os.name == "nt":
-            return "'" + text.replace("'", "''") + "'"
-        return shlex.quote(text)
+            return cls._powershell_quote(value)
+        return shlex.quote(str(value))
 
     @staticmethod
     def _as_bool(value: Any, default: bool = False) -> bool:
@@ -2605,11 +2673,17 @@ class GrepTool(Tool):
             case_insensitive: bool,
             file_type: Optional[str],
             multiline: bool,
-            rg_path: str = "rg",
+            rg_path: str | None = "rg",
+            null_path_separator: bool = False,
     ) -> str:
+        quote = self._powershell_quote if rg_path is None else self._shell_quote
+        executable = "& $rgExecutable" if rg_path is None else quote(rg_path)
+        if rg_path is not None and os.name == "nt":
+            executable = f"& {executable}"
         parts: List[str] = [
-            self._shell_quote(rg_path),
+            executable,
             "--hidden",
+            "--with-filename",
             "--color=never",
             "--max-columns",
             str(self.MAX_COLUMNS),
@@ -2619,12 +2693,14 @@ class GrepTool(Tool):
             parts.extend(["-U", "--multiline-dotall"])
         if case_insensitive:
             parts.append("-i")
+        if null_path_separator:
+            parts.append("--null")
 
         if output_mode == "files_with_matches":
             parts.append("-l")
         elif output_mode == "count":
             parts.append("-c")
-        elif show_line_numbers:
+        elif show_line_numbers or null_path_separator:
             parts.append("-n")
 
         if output_mode == "content":
@@ -2639,20 +2715,20 @@ class GrepTool(Tool):
                     parts.extend(["-A", str(context_after)])
 
         for directory in self.VCS_DIRECTORIES_TO_EXCLUDE:
-            parts.extend(["--glob", self._shell_quote(f"!{directory}")])
+            parts.extend(["--glob", quote(f"!{directory}")])
 
         if file_type:
-            parts.extend(["--type", self._shell_quote(file_type)])
+            parts.extend(["--type", quote(file_type)])
 
         for glob_pattern in self._split_glob_patterns(glob):
-            parts.extend(["--glob", self._shell_quote(glob_pattern)])
+            parts.extend(["--glob", quote(glob_pattern)])
 
         if pattern.startswith("-"):
-            parts.extend(["-e", self._shell_quote(pattern)])
+            parts.extend(["-e", quote(pattern)])
         else:
-            parts.append(self._shell_quote(pattern))
+            parts.append(quote(pattern))
 
-        parts.append(self._shell_quote(path))
+        parts.append(quote(path))
         return " ".join(parts)
 
     def _build_select_string_command(
@@ -2669,7 +2745,7 @@ class GrepTool(Tool):
             case_insensitive: bool,
     ) -> str:
         """Build a PowerShell Select-String command as fallback when rg is unavailable on Windows."""
-        sq = self._shell_quote
+        sq = self._powershell_quote
 
         # Expand {ts,tsx} brace syntax — PS -like doesn't support it
         glob_patterns = self._split_glob_patterns(glob)
@@ -2733,6 +2809,32 @@ class GrepTool(Tool):
 
         return "$ErrorActionPreference='SilentlyContinue'; " + " | ".join(pipeline)
 
+    def _with_sandbox_rg(self, command: str, fallback: str) -> str:
+        # Core's paths are only candidates. Probe them under the sandbox identity
+        # and include machine-wide installs even when the runner has a minimal PATH.
+        candidates = ", ".join((
+            "$env:OPENJIUWEN_RG",
+            "$env:ICODE_RG",
+            *(self._powershell_quote(path) for path in resolve_rg_binary_candidates()),
+            "'rg.exe'",
+        ))
+        return (
+            "$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine'); "
+            "if ($machinePath) { "
+            "$env:Path += ';' + [Environment]::ExpandEnvironmentVariables($machinePath) }; "
+            f"foreach ($candidate in @({candidates})) {{ "
+            "if (-not $candidate) { continue }; "
+            "try { "
+            "$rgExecutable = (Get-Command -Name $candidate -CommandType Application -ErrorAction Stop).Source; "
+            "$LASTEXITCODE = $null; "
+            "& $rgExecutable --version 2>$null | Out-Null; "
+            "if ($LASTEXITCODE -ne 0) { continue } "
+            "} catch { continue }; "
+            f"{command}; exit $LASTEXITCODE "
+            "}; "
+            f"{fallback}"
+        )
+
     def _build_grep_command(
             self,
             *,
@@ -2747,6 +2849,7 @@ class GrepTool(Tool):
             show_line_numbers: bool,
             case_insensitive: bool,
             multiline: bool,
+            null_path_separator: bool = False,
     ) -> Optional[str]:
         if multiline:
             return None
@@ -2754,19 +2857,21 @@ class GrepTool(Tool):
         # Use POSIX ERE (-E) so patterns with (, |, etc. match rg semantics
         # better than basic regex. Always pass the pattern via -e and end
         # options with -- so values like "--config" are never treated as flags.
-        parts: List[str] = ["grep", "-R", "-E", "--binary-files=without-match"]
+        parts: List[str] = ["grep", "-R", "-E", "-H", "--binary-files=without-match"]
 
         for directory in self.VCS_DIRECTORIES_TO_EXCLUDE:
             parts.append(f"--exclude-dir={self._shell_quote(directory)}")
 
         if case_insensitive:
             parts.append("-i")
+        if null_path_separator:
+            parts.append("--null")
 
         if output_mode == "files_with_matches":
             parts.append("-l")
         elif output_mode == "count":
             parts.append("-c")
-        elif show_line_numbers:
+        elif show_line_numbers or null_path_separator:
             parts.append("-n")
 
         if output_mode == "content":
@@ -2808,7 +2913,34 @@ class GrepTool(Tool):
         return line.split(":", 1)[0] if ":" in line else None
 
     @staticmethod
-    def _relativize_line(line: str, base_path: str, mode: str) -> str:
+    def _relativize_line(
+        line: str,
+        base_path: str,
+        mode: str,
+        single_file: str | None,
+        *,
+        null_path_separator: bool,
+        show_line_numbers: bool,
+    ) -> str:
+        if null_path_separator:
+            path, boundary, remainder = line.partition("\0")
+            location = re.fullmatch(r"(\d+)([:-])(.*)", remainder) if boundary else None
+            if location:
+                number, separator, content = location.groups()
+                try:
+                    path = os.path.relpath(path, base_path)
+                except ValueError:
+                    pass
+                line_prefix = f"{number}{separator}" if show_line_numbers else ""
+                return f"{path}{separator}{line_prefix}{content}"
+
+        if mode == "content" and single_file is not None:
+            # Match the known path before reading separators in the file content.
+            prefix = line[:len(single_file)]
+            suffix = line[len(single_file):]
+            if suffix.startswith((":", "-")) and os.path.normcase(prefix) == os.path.normcase(single_file):
+                return os.path.basename(single_file) + suffix
+
         file_path = GrepTool._extract_file_path_from_line(line, mode)
         if not file_path:
             return line
@@ -2835,11 +2967,21 @@ class GrepTool(Tool):
             output_mode: str,
             head_limit: Optional[int],
             offset: int,
-            base_path: str,
+            search_path: str,
+            null_path_separator: bool,
+            show_line_numbers: bool,
     ) -> Dict[str, Any]:
         raw_lines = [line for line in stdout.splitlines() if line.strip()]
         limited_lines, applied_limit = self._apply_head_limit(raw_lines, head_limit, offset)
-        final_lines = [self._relativize_line(line, base_path, output_mode) for line in limited_lines]
+        single_file = None if os.path.isdir(search_path) else search_path
+        base_path = (os.path.dirname(search_path) or ".") if single_file is not None else search_path
+        final_lines = [
+            self._relativize_line(
+                line, base_path, output_mode, single_file,
+                null_path_separator=null_path_separator, show_line_numbers=show_line_numbers,
+            )
+            for line in limited_lines
+        ]
         content = "\n".join(final_lines)
 
         data: Dict[str, Any] = {
@@ -2924,8 +3066,24 @@ class GrepTool(Tool):
             context_c = None
             context = None
 
-        rg_bin = resolve_rg_binary()
-        if rg_bin:
+        config = getattr(self.operation, "sandbox_gateway_config", None)
+        launcher = config.launcher_config if config is not None else None
+        windows_jiuwenbox = (
+            launcher is not None
+            and launcher.sandbox_type == "jiuwenbox"
+            and (launcher.extra_params or {}).get("api_sandbox_runtime") == "windows"
+        )
+        rg_bin = None if windows_jiuwenbox else resolve_rg_binary()
+        local_windows_rg = os.name == "nt" and rg_bin is not None
+        rg_output_available = bool(rg_bin) or windows_jiuwenbox or os.name != "nt"
+        # NUL separates the filename even when it contains a sequence like "-2026-".
+        # Keep line numbers in the subprocess output to preserve the match/context separator.
+        null_path_separator = (
+            output_mode == "content"
+            and has_context_controls
+            and rg_output_available
+        )
+        if rg_bin or windows_jiuwenbox:
             cmd = self._build_rg_command(
                 pattern=str(pattern),
                 path=path,
@@ -2940,7 +3098,33 @@ class GrepTool(Tool):
                 file_type=file_type,
                 multiline=multiline,
                 rg_path=rg_bin,
+                null_path_separator=null_path_separator,
             )
+            if windows_jiuwenbox:
+                if file_type or multiline:
+                    fallback = "[Console]::Error.WriteLine('This filter requires ripgrep (rg) in the sandbox'); exit 2"
+                else:
+                    fallback = self._build_select_string_command(
+                        pattern=str(pattern),
+                        path=path,
+                        glob=glob,
+                        output_mode=output_mode,
+                        context_before=context_before,
+                        context_after=context_after,
+                        context_c=context_c,
+                        context=context,
+                        case_insensitive=ignore_case,
+                    )
+                # Same PowerShell ambiguity as the local Windows branch: the
+                # sandbox also runs PowerShell, which exits 1 on parse errors.
+                # Reserve exit 3 for a real ripgrep "no match" (the fallback
+                # Select-String branch exits 0 on no match), so a parse failure
+                # cannot masquerade as zero matches. Applied to ``cmd`` before
+                # the sandbox wrapper so the guard runs inside the rg probe.
+                cmd = self._append_powershell_rg_exit_guard(cmd)
+                cmd = self._with_sandbox_rg(cmd, fallback)
+            elif local_windows_rg:
+                cmd = self._append_powershell_rg_exit_guard(cmd)
         elif os.name == "nt":
             if file_type:
                 return ToolOutput(success=False, error="type filter requires ripgrep (rg) to be installed")
@@ -2972,11 +3156,12 @@ class GrepTool(Tool):
                 show_line_numbers=show_line_numbers,
                 case_insensitive=ignore_case,
                 multiline=multiline,
+                null_path_separator=null_path_separator,
             )
             if cmd is None:
                 return ToolOutput(success=False, error="multiline search requires ripgrep (rg) to be installed")
 
-        shell_type = "powershell" if os.name == "nt" else "auto"
+        shell_type = "powershell" if os.name == "nt" or windows_jiuwenbox else "auto"
         res = await self.operation.shell().execute_cmd(cmd, timeout=30, shell_type=shell_type)
 
         if res.code != StatusCode.SUCCESS.code:
@@ -2985,7 +3170,22 @@ class GrepTool(Tool):
         stdout = res.data.stdout if res.data else ""
         stderr = res.data.stderr if res.data else ""
         exit_code = res.data.exit_code if res.data else -1
-        success = (exit_code in [0, 1])
+        no_match_code = (
+            self._POWERSHELL_RG_NO_MATCH if (local_windows_rg or windows_jiuwenbox) else 1
+        )
+        if exit_code == no_match_code and no_match_code != 1:
+            # Ripgrep "no match" was rewritten to 3 under PowerShell to keep it
+            # distinguishable from PowerShell's own exit 1: a success even with
+            # warnings on stderr. Normalize back for the structured output.
+            success = True
+            exit_code = 1
+        elif exit_code == 1:
+            # Raw exit 1 without the rewrite: stdout with content means partial
+            # results, stderr with content means the search itself failed
+            # (e.g. a PowerShell parse error); clean output is a no-match.
+            success = bool(stdout.strip()) or not stderr.strip()
+        else:
+            success = exit_code == 0
 
         return ToolOutput(
             success=success,
@@ -2996,9 +3196,11 @@ class GrepTool(Tool):
                 output_mode=output_mode,
                 head_limit=head_limit,
                 offset=offset,
-                base_path=path if os.path.isdir(path) else os.path.dirname(path) or ".",
+                search_path=path,
+                null_path_separator=null_path_separator,
+                show_line_numbers=show_line_numbers,
             ),
-            error=stderr if not success else None
+            error=(stderr or (stdout.strip() if windows_jiuwenbox else "")) if not success else None,
         )
 
     def render_for_llm(self, output: ToolOutput) -> str:

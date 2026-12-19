@@ -10,6 +10,7 @@ from typing import Callable, Self, Union, Optional, Dict, Any
 
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.logging import workflow_logger as logger
 from openjiuwen.core.common.utils.dict_utils import flatten_dict
 from openjiuwen.core.graph.pregel import PregelConfig, GraphInterrupt
 from openjiuwen.core.graph.pregel.config import InnerPregelConfig
@@ -132,6 +133,9 @@ async def execute_single_component(
     except GraphInterrupt as e:
         exception = e
         return e.value[0].value
+    except Exception as e:
+        exception = e
+        raise
     finally:
         # 9. Commit all state updates
         node_session.state().commit()
@@ -140,8 +144,16 @@ async def execute_single_component(
         result = result if result else {}
         try:
             await workflow_session.checkpointer().post_workflow_execute(workflow_session, result, exception=exception)
-        except Exception:
-            pass
+        except GraphInterrupt:
+            # The checkpointer re-raises the interrupt after saving the checkpoint;
+            # this is expected control flow for HITL, not a failure. Keep the
+            # return value from the try block intact.
+            logger.debug("post_workflow_execute re-raised GraphInterrupt after checkpoint save")
+        except Exception as exc:
+            logger.warning(
+                "post_workflow_execute failed; checkpoint state may be inconsistent",
+                exc_info=exc,
+            )
     return result.get(component_id)
 
 
@@ -264,19 +276,19 @@ class BaseWorkflow:
 
     def add_conditional_connection(self, src_comp_id: str, router: Router) -> Self:
         if not src_comp_id:
-            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_comp_id=src_comp_id,
+            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_cmp_id=src_comp_id,
                               reason="src_comp_id cannot be empty or None",
                               workflow=self._workflow_config.card.to_str())
         if not isinstance(src_comp_id, str):
-            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_comp_id=src_comp_id,
+            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_cmp_id=src_comp_id,
                               reason=f"src_comp_id must be a string, got {type(src_comp_id).__name__}",
                               workflow=self._workflow_config.card.to_str())
         if not router:
-            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_comp_id=src_comp_id,
+            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_cmp_id=src_comp_id,
                               reason="router function is required for conditional edges",
                               workflow=self._workflow_config.card.to_str())
         elif not isinstance(router, Callable):
-            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_comp_id=src_comp_id,
+            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_cmp_id=src_comp_id,
                               reason=f"router must be a callable function, got {type(router).__name__}",
                               workflow=self._workflow_config.card.to_str())
         if isinstance(router, BranchRouter):
@@ -526,25 +538,25 @@ class BaseWorkflow:
 
     def _validate_edge(self, src_comp_id: Union[str, list[str]], target_comp_id: str, error_code):
         if not src_comp_id:
-            raise build_error(error_code, src_comp_id=src_comp_id,
-                              target_comp_id=target_comp_id, reason="src_comp_id cannot be empty or None",
+            raise build_error(error_code, src_cmp_id=src_comp_id,
+                              target_cmp_id=target_comp_id, reason="src_comp_id cannot be empty or None",
                               workflow=self._workflow_config.card.to_str())
         if isinstance(src_comp_id, list):
             for idx, comp_id in enumerate(src_comp_id):
                 if not comp_id:
-                    raise build_error(error_code, src_comp_id=src_comp_id,
-                                      target_comp_id=target_comp_id,
-                                      reason="src_comp_id list contains empty or None value at index {idx}",
+                    raise build_error(error_code, src_cmp_id=src_comp_id,
+                                      target_cmp_id=target_comp_id,
+                                      reason=f"src_comp_id list contains empty or None value at index {idx}",
                                       workflow=self._workflow_config.card.to_str())
                 if not isinstance(comp_id, str):
-                    raise build_error(error_code, src_comp_id=src_comp_id,
-                                      target_comp_id=target_comp_id,
-                                      reason="src_comp_id list contains non-string value at index {idx}: "
+                    raise build_error(error_code, src_cmp_id=src_comp_id,
+                                      target_cmp_id=target_comp_id,
+                                      reason=f"src_comp_id list contains non-string value at index {idx}: "
                                              f"{type(comp_id).__name__}",
                                       workflow=self._workflow_config.card.to_str())
         elif not isinstance(src_comp_id, str):
-            raise build_error(error_code, src_comp_id=src_comp_id,
-                              target_comp_id=target_comp_id,
+            raise build_error(error_code, src_cmp_id=src_comp_id,
+                              target_cmp_id=target_comp_id,
                               reason=f"src_comp_id must be a string or list[string], got {type(src_comp_id).__name__}",
                               workflow=self._workflow_config.card.to_str())
 

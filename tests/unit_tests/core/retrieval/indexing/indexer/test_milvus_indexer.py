@@ -429,3 +429,57 @@ class TestMilvusIndexer:
         indexer = MilvusIndexer(config=config, milvus_uri="http://localhost:19530")
         # Should not raise exception
         indexer.close()
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.retrieval.indexing.indexer.milvus_indexer.MilvusVectorStore.create_client")
+    @patch("openjiuwen.core.retrieval.indexing.indexer.milvus_indexer.MilvusVectorStore")
+    async def test_build_index_uses_constructor_database_name_by_default(self, mock_store_class, mock_create_client):
+        """build_index should default to self.database_name when database_name kwarg is omitted or empty."""
+        mock_client = MagicMock()
+        mock_client.query.return_value = []
+        mock_create_client.return_value = mock_client
+
+        mock_store = AsyncMock()
+        mock_store.add = AsyncMock()
+        mock_store_class.return_value = mock_store
+
+        config = VectorStoreConfig(
+            store_provider="milvus", collection_name="test_collection", database_name="research"
+        )
+        indexer = MilvusIndexer(config=config, milvus_uri="http://localhost:19530")
+        chunks = [TextChunk(id_="1", text="chunk 1", doc_id="doc_1")]
+        index_config = IndexConfig(index_name="test_index", index_type="bm25")
+
+        with patch.object(indexer, "_ensure_collection", new_callable=AsyncMock):
+            assert await indexer.build_index(chunks, index_config) is True
+            passed_config = mock_store_class.call_args.kwargs["config"]
+            assert passed_config.database_name == "research"
+
+            assert await indexer.build_index(chunks, index_config, database_name="") is True
+            passed_config_empty = mock_store_class.call_args.kwargs["config"]
+            assert passed_config_empty.database_name == "research"
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.retrieval.indexing.indexer.milvus_indexer.MilvusVectorStore.create_client")
+    @patch("openjiuwen.core.retrieval.indexing.indexer.milvus_indexer.MilvusVectorStore")
+    async def test_build_index_allows_database_name_override(self, mock_store_class, mock_create_client):
+        """An explicit non-empty database_name kwarg should still override self.database_name."""
+        mock_client = MagicMock()
+        mock_client.query.return_value = []
+        mock_create_client.return_value = mock_client
+
+        mock_store = AsyncMock()
+        mock_store.add = AsyncMock()
+        mock_store_class.return_value = mock_store
+
+        config = VectorStoreConfig(
+            store_provider="milvus", collection_name="test_collection", database_name="research"
+        )
+        indexer = MilvusIndexer(config=config, milvus_uri="http://localhost:19530")
+        chunks = [TextChunk(id_="1", text="chunk 1", doc_id="doc_1")]
+        index_config = IndexConfig(index_name="test_index", index_type="bm25")
+
+        with patch.object(indexer, "_ensure_collection", new_callable=AsyncMock):
+            assert await indexer.build_index(chunks, index_config, database_name="custom_db") is True
+            passed_config = mock_store_class.call_args.kwargs["config"]
+            assert passed_config.database_name == "custom_db"

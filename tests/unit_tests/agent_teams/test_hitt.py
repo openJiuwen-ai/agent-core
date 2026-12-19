@@ -366,7 +366,8 @@ async def test_human_agent_role_tool_set(team_backend):
     """
     tools = create_team_tools(role="human_agent", agent_team=team_backend)
     names = sorted(tool.card.name for tool in tools if tool.card is not None)
-    assert names == sorted(HUMAN_AGENT_TOOLS)
+    # The fixture team runs without task verification, so no reviewer duty.
+    assert names == sorted(HUMAN_AGENT_TOOLS - {"verify_task"})
     assert "send_message" in names
     assert "member_complete_task" in names
     assert "view_task" in names

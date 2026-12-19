@@ -198,11 +198,21 @@ class BaseAgent(metaclass=_AgentMeta):
     async def register_skill(self, skill_path: Union[str, List[str]]):
         """Register a skill"""
         self.lazy_init_skill()
+        if self._skill_util is None:
+            raise ValueError(
+                "register_skill requires a configured sys operation: set "
+                "config.sys_operation_id to a registered SysOperationCard before registering skills."
+            )
         await self._skill_util.register_skills(skill_path, self)
 
     async def register_remote_skills(self, skills_dir: str, github_tree: GitHubTree, token: str = ""):
         """Register remote skills"""
         self.lazy_init_skill()
+        if self._skill_util is None:
+            raise ValueError(
+                "register_remote_skills requires a configured sys operation: set "
+                "config.sys_operation_id to a registered SysOperationCard before registering skills."
+            )
         await self._skill_util.register_remote_skills(skills_dir, github_tree, token=token)
 
     async def register_callback(

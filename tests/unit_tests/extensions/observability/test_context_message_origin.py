@@ -5,6 +5,7 @@ from openjiuwen.core.foundation.llm import (
     OPENJIUWEN_MESSAGE_ORIGIN_EXTERNAL_USER,
     OPENJIUWEN_MESSAGE_ORIGIN_METADATA,
     OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    AssistantMessage,
     SystemMessage,
     UserMessage,
 )
@@ -89,3 +90,25 @@ def test_canonical_trajectory_messages_persist_explicit_origin_fields() -> None:
     assert messages[0]["source_kind"] == "query"
     assert messages[1]["origin"] == "harness_internal"
     assert "source_kind" not in messages[1]
+
+
+def test_canonical_trajectory_messages_show_saved_reply_items_as_a_summary() -> None:
+    saved = {
+        "version": 1,
+        "origin": {"provider": "openai", "host": "api.openai.com", "model": "gpt-5.4"},
+        "reasoning_tokens": 12,
+        "items": [
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAA-sealed"},
+            {"type": "function_call", "call_id": "call_1", "name": "search", "status": "completed"},
+        ],
+    }
+    reply = AssistantMessage(content="checking", metadata={"context_message_id": "a1", "responses_items": saved})
+    handler = OtelCallbackHandler(ObservabilityConfig(enabled=True))
+
+    [message] = handler.context_window_messages([reply])
+
+    assert message["metadata"] == {
+        "context_message_id": "a1",
+        "responses_items": {"count": 2, "types": ["reasoning", "function_call"]},
+    }
+    assert reply.metadata["responses_items"] is saved

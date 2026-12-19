@@ -241,7 +241,6 @@ async def test_member_tool_gateway_exposes_and_invokes_local_team_tools(team_db)
         assert {definition.name for definition in definitions} >= {
             "view_task",
             "claim_task",
-            "verify_task",
             "send_message",
         }
 

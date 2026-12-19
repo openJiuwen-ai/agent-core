@@ -73,7 +73,7 @@ def test_json_plugin_edits_reach_native_loader_and_survive_relocation(tmp_path):
     assert len(after.rails) == 1
     assert len(after.skills) == 2
     assert after.skills[0].mode == "auto_list"
-    assert after.prompt_sections[0].content["en"] == "New instruction"
+    assert after.prompt_sections[0].content["cn"] == "New instruction"
     assert all(check.status == "passed" for check in _check_skills_manifest("solver", work))
     (work / "tools" / "tools.yaml").write_text("tools: []\n", encoding="utf-8")
     synchronize_plugin_manifest(work)
@@ -105,7 +105,7 @@ def test_native_yaml_baseline_gains_registered_prompt_without_changing_h0(tmp_pa
     )
     plugin = _load_harness_plugin(work)
     assert len(plugin.prompt_sections) == 1
-    assert plugin.prompt_sections[0].content["en"] == "New policy"
+    assert plugin.prompt_sections[0].content["cn"] == "New policy"
     assert manifest.read_text(encoding="utf-8") == original
 
 

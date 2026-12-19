@@ -18,8 +18,8 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/resources/`、`openjiuwen/harness/extension_binder.py`、`openjiuwen/harness/schema/extension_spec.py`、`openjiuwen/harness/schema/deep_agent_spec.py`（Spec 部分） |
-| 最近一次修订日期 | 2026-10-27 |
-| 关联 feature | F_22_agent-template-card-and-async-loader.md |
+| 最近一次修订日期 | 2026-12-14 |
+| 关联 feature | F_22_agent-template-card-and-async-loader.md、B_20261203_1800_bilingual-persona.md |
 
 ## 范围 / 边界
 
@@ -29,6 +29,17 @@ author_email: yangzequ1@huawei.com
 文件 provider 不再声明独立的工厂能力版本常量；构造能力由实际调用和返回值校验体现，宿主不依赖该常量预检。
 运行句柄仅经 context 传递，不序列化进 manifest。JSON 的 file/class 声明不透传任意 params。
 Rail 绑定失败必须撤销该实例的部分初始化，不能只回滚已生成 ResourceRef 的前序资源。
+文件 Rail 用于 SubAgent 声明时，每次派发得到一个新实例：`harness.rail.file` 在实例未自带
+`fork_for_agent` 时为其补上，用同一个类和同一组参数重新构造。文件 Tool 仍是所有派发共用一个实例。
+
+`load_subagent_spec`（`subagent_register_handler` 的相对路径加载走这里）读取的 `.subagent.json`
+在 AgentTemplate 子模板格式之上多两条约定，AgentTemplate / Plugin 的 manifest 不受影响：
+
+- `rails` 条目除 `{"file", "class"}` 外可写 `{"type", "params"}` 引用已注册的 rail（如 `core.sys_operation`）；
+  `type` 未注册时加载报错，不静默跳过。
+- `skills` 不写入 `SubAgentSpec.skills`，而是生成一条 `core.package_skills` rail（`PackageSkillRail`）。
+  该 rail 在拿到 SubAgent 工作区后把各 skill 目录拷到 `<工作区>/package_skills/` 并从那里提供，
+  因为 SubAgent 的沙箱读不到包的安装目录。skill 目录名在同一声明内必须互不相同。
 
 本规约定义 harness 的扩展包机制：Plugin / AgentTemplate 的 manifest 加载、解析、
 绑定、回滚。`resources/` 5 文件 + `extension_binder.py` 是"平台包 → 运行中的 DeepAgent"
@@ -78,6 +89,17 @@ Rail 绑定失败必须撤销该实例的部分初始化，不能只回滚已生
    （`display_name` / `display_description` / `tags`）按 manifest 原样保存（字符串或 `{语言: 文本}`），
    渲染时用 `localized_text` 取语言（`cn` 兼读 `zh`，再回退 `en` / 任意文本）。`runtime` 非空即
    `"external"`，`runtime_provider` 取 `runtime.provider_name`，`runtime_config` 原样取 `runtime.config`（宿主据此把专家的配置交给 provider，不必为读一个字段完整加载包）。展示字段不进入 `AgentTemplateSpec`。
+2c. **persona / 未知单语文案禁止假双语**（B_20261203_1800）：`_build_persona_prompt_sections` 按
+   **语言子目录 → 分语种后缀 → 平铺单槽** 解析 `persona.dir`。**包内中文标识统一为 `zh`**
+   （`persona/zh/`、`*.zh.md`、`instruction.zh`、`AGENT.zh.md`，与 `display_name` 同形）；运行时
+   prompt 槽位仍为 `cn` / `en`，加载器将 `zh` 映射到 `cn`。存量误用的 `cn` 目录 / 后缀 / 字典键仍可读，
+   但规范与新包禁止再写。有分语种资产时 `content` 只含真实语言键；仅有平铺 `*.md` 时只填
+   `persona.language`（或默认 `cn`）一槽，并打 WARN `[persona-single-language]`。**禁止**把同一正文写入
+   `{"cn": text, "en": text}`。`localized_markdown_content` / `localized_markdown_files` /
+   `localized_mapping_content` 是共享原语；未知单语的 `_section_content`（Plugin file section /
+   legacy sidecar）同样只填 `cn`。AgentGroup 侧：`instruction` 接受 `str | {zh|en: str}`（存量
+   `cn` 键仍映射）；leader 规则接受 `AGENT.md` 或 `AGENT.{zh|en}.md`（存量 `AGENT.cn.md` 仍可读），
+   语义与上同——字符串 / 单文件只进单槽，字典 / 分语种文件分立。
 3. **解析唯一入口**：`resolve_plugin_parts(spec, ctx)` / `resolve_agent_template_parts(spec, ctx)`
    产出 `ExtensionParts`（`tools` / `mcps` / `rails` / `prompt_sections` / `skills` /
    `subagents`）；prompt section 文本按 `language` 选择（`_select_content`）、参数经

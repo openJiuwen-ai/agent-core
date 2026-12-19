@@ -22,6 +22,7 @@ from opentelemetry.trace import Span, Tracer
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine.schema.context_state import ContextCompressionState
 from openjiuwen.extensions.observability.semconv import (
+    DEFAULT_EXECUTION_SUBJECT_ID,
     OJ_COMPACTION_NUMBER,
     OJ_CONTEXT_OPERATION_ID,
     OJ_EXECUTION_SUBJECT_ID,
@@ -77,7 +78,7 @@ class ContextCompressionObservabilityBridge:
         span.set_attribute(OJ_CONTEXT_OPERATION_ID, operation_id)
         compaction_number = context_compaction_number(
             session_id=str(span.attributes.get(GEN_AI_CONVERSATION_ID) or ""),
-            subject_id=str(span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "main"),
+            subject_id=str(span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or DEFAULT_EXECUTION_SUBJECT_ID),
             operation_id=operation_id,
         )
         if compaction_number:

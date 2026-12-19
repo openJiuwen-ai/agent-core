@@ -10,7 +10,7 @@ Five end-to-end examples — one per MCP transport type supported by openjiuwen.
 | Playwright | 3003 | `fastmcp` + `playwright` | Browser automation (navigate, text, links, screenshot) |
 | OpenAPI | 3004 | `aiohttp` | Task REST API converted to MCP tools |
 
-Each transport type has **four client patterns**, shown in the table below:
+Each transport type has **five client patterns**, shown in the table below:
 
 | File | Pattern | Description |
 |------|---------|-------------|
@@ -18,6 +18,7 @@ Each transport type has **four client patterns**, shown in the table below:
 | `client_as_tool.py` | MCPTool wrapper | Wraps each discovered tool in `MCPTool` for a unified `Tool.invoke()` interface |
 | `client_as_workflow.py` | Workflow | Creates an openjiuwen `Workflow`, binds an `MCPTool` to a `ToolComponent`, and executes it |
 | `client_as_resources_runner.py` | Runner / ResourceMgr | Registers the MCP server, tools, and workflow through `Runner.resource_mgr`; runs via `Runner.run_workflow()` |
+| `client_as_react_agent.py` | ReActAgent + allowlist | Mounts the server into `ReActAgent`; exposes only allowlisted tools to the model (`--check` validates without an LLM) |
 
 ---
 
@@ -58,6 +59,9 @@ python stdio/client_as_workflow.py
 
 # Runner / ResourceMgr
 python stdio/client_as_resources_runner.py
+
+# ReActAgent with an explicit tool allowlist (no LLM needed with --check)
+python stdio/client_as_react_agent.py --check
 ```
 
 ### Streamable HTTP

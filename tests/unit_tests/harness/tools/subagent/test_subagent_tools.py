@@ -69,7 +69,7 @@ def test_build_subagent_tools_wait_declares_call_timeout() -> None:
     tools = build_subagent_tools(_parent(), language="cn")
     wait_tool = next(tool for tool in tools if tool.card.name == "subagent_wait")
     expected_timeout_s = WAIT_TIMEOUT_MS_DEFAULT / 1000.0
-    assert wait_tool.card.properties["resilience"]["timeout_s"] == expected_timeout_s
+    assert wait_tool.card.call_timeout == expected_timeout_s
     assert AbilityManager._resolve_call_timeout(wait_tool.card) == expected_timeout_s
 
 
@@ -501,7 +501,44 @@ async def test_subagent_list_returns_capacity_and_rows() -> None:
     ):
         result = await tool.invoke({}, session=session)
 
-    assert result.data == list_data
+    assert result.data == {**list_data, "available_types": {"subagent_spawn": [], "task_tool": []}}
+    assert "available_types" not in list_data
+
+
+@pytest.mark.level0
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["cn", "en"])
+async def test_subagent_list_reads_current_spawn_allowlist(language: str) -> None:
+    parent = _parent()
+    tools = build_subagent_tools(parent, language=language, allowed_subagent_types={"review"})
+    spawn, _, listing, *_ = tools
+    session = Session(session_id="available_types")
+    assert "available_types" in listing.card.description
+    assert listing.card.input_params["properties"] == {}
+    with patch(
+        "openjiuwen.harness.tools.subagent.subagent_tools.get_subagent_control",
+        return_value=SimpleNamespace(describe_list=lambda: {
+            "capacity": {"used": 0, "max": 10}, "live_subagents": [], "closed_subagents": [],
+        }),
+    ):
+        first = await listing.invoke({}, session=session)
+        spawn.set_allowed_subagent_types({"triage", "review"})
+        second = await listing.invoke({}, session=session)
+        spawn.set_allowed_subagent_types([])
+        parent.deep_config = SimpleNamespace(subagents=[SimpleNamespace(agent_card=SimpleNamespace(name="configured"))])
+        empty = await listing.invoke({}, session=session)
+        spawn.set_allowed_subagent_types(None)
+        unrestricted = await listing.invoke({}, session=session)
+
+    assert unrestricted.data["available_types"] == {"subagent_spawn": ["configured"], "task_tool": []}
+    assert first.data["available_types"] == {"subagent_spawn": ["review"], "task_tool": []}
+    assert second.data["available_types"] == {"subagent_spawn": ["review", "triage"], "task_tool": []}
+    assert empty.data["available_types"] == {"subagent_spawn": [], "task_tool": []}
+    assert "triage" not in listing.render_for_llm(first)
+    text = listing.render_for_llm(second)
+    assert "subagent_spawn: review, triage" in text
+    assert ("共 2 个" if language == "cn" else "Available subagent types (2)") in text
+    assert "review" not in listing.render_for_llm(empty)
 
 
 @pytest.mark.asyncio

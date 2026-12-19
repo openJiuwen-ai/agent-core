@@ -40,7 +40,7 @@ def build_training_executor(
 ) -> Any:
     """Build the concrete training executor selected by ``train_backend``.
 
-    The scheduler owns orchestration and state transitions; this factory is the
+    The runner owns orchestration and state transitions; this factory is the
     single place where that stable core binds to PPO or SFT implementation code.
     """
 

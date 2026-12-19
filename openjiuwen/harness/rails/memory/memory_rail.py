@@ -17,6 +17,8 @@ from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, InvokeI
 from openjiuwen.core.memory.lite.memory_tools import (
     init_memory_manager_async,
 )
+from openjiuwen.harness.prompts.builder import PromptSection
+from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentKind
 from openjiuwen.harness.prompts.sections.memory import build_memory_section
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.tools.memory import create_memory_tools
@@ -101,6 +103,7 @@ class MemoryRail(DeepAgentRail):
         if self.system_prompt_builder is not None:
             self.system_prompt_builder.remove_section("memory")
             self.system_prompt_builder.remove_section("daily_memory_context")
+            self.system_prompt_builder.remove_section("memory_read_write")
             self.system_prompt_builder = None
 
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
@@ -124,39 +127,26 @@ class MemoryRail(DeepAgentRail):
         if self.system_prompt_builder is None:
             return
 
-        self.system_prompt_builder.remove_section("memory")
-        memory_section = build_memory_section(
-            language=self.system_prompt_builder.language,
-            read_only=self._is_read_only,
-            is_proactive=self._is_proactive
-        )
-        if memory_section is not None:
-            self.system_prompt_builder.add_section(memory_section)
-
-        daily_content = await self._load_recent_daily_memory()
-        if daily_content:
-            from openjiuwen.harness.prompts.builder import PromptSection
-            lang = self.system_prompt_builder.language or "cn"
-            if lang == "cn":
-                header = (
-                    "# 今日与昨日记忆（已自动加载）\n\n"
-                    "以下记忆已自动加载，无需调用 memory_search "
-                    "或 read_memory 来获取今日/昨日记录。\n\n"
+        builder = self.system_prompt_builder
+        manager = getattr(getattr(ctx, "agent", None), "prompt_attachment_manager", None)
+        daily_content = None
+        if manager is not None and ctx.session is not None:
+            writer = manager.bind_context(ctx)
+            daily_content = await self._load_recent_daily_memory()
+            if daily_content:
+                await writer.add_section(
+                    "daily_memory_context", daily_content, PromptAttachmentKind.MEMORY,
+                    "agent_core.memory_rail", priority=52,
                 )
             else:
-                header = (
-                    "# Today's and Yesterday's Memory (auto-loaded)\n\n"
-                    "The following memories are auto-loaded. "
-                    "Do not call memory_search or read_memory "
-                    "to retrieve today's/yesterday's records.\n\n"
-                )
-            dm_section = PromptSection(
-                name="daily_memory_context",
-                content={lang: header + daily_content},
-                priority=52,
-                category="memory",
-            )
-            self.system_prompt_builder.add_section(dm_section)
+                await writer.clear_section("daily_memory_context")
+
+        builder.remove_section("memory")
+        builder.remove_section("daily_memory_context")
+        builder.add_section(build_memory_section(
+            builder.language, read_only=self._is_read_only, is_proactive=self._is_proactive,
+            daily_content=bool(daily_content),
+        ))
 
     async def _init_memory_manager(self, ctx: AgentCallbackContext) -> None:
         """Initialize the memory index manager.

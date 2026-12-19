@@ -86,14 +86,18 @@ class ChromaVectorField(VectorField):
         Returns:
             dict[str, Any]: The validated search dictionary (unchanged if valid).
         """
-        if not isinstance(search_dict.get("resize_factor", 1.2), (int, float)):
+        # bool is a subclass of int: True would slip through as resize_factor=1.
+        resize_factor = search_dict.get("resize_factor", 1.2)
+        if isinstance(resize_factor, bool) or not isinstance(resize_factor, (int, float)):
             raise PydanticCustomError(
                 "invalid_resize_factor",
                 f"{cls.__name__}.extra_search field received invalid resize_factor, neither int nor float",
                 search_dict,
             )
         for int_attr in ["num_threads", "batch_size", "sync_threshold"]:
-            if not isinstance(search_dict.get(int_attr, 1), int):
+            value = search_dict.get(int_attr, 1)
+            # bool is a subclass of int: True must not pass as an int value.
+            if not (isinstance(value, int) and not isinstance(value, bool)):
                 raise PydanticCustomError(
                     f"invalid_{int_attr}",
                     f"{cls.__name__}.extra_search field received invalid {int_attr}, not an integer",

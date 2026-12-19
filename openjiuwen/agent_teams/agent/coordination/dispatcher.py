@@ -95,8 +95,27 @@ class AgentRoundController(Protocol):
         """Return whether an unresolved tool interrupt is pending."""
         ...
 
+    def active_input_snapshot(self) -> tuple[object, str] | None:
+        """Return the current round identity and a short excerpt, when available."""
+        ...
+
     async def cancel_agent(self) -> None:
         """Cancel the running agent task."""
+        ...
+
+    async def pause_agent(self) -> None:
+        """Pause the running agent round at its nearest step boundary."""
+        ...
+
+    async def resume_agent(self, *, query: str | None = None) -> None:
+        """Resume a paused agent round (warm in-place, or cold with query)."""
+        ...
+
+    def leader_stop(self) -> dict | None:
+        """Explicit abort barrier; only a later direct leader message releases it."""
+        ...
+
+    def set_leader_stop(self, marker: dict | None) -> None:
         ...
 
     async def deliver_input(
@@ -405,6 +424,7 @@ class EventDispatcher:
                 TeamEvent.MEMBER_SHUTDOWN,
                 TeamEvent.MEMBER_CANCELED,
                 TeamEvent.STANDBY,
+                TeamEvent.MEETING_STATE_CHANGED,
                 TeamEvent.MESSAGE,
                 TeamEvent.BROADCAST,
                 TeamEvent.TASK_CLAIMED,

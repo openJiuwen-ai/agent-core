@@ -4,14 +4,22 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanContext, SpanKind, Status, StatusCode, TraceFlags, TraceState
 
-from openjiuwen.agent_evolving.agent_rl.offline.runtime.collector import run_agent_and_collect_trajectory
+from openjiuwen.agent_evolving.agent_rl.offline.runtime.collector import (
+    ROLLOUT_RUN_MODE,
+    _rollout_execution_subject,
+    run_agent_and_collect_trajectory,
+)
+from openjiuwen.agent_evolving.agent_rl.schemas import trajectory_to_rollouts
 from openjiuwen.agent_evolving.agent_rl.rl_rail import RLRail
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.agent_evolving.trajectory.schema import (
@@ -29,6 +37,7 @@ from openjiuwen.agent_evolving.trajectory.spans import (
     write_llm_exchange,
 )
 from openjiuwen.extensions.observability import semconv
+from openjiuwen.extensions.observability.semconv import GEN_AI_CONVERSATION_ID, OJ_TRACE_ROOT
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, InvokeInputs, ModelCallInputs, ToolCallInputs
 
@@ -312,3 +321,154 @@ async def test_concurrent_runs_isolate_subscriptions_on_shared_processor() -> No
     assert len(first_spans) == len(second_spans) == 1
     assert read_llm_exchange(first_spans[0])[0] == [{"role": "user", "content": "first"}]
     assert read_llm_exchange(second_spans[0])[0] == [{"role": "user", "content": "second"}]
+
+
+@pytest.fixture
+def traced_provider(monkeypatch):
+    """Real tracer over an in-memory exporter, with this processor attached."""
+    from openjiuwen.extensions.observability import setup as shared_setup
+    from openjiuwen.extensions.observability import span_context as shared_span_context
+    from openjiuwen.harness.observability import span_context as agent_span_context
+    from openjiuwen.harness.observability import setup as agent_setup
+
+    processor = TrajectorySpanProcessor()
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    monkeypatch.setattr(shared_setup, "is_initialized", lambda: True)
+    monkeypatch.setattr(shared_setup, "get_tracer", provider.get_tracer)
+    monkeypatch.setattr(shared_setup, "get_config", lambda: None)
+    monkeypatch.setattr(agent_setup, "is_tracing_enabled", lambda: True)
+    shared_span_context.reset_state()
+    agent_span_context.reset_run_root_spans()
+    yield SimpleNamespace(
+        processor=processor,
+        exporter=exporter,
+        tracer=provider.get_tracer("trajectory_processor"),
+    )
+    shared_span_context.reset_state()
+    agent_span_context.reset_run_root_spans()
+
+
+class _ScriptedLLMAgent:
+    """Agent whose invoke emits one real LLM span, like a DeepAgent turn."""
+
+    def __init__(self, content: str = "SELECT 1", tracer=None) -> None:
+        self.card = AgentCard(id="rl_agent_turn", name="RLAgent")
+        self._content = content
+        self._tracer = tracer
+        self._rail: RLRail | None = None
+
+    async def register_rail(self, rail: RLRail) -> None:
+        self._rail = rail
+
+    async def unregister_rail(self, rail: RLRail) -> None:
+        assert self._rail is rail
+        self._rail = None
+
+    async def invoke(self, inputs, session=None) -> None:
+        from openjiuwen.core.foundation.llm.schema.message import AssistantMessage
+        from openjiuwen.extensions.observability.callback_handler import OtelCallbackHandler
+
+        assert self._rail is not None
+        invoke_inputs = InvokeInputs(query=inputs["query"], conversation_id=inputs["conversation_id"])
+        invoke_ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
+        await self._rail.before_invoke(invoke_ctx)
+
+        from openjiuwen.extensions.observability.config import ObservabilityConfig
+
+        handler = OtelCallbackHandler(
+            ObservabilityConfig(enabled=True, service_name="rl-collector-test"),
+            tracer=self._tracer,
+        )
+        prompt = [{"role": "user", "content": inputs["query"]}]
+        span = handler._open_llm_span({"messages": prompt, "model": "agentrl"})
+        assert span is not None, "LLM span creation requires a live run root"
+        handler._close_llm_span(
+            span.otel_llm_state,
+            AssistantMessage(content=self._content),
+        )
+
+        await self._rail.after_model_call(
+            AgentCallbackContext(
+                agent=self,
+                inputs=ModelCallInputs(response={"role": "assistant", "content": self._content}),
+                session=session,
+            )
+        )
+        await self._rail.after_invoke(invoke_ctx)
+
+
+@pytest.mark.asyncio
+async def test_run_agent_opens_a_run_root_so_llm_spans_are_collected(traced_provider) -> None:
+    """The regression that produced "0 samples collected after rollout"."""
+    trajectory = await run_agent_and_collect_trajectory(
+        _ScriptedLLMAgent(tracer=traced_provider.tracer),
+        {"query": "how many rows?", "conversation_id": "rollout-1"},
+        trajectory_span_processor=traced_provider.processor,
+        session_id="rollout-1",
+        source="offline",
+    )
+
+    assert trajectory is not None
+    rollouts = trajectory_to_rollouts(trajectory)
+    assert len(rollouts) == 1
+    assert "SELECT 1" in str(rollouts[0].output_response)
+    exported = {span.name for span in traced_provider.exporter.get_finished_spans()}
+    assert "chat agentrl" in exported
+    assert f"agent.{ROLLOUT_RUN_MODE}.rollout-1" in exported
+
+
+@pytest.mark.asyncio
+async def test_run_agent_collects_nothing_without_a_run_root(traced_provider, monkeypatch) -> None:
+    """Pins the root as the cause: no root, no span, no trajectory."""
+    monkeypatch.setattr(
+        "openjiuwen.agent_evolving.agent_rl.offline.runtime.collector.open_agent_run_span",
+        lambda **kwargs: None,
+    )
+
+    trajectory = await run_agent_and_collect_trajectory(
+        _ScriptedLLMAgent(tracer=traced_provider.tracer),
+        {"query": "q", "conversation_id": "rollout-2"},
+        trajectory_span_processor=traced_provider.processor,
+        session_id="rollout-2",
+    )
+
+    assert trajectory is None
+    assert traced_provider.exporter.get_finished_spans() == ()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_rollouts_get_distinct_run_roots(traced_provider) -> None:
+    """One root per rollout task; a shared root would merge two traces."""
+
+    async def run(session_id: str):
+        return await run_agent_and_collect_trajectory(
+            _ScriptedLLMAgent(content=f"SQL-{session_id}", tracer=traced_provider.tracer),
+            {"query": f"q-{session_id}", "conversation_id": session_id},
+            trajectory_span_processor=traced_provider.processor,
+            session_id=session_id,
+        )
+
+    first, second = await asyncio.gather(run("a"), run("b"))
+
+    assert first is not None and second is not None
+    first_attrs = span_attributes(next(iter(iter_spans(first))))
+    second_attrs = span_attributes(next(iter(iter_spans(second))))
+    assert first_attrs[GEN_AI_CONVERSATION_ID] == "a"
+    assert second_attrs[GEN_AI_CONVERSATION_ID] == "b"
+    roots = [
+        span for span in traced_provider.exporter.get_finished_spans()
+        if span.attributes.get(OJ_TRACE_ROOT)
+    ]
+    assert len({span.context.trace_id for span in roots}) == 2
+
+
+def test_rollout_execution_subject_falls_back_for_cardless_agents() -> None:
+    subject = _rollout_execution_subject(SimpleNamespace(card=None), "sess-x")
+
+    assert subject.subject_id == "offline_rollout"
+    assert subject.display_name == "offline_rollout"
+    assert subject.session_id == "sess-x"

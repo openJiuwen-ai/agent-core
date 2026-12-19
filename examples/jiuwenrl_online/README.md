@@ -149,3 +149,7 @@ python -m pytest -vv -s \
 两项测试不仅检查 API 状态，还验证生成了非零 LoRA、rewarded 样本的相对偏好得到改善，并确认训练后的
 新 Task 实际绑定新策略。默认测试收集模式会跳过真实 GPU 运行；只有显式设置
 `RUN_ONLINE_RL_TRAINING_ST=1` 才会启动完整训练。
+
+真实训练系统测试为每次运行创建独占、可回收的 Redis 容器。请不要设置
+`ONLINE_RL_TRAINING_REDIS_URL` 指向已有实例：空库或只有 `rl:` 键均不能证明测试所有权，
+测试会在连接前拒绝该配置。Docker 不可用时，请先准备可创建独占容器的测试环境。

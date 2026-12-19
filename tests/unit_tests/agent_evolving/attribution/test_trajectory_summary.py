@@ -295,7 +295,7 @@ async def test_invalid_leaf_reports_keep_summary_and_identify_candidate_without_
             return reply(report)
     model = InvalidLeaf()
     tree = await summarize_trajectory(model=model, nodes_by_agent={"A": [node(0)]})
-    assert len(model.calls) == 2 and tree.status == "degraded"
+    assert len(model.calls) == 2 and tree.status == "completed"
     assert tree.turns["A"][0].segments[0].narrative and tree.problems == []
     assert len(tree.warnings) == 1
     assert tree.warnings[0]["message"].startswith("candidate 0: " + reason)
@@ -532,42 +532,92 @@ async def test_missing_problem_is_retained_unless_explicitly_dismissed(dismiss):
 
 
 @pytest.mark.asyncio
-async def test_truncated_model_output_is_retried_not_marked_success():
+@pytest.mark.parametrize("failed_attempts", [3, 4])
+@pytest.mark.parametrize("failure", ["truncated", "missing_tool_call"])
+async def test_invalid_model_output_is_retried_not_marked_success(failed_attempts, failure):
     events = []
     class Retry(Model):
         async def invoke(self, messages, tools, **kwargs):
-            first = not self.calls
+            should_fail = len(self.calls) < failed_attempts
             result = await super().invoke(messages, tools, **kwargs)
-            if first:
-                result["finish_reason"] = "length"
+            if should_fail:
+                if failure == "truncated":
+                    result["finish_reason"] = "length"
+                else:
+                    result["tool_calls"] = []
             return result
     class Sink:
         def report(self, event):
             events.append(event)
     model = Retry()
     tree = await summarize_trajectory(model=model, nodes_by_agent={"A": [node(0)]}, status_sink=Sink())
-    assert tree.status == "completed" and len(model.calls) == 3
-    assert any(e.status == "failed" and "finish_reason=length" in e.error for e in events)
-    assert "model output truncated" in model.calls[1][0]["retry_feedback"]
+    if failed_attempts == 3:
+        assert tree.status == "completed" and len(model.calls) == 5
+    else:
+        assert tree.status == "failed" and len(model.calls) == 4
+    error = "model output truncated" if failure == "truncated" else "expected one report_summary tool call"
+    assert any(e.status == "failed" and error in e.error for e in events)
+    assert error in model.calls[1][0]["retry_feedback"]
 
 
 @pytest.mark.asyncio
-async def test_provider_context_overflow_shortens_only_long_fields_and_preserves_source():
+@pytest.mark.parametrize("failure, attempts, delays", [
+    (401, 1, []), (503, 4, [0.25, 0.5, 1.0]), (429, 8, [3.0] * 7),
+    ("timeout", 4, [0.25, 0.5, 1.0]), ("context", 1, []),
+])
+async def test_summary_retry_budget_depends_on_failure(monkeypatch, failure, attempts, delays):
+    from types import SimpleNamespace
+
+    observed_delays = []
+
+    async def record_delay(delay):
+        observed_delays.append(delay)
+
+    class Unavailable:
+        calls = 0
+
+        async def invoke(self, *args, **kwargs):
+            self.calls += 1
+            if failure == "timeout":
+                raise TimeoutError
+            if failure == "context":
+                raise ValueError("context_length_exceeded")
+            error = RuntimeError("provider error")
+            error.response = SimpleNamespace(status_code=failure, headers={"Retry-After": "3"})
+            raise error
+
+    monkeypatch.setattr(asyncio, "sleep", record_delay)
+    model = Unavailable()
+    tree = await summarize_trajectory(model=model, nodes_by_agent={"A": [node(0)]})
+    assert model.calls == attempts and observed_delays == delays
+    assert tree.status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_attempts", [1, 3, 4])
+async def test_provider_context_overflow_shortens_only_long_fields_and_preserves_source(failed_attempts):
     class Overflow(Model):
         async def invoke(self, messages, tools, **kwargs):
-            if not self.calls:
+            if len(self.calls) < failed_attempts:
                 self.calls.append((json.loads(messages[-1]["content"]), messages, tools, kwargs))
                 raise ValueError("context_length_exceeded")
             return await super().invoke(messages, tools, **kwargs)
     nodes = [replace(node(i), content="long source " * 3000) for i in range(48)]
     model = Overflow()
     tree = await summarize_trajectory(model=model, nodes_by_agent={"A": nodes})
-    second = model.calls[1][0]["input"]["primary"]
-    assert len(second) == 48 and [x["node_id"] for x in second] == [n.node_id for n in nodes]
-    assert all("truncated_fields" in x for x in second)
+    for call, field_limit in zip(model.calls[1:4], (8192, 4096, 2048)):
+        if "primary" not in call[0]["input"]:
+            break
+        primary = call[0]["input"]["primary"]
+        assert [x["node_id"] for x in primary] == [n.node_id for n in nodes]
+        assert all(field_limit - 1 <= len(x["content"]) <= field_limit for x in primary)
+        assert all(x["content"].count("[context overflow: middle text omitted]") == 1 for x in primary)
+        assert all("content" in x["truncated_fields"] for x in primary)
     assert all(n.content == "long source " * 3000 for n in nodes)
-    assert tree.turns["A"][0].segments[0].status == "degraded"
-    assert any(w["code"] == "input_truncated" for w in tree.warnings)
+    expected = "failed" if failed_attempts == 4 else "completed"
+    assert len(model.calls) == (4 if expected == "failed" else failed_attempts + 2)
+    assert tree.status == tree.turns["A"][0].segments[0].status == expected
+    assert sum(w["code"] == "input_truncated" for w in tree.warnings) == 1
 
 
 @pytest.mark.asyncio
@@ -593,7 +643,7 @@ async def test_readable_summary_failure_does_not_discard_technical_result():
             report.pop("display_summary")
             return reply(report)
     tree = await summarize_trajectory(model=NoDisplay(), nodes_by_agent={"A": [node(0)]})
-    assert tree.status == "degraded" and tree.trajectory_summary and not tree.display_summary
+    assert tree.status == "completed" and tree.trajectory_summary and not tree.display_summary
     assert any(w["code"] == "display_summary_missing" for w in tree.warnings)
 
 
@@ -602,9 +652,9 @@ async def test_readable_summary_failure_does_not_discard_technical_result():
     ([node(0, turn="")], "turn_identity_fallback"),
     ([node(0), replace(node(1), turn_number=2)], "turn_number_conflict"),
 ])
-async def test_turn_structure_warning_degrades_tree_without_discarding_summary(nodes, warning_code):
+async def test_turn_structure_warning_keeps_tree_completed(nodes, warning_code):
     tree = await summarize_trajectory(model=Model(), nodes_by_agent={"A": nodes})
-    assert tree.status == "degraded"
+    assert tree.status == "completed"
     assert tree.trajectory_summary and tree.display_summary
     assert [warning["code"] for warning in tree.warnings] == [warning_code]
 
@@ -840,7 +890,7 @@ async def test_batch_problem_evidence_cannot_cross_segment_boundaries():
         "A": [node(0, turn="t0"), node(1, turn="t1")]})
     assert all(not t.segments[0].problems for t in tree.turns["A"])
     assert all(t.segments[0].status == "completed" for t in tree.turns["A"])
-    assert tree.status == "degraded"
+    assert tree.status == "completed"
     assert len(tree.warnings) == 1 and tree.warnings[0]["code"] == "problem_rejected"
 
 

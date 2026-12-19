@@ -3,6 +3,7 @@
 from openjiuwen.core.common.clients import get_client_registry
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.logging import llm_logger
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.llm.schema.config import (
     LLMApiMode,
@@ -33,10 +34,26 @@ def _implementation_provider(client_config: ModelClientConfig) -> str:
     return ProviderType.OpenAI.value
 
 
+def _uses_responses_api(client_config: ModelClientConfig) -> bool:
+    return _value(getattr(client_config, "api_mode", None)) == LLMApiMode.Responses.value
+
+
+def _warn_responses_mode_ignored(client_config: ModelClientConfig, client_name: str) -> None:
+    if _uses_responses_api(client_config):
+        llm_logger.warning(
+            "api_mode='responses' is ignored for client_provider=%s: %s does not use the OpenAI Responses API.",
+            _value(client_config.client_provider),
+            client_name,
+        )
+
+
 def _builtin_model_client(provider, client_config: ModelClientConfig, model_config: ModelRequestConfig):
     if client_config is None:
         return None
     if provider == ProviderType.OpenAI.value:
+        if _uses_responses_api(client_config):
+            from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
+            return ResponsesModelClient(model_config=model_config, model_client_config=client_config)
         from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
         return OpenAIModelClient(model_config=model_config, model_client_config=client_config)
 
@@ -46,11 +63,13 @@ def _builtin_model_client(provider, client_config: ModelClientConfig, model_conf
 
     if provider == ProviderType.Anthropic.value:
         from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import AnthropicModelClient
+        _warn_responses_mode_ignored(client_config, "AnthropicModelClient")
         return AnthropicModelClient(model_config=model_config, model_client_config=client_config)
 
     if provider == ProviderType.IntelliRouter.value:
         from openjiuwen.core.foundation.llm.model_clients.intelli_router_model_client import \
             IntelliRouterModelClient
+        _warn_responses_mode_ignored(client_config, "IntelliRouterModelClient")
         return IntelliRouterModelClient(model_config=model_config, model_client_config=client_config)
     return None
 
@@ -92,3 +111,18 @@ def create_model_client(client_config: ModelClientConfig, model_config: ModelReq
                       f" {supported_types}"
         )
     return client
+
+
+def uses_responses_api(client_config: ModelClientConfig) -> bool:
+    """Whether the built-in client that ``create_model_client`` picks for this config calls the Responses API.
+
+    That is the ChatGPT-login client, and the OpenAI client with ``api_mode="responses"``,
+    OpenAI-compatible providers such as OpenRouter included. Only the built-in routing is
+    followed: for a client that ``create_model_client`` takes from the client registry under
+    a provider name of its own, this is False, even if that client calls the Responses API.
+    """
+    config = normalize_model_client_config(client_config)
+    provider = _implementation_provider(config)
+    if provider == ProviderType.OpenAIAccount.value:
+        return True
+    return provider == ProviderType.OpenAI.value and _value(config.api_mode) == LLMApiMode.Responses.value

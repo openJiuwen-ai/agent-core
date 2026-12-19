@@ -11,7 +11,9 @@ Each step that is an operation of its own is a real event trigger, so a caller
 can request it separately and read the same result.
 """
 
+import asyncio
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -52,11 +54,12 @@ from openjiuwen.core.extension.management.types import (
     UninstallRequest,
 )
 from openjiuwen.core.extension.manifest import has_manifest, load_manifest
-from openjiuwen.core.extension.package_manager import PackageManager
+from openjiuwen.core.extension.package_manager import OpenedSource, PackageManager
+from openjiuwen.core.extension.runtime import ActivationCandidate, PublishResult
 from openjiuwen.core.extension.schema.manifest import Manifest
 from openjiuwen.core.extension.schema.mcp import McpServerSpec, declarations
 from openjiuwen.core.extension.schema.records import ActivationReport, ActivePackageRecord, ExtensionPlan
-from openjiuwen.core.extension.selection import resolve_install_set
+from openjiuwen.core.extension.selection import check_host_compatibility, resolve_install_set
 from openjiuwen.core.extension.versions import parse_version
 
 
@@ -72,12 +75,22 @@ def _unknown_event(error: Exception) -> bool:
     return isinstance(error, ValidationError) and error.status is StatusCode.EVENTS_UNKNOWN_EVENT_INVALID
 
 
+async def _open_source(manager: PackageManager, source: Path) -> OpenedSource:
+    """Read the host switch off the event loop and release any extracted ZIP on cancellation."""
+    if manager.switches is None:
+        return manager.open_source(source)
+    with ExitStack() as cleanup:
+        opened = await run_file_operation(lambda: cleanup.enter_context(manager.open_source(source)))
+        cleanup.pop_all()
+        return opened
+
+
 async def handle_package_parse(request: ParseRequest) -> ParseResult:
     """Read one local source: package root, manifest, and entry boundaries."""
     context = _management_context(request.bus)
     source = Path(request.source)
     try:
-        opened = context.package_manager.open_source(source)
+        opened = await _open_source(context.package_manager, source)
     except ExtensionFailure as exc:
         return ParseResult(source=source, error=exc.as_error())
     if is_bundle_document(read_bundle_json(opened.root)):
@@ -109,6 +122,7 @@ async def handle_package_resolve(request: ResolveRequest) -> ResolveResult:
             context.runtime.active_packages(),
             context.host_version,
             external_packages=tuple((await context.install_report.read_packages()).values()),
+            conflict_detection=context.install_report.conflict_detection,
         )
         return ResolveResult(
             operation="install",
@@ -156,9 +170,8 @@ async def handle_package_query(request: QueryRequest) -> QueryResult:
     active = runtime.active_packages()
     domain = context.package_manager.domain
     installed_roots: list[Path] = []
-    for manifest, root in _package_roots(context.package_manager):
-        if request.package_id is not None and manifest.package_id != request.package_id:
-            continue
+    roots = await run_file_operation(lambda: _package_roots(context.package_manager, request.package_id))
+    for manifest, root in roots:
         if (request.package_id == manifest.package_id and domain is not None
                 and manifest.domain != domain):
             raise ExtensionFailure(StatusCode.EXTENSION_DOMAIN_MISMATCH,
@@ -352,7 +365,7 @@ async def _handle_package_reload(
     if not has_manifest(root):
         root = record.root
     try:
-        manifest = load_manifest(root)
+        manifest = await run_file_operation(lambda: context.package_manager.read_manifest(root, require_domain=False))
     except ExtensionFailure as exc:
         return _single("reload", package_id, exc.as_error())
     error = context.runtime.check_reload(
@@ -392,6 +405,7 @@ async def _plan_and_apply_report(
     operation_token: PackageOperationToken,
     *,
     store_copy_created: bool = False,
+    previous_host_enable: bool | None = None,
 ) -> ActivationReport:
     planned = await bus.trigger(
         Event(
@@ -417,6 +431,7 @@ async def _plan_and_apply_report(
                 manifest=manifest,
                 operation_token=operation_token,
                 store_copy_created=store_copy_created,
+                previous_host_enable=previous_host_enable,
             ),
         )
     )
@@ -458,7 +473,8 @@ async def _install_batch(
         failed.add(rejection.package_id)
         reports.append(_report(rejection.package_id, "install", rejection.error))
     for manifest in resolved.ordered:
-        blocked = sorted(
+        deferred = context.install_report.conflict_detection and not manifest.enable
+        blocked = [] if deferred else sorted(
             item.package_id for item in manifest.requires_packages if item.package_id in failed
         )
         if blocked:
@@ -492,6 +508,8 @@ async def _install_one(
     cleanup_pending = False
     try:
         context.package_manager.validate_manifest(manifest)
+        if not startup:
+            context.package_manager.require_mutable(manifest.package_id)
         token = await service.begin_operation(manifest, "install", startup=startup)
         await service.wait_for_dependencies(token)
         await service.validate_operation(token, manifest, "install")
@@ -555,12 +573,14 @@ async def _managed_existing(
     result = None
     cleanup_pending = False
     try:
+        manager.require_mutable(request.package_id)
         if record is not None:
-            manifest = _manifest_for_record(record) if operation == "uninstall" else load_manifest(
-                record.root, require_domain=manager.require_domain,
-            )
+            if operation == "uninstall":
+                manifest = _manifest_for_record(record)
+            else:
+                manifest = await run_file_operation(lambda: manager.read_manifest(record.root))
         else:
-            roots = _package_roots(manager, request.package_id)
+            roots = await run_file_operation(lambda: _package_roots(manager, request.package_id))
             if not roots:
                 states = await service.read_packages(request.package_id)
                 state = states.get(request.package_id)
@@ -664,23 +684,60 @@ async def set_package_enabled(
     bus: ExtensionEventBusProtocol,
     package_id: str,
     enabled: bool,
+    *,
+    root: Path | None = None,
 ) -> ActivationReport:
     """Enable or disable one installed package without deleting its copy.
 
     This Registry-facing function composes the existing install and uninstall
-    lifecycles while preserving the install directory. Hosts supply only a
-    generic package identifier and desired boolean state.
+    lifecycles while preserving the install directory. A host that limits
+    discovery to an accepted snapshot can pin an exact standalone root.
     """
     if not isinstance(enabled, bool):
         raise ExtensionFailure(StatusCode.EXTENSION_MANIFEST_INVALID, reason="enable must be a boolean")
-    manifest, root = _installed_manifest(context, package_id)
+    manager = context.package_manager
+    manager.require_mutable(package_id)
     active = context.runtime.get_active(package_id)
+    use_active = manager.switches is not None if enabled else context.install_report.conflict_detection
+    if root is not None:
+        root = manager.require_managed_root(root)
+        manifest = await run_file_operation(lambda: manager.read_manifest(root))
+        manager.validate_manifest(manifest)
+        standalone = not manifest.is_bundle and not manager.is_managed_root(root)
+        expected_root = manager.store / package_id / manifest.version
+        matches_copy = standalone and manifest.package_id == package_id and root == expected_root
+        if not matches_copy or manager.version_dir(package_id, manifest.version) != root:
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_SOURCE_INVALID, reason="expected the selected standalone package copy",
+            )
+        if active is not None and active.root.resolve() != root:
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_PACKAGE_BUSY, package_id=package_id, reason="another copy is active",
+            )
+    elif active is not None and use_active:
+        # A newer installed copy may differ from the instance whose switch the user is changing.
+        root = active.root
+        manifest = await run_file_operation(lambda: manager.read_manifest(root))
+        manager.validate_manifest(manifest)
+        if manifest.package_id != package_id or manifest.version != active.version:
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_MANIFEST_INVALID, reason="active package identity changed",
+            )
+    else:
+        manifest, root = await run_file_operation(
+            lambda: _installed_manifest(context, package_id, disabling=not enabled)
+        )
+    if active is not context.runtime.get_active(package_id):
+        raise ExtensionFailure(
+            StatusCode.EXTENSION_PACKAGE_BUSY, package_id=package_id, reason="active copy changed during lookup",
+        )
     if enabled and active is not None:
-        return _state_report(package_id, "enable", active.generation)
+        if manager.switches is None or manifest.enable:
+            return _state_report(package_id, "enable", active.generation)
     if not enabled and active is None and not manifest.enable:
         return _state_report(package_id, "disable", None)
     if enabled:
-        return await _enable_installed_package(context, bus, manifest, root)
+        return await _enable_installed_package(context, bus, manifest, root, active=active)
     return await _disable_installed_package(context, bus, manifest)
 
 
@@ -692,7 +749,7 @@ def _package_roots(
     result: list[tuple[Manifest, Path]] = []
     for root in manager.list_installed():
         try:
-            manifest = load_manifest(root, require_domain=manager.require_domain)
+            manifest = manager.read_manifest(root)
         except ExtensionFailure:
             continue
         if package_id is not None and manifest.package_id != package_id:
@@ -701,7 +758,9 @@ def _package_roots(
     return result
 
 
-def _installed_manifest(context: ManagementContext, package_id: str) -> tuple[Manifest, Path]:
+def _installed_manifest(
+    context: ManagementContext, package_id: str, *, disabling: bool,
+) -> tuple[Manifest, Path]:
     """Return the highest verified managed version for one package identifier."""
     candidates: list[tuple[Manifest, Path]] = []
     for manifest, root in _package_roots(context.package_manager, package_id):
@@ -722,7 +781,47 @@ def _installed_manifest(context: ManagementContext, package_id: str) -> tuple[Ma
             package_id=package_id,
             reason="no managed install copy",
         )
-    return max(candidates, key=lambda item: parse_version(item[0].version))
+    selected = max(candidates, key=lambda item: parse_version(item[0].version))
+    if disabling and context.install_report.conflict_detection and not selected[0].enable:
+        # No active instance and the highest version is already off. Lower
+        # versions may be retained for rollback. Never rewrite them by guess.
+        if any(manifest.enable for manifest, _ in candidates):
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_PACKAGE_BUSY, package_id=package_id,
+                reason="another installed version is enabled, specify its standalone root",
+            )
+    return selected
+
+
+def _save_host_switch(manager: PackageManager, manifest: Manifest, enabled: bool) -> OperationError | None:
+    """Preserve host errors and report unexpected storage failures without leaking file paths."""
+    if manager.switches is None:
+        return operation_error(StatusCode.EXTENSION_INSTALL_COPY_FAILED, reason="host switch policy is unavailable")
+    try:
+        manager.set_enabled(manifest.package_id, manifest.version, enabled)
+    except ExtensionFailure as exc:
+        return exc.as_error()
+    except Exception:
+        logger.exception("could not save the host switch for %s", manifest.package_id)
+        return operation_error(StatusCode.EXTENSION_INSTALL_COPY_FAILED, reason="could not save the host switch")
+    return None
+
+
+async def _repair_active_switch(
+    context: ManagementContext, active: ActivePackageRecord, manifest: Manifest, token: PackageOperationToken,
+) -> ActivationReport:
+    """Repair the saved choice without publishing the active generation a second time."""
+    manager = context.package_manager
+    current = context.runtime.get_active(manifest.package_id)
+    if current is not active or manager.version_dir(manifest.package_id, manifest.version) != active.root:
+        raise ExtensionFailure(
+            StatusCode.EXTENSION_PACKAGE_BUSY, package_id=manifest.package_id, reason="active copy changed",
+        )
+    with context.install_report.operation_scope(token):
+        error = await run_file_operation(lambda: _save_host_switch(manager, manifest, True))
+    if error is not None:
+        return _report(manifest.package_id, "enable", error)
+    return _state_report(manifest.package_id, "enable", active.generation)
 
 
 async def _enable_installed_package(
@@ -732,40 +831,47 @@ async def _enable_installed_package(
     root: Path,
     *,
     skip_dependencies: bool = False,
+    active: ActivePackageRecord | None = None,
 ) -> ActivationReport:
     service = context.install_report
+    manager = context.package_manager
     if manifest.is_bundle:
         raise ExtensionFailure(
             StatusCode.EXTENSION_SOURCE_INVALID,
             reason="a bundle root is managed by the host container layer",
         )
     target_manifest = replace(manifest, enable=True)
+    if service.conflict_detection:
+        host_error = check_host_compatibility(target_manifest, context.host_version)
+        if host_error is not None:
+            return _report(target_manifest.package_id, "enable", host_error)
     token = None
     report = None
     enable_written = False
     try:
-        token = await service.begin_operation(
-            target_manifest, "install", skip_dependencies=skip_dependencies,
-        )
+        # An existing instance needs the same ownership and dependency checks as a reload.
+        operation: PlanOperation = "install" if active is None else "reload"
+        token = await service.begin_operation(target_manifest, operation, skip_dependencies=skip_dependencies)
         await service.wait_for_dependencies(token)
-        await service.validate_operation(token, target_manifest, "install")
-        with service.operation_scope(token):
-            await run_file_operation(
-                lambda: context.package_manager.set_enabled(
-                    target_manifest.package_id,
-                    target_manifest.version,
-                    True,
+        await service.validate_operation(token, target_manifest, operation)
+        if active is not None:
+            report = await _repair_active_switch(context, active, target_manifest, token)
+            return report
+        if manager.switches is None:
+            with service.operation_scope(token):
+                await run_file_operation(
+                    lambda: manager.set_enabled(target_manifest.package_id, target_manifest.version, True)
                 )
-            )
-        enable_written = True
+            enable_written = True
         report = await _plan_and_apply_report(
             bus,
             "install",
             target_manifest,
             root,
             token,
+            previous_host_enable=manifest.enable if manager.switches is not None else None,
         )
-        if report.status == "FAILED":
+        if report.status == "FAILED" and enable_written:
             with service.operation_scope(token):
                 await run_file_operation(
                     lambda: context.package_manager.set_enabled(
@@ -775,6 +881,12 @@ async def _enable_installed_package(
                     )
                 )
             enable_written = False
+    except asyncio.CancelledError as exc:
+        if manager.switches is not None and context.runtime.get_active(manifest.package_id) is active:
+            # No new generation reached the bus. Clear the reservation so a later attempt can run.
+            error = operation_error(StatusCode.EXTENSION_LOAD_FAILED, reason="enable cancelled before publication")
+            report = _report(manifest.package_id, "enable", error)
+        raise exc
     except ExtensionFailure as exc:
         report = _report(target_manifest.package_id, "install", exc.as_error())
         if enable_written:
@@ -905,6 +1017,43 @@ async def _apply_load(context: ManagementContext, request: ApplyRequest) -> Acti
         return await _apply_load_locked(context, request)
 
 
+async def _publish_install(
+    context: ManagementContext, request: ApplyRequest, candidate: ActivationCandidate,
+) -> PublishResult:
+    """Commit a host switch only after preparation and before the first handler becomes visible."""
+    manifest = request.manifest
+    saved = False
+
+    def save_switch() -> OperationError | None:
+        nonlocal saved
+        error = _save_host_switch(context.package_manager, manifest, True)
+        saved = error is None
+        return error
+
+    published = None
+    restore_error = None
+    try:
+        if request.previous_host_enable is not None:
+            error = await run_file_operation(save_switch)
+            if error is not None:
+                return PublishResult((), error)
+        published = context.runtime.publish(candidate, request.plan, context.bus, manifest=manifest)
+    finally:
+        if published is None:
+            context.runtime.abort(candidate)
+        # The file worker can finish a write even when its caller was cancelled.
+        failed = published is None or published.error is not None
+        if saved and failed and request.previous_host_enable is False:
+            restore_error = await run_file_operation(
+                lambda: _save_host_switch(context.package_manager, manifest, False),
+            )
+            if restore_error is not None:
+                logger.error("could not restore the switch for %s: %s", manifest.package_id, restore_error.message)
+    if restore_error is not None:
+        return PublishResult((), restore_error)
+    return published
+
+
 async def _apply_load_locked(context: ManagementContext, request: ApplyRequest) -> ActivationReport:
     """Load an install or reload plan and publish it in one pass."""
     plan = request.plan
@@ -926,12 +1075,7 @@ async def _apply_load_locked(context: ManagementContext, request: ApplyRequest) 
             context.runtime.abort(prepared.candidate)
             return _failed(plan, released)
     if plan.operation == "install":
-        published = context.runtime.publish(
-            prepared.candidate,
-            plan,
-            context.bus,
-            manifest=request.manifest,
-        )
+        published = await _publish_install(context, request, prepared.candidate)
     else:
         published = context.runtime.replace_published(
             prepared.candidate,

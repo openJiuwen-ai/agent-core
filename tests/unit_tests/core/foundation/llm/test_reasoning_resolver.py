@@ -1260,18 +1260,97 @@ def test_reasoning_capability_describes_always_on_and_unsupported_models() -> No
 def test_always_on_profile_ignores_an_invalid_disable_request() -> None:
     plan = resolve_reasoning_plan(
         ModelClientConfig(
-            client_provider="OpenRouter",
+            client_provider="OpenAI",
             api_key="sk-test",
-            api_base="https://openrouter.ai/api/v1",
+            api_base="https://api.moonshot.cn/v1",
         ),
         ModelRequestConfig(
-            model="moonshotai/kimi-k3",
+            model="kimi-k3",
             reasoning=ReasoningConfig(mode="disabled"),
         ),
     )
 
     assert plan.sdk_params == {}
     assert plan.extra_body == {}
+
+
+# Chat and Anthropic mode endpoints of each host; a self-hosted gateway stands in where a host has no Anthropic one.
+_MODE_HOSTS = {
+    "openai": (("OpenAI", "https://api.openai.com/v1"), ("OpenAI", "https://api.openai.com/v1")),
+    "zhipu": (
+        ("OpenAI", "https://open.bigmodel.cn/api/paas/v4"),
+        ("Anthropic", "https://open.bigmodel.cn/api/anthropic"),
+    ),
+    "openrouter": (("OpenAI", "https://openrouter.ai/api/v1"), ("Anthropic", "https://openrouter.ai/api")),
+    "dashscope": (
+        ("OpenAI", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        ("Anthropic", "https://dashscope.aliyuncs.com/apps/anthropic"),
+    ),
+    "minimax": (("OpenAI", "https://api.minimax.io/v1"), ("Anthropic", "https://api.minimax.io/anthropic")),
+    "moonshot": (("OpenAI", "https://api.moonshot.cn/v1"), ("Anthropic", "https://api.moonshot.cn/anthropic")),
+    "siliconflow": (("SiliconFlow", "https://api.siliconflow.cn/v1"), ("Anthropic", "http://10.0.0.5:8000/anthropic")),
+    "custom": (("OpenAI", "http://10.0.0.5:8000/v1"), ("Anthropic", "http://10.0.0.5:8000/anthropic")),
+}
+_NOTHING = ({}, {})
+_BODY_EFFORT_NONE = ({}, {"reasoning": {"effort": "none"}})
+_BODY_THINKING_OFF = ({}, {"thinking": {"type": "disabled"}})
+_SDK_THINKING_OFF = ({"thinking": {"type": "disabled"}}, {})
+
+
+@pytest.mark.parametrize(
+    "host, model, chat_off, anthropic_off",
+    [
+        # The Chat changes the capability rows make on purpose; Anthropic mode keeps its request.
+        ("openai", "gpt-6-astra", _NOTHING, _SDK_THINKING_OFF),
+        ("zhipu", "glm-5.3", _NOTHING, _SDK_THINKING_OFF),
+        ("zhipu", "glm-5.4", _NOTHING, _SDK_THINKING_OFF),
+        ("openrouter", "moonshotai/kimi-k3", _BODY_EFFORT_NONE, _NOTHING),
+        # Rows that change only Responses mode: Chat and Anthropic mode keep their requests.
+        ("openrouter", "openai/gpt-6.2-sol", _BODY_EFFORT_NONE, _SDK_THINKING_OFF),
+        ("openrouter", "qwen/qwen3.8-max", _BODY_EFFORT_NONE, _BODY_EFFORT_NONE),
+        ("openrouter", "minimax/minimax-m3.1-flash", _BODY_EFFORT_NONE, _BODY_EFFORT_NONE),
+        ("dashscope", "glm-5.3", _BODY_THINKING_OFF, _SDK_THINKING_OFF),
+        ("minimax", "minimax-m3.1-flash", _BODY_THINKING_OFF, _SDK_THINKING_OFF),
+        ("siliconflow", "gpt-6-astra", ({"reasoning_effort": "none"}, {}), _SDK_THINKING_OFF),
+        ("custom", "minimax-m3.1-flash", _BODY_THINKING_OFF, _SDK_THINKING_OFF),
+        ("custom", "glm-5.3", _BODY_THINKING_OFF, _SDK_THINKING_OFF),
+        ("moonshot", "glm-5.4", _BODY_THINKING_OFF, _SDK_THINKING_OFF),
+        ("minimax", "glm-5.3-flash", _BODY_THINKING_OFF, _SDK_THINKING_OFF),
+        ("openrouter", "z-ai/glm-5.3", _BODY_THINKING_OFF, _SDK_THINKING_OFF),
+    ],
+)
+def test_thinking_off_in_chat_and_anthropic_mode_for_rows_with_a_responses_capability(
+    host, model, chat_off, anthropic_off
+) -> None:
+    for (provider, api_base), protocol, expected in zip(
+        _MODE_HOSTS[host], (LLMApiMode.ChatCompletions, LLMApiMode.AnthropicMessages), (chat_off, anthropic_off)
+    ):
+        plan = resolve_reasoning_plan(
+            ModelClientConfig(client_provider=provider, api_key="sk-test", api_base=api_base, api_mode=protocol),
+            ModelRequestConfig(model=model, reasoning=ReasoningConfig(mode="disabled")),
+        )
+
+        assert (plan.sdk_params, plan.extra_body) == expected, protocol.value
+
+
+@pytest.mark.parametrize(
+    "host, model",
+    [
+        ("dashscope", "glm-5.3"),
+        ("minimax", "minimax-m3.1-flash"),
+        ("openrouter", "minimax/minimax-m3.1-flash"),
+        ("custom", "minimax-m3.1-flash"),
+        ("custom", "glm-5.4"),
+    ],
+)
+def test_toggle_only_rows_offer_on_and_off_outside_responses_mode(host, model) -> None:
+    """Chat and Anthropic mode can only switch these models' thinking on or off; Responses mode sends an effort."""
+    (provider, api_base), _ = _MODE_HOSTS[host]
+    for protocol in ("chat_completions", "anthropic_messages"):
+        capability = get_reasoning_capability(provider=provider, model=model, protocol=protocol, api_base=api_base)
+        assert capability.options == ("off", "on"), protocol
+    responses = get_reasoning_capability(provider=provider, model=model, protocol="responses", api_base=api_base)
+    assert responses.options and "off" not in responses.options
 
 
 def test_dashscope_qwen38_capability_aligned_across_protocols() -> None:

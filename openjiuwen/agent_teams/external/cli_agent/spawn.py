@@ -129,7 +129,9 @@ def descriptor_from_context(ctx: TeamRuntimeContext) -> TeamJoinDescriptor:
         # They must resolve against the same mode axes or the member gets a
         # prompt describing tools it does not have.
         dispatch_mode=dispatch_mode,
+        enable_message_delivery_modes=team_spec.enable_message_delivery_modes,
         enable_member_messaging=team_spec.enable_member_messaging,
+        enable_task_verification=ctx.task_verification(team_spec.enable_task_verification),
         max_subtask_depth=team_spec.max_subtask_depth,
         teammate_mode=teammate_mode,
         db_config=ctx.db_config,
@@ -382,6 +384,7 @@ async def build_cli_runtime(
     resume_external_backend: bool = False,
     member_agent_id: str | None = None,
     team_context_tracker: Any = None,
+    extension_bus: Any = None,
 ) -> MemberRuntimeLike:
     """Build the member runtime for ``ctx.cli_agent``.
 
@@ -391,6 +394,15 @@ async def build_cli_runtime(
     one-shot CLIs (openclaw / hermes) return a :class:`ReinvokeCliRuntime` that
     launches a fresh subprocess per turn. The returned runtime owns its
     subprocess(es); ``aclose`` tears down.
+
+    With ``extension_bus`` wired, a declared ``cli_agent`` name that no
+    known backend resolves (SDK, adapter, registered provider) runs the
+    ``team.create_harness`` extension chain — a matching handler supplies
+    the unstarted harness; no bus or no matching handler fails explicitly.
+    Every known backend keeps its local construction as the only path: the
+    SDK backends' launch parameters are statically declared on the spec,
+    registered providers build through ``resolve_provider().create``
+    directly, and adapter backends have no creation config surface at all.
 
     Args:
         ctx: Member runtime context; ``ctx.cli_agent`` names the backend.
@@ -525,6 +537,43 @@ async def build_cli_runtime(
             external_model_config=external_model_config,
             fallback_external_model_config=fallback_external_model_config,
             promote_fallback_model=promote_fallback_model,
+            system_prompt=system_prompt,
+            system_prompt_mode=system_prompt_mode,
+            skills=skills,
+            skill_conflict=skill_conflict,
+            extra_env=extra_env,
+            resume_external_backend=resume_external_backend,
+            member_agent_id=member_agent_id,
+            team_context_tracker=team_context_tracker,
+        )
+    if backend is None:
+        # Spec-declared name no known backend recognizes: a plugin supplies
+        # the harness through the same ``team.create_harness`` chain, with no
+        # default creator — no bus or no matching handler fails explicitly.
+        unsupported = {
+            "command_override": command_override,
+            "codex_bin": codex_bin,
+            "ssh_transport": ssh_transport,
+            "claude_turn_idle_timeout_s": claude_turn_idle_timeout_s,
+            "claude_max_buffer_size": claude_max_buffer_size,
+            "codex_turn_idle_timeout_s": codex_turn_idle_timeout_s,
+            "codex_turn_idle_retries": codex_turn_idle_retries,
+        }
+        configured = sorted(name for name, value in unsupported.items() if value is not None)
+        if configured:
+            raise_error(
+                StatusCode.AGENT_TEAM_CONFIG_INVALID,
+                reason=f"plugin-supplied cli agent '{ctx.cli_agent}' does not support: {', '.join(configured)}",
+            )
+        return await _build_extension_member_runtime(
+            ctx,
+            descriptor,
+            extension_bus=extension_bus,
+            cwd=cwd,
+            cli_path=cli_path,
+            inject_mcp=inject_mcp,
+            mcp_server_name=mcp_server_name,
+            mcp_server_command=mcp_server_command,
             system_prompt=system_prompt,
             system_prompt_mode=system_prompt_mode,
             skills=skills,
@@ -761,6 +810,39 @@ def _member_context(
         cwd=cwd,
         metadata={"team_name": descriptor.team_name, "role": ctx.role.value},
     )
+
+
+async def _create_harness_via_bus(
+    ctx: TeamRuntimeContext,
+    descriptor: TeamJoinDescriptor,
+    *,
+    provider: str,
+    bus: Any,
+    config: dict[str, Any],
+) -> Any:
+    """Run the ``team.create_harness`` chain for a plugin-supplied member.
+
+    The chain sees the creation config in mapping form; a matching handler
+    supplies the unstarted harness instance. The chain reaching its CORE
+    end (no handler supplied) and a missing bus are both explicit
+    failures — the caller checks the bus first and raises with the member
+    context.
+    """
+    from openjiuwen.agent_teams.extensions.events import build_team_harness
+    from openjiuwen.agent_teams.extensions.models import TeamHarnessCreateInput
+
+    team_name = (ctx.team_spec.team_name if ctx.team_spec else None) or descriptor.team_name
+    output = await build_team_harness(
+        TeamHarnessCreateInput(
+            team_name=team_name,
+            member_name=ctx.member_name,
+            provider=provider,
+            config=dict(config),
+        ),
+        bus=bus,
+        session_id=descriptor.session_id,
+    )
+    return output.harness
 
 
 def _is_native_endpoint(config: ExternalCliModelConfig | None) -> bool:
@@ -1009,6 +1091,7 @@ def _build_provider_member_runtime(
     resume_external_backend: bool,
     member_agent_id: str | None,
     team_context_tracker: Any,
+    harness_override: Any = None,
 ) -> ExternalHarnessMemberRuntime:
     """Build a member runtime on a third-party harness provider.
 
@@ -1028,19 +1111,21 @@ def _build_provider_member_runtime(
     """
     provider_name = ctx.cli_agent or ""
     env = _with_home_env({**dict(os.environ), **(extra_env or {}), **descriptor.to_env()})
-    config: dict[str, Any] = {
-        "cwd": cwd,
-        "env": env,
-        "inherit_process_env": False,
-        "skills": skills,
-        "skill_conflict": skill_conflict,
-    }
-    if cli_path is not None:
-        config["cli_path"] = cli_path
-    if system_prompt_mode is not None:
-        config["system_prompt_mode"] = system_prompt_mode
-    config.update(_member_model_config(provider_name, external_model_config, fallback_external_model_config))
-    harness = resolve_provider(provider_name).create(config)
+    harness = harness_override
+    if harness is None:
+        config: dict[str, Any] = {
+            "cwd": cwd,
+            "env": env,
+            "inherit_process_env": False,
+            "skills": skills,
+            "skill_conflict": skill_conflict,
+        }
+        if cli_path is not None:
+            config["cli_path"] = cli_path
+        if system_prompt_mode is not None:
+            config["system_prompt_mode"] = system_prompt_mode
+        config.update(_member_model_config(provider_name, external_model_config, fallback_external_model_config))
+        harness = resolve_provider(provider_name).create(config)
     team_logger.info(
         "[external-cli] preparing provider member {} provider={} cwd={} cli_path_configured={} inject_mcp={}",
         ctx.member_name,
@@ -1078,6 +1163,94 @@ def _build_provider_member_runtime(
             ctx.member_name,
         )
     return runtime
+
+
+async def _build_extension_member_runtime(
+    ctx: TeamRuntimeContext,
+    descriptor: TeamJoinDescriptor,
+    *,
+    extension_bus: Any,
+    cwd: str | None,
+    cli_path: str | None,
+    inject_mcp: bool,
+    mcp_server_name: str,
+    mcp_server_command: tuple[str, ...],
+    system_prompt: str | None,
+    system_prompt_mode: str | None,
+    skills: tuple[SkillSource, ...],
+    skill_conflict: str,
+    extra_env: dict[str, str] | None,
+    resume_external_backend: bool,
+    member_agent_id: str | None,
+    team_context_tracker: Any,
+) -> ExternalHarnessMemberRuntime:
+    """Build a member runtime on a plugin-supplied harness.
+
+    ``ctx.cli_agent`` is declared on the spec but resolves to no known
+    backend: the ``team.create_harness`` chain runs with no default creator
+    — a matching handler must supply the unstarted harness instance (it
+    must expose ``card``, the assembly checks it before mounting the team
+    MCP server). No wired bus and no matching handler are explicit
+    failures; plugin agents never silently fall back. Uninstalling the
+    plugin removes its handlers, so the next creation fails the same way.
+    The event config carries the generic keys only — there is no provider
+    to map model pools onto, the plugin configures its harness itself.
+    """
+    if extension_bus is None:
+        raise_error(
+            StatusCode.AGENT_TEAM_CONFIG_INVALID,
+            reason=(
+                f"cli_agent '{ctx.cli_agent}' resolves to no known backend and needs "
+                "the extension bus to supply a harness; the host did not wire one"
+            ),
+        )
+    provider_name = ctx.cli_agent or ""
+    # Only the host-declared environment enters the event mapping: the team
+    # join descriptor (the member's team binding; the team MCP server env is
+    # built from it) plus the spec's ``extra_env``. The inherited process
+    # environment stays out — the mapping's contract keeps credentials off
+    # the event surface, and in-process handlers can read ``os.environ``
+    # themselves should the harness they supply need it.
+    env = _with_home_env({**(extra_env or {}), **descriptor.to_env()})
+    config: dict[str, Any] = {
+        "cwd": cwd,
+        "env": env,
+        "inherit_process_env": False,
+        "skills": skills,
+        "skill_conflict": skill_conflict,
+    }
+    if cli_path is not None:
+        config["cli_path"] = cli_path
+    if system_prompt_mode is not None:
+        config["system_prompt_mode"] = system_prompt_mode
+    harness = await _create_harness_via_bus(
+        ctx,
+        descriptor,
+        provider=provider_name,
+        bus=extension_bus,
+        config=config,
+    )
+    return _build_provider_member_runtime(
+        ctx,
+        descriptor,
+        cwd=cwd,
+        cli_path=cli_path,
+        inject_mcp=inject_mcp,
+        mcp_server_name=mcp_server_name,
+        mcp_server_command=mcp_server_command,
+        external_model_config=None,
+        fallback_external_model_config=None,
+        promote_fallback_model=None,
+        system_prompt=system_prompt,
+        system_prompt_mode=system_prompt_mode,
+        skills=skills,
+        skill_conflict=skill_conflict,
+        extra_env=extra_env,
+        resume_external_backend=resume_external_backend,
+        member_agent_id=member_agent_id,
+        team_context_tracker=team_context_tracker,
+        harness_override=harness,
+    )
 
 
 __all__ = [

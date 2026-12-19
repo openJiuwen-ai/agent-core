@@ -150,6 +150,50 @@ class TestContextEngine:
         assert ctx1 is ctx2
 
     @pytest.mark.asyncio
+    async def test_save_contexts_partial_save_keeps_other_contexts(self, engine, session):
+        await engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
+        )
+        await engine.create_context(
+            context_id="ctx_b", session=session, history_messages=[UserMessage(content="b")]
+        )
+        await engine.save_contexts(session)
+
+        await engine.save_contexts(session, context_ids=["ctx_a"])
+
+        states = session.get_state("context")
+        assert "ctx_a" in states
+        assert "ctx_b" in states
+
+    @pytest.mark.asyncio
+    async def test_save_contexts_keeps_persisted_but_not_loaded_contexts(self, engine, session):
+        """Requesting a context that is persisted but not loaded in the
+        engine must preserve its persisted snapshot instead of erasing it
+        (regression: save_contexts dropped persisted-but-unloaded entries
+        from the mapping it rewrote)."""
+        await engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
+        )
+        await engine.create_context(
+            context_id="ctx_b", session=session, history_messages=[UserMessage(content="b")]
+        )
+        await engine.save_contexts(session)
+        old_b = session.get_state("context")["ctx_b"]
+
+        # A fresh engine with the same session has ctx_b persisted but not
+        # loaded, and a re-created ctx_a with different history.
+        reloaded_engine = ContextEngine(ContextEngineConfig(default_window_message_num=5))
+        await reloaded_engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="new-a")]
+        )
+        await reloaded_engine.save_contexts(session, context_ids=["ctx_a", "ctx_b"])
+
+        states = session.get_state("context")
+        assert states["ctx_b"] == old_b
+        assert states["ctx_a"] != old_b
+        assert [m.content for m in states["ctx_a"]["messages"]] == ["new-a"]
+
+    @pytest.mark.asyncio
     async def test_create_context_uses_string_counter_when_tiktoken_is_disabled(self, session):
         engine = ContextEngine(ContextEngineConfig(enable_tiktoken_counter=False))
 
@@ -717,6 +761,36 @@ class TestContextEngine:
                     processors=[("MessageSummaryOffloader", MessageSummaryOffloaderConfig())],
                 )
         assert exc_info.value.code == StatusCode.CONTEXT_EXECUTION_ERROR.code
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("refactored_context_processors")
+    async def test_create_context_rejects_processor_config_given_as_dict(self, engine, session):
+        """A dict config is not converted, so it must fail loudly instead of reaching the processor (#1849)."""
+        with pytest.raises(BaseError) as exc_info:
+            await engine.create_context(
+                context_id="ctx",
+                session=session,
+                processors=[("MessageSummaryOffloader", {"marker": "from-dict"})],
+            )
+        assert exc_info.value.code == StatusCode.CONTEXT_EXECUTION_ERROR.code
+        assert "MessageSummaryOffloader" in str(exc_info.value)
+        assert "dict" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("refactored_context_processors")
+    async def test_create_context_rejects_dict_config_emptied_by_react_agent_config(self, engine, session):
+        """ReActAgentConfig turns a dict config into a bare BaseModel; that must not be passed on silently (#1849)."""
+        from openjiuwen.core.single_agent.agents.react_agent import ReActAgentConfig
+
+        config = ReActAgentConfig(context_processors=[("MessageSummaryOffloader", {"marker": "from-dict"})])
+        with pytest.raises(BaseError) as exc_info:
+            await engine.create_context(
+                context_id="ctx",
+                session=session,
+                processors=config.context_processors,
+            )
+        assert exc_info.value.code == StatusCode.CONTEXT_EXECUTION_ERROR.code
+        assert "MessageSummaryOffloader" in str(exc_info.value)
 
     @pytest.mark.asyncio
     async def test_create_context_attaches_processors_to_context_seeded_without_them(self, engine, session):

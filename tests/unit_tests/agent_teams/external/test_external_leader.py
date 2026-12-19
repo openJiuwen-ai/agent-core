@@ -324,9 +324,44 @@ async def test_restored_history_with_a_provider_checkpoint_is_kept() -> None:
             },
             "cannot drive a leader",
         ),
-        ({"enable_fork": True}, "enable_fork"),
     ],
 )
 def test_spec_rejects_a_leader_harness_the_team_cannot_host(overrides: dict[str, Any], message: str) -> None:
     with pytest.raises(ValidationError, match=message):
         _spec("ext_leader_invalid", **overrides)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_leader_with_fork_forks_only_from_native_teammates() -> None:
+    session = _TeamSession()
+    _agent, runtime = await _started_leader(_spec("ext_leader_fork", enable_fork=True), session)
+    try:
+        names = await _tool_names(runtime)
+        assert "list_checkpoints" in names
+        assert "checkpoint" not in names
+        backend = _agent.team_backend
+        assert backend.leader_forkable() is False
+        assert backend.fork_source_error(None) is not None
+        assert backend.fork_source_error(backend.leader_member_name) is not None
+        assert backend.fork_source_error("reader") is None
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_user_input_with_a_run_context_reaches_the_external_leader(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openjiuwen.core.common.run_context import RunContext
+
+    agent = _spec("ext_leader_run_context").build()
+    runtime = agent.resources.harness
+    delivered: list[tuple[Any, bool]] = []
+
+    # The MemberRuntime signature: no request-local context argument.
+    async def send(content: Any, *, immediate: bool = False) -> None:
+        delivered.append((content, immediate))
+
+    monkeypatch.setattr(runtime, "send", send)
+    await agent.deliver_input("hello", use_steer=True, run_context=RunContext(extra={"request": "r1"}))
+    assert delivered == [("hello", True)]

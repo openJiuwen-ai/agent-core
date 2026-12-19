@@ -213,7 +213,7 @@ class SummaryLimits:
     boundary_window: int = 4
     concurrency: int = 8
     timeout_s: float = 180.0
-    retries: int = 4
+    retries: int = 7
     segment_batch_size: int = 8
 
     def __post_init__(self) -> None:

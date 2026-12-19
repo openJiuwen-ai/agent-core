@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The ``tool.check`` event: the first permission decision for one tool call."""
+"""The ``tool.check`` event: tool admission or an explicit permission query."""
 
 from __future__ import annotations
 

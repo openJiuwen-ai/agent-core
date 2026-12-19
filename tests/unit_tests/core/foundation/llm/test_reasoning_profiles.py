@@ -18,6 +18,7 @@ from openjiuwen.core.foundation.llm.reasoning import (
 from openjiuwen.core.foundation.llm.reasoning_profiles import (
     MODEL_REASONING_FALLBACKS,
     REASONING_PROFILES,
+    profile_reasoning_capability,
 )
 from openjiuwen.core.foundation.llm.schema.config import (
     ModelClientConfig,
@@ -77,6 +78,13 @@ def test_fallback_rows_stay_in_sync_with_home_provider_rows() -> None:
                 f"Fallback pattern {pattern!r} has no matching {provider!r} row in "
                 "REASONING_PROFILES; update both tables together."
             )
+            assert profile_reasoning_capability(fallback, "responses") == profile_reasoning_capability(
+                source, "responses"
+            ), f"Fallback Responses capability for {pattern!r} diverged from the {provider!r} row."
+            if fallback.responses_capability is not None:
+                # A row with responses_capability changes only Responses mode: on other hosts,
+                # Chat and Anthropic mode keep what they sent before, so only Responses follows the home row.
+                continue
             assert fallback.capability == source.capability, (
                 f"Fallback capability for {pattern!r} diverged from the {provider!r} row."
             )

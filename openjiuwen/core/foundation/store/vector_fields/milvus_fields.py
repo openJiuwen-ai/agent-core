@@ -67,7 +67,8 @@ class MilvusVectorField(VectorField):
         err_msg = ""
         if extra_search:
             refine_k = extra_search.get("refine_k", 1.0)
-            if not (isinstance(refine_k, (int, float)) and refine_k >= 1):
+            # bool is a subclass of int: True would slip through as refine_k=1.
+            if isinstance(refine_k, bool) or not (isinstance(refine_k, (int, float)) and refine_k >= 1):
                 err_msg += '; "refine_k" must be float >= 1'
         return err_msg
 
@@ -90,9 +91,10 @@ class MilvusVectorField(VectorField):
         if extra_construct:
             m = extra_construct.get("m")
             nbits = extra_construct.get("nbits", 8)
-            if not (m is None or (isinstance(m, int) and (1 <= m <= 65536))):
+            # bool is a subclass of int: True/False must not pass as m/nbits.
+            if not (m is None or (isinstance(m, int) and not isinstance(m, bool) and (1 <= m <= 65536))):
                 err_msg += '; "m" must be either None or int in range [1, 65536]'
-            if not (isinstance(nbits, int) and (1 <= nbits <= 24)):
+            if not (isinstance(nbits, int) and not isinstance(nbits, bool) and (1 <= nbits <= 24)):
                 err_msg += '; "nbits" must be int in range [1, 24]'
         return err_msg
 
@@ -267,7 +269,12 @@ class MilvusIVF(_BaseIVF):
                 if extra_search:
                     err_msg += self.validate_sq_search(extra_search)
                     rbq_query_bits = extra_search.get("rbq_query_bits", 0)
-                    if not (isinstance(rbq_query_bits, int) and (0 <= rbq_query_bits <= 8)):
+                    # bool is a subclass of int: True must not pass as rbq_query_bits=1.
+                    if not (
+                        isinstance(rbq_query_bits, int)
+                        and not isinstance(rbq_query_bits, bool)
+                        and (0 <= rbq_query_bits <= 8)
+                    ):
                         err_msg += '; "rbq_query_bits" must be int in range [0, 8]'
         if err_msg:
             err_msg = err_msg.removeprefix("; ")
@@ -372,7 +379,8 @@ class MilvusHNSW(MilvusVectorField):
             case "PRQ":
                 nrq = extra_construct.get("nrq", 2)
                 err_msg += self.validate_pq_construct(extra_construct)
-                if not (isinstance(nrq, int) and 1 <= nrq <= 16):
+                # bool is a subclass of int: True must not pass as nrq=1.
+                if not (isinstance(nrq, int) and not isinstance(nrq, bool) and 1 <= nrq <= 16):
                     err_msg += '; "nrq" must be int in range [1, 16]'
                 err_msg += self.validate_sq_construct(extra_construct)
                 err_msg += self.validate_sq_search(extra_search)

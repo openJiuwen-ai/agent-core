@@ -11,15 +11,28 @@ import os
 import stat
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
 from filelock import FileLock, Timeout
 
 if __package__:
-    from .context_retirement import active_sandbox_ids, retire_empty_topic, retire_page
+    from .context_retirement import (
+        active_sandbox_ids, recover_retired_levels, remove_retired_levels, retire_empty_topic, retire_page,
+    )
 else:
-    from context_retirement import active_sandbox_ids, retire_empty_topic, retire_page
+    from context_retirement import (
+        active_sandbox_ids, recover_retired_levels, remove_retired_levels, retire_empty_topic, retire_page,
+    )
+
+
+@contextmanager
+def _retirement_levels(home: Path, removed: list[str]):
+    try:
+        yield
+    finally:
+        remove_retired_levels(home, removed)
 
 
 def _safe_path(root: Path, relative: str = "", *, checked_parents: set[Path] | None = None) -> Path:
@@ -102,9 +115,12 @@ def commit(
     if on_commit is not None:
         on_commit()
     try:
-        with FileLock(lock_path, timeout=0):
+        with FileLock(lock_path, timeout=0), _retirement_levels(home, removed):
+            if _safe_path(home, "state/context-publication").exists():
+                return {"status": "over_limit", "reason": "publication_busy", "removed": removed}
             if _publication_waiting(lock_path.parent):
                 return {"status": "over_limit", "reason": "publication_busy", "removed": removed}
+            recover_retired_levels(home)
             if not unchanged("description.md"):
                 return {"status": "over_limit", "reason": "context_changed", "removed": removed}
             if manifest["remove"]:
@@ -133,7 +149,7 @@ def commit(
                     return {"status": "over_limit", "reason": "time_budget", "removed": removed}
                 if not unchanged(relative):
                     return {"status": "over_limit", "reason": "context_changed", "removed": removed}
-                retire_page(home, relative)
+                retire_page(home, relative, defer_levels=True)
                 removed.append(relative)
             for relative in descriptions:
                 if time.monotonic() >= deadline:
@@ -145,7 +161,7 @@ def commit(
                 # must never leave a published directory without navigation.
                 if any(item.name.casefold() != "description.md" for item in directory.iterdir()):
                     return {"status": "over_limit", "reason": "context_changed", "removed": removed}
-                retire_empty_topic(home, Path(relative).parent.as_posix())
+                retire_empty_topic(home, Path(relative).parent.as_posix(), defer_levels=True)
                 removed.append(relative)
     except Timeout:
         return {"status": "over_limit", "reason": "publication_busy", "removed": removed}

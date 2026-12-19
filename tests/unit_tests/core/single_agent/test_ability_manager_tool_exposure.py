@@ -86,6 +86,99 @@ def test_shared_card_exposure_is_fixed_on_first_registration():
     assert card.exposure is ToolExposure.DEFERRED
 
 
+def test_stateless_shared_card_not_frozen_by_earlier_progressive_false_agent():
+    """A stateless (process-shared) card must not be pinned to DIRECT by an
+    earlier agent built with progressive=False; each manager resolves under its
+    own policy and ``list()`` restores that resolution onto the shared card."""
+    card = ToolCard(id="read_docx", name="read_docx")
+    card.stateless = True
+
+    early = AbilityManager(owner_id="early")
+    early.set_tool_exposure_policy(False)
+    assert early.add(card).added is True
+    assert early.get("read_docx").exposure is ToolExposure.DIRECT
+
+    leader = AbilityManager(owner_id="leader")
+    leader.set_tool_exposure_policy(True)
+    assert leader.add(card).added is True
+    # The progressive=True manager resolves DEFERRED despite the earlier
+    # progressive=False registration of the same shared singleton.
+    assert leader.get("read_docx").exposure is ToolExposure.DEFERRED
+
+    # Each manager's list() restores its own resolution onto the shared card.
+    early_exposures = {c.name: c.exposure for c in early.list()}
+    leader_exposures = {c.name: c.exposure for c in leader.list()}
+    assert early_exposures["read_docx"] is ToolExposure.DIRECT
+    assert leader_exposures["read_docx"] is ToolExposure.DEFERRED
+
+
+def test_stateless_shared_card_get_restores_per_manager_exposure():
+    """The progressive gate reads ``card.exposure`` through ``get()``
+    (progressive_tool_rail.before_tool_call), not ``list()``. Each manager's
+    ``get()`` must restore its own resolution onto the shared stateless card so
+    a polluting write by another agent's read/registration does not leak across
+    managers."""
+    card = ToolCard(id="read_docx", name="read_docx")
+    card.stateless = True
+
+    early = AbilityManager(owner_id="early")
+    early.set_tool_exposure_policy(False)
+    assert early.add(card).added is True
+
+    leader = AbilityManager(owner_id="leader")
+    leader.set_tool_exposure_policy(True)
+    assert leader.add(card).added is True
+
+    # ``early.list()`` mutates the shared card back to DIRECT (early's value).
+    # ``leader.get()`` must restore DEFERRED so the progressive gate reads the
+    # leader's own policy, not early's.
+    assert {c.name: c.exposure for c in early.list()}["read_docx"] is ToolExposure.DIRECT
+    assert leader.get("read_docx").exposure is ToolExposure.DEFERRED
+    assert early.get("read_docx").exposure is ToolExposure.DIRECT
+
+    # Interleaved access: each ``get()`` restores the caller's own resolution,
+    # regardless of which manager last wrote the shared field.
+    leader.get("read_docx")
+    early.get("read_docx")
+    assert leader.get("read_docx").exposure is ToolExposure.DEFERRED
+    assert early.get("read_docx").exposure is ToolExposure.DIRECT
+
+
+def test_stateless_shared_card_hot_reconfigure_re_resolves_exposure():
+    """Switching progressive policy re-resolves stateless cards instead of
+    leaving them pinned to the previous decision."""
+    card = ToolCard(id="read_docx", name="read_docx")
+    card.stateless = True
+
+    manager = AbilityManager(owner_id="leader")
+    manager.set_tool_exposure_policy(True)
+    assert manager.add(card).added is True
+    assert card.exposure is ToolExposure.DEFERRED
+
+    # Hot-reconfigure to progressive=False re-resolves to DIRECT.
+    manager.set_tool_exposure_policy(False)
+    assert card.exposure is ToolExposure.DIRECT
+    assert {c.name: c.exposure for c in manager.list()}["read_docx"] is ToolExposure.DIRECT
+
+    # Switching back to progressive=True re-resolves to DEFERRED.
+    manager.set_tool_exposure_policy(True)
+    assert {c.name: c.exposure for c in manager.list()}["read_docx"] is ToolExposure.DEFERRED
+
+
+def test_stateless_shared_card_remove_clears_per_manager_exposure():
+    """Removing a stateless card clears the per-manager exposure tracking."""
+    card = ToolCard(id="read_docx", name="read_docx")
+    card.stateless = True
+
+    manager = AbilityManager(owner_id="leader")
+    manager.set_tool_exposure_policy(True)
+    assert manager.add(card).added is True
+    assert "read_docx" in manager._stateless_tool_exposures
+
+    assert manager.remove("read_docx") is card
+    assert "read_docx" not in manager._stateless_tool_exposures
+
+
 def test_tool_card_exposure_marker_uses_public_accessors():
     card = ToolCard(id="marker", name="marker")
 

@@ -43,6 +43,13 @@ from openjiuwen.agent_teams.tools.database.engine import get_current_time
 from openjiuwen.core.common.logging import team_logger
 from openjiuwen.core.runner.callback.framework import AsyncCallbackFramework
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+from openjiuwen.extensions.observability.span_context import (
+    TrajectoryExecution,
+    begin_trajectory_execution,
+    current_trajectory_execution,
+    finish_trajectory_execution,
+    trajectory_producer,
+)
 from openjiuwen.harness.execution_subject import ExecutionSubject
 from openjiuwen.harness_protocol import (
     AUTH_FALLBACK_EVENT_TYPE,
@@ -262,10 +269,13 @@ class ExternalHarnessMemberRuntime:
             factory. Knowing it up front lets ``start`` open the member's own
             session before the factory and the startup hooks run, so both can
             read what that session holds. A ready ``context`` carries its own.
-        surface_turn_failures: Put a failed turn on the output stream as a
-            ``task_failed`` frame. A teammate reports its failures to the
-            leader's mailbox (``bind_reliability_context``); a leader has
-            nobody above it, so its stream is the only place left.
+        surface_turn_failures: Make the output stream the turn's outlet: a
+            failed turn as a ``task_failed`` frame, a finished one as the
+            ``answer`` chunk carrying its final output. A teammate reports its
+            failures to the leader's mailbox (``bind_reliability_context``) and
+            its replies reach the team as messages; a leader has nobody above
+            it, so its stream is the only place left, and the host commits the
+            leader's reply on that ``answer`` the way a DeepAgent round ends.
         inject_mcp: Whether the spawn path should mount the team MCP server.
         mcp_server_name: Logical name of the team MCP server.
     """
@@ -304,6 +314,7 @@ class ExternalHarnessMemberRuntime:
             harness,
             event_observer=self._on_event,
             emit_turn_failure=surface_turn_failures,
+            emit_turn_answer=surface_turn_failures,
             auto_approve_tools=True,
             stop_on_unsupported_force_abort=stop_on_unsupported_force_abort,
             provider_interaction_handler=self._on_provider_interaction,
@@ -325,6 +336,8 @@ class ExternalHarnessMemberRuntime:
         self._bound_tools: ToolGateway | None = None
         self._reliability_ctx: Any = None
         self._trajectory: HarnessTrajectoryRecorder | None = None
+        self._trajectory_execution: TrajectoryExecution | None = None
+        self._trajectory_recorder_closed = True
         self._promote_fallback_model: PromoteFallbackModel | None = None
         self._teardown_hooks: list[Callable[[], Awaitable[None]]] = []
         self._startup_hooks: list[Callable[[Any], Awaitable[None]]] = []
@@ -553,6 +566,8 @@ class ExternalHarnessMemberRuntime:
     async def _start(self, team_session: Any | None) -> None:
         if not self._stopped:
             raise HarnessStateError("external harness member runtime is already started")
+        if not self._adapter.stopped:
+            raise HarnessStateError("external harness member runtime has not finished stopping")
         async with self._context_delivery_lock:
             await self._finalize_member_session()
         try:
@@ -575,9 +590,16 @@ class ExternalHarnessMemberRuntime:
         context = self._host_context(context)
         if self._reliability_ctx is not None:
             self._reliability_ctx.begin_attempt(phase="startup", round_id=None)
+        recorder = self._trajectory
+        if recorder is not None:
+            subject = recorder.subject
+            self._trajectory_execution = begin_trajectory_execution(subject.session_id, subject.subject_id)
+            self._trajectory_recorder_closed = False
         try:
-            await self._adapter.start(context)
+            with trajectory_producer(self._trajectory_execution):
+                await self._adapter.start(context)
         except BaseException as exc:
+            self._finish_trajectory(preserve_window=True)
             await self._finalize_startup_failure(exc)
             try:
                 async with self._context_delivery_lock:
@@ -655,22 +677,30 @@ class ExternalHarnessMemberRuntime:
         """Stop the provider and close the projected MemberRuntime output."""
 
         async with self._lifecycle_lock:
-            await self._stop()
+            try:
+                await self._stop()
+            finally:
+                if self._trajectory_recorder_closed and self._adapter.producers_stopped:
+                    try:
+                        self._finish_trajectory(preserve_window=False)
+                    except Exception:
+                        team_logger.debug("external harness trajectory cleanup failed", exc_info=True)
 
     async def _stop(self) -> None:
         if self._stopped:
-            async with self._context_delivery_lock:
-                await self._finalize_member_session()
+            try:
+                await self._adapter.stop()
+            finally:
+                self._close_trajectory_recorder()
+                async with self._context_delivery_lock:
+                    await self._finalize_member_session()
             return
         try:
             await self._adapter.stop()
         finally:
             await self._events.unregister_namespace(_EVENT_NAMESPACE)
             self._stopped = True
-            if self._trajectory is not None:
-                # A stop mid-turn emits no terminal turn event; end whatever
-                # the recorder still holds open.
-                self._trajectory.close()
+            self._close_trajectory_recorder()
             for hook in self._teardown_hooks:
                 try:
                     await hook()
@@ -678,6 +708,18 @@ class ExternalHarnessMemberRuntime:
                     team_logger.exception("external harness teardown hook failed")
             async with self._context_delivery_lock:
                 await self._finalize_member_session()
+
+    def _close_trajectory_recorder(self) -> None:
+        if not self._trajectory_recorder_closed and self._trajectory is not None:
+            # A stop mid-turn emits no terminal turn event.
+            self._trajectory.close()
+        self._trajectory_recorder_closed = True
+
+    def _finish_trajectory(self, *, preserve_window: bool) -> None:
+        execution = self._trajectory_execution
+        if execution is not None:
+            self._trajectory_execution = None
+            finish_trajectory_execution(execution, preserve_window=preserve_window)
 
     async def dispose(self) -> None:
         """Stop for good: this member's background runs first, then the provider.
@@ -832,7 +874,8 @@ class ExternalHarnessMemberRuntime:
     # ------------------------------------------------------------------
 
     async def _on_event(self, envelope: HarnessEvent) -> None:
-        await self._record_event(envelope)
+        with trajectory_producer(current_trajectory_execution()):
+            await self._record_event(envelope)
         payload = envelope.event
         if isinstance(payload, StateChangedEvent):
             await self._events.trigger(

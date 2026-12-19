@@ -75,7 +75,7 @@ def test_unknown_future_ledger_is_not_overwritten_by_reads_or_publication(tmp_pa
     usage.publish_with_usage(tmp_path, candidate, {})
     assert (root / "page.md").read_text(encoding="utf-8").startswith("# Updated")
     with pytest.raises(ValueError, match="version"):
-        context_capacity.maintain_capacity(tmp_path, limit_bytes=1000)
+        context_capacity.maintain_capacity(tmp_path, limit_bytes=1000, deadline=float("inf"))
     assert ledger.read_text(encoding="utf-8") == original
     assert (root / "page.md").exists()
 

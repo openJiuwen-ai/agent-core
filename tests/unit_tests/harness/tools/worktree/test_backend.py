@@ -150,12 +150,14 @@ class TestGitBackendRemove:
     @pytest.mark.asyncio
     @pytest.mark.level0
     async def test_remove_nonexistent_raises(self, tmp_git_repo: str, worktree_config: WorktreeConfig):
-        """Removing a non-existent worktree raises FileNotFoundError
-        because git subprocess cannot chdir into it."""
+        """Removing a non-existent worktree raises an OSError because the git
+        subprocess cannot chdir into it: FileNotFoundError on POSIX,
+        NotADirectoryError (WinError 267) on Windows."""
         backend = GitBackend(worktree_config)
-        with pytest.raises(FileNotFoundError):
+        expected = NotADirectoryError if os.name == "nt" else FileNotFoundError
+        with pytest.raises(expected):
             await backend.remove("/tmp/nonexistent-worktree-path-xyz", tmp_git_repo)
-        logger.info("GitBackend.remove raises FileNotFoundError for missing path")
+        logger.info("GitBackend.remove raises %s for missing path", expected.__name__)
 
 
 class TestGitBackendExists:

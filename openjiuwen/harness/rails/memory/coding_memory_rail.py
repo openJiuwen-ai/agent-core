@@ -23,6 +23,7 @@ from openjiuwen.core.single_agent.rail.base import (
 )
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.harness.rails.base import DeepAgentRail
+from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.prompts.sections.coding_memory import (
     build_coding_memory_section,
 )
@@ -144,7 +145,7 @@ class CodingMemoryRail(DeepAgentRail):
         
         # 从 system_prompt_builder 移除 memory section
         if self.system_prompt_builder is not None:
-            self.system_prompt_builder.remove_section("memory")
+            self.system_prompt_builder.remove_section(SectionName.MEMORY)
             self.system_prompt_builder = None
         self.attachment_manager = None
     
@@ -300,7 +301,7 @@ class CodingMemoryRail(DeepAgentRail):
             return
         
         # 移除旧的 memory section
-        self.system_prompt_builder.remove_section("memory")
+        self.system_prompt_builder.remove_section(SectionName.MEMORY)
         
         lang = self.system_prompt_builder.language
         

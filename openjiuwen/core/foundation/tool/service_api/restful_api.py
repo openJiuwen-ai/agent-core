@@ -7,7 +7,7 @@ from typing import AsyncIterator, ClassVar, Dict, Any, Literal, Set
 
 import aiohttp
 from oauthlib.common import urlencode
-from pydantic import Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
@@ -23,6 +23,24 @@ from openjiuwen.core.foundation.tool.service_api.api_param_mapper import APIPara
 from openjiuwen.core.foundation.tool.service_api.response_parser import ParserRegistry
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import ToolCallEvents
+
+
+def _input_schema(params: Dict[str, Any] | type[BaseModel]) -> Dict[str, Any]:
+    """Read parameter metadata without replacing the model used to validate requests."""
+    return params if isinstance(params, dict) else params.model_json_schema()
+
+
+def _input_aliases(params: Dict[str, Any] | type[BaseModel]) -> Dict[str, str]:
+    """Map serialized field names back to the names declared in the REST input schema."""
+    aliases = {}
+    if isinstance(params, dict):
+        return aliases
+    for name, field in params.model_fields.items():
+        input_name = field.validation_alias if field.validation_alias is not None else name
+        output_name = field.serialization_alias if field.serialization_alias is not None else name
+        if isinstance(input_name, str) and input_name != output_name:
+            aliases[output_name] = input_name
+    return aliases
 
 
 class RestfulApiCard(ToolCard):
@@ -80,8 +98,7 @@ class RestfulApiCard(ToolCard):
             )
 
         # Get schema properties
-        schema = self.input_params if isinstance(self.input_params, dict) else {}
-        properties = schema.get("properties", {})
+        properties = _input_schema(self.input_params).get("properties", {})
 
         # Find which parameters are marked as path parameters
         schema_path_params = set()
@@ -119,6 +136,7 @@ class RestfulApi(Tool):
         self._method = card.method
         self._timeout = card.timeout
         self._max_response_byte_size = card.max_response_byte_size
+        self._input_aliases = _input_aliases(card.input_params)
         self._api_param_mapper = APIParamMapper(self._card.input_params,
                                                 default_queries=card.queries,
                                                 default_paths=card.paths,
@@ -169,7 +187,7 @@ class RestfulApi(Tool):
         if not card.input_params:
             return result
 
-        schema = card.input_params if isinstance(card.input_params, dict) else {}
+        schema = _input_schema(card.input_params)
         properties = schema.get("properties", {})
         required_fields = schema.get("required", [])
 
@@ -279,6 +297,9 @@ class RestfulApi(Tool):
                     ToolCallEvents.TOOL_PARSE_FINISHED,
                     tool_name=self.card.name, tool_id=self.card.id,
                     formatted_inputs=inputs)
+            # Formatting uses model_dump(by_alias=True), while the mapper reads validation names.
+            if self._input_aliases:
+                inputs = {self._input_aliases.get(key, key): value for key, value in inputs.items()}
             map_results = self._api_param_mapper.map(inputs, default_location=APIParamLocation.BODY)
             final_timeout = kwargs.get("timeout", self._timeout)
             return await self._async_request(map_results,

@@ -92,8 +92,10 @@ async def test_spawn_external_cli_agent_undeclared_fails(make_backend):
 
 @pytest.mark.asyncio
 @pytest.mark.level1
-async def test_spawn_external_cli_agent_unknown_adapter_fails(make_backend):
-    # Declared so it clears the ceiling, but it maps to no built-in adapter.
+async def test_spawn_external_cli_agent_unknown_agent_registers(make_backend):
+    # Declared so it clears the ceiling, but it maps to no built-in adapter:
+    # admission defers — the failure surfaces at creation time through the
+    # team.create_harness chain (no bus / no handler), not at registration.
     backend = make_backend(["not-a-real-cli"])
     result = await backend.spawn_external_cli_agent(
         member_name="cli-2",
@@ -101,9 +103,8 @@ async def test_spawn_external_cli_agent_unknown_adapter_fails(make_backend):
         cli_agent="not-a-real-cli",
         prompt="x",
     )
-    assert not result.ok
-    assert "claude" in (result.reason or "")
-    assert not await backend.is_external_cli_agent("cli-2")
+    assert result.ok, result.reason
+    assert await backend.is_external_cli_agent("cli-2")
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ import pytest
 
 from openjiuwen.agent_evolving.signal.base import EvolutionTarget
 from openjiuwen.agent_evolving.signal.review_feedback import (
+    _tool_call_proves_skill_read,
     ReviewFeedbackAction,
     ReviewFeedbackAttribution,
     ReviewFeedbackAttributor,
@@ -404,3 +405,11 @@ def test_actionable_attribution_converts_to_review_feedback_signal() -> None:
     assert signal.skill_name == "xlsx"
     assert signal.context["task_id"] == "task-1"
     assert signal.context["source"] == "scheduler_review_feedback"
+
+
+def test_tool_call_proves_skill_read_with_json_escaped_windows_path() -> None:
+    args = {"command": "sed -n '1,80p' 'C:\\skills\\xlsx\\SKILL.md'"}
+    args_text = json.dumps(args)
+
+    assert "\\\\xlsx\\\\SKILL.md" in args_text
+    assert _tool_call_proves_skill_read("exec_command", args, args_text, "xlsx") is True

@@ -746,7 +746,23 @@ class ContextEngine:
             return
         session_id = session.get_session_id()
         states = dict()
-        if context_ids is None:
+        explicit_ids = context_ids is not None
+        if explicit_ids:
+            # Partial save: start from the complete persisted mapping so a
+            # batch save never erases contexts that are persisted but not
+            # loaded in this session (e.g. another sub-agent's context).
+            # Entries actually saved below overwrite their persisted
+            # snapshots; requested-but-not-loaded contexts keep their old
+            # state instead of being dropped.
+            if hasattr(session, "get_state"):
+                existing_states = session.get_state("context")
+            elif hasattr(session, "_inner"):
+                existing_states = getattr(session, "_inner").get_state("context") if session else None
+            else:
+                existing_states = None
+            if isinstance(existing_states, dict):
+                states.update(existing_states)
+        else:
             context_ids = [
                 context.context_id()
                 for context_id, context in self._context_pool.items()
@@ -808,6 +824,17 @@ class ContextEngine:
         if not processor_class:
             raise build_error(
                 StatusCode.CONTEXT_EXECUTION_ERROR, error_msg=f"cannot find processor type '{processor_type}'"
+            )
+        # Configs are not built from dicts, and a dict in ReActAgentConfig.context_processors
+        # is validated into a bare BaseModel with no fields; either way every setting is lost.
+        if isinstance(config, dict) or config.__class__ is BaseModel:
+            got = "a dict" if isinstance(config, dict) else "a bare BaseModel (a dict converted by pydantic)"
+            raise build_error(
+                StatusCode.CONTEXT_EXECUTION_ERROR,
+                error_msg=(
+                    f"config for processor type '{processor_type}' must be an instance of its config class, "
+                    f"got {got}"
+                ),
             )
 
         try:

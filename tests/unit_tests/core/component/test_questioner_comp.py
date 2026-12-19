@@ -1,3 +1,5 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import asyncio
 import os
 import time
@@ -493,6 +495,116 @@ class TestQuestionComp:
 
         assert "Please provide" in result_en
         assert "请您提供" in result_zh
+
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp."
+           "QuestionerDirectReplyHandler._invoke_llm_for_extraction")
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp.QuestionerDirectReplyHandler._build_llm_inputs")
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp.QuestionerExecutable._init_prompt")
+    @patch("openjiuwen.core.foundation.llm.model.Model")
+    def test_questioner_preserves_falsy_extracted_and_default_values(
+        self, mock_get_model, mock_init_prompt, mock_llm_inputs, mock_extraction
+    ):
+        """Falsy valid values (0, 0.0, False) and falsy defaults must not be dropped."""
+        mock_get_model.return_value = MockLLMModel()
+        mock_init_prompt.return_value = PromptTemplate(name="test", content=[])
+        mock_llm_inputs.return_value = []
+        mock_extraction.return_value = {"count": 0, "discount": 0.0, "is_vip": False}
+
+        context = Session(session_id="test_falsy_values")
+        flow = Workflow()
+        key_fields = [
+            FieldInfo(field_name="count", description="Count", type="integer", required=True),
+            FieldInfo(field_name="discount", description="Discount", type="number", required=True),
+            FieldInfo(field_name="is_vip", description="VIP", type="boolean", required=True),
+            FieldInfo(field_name="retries", description="Retries", type="integer", required=False, default_value=0),
+            FieldInfo(field_name="notify", description="Notify", type="boolean", required=False, default_value=False),
+        ]
+        questioner_config = QuestionerConfig(
+            model_config=_create_model_request_config(),
+            model_client_config=_create_model_client_config(),
+            question_content="",
+            extract_fields_from_response=True,
+            field_names=key_fields,
+            with_chat_history=False,
+            accept_language="en",
+        )
+        questioner_component = QuestionerComponent(questioner_comp_config=questioner_config)
+        flow.set_start_comp("s", Start(), inputs_schema={"query": "${query}"})
+        flow.set_end_comp(
+            "e",
+            End(),
+            inputs_schema={
+                "count": "${questioner.count}",
+                "discount": "${questioner.discount}",
+                "is_vip": "${questioner.is_vip}",
+                "retries": "${questioner.retries}",
+                "notify": "${questioner.notify}",
+            },
+        )
+        flow.add_workflow_comp("questioner", questioner_component, inputs_schema={"query": "${s.query}"})
+        flow.add_connection("s", "questioner")
+        flow.add_connection("questioner", "e")
+
+        result = self.invoke_workflow({"query": "zero items, no discount, not vip"}, context, flow)
+        assert result.state == WorkflowExecutionState.COMPLETED
+        assert result.result == {
+            "output": {
+                "count": 0,
+                "discount": 0.0,
+                "is_vip": False,
+                "retries": 0,
+                "notify": False,
+            }
+        }
+
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp."
+           "QuestionerDirectReplyHandler._invoke_llm_for_extraction")
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp.QuestionerDirectReplyHandler._build_llm_inputs")
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp.QuestionerExecutable._init_prompt")
+    @patch("openjiuwen.core.foundation.llm.model.Model")
+    def test_questioner_preserves_literal_string_default_values(
+        self, mock_get_model, mock_init_prompt, mock_llm_inputs, mock_extraction
+    ):
+        """Author-configured string defaults are trusted verbatim: literal
+        "None"/" null " defaults must reach state and output instead of being
+        dropped as model non-extraction markers (issue #2776, !4437 follow-up)."""
+        mock_get_model.return_value = MockLLMModel()
+        mock_init_prompt.return_value = PromptTemplate(name="test", content=[])
+        mock_llm_inputs.return_value = []
+        mock_extraction.return_value = {}
+
+        context = Session(session_id="test_string_defaults")
+        flow = Workflow()
+        key_fields = [
+            FieldInfo(field_name="owner", description="Owner", required=True, default_value="None"),
+            FieldInfo(field_name="note", description="Note", required=True, default_value=" null "),
+        ]
+        questioner_config = QuestionerConfig(
+            model_config=_create_model_request_config(),
+            model_client_config=_create_model_client_config(),
+            question_content="",
+            extract_fields_from_response=True,
+            field_names=key_fields,
+            with_chat_history=False,
+            accept_language="en",
+        )
+        questioner_component = QuestionerComponent(questioner_comp_config=questioner_config)
+        flow.set_start_comp("s", Start(), inputs_schema={"query": "${query}"})
+        flow.set_end_comp(
+            "e",
+            End(),
+            inputs_schema={
+                "owner": "${questioner.owner}",
+                "note": "${questioner.note}",
+            },
+        )
+        flow.add_workflow_comp("questioner", questioner_component, inputs_schema={"query": "${s.query}"})
+        flow.add_connection("s", "questioner")
+        flow.add_connection("questioner", "e")
+
+        result = self.invoke_workflow({"query": "use the configured defaults"}, context, flow)
+        assert result.state == WorkflowExecutionState.COMPLETED
+        assert result.result == {"output": {"owner": "None", "note": " null "}}
 
 
 class TestQuestionerStream:
@@ -1020,3 +1132,31 @@ class TestQuestionerStream:
         assert "name" in second_result, f"name should be in second result, got keys: {second_result.keys()}"
         assert first_result['name'] == "Bob", f"first name should be 'Bob', got '{first_result['name']}'"
         assert second_result['name'] == "Alice", f"second name should be 'Alice', got '{second_result['name']}'"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["None", " null ", 0, 0.0, False])
+async def test_explicit_defaults_survive_initial_and_repeated_extraction(value: object) -> None:
+    """Explicit defaults survive model absence markers and state serialization."""
+    from unittest.mock import AsyncMock
+    from openjiuwen.core.workflow.components.llm.questioner_comp import (
+        OutputCache,
+        QuestionerDirectReplyHandler,
+        QuestionerState,
+    )
+
+    config = QuestionerConfig(field_names=[FieldInfo(
+        field_name="value", description="Value", required=True, default_value=value,
+    )])
+    handler = QuestionerDirectReplyHandler().config(config).state(QuestionerState())
+    handler._build_llm_inputs = lambda chat_history: []
+    handler._invoke_llm_for_extraction = AsyncMock(return_value={"value": "null", "unknown": "invented"})
+    output = OutputCache()
+    assert not await handler._initial_extract_from_chat_history([], output)
+    assert output.key_fields == {"value": value}
+    restored = QuestionerState.model_validate(handler.get_state().serialize())
+    assert restored.extracted_key_fields == {"value": value}
+    handler.state(restored)
+    repeated = OutputCache()
+    assert not await handler._repeat_extract_from_chat_history([], repeated)
+    assert repeated.key_fields == {"value": value}

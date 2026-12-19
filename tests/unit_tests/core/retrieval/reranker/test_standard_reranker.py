@@ -237,6 +237,22 @@ class TestStandardReranker:
         assert params["top_n"] == 2
 
     @staticmethod
+    def test_assemble_params_forwards_per_call_kwargs(reranker_config):
+        """Test _assemble_params forwards caller kwargs (such as top_n and custom options)."""
+        model = StandardReranker(config=reranker_config)
+        _, params = getattr(model, "_assemble_params")(
+            "test query",
+            ["doc1", "doc2"],
+            instruct=False,
+            kwargs={"top_n": 1, "return_documents": True, "custom_param": "abc"},
+        )
+        assert params["top_n"] == 1
+        assert params["return_documents"] is True
+        assert params["custom_param"] == "abc"
+        assert params["query"] == "test query"
+        assert params["documents"] == ["doc1", "doc2"]
+
+    @staticmethod
     def test_assemble_params_with_document_objects(reranker_config):
         """Test _assemble_params with Document objects"""
         model = StandardReranker(config=reranker_config)

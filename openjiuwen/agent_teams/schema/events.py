@@ -46,6 +46,7 @@ class TeamTopic(str, Enum):
     TEAM = "team"
     TASK = "task"
     MESSAGE = "message"
+    MEETING_QUEUE = "meeting_queue"
 
     def build(self, session_id: str, team_name: str) -> str:
         """Build the final topic string.
@@ -128,6 +129,8 @@ class TeamEvent:
     CLEANED = "team_cleaned"
     STANDBY = "team_standby"
     TEAM_COMPLETED = "team_completed"
+    MEETING_STATE_CHANGED = "meeting_state_changed"
+    MEETING_QUEUE_CHANGED = "meeting_queue_changed"
 
     # Member lifecycle events
     MEMBER_SPAWNED = "member_spawned"
@@ -136,6 +139,8 @@ class TeamEvent:
     MEMBER_EXECUTION_CHANGED = "member_execution_changed"
     MEMBER_SHUTDOWN = "member_shutdown"
     MEMBER_CANCELED = "member_canceled"
+    MEMBER_PAUSED = "member_paused"
+    MEMBER_RESUMED = "member_resumed"
 
     # Collaboration events
     PLAN_APPROVAL = "plan_approval"
@@ -213,6 +218,16 @@ class TeamCleanedEvent(BaseEventMessage):
     pass
 
 
+class MeetingStateChangedEvent(BaseEventMessage):
+    """A persisted meeting lifecycle change; runtime owners refresh from the DB."""
+
+
+class MeetingQueueChangedEvent(BaseEventMessage):
+    """Wake the host consumer; the persisted queue remains authoritative."""
+
+    meeting_id: str
+
+
 class TeamStandbyEvent(BaseEventMessage):
     """Event published when a persistent team enters standby between rounds."""
     pass
@@ -272,6 +287,16 @@ class MemberCanceledEvent(BaseEventMessage):
     """Event published when a member is canceled"""
 
 
+class MemberPausedEvent(BaseEventMessage):
+    """Event published when a single member's execution is paused by user."""
+    reason: str = Field(default="user_paused", description="Pause reason")
+
+
+class MemberResumedEvent(BaseEventMessage):
+    """Event published when a paused member's execution is resumed."""
+    query: Optional[str] = Field(default=None, description="Optional resume prompt for cold resume")
+
+
 class PlanApprovalEvent(BaseEventMessage):
     """Event published when a plan is approved/rejected"""
     approved: bool = Field(..., description="Whether the plan was approved")
@@ -309,6 +334,7 @@ class BroadcastEvent(BaseEventMessage):
     """Event published when a broadcast message is sent"""
     message_id: str = Field(..., description="Message unique identifier")
     from_member_name: str = Field(..., description="Sender member name")
+    receiver_routed: bool = False
 
 
 class TaskCreatedEvent(BaseEventMessage):
@@ -783,12 +809,16 @@ _EVENT_TYPE_MAP: Dict[str, Type[BaseEventMessage]] = {  # event_type -> model cl
     TeamEvent.CLEANED: TeamCleanedEvent,
     TeamEvent.STANDBY: TeamStandbyEvent,
     TeamEvent.TEAM_COMPLETED: TeamCompletedEvent,
+    TeamEvent.MEETING_STATE_CHANGED: MeetingStateChangedEvent,
+    TeamEvent.MEETING_QUEUE_CHANGED: MeetingQueueChangedEvent,
     TeamEvent.MEMBER_SPAWNED: MemberSpawnedEvent,
     TeamEvent.MEMBER_RESTARTED: MemberRestartedEvent,
     TeamEvent.MEMBER_STATUS_CHANGED: MemberStatusChangedEvent,
     TeamEvent.MEMBER_EXECUTION_CHANGED: MemberExecutionChangedEvent,
     TeamEvent.MEMBER_SHUTDOWN: MemberShutdownEvent,
     TeamEvent.MEMBER_CANCELED: MemberCanceledEvent,
+    TeamEvent.MEMBER_PAUSED: MemberPausedEvent,
+    TeamEvent.MEMBER_RESUMED: MemberResumedEvent,
     TeamEvent.PLAN_APPROVAL: PlanApprovalEvent,
     TeamEvent.TOOL_APPROVAL_RESULT: ToolApprovalResultEvent,
     TeamEvent.CHECKPOINT_CREATED: CheckpointCreatedEvent,
