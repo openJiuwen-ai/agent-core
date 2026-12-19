@@ -73,6 +73,8 @@ def update_dict(update: dict, source: dict, ignore_delete: bool = False) -> None
     removed = []
     for key, value in update.items():
         current_key, current = root_to_path(key, source, create_if_absent=True)
+        if current is None:
+            continue
         if value is None and not ignore_delete:
             removed.append((current_key, current))
         else:
@@ -215,6 +217,8 @@ def expand_nested_structure(data: Any) -> Any:
         result = {}
         for key, value in data.items():
             current_key, current = root_to_path(key, result, create_if_absent=True)
+            if current is None:
+                continue
             current[current_key] = expand_nested_structure(value)
         return result
     elif isinstance(data, IMMUTABLE_ATOMIC):
@@ -252,7 +256,10 @@ def root_to_path(nested_path: str, source: dict, create_if_absent: bool = False)
 
         elif isinstance(path, int):
             if isinstance(current, list):
-                if path >= len(current):
+                if path < 0:
+                    if abs(path) > len(current):
+                        return (None, None)
+                elif path >= len(current):
                     if not create_if_absent:
                         return (None, None)
                     while len(current) <= path:
@@ -260,8 +267,10 @@ def root_to_path(nested_path: str, source: dict, create_if_absent: bool = False)
 
                 if is_last:
                     return (path, current)
-                if not create_if_absent and current[path] is None:
-                    return (None, None)
+                if current[path] is None:
+                    if not create_if_absent:
+                        return (None, None)
+                    current[path] = [] if isinstance(paths[i + 1], int) else {}
                 current = current[path]
             else:
                 return (None, None)
