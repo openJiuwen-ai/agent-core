@@ -617,6 +617,106 @@ class TestLogConfig:
 
         assert test_log_config.get_custom_config("agent")["level"] == logging.WARNING
 
+    def test_console_stream_end_to_end_via_log_config(self, temp_config_dir, monkeypatch):
+        """LogConfig should validate, forward, and apply console_stream and stderr output end-to-end."""
+        from openjiuwen.core.common.exception.codes import StatusCode
+        from openjiuwen.core.common.logging.log_config import LogConfig
+
+        monkeypatch.delenv("OPENJIUWEN_LOG_STREAM", raising=False)
+
+        # 1. load_from_dict with explicit console_stream="stderr"
+        dict_log_config = LogConfig()
+        dict_log_config.load_from_dict(
+            {
+                "level": "INFO",
+                "output": ["console"],
+                "console_stream": "stderr",
+                "log_path": temp_config_dir.name,
+            }
+        )
+        common_cfg = dict_log_config.get_common_config()
+        assert common_cfg["console_stream"] == "stderr"
+        logger_stderr = DefaultLogger("test_e2e_cfg_stderr", common_cfg)
+        stream_handlers = [h for h in logger_stderr._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        # 2. YAML file with console_stream="stderr"
+        config_file_path = os.path.join(temp_config_dir.name, "console_stream_stderr.yaml")
+        write_yaml_config(
+            config_file_path,
+            {
+                "logging": {
+                    "level": "INFO",
+                    "output": ["console"],
+                    "console_stream": "STDERR",
+                    "log_path": temp_config_dir.name,
+                }
+            },
+        )
+        yaml_log_config = LogConfig(config_file_path)
+        yaml_common_cfg = yaml_log_config.get_common_config()
+        assert yaml_common_cfg["console_stream"] == "stderr"
+        logger_yaml = DefaultLogger("test_e2e_yaml_stderr", yaml_common_cfg)
+        stream_handlers = [h for h in logger_yaml._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        # 3. output=["console", "stderr"] prefers sys.stderr when console_stream is unset
+        mixed_output_config = LogConfig()
+        mixed_output_config.load_from_dict(
+            {
+                "level": "INFO",
+                "output": ["console", "stderr"],
+                "log_path": temp_config_dir.name,
+            }
+        )
+        mixed_cfg = mixed_output_config.get_common_config()
+        assert mixed_cfg["console_stream"] is None
+        logger_mixed = DefaultLogger("test_e2e_mixed_output", mixed_cfg)
+        stream_handlers = [h for h in logger_mixed._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        # 4. Explicit console_stream="stdout" still takes precedence over output=["console", "stderr"]
+        precedence_config = LogConfig()
+        precedence_config.load_from_dict(
+            {
+                "level": "INFO",
+                "output": ["console", "stderr"],
+                "console_stream": "stdout",
+                "log_path": temp_config_dir.name,
+            }
+        )
+        logger_precedence = DefaultLogger("test_e2e_stream_precedence", precedence_config.get_common_config())
+        stream_handlers = [h for h in logger_precedence._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stdout
+
+        # 5. Default LogConfig (console_stream=None) still honors OPENJIUWEN_LOG_STREAM=stderr
+        monkeypatch.setenv("OPENJIUWEN_LOG_STREAM", "stderr")
+        env_fallback_config = LogConfig()
+        env_fallback_config.load_from_dict(
+            {
+                "level": "INFO",
+                "output": ["console"],
+                "log_path": temp_config_dir.name,
+            }
+        )
+        logger_env = DefaultLogger("test_e2e_env_stderr", env_fallback_config.get_common_config())
+        stream_handlers = [h for h in logger_env._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        # 6. Invalid console_stream value is rejected with COMMON_LOG_CONFIG_INVALID
+        for invalid_value in ("invalid", "", 123):
+            invalid_config = LogConfig()
+            with pytest.raises(BaseError) as exc_info:
+                invalid_config.load_from_dict(
+                    {
+                        "level": "INFO",
+                        "output": ["console"],
+                        "console_stream": invalid_value,
+                        "log_path": temp_config_dir.name,
+                    }
+                )
+            assert exc_info.value.code == StatusCode.COMMON_LOG_CONFIG_INVALID.code
+
 
 class TestPerLoggerBehavior:
     def test_agent_debug_override_does_not_enable_common_debug(self, temp_config_dir, capsys):
@@ -1057,3 +1157,37 @@ class TestLogDirectoryCreation:
 
         assert exc_info.value.code == StatusCode.COMMON_LOG_PATH_INVALID.code
         assert "common log_path is invalid" in exc_info.value.message.lower()
+
+    @staticmethod
+    def test_console_stream_supports_stderr_for_stdio_ipc(monkeypatch):
+        """Console logging defaults to stdout and supports stderr via config, output, or env var."""
+        monkeypatch.delenv("OPENJIUWEN_LOG_STREAM", raising=False)
+        base_cfg = {"output": ["console"], "level": logging.INFO, "log_file": "common.log"}
+
+        default_logger = DefaultLogger("test_stream_default", base_cfg)
+        stream_handlers = [h for h in default_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stdout
+
+        stderr_cfg_logger = DefaultLogger("test_stream_cfg_stderr", {**base_cfg, "console_stream": "stderr"})
+        stream_handlers = [h for h in stderr_cfg_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        stderr_out_logger = DefaultLogger("test_stream_out_stderr", {**base_cfg, "output": ["stderr"]})
+        stream_handlers = [h for h in stderr_out_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        mixed_out_logger = DefaultLogger("test_stream_out_mixed", {**base_cfg, "output": ["console", "stderr"]})
+        stream_handlers = [h for h in mixed_out_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        explicit_stdout_logger = DefaultLogger(
+            "test_stream_explicit_stdout",
+            {**base_cfg, "output": ["console", "stderr"], "console_stream": "stdout"},
+        )
+        stream_handlers = [h for h in explicit_stdout_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stdout
+
+        monkeypatch.setenv("OPENJIUWEN_LOG_STREAM", "stderr")
+        env_logger = DefaultLogger("test_stream_env_stderr", base_cfg)
+        stream_handlers = [h for h in env_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
