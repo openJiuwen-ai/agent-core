@@ -2,7 +2,7 @@
 
 `openjiuwen.dev_tools.agent_builder.executor` 是 **构建执行与会话历史子包**，负责：
 
-- 将 `model_info` 映射为框架 [Model](../../../openjiuwen.core/foundation/llm/llm.md)，并创建 [AgentBuilderExecutor](#class-openjiuwendevtoolsagent_builderexecutorexecutoragentbuilderexecutor) 驱动 [BaseAgentBuilder](builders.md)；
+- 将 `model_info` 映射为框架 [Model](../../openjiuwen.core/foundation/llm/llm.md)，并创建 [AgentBuilderExecutor](#class-openjiuwendevtoolsagent_builderexecutorexecutoragentbuilderexecutor) 驱动 [BaseAgentBuilder](builders.md)；
 - 提供 [HistoryManager](#class-openjiuwendevtoolsagent_builderexecutorhistory_managerhistorymanager) / [HistoryCache](#class-openjiuwendevtoolsagent_builderexecutorhistory_managerhistorycache) 管理多轮对话。
 
 **包导出**：`AgentBuilderExecutor`、`HistoryManager`、`HistoryCache`。
@@ -11,7 +11,7 @@
 
 ## func openjiuwen.dev_tools.agent_builder.executor.executor.create_core_model
 
-将业务侧传入的 `model_info` 字典转换为 [Model](../../../openjiuwen.core/foundation/llm/llm.md)（内部构造 `ModelClientConfig` 与 `ModelRequestConfig`，详见 [llm.md](../../../openjiuwen.core/foundation/llm/llm.md)）。
+将业务侧传入的 `model_info` 字典转换为 [Model](../../openjiuwen.core/foundation/llm/llm.md)（内部构造 `ModelClientConfig` 与 `ModelRequestConfig`，详见 [llm.md](../../openjiuwen.core/foundation/llm/llm.md)）。
 
 **参数**：
 
@@ -19,7 +19,7 @@
 
 **返回**：
 
-**[Model](../../../openjiuwen.core/foundation/llm/llm.md)**，已配置客户端与请求参数。
+**[Model](../../openjiuwen.core/foundation/llm/llm.md)**，已配置客户端与请求参数。
 
 **异常**：
 

@@ -26,7 +26,7 @@ Agent 构建器抽象基类，采用模板方法模式：`execute` 中依次完�
 
 **参数**：
 
-* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：用于检索与生成的大模型实例。
+* **llm**([Model](../../openjiuwen.core/foundation/llm/llm.md))：用于检索与生成的大模型实例。
 * **history_manager**([HistoryManager](executor.md))：会话历史管理器。
 * **progress_reporter**([ProgressReporter](utils.md)，可选)：构建进度上报。默认值：`None`。
 
@@ -91,7 +91,7 @@ Agent 构建器工厂。首次 `create` 时懒加载注册 `LlmAgentBuilder` 与
 **参数**：
 
 * **agent_type**([AgentType](utils.md))：如 `AgentType.LLM_AGENT`、`AgentType.WORKFLOW`。
-* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
+* **llm**([Model](../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
 * **history_manager**([HistoryManager](executor.md))：历史管理器。
 
 **异常**：

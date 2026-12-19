@@ -43,7 +43,7 @@ class openjiuwen.dev_tools.agent_builder.main.AgentBuilder(
 
 **参数**：
 
-* **model_info**(Dict[str, Any]，可选)：大模型配置，供执行器创建 [Model](../../../openjiuwen.core/foundation/llm/llm.md#class-openjiuwencorefoundationllmmodelmodel)。需包含 `model_provider`（或 `client_provider`）、`model_name`（或 `model`）、`api_key` 等字段。默认值：`{}`。
+* **model_info**(Dict[str, Any]，可选)：大模型配置，供执行器创建 [Model](../../openjiuwen.core/foundation/llm/llm.md#class-openjiuwencorefoundationllmmodelmodel)。需包含 `model_provider`（或 `client_provider`）、`model_name`（或 `model`）、`api_key` 等字段。默认值：`{}`。
 * **history_manager_map**(Dict[str, HistoryManager]，可选)：按 `session_id` 复用的会话历史管理器表。默认值：`None`（内部使用空字典）。
 * **agent_builder_map**(Dict[str, BaseAgentBuilder]，可选)：按 `session_id` 复用的构建器实例表。默认值：`None`（内部使用空字典）。
 

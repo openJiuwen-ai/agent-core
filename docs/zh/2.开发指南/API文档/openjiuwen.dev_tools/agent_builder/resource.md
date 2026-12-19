@@ -21,7 +21,7 @@ class openjiuwen.dev_tools.agent_builder.resource.retriever.ResourceRetriever(
 
 **参数**：
 
-* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：用于检索推理的大模型。
+* **llm**([Model](../../openjiuwen.core/foundation/llm/llm.md))：用于检索推理的大模型。
 
 ### staticmethod load_resources(source_path: Optional[str] = None) -> List[Dict[str, Any]]
 
