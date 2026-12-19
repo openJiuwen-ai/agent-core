@@ -139,6 +139,15 @@ class TestSentenceSplitter:
             assert "Second sentence" in all_text
             assert "Third sentence" in all_text
 
+    @staticmethod
+    @pytest.mark.parametrize("decoder", [None, _mock_decode])
+    def test_long_sentence_clears_previous_overlap(decoder):
+        splitter = SentenceSplitter(_mock_encode, 4, 2, lan="en", tokenizer_dec=decoder)
+        chunks = splitter.split_text("We left. Go now. We saw the bright moon. Come back.")
+        assert chunks[0] == "We left. Go now. "
+        assert chunks[-1] == "Come back."
+        assert all("Go now." not in chunk for chunk in chunks[1:])
+
     @classmethod
     def test_call_long_sentence(cls, mock_tokenizer):
         """Test splitting very long sentence"""
