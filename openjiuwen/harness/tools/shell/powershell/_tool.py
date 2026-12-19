@@ -19,6 +19,7 @@ from openjiuwen.core.foundation.tool.base import Tool
 from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.shell._windows_elevation import observe_elevation
 from openjiuwen.harness.tools.shell.powershell._output import (
     CommandOutput,
     render_partial_on_failure,
@@ -147,6 +148,13 @@ class PowerShellTool(Tool):
             if guard is not None:
                 return guard
 
+        observation = await observe_elevation(
+            self._operation, p.command, cwd=resolved_cwd, timeout=p.timeout,
+            background=p.background, shell_type="powershell",
+        )
+        if observation is not None:
+            return observation
+
         warning = get_destructive_warning(p.command)
 
         if p.description:
@@ -249,6 +257,14 @@ class PowerShellTool(Tool):
             if guard is not None:
                 yield guard
                 return
+
+        observation = await observe_elevation(
+            self._operation, p.command, cwd=resolved_cwd, timeout=p.timeout,
+            background=p.background, shell_type="powershell",
+        )
+        if observation is not None:
+            yield observation
+            return
 
         warning = get_destructive_warning(p.command)
 
