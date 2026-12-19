@@ -108,6 +108,13 @@ class ContextProcessorRail(DeepAgentRail):
 
         self._system_prompt_builder = None
         self._all_processors: List[Tuple[str, BaseModel]] = []
+        self._agent = None
+        self._memory_model_binding: Tuple[Any, Any] | None = None
+        # The session-default model binding the rail started with. Processor
+        # configs still pointing at these objects (or with no model set) follow
+        # the session when the model switches; configs explicitly bound to a
+        # different model are user choices and must never be overwritten.
+        self._default_model_binding: Tuple[Any, Any] | None = None
         self._reload_enabled = False
         self._recall_enabled = False
         self._initialized = False
@@ -278,12 +285,14 @@ class ContextProcessorRail(DeepAgentRail):
     def init(self, agent) -> None:
         """Inject / merge processors into agent.react_agent._config.context_processors."""
         self._initialized = True
+        self._agent = agent
         config = getattr(getattr(agent, "react_agent", None), "_config", None)
         if config is None:
             return
 
         model_config = getattr(config, "model_config_obj", None)
         model_client_config = getattr(config, "model_client_config", None)
+        self._default_model_binding = (model_config, model_client_config)
         context_engine_config = getattr(config, "context_engine_config", None)
         context_debug_enabled = bool(getattr(context_engine_config, "enable_context_debug", False))
         context_debug_dir = getattr(context_engine_config, "context_debug_dir", None)
@@ -462,6 +471,9 @@ class ContextProcessorRail(DeepAgentRail):
         if self._session_memory_mgr is not None:
             self._session_memory_mgr.shutdown()
             self._session_memory_mgr = None
+        self._agent = None
+        self._memory_model_binding = None
+        self._default_model_binding = None
 
         config = getattr(getattr(agent, "react_agent", None), "_config", None)
         if config is not None:
@@ -510,9 +522,53 @@ class ContextProcessorRail(DeepAgentRail):
         self._refresh_task_state_runtime(ctx)
         await self.fix_incomplete_tool_context(ctx)
 
+    def _sync_session_memory_model(self) -> None:
+        """Follow the agent's live model so memory updates never call a stale one."""
+        if self._session_memory_mgr is None:
+            return
+        config = getattr(getattr(self._agent, "react_agent", None), "_config", None)
+        if config is None:
+            return
+        model_config = getattr(config, "model_config_obj", None)
+        model_client_config = getattr(config, "model_client_config", None)
+        if model_config is None or model_client_config is None:
+            return
+        binding = (model_config, model_client_config)
+        if self._memory_model_binding == binding:
+            return
+        self._memory_model_binding = binding
+        self._session_memory_mgr.rebind_model(model_config, model_client_config)
+        # Contexts created after the switch build their processors from these
+        # configs, so they must not keep the startup model either.
+        self._rebind_processor_configs(model_config, model_client_config)
+
+    def _rebind_processor_configs(self, model_config, model_client_config) -> None:
+        old_model, old_client = self._default_model_binding or (model_config, model_client_config)
+        # Advance the "riding the default" tracking to the new binding so a
+        # second switch keeps propagating: after this call every followed
+        # config points at model_config, which is the new de-facto default.
+        self._default_model_binding = (model_config, model_client_config)
+        for _key, cfg in self._all_processors:
+            for target in (cfg, getattr(cfg, "memory", None)):
+                if target is None:
+                    continue
+                try:
+                    # Only follow the switch while the config is still riding the
+                    # session-default binding. An explicit model (different
+                    # object) or client is a user choice and stays untouched.
+                    if hasattr(target, "model"):
+                        if target.model is None or target.model is old_model:
+                            target.model = model_config
+                    if hasattr(target, "model_client"):
+                        if target.model_client is None or target.model_client is old_client:
+                            target.model_client = model_client_config
+                except (AttributeError, TypeError, ValueError):
+                    continue
+
     async def _maybe_schedule_session_memory_update(self, ctx: AgentCallbackContext) -> None:
         if self._session_memory_mgr is None:
             return
+        self._sync_session_memory_model()
         await self._session_memory_mgr.maybe_schedule_update(
             ctx,
             workspace=self.workspace,

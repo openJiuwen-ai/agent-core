@@ -247,6 +247,63 @@ class SessionMemoryUpdateAgent:
         if self._config.model_client is None:
             self._config.model_client = model_client_config
 
+    def rebind_model(
+        self,
+        model_config: ModelRequestConfig | None,
+        model_client_config: ModelClientConfig | None,
+    ) -> None:
+        """Point this agent at the model now serving the session.
+
+        ``bind_model_defaults`` fills startup defaults and never overwrites them,
+        so without this the memory-update agent keeps calling the model the
+        session was created with after the user switches models.
+        """
+        previous_model = self._config.model
+        previous_client = self._config.model_client
+        # Assign first so the comparison below sees the new binding, then
+        # rebuild the caches only when something actually changed. Manager and
+        # update agent share this config object, so reading the "previous"
+        # value after the manager already updated it would hide every change.
+        self._config.model = model_config
+        self._config.model_client = model_client_config
+        if (
+            previous_model == model_config
+            and self._same_client_binding(previous_client, model_client_config)
+        ):
+            return
+        # Both caches were built from the previous binding, so drop them and let
+        # the next update rebuild against the model that now serves the session.
+        self._agent = None
+        self._direct_model = None
+        logger.info(
+            "[SessionMemory] update agent rebound model %s -> %s",
+            getattr(previous_model, "model_name", None),
+            getattr(model_config, "model_name", None),
+        )
+
+    @staticmethod
+    def _same_client_binding(
+        old_client: ModelClientConfig | None,
+        new_client: ModelClientConfig | None,
+    ) -> bool:
+        """Compare client bindings by their semantic fields.
+
+        ``client_id`` is a random uuid stamped at instantiation, so two freshly
+        built configs describing the same endpoint never compare equal; dropping
+        it keeps provider/credential changes detectable without spurious cache
+        rebuilds.
+        """
+        if old_client is None or new_client is None:
+            return old_client is new_client
+        old_fields = old_client.model_fields_set - {"client_id"}
+        new_fields = new_client.model_fields_set - {"client_id"}
+        if old_fields != new_fields:
+            return False
+        return all(
+            getattr(old_client, field) == getattr(new_client, field)
+            for field in old_fields
+        )
+
     def set_inherited_system_prompt(self, inherited_system_prompt: str) -> None:
         self._inherited_system_prompt = inherited_system_prompt
         self._refresh_prompt_template()
@@ -650,6 +707,17 @@ class SessionMemoryManager:
         if self.config.model_client is None:
             self.config.model_client = model_client_config
         self._update_agent.bind_model_defaults(model_config, model_client_config)
+
+    def rebind_model(
+        self,
+        model_config: ModelRequestConfig | None,
+        model_client_config: ModelClientConfig | None,
+    ) -> None:
+        """Follow the model currently serving the session (see ``SessionMemoryUpdateAgent.rebind_model``)."""
+        # The update agent and this manager share ``self.config``; the agent's
+        # rebind_model owns the actual assignment so the change detection there
+        # sees the true previous binding.
+        self._update_agent.rebind_model(model_config, model_client_config)
 
     async def maybe_schedule_update(
         self,
