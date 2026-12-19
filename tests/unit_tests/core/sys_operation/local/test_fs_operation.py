@@ -215,6 +215,32 @@ async def test_fs_read_tail(sys_op, work_dir):
 
 
 @pytest.mark.asyncio
+async def test_fs_read_preserves_crlf_line_endings(sys_op, work_dir):
+    """Text reads keep original CRLF line endings on every read path."""
+    crlf_file = os.path.join(work_dir, "crlf_test.txt")
+    raw = b"Line 1\r\nLine 2\r\nLine 3\r\n"
+    with open(crlf_file, "wb") as f:
+        f.write(raw)
+
+    # The tail path already preserves CRLF; the other paths must match it.
+    tail_res = await sys_op.fs().read_file(path=crlf_file, tail=10)
+    assert tail_res.code == StatusCode.SUCCESS.code
+    assert tail_res.data.content == raw.decode("utf-8")
+
+    head_res = await sys_op.fs().read_file(path=crlf_file, head=3)
+    assert head_res.code == StatusCode.SUCCESS.code
+    assert head_res.data.content == raw.decode("utf-8")
+
+    full_res = await sys_op.fs().read_file(path=crlf_file)
+    assert full_res.code == StatusCode.SUCCESS.code
+    assert full_res.data.content == raw.decode("utf-8")
+
+    range_res = await sys_op.fs().read_file(path=crlf_file, line_range=(2, 3))
+    assert range_res.code == StatusCode.SUCCESS.code
+    assert range_res.data.content == "Line 2\r\nLine 3\r\n"
+
+
+@pytest.mark.asyncio
 async def test_fs_read_line_range(sys_op, work_dir):
     """Test line range operations for both normal and stream reading."""
     multi_line_file = "multi_line_test.txt"
