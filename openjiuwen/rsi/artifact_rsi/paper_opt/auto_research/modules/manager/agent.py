@@ -648,6 +648,7 @@ class ManagerAgent:
         runner: Any | None = None,
         agent_factory: Callable[..., Any] | None = None,
         decide_fn: Callable[[ManagerSnapshot], ManagerDecision] | None = None,
+        prompt_hook: Callable[[str], str] | None = None,
         project_root_path: str | Path | None = None,
     ):
         self.config = config
@@ -656,9 +657,19 @@ class ManagerAgent:
         self._runner = runner
         self._agent_factory = agent_factory
         self._decide_fn = decide_fn
+        self._prompt_hook = prompt_hook
         self._root = Path(project_root_path).resolve() if project_root_path else project_root()
         set_project_root(self._root)
         self._cfg = dict(config.get("manager") or {})
+
+    def _build_system_prompt(self) -> str:
+        prompt = _load_system_prompt()
+        suffix = str(self._cfg.get("system_prompt_suffix") or "")
+        if suffix:
+            prompt = prompt + suffix
+        if self._prompt_hook is not None:
+            prompt = self._prompt_hook(prompt)
+        return prompt
 
     def _create_agent(self, *, run_id: str, submit_tool: SubmitManagerDecisionTool):
         if self._injected_agent is not None:
@@ -679,7 +690,7 @@ class ManagerAgent:
                 description="Routes research modules from persistent task state.",
             ),
             tool_owner_id=f"manager-tools:{run_id}",
-            system_prompt=_load_system_prompt(),
+            system_prompt=self._build_system_prompt(),
             tools=[submit_tool],
             rails=with_observability([ManagerCapabilityRail()]),
             enable_task_loop=False,
