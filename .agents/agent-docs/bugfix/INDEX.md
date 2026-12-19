@@ -559,3 +559,4 @@ generated: true
 |---|---|---|---|---|
 | [B_20261212_1414_preserve-empty-tool-inputs](tooling/B_20261212_1414_preserve-empty-tool-inputs.md) | B | 工具参数过滤None时丢失显式空容器 | yangchunwanwusheng | 无独立 D：依照现有参数校验契约修复显式空容器丢失，保留过滤None后的折叠语义。 |
 | [B_20261216_1914_rest-pydantic-parameters](tooling/B_20261216_1914_rest-pydantic-parameters.md) | B | RestfulApiCard忽略Pydantic模型中的参数位置 | yangchunwanwusheng | 无独立 D：恢复RestfulApiCard已有的模型类输入支持，保留原有路径校验和请求参数校验。 |
+| [B_20261218_1048_rest-parameter-aliases](tooling/B_20261218_1048_rest-parameter-aliases.md) | B | RestfulApi按输入参数名查找序列化结果时丢失或交换字段值 | yangchunwanwusheng | 无独立 D：保持现有REST输入参数约定和模型校验，按输入Schema中的字段名分派已序列化的值。 |
