@@ -518,8 +518,6 @@ class _MockProcess:
         pass
 
 
-
-
 @pytest.mark.asyncio
 async def test_auto_install_lark_cli_npm_not_found(
     reset_lark_cli_install_state: None,
@@ -537,8 +535,6 @@ async def test_auto_install_lark_cli_npm_not_found(
     with _feishu_module._lark_cli_install_guard:
         assert _feishu_module._lark_cli_install_attempted
         assert "npm is not installed" in _feishu_module._lark_cli_install_last_error
-
-
 
 
 @pytest.mark.asyncio
@@ -567,8 +563,6 @@ async def test_auto_install_skipped_when_lark_cli_present(
 
     await _ensure_lark_cli_installed()
     assert not install_called
-
-
 
 
 @pytest.mark.asyncio
@@ -615,8 +609,6 @@ async def test_auto_install_lark_cli_times_out(
 
     with _feishu_module._lark_cli_install_guard:
         assert _feishu_module._lark_cli_install_last_error == "npm install timed out"
-
-
 
 
 def test_search_hit_title_strips_markup() -> None:
@@ -1429,5 +1421,3 @@ def test_extract_config_init_url_ignores_non_feishu_hosts() -> None:
     text = "see https://github.com/x and https://example.com/y for details"
 
     assert _feishu_module._extract_config_init_url(text) is None
-
-

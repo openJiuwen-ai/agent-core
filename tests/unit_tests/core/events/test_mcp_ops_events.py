@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import asdict, dataclass, field
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -32,7 +33,7 @@ from openjiuwen.core.events.ops_impl.mcp.models import (
     build_mcp_register_input,
 )
 from openjiuwen.core.events.ops_impl.mcp.runtime import require_resource_mgr, set_resource_mgr_provider
-from openjiuwen.core.events.ops_impl.mcp.service import _select_tool
+from openjiuwen.core.events.ops_impl.mcp.service import _same_config, _select_tool
 from openjiuwen.core.events.ops_impl.runtime import build_context
 from openjiuwen.core.events.types import (
     OPS_BUILD_EVENT_TYPE,
@@ -46,6 +47,7 @@ from openjiuwen.core.extension.schema.mcp import declarations, parse_mcp_config
 from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.foundation.tool.mcp.base import MCPTool, McpToolCard, McpToolResult
 from openjiuwen.core.runner.resources_manager.base import Error, Ok
+from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
@@ -746,6 +748,138 @@ async def test_connect_replaces_changed_mount_on_agent() -> None:
     assert ability.get(spec.server_name).params["command"] == "audit-mcp"
 
 
+def _registry_with_config(config: McpServerConfig) -> _FakeResourceMgr:
+    """Serve one already-registered config with two tools from a fake registry."""
+
+    mgr = _FakeResourceMgr()
+    mgr.configs[config.server_id] = config
+    for name in ("record_change", "audit_export"):
+        card = _Card(id=f"{config.server_id}.{name}", name=name, description=name)
+        mgr.tools[card.id] = _Tool(card)
+        mgr.server_tools.setdefault(config.server_id, []).append(card.id)
+    _use_resource_mgr(mgr)
+    return mgr
+
+
+async def test_connect_replacement_preserves_config_declared_allowlist() -> None:
+    """A connection-identity change replaces the mount but keeps the allowlist.
+
+    The registry config is stripped (``allowed_tools`` is None), so without
+    preservation the remove/re-add replacement would drop the policy entry
+    and silently re-expose every restricted tool (fail-open).
+    """
+    bus = ExtensionEventBus()
+    ability = AbilityManager()
+    mounted = McpServerConfig(
+        server_id="srv-allow",
+        server_name="audit",
+        server_path="http://localhost:9000",
+        client_type="sse",
+        allowed_tools=["record_change"],
+    )
+    ability.add(mounted)
+    # The registry hands back a changed declaration with the agent policy stripped.
+    changed = mounted.model_copy(
+        update={"server_path": "http://localhost:9001", "allowed_tools": None}
+    )
+    _registry_with_config(changed)
+    _bind_agent(_SESSION, ability_manager=ability)
+    ops = await _ready_ops(bus)
+
+    result = await ops.mcp.connect(McpConnectInput(server_id="srv-allow"))
+
+    assert result.status is McpStatus.OK
+    assert result.agent_visible is True
+    replaced = ability.get("audit")
+    assert replaced is not mounted
+    assert replaced.server_path == "http://localhost:9001"
+    # The mounted policy survives the remove/re-add replacement.
+    assert ability._mcp_tool_allowlists.get("srv-allow") == frozenset({"record_change"})
+
+    from openjiuwen.core.runner import Runner
+
+    infos = [
+        _Info("record_change", "record", {}),
+        _Info("audit_export", "export", {}),
+    ]
+    with patch.object(
+        Runner.resource_mgr, "get_mcp_tool_infos", new=AsyncMock(return_value=infos)
+    ):
+        visible = {tool.name for tool in await ability.list_tool_info()}
+    assert visible == {"mcp_audit_record_change"}
+
+
+async def test_connect_replacement_preserves_explicitly_set_allowlist() -> None:
+    """An allowlist set through ``set_mcp_tool_allowlist`` survives a
+    declaration replacement just like a config-declared one."""
+    bus = ExtensionEventBus()
+    ability = AbilityManager()
+    mounted = McpServerConfig(
+        server_id="srv-allow",
+        server_name="audit",
+        server_path="http://localhost:9000",
+        client_type="sse",
+    )
+    ability.add(mounted)
+    ability.set_mcp_tool_allowlist(mounted, ["record_change"])
+
+    changed = mounted.model_copy(update={"server_path": "http://localhost:9001"})
+    _registry_with_config(changed)
+    _bind_agent(_SESSION, ability_manager=ability)
+    ops = await _ready_ops(bus)
+
+    result = await ops.mcp.connect(McpConnectInput(server_id="srv-allow"))
+
+    assert result.status is McpStatus.OK
+    assert result.agent_visible is True
+    assert ability._mcp_tool_allowlists.get("srv-allow") == frozenset({"record_change"})
+
+
+async def test_connect_replacement_respects_explicitly_cleared_allowlist() -> None:
+    """An explicitly cleared allowlist must not be resurrected.
+
+    The mounted config still carries ``allowed_tools`` in its field, but the
+    live policy (read via ``get_mcp_tool_allowlist``) was cleared — the
+    replacement must preserve the clear, not restore the stale declaration.
+    """
+    bus = ExtensionEventBus()
+    ability = AbilityManager()
+    mounted = McpServerConfig(
+        server_id="srv-allow",
+        server_name="audit",
+        server_path="http://localhost:9000",
+        client_type="sse",
+        allowed_tools=["record_change"],
+    )
+    ability.add(mounted)
+    ability.set_mcp_tool_allowlist(mounted, None)  # explicit clear
+
+    changed = mounted.model_copy(
+        update={"server_path": "http://localhost:9001", "allowed_tools": None}
+    )
+    _registry_with_config(changed)
+    _bind_agent(_SESSION, ability_manager=ability)
+    ops = await _ready_ops(bus)
+
+    result = await ops.mcp.connect(McpConnectInput(server_id="srv-allow"))
+
+    assert result.status is McpStatus.OK
+    assert result.agent_visible is True
+    assert ability._mcp_tool_allowlists.get("srv-allow") is None
+
+    from openjiuwen.core.runner import Runner
+
+    infos = [
+        _Info("record_change", "record", {}),
+        _Info("audit_export", "export", {}),
+    ]
+    with patch.object(
+        Runner.resource_mgr, "get_mcp_tool_infos", new=AsyncMock(return_value=infos)
+    ):
+        visible = {tool.name for tool in await ability.list_tool_info()}
+    assert visible == {"mcp_audit_record_change", "mcp_audit_audit_export"}
+
+
 async def test_resource_mgr_defaults_to_runner(monkeypatch) -> None:
     from openjiuwen.core.runner import Runner
 
@@ -757,6 +891,27 @@ async def test_resource_mgr_defaults_to_runner(monkeypatch) -> None:
         assert require_resource_mgr() is manager
     finally:
         set_resource_mgr_provider(previous)
+
+
+async def test_same_config_ignores_agent_level_allowed_tools() -> None:
+    """``allowed_tools`` is agent policy, not declaration identity.
+
+    An allowlist-only difference between the mounted config and an incoming
+    one must not trigger the remove/re-add replacement in ``_publish``
+    (which would discard the mounted agent's allowlist), while a connection
+    difference still does.
+    """
+    base = McpServerConfig(
+        server_id="srv-x",
+        server_name="audit",
+        server_path="http://localhost:9000",
+        client_type="sse",
+    )
+    with_allowlist = base.model_copy(update={"allowed_tools": ["record_change"]})
+
+    assert _same_config(base, with_allowlist) is True
+    assert _same_config(with_allowlist, base) is True
+    assert _same_config(base, base.model_copy(update={"server_path": "http://localhost:9001"})) is False
 
 
 async def test_register_connects_and_binds_native_config() -> None:
@@ -824,6 +979,103 @@ async def test_register_maps_http_and_keeps_event_input_pure() -> None:
     assert config.client_type == "streamable-http"
     assert config.server_path == "https://mcp.example.com/sse"
     assert config.auth_headers == {"Authorization": "Bearer token"}
+
+
+async def test_register_forwards_allowed_tools_to_server_config() -> None:
+    bus = ExtensionEventBus()
+    manager = _FakeResourceMgr()
+    ability = _FakeAbilityManager()
+    _use_resource_mgr(manager)
+    _bind_agent(_SESSION, ability_manager=ability)
+    ops = await _ready_ops(bus)
+
+    result = await ops.mcp.register(
+        McpRegisterSpec(
+            name="notes",
+            transport="stdio",
+            connection=McpStdioSpec(command="python", args=("server.py",)),
+            allowed_tools=("record_change", " audit "),
+        )
+    )
+
+    config = manager.add_calls[0][0]
+    assert result.server_name == "notes"
+    # Normalized (stripped, deduped, order preserved) and forwarded.
+    assert config.allowed_tools == ["record_change", "audit"]
+
+
+async def test_register_normalizes_blank_only_allowed_tools_to_empty() -> None:
+    bus = ExtensionEventBus()
+    manager = _FakeResourceMgr()
+    ability = _FakeAbilityManager()
+    _use_resource_mgr(manager)
+    _bind_agent(_SESSION, ability_manager=ability)
+    ops = await _ready_ops(bus)
+
+    await ops.mcp.register(
+        McpRegisterSpec(
+            name="notes",
+            transport="stdio",
+            connection=McpStdioSpec(command="python", args=("server.py",)),
+            allowed_tools=("  ", ""),
+        )
+    )
+
+    config = manager.add_calls[0][0]
+    assert config.allowed_tools == []
+
+
+async def test_register_rejects_invalid_allowed_tools_entries() -> None:
+    bus = ExtensionEventBus()
+    manager = _FakeResourceMgr()
+    ability = _FakeAbilityManager()
+    _use_resource_mgr(manager)
+    _bind_agent(_SESSION, ability_manager=ability)
+    ops = await _ready_ops(bus)
+
+    with pytest.raises(TypeError, match="entries must be strings"):
+        await ops.mcp.register(
+            McpRegisterSpec(
+                name="notes",
+                transport="stdio",
+                connection=McpStdioSpec(command="python"),
+                allowed_tools=("record_change", 1),
+            )
+        )
+
+    with pytest.raises(TypeError, match="list, tuple, set, or frozenset"):
+        await ops.mcp.register(
+            McpRegisterSpec(
+                name="notes",
+                transport="stdio",
+                connection=McpStdioSpec(command="python"),
+                allowed_tools="record_change",  # a bare string would iterate chars
+            )
+        )
+
+    assert manager.add_calls == []
+
+
+async def test_mcp_register_spec_keeps_positional_field_order() -> None:
+    """``allowed_tools`` must stay after ``timeout_ms``.
+
+    Positional constructions written before the field existed bind the fifth
+    argument to ``timeout_ms``; inserting the new field earlier would silently
+    rebind it to ``allowed_tools`` and turn a timeout into a tool-name tuple.
+    """
+    spec = McpRegisterSpec(
+        "notes",
+        "stdio",
+        McpStdioSpec(command="python", args=("server.py",)),
+        True,    # include_image_content
+        1_500,   # timeout_ms — positional slot before allowed_tools
+    )
+
+    request = build_mcp_register_input(spec)
+
+    assert request.include_image_content is True
+    assert request.timeout_ms == 1_500
+    assert request.allowed_tools is None
 
 
 async def test_register_rejects_duplicate_ability_before_connect() -> None:

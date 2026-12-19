@@ -550,7 +550,7 @@ def _tool_call_proves_skill_read(
     skill_name: str,
 ) -> bool:
     path_pattern = re.compile(
-        rf"(?:^|[/\\]){re.escape(skill_name)}[/\\]SKILL\.md(?:$|[\s'\"])",
+        rf"(?:^|[/\\]+){re.escape(skill_name)}[/\\]+SKILL\.md(?:$|[\s'\"])",
         re.IGNORECASE,
     )
     has_skill_path = path_pattern.search(args_text) is not None

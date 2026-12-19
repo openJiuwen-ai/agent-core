@@ -38,8 +38,6 @@ def test_repeated_opendocument_rows_and_columns_are_bounded(tmp_path, monkeypatc
     assert result["content_truncated"] is True
 
 
-
-
 @pytest.mark.parametrize("kind", ["paragraphs", "cells", "slide"])
 def test_opendocument_expansion_stops_after_shared_character_budget(monkeypatch, kind):
     paragraph = '<text:p>x<text:s text:c="1000000000"/></text:p>'

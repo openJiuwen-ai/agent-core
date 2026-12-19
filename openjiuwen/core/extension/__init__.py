@@ -31,6 +31,7 @@ from openjiuwen.core.extension.management import (
 )
 from openjiuwen.core.extension.orchestrator import Orchestrator
 from openjiuwen.core.extension.ordering import order_key
+from openjiuwen.core.extension.install_state import InstallState
 from openjiuwen.core.extension.package_manager import PackageManager
 from openjiuwen.core.extension.registry import Registry
 from openjiuwen.core.extension.runtime import (
@@ -68,6 +69,7 @@ __all__ = [
     "McpServerSpec",
     "OperationError",
     "Orchestrator",
+    "InstallState",
     "PackageInstallReport",
     "PackageInstallState",
     "PackageManager",

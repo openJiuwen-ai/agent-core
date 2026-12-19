@@ -112,3 +112,46 @@ def test_core_and_harness_imports_do_not_eagerly_import_pymilvus_or_load_dotenv(
         "dotenv_calls": 0,
         "sentinel": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_cardless_session_does_not_crash_checkpointer():
+    """Standalone sessions built without a card are a supported shape: the
+    in-memory checkpointer must tolerate them (no AttributeError from
+    session.agent_id()) and treat them as non-persistent — no state blob may
+    be written under any identity, matching the persistence backend. Two
+    card-less sessions sharing one session_id (child sessions reuse the
+    parent id) must therefore never exchange state."""
+    checkpointer = InMemoryCheckpointer()
+    session = AgentSession(session_id="cardless-1", config=Config())
+
+    await checkpointer.pre_agent_execute(session, None)
+    assert "cardless-1" in checkpointer._agent_stores
+
+    await checkpointer.post_agent_execute(session)
+    await checkpointer.interrupt_agent_execute(session)
+
+    assert checkpointer._agent_stores["cardless-1"].state_blobs == {}
+
+    other = AgentSession(session_id="cardless-1", config=Config())
+    await checkpointer.pre_agent_execute(other, None)
+    await checkpointer.post_agent_execute(other)
+    assert checkpointer._agent_stores["cardless-1"].state_blobs == {}
+
+
+@pytest.mark.asyncio
+async def test_carded_session_still_persists_state():
+    """The card-less no-op must not leak into carded sessions: a session with
+    an agent id keeps saving its state under that id."""
+    checkpointer = InMemoryCheckpointer()
+    session = AgentSession(
+        session_id="carded-1",
+        config=Config(),
+        card=SimpleNamespace(id="agent-carded-1"),
+    )
+
+    await checkpointer.pre_agent_execute(session, None)
+    await checkpointer.post_agent_execute(session)
+
+    agent_store = checkpointer._agent_stores["carded-1"]
+    assert "agent-carded-1" in agent_store.state_blobs

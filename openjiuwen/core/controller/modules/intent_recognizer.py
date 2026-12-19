@@ -28,23 +28,35 @@ Supported intent types (see ``IntentType`` for details):
 """
 import asyncio
 import json
+from typing import List
 from uuid import uuid4
-from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
-from openjiuwen.core.context_engine import ContextEngine, ModelContext
-from openjiuwen.core.controller import DataFrame, TextDataFrame, FileDataFrame, JsonDataFrame, IntentType, TaskStatus, \
-    Task
+from openjiuwen.core.common.logging import logger
+from openjiuwen.core.context_engine import ContextEngine
+from openjiuwen.core.controller import (
+    DataFrame,
+    FileDataFrame,
+    IntentType,
+    JsonDataFrame,
+    Task,
+    TaskStatus,
+    TextDataFrame,
+)
 from openjiuwen.core.controller.base import ControllerConfig
 from openjiuwen.core.controller.modules.event_handler import EventHandler, EventHandlerInput
 from openjiuwen.core.controller.modules.intent_toolkits import IntentToolkits
-from openjiuwen.core.controller.modules.task_manager import TaskManager, TaskFilter
+from openjiuwen.core.controller.modules.task_manager import TaskFilter, TaskManager
 from openjiuwen.core.controller.schema import Intent
-from openjiuwen.core.controller.schema.event import Event, InputEvent, TaskFailedEvent, TaskCompletionEvent, \
-    TaskInteractionEvent
-from openjiuwen.core.foundation.llm import SystemMessage, UserMessage, ToolMessage
+from openjiuwen.core.controller.schema.event import (
+    Event,
+    InputEvent,
+    TaskCompletionEvent,
+    TaskFailedEvent,
+    TaskInteractionEvent,
+)
+from openjiuwen.core.foundation.llm import SystemMessage, ToolMessage, UserMessage
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 
@@ -184,7 +196,7 @@ class IntentRecognizer:
                     ))
                 response = await model.invoke(
                     messages=[self._system_message] + context.get_messages(size=max_message_len),
-                    tools=toolkits.get_openai_tool_schemas()
+                    tools=toolkits.get_openai_tool_schemas(self._config.intent_type_list)
                 )
                 await context.add_messages(response)
 
@@ -319,6 +331,26 @@ class EventHandlerWithIntentRecognition(EventHandler):
         """
         await self.task_scheduler.pause_task(intent.target_task_id)
 
+    async def _reject_missing_task(self, intent: Intent, session: Session, action: str):
+        """Log and surface a missing target task instead of crashing or silently dropping.
+
+        The target task id comes from LLM intent recognition and may reference a
+        nonexistent or already pruned task. Report it to the user so the turn does
+        not end with an unexplained no-op.
+
+        Args:
+            intent: Intent whose target task id does not resolve to any task
+            session: Session
+            action: Short name of the requested operation used in the user message
+        """
+        logger.warning(
+            "Target task %s for %s intent not found; skipping the request",
+            intent.target_task_id, intent.intent_type.value,
+        )
+        await session.write_stream({
+            "error_message": f"Task {intent.target_task_id} not found; the {action} request was skipped."
+        })
+
     async def _process_resume_task_intent(self, intent: Intent, session: Session):
         """处理恢复任务意图
 
@@ -328,8 +360,11 @@ class EventHandlerWithIntentRecognition(EventHandler):
             intent: 意图
             session: Session
         """
-        task = await self.task_manager.get_task(TaskFilter(task_id=intent.target_task_id))
-        task = task[0]
+        tasks = await self.task_manager.get_task(TaskFilter(task_id=intent.target_task_id))
+        if not tasks:
+            await self._reject_missing_task(intent, session, "resume")
+            return
+        task = tasks[0]
         if task.status == TaskStatus.PAUSED:
             task.status = TaskStatus.SUBMITTED
             await self.task_manager.update_task(task)
@@ -353,14 +388,29 @@ class EventHandlerWithIntentRecognition(EventHandler):
             if old_tasks:
                 previous_events.extend(old_tasks[0].inputs or [])
                 context_id = old_tasks[0].context_id
-                context_ids.append(context_id)
+                if context_id:
+                    context_ids.append(context_id)
+        context_messages = {}
+        session_id = session.get_session_id()
+        for context_id in context_ids:
+            # Task.context_id stores the full pool key "<session_id>_<task_id>",
+            # while get_context expects the session-scoped short id and rebuilds
+            # the full key itself. The schema declares Optional[str], so tasks
+            # created by external or legacy paths may carry no context id:
+            # skip them instead of crashing the whole turn.
+            if not context_id:
+                continue
+            prefix = f"{session_id}_"
+            short_id = context_id
+            if short_id.startswith(prefix):
+                short_id = short_id[len(prefix):]
+            context = self._context_engine.get_context(short_id, session_id)
+            if context is None:
+                continue
+            context_messages[context_id] = context.get_messages()
         event: InputEvent = intent.event
-        event.input_data.append(
-            JsonDataFrame(data={
-                context_id: (await self._context_engine.get_context(context_id)).get_messages()
-                for context_id in context_ids
-            })
-        )
+        if context_messages:
+            event.input_data.append(JsonDataFrame(data=context_messages))
         previous_events.append(event)
         task = Task(
             session_id=session.get_session_id(),
@@ -390,6 +440,9 @@ class EventHandlerWithIntentRecognition(EventHandler):
             )
 
         tasks = await self.task_manager.get_task(TaskFilter(task_id=intent.target_task_id))
+        if not tasks:
+            await self._reject_missing_task(intent, session, "supplement")
+            return
         task = tasks[0]
         await self.task_scheduler.pause_task(intent.target_task_id)
         task.description += "\n\n任务补充信息:\n{}".format(intent.supplementary_info)
@@ -418,6 +471,17 @@ class EventHandlerWithIntentRecognition(EventHandler):
 
         修改目标任务后，将其状态置为 submitted。
 
+        取消与重提交之间存在两个必须处理的交互：
+
+        1. cancel_task 会等待被取消的执行体收尾，收尾逻辑看到 store 中没有
+           SUBMITTED/WORKING 任务时，会向会话流写出 ``last_chunk=True`` 的
+           完成信号——早于重提交的任务开始输出，按 last_chunk 收尾的调用方会
+           丢弃后半段输出。因此取消时携带 skip_completion_signal 压制该信号，
+           由重提交后的任务正常收尾时再发。
+        2. 回写不能复用取消前的深拷贝快照整条覆盖 store 记录：取消路径会更新
+           状态等字段，旧快照会把它们打回。取消后重取当前记录，只追加真正要
+           改动的字段。
+
         Args:
             intent: 意图
             session: Session
@@ -427,15 +491,30 @@ class EventHandlerWithIntentRecognition(EventHandler):
                 status=StatusCode.AGENT_CONTROLLER_RUNTIME_ERROR,
                 error_msg=f"Input Event has to be type of InputEvent, not {type(intent.event)}"
             )
-        await self.task_scheduler.cancel_task(intent.target_task_id)
-        task = await self.task_manager.get_task(TaskFilter(task_id=intent.target_task_id))
-        task[0].description = intent.target_task_description
-        if not isinstance(task[0].inputs, list):
-            task[0].inputs = [intent.event]
+        tasks = await self.task_manager.get_task(TaskFilter(task_id=intent.target_task_id))
+        if not tasks:
+            await self._reject_missing_task(intent, session, "modify")
+            return
+        await self.task_scheduler.cancel_task(
+            intent.target_task_id, skip_completion_signal=True
+        )
+        # Re-fetch the live record: cancel_task mutated the store (status and
+        # possibly other fields); writing back the pre-cancel snapshot would
+        # revert them.
+        tasks = await self.task_manager.get_task(TaskFilter(task_id=intent.target_task_id))
+        if not tasks:
+            # The task was pruned while being cancelled (history limit); there
+            # is nothing left to modify.
+            await self._reject_missing_task(intent, session, "modify")
+            return
+        task = tasks[0]
+        task.description = intent.target_task_description
+        if not isinstance(task.inputs, list):
+            task.inputs = [intent.event]
         else:
-            task[0].inputs.append(intent.event)
-        task[0].status = TaskStatus.SUBMITTED
-        await self.task_manager.update_task(task[0])
+            task.inputs.append(intent.event)
+        task.status = TaskStatus.SUBMITTED
+        await self.task_manager.update_task(task)
 
     async def _process_unknown_task_intent(self, intent: Intent, session: Session):
         """处理未知任务意图

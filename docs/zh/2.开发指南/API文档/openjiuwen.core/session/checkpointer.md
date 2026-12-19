@@ -210,7 +210,10 @@ class openjiuwen.core.session.checkpointer.InMemoryCheckpointer()
 ## class openjiuwen.core.session.checkpointer.PersistenceCheckpointer
 
 ```python
-class openjiuwen.core.session.checkpointer.PersistenceCheckpointer(kv_store: BaseKVStore)
+class openjiuwen.core.session.checkpointer.PersistenceCheckpointer(
+    kv_store: BaseKVStore,
+    serializer: str | Serializer = "pickle",
+)
 ```
 
 基于持久化存储的检查点实现，使用 `BaseKVStore` 接口进行状态持久化，支持任何实现了 `BaseKVStore` 的存储后端（如 SQLite、Shelve 等）。
@@ -218,16 +221,35 @@ class openjiuwen.core.session.checkpointer.PersistenceCheckpointer(kv_store: Bas
 **参数**：
 
 - **kv_store**(BaseKVStore)：键值存储对象，用于持久化状态。
+- **serializer**(str | Serializer, 可选)：用于会话、图与步进检查点持久化的序列化器，支持 `"pickle"`（默认）、`"json"` 或自定义 `Serializer` 实例（内置 `PickleSerializer` 与 `JsonSerializer` 可从 `openjiuwen.core.graph.store` 导入）。
+
+**序列化器与恢复语义**：
+
+- **默认值**：`"pickle"`，保持完全向后兼容。
+- **Provider 配置**：`PersistenceCheckpointerProvider.create(conf)`（通过 `CheckpointerConfig(type="persistence", conf={...})` 调用）支持可选的 `"serializer"` 字段，可传入 `"pickle"`、`"json"` 或自定义 `Serializer` 实例（默认 `"pickle"`）；非法名称或类型在 `PersistenceCheckpointerProvider.create` 中会抛出带 `StatusCode.CHECKPOINTER_CONFIG_ERROR` 的 `BaseError`（直接调用 `PersistenceCheckpointer(...)` 或 `create_serializer(...)` 时抛出 `ValueError`）。
+- **JSON 模式约束**：使用 `serializer="json"`（或 `JsonSerializer()`）时以明文 UTF-8 JSON 持久化；会话上下文中的 `BaseMessage`、交互式续跑注入的 `InteractiveInput`（按原类型无损还原）、通用 Pydantic `BaseModel`（转为 JSON 字典）与 Pregel `Message` 信封会自动编解码，其余自定义业务状态与图通道值必须满足 JSON 可序列化（不可序列化对象在保存时会抛出 `TypeError`）。
+- **自定义 `Serializer` 与 `dump_type` 约定**：建议自定义 `Serializer` 使用区别于 `"json"` / `"pickle"` 的独立 `dump_type` 标识（例如 `"custom-json"`），避免与内置格式混淆；若自定义 `Serializer` 复用了 `"json"` 或 `"pickle"`，读取侧会优先尝试调用该自定义 `Serializer.loads_typed`，仅在解码失败或返回 `None` 时回退到内置 `JsonSerializer` / `PickleSerializer` 以兼容历史数据。
+- **迁移与异常恢复语义**：`pickle` 与 `json` 检查点可根据存储的 `dump_type` 元信息双向平滑读取。当自定义序列化器遇到其他格式写入的步进记录时，`AgentStepStorage` 会显式报错而不破坏性地删除已有 KV 记录；JSON 模式下 `PendingNode.exception` 恢复后会转为保留原错误信息的 `RuntimeError`。
 
 **样例**：
 
 ```python
->>> from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointer
+>>> from openjiuwen.core.session.checkpointer import (
+...     CheckpointerConfig,
+...     CheckpointerFactory,
+...     PersistenceCheckpointer,
+... )
 >>> from openjiuwen.core.foundation.store.kv import ShelveStore
->>> 
+>>> from openjiuwen.core.graph.store import JsonSerializer, PickleSerializer
+>>>
 >>> kv_store = ShelveStore("checkpoint.db")
->>> checkpointer = PersistenceCheckpointer(kv_store)
->>> # 使用 checkpointer 进行状态管理
+>>> checkpointer = PersistenceCheckpointer(kv_store, serializer="json")
+>>> # 或通过 CheckpointerFactory / PersistenceCheckpointerProvider 配置：
+>>> config = CheckpointerConfig(
+...     type="persistence",
+...     conf={"db_type": "sqlite", "db_path": "checkpoint.db", "serializer": "json"},
+... )
+>>> provider_cp = await CheckpointerFactory.create(config)
 ```
 
 ## class openjiuwen.core.session.checkpointer.CheckpointerFactory

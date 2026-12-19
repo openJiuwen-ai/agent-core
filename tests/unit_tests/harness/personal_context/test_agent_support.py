@@ -40,10 +40,6 @@ from openjiuwen.harness.rails.tool_call_resilience_rail import ToolCallResilienc
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 
-
-
-
-
 def test_personal_context_file_tools_are_exactly_the_seven_bounded_tools(
     tmp_path: Path,
 ) -> None:
@@ -91,8 +87,6 @@ async def test_personal_context_create_tools_reject_overlong_new_semantic_name_b
     assert "20 Unicode" in str(result.error)
     assert not any(topic.glob("*.md"))
     assert str(tmp_path) not in str(result.error)
-
-
 
 
 def test_agent_baseline_snapshot_restores_long_read_only_tree_with_safe_name(
@@ -817,16 +811,6 @@ def _directory_callback_state() -> dict[str, object]:
     return {"seen_directories": set(), "snapshot_lock": asyncio.Lock()}
 
 
-
-
-
-
-
-
-
-
-
-
 @pytest.mark.asyncio
 async def test_after_tool_callback_ignores_failed_or_unsupported_tool_results(tmp_path: Path) -> None:
     sandbox = tmp_path / "sandbox"
@@ -1018,8 +1002,6 @@ async def test_context_processor_uses_core_compressor_after_forked_registry_poll
         assert processor._config.compression_call_max_tokens == 4_096
     finally:
         forked.deactivate()
-
-
 
 
 @pytest.mark.asyncio
@@ -2163,8 +2145,6 @@ async def test_run_personal_context_agent_repairs_incomplete_sandbox_after_empty
 
     assert output == "fixed"
     assert len(created["agents"][0].invocations) == 2
-
-
 
 
 @pytest.mark.asyncio

@@ -95,7 +95,27 @@ class UserMemStore:
         if not old_data:
             await self.kv_store.set(user_mem_key, json.dumps(data))
             return True
-        dict_value = json.loads(old_data)
+        try:
+            dict_value = json.loads(old_data)
+        except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as e:
+            # Refuse to overwrite a corrupt payload (SimpleMemoryIndex semantics):
+            # merging into an unreadable record would silently drop its fields.
+            raise build_error(
+                StatusCode.MEMORY_UPDATE_MEMORY_EXECUTION_ERROR,
+                memory_type="user",
+                error_msg=f"stored payload for {mem_id} is corrupt; refusing to overwrite",
+                cause=e,
+            ) from e
+        if not isinstance(dict_value, dict):
+            # A syntactically valid but non-object payload ("null", "[]", "123")
+            # cannot be merged into: treat it as corrupt instead of raising a
+            # bare TypeError from the assignment below (same semantics as
+            # __inner_delete).
+            raise build_error(
+                StatusCode.MEMORY_UPDATE_MEMORY_EXECUTION_ERROR,
+                memory_type="user",
+                error_msg=f"stored payload for {mem_id} is corrupt; refusing to overwrite",
+            )
         for new_key, new_value in data.items():
             dict_value[new_key] = new_value
         await self.kv_store.set(user_mem_key, json.dumps(dict_value))
@@ -121,7 +141,23 @@ class UserMemStore:
         value_list = await self.kv_store.mget(keys_list)
         if not value_list:
             return []
-        return [json.loads(key) for key in value_list if key is not None]
+        result: list[dict[str, Any]] = []
+        for key in value_list:
+            if key is None:
+                continue
+            try:
+                result.append(json.loads(key))
+            except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+                # A corrupt payload must not break the whole listing: skip the
+                # record and keep the readable ones (same semantics as
+                # SimpleMemoryIndex list_memories, issue #2740 follow-up).
+                memory_logger.warning(
+                    "Skipping corrupt memory payload in batch_get",
+                    event_type=LogEventType.MEMORY_STORE,
+                    user_id=user_id,
+                    scope_id=scope_id,
+                )
+        return result
 
     async def get_all(self, user_id: str, scope_id: str, mem_type: str = None) -> list[dict[str, Any]] | None:
         """get data from given user_id|scope_id|mem_type"""
@@ -194,8 +230,19 @@ class UserMemStore:
         data = await self.kv_store.get(user_mem_key) or ""
         if data:
             # Delete user mem_type ids
-            dict_value = json.loads(data)
-            if UserMemStore.MEM_TYPE_FIELD_KEY in dict_value:
+            try:
+                dict_value = json.loads(data)
+            except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as e:
+                # Refuse to delete a corrupt record: ids cleanup and the record
+                # removal stay atomic, the original bytes are preserved for
+                # repair (SimpleMemoryIndex delete semantics).
+                raise build_error(
+                    StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR,
+                    memory_type="user",
+                    error_msg=f"stored payload for {mem_id} is corrupt; refusing to delete",
+                    cause=e,
+                ) from e
+            if isinstance(dict_value, dict) and UserMemStore.MEM_TYPE_FIELD_KEY in dict_value:
                 user_mem_ids_key = self.__get_user_ids_key(user_id, scope_id,
                                                            dict_value[UserMemStore.MEM_TYPE_FIELD_KEY])
                 await self.__delete_mem_id(user_mem_ids_key, mem_id)
@@ -227,7 +274,16 @@ class UserMemStore:
         mem_value = await self.kv_store.get(mem_key) or ""
         if not mem_value:
             return None
-        return json.loads(mem_value)
+        try:
+            return json.loads(mem_value)
+        except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+            # Corrupt payloads read back as None instead of breaking the caller
+            # (same semantics as SimpleMemoryIndex get_by_id).
+            memory_logger.warning(
+                "Corrupt memory payload read back as None",
+                event_type=LogEventType.MEMORY_STORE,
+            )
+            return None
 
     @classmethod
     def __write_id(cls, data_list: str, num: str) -> str:

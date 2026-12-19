@@ -21,6 +21,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from pydantic import ValidationError
+
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import memory_logger
@@ -75,11 +77,48 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if raw is None:
             return None
         if isinstance(raw, bytes):
-            return raw.decode("utf-8")
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                memory_logger.warning(
+                    "Skipping corrupt memory record: non-UTF-8 payload",
+                    event_type=LogEventType.MEMORY_STORE,
+                    metadata={"raw_size": len(raw)},
+                )
+                return None
         return raw
 
     def _write_kv_value(self, text: str) -> bytes:
         return text.encode("utf-8")
+
+    async def _read_tracking_value(self, key: str, corrupt_status: StatusCode) -> str | None:
+        """Read a tracking-index value without degrading a corrupt payload to empty.
+
+        Tracking values drive destructive rewrites (appending overwrites the whole
+        list, removal may delete the key), so a non-UTF-8 payload must raise a
+        clear error instead of becoming "" — the original bytes stay in the KV
+        store for repair.
+        """
+        raw = await self._kv_store.get(key)
+        if raw is None:
+            return None
+        if isinstance(raw, bytes):
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                memory_logger.error(
+                    "Corrupt tracking index payload (non-UTF-8); refusing to rewrite",
+                    event_type=LogEventType.MEMORY_STORE,
+                    metadata={"key": key, "raw_size": len(raw)},
+                )
+                raise build_error(
+                    corrupt_status,
+                    memory_type="tracking index",
+                    error_msg="tracking index payload is corrupt (non-UTF-8); "
+                    "original bytes preserved, repair the index before writing",
+                    cause=exc,
+                ) from exc
+        return raw
 
     # ------------------------------------------------------------------ #
     #  KV helpers                                                         #
@@ -120,36 +159,94 @@ class SimpleMemoryIndex(BaseMemoryIndex):
     ) -> None:
         # Global IDs
         key = self._kv_ids_key(user_id, scope_id)
-        val = self._read_kv_value(await self._kv_store.get(key)) or ""
+        val = await self._read_tracking_value(key, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR) or ""
         if mem_id not in self._parse_all_ids(val):
             await self._kv_store.set(key, self._write_kv_value(self._append_id(val, mem_id)))
         # Type-specific IDs
         tkey = self._kv_ids_key(user_id, scope_id, mem_type)
-        tval = self._read_kv_value(await self._kv_store.get(tkey)) or ""
+        tval = await self._read_tracking_value(tkey, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR) or ""
         if mem_id not in self._parse_all_ids(tval):
             await self._kv_store.set(tkey, self._write_kv_value(self._append_id(tval, mem_id)))
 
     async def _remove_id_from_tracking(
         self, user_id: str, scope_id: str, mem_id: str, mem_type: str | None,
     ) -> None:
-        # Global IDs
+        await self._remove_id_from_global_tracking(user_id, scope_id, mem_id)
+        if mem_type:
+            await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, mem_type)
+            return
+        # The record's type is unrecoverable (corrupt payload or a missing
+        # mem_type field): clean the id from every per-type index of the scope
+        # so no dangling entry is left behind.
+        prefix = (f"{self._KV_PREFIX}{self._KV_SEP}{user_id}{self._KV_SEP}"
+                  f"{scope_id}{self._KV_SEP}")
+        all_kv = await self._kv_store.get_by_prefix(prefix)
+        for key in all_kv:
+            parts = key.split(self._KV_SEP)
+            if len(parts) == 5 and parts[4] == self._IDS_SUFFIX:
+                await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, parts[3])
+
+    async def _remove_id_from_global_tracking(self, user_id: str, scope_id: str, mem_id: str) -> None:
         key = self._kv_ids_key(user_id, scope_id)
-        val = self._read_kv_value(await self._kv_store.get(key)) or ""
+        val = await self._read_tracking_value(key, StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR) or ""
         new_val = self._remove_id(val, mem_id)
+        if new_val == val:
+            return
         if new_val:
             await self._kv_store.set(key, self._write_kv_value(new_val))
         else:
             await self._kv_store.delete(key)
-        if not mem_type:
-            return
-        # Type-specific IDs
+
+    async def _remove_id_from_type_tracking(
+        self, user_id: str, scope_id: str, mem_id: str, mem_type: str,
+    ) -> None:
         tkey = self._kv_ids_key(user_id, scope_id, mem_type)
-        tval = self._read_kv_value(await self._kv_store.get(tkey)) or ""
+        tval = await self._read_tracking_value(tkey, StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR) or ""
         new_tval = self._remove_id(tval, mem_id)
+        if new_tval == tval:
+            return
         if new_tval:
             await self._kv_store.set(tkey, self._write_kv_value(new_tval))
         else:
             await self._kv_store.delete(tkey)
+
+    async def _preflight_tracking(
+        self,
+        user_id: str,
+        scope_id: str,
+        mem_types: set[str],
+        status: StatusCode,
+    ) -> None:
+        """Reject corrupt tracking values before any record or vector mutation."""
+        await self._read_tracking_value(self._kv_ids_key(user_id, scope_id), status)
+        for mem_type in mem_types:
+            await self._read_tracking_value(self._kv_ids_key(user_id, scope_id, mem_type), status)
+
+    async def _preflight_delete(self, user_id: str, scope_id: str, ids: list[str]) -> None:
+        """Resolve every index touched by a batch before deleting its first item."""
+        mem_types: set[str] = set()
+        scan_types = False
+        for mid in ids:
+            stored = await self._kv_store.get(self._kv_mem_key(user_id, scope_id, mid))
+            if stored is None:
+                continue
+            raw = self._read_kv_value(stored)
+            try:
+                data = json.loads(raw) if raw else None
+            except json.JSONDecodeError:
+                data = None
+            mem_type = data.get("mem_type") if isinstance(data, dict) else None
+            if mem_type:
+                mem_types.add(mem_type)
+            else:
+                scan_types = True
+        if scan_types:
+            prefix = f"{self._KV_PREFIX}{self._KV_SEP}{user_id}{self._KV_SEP}{scope_id}{self._KV_SEP}"
+            for key in await self._kv_store.get_by_prefix(prefix):
+                parts = key.split(self._KV_SEP)
+                if len(parts) == 5 and parts[4] == self._IDS_SUFFIX:
+                    mem_types.add(parts[3])
+        await self._preflight_tracking(user_id, scope_id, mem_types, StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR)
 
     # ------------------------------------------------------------------ #
     #  Data conversion                                                    #
@@ -177,8 +274,31 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                 except ValueError:
                     timestamp = datetime.now(timezone.utc).astimezone()
         elif isinstance(ts_raw, (int, float)):
-            timestamp = datetime.fromtimestamp(ts_raw, tz=timezone.utc)
+            # Unit-normalize before giving up: a value stored in milliseconds
+            # (abs >= 1e11) is losslessly recoverable by scaling to seconds.
+            # bool is an int subclass, so True/False also land here and resolve
+            # to the same stable epoch-adjacent sentinel they produced before.
+            seconds = ts_raw / 1000 if abs(ts_raw) >= 1e11 else ts_raw
+            try:
+                timestamp = datetime.fromtimestamp(seconds, tz=timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                # Corrupted or out-of-range numeric timestamps must not poison
+                # the whole read-back path for this user/scope. Fall back to a
+                # stable sentinel (epoch) instead of now(): list_memories sorts
+                # by timestamp, so a per-read now() would float the dirty record
+                # above every real memory AND return a different value on each
+                # read, breaking downstream dedup / incremental-sync logic.
+                # Keep the raw value in extra for forensics.
+                timestamp = datetime.fromtimestamp(0, tz=timezone.utc)
+                extra["timestamp_raw"] = ts_raw
+                memory_logger.warning(
+                    "Unreadable numeric timestamp in memory record; "
+                    "falling back to epoch sentinel.",
+                    event_type=LogEventType.MEMORY_RETRIEVE,
+                    metadata={"mem_id": mem_id, "timestamp_raw": str(ts_raw)},
+                )
         else:
+            # Missing/None/empty timestamps keep the pre-existing now() default.
             timestamp = datetime.now(timezone.utc).astimezone()
 
         return MemoryDoc(
@@ -202,6 +322,42 @@ class SimpleMemoryIndex(BaseMemoryIndex):
             "timestamp": ts,
             **doc.fields,
         }
+
+    def _decode_record_doc(self, mem_id: str, decoded: str) -> MemoryDoc | None:
+        """Decode one record payload into a MemoryDoc; None marks a corrupt record.
+
+        The per-record conversion boundary (codec decode + timestamp parsing +
+        MemoryDoc validation) judges field-level corruption so batch reads still
+        return the healthy records. Real I/O errors happen in the KV store before
+        this boundary and keep their error semantics.
+        """
+        try:
+            data = json.loads(decoded)
+        except json.JSONDecodeError:
+            memory_logger.warning(
+                "Skipping corrupt memory record: invalid JSON payload",
+                event_type=LogEventType.MEMORY_STORE,
+                metadata={"mem_id": mem_id},
+            )
+            return None
+        if not isinstance(data, dict):
+            memory_logger.warning(
+                "Skipping corrupt memory record: non-object JSON payload",
+                event_type=LogEventType.MEMORY_STORE,
+                metadata={"mem_id": mem_id},
+            )
+            return None
+        try:
+            if self._codec is not None and "mem" in data:
+                data["mem"] = self._codec.decode(data["mem"])
+            return self._kv_data_to_memory_doc(data, mem_id)
+        except (ValidationError, TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:
+            memory_logger.warning(
+                "Skipping corrupt memory record: malformed record fields",
+                event_type=LogEventType.MEMORY_STORE,
+                metadata={"mem_id": mem_id, "error": str(exc)},
+            )
+            return None
 
     # ------------------------------------------------------------------ #
     #  Vector helpers                                                     #
@@ -243,6 +399,28 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
 
+        old_types_by_id: dict[str, str] = {}
+        for m in memories:
+            if m.id in old_types_by_id:
+                continue
+            stored = await self._kv_store.get(self._kv_mem_key(user_id, scope_id, m.id))
+            if stored is None:
+                continue
+            raw = self._read_kv_value(stored)
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            old_type = data.get("mem_type") if isinstance(data, dict) else None
+            if old_type and old_type != m.type:
+                old_types_by_id[m.id] = old_type
+
+        await self._preflight_tracking(
+            user_id, scope_id, {memory.type for memory in memories} | set(old_types_by_id.values()),
+            StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+        )
         by_type: dict[str, list[MemoryDoc]] = {}
         for m in memories:
             by_type.setdefault(m.type, []).append(m)
@@ -283,6 +461,12 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                     self._write_kv_value(json.dumps(kv_data)),
                 )
                 await self._add_id_to_tracking(user_id, scope_id, doc.id, mem_type)
+
+        for mem_id, old_type in old_types_by_id.items():
+            await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, old_type)
+            old_col = self._get_collection_name(user_id, scope_id, old_type)
+            if await self._vector_store.collection_exists(old_col):
+                await self._vector_store.delete_docs_by_ids(old_col, [mem_id])
 
     async def search(
         self,
@@ -340,10 +524,9 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                 decoded = self._read_kv_value(raw)
                 if decoded is None:
                     continue
-                data = json.loads(decoded)
-                if self._codec is not None and "mem" in data:
-                    data["mem"] = self._codec.decode(data["mem"])
-                results.append((self._kv_data_to_memory_doc(data, mid), scores.get(mid, 0.0)))
+                doc = self._decode_record_doc(mid, decoded)
+                if doc is not None:
+                    results.append((doc, scores.get(mid, 0.0)))
 
         results.sort(key=lambda x: x[1], reverse=True)
         return results[:top_k]
@@ -353,6 +536,10 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
         ids = [m.id for m in memories]
+        await self._preflight_tracking(
+            user_id, scope_id, {memory.type for memory in memories}, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+        )
+        await self._preflight_delete(user_id, scope_id, ids)
         await self.delete_memories(user_id, scope_id, ids)
         await self.add_memories(user_id, scope_id, memories)
 
@@ -361,14 +548,36 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not ids:
             return
 
+        await self._preflight_delete(user_id, scope_id, ids)
         for mid in ids:
             kv_key = self._kv_mem_key(user_id, scope_id, mid)
-            raw = self._read_kv_value(await self._kv_store.get(kv_key))
+            stored = await self._kv_store.get(kv_key)
+            if stored is None:
+                await self._remove_id_from_global_tracking(user_id, scope_id, mid)
+                continue
+            raw = self._read_kv_value(stored)
 
             mem_type = None
             if raw:
-                data = json.loads(raw)
-                mem_type = data.get("mem_type")
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    memory_logger.warning(
+                        "Deleting corrupt memory record without type info: invalid JSON payload",
+                        event_type=LogEventType.MEMORY_STORE,
+                        scope_id=scope_id,
+                        metadata={"mem_id": mid},
+                    )
+                else:
+                    if isinstance(data, dict):
+                        mem_type = data.get("mem_type")
+                    else:
+                        memory_logger.warning(
+                            "Deleting corrupt memory record without type info: non-object JSON payload",
+                            event_type=LogEventType.MEMORY_STORE,
+                            scope_id=scope_id,
+                            metadata={"mem_id": mid},
+                        )
 
             await self._kv_store.delete(kv_key)
             await self._remove_id_from_tracking(user_id, scope_id, mid, mem_type)
@@ -421,10 +630,7 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         raw = self._read_kv_value(await self._kv_store.get(self._kv_mem_key(user_id, scope_id, mem_id)))
         if raw is None:
             return None
-        data = json.loads(raw)
-        if self._codec is not None and "mem" in data:
-            data["mem"] = self._codec.decode(data["mem"])
-        return self._kv_data_to_memory_doc(data, mem_id)
+        return self._decode_record_doc(mem_id, raw)
 
     async def list_memories(self, user_id: str, scope_id: str, offset: int = 0,
                             limit: int = 100, mem_types: list[str] | None = None) -> list[MemoryDoc]:
@@ -446,11 +652,8 @@ class SimpleMemoryIndex(BaseMemoryIndex):
             decoded = self._read_kv_value(val)
             if decoded is None:
                 continue
-            data = json.loads(decoded)
-            if self._codec is not None and "mem" in data:
-                data["mem"] = self._codec.decode(data["mem"])
-            doc = self._kv_data_to_memory_doc(data, mid)
-            if not mem_types or doc.type in mem_types:
+            doc = self._decode_record_doc(mid, decoded)
+            if doc is not None and (not mem_types or doc.type in mem_types):
                 docs.append(doc)
         if mem_types:
             type_order = {mt: i for i, mt in enumerate(mem_types)}

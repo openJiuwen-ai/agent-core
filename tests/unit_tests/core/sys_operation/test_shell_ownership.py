@@ -276,12 +276,126 @@ async def test_posix_shell_and_exec_plans_both_detach_terminal(spawn_runtime, mo
     monkeypatch.setattr(shell_module, "wrap_posix_command", wrapper)
     execute = AsyncMock(return_value=process)
     monkeypatch.setattr(shell_module.asyncio, "create_subprocess_exec", execute)
+    # Pin the stdlib asyncio branch so this test does not depend on the running loop (e.g. uvloop).
+    monkeypatch.setattr(shell_module, "loop_supports_process_group_kwarg", lambda: True)
     owner.spawn_options.return_value = {"process_group": 4567}
     with pytest.MonkeyPatch.context() as local:
         local.setattr(shell_module.os, "name", "posix")
         assert await shell._create_subprocess("unused", ".", {}) is process
-    wrapper.assert_called_once_with(["/bin/sh", "-c", arguments] if use_shell else arguments)
+    wrapper.assert_called_once_with(
+        ["/bin/sh", "-c", arguments] if use_shell else arguments,
+        process_group=4567,
+    )
     assert execute.call_args.args == tuple(wrapped)
     assert execute.call_args.kwargs["process_group"] == 4567
     assert "start_new_session" not in execute.call_args.kwargs
     assert "preexec_fn" not in execute.call_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_shell", [False, True])
+async def test_uvloop_joins_the_guardian_group_without_process_group_kwarg(spawn_runtime, monkeypatch, use_shell):
+    shell, process, owner = spawn_runtime
+    arguments = "echo 'literal $HOME ; text'" if use_shell else ["/bin/bash", "-lc", "echo hi"]
+    monkeypatch.setattr(shell, "_resolve_execution_plan", Mock(return_value=(arguments, use_shell, "sh")))
+    wrapped = ["python", "helper.py", "--join-process-group", "4567", "command"]
+    wrapper = Mock(return_value=wrapped)
+    monkeypatch.setattr(shell_module, "wrap_posix_command", wrapper)
+    monkeypatch.setattr(shell_module, "loop_supports_process_group_kwarg", lambda: False)
+    execute = AsyncMock(return_value=process)
+    monkeypatch.setattr(shell_module.asyncio, "create_subprocess_exec", execute)
+    handoff = AsyncMock()
+    monkeypatch.setattr(shell_module, "await_posix_process_group", handoff)
+    owner.spawn_options.return_value = {"process_group": 4567}
+    calls = Mock()
+    calls.attach_mock(handoff, "handoff")
+    calls.attach_mock(owner.attach, "attach")
+    with pytest.MonkeyPatch.context() as local:
+        local.setattr(shell_module.os, "name", "posix")
+        assert await shell._create_subprocess("unused", ".", {}) is process
+    wrapper.assert_called_once_with(
+        ["/bin/sh", "-c", arguments] if use_shell else arguments,
+        process_group=4567,
+    )
+    assert execute.call_args.args == tuple(wrapped)
+    assert "process_group" not in execute.call_args.kwargs
+    assert "start_new_session" not in execute.call_args.kwargs
+    assert "preexec_fn" not in execute.call_args.kwargs
+    handoff.assert_awaited_once_with(process.pid, 4567)
+    assert [call[0] for call in calls.mock_calls] == ["handoff", "attach"]
+
+
+@pytest.mark.asyncio
+async def test_stdlib_asyncio_path_skips_process_group_handoff(spawn_runtime, monkeypatch):
+    shell, process, owner = spawn_runtime
+    monkeypatch.setattr(shell, "_resolve_execution_plan", Mock(return_value=(["/bin/true"], False, "sh")))
+    monkeypatch.setattr(shell_module, "wrap_posix_command", Mock(side_effect=lambda args, process_group=None: args))
+    monkeypatch.setattr(shell_module, "loop_supports_process_group_kwarg", lambda: True)
+    monkeypatch.setattr(shell_module.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    handoff = AsyncMock()
+    monkeypatch.setattr(shell_module, "await_posix_process_group", handoff)
+    owner.spawn_options.return_value = {"process_group": 4567}
+    with pytest.MonkeyPatch.context() as local:
+        local.setattr(shell_module.os, "name", "posix")
+        assert await shell._create_subprocess("unused", ".", {}) is process
+    handoff.assert_not_awaited()
+    owner.attach.assert_called_once_with(process.pid)
+
+
+def _uvloop_handoff_runtime(spawn_runtime, monkeypatch, handoff):
+    shell, process, owner = spawn_runtime
+    monkeypatch.setattr(shell_module, "loop_supports_process_group_kwarg", lambda: False)
+    monkeypatch.setattr(shell_module, "wrap_posix_command", Mock(side_effect=lambda args, process_group=None: args))
+    monkeypatch.setattr(shell_module.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(shell_module, "await_posix_process_group", handoff)
+    owner.spawn_options.return_value = {"process_group": 4567}
+    return shell, process, owner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", ["cancel", "repeated_cancel", "handoff_timeout"])
+async def test_uvloop_handoff_interrupted_terminates_and_reaps_untracked_child(
+    registry, spawn_runtime, monkeypatch, interrupt,
+):
+    entered = asyncio.Event()
+
+    async def handoff(pid, pgid, **kwargs):
+        entered.set()
+        if interrupt == "handoff_timeout":
+            raise OSError("timed out waiting for process group")
+        await asyncio.sleep(10)
+
+    shell, process, owner = _uvloop_handoff_runtime(spawn_runtime, monkeypatch, handoff)
+    reaped = []
+
+    async def slow_wait():
+        try:
+            await asyncio.sleep(0.05)
+        except BaseException as exc:
+            reaped.append(type(exc).__name__)
+            raise
+        reaped.append("done")
+        return 0
+
+    process.wait = AsyncMock(side_effect=slow_wait)
+    with pytest.MonkeyPatch.context() as local:
+        local.setattr(shell_module.os, "name", "posix")
+        task = asyncio.create_task(shell._create_subprocess("unused", ".", {}))
+        await entered.wait()
+        if interrupt == "handoff_timeout":
+            with pytest.raises(OSError, match="timed out"):
+                await task
+        else:
+            task.cancel()
+            if interrupt == "repeated_cancel":
+                await asyncio.sleep(0)
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    process.kill.assert_called_once()
+    assert reaped == ["done"]
+    owner.close.assert_called_once()
+    owner.start.assert_not_called()
+    assert not registry._pending
+    assert not registry._owners
+    assert not registry._processes

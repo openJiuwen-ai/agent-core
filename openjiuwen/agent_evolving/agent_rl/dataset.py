@@ -72,7 +72,9 @@ def _set_train_val_files(data_cfg, *, train_files, val_files) -> None:
 
 
 def create_offline_datasets(config, tokenizer, processor) -> DatasetBundle:
-    from verl.trainer.main_ppo import create_rl_sampler
+    from openjiuwen.agent_evolving.agent_rl.verl_compat import get_create_rl_sampler
+
+    create_rl_sampler = get_create_rl_sampler()
 
     data_cfg = config.data
     train_ds, val_ds = _build_agent_datasets(

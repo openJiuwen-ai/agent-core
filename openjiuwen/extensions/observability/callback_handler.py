@@ -167,6 +167,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
     OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.utils.responses_items import reply_items_summary
 from openjiuwen.core.foundation.llm.model_clients.intelli_router_model_client import (
     fill_routed_model,
     has_routed_model_placeholder,
@@ -604,6 +605,10 @@ class OtelCallbackHandler:
                 return kwargs.get("result")
 
             chunk = kwargs.get("result")
+            if isinstance(chunk, AssistantMessageChunk) and chunk.carries_only_stream_events():
+                # Typed stream updates alone (the caller asked for them) are no model output:
+                # no chunk time, no stream frame, no response attributes.
+                return chunk
             now_ns = time.monotonic_ns()
             if state.first_chunk_ns is None:
                 state.first_chunk_ns = now_ns
@@ -1753,7 +1758,8 @@ class OtelCallbackHandler:
             if metadata is None:
                 metadata = source_message_metadata
             if metadata is not None:
-                item["metadata"] = self._trajectory_value(metadata)
+                # Saved Responses reply items go out as a summary: sealed reasoning stays in the session.
+                item["metadata"] = self._trajectory_value(reply_items_summary(metadata))
             result.append(item)
         return result
 

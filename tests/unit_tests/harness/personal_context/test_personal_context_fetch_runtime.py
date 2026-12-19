@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
-
 import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
@@ -13,15 +12,12 @@ from openjiuwen.harness.personal_context.fetch.base import ContextFetchService
 from openjiuwen.harness.personal_context.fetch.gitcode import GitCodeFetchService
 from openjiuwen.harness.personal_context.models import FetchBatch
 from openjiuwen.harness.personal_context.personal_context import PersonalContext
-
 from tests.unit_tests.harness.personal_context.personal_context_fetch_runtime_helpers import (
     _EmptyPreparedProvider,
     _manual_config,
     _run_candidate,
     _run_item,
 )
-
-
 def _repository_runtime_config(
     *,
     token: str,
@@ -250,7 +246,7 @@ def _gitcode_runtime_service() -> PersonalContextFetchServiceConfig:
     )
 
 
-def test_gitcode_provider_is_registered_in_the_exact_eight_provider_factory(tmp_path: Path) -> None:
+def test_gitcode_provider_is_registered_in_the_exact_nine_provider_factory(tmp_path: Path) -> None:
     assert set(personal_context_module._PROVIDER_TYPES) == {
         "local_files",
         "github",
@@ -259,6 +255,7 @@ def test_gitcode_provider_is_registered_in_the_exact_eight_provider_factory(tmp_
         "browser_bookmarks",
         "zhihu_reader",
         "toutiao_reader",
+        "bilibili",
         "rss_feed",
     }
 

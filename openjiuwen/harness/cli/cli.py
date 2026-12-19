@@ -492,7 +492,7 @@ async def _run_auto_harness(
             api_key=cli_cfg.api_key,
             api_base=cli_cfg.api_base,
             timeout=config.model_timeout_secs,
-            verify_ssl=False,
+            ssl_cert=cli_cfg.ssl_cert,
         ),
         model_config=ModelRequestConfig(
             model=cli_cfg.model,

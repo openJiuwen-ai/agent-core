@@ -3,6 +3,7 @@ id: S_01_taxonomy-build-budget
 title: 分类索引构建预算
 type: S
 author: lin-xiaoyu
+author_email: xiaoyu.lin.work@outlook.com
 modules: [openjiuwen/symphony]
 files: [openjiuwen/symphony/tree_engine.py, openjiuwen/symphony/discovery/skillfs.py]
 ---

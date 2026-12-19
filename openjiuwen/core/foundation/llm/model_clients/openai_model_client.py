@@ -23,16 +23,24 @@ from typing import (
 
 import httpx
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import ModelError, ValidationError, build_error
+from openjiuwen.core.common.exception.errors import ValidationError, build_error
 from openjiuwen.core.common.logging import LogEventType, llm_logger, logger
 from openjiuwen.core.common.security.ssl_utils import SslUtils
 from openjiuwen.core.common.security.url_utils import UrlUtils
 from openjiuwen.core.foundation.llm.headers_helper import (
     PROTECTED_HEADERS,
     build_base_headers,
-    merge_request_headers,
 )
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
+from openjiuwen.core.foundation.llm.model_clients.dashscope_media import (  # noqa: F401
+    DASHSCOPE_LANGUAGE_TYPE,
+    DASHSCOPE_VOICE,
+    DashScopeMediaMixin,
+)
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import (
+    RESPONSES_CLIENT_CACHE,
+    ResponsesModelClient,
+)
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.reasoning import (
     UNSET_REASONING,
@@ -41,19 +49,13 @@ from openjiuwen.core.foundation.llm.reasoning import (
     reasoning_request_controls,
     resolve_reasoning_plan,
 )
-from openjiuwen.core.foundation.llm.schema import (
-    AudioGenerationResponse,
-    ImageGenerationResponse,
-    VideoGenerationResponse,
-)
 from openjiuwen.core.foundation.llm.schema.config import (
     LLMApiMode,
-    LLMAuthMode,
     ModelClientConfig,
     ModelRequestConfig,
     ProviderType,
 )
-from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage, UsageMetadata, UserMessage
+from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage, UsageMetadata
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.utils.endpoint_profiles import (
@@ -61,15 +63,22 @@ from openjiuwen.core.foundation.llm.utils.endpoint_profiles import (
     apply_message_transforms,
     model_requires_reasoning_content,
 )
+from openjiuwen.core.foundation.llm.utils.openai_urls import normalize_openai_base_url
 from openjiuwen.core.foundation.llm.utils.provider_error import (
     format_provider_exception,
     summarize_provider_error_text,
 )
+from openjiuwen.core.foundation.llm.utils.provider_utils import (  # noqa: F401
+    OPENROUTER_ATTRIBUTION_HEADER_KEYS,
+    merge_openai_request_headers,
+    openai_connection_key,
+    should_omit_authorization as _should_omit_authorization,
+)
 from openjiuwen.core.foundation.llm.utils.request_encoding import create_encoding_aware_openai_client
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import json_arguments, sanitize_chat_request
-from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
-from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body
+from openjiuwen.core.foundation.llm.utils.responses_transport import SharedResponsesClients
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
@@ -93,28 +102,12 @@ _DEFAULT_MODEL_PARAM_RULES: tuple[ModelParamRule, ...] = (
     ),
 )
 
-OPENROUTER_ATTRIBUTION_HEADER_KEYS = frozenset({
-    "http-referer",
-    "x-openrouter-title",
-    "x-openrouter-categories",
-})
 OPENROUTER_EXPLICIT_PROMPT_CACHING_PROVIDERS = frozenset({
     "anthropic",
     "qwen",
 })
 OPENROUTER_1H_PROMPT_CACHE_TTL_PROVIDERS = frozenset({
     "anthropic",
-})
-DASHSCOPE_VOICE = frozenset({
-    "Cherry", "Serena", "Ethan", "Chelsie", "Momo", "Vivian", "Moon", "Maia", "Kai", "Nofish",
-    "Bella", "Jennifer", "Ryan", "Katerina", "Aiden", "Eldric Sage", "Mia", "Mochi", "Bellona",
-    "Vincent", "Bunny", "Neil", "Elias", "Arthur", "Nini", "Ebona", "Seren", "Pip", "Stella", "Bodega",
-    "Sonrisa", "Alek", "Dolce", "Sohee", "Ono Anna", "Lenn", "Emilien", "Andre", "Radio Gol", "Jada",
-    "Dylan", "Li", "Marcus", "Roy", "Peter", "Sunny", "Eric", "Rocky", "Kiki",
-})
-DASHSCOPE_LANGUAGE_TYPE = frozenset({
-    "Auto", "Chinese", "English", "German", "Italian", "Portuguese",
-    "Spanish", "Japanese", "Korean", "French", "Russian",
 })
 _KV_ACTIONS = {"evict", "offload", "prefetch"}
 _KV_TARGETS = {"messages", "tools", "session"}
@@ -300,32 +293,24 @@ def _first_text(*values: Any) -> Optional[str]:
     return None
 
 
-def _should_omit_authorization(model_client_config: ModelClientConfig) -> bool:
-    auth_mode = getattr(model_client_config, "auth_mode", LLMAuthMode.ApiKey.value)
-    if auth_mode in (LLMAuthMode.NoneAuth, LLMAuthMode.NoneAuth.value):
-        return True
-    if auth_mode in (LLMAuthMode.CustomHeaders, LLMAuthMode.CustomHeaders.value):
-        return not str(getattr(model_client_config, "api_key", "") or "").strip()
-    return False
-
-
-def _normalize_openai_base_url(api_base: str) -> str:
-    """Return an OpenAI SDK base_url without inventing a ``/v1`` suffix.
-
-    Caller-provided ``api_base`` is passed through after trimming whitespace
-    and a trailing slash. If the value is a full chat-completions URL, strip
-    that path so the SDK (or affinity HTTP client) can append endpoint paths.
-    """
-    base = str(api_base or "").strip().rstrip("/")
-    if not base:
-        return base
-    if base.endswith("/chat/completions"):
-        base = base[: -len("/chat/completions")].rstrip("/")
-    return base
-
-
 def _chat_completions_url(api_base: str) -> str:
-    return f"{_normalize_openai_base_url(api_base)}/chat/completions"
+    return f"{normalize_openai_base_url(api_base)}/chat/completions"
+
+
+async def _close_openai_stream(response_stream: Any) -> None:
+    """Close an OpenAI SDK stream and its HTTP response; a no-op once it was read to the end.
+
+    Best effort: a failure while closing is logged so it cannot replace the
+    error, if any, that ended the stream.
+    """
+    from openai import AsyncStream
+
+    if not isinstance(response_stream, AsyncStream):
+        return
+    try:
+        await response_stream.close()
+    except Exception as exc:
+        llm_logger.warning("Failed to close OpenAI SDK stream: %s", exc)
 
 
 def _resolved_api_key_for_config(model_client_config: ModelClientConfig) -> str:
@@ -402,18 +387,22 @@ def _parse_gateway_stream_line(
     )
     raw_tool_calls = delta.get("tool_calls") or message.get("tool_calls") or []
     tool_calls = []
-    for fallback_index, raw_tool_call in enumerate(raw_tool_calls):
+    for raw_tool_call in raw_tool_calls:
         if not isinstance(raw_tool_call, dict):
             continue
         function = raw_tool_call.get("function")
         if not isinstance(function, dict):
             continue
+        # Keep the provider's index and leave it unset when the provider omits
+        # it. A frame-local position is not a stable identifier across frames:
+        # a one-call frame would report 0 for every call, so later fragments
+        # would be matched to the first call that happens to carry index 0.
         tool_calls.append(ToolCall(
             id=str(raw_tool_call.get("id") or ""),
             type=str(raw_tool_call.get("type") or "function"),
             name=str(function.get("name") or ""),
             arguments=str(function.get("arguments") or ""),
-            index=raw_tool_call.get("index", fallback_index),
+            index=raw_tool_call.get("index"),
         ))
     finish_reason = choice.get("finish_reason") or "null"
     return AssistantMessageChunk(
@@ -425,7 +414,7 @@ def _parse_gateway_stream_line(
     )
 
 
-class OpenAIModelClient(BaseModelClient):
+class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
     """OpenAI API client supporting GPT models and OpenAI-compatible services."""
     __client_name__ = [ProviderType.OpenAI.value]
     _PROTECTED_HEADERS = PROTECTED_HEADERS
@@ -438,6 +427,12 @@ class OpenAIModelClient(BaseModelClient):
     # build/close). Shared across subclasses (OpenRouter/DashScope/DeepSeek) on
     # purpose: one cache per process.
     _client_cache: Dict[Tuple, "openai.AsyncOpenAI"] = {}
+    # The Responses-mode cache, the one ResponsesModelClient holds. Both classes key
+    # it by the same ``connection_key``, so ``aclose``/``aclose_connections``
+    # here keep closing the Responses clients for a config as well.
+    _responses_client_cache: SharedResponsesClients = RESPONSES_CLIENT_CACHE
+    # Set once the deprecation warning for the Responses hand-off has been logged.
+    _responses_hand_off_warned: bool = False
 
     def __init__(self, model_config: ModelRequestConfig, model_client_config: ModelClientConfig):
         super().__init__(model_config, model_client_config)
@@ -469,16 +464,8 @@ class OpenAIModelClient(BaseModelClient):
         self._chat_request_fallback = RequestParameterFallback(
             model_client_config.client_provider, "OpenAI-compatible",
         )
-        # Unlike Chat mode, a refused temperature or top_p is retried even outside disabled_thinking_fallback_scope:
-        # Responses mode used to drop both, so callers that set one must keep working. max_output_tokens is not
-        # retried, as max_tokens isn't in Chat mode: dropping it would send the request with no output limit.
-        self._responses_request_fallback = RequestParameterFallback(
-            model_client_config.client_provider,
-            "OpenAI Responses",
-            retry_without_stop=True,
-            retry_without_temperature=True,
-            retry_without_top_p=True,
-        )
+        # With api_mode="responses", the client that invoke/stream hand their calls to.
+        self._responses_client: Optional[ResponsesModelClient] = None
 
     def _use_shared_client(self) -> bool:
         """Whether to reuse the process-wide cached client (default True).
@@ -498,15 +485,7 @@ class OpenAIModelClient(BaseModelClient):
         reconciliation) can compute the same key to select connections to close
         via :meth:`aclose_connections`.
         """
-        cfg = model_client_config
-        # Omit-auth is encoded as a None api_key slot so it stays distinct from
-        # a literal "EMPTY" key, without adding auth_mode/omit as extra fields.
-        return (
-            None if _should_omit_authorization(cfg) else cfg.api_key,
-            _normalize_openai_base_url(cfg.api_base),
-            cfg.verify_ssl,
-            cfg.ssl_cert,
-        )
+        return openai_connection_key(model_client_config)
 
     def _apply_model_specific_params(self, model: Optional[str], params: dict) -> None:
         """Apply provider-specific ``extra_body`` fields based on model name.
@@ -542,17 +521,7 @@ class OpenAIModelClient(BaseModelClient):
             request_headers: Optional[Mapping[str, Any]],
     ) -> dict[str, str]:
         """Merge request-level headers with prebuilt config-level headers (request wins)."""
-        filtered_request_headers = request_headers
-        if request_headers:
-            filtered_request_headers = {
-                key: value
-                for key, value in request_headers.items()
-                if key.lower() not in OPENROUTER_ATTRIBUTION_HEADER_KEYS
-            }
-        return merge_request_headers(base_headers, filtered_request_headers)
-
-    def _endpoint_profile_name(self) -> str:
-        return str(getattr(self.model_client_config, "endpoint_profile", "") or "").strip().lower()
+        return merge_openai_request_headers(base_headers, request_headers)
 
     def _kv_cache_config(self):
         extensions = getattr(self.model_client_config, "extensions", None)
@@ -673,7 +642,14 @@ class OpenAIModelClient(BaseModelClient):
                 f"raw_samples={raw_samples!r}"
             )
 
+    def supports_stream_events(self) -> bool:
+        """Whether ``Model.stream(stream_events=True)`` gets typed updates: in Responses mode only."""
+        return self._uses_responses_api()
+
     def supports_kv_cache_affinity(self) -> bool:
+        if self._uses_responses_api():
+            # The affinity gateway speaks Chat Completions only; the Responses client says so once.
+            return self._responses_hand_off().supports_kv_cache_affinity()
         return self._kv_cache_mode() == "affinity"
 
     @staticmethod
@@ -1257,7 +1233,7 @@ class OpenAIModelClient(BaseModelClient):
 
         return create_encoding_aware_openai_client(
             api_key=self._resolved_api_key(),
-            base_url=_normalize_openai_base_url(self.model_client_config.api_base),
+            base_url=normalize_openai_base_url(self.model_client_config.api_base),
             http_client=http_client,
             timeout=final_timeout,
             max_retries=0,
@@ -1269,7 +1245,7 @@ class OpenAIModelClient(BaseModelClient):
 
         Intended for agent/process teardown only. NEVER call this on the request
         hot path: it tears down the shared client that other in-flight calls
-        rely on.
+        rely on. Covers both the Chat and the Responses caches.
         """
         clients = list(cls._client_cache.values())
         cls._client_cache.clear()
@@ -1279,6 +1255,7 @@ class OpenAIModelClient(BaseModelClient):
                 await client.close()
             except Exception as e:  # pragma: no cover - defensive cleanup
                 logger.warning(f"Error closing cached AsyncOpenAI client: {e}")
+        await cls._responses_client_cache.aclose()
 
     @classmethod
     async def aclose_connections(cls, configs: Iterable[ModelClientConfig]) -> None:
@@ -1309,349 +1286,50 @@ class OpenAIModelClient(BaseModelClient):
         if closed:
             logger.info(f"Closed {closed} AsyncOpenAI client(s) for removed/updated model config")
 
+        responses_closed = await cls._responses_client_cache.aclose(keys)
+        if responses_closed:
+            logger.info("Closed %s Responses HTTP client(s) for removed/updated model config", responses_closed)
+
     def _uses_responses_api(self) -> bool:
         """Whether this client talks to the OpenAI Responses endpoint (``/responses``)."""
         api_mode = getattr(self.model_client_config, "api_mode", None)
         value = api_mode.value if hasattr(api_mode, "value") else api_mode
         return value == LLMApiMode.Responses.value
 
-    def _build_responses_request_body(
-            self,
-            *,
-            messages: Union[str, List[BaseMessage], List[dict]],
-            tools: Union[List[ToolInfo], List[dict], None],
-            temperature: Optional[float],
-            top_p: Optional[float],
-            model: Optional[str],
-            max_tokens: Optional[int],
-            stop: Union[Optional[str], None],
-            **kwargs
-    ) -> dict[str, Any]:
-        """Build a Responses API request body from OpenAI client parameters."""
-        final_model = model or self.model_config.model_name
-        if not final_model:
-            raise build_error(StatusCode.MODEL_CONFIG_ERROR, error_msg="The model cannot be empty.")
+    def _responses_hand_off(self) -> ResponsesModelClient:
+        """The ResponsesModelClient that sends this client's Responses-mode calls.
 
-        send_sampling_params = bool(kwargs.pop("send_sampling_params", True))
-        send_max_output_tokens = bool(kwargs.pop("send_max_output_tokens", True))
-
-        final_temperature = (
-            (temperature if temperature is not None else self.model_config.temperature)
-            if send_sampling_params
-            else None
-        )
-        final_top_p = (
-            (top_p if top_p is not None else self.model_config.top_p)
-            if send_sampling_params
-            else None
-        )
-        # For api.openai.com keep only one of temperature/top_p, and temperature wins.
-        api_base = (self.model_client_config.api_base or "").lower()
-        if "openai.com" in api_base and final_temperature is not None and final_top_p is not None:
-            final_top_p = None
-        configured_max_tokens = max_tokens if max_tokens is not None else self.model_config.max_tokens
-        final_stop = stop if stop is not None else self.model_config.stop
-
-        explicit_reasoning = kwargs.pop("reasoning", UNSET_REASONING)
-        reasoning_kwargs = dict(kwargs)
-        if explicit_reasoning is not UNSET_REASONING:
-            reasoning_kwargs["reasoning"] = explicit_reasoning
-        extra_body = kwargs.pop("extra_body", None)
-        tool_choice = kwargs.pop("tool_choice", "auto")
-        parallel_tool_calls = kwargs.pop("parallel_tool_calls", True)
-        include_reasoning = kwargs.pop("include_reasoning_encrypted_content", False)
-
-        request_extra = self.model_config.model_dump(
-            exclude={
-                "model_name",
-                "model",
-                "temperature",
-                "top_p",
-                "max_tokens",
-                "stop",
-                "context_window",
-                "reasoning",
-            },
-            exclude_none=True,
-        )
-        request_extra.update(kwargs)
-        reasoning_params: dict[str, Any] = {}
-        apply_reasoning_plan(
-            reasoning_params,
-            resolve_reasoning_plan(
-                self.model_client_config,
-                self.model_config,
-                request_model=model,
-                explicit_kwargs=reasoning_kwargs,
-            ),
-        )
-        reasoning = reasoning_params.get("reasoning")
-
-        return build_request_body(
-            model=final_model,
-            messages=messages,
-            tools=tools,
-            temperature=final_temperature,
-            top_p=final_top_p,
-            max_tokens=configured_max_tokens if send_max_output_tokens else None,
-            stop=final_stop,
-            reasoning=reasoning,
-            include_reasoning_encrypted_content=include_reasoning,
-            tool_choice=tool_choice,
-            parallel_tool_calls=parallel_tool_calls,
-            extra_body={**request_extra, **(extra_body or {})} or None,
-        )
-
-    def _make_responses_transport(self, *, timeout: Optional[float]) -> OpenAIAccountResponsesTransport:
-        verify = (
-            SslUtils.create_strict_ssl_context(self.model_client_config.ssl_cert)
-            if self.model_client_config.verify_ssl
-            else False
-        )
-        return OpenAIAccountResponsesTransport(
-            base_url=self.model_client_config.api_base,
-            timeout_seconds=timeout if timeout is not None else self.model_client_config.timeout,
-            verify=verify,
-            proxy=UrlUtils.get_global_proxy_url(self.model_client_config.api_base),
-            max_retries=0,
-            request_fallback=self._responses_request_fallback,
-        )
-
-    async def _parse_responses_content(self, content: str, output_parser: BaseOutputParser) -> Any:
-        try:
-            return await output_parser.parse(content)
-        except Exception as exc:
-            llm_logger.warning(
-                "OpenAI Responses output parser error.",
-                event_type=LogEventType.LLM_CALL_ERROR,
-                model_name=self.model_config.model_name,
-                model_provider=self.model_client_config.client_provider,
-                is_stream=False,
-                exception=str(exc),
-            )
-            return None
-
-    async def _try_parse_responses_stream_content(self, content: str, output_parser: BaseOutputParser) -> Any:
-        try:
-            return await output_parser.parse(content)
-        except Exception:
-            return None
-
-    async def _invoke_responses_api(
-            self,
-            *,
-            messages: Union[str, List[BaseMessage], List[dict]],
-            tools: Union[List[ToolInfo], List[dict], None],
-            temperature: Optional[float],
-            top_p: Optional[float],
-            model: Optional[str],
-            max_tokens: Optional[int],
-            stop: Union[Optional[str], None],
-            output_parser: Optional[BaseOutputParser],
-            timeout: Optional[float],
-            tracer_record_data,
-            request_custom_headers,
-            **kwargs,
-    ) -> AssistantMessage:
-        """Invoke the OpenAI Responses endpoint with an api_key bearer token."""
-        session_id = kwargs.pop("session_id", None)
-        kwargs.pop("request_purpose", None)
-        kwargs.pop("context_operation_id", None)
-
-        body = self._build_responses_request_body(
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-            top_p=top_p,
-            model=model,
-            max_tokens=max_tokens,
-            stop=stop,
-            **kwargs,
-        )
-        if tracer_record_data:
-            await tracer_record_data(llm_params=body)
-
-        request_headers = self._build_request_headers(self._base_headers, request_custom_headers)
-        await trigger(
-            LLMCallEvents.LLM_INPUT,
-            model_name=body.get("model"),
-            model_provider=self.model_client_config.client_provider,
-            messages=messages,
-            tools=tools,
-            temperature=body.get("temperature"),
-            top_p=body.get("top_p"),
-            max_tokens=body.get("max_output_tokens"),
-            is_stream=False,
-        )
-
-        try:
-            response = await self._make_responses_transport(timeout=timeout).create_response(
-                body=body,
-                access_token=self._resolved_api_key(),
-                model_name=str(body.get("model") or ""),
-                session_id=session_id,
-                extra_headers=request_headers,
-            )
-        except Exception as exc:
-            await self._emit_responses_error(body, messages, tools, exc, is_stream=False)
-            raise build_error(
-                StatusCode.MODEL_CALL_FAILED,
-                error_msg=f"Responses API invoke error: {_format_exception_detail(exc)}",
-            ) from exc
-
-        llm_logger.info(
-            "Responses API response received.",
-            event_type=LogEventType.LLM_CALL_END,
-            model_name=body.get("model"),
-            model_provider=self.model_client_config.client_provider,
-            messages=messages,
-            tools=tools,
-            temperature=body.get("temperature"),
-            top_p=body.get("top_p"),
-            max_tokens=body.get("max_output_tokens"),
-            is_stream=False,
-            metadata={"response": str(response)},
-        )
-
-        if output_parser and response.content:
-            response.parser_content = await self._parse_responses_content(response.content, output_parser)
-
-        if tracer_record_data:
-            await tracer_record_data(llm_response=response)
-
-        await trigger(
-            LLMCallEvents.LLM_OUTPUT,
-            model_name=body.get("model"),
-            model_provider=self.model_client_config.client_provider,
-            response=response.content,
-            reasoning_content=response.reasoning_content,
-            usage=response.usage_metadata,
-            tool_calls=response.tool_calls,
-        )
-        return response
-
-    async def _stream_responses_api(
-            self,
-            *,
-            messages: Union[str, List[BaseMessage], List[dict]],
-            tools: Union[List[ToolInfo], List[dict], None],
-            temperature: Optional[float],
-            top_p: Optional[float],
-            model: Optional[str],
-            max_tokens: Optional[int],
-            stop: Union[Optional[str], None],
-            output_parser: Optional[BaseOutputParser],
-            timeout: Optional[float],
-            tracer_record_data,
-            request_custom_headers,
-            **kwargs,
-    ) -> AsyncIterator[AssistantMessageChunk]:
-        """Stream from the OpenAI Responses endpoint with an api_key bearer token."""
-        session_id = kwargs.pop("session_id", None)
-        kwargs.pop("request_purpose", None)
-        kwargs.pop("context_operation_id", None)
-
-        body = self._build_responses_request_body(
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-            top_p=top_p,
-            model=model,
-            max_tokens=max_tokens,
-            stop=stop,
-            **kwargs,
-        )
-        if tracer_record_data:
-            await tracer_record_data(llm_params=body)
-
-        request_headers = self._build_request_headers(self._base_headers, request_custom_headers)
-        await trigger(
-            LLMCallEvents.LLM_INPUT,
-            model_name=body.get("model"),
-            model_provider=self.model_client_config.client_provider,
-            messages=messages,
-            tools=tools,
-            temperature=body.get("temperature"),
-            top_p=body.get("top_p"),
-            max_tokens=body.get("max_output_tokens"),
-            is_stream=True,
-        )
-
-        final_message = None
-        accumulated_for_parser = ""
-        try:
-            async for chunk in self._make_responses_transport(timeout=timeout).stream_response(
-                body=body,
-                access_token=self._resolved_api_key(),
-                model_name=str(body.get("model") or ""),
-                session_id=session_id,
-                extra_headers=request_headers,
-            ):
-                await trigger(
-                    LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                    model_name=body.get("model"),
-                    model_provider=self.model_client_config.client_provider,
+        Built on first use, and again once ``model_config`` or ``model_client_config``
+        is replaced, so calls always use this client's current configs. A rebuilt
+        client keeps what the previous one learned: the parameters the model refused
+        (this client kept them before the hand-off too), and which warnings it logged
+        once (KV-cache affinity, settings not sent). Any OpenAIModelClient with ``api_mode="responses"`` gets
+        here: one built directly, or a subclass that ``Model`` and ``create_model_client``
+        find in the client registry by its ``__client_name__``. Its overrides (headers,
+        ``connection_key``, request body, transport) don't apply to these calls.
+        """
+        client = self._responses_client
+        if (
+            client is None
+            or client.model_config is not self.model_config
+            or client.model_client_config is not self.model_client_config
+        ):
+            if not OpenAIModelClient._responses_hand_off_warned:
+                OpenAIModelClient._responses_hand_off_warned = True
+                llm_logger.warning(
+                    "%s with api_mode='responses' is deprecated: it passes its calls to a ResponsesModelClient, "
+                    "without this class's overrides. Use ResponsesModelClient, or a subclass of it, for "
+                    "Responses mode. This hand-off will be removed in a future release.",
+                    type(self).__name__,
                 )
-                if output_parser and chunk.content:
-                    accumulated_for_parser += str(chunk.content)
-                    parser_content = await self._try_parse_responses_stream_content(
-                        accumulated_for_parser, output_parser
-                    )
-                    if parser_content is not None:
-                        chunk.parser_content = parser_content
-                        accumulated_for_parser = ""
-                final_message = final_message + chunk if final_message else chunk
-                yield chunk
-        except Exception as exc:
-            await self._emit_responses_error(body, messages, tools, exc, is_stream=True)
-            raise build_error(
-                StatusCode.MODEL_CALL_FAILED,
-                error_msg=f"Responses API stream error: {_format_exception_detail(exc)}",
-            ) from exc
-
-        if tracer_record_data:
-            await tracer_record_data(llm_response=final_message)
-
-        await trigger(
-            LLMCallEvents.LLM_OUTPUT,
-            model_name=body.get("model"),
-            model_provider=self.model_client_config.client_provider,
-            is_stream=True,
-            response=final_message.content if final_message else None,
-            reasoning_content=final_message.reasoning_content if final_message else None,
-            usage=final_message.usage_metadata if final_message else None,
-            tool_calls=final_message.tool_calls if final_message else None,
-        )
-
-    async def _emit_responses_error(
-            self,
-            body: dict[str, Any],
-            messages: Union[str, List[BaseMessage], List[dict]],
-            tools: Union[List[ToolInfo], List[dict], None],
-            error: Exception,
-            *,
-            is_stream: bool,
-    ) -> None:
-        await trigger(
-            LLMCallEvents.LLM_CALL_ERROR,
-            model_name=body.get("model"),
-            model_provider=self.model_client_config.client_provider,
-            is_stream=is_stream,
-            error=error,
-            error_message=(
-                _format_exception_detail(error) if not str(error).strip() else None
-            ),
-        )
-        llm_logger.error(
-            "Responses API call error.",
-            event_type=LogEventType.LLM_CALL_ERROR,
-            model_name=body.get("model"),
-            model_provider=self.model_client_config.client_provider,
-            messages=messages,
-            tools=tools,
-            is_stream=is_stream,
-            exception=format_provider_exception(error),
-        )
+            previous = client
+            client = self._responses_client = ResponsesModelClient(self.model_config, self.model_client_config)
+            if previous is not None:
+                # pylint: disable=protected-access
+                client._responses_request_fallback = previous._responses_request_fallback
+                client._affinity_warning_logged = previous._affinity_warning_logged
+                client._warned_settings = previous._warned_settings
+        return client
 
     async def invoke(
             self,
@@ -1684,14 +1362,10 @@ class OpenAIModelClient(BaseModelClient):
         Returns:
             AssistantMessage: Model response
         """
-        tracer_record_data = kwargs.pop("tracer_record_data", None)
-        request_custom_headers = kwargs.pop("custom_headers", None)
-
-        # Responses API mode: go through the dedicated /responses transport
-        # instead of the chat-completions SDK path.
+        # Responses API mode: deprecated on this class, served by ResponsesModelClient.
         if self._uses_responses_api():
-            return await self._invoke_responses_api(
-                messages=messages,
+            return await self._responses_hand_off().invoke(
+                messages,
                 tools=tools,
                 temperature=temperature,
                 top_p=top_p,
@@ -1700,10 +1374,11 @@ class OpenAIModelClient(BaseModelClient):
                 stop=stop,
                 output_parser=output_parser,
                 timeout=timeout,
-                tracer_record_data=tracer_record_data,
-                request_custom_headers=request_custom_headers,
                 **kwargs,
             )
+
+        tracer_record_data = kwargs.pop("tracer_record_data", None)
+        request_custom_headers = kwargs.pop("custom_headers", None)
 
         # Build request parameters
         params = self._build_request_params(
@@ -1866,14 +1541,10 @@ class OpenAIModelClient(BaseModelClient):
         Yields:
             AssistantMessageChunk: Streaming response chunk
         """
-        tracer_record_data = kwargs.pop("tracer_record_data", None)
-        request_custom_headers = kwargs.pop("custom_headers", None)
-
-        # Responses API mode: go through the dedicated /responses transport
-        # instead of the chat-completions SDK path.
+        # Responses API mode: deprecated on this class, served by ResponsesModelClient.
         if self._uses_responses_api():
-            async for chunk in self._stream_responses_api(
-                messages=messages,
+            async with closing_quietly(self._responses_hand_off().stream(
+                messages,
                 tools=tools,
                 temperature=temperature,
                 top_p=top_p,
@@ -1882,12 +1553,14 @@ class OpenAIModelClient(BaseModelClient):
                 stop=stop,
                 output_parser=output_parser,
                 timeout=timeout,
-                tracer_record_data=tracer_record_data,
-                request_custom_headers=request_custom_headers,
                 **kwargs,
-            ):
-                yield chunk
+            )) as chunks:
+                async for chunk in chunks:
+                    yield chunk
             return
+
+        tracer_record_data = kwargs.pop("tracer_record_data", None)
+        request_custom_headers = kwargs.pop("custom_headers", None)
 
         # Build request parameters
         params = self._build_request_params(
@@ -1927,6 +1600,7 @@ class OpenAIModelClient(BaseModelClient):
         sdk_client_used = False
         failure_stage = _STREAM_STAGE_LLM_INPUT
         output_emitted = False
+        response_stream = None
         try:
             await trigger(
                 LLMCallEvents.LLM_INPUT,
@@ -1955,20 +1629,23 @@ class OpenAIModelClient(BaseModelClient):
             final_message = None
             if self._uses_affinity_gateway() and not output_parser:
                 failure_stage = _STREAM_STAGE_AFFINITY
-                async for parsed_chunk in self._iter_affinity_gateway_stream(
+                # closing_quietly: when the reader stops early, the gateway's HTTP
+                # client is closed at once instead of waiting for garbage collection.
+                async with closing_quietly(self._iter_affinity_gateway_stream(
                         params,
                         timeout=timeout,
-                ):
-                    await trigger(
-                        LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                        model_name=params.get("model"),
-                        model_provider=self.model_client_config.client_provider)
-                    if final_message:
-                        final_message = final_message + parsed_chunk
-                    else:
-                        final_message = parsed_chunk
-                    output_emitted = True
-                    yield parsed_chunk
+                )) as gateway_chunks:
+                    async for parsed_chunk in gateway_chunks:
+                        await trigger(
+                            LLMCallEvents.LLM_RESPONSE_RECEIVED,
+                            model_name=params.get("model"),
+                            model_provider=self.model_client_config.client_provider)
+                        if final_message:
+                            final_message = final_message + parsed_chunk
+                        else:
+                            final_message = parsed_chunk
+                        output_emitted = True
+                        yield parsed_chunk
             else:
                 sdk_client_used = True
                 response_stream = await self._chat_request_fallback.call(
@@ -2063,459 +1740,15 @@ class OpenAIModelClient(BaseModelClient):
                 error_msg=f"openAI API async stream error: {error_detail}"
             ) from e
         finally:
+            # Close the SDK stream at once, so a stream the reader stopped early
+            # releases its connection now, not when it is garbage collected.
+            if response_stream is not None:
+                await _close_openai_stream(response_stream)
             # Only close clients we own (fallback path). Shared/pooled clients
             # are long-lived; closing them on the hot path would tear down the
             # shared transport.
             if async_client is not None and not self._use_shared_client():
                 await async_client.close()
-
-    async def generate_image(
-            self,
-            messages: List[UserMessage],
-            *,
-            model: Optional[str] = None,
-            size: Optional[str] = "1664*928",
-            negative_prompt: Optional[str] = None,
-            n: Optional[int] = 1,
-            prompt_extend: bool = True,
-            watermark: bool = False,
-            seed: int = 0,
-            **kwargs
-    ) -> ImageGenerationResponse:
-        self._require_dashscope_media_profile("generate_image")
-
-        try:
-            content_list = self._dashscope_image_content(messages)
-            import dashscope
-            from dashscope import MultiModalConversation
-
-            api_params = {
-                "api_key": self.model_client_config.api_key,
-                "model": model or self.model_config.model_name,
-                "messages": [{"role": "user", "content": content_list}],
-                "result_format": "message",
-                "stream": False,
-                "size": size,
-                "n": n,
-                "prompt_extend": prompt_extend,
-                "watermark": watermark,
-            }
-            if negative_prompt:
-                api_params["negative_prompt"] = negative_prompt
-            if seed is not None:
-                api_params["seed"] = seed
-            api_params.update(kwargs)
-
-            dashscope.base_http_api_url = self.model_client_config.api_base
-            response = MultiModalConversation.call(**api_params)
-            self._raise_for_dashscope_response(response, "image generation")
-
-            image_urls = []
-            for choice in (getattr(response, "output", None) or {}).get("choices", []):
-                content = (choice.get("message") or {}).get("content") or []
-                for content_item in content:
-                    if isinstance(content_item, dict) and content_item.get("image"):
-                        image_urls.append(content_item["image"])
-            if not image_urls:
-                raise build_error(
-                    StatusCode.MODEL_CALL_FAILED,
-                    error_msg="No images returned from DashScope API.",
-                )
-            return ImageGenerationResponse(
-                model=api_params["model"],
-                images=image_urls,
-                created=None,
-            )
-        except Exception as exc:
-            self._raise_dashscope_model_error("image generation", exc)
-
-    async def generate_video(
-            self,
-            messages: List[UserMessage],
-            *,
-            img_url: Optional[str] = None,
-            audio_url: Optional[str] = None,
-            model: Optional[str] = None,
-            size: Optional[str] = None,
-            resolution: Optional[str] = None,
-            duration: Optional[int] = 5,
-            prompt_extend: bool = True,
-            watermark: bool = False,
-            negative_prompt: Optional[str] = None,
-            seed: Optional[int] = None,
-            **kwargs
-    ) -> VideoGenerationResponse:
-        self._require_dashscope_media_profile("generate_video")
-
-        try:
-            prompt = self._single_user_text(messages, "Video generation")
-            if not prompt.strip():
-                raise build_error(
-                    StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                    error_msg="Video generation requires non-empty text content.",
-                )
-            self._validate_dashscope_video_params(img_url=img_url, size=size, resolution=resolution)
-            import dashscope
-            from dashscope import VideoSynthesis
-
-            api_params = {
-                "api_key": self.model_client_config.api_key,
-                "model": model or self.model_config.model_name,
-                "prompt": prompt,
-                "duration": duration,
-                "prompt_extend": prompt_extend,
-                "watermark": watermark,
-            }
-            if img_url:
-                api_params["img_url"] = img_url
-            if audio_url:
-                api_params["audio_url"] = audio_url
-            if size:
-                api_params["size"] = size
-            if resolution:
-                api_params["resolution"] = resolution
-            if negative_prompt:
-                api_params["negative_prompt"] = negative_prompt
-            if seed is not None:
-                api_params["seed"] = seed
-            api_params.update(kwargs)
-
-            dashscope.base_http_api_url = self.model_client_config.api_base
-            response = VideoSynthesis.call(**api_params)
-            self._raise_for_dashscope_response(response, "video generation")
-            output = getattr(response, "output", None) or {}
-            video_url = self._get_mapping_or_attr(output, "video_url") or self._get_mapping_or_attr(output, "url")
-            if not video_url:
-                raise build_error(
-                    StatusCode.MODEL_CALL_FAILED,
-                    error_msg="No video URL returned from DashScope API.",
-                )
-            usage = getattr(response, "usage", None) or {}
-            video_duration = (
-                self._get_mapping_or_attr(usage, "duration")
-                or self._get_mapping_or_attr(usage, "output_video_duration")
-                or duration
-            )
-            video_resolution = self._get_mapping_or_attr(usage, "size") or resolution or size
-            return VideoGenerationResponse(
-                model=api_params["model"],
-                video_url=video_url,
-                duration=video_duration,
-                resolution=video_resolution,
-                format="mp4",
-            )
-        except Exception as exc:
-            self._raise_dashscope_model_error("video generation", exc)
-
-    async def generate_speech(
-            self,
-            messages: List[UserMessage],
-            *,
-            model: Optional[str] = None,
-            voice: Optional[str] = "Cherry",
-            language_type: Optional[str] = "Auto",
-            **kwargs
-    ) -> AudioGenerationResponse:
-        self._require_dashscope_media_profile("generate_speech")
-
-        try:
-            text = self._single_user_text(messages, "Speech generation")
-            if not text.strip():
-                raise build_error(
-                    StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                    error_msg="Speech generation requires non-empty text content.",
-                )
-            self._validate_dashscope_speech_params(voice=voice, language_type=language_type)
-            import dashscope
-            from dashscope import MultiModalConversation
-
-            api_params = {
-                "api_key": self.model_client_config.api_key,
-                "model": model or self.model_config.model_name,
-                "text": text,
-                "voice": voice,
-                "language_type": language_type,
-            }
-            api_params.update(kwargs)
-
-            dashscope.base_http_api_url = self.model_client_config.api_base
-            response = MultiModalConversation.call(**api_params)
-            self._raise_for_dashscope_response(response, "speech generation")
-
-            audio_url, audio_data, audio_format = self._extract_dashscope_audio(response)
-            if not audio_url and not audio_data:
-                raise build_error(
-                    StatusCode.MODEL_CALL_FAILED,
-                    error_msg="No audio URL or data returned from DashScope API.",
-                )
-            return AudioGenerationResponse(
-                model=api_params["model"],
-                audio_url=audio_url,
-                audio_data=audio_data,
-                format=audio_format,
-            )
-        except Exception as exc:
-            self._raise_dashscope_model_error("speech generation", exc)
-
-    def _require_dashscope_media_profile(self, operation: str) -> None:
-        if self._endpoint_profile_name() == "dashscope":
-            return
-        raise build_error(
-            StatusCode.MODEL_CALL_FAILED,
-            error_msg=f"{operation} is not supported by OpenAIModelClient for this endpoint_profile.",
-        )
-
-    @staticmethod
-    def _raise_dashscope_model_error(operation: str, exc: Exception):
-        if isinstance(exc, ModelError):
-            raise exc
-        error_msg = (
-            f"Unexpected error during DashScope {operation}: "
-            f"{format_provider_exception(exc, include_exc_type=False)}"
-        )
-        logger.error(error_msg, exc_info=True)
-        raise ModelError(
-            StatusCode.MODEL_CALL_FAILED,
-            msg=error_msg,
-            cause=exc,
-        ) from exc
-
-    @staticmethod
-    def _validate_dashscope_speech_params(*, voice: Optional[str], language_type: Optional[str]) -> None:
-        if voice not in DASHSCOPE_VOICE:
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg=f"Unsupported DashScope voice: {voice}.",
-            )
-        if language_type not in DASHSCOPE_LANGUAGE_TYPE:
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg=f"Unsupported DashScope language_type: {language_type}.",
-            )
-
-    @staticmethod
-    def _validate_dashscope_video_params(
-            *,
-            img_url: Optional[str],
-            size: Optional[str],
-            resolution: Optional[str],
-    ) -> None:
-        if img_url:
-            if size:
-                raise build_error(
-                    StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                    error_msg="Image-to-video generation uses resolution; do not pass size.",
-                )
-            return
-        if resolution:
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg="Text-to-video generation uses size; do not pass resolution.",
-            )
-
-    @staticmethod
-    def _single_user_message(messages: List[UserMessage], operation: str) -> UserMessage:
-        if not messages or len(messages) != 1:
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg=f"{operation} requires exactly one UserMessage.",
-            )
-        message = messages[0]
-        if not isinstance(message, UserMessage):
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg=f"{operation} requires a UserMessage.",
-            )
-        return message
-
-    @classmethod
-    def _single_user_text(cls, messages: List[UserMessage], operation: str) -> str:
-        message = cls._single_user_message(messages, operation)
-        content = message.content
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            text_parts = []
-            for item in content:
-                if isinstance(item, str):
-                    text_parts.append(item)
-                elif isinstance(item, dict) and item.get("text"):
-                    text_parts.append(str(item["text"]))
-            return "\n".join(text_parts)
-        return str(content)
-
-    @classmethod
-    def _dashscope_image_content(cls, messages: List[UserMessage]) -> list[dict]:
-        message = cls._single_user_message(messages, "Image generation")
-        content = message.content
-        content_list: list[dict] = []
-        image_count = 0
-        text_count = 0
-
-        if isinstance(content, str):
-            content_list.append({"text": content})
-            text_count += 1
-        elif isinstance(content, list):
-            for item in content:
-                if isinstance(item, str):
-                    content_list.append({"text": item})
-                    text_count += 1
-                    continue
-                if not isinstance(item, dict):
-                    raise build_error(
-                        StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                        error_msg=f"Content item must be string or dict, but got {type(item).__name__}.",
-                    )
-                if cls._dashscope_is_text_item(item):
-                    content_list.append({"text": item["text"]})
-                    text_count += 1
-                    continue
-                image_value = cls._dashscope_image_value(item)
-                if image_value:
-                    content_list.append({"image": image_value})
-                    image_count += 1
-                    continue
-                raise build_error(
-                    StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                    error_msg=(
-                        "Content dict must contain a non-empty 'text', 'image', or "
-                        f"'image_url' value, but got: {list(item.keys())}"
-                    ),
-                )
-        else:
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg=f"Message content must be string or list, but got {type(content).__name__}.",
-            )
-
-        if text_count == 0:
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg="Image generation requires at least one text prompt.",
-            )
-        if image_count > 3:
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg=f"Image generation supports at most 3 input images, but got {image_count}.",
-            )
-        return content_list
-
-    @staticmethod
-    def _dashscope_is_text_item(item: dict) -> bool:
-        keys = set(item)
-        if keys == {"text"}:
-            return True
-        if keys == {"type", "text"} and item.get("type") == "text":
-            return True
-        if "text" in item:
-            raise build_error(
-                StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                error_msg=f"Content dict with 'text' must not contain extra keys, but got: {list(item.keys())}",
-            )
-        return False
-
-    @staticmethod
-    def _dashscope_image_value(item: dict) -> Optional[str]:
-        keys = set(item)
-        image_value = item.get("image")
-        if "image" in item:
-            if keys != {"image"}:
-                raise build_error(
-                    StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                    error_msg=f"Content dict with 'image' must not contain extra keys, but got: {list(item.keys())}",
-                )
-            if isinstance(image_value, str) and image_value.strip():
-                return image_value
-            return None
-
-        image_url = item.get("image_url")
-        if "image_url" in item:
-            allowed_keys = {"image_url"} if "type" not in item else {"type", "image_url"}
-            if keys != allowed_keys:
-                raise build_error(
-                    StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                    error_msg=(
-                        "Content dict with 'image_url' must not contain extra keys, "
-                        f"but got: {list(item.keys())}"
-                    ),
-                )
-            if "type" in item and item.get("type") not in {"image_url", "input_image", "image"}:
-                return None
-            if isinstance(image_url, str) and image_url.strip():
-                return image_url
-            if isinstance(image_url, dict):
-                url = image_url.get("url")
-                if isinstance(url, str) and url.strip():
-                    return url
-            return None
-
-        if item.get("type") in {"image", "input_image"}:
-            if keys != {"type", "url"}:
-                raise build_error(
-                    StatusCode.MODEL_INVOKE_PARAM_ERROR,
-                    error_msg=(
-                        "Content dict with image type must contain only 'type' and 'url', "
-                        f"but got: {list(item.keys())}"
-                    ),
-                )
-            url = item.get("url")
-            if isinstance(url, str) and url.strip():
-                return url
-        return None
-
-    @classmethod
-    def _extract_dashscope_audio(cls, response: Any) -> tuple[Optional[str], Any, Optional[str]]:
-        audio_url = None
-        audio_data = None
-        audio_format = None
-        output = getattr(response, "output", None) or {}
-
-        audio = cls._get_mapping_or_attr(output, "audio")
-        if audio:
-            audio_url = cls._get_mapping_or_attr(audio, "url")
-            audio_data = cls._get_mapping_or_attr(audio, "data")
-            if isinstance(audio_data, str):
-                audio_data = audio_data.encode("utf-8")
-            if audio_url:
-                lower_url = str(audio_url).lower()
-                if lower_url.endswith(".wav"):
-                    audio_format = "wav"
-                elif lower_url.endswith(".mp3"):
-                    audio_format = "mp3"
-                elif lower_url.endswith(".pcm"):
-                    audio_format = "pcm"
-
-        choices = cls._get_mapping_or_attr(output, "choices") or []
-        for choice in choices:
-            content = (cls._get_mapping_or_attr(cls._get_mapping_or_attr(choice, "message") or {}, "content") or [])
-            for content_item in content:
-                if not isinstance(content_item, dict):
-                    continue
-                audio_url = content_item.get("audio") or content_item.get("audio_url") or audio_url
-                audio_data = content_item.get("audio_data") or audio_data
-                audio_format = content_item.get("format") or audio_format
-        return audio_url, audio_data, audio_format
-
-    @staticmethod
-    def _get_mapping_or_attr(value: Any, key: str) -> Any:
-        if isinstance(value, dict):
-            return value.get(key)
-        return getattr(value, key, None)
-
-    @staticmethod
-    def _raise_for_dashscope_response(response: Any, operation: str) -> None:
-        status_code = getattr(response, "status_code", None)
-        if status_code == 200:
-            return
-        raise build_error(
-            StatusCode.MODEL_CALL_FAILED,
-            error_msg=(
-                f"DashScope {operation} failed. "
-                f"HTTP status: {status_code}, "
-                f"Error code: {getattr(response, 'code', None)}, "
-                f"Error message: {getattr(response, 'message', None)}"
-            ),
-        )
 
     async def _astream_with_parser(
             self,

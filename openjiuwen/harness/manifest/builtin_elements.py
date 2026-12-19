@@ -40,6 +40,7 @@ from openjiuwen.harness.rails import (
 )
 from openjiuwen.harness.rails.interrupt.ask_user_rail import AskUserRail
 from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail
+from openjiuwen.harness.rails.skills.package_skill_rail import PackageSkillRail
 from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.schema.config import (
     AudioModelConfig,
@@ -63,6 +64,7 @@ from openjiuwen.harness.tools.worktree import WorktreeConfig, WorktreeRail
 # owning layer.
 TASK_PLANNING = "core.task_planning"
 SKILL_USE = "core.skill_use"
+PACKAGE_SKILLS = "core.package_skills"
 SUBAGENT = "core.subagent"
 SYS_OPERATION = "core.sys_operation"
 SECURITY = "core.security"
@@ -141,6 +143,10 @@ class SysOperationInput(ConstructionInput):
     read_only: bool = param_field(
         default=False,
         description="Whether to expose only read/search/list tools.",
+    )
+    allow_shell: bool = param_field(
+        default=True,
+        description="Whether to register shell tools (bash, and powershell on Windows).",
     )
     enable_read_image_multimodal: bool | None = param_field(
         default=None,
@@ -424,6 +430,12 @@ harness_element(
 )
 harness_element(
     kind=ElementKind.RAIL,
+    name=PACKAGE_SKILLS,
+    description="Serves skill directories shipped in an extension package from the agent's workspace.",
+    builder=PackageSkillRail,
+)
+harness_element(
+    kind=ElementKind.RAIL,
     name=TOKEN_TRACKING,
     description="Tracks token usage across the run (CLI).",
     builder=TokenTrackingRail,
@@ -513,6 +525,7 @@ harness_element(
 __all__ = [
     "TASK_PLANNING",
     "SKILL_USE",
+    "PACKAGE_SKILLS",
     "SUBAGENT",
     "SYS_OPERATION",
     "SECURITY",

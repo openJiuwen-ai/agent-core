@@ -28,6 +28,7 @@ from openjiuwen.core.foundation.store.vector_fields.milvus_fields import MilvusA
 from openjiuwen.core.memory.config.graph import AddMemStrategy, EpisodeType, SearchConfig
 from openjiuwen.core.memory.graph.extraction.extraction_models import EntityDeclaration
 from openjiuwen.core.memory.graph.graph_memory.base import GraphMemory
+from openjiuwen.core.memory.graph.graph_memory.postprocess_graph_objects import parse_relation_uuids_to_remove
 from openjiuwen.core.memory.graph.graph_memory.states import EntityMerge, GraphMemState, GraphMemUpdate
 
 
@@ -282,6 +283,154 @@ class TestAddMemory:
         assert hasattr(result, "added_episode")
         assert hasattr(result, "added_entity")
         assert hasattr(result, "added_relation")
+        backend.refresh.assert_called()
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @patch.object(GraphStoreFactory, "from_config")
+    @patch("openjiuwen.core.memory.graph.graph_memory.postprocess_graph_objects.ensure_unique_uuids")
+    @patch.object(GraphMemory, "_invoke_llm")
+    async def test_add_memory_tolerates_non_dict_entity_declarations(
+        mock_invoke_llm, mock_ensure_uuids, mock_from_config
+    ):
+        """Non-dict entries in extracted_entities are skipped instead of crashing add_memory."""
+        backend = _make_mock_backend()
+        backend.is_empty = MagicMock(return_value=True)
+        backend.refresh = AsyncMock()
+        backend.add_entity = AsyncMock()
+        backend.add_relation = AsyncMock()
+        backend.add_episode = AsyncMock()
+        backend.delete = AsyncMock()
+        embedder = MagicMock(spec=Embedding)
+        embedder.embed_documents = AsyncMock(side_effect=lambda texts, batch_size: [[0.0] * 8 for _ in texts])
+        backend.attach_embedder = MagicMock()
+        mock_from_config.return_value = backend
+        mem = GraphMemory(db_config=_make_mock_config(), llm_client=_make_mock_llm_client())
+        mem.attach_embedder(embedder)
+        backend.embedder = embedder
+
+        def make_msg(content):
+            m = MagicMock()
+            m.content = content
+            return m
+
+        # _invoke_llm order: entity extraction, timezone, relation extraction. No entities survive
+        # extraction, so no per-entity summary call follows.
+        mock_invoke_llm.side_effect = [
+            make_msg('{"extracted_entities": ["Alice", "Bob"]}'),
+            make_msg('{"extracted_relations": []}'),
+            make_msg('{"extracted_relations": []}'),
+        ]
+
+        async def _return_ids(backend, ids, collection=None, skip=False):
+            return ids if ids else []
+
+        mock_ensure_uuids.side_effect = _return_ids
+
+        # Before the fix, str.pop("name") raised AttributeError inside _extract_entity_declarations.
+        result = await mem.add_memory(EpisodeType.DOCUMENT, "user1", "Short document.")
+
+        assert isinstance(result, GraphMemUpdate)
+        backend.refresh.assert_called()
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @patch.object(GraphStoreFactory, "from_config")
+    @patch("openjiuwen.core.memory.graph.graph_memory.postprocess_graph_objects.ensure_unique_uuids")
+    @patch.object(GraphMemory, "_invoke_llm")
+    async def test_add_memory_skips_entity_without_type_id(mock_invoke_llm, mock_ensure_uuids, mock_from_config):
+        """Entity declarations without a type field are skipped instead of raising StopIteration."""
+        backend = _make_mock_backend()
+        backend.is_empty = MagicMock(return_value=True)
+        backend.refresh = AsyncMock()
+        backend.add_entity = AsyncMock()
+        backend.add_relation = AsyncMock()
+        backend.add_episode = AsyncMock()
+        backend.delete = AsyncMock()
+        embedder = MagicMock(spec=Embedding)
+        embedder.embed_documents = AsyncMock(side_effect=lambda texts, batch_size: [[0.0] * 8 for _ in texts])
+        backend.attach_embedder = MagicMock()
+        mock_from_config.return_value = backend
+        mem = GraphMemory(db_config=_make_mock_config(), llm_client=_make_mock_llm_client())
+        mem.attach_embedder(embedder)
+        backend.embedder = embedder
+
+        def make_msg(content):
+            m = MagicMock()
+            m.content = content
+            return m
+
+        # _invoke_llm order: entity extraction, timezone, relation extraction, then per-entity
+        # summary. "Alice" has no type field and is skipped; "Bob" survives, so one summary call.
+        mock_invoke_llm.side_effect = [
+            make_msg('{"extracted_entities": [{"name": "Alice"}, {"name": "Bob", "entity_type_id": 0}]}'),
+            make_msg('{"extracted_relations": []}'),
+            make_msg('{"extracted_relations": []}'),
+            make_msg('{"summary": "", "attributes": {}}'),
+        ]
+
+        async def _return_ids(backend, ids, collection=None, skip=False):
+            return ids if ids else []
+
+        mock_ensure_uuids.side_effect = _return_ids
+
+        # Before the fix, next() without default raised StopIteration for "Alice".
+        result = await mem.add_memory(EpisodeType.DOCUMENT, "user1", "Short document.")
+
+        assert isinstance(result, GraphMemUpdate)
+        assert [e.name for e in result.added_entity] == ["Bob"]
+        backend.refresh.assert_called()
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @patch.object(GraphStoreFactory, "from_config")
+    @patch("openjiuwen.core.memory.graph.graph_memory.postprocess_graph_objects.ensure_unique_uuids")
+    @patch.object(GraphMemory, "_invoke_llm")
+    async def test_add_memory_skips_entity_with_invalid_type_value(mock_invoke_llm, mock_ensure_uuids, mock_from_config):
+        """Entities whose type id is a non-integer value are skipped instead of raising ValidationError."""
+        backend = _make_mock_backend()
+        backend.is_empty = MagicMock(return_value=True)
+        backend.refresh = AsyncMock()
+        backend.add_entity = AsyncMock()
+        backend.add_relation = AsyncMock()
+        backend.add_episode = AsyncMock()
+        backend.delete = AsyncMock()
+        embedder = MagicMock(spec=Embedding)
+        embedder.embed_documents = AsyncMock(side_effect=lambda texts, batch_size: [[0.0] * 8 for _ in texts])
+        backend.attach_embedder = MagicMock()
+        mock_from_config.return_value = backend
+        mem = GraphMemory(db_config=_make_mock_config(), llm_client=_make_mock_llm_client())
+        mem.attach_embedder(embedder)
+        backend.embedder = embedder
+
+        def make_msg(content):
+            m = MagicMock()
+            m.content = content
+            return m
+
+        # _invoke_llm order: entity extraction, timezone, relation extraction, then per-entity
+        # summary. "Alice" has a string type id and "Carol" a list type id; both are skipped.
+        # "Bob" survives, so one summary call. Before the fix, EntityDeclaration(**ent) raised
+        # ValidationError for the string and list type ids.
+        mock_invoke_llm.side_effect = [
+            make_msg(
+                '{"extracted_entities": [{"name": "Alice", "entity_type": "Person"},'
+                ' {"name": "Carol", "entity_type_id": ["wrong"]}, {"name": "Bob", "entity_type_id": 0}]}'
+            ),
+            make_msg('{"extracted_relations": []}'),
+            make_msg('{"extracted_relations": []}'),
+            make_msg('{"summary": "", "attributes": {}}'),
+        ]
+
+        async def _return_ids(backend, ids, collection=None, skip=False):
+            return ids if ids else []
+
+        mock_ensure_uuids.side_effect = _return_ids
+
+        result = await mem.add_memory(EpisodeType.DOCUMENT, "user1", "Short document.")
+
+        assert isinstance(result, GraphMemUpdate)
+        assert [e.name for e in result.added_entity] == ["Bob"]
         backend.refresh.assert_called()
 
     @staticmethod
@@ -595,6 +744,47 @@ class TestParseRelationFilteringResult:
         assert state.merge_infos["e1"].new_relations == [rel_keep]
         assert rel_drop.uuid in state.mem_update.removed_relation
         assert rel_drop in state.to_remove
+
+    @pytest.mark.asyncio
+    @patch.object(GraphStoreFactory, "from_config")
+    async def test_relation_merge_uuids_route_to_removal_collections_and_prune_entity(self, mock_from_config):
+        """Model response → old relation deletion + endpoint reference cleanup:
+        matched relation uuids go to mem_update.removed_relation (DB delete
+        set) and the matched Relation objects go to state.to_remove, so the
+        endpoint reference cleanup prunes entity.relations instead of reading
+        .lhs/.rhs off UUID strings."""
+        mock_from_config.return_value = _make_mock_backend()
+        mem = GraphMemory(db_config=_make_mock_config(), llm_client=_make_mock_llm_client())
+        state = GraphMemState(strategy=AddMemStrategy(), entity_types=[])
+        old_relation = Relation(
+            name="R1", content="c1", lhs="e1", rhs="e2", obj_type="Relation", valid_since=0, valid_until=-1
+        )
+        old_relation.uuid = "old"
+        new_relation = Relation(
+            name="R", content="c", lhs="e1", rhs="e2", obj_type="Relation", valid_since=0, valid_until=-1
+        )
+
+        async def done():
+            return MagicMock(content='{"need_merging": true, "combined_content": "merged", "duplicate_ids": ["1"]}')
+
+        fut = asyncio.ensure_future(done())
+        with patch(
+            "openjiuwen.core.memory.graph.graph_memory.postprocess_graph_objects.parse_json",
+            return_value={"need_merging": True, "combined_content": "merged", "duplicate_ids": ["1"]},
+        ):
+            await parse_relation_uuids_to_remove([(new_relation, [old_relation], fut)], state)
+
+        assert state.mem_update.removed_relation == {"old"}
+        assert state.to_remove == [old_relation]
+
+        entity_dict = {"uuid": "e1", "name": "E1", "content": "", "obj_type": "Entity", "relations": ["old"]}
+        mem.db_backend.query = AsyncMock(return_value=[entity_dict])
+        await mem._update_entities_for_relation_removal(state, update_needs_embed=[])
+
+        updated = state.mem_update_skip_embed.updated_entity
+        assert len(updated) == 1
+        assert updated[0].uuid == "e1"
+        assert updated[0].relations == []
 
     @pytest.mark.asyncio
     @patch.object(GraphStoreFactory, "from_config")

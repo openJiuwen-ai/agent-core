@@ -2,12 +2,14 @@ import asyncio
 
 import pytest
 
+from openjiuwen.core.foundation.llm import AssistantMessage, UserMessage
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.legacy import AgentConfig
 from openjiuwen.core.session import Config
 from openjiuwen.core.single_agent import AgentCard, Session
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.session.stream import CustomSchema
+from openjiuwen.core.session.tracer import decorate_model_with_trace
 from openjiuwen.core.workflow import Workflow
 from tests.unit_tests.core.session.tracer.mock_node_with_tracer import StreamNodeWithTracer
 from tests.unit_tests.core.session.tracer.test_workflow_tracer import record_tracer_info
@@ -172,3 +174,43 @@ class TestAgent:
             await asyncio.gather(task1, task2)
 
         self.loop.run_until_complete(main())
+
+
+_SAVED_ITEMS = {"version": 1, "items": [{"type": "reasoning", "encrypted_content": "gAAAA"}, {"type": "message"}]}
+
+
+class _ResponsesModel:
+    """Replies with saved items and hands the reply to the tracer, as the Responses client does."""
+
+    async def invoke(self, messages, **kwargs):
+        reply = AssistantMessage(content="Done.", metadata={"responses_items": _SAVED_ITEMS})
+        await kwargs["tracer_record_data"](llm_response=reply)
+        return reply
+
+    async def stream(self, messages, **kwargs):
+        yield AssistantMessage(content="Done.")
+
+
+@pytest.mark.asyncio
+async def test_llm_frames_show_saved_reply_items_as_a_summary():
+    session = create_agent_session(session_id="saved_items", card=AgentCard(id="saved_items_agent"))
+    await session.pre_run()
+    frames = []
+
+    async def read_frames():
+        async for frame in session._inner.tracer()._stream_writer_manager.stream_output(need_close=True):
+            frames.append(frame)
+
+    reader = asyncio.create_task(read_frames())
+    earlier = AssistantMessage(content="Earlier.", metadata={"responses_items": _SAVED_ITEMS})
+    await decorate_model_with_trace(_ResponsesModel(), session).invoke([UserMessage(content="Hi"), earlier])
+    await session.post_run()
+    await reader
+
+    # The history, the reply handed over during the call, and the reply returned.
+    summary = {"count": 2, "types": ["reasoning", "message"]}
+    end = frames[-1].payload
+    assert end["inputs"]["inputs"][1]["metadata"]["responses_items"] == summary
+    assert end["onInvokeData"][0]["llm_response"]["metadata"]["responses_items"] == summary
+    assert end["outputs"]["outputs"]["metadata"]["responses_items"] == summary
+    assert "gAAAA" not in str([frame.payload for frame in frames])

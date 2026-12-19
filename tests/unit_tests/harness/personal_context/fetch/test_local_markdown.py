@@ -5,8 +5,6 @@ import zipfile
 import pytest
 
 from openjiuwen.harness.personal_context.fetch import local_files, local_markdown
-
-
 def test_html_optional_markdown_failure_uses_extracted_text(monkeypatch):
     import markdownify
 
@@ -46,15 +44,9 @@ def test_conversion_limit_and_archive_limit_are_explicit(monkeypatch, member):
         local_markdown.render_document(archive.getvalue(), ".xlsx", "", 1000)
 
 
-
-
 def test_markdown_cleanup_preserves_blank_lines_and_whitespace_inside_code():
     source = "# Title\r\n\r\n\r\n```css\n.a {  \n\n\n  color: red;\n}\n```\n\n\ntext\x00"
     cleaned = local_markdown._clean_markdown(source)
     assert "# Title\n\n```" in cleaned
     assert ".a {  \n\n\n  color: red;" in cleaned
     assert cleaned.endswith("```\n\ntext")
-
-
-
-

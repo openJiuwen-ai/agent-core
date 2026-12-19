@@ -501,9 +501,11 @@ class MessageHandler(BaseCoordinationHandler):
             # Install the barrier before cancellation so task-board events and
             # asynchronous completions cannot restart the stopped member.
             await self._round.cancel_agent()
-            # The abort timestamp is the cutoff. A later leader instruction
-            # stays unread even if this poll saw it together with the abort.
-            discarded = messages[:index + 1]
+            # Only leader input arriving after this mailbox snapshot may resume work.
+            discarded = messages[:index + 1] + [
+                queued for queued in messages[index + 1:]
+                if self._can_resume(queued, leader, marker)
+            ]
             await self._infra.message_manager.mark_messages_read(discarded, member_name)
             team_logger.info("[{}] aborted; discarded {} pending mailbox inputs; waiting for leader",
                              member_name, len(discarded))

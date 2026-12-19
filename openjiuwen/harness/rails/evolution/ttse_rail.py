@@ -39,6 +39,7 @@ from openjiuwen.agent_evolving.trajectory.messages import (
     trajectory_to_messages,
 )
 from openjiuwen.agent_evolving.trajectory.model import Trajectory
+from openjiuwen.core.common.background_tasks import BackgroundTask
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.memory.lite.embeddings import EmbeddingProvider
@@ -58,7 +59,14 @@ from openjiuwen.agent_evolving.ttse.capabilities import (
 )
 from openjiuwen.agent_evolving.ttse.catalog import project_catalog, render_catalog_markdown
 from openjiuwen.agent_evolving.ttse.classify import classify_rules
-from openjiuwen.agent_evolving.ttse.config import TTSEConfig
+from openjiuwen.agent_evolving.prompts.sections.ttse import (
+    TTSE_REVIEW_FOLLOWUP_TAG,
+    TTSE_REVIEW_PROTOCOL_CN,
+    TTSE_REVIEW_PROTOCOL_EN,
+    ttse_review_followup_prompt,
+)
+from openjiuwen.agent_evolving.tools.ttse_commit import create_ttse_commit_tool
+from openjiuwen.agent_evolving.ttse.config import TTSEConfig, normalize_ttse_trigger_mode
 from openjiuwen.agent_evolving.ttse.consult import TTSE_CONSULT_TOOL_NAME, create_ttse_consult_tools
 from openjiuwen.agent_evolving.ttse.dream import (
     bump_dream_session_count,
@@ -89,6 +97,7 @@ from openjiuwen.agent_evolving.ttse.trajectory_adapter import count_tool_calls
 _TTSE_CATALOG_SECTION = "ttse_catalog"
 _TTSE_CATALOG_PRIORITY = 200
 _TTSE_PROMPT_PRIORITY = 43
+_TTSE_REVIEW_PROMPT_PRIORITY = 44
 _CONSULT_RULE_LINE = re.compile(r"^\d+\.\s+(.+)$")
 _CONSULT_TRUNCATED = "… [truncated]"
 
@@ -146,8 +155,12 @@ class TTSERail(EvolutionRail):
     """``EvolutionRail`` + FACT/TIP dual-track induction and injection.
 
     Detect/induce consume only the current invoke's trajectory (this rail
-    resets its clean window in ``_on_before_invoke``). Catalog injection and
-    Auto-dream are independent of that window.
+    resets its clean window in ``_on_before_invoke``). With
+    ``trigger_mode="review"`` (the default) induction is not run from
+    ``after_invoke``; every ``review_interval`` ordinary task iterations the
+    rail inserts a self-check, and ``commit_ttse_induction`` writes the bank
+    directly. ``trigger_mode="invoke"`` keeps every-invoke induction.
+    Catalog injection and Auto-dream are independent of that window.
     """
 
     def __init__(
@@ -158,12 +171,24 @@ class TTSERail(EvolutionRail):
         ttse_config: Optional[TTSEConfig] = None,
         embedding: Optional[EmbeddingProvider] = None,
         success_detector: Optional[SuccessDetector] = None,
+        review_trigger: Optional[bool] = None,
+        review_interval: int = 5,
         **kwargs: Any,
     ) -> None:
+        if review_interval < 1:
+            raise ValueError("review_interval must be >= 1")
         self._ttse_llm = llm
         self._ttse_model = model
         # Shallow-copy so resolving embedding does not mutate the caller's config.
         self._ttse_config = TTSEConfig() if ttse_config is None else copy(ttse_config)
+        self._trigger_mode = normalize_ttse_trigger_mode(getattr(self._ttse_config, "trigger_mode", "review"))
+        self._ttse_config.trigger_mode = self._trigger_mode
+        self._review_trigger = self._trigger_mode == "review" if review_trigger is None else bool(review_trigger)
+        self._review_interval = review_interval
+        self._review_non_followup_count = 0
+        self._skip_review_count_this_invoke = False
+        self._last_real_task_query = ""
+        self._commit_tools: list = []
         resolved = embedding if embedding is not None else self._ttse_config.embedding
         self._ttse_config.embedding = resolved
         self._ttse_store = shared_store(self._ttse_config, embedding=resolved)
@@ -200,7 +225,10 @@ class TTSERail(EvolutionRail):
         self._agent = agent
         self._attachment_manager = getattr(agent, "prompt_attachment_manager", None)
         self._sync_consult_tool(agent)
-        self._apply_catalog_guidance(getattr(agent, "system_prompt_builder", None))
+        self._sync_commit_tool(agent)
+        builder = getattr(agent, "system_prompt_builder", None)
+        self._apply_catalog_guidance(builder)
+        self._apply_review_protocol(builder)
 
     def uninit(self, agent) -> None:
         self.begin_close()
@@ -210,9 +238,11 @@ class TTSERail(EvolutionRail):
             task.cancel()
         self._drop_consult_tool(agent)
         self._consult_tools = []
+        self._drop_commit_tool(agent)
         builder = getattr(agent, "system_prompt_builder", None)
         if builder is not None:
             builder.remove_section(SectionName.TTSE_FACTS_TIPS)
+            builder.remove_section(SectionName.TTSE_REVIEW_PROTOCOL)
         self._agent = None
         self._attachment_manager = None
         super().uninit(agent)
@@ -312,9 +342,11 @@ class TTSERail(EvolutionRail):
             self._ttse_store.reload()
         self.sync_inject_mode()
         agent = self._agent
-        self._apply_catalog_guidance(
-            getattr(agent, "system_prompt_builder", None) if agent is not None else None
-        )
+        builder = getattr(agent, "system_prompt_builder", None) if agent is not None else None
+        if agent is not None:
+            self._sync_commit_tool(agent)
+        self._apply_catalog_guidance(builder)
+        self._apply_review_protocol(builder)
 
     def sync_inject_mode(self) -> None:
         """Register or drop ``ttse_consult`` after a live ``inject_enabled`` change."""
@@ -345,13 +377,42 @@ class TTSERail(EvolutionRail):
         self._consult_tools = []
         logger.info("[TTSERail] unregistered %s", TTSE_CONSULT_TOOL_NAME)
 
+    def _sync_commit_tool(self, agent) -> None:
+        """Register the commit tool only while review-mode induction is active."""
+        want = (
+            self._trigger_mode == "review"
+            and self._review_trigger
+            and bool(self._ttse_config.evolve_enabled)
+        )
+        have = bool(self._commit_tools)
+        if want and not have:
+            tool = create_ttse_commit_tool(self)
+            self._register_runtime_tools(agent, [tool])
+            self._commit_tools = [tool]
+            logger.info("[TTSERail] registered commit_ttse_induction")
+        elif have and not want:
+            self._drop_commit_tool(agent)
+
+    def _drop_commit_tool(self, agent) -> None:
+        if not self._commit_tools:
+            return
+        self._unregister_runtime_tools(agent, self._commit_tools)
+        self._commit_tools = []
+        logger.info("[TTSERail] unregistered commit_ttse_induction")
+
     # ------------------------------------------------------------------
     # Evolution: FACT/meta-TIP induction
     # ------------------------------------------------------------------
 
     async def _on_before_invoke(self, ctx: AgentCallbackContext) -> None:
         """Drop prior-round spans so detect/induce see only this invoke."""
-        del ctx
+        self._skip_review_count_this_invoke = False
+        query = self._extract_query(ctx)
+        if query and not self._is_review_followup_text(query):
+            self._last_real_task_query = query
+        capture = self._current_capture()
+        if capture is not None:
+            capture.background = self._is_background_run(ctx)
         self._reset_current_scope()
 
     @staticmethod
@@ -366,11 +427,15 @@ class TTSERail(EvolutionRail):
         return trajectory_to_messages(trajectory, fields=fields, invoke_local=True)
 
     def _allow_evolution_trigger(self, trigger_point, ctx: AgentCallbackContext) -> bool:
-        """Trigger every invoke: TTSE induces from EVERY task.
+        """Allow passive ``after_invoke`` induction only in ``invoke`` mode.
 
-        Skip heartbeat/cron background runs so those do not grow the bank.
+        ``review`` mode writes the bank from the task-loop self-check instead.
+        Heartbeat and cron runs never grow the bank.
         """
+        del trigger_point
         if self._closing or not self._ttse_config.evolve_enabled:
+            return False
+        if self._trigger_mode != "invoke":
             return False
         if ctx is not None and self._is_background_run(ctx):
             return False
@@ -471,6 +536,88 @@ class TTSERail(EvolutionRail):
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("[TTSERail] induction failed: %s", exc)
+
+    async def induce_from_external_snapshot(self, snapshot: Optional[dict]) -> None:
+        """Induce from a caller-built snapshot, skipping the review cadence.
+
+        Diagnosis and a future attribution module enter here. The snapshot
+        keeps the keys ``_prepare_evolution_input`` already writes.
+        """
+        if self._closing or not self._ttse_config.evolve_enabled:
+            return
+        payload = dict(snapshot or {})
+        await self._run_ttse_induction(payload.get("trajectory"), ctx=None, snapshot=payload)
+
+    def _capture_for_commit(self, ctx: Optional[AgentCallbackContext] = None):
+        """Return the invoke capture the commit tool should freeze.
+
+        ``BEFORE_INVOKE`` stores the capture on the round task. The task-loop
+        scheduler runs the model and this tool on another task, so the
+        contextvar is empty there. The capture itself stays on the rail and
+        can be found from the tool callback's session.
+        """
+        capture = self._current_capture()
+        if capture is not None:
+            return capture
+        if ctx is not None:
+            resolved = self._resolve_capture(ctx=ctx)
+            if resolved is not None:
+                return resolved
+        with self._subscription_lock:
+            captures = list(self._active_captures.values())
+        if len(captures) == 1:
+            return captures[0]
+        if len(captures) > 1:
+            logger.warning(
+                "[TTSERail] commit skipped: %s active trajectory captures and no matching session",
+                len(captures),
+            )
+        return None
+
+    async def commit_current_invoke(self, ctx: Optional[AgentCallbackContext] = None) -> dict:
+        """Freeze the active invoke and write FACT/TIP without asking the user."""
+        if self._closing or not self._ttse_config.evolve_enabled:
+            return {"success": False, "status": "skipped"}
+        capture = self._capture_for_commit(ctx)
+        if capture is None:
+            logger.warning("[TTSERail] commit skipped: invoke capture is not visible to the tool")
+            return {"success": False, "status": "skipped"}
+        if getattr(capture, "background", False):
+            logger.info("[TTSERail] commit skipped: background run")
+            return {"success": False, "status": "skipped"}
+        trajectory = self.get_trajectory(
+            session_id=capture.session_id,
+            member_id=capture.member_id,
+            team_id=capture.team_id,
+        )
+        if trajectory is None:
+            logger.warning("[TTSERail] commit skipped: trajectory window is empty")
+            return {"success": False, "status": "skipped"}
+        messages = self._trajectory_to_messages(trajectory)
+        agent = self._agent
+        capabilities = ""
+        if agent is not None:
+            try:
+                capabilities = await render_capabilities(agent)
+            except Exception as exc:  # noqa: BLE001 - never block the commit
+                logger.warning("[TTSERail] capability enumeration failed: %s", exc)
+        query = self._real_user_task_query(messages) or self._last_real_task_query
+        prepared = _TTSEPreparedEvolutionInput(
+            trajectory=trajectory,
+            messages=tuple(deepcopy(messages)),
+            skill_name="ttse",
+            ttse_capabilities=capabilities,
+            ttse_task_query=query,
+            ttse_invoke_tool_calls=count_tool_calls(messages),
+        )
+        self._skip_review_count_this_invoke = True
+        if self._async_evolution:
+            task = asyncio.create_task(self._safe_run_evolution(prepared), name="ttse-commit")
+            self._bg_tasks.add(BackgroundTask.from_asyncio_task(task, group="evolution"))
+            self._bg_tasks = {item for item in self._bg_tasks if not item.done()}
+        else:
+            await self._safe_run_evolution(prepared)
+        return {"success": True, "status": "started"}
 
     async def _run_ttse_induction(
         self,
@@ -831,8 +978,9 @@ class TTSERail(EvolutionRail):
         ctx: AgentCallbackContext,
         trajectory: Trajectory | None,
     ) -> None:
-        """Count non-follow-up iterations and schedule a silent dream run."""
-        del trajectory  # Dream scheduling is iteration-count based, not traj-based.
+        """Count the review cadence, then the independent dream cadence."""
+        del trajectory  # Scheduling is iteration-count based, not traj-based.
+        self._maybe_enqueue_review_followup(ctx)
         if self._closing or not self._ttse_config.dream_enabled:
             return
         if self._dream_iteration_blocked(ctx):
@@ -948,6 +1096,7 @@ class TTSERail(EvolutionRail):
         if builder is None:
             builder = getattr(getattr(ctx, "agent", None), "system_prompt_builder", None)
         self._apply_catalog_guidance(builder)
+        self._apply_review_protocol(builder)
         if not self._ttse_config.inject_enabled:
             return
         await self._attach_disk_catalog(ctx)
@@ -969,6 +1118,63 @@ class TTSERail(EvolutionRail):
             builder.remove_section(SectionName.TTSE_FACTS_TIPS)
             return
         builder.add_section(self._catalog_guidance_section())
+
+    def _review_protocol_section(self) -> PromptSection:
+        return PromptSection(
+            name=SectionName.TTSE_REVIEW_PROTOCOL,
+            content={
+                "cn": TTSE_REVIEW_PROTOCOL_CN,
+                "en": TTSE_REVIEW_PROTOCOL_EN,
+            },
+            priority=_TTSE_REVIEW_PROMPT_PRIORITY,
+        )
+
+    def _apply_review_protocol(self, builder: Any) -> None:
+        if builder is None:
+            return
+        active = (
+            self._trigger_mode == "review"
+            and self._review_trigger
+            and bool(self._ttse_config.evolve_enabled)
+            and not self._closing
+        )
+        if active:
+            builder.add_section(self._review_protocol_section())
+        else:
+            builder.remove_section(SectionName.TTSE_REVIEW_PROTOCOL)
+
+    def _maybe_enqueue_review_followup(self, ctx: AgentCallbackContext) -> None:
+        """Count ordinary task iterations and insert one TTSE self-check."""
+        if self._closing or not self._review_trigger or not self._ttse_config.evolve_enabled:
+            return
+        if self._trigger_mode != "review":
+            return
+        if self._skip_review_count_this_invoke or self._dream_iteration_blocked(ctx):
+            return
+        self._review_non_followup_count += 1
+        if self._review_non_followup_count < self._review_interval:
+            return
+        self._review_non_followup_count = 0
+        self._enqueue_review_followup(ctx)
+
+    def _enqueue_review_followup(self, ctx: AgentCallbackContext) -> bool:
+        agent = getattr(ctx, "agent", None)
+        controller = getattr(agent, "_loop_controller", None)
+        if controller is None:
+            logger.warning("[TTSERail] review follow-up dropped: no TaskLoopController available")
+            return False
+        language = self._followup_language(ctx)
+        controller.enqueue_follow_up(ttse_review_followup_prompt(language))
+        logger.info("[TTSERail] enqueued TTSE review follow-up")
+        return True
+
+    @staticmethod
+    def _followup_language(ctx: AgentCallbackContext) -> str:
+        builder = getattr(getattr(ctx, "inputs", None), "system_prompt_builder", None)
+        if builder is None:
+            builder = getattr(getattr(ctx, "agent", None), "system_prompt_builder", None)
+        language = str(getattr(builder, "language", "") or "")
+        return "en" if language.lower().startswith("en") else "cn"
 
     async def _attach_disk_catalog(self, ctx: AgentCallbackContext) -> None:
         """Trail the category listing as a HISTORY prompt-attachment (not SYSTEM)."""
@@ -1038,15 +1244,27 @@ class TTSERail(EvolutionRail):
         return self._last_user_text(getattr(inputs, "messages", None))
 
     @staticmethod
-    def _last_user_text(messages) -> str:
+    def _is_review_followup_text(text: str) -> bool:
+        """True when ``text`` is the runtime-inserted TTSE self-check, not a user task."""
+        return TTSE_REVIEW_FOLLOWUP_TAG in str(text or "")
+
+    @classmethod
+    def _real_user_task_query(cls, messages) -> str:
+        """Latest user text that is not the internal review follow-up."""
+        return cls._last_user_text(messages)
+
+    @classmethod
+    def _last_user_text(cls, messages) -> str:
         if not messages:
             return ""
         for msg in reversed(messages):
             role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
-            if role == "user":
-                content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")
-                if content:
-                    return str(content)
+            if role != "user":
+                continue
+            content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")
+            text = str(content or "")
+            if text and not cls._is_review_followup_text(text):
+                return text
         return ""
 
     # ------------------------------------------------------------------

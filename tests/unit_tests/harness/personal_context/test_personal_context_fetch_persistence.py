@@ -292,6 +292,7 @@ async def test_retained_run_history_round_trips_optional_actual_profile(tmp_path
             "images_total": 6, "images_failed": 6, "images_succeeded": 0, "images_skipped": 0,
             "usage": {"input_tokens": 0, "output_tokens": 0, "unknown_calls": 0},
         },
+        collection_coverage={"pending_items": 0, "incomplete_lanes": []},
     )
     history_path.write_text(
         json.dumps({"schema_version": 1, "runs": [degraded, legacy]}, ensure_ascii=False),
@@ -304,6 +305,7 @@ async def test_retained_run_history_round_trips_optional_actual_profile(tmp_path
     # Both the legacy shape (no actual_profile) and the degraded-fallback
     # shape stay readable; the field is optional on purpose.
     assert records[0]["actual_profile"] == "balanced"
+    assert records[0]["collection_coverage"] == {"pending_items": 0, "incomplete_lanes": []}
     assert "actual_profile" not in records[1]
     assert records[1]["failed_items"] == 0
     assert records[1]["quarantined_items"] == 0
@@ -317,6 +319,10 @@ async def test_retained_run_history_round_trips_optional_actual_profile(tmp_path
     assert "capacity_maintenance" not in latest and "vision_processing" not in latest
     assert history_path.read_bytes() == before
     core.shutdown()
+
+    core._write_run_history("notes", records)
+    assert core._read_run_history("notes") == records
+    assert json.loads(history_path.read_text(encoding="utf-8"))["schema_version"] == 5
 
     history_path.write_text(
         json.dumps(

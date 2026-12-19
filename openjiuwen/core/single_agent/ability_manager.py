@@ -318,6 +318,14 @@ class AbilityManager:
         # directly unless a card explicitly says otherwise.
         self._progressive_tool_enabled = False
         self._direct_tool_names = {"tool_search"}
+        # Per-manager resolved exposure for stateless (process-shared) tool cards.
+        # A stateless card is a singleton shared across agents that may run under
+        # different progressive policies, so its exposure cannot be frozen on the
+        # card itself (the first registrant would permanently decide for every
+        # later agent). Each manager tracks its own resolution and restores it on
+        # ``list()`` so consumers reading ``card.exposure`` see this manager's
+        # value rather than whichever agent last mutated the shared card.
+        self._stateless_tool_exposures: Dict[str, ToolExposure] = {}
         # Owner agent id used to qualify stateful tool ids on registration so
         # each agent owns an exclusive resource-manager entry.
         self._owner_id: Optional[str] = owner_id
@@ -407,10 +415,13 @@ class AbilityManager:
     ) -> None:
         """Set the default exposure policy used by subsequent registrations.
 
-        Explicit ``ToolCard(exposure=...)`` values always win.  Existing cards
-        are intentionally not rewritten: exposure is a registration-time
-        decision, so a hot-reconfigure only affects cards registered after the
-        new policy is applied.
+        Explicit ``ToolCard(exposure=...)`` values always win.  Owned
+        (non-stateless) cards keep their registration-time resolution: exposure
+        is a registration-time decision, so a hot-reconfigure only affects cards
+        registered after the new policy is applied. Stateless (process-shared)
+        cards are singletons registered across agents that may run under
+        different progressive policies, so they are re-resolved under the new
+        policy to avoid leaving them pinned to a previous agent's decision.
         """
         self._progressive_tool_enabled = bool(progressive_tool_enabled)
         if direct_tool_names is not None:
@@ -419,30 +430,64 @@ class AbilityManager:
                 for name in direct_tool_names
                 if str(name).strip()
             }
+        # Re-resolve stateless (process-shared) cards under the new policy so a
+        # hot-reconfigure does not leave them pinned to the old decision. Owned
+        # cards keep their registration-time resolution as before.
+        for name, card in list(self._tools.items()):
+            if getattr(card, "stateless", False):
+                self._stateless_tool_exposures[name] = self._resolve_exposure(card)
+                card.exposure = self._stateless_tool_exposures[name]
 
-    def _apply_tool_exposure_policy(self, card: ToolCard) -> ToolExposure:
-        """Resolve and assign the card's exposure at registration time."""
+    def _resolve_exposure(self, card: ToolCard) -> ToolExposure:
+        """Resolve a card's exposure under this manager's current policy.
+
+        Explicitly declared exposure (``ToolCard(exposure=...)``) always wins
+        and is returned as-is; otherwise the name is checked against the direct
+        allowlist, then the progressive toggle decides deferred vs direct.
+        """
         name = str(getattr(card, "name", "") or "")
-        current = getattr(card, "exposure", ToolExposure.DIRECT)
         declared_marker = card.get_exposure_declared()
         if declared_marker is None:
             declared_marker = "exposure" in getattr(card, "model_fields_set", set())
             card.set_exposure_declared(declared_marker)
-        # Identify an explicitly supplied value before this registration policy
-        # mutates the card. The resolved value is stored on ToolCard itself so
-        # every later consumer reads the same registration-time decision.
         if declared_marker:
-            return current
-
+            return getattr(card, "exposure", ToolExposure.DIRECT)
         if name in self._direct_tool_names:
-            resolved = ToolExposure.DIRECT
-        else:
-            resolved = (
-                ToolExposure.DEFERRED
-                if self._progressive_tool_enabled
-                else ToolExposure.DIRECT
-            )
+            return ToolExposure.DIRECT
+        return (
+            ToolExposure.DEFERRED
+            if self._progressive_tool_enabled
+            else ToolExposure.DIRECT
+        )
 
+    def _restore_stateless_exposure(self, name: str, card: ToolCard) -> ToolCard:
+        """Restore this manager's resolved exposure onto a stateless shared card.
+
+        A stateless (process-shared) card is a singleton mutated by every agent
+        that registers it. Consumers reading ``card.exposure`` through this
+        manager (``get``/``list``) must see this manager's own resolution, not
+        whichever agent last wrote the shared field. This is the single restore
+        point called by every read path that returns tool cards.
+        """
+        exposure = self._stateless_tool_exposures.get(name)
+        if exposure is not None:
+            card.exposure = exposure
+        return card
+
+    def _apply_tool_exposure_policy(self, card: ToolCard) -> ToolExposure:
+        """Resolve and assign the card's exposure at registration time."""
+        name = str(getattr(card, "name", "") or "")
+        resolved = self._resolve_exposure(card)
+        if getattr(card, "stateless", False):
+            # Stateless (process-shared) cards are singletons registered across
+            # agents that may run under different progressive policies. Track the
+            # resolution per-manager and write it onto the shared card so
+            # consumers reading ``card.exposure`` see this manager's value. Do
+            # NOT freeze the declared marker: the next manager must be free to
+            # resolve under its own policy instead of inheriting this one's.
+            self._stateless_tool_exposures[name] = resolved
+            card.exposure = resolved
+            return resolved
         card.exposure = resolved
         # Treat the resolved value as fixed for this card. This keeps a shared
         # stateless card stable if another agent registers the same instance.
@@ -479,6 +524,21 @@ class AbilityManager:
             if str(tool_name).strip()
         )
         self._mcp_tool_allowlists[server_id] = normalized_names
+
+    def get_mcp_tool_allowlist(self, server_id: str) -> Optional[frozenset]:
+        """Return the allowlist currently in force for one MCP server.
+
+        ``None`` means unrestricted — no policy registered, or one explicitly
+        cleared with ``set_mcp_tool_allowlist(..., None)``. The returned
+        frozenset may be empty, meaning no tools from the server are
+        permitted. Consumers that must preserve a policy across a
+        remove/re-add cycle read it here instead of a config field, so an
+        explicit clear is never mistaken for a stale declaration.
+        """
+        server_id = str(server_id or "").strip()
+        if not server_id:
+            return None
+        return self._mcp_tool_allowlists.get(server_id)
 
     @staticmethod
     def _render_tool_result(tool: Tool, tool_call: ToolCall, result: Any) -> str:
@@ -1108,6 +1168,16 @@ class AbilityManager:
             elif isinstance(_ability, McpServerConfig):
                 existing = self._mcp_servers.get(_ability.server_name)
                 if existing is not None:
+                    # Apply the re-declared allowlist to the MOUNTED server.
+                    # ``server_id`` defaults to a fresh uuid, so a re-declared
+                    # server usually carries a new id: keying the policy by the
+                    # incoming id would write it where no mount reads it —
+                    # silently dropping the user's declaration (fail-open) and
+                    # leaving an orphaned entry. Keying by the mounted id
+                    # honors the tightening on every duplicate path (plugin
+                    # binding, re-configure, explicit re-add).
+                    if _ability.allowed_tools is not None:
+                        self.set_mcp_tool_allowlist(existing, _ability.allowed_tools)
                     logger.warning(
                         f"Duplicate MCP server ability detected: "
                         f"name='{_ability.server_name}', "
@@ -1120,6 +1190,12 @@ class AbilityManager:
                         added=False,
                         reason="duplicate_mcp_server",
                     )
+                # First mount: apply the allowlist before mutating state so an
+                # invalid server_id raises with no half-registered state (a
+                # retry would otherwise hit the duplicate branch above and
+                # skip the allowlist for good).
+                if _ability.allowed_tools is not None:
+                    self.set_mcp_tool_allowlist(_ability, _ability.allowed_tools)
                 self._mcp_servers[_ability.server_name] = _ability
                 self._mark_registry_changed()
                 return AddAbilityResult(
@@ -1283,6 +1359,7 @@ class AbilityManager:
             if name in self._tools:
                 removed = self._tools.pop(name, None)
                 self._tool_timeout_cards.pop(name, None)
+                self._stateless_tool_exposures.pop(name, None)
             if name in self._workflows:
                 removed = self._workflows.pop(name, None)
             if name in self._agents:
@@ -1301,6 +1378,7 @@ class AbilityManager:
                     for tool_name in tools_to_remove:
                         self._tools.pop(tool_name, None)
                         self._tool_timeout_cards.pop(tool_name, None)
+                        self._stateless_tool_exposures.pop(tool_name, None)
                     self._mcp_tool_allowlists.pop(server_id, None)
                 removed = mcp_server
             if removed is not None:
@@ -1313,6 +1391,7 @@ class AbilityManager:
                 if item in self._tools:
                     removed = self._tools.pop(item, None)
                     self._tool_timeout_cards.pop(item, None)
+                    self._stateless_tool_exposures.pop(item, None)
                 if item in self._workflows:
                     removed = self._workflows.pop(item, None)
                 if item in self._agents:
@@ -1331,6 +1410,7 @@ class AbilityManager:
                         for tool_name in tools_to_remove:
                             self._tools.pop(tool_name, None)
                             self._tool_timeout_cards.pop(tool_name, None)
+                            self._stateless_tool_exposures.pop(tool_name, None)
                         self._mcp_tool_allowlists.pop(server_id, None)
                     removed = mcp_server
                 result.append(removed)
@@ -1365,7 +1445,7 @@ class AbilityManager:
             Ability Card, or None if not found
         """
         if name in self._tools:
-            return self._tools[name]
+            return self._restore_stateless_exposure(name, self._tools[name])
         if name in self._workflows:
             return self._workflows[name]
         if name in self._agents:
@@ -1381,6 +1461,14 @@ class AbilityManager:
             List of all ability Cards
         """
         abilities: List[Ability] = []
+        # Restore this manager's per-agent resolution onto stateless (process-
+        # shared) cards so consumers reading ``card.exposure`` see the value
+        # resolved under *this* agent's progressive policy rather than whichever
+        # manager last mutated the shared singleton.
+        for name in self._stateless_tool_exposures:
+            card = self._tools.get(name)
+            if card is not None:
+                self._restore_stateless_exposure(name, card)
         abilities.extend(self._tools.values())
         abilities.extend(self._workflows.values())
         abilities.extend(self._agents.values())
@@ -2151,6 +2239,7 @@ class AbilityManager:
             callback_context: Optional[AgentCallbackContext] = None,
     ) -> Tuple[Any, ToolMessage]:
         tool_name = tool_call.name
+        from openjiuwen.core.foundation.tool.execution_context import tool_execution_context
 
         mcp_tool_scope = self._resolve_mcp_tool_scope(tool_name)
         if mcp_tool_scope is not None:
@@ -2201,10 +2290,13 @@ class AbilityManager:
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, session, callback_context
                 )
-                with anyio.fail_after(
-                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                async with tool_execution_context(
+                    tool_name=tool_name, inputs=tool_args, session=session, tool_call_id=tool_call.id,
                 ):
-                    result = await tool.invoke(tool_args, **invoke_kwargs)
+                    with anyio.fail_after(
+                        self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                    ):
+                        result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
                 error_msg = self._timeout_error_message(tool_name, call_timeout)
                 logger.warning(error_msg)
@@ -2358,10 +2450,13 @@ class AbilityManager:
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, session, callback_context
                 )
-                with anyio.fail_after(
-                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                async with tool_execution_context(
+                    tool_name=tool_name, inputs=tool_args, session=session, tool_call_id=tool_call.id,
                 ):
-                    result = await tool.invoke(tool_args, **invoke_kwargs)
+                    with anyio.fail_after(
+                        self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                    ):
+                        result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
                 error_msg = self._timeout_error_message(tool_name, call_timeout)
                 logger.warning(error_msg)

@@ -288,6 +288,8 @@ def create_team_tools(
     t = make_translator(lang, ws_cache=cache)
     loader = make_template_loader(cache, message_delivery_modes=agent_team.enable_message_delivery_modes)
     task_mgr = agent_team.task_manager
+    sys_operation = getattr(getattr(parent_agent, "deep_config", None), "sys_operation", None)
+    plan_work_config = getattr(sys_operation, "work_config", None)
     msg_mgr = agent_team.message_manager
     # Variant selection is a construction-time table lookup: every tool below
     # still has a flat schema and a branch-free ``invoke``.
@@ -354,7 +356,7 @@ def create_team_tools(
             review_enabled=agent_team.task_verification_enabled(),
         ),
         "claim_task": ClaimTaskTool(task_mgr, t),
-        "submit_plan": SubmitPlanTool(task_mgr, t),
+        "submit_plan": SubmitPlanTool(task_mgr, t, work_config=plan_work_config),
         "verify_task": VerifyTaskTool(task_mgr, t, desc_key=_VERIFY_TASK_DESC_KEY[dispatch_mode]),
         "member_complete_task": MemberCompleteTaskTool(task_mgr, t, desc_key=_MEMBER_COMPLETE_DESC_KEY[dispatch_mode]),
         # Messaging

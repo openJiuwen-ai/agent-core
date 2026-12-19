@@ -727,6 +727,14 @@ class TeamAgent(BaseAgent):
         team_logger.debug("[{}] cancel_agent requested", self._member_name() or "?")
         await self._cancel_agent()
 
+    async def pause_agent(self) -> None:
+        team_logger.debug("[{}] pause_agent requested", self._member_name() or "?")
+        await self.stream_controller.pause_agent()
+
+    async def resume_agent(self, *, query: str | None = None) -> None:
+        team_logger.debug("[{}] resume_agent requested", self._member_name() or "?")
+        await self.stream_controller.resume_agent(query=query)
+
     async def destroy_team(self, force: bool = True) -> bool:
         # Snapshot session_id BEFORE coordination teardown. ``stop_coordination``
         # triggers ``SessionManager.release_session`` which resets the

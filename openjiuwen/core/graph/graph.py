@@ -356,9 +356,8 @@ class CompiledGraph(ExecutableGraph):
                 #   取消后不续跑的会话快照存留(checkpointer 无 TTL/GC,依赖
                 #   release/reset 或续跑清理;TTL/GC 已入下游 backlog:
                 #   时间戳 sidecar 键 + 消费侧 scan-claim 顺带清扫)。
-                # - 图侧无快照(全新执行的中途取消,Pregel run_step 仅
-                #   except Exception,CancelledError 属 BaseException 绕过
-                #   _save_state_on_error):不触发 io 侧落盘,保留可重跑语义。
+                # - 图侧无快照(调用方在首次执行中取消整张图):不触发 io 侧
+                #   落盘,保留可重跑语义。节点自身取消时 Pregel 会尝试保存续跑快照。
                 #   此前无条件走保存分支会写 io 侧快照形成孤儿状态,同一
                 #   session 既不能 InteractiveInput resume(图侧校验拒绝)
                 #   也不能普通输入重跑(workflow state exists 拒绝),只能

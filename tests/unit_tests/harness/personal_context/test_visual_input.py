@@ -3,7 +3,6 @@
 import asyncio
 import json
 from pathlib import Path
-
 import httpx
 import pytest
 from PIL import Image
@@ -173,10 +172,6 @@ def test_unknown_native_capability_reuses_probe_only_for_image_input(tmp_path, m
     assert batch.skipped_offsets == (() if supported is True else (0,))
 
 
-
-
-
-
 @pytest.mark.parametrize("failure", [RuntimeError, TimeoutError])
 def test_failures_preserve_text_but_do_not_succeed_image_only(tmp_path, monkeypatch, failure):
     async def fail(*_a, **_k):
@@ -270,10 +265,6 @@ def test_plain_text_batch_does_not_touch_models_or_assets(tmp_path, monkeypatch)
     assert not (tmp_path / "state").exists()
 
 
-
-
-
-
 def test_model_clients_are_request_owned_without_forcing_a_protocol():
     model = visual._model(_config(native=False, auxiliary=True), auxiliary=True)
     assert not model.model_client_config.use_shared_llm_http_client
@@ -281,18 +272,8 @@ def test_model_clients_are_request_owned_without_forcing_a_protocol():
     assert model.model_client_config.timeout == visual._REQUEST_SECONDS
 
 
-
-
 @pytest.mark.parametrize("configured,expected", [(12.0, 12.0), (60.0, 60.0), (120.0, 60.0)])
 def test_native_visual_client_preserves_shorter_timeout_and_caps_long_requests(configured, expected):
     config = _config()
     config = config.model_copy(update={"model_client": config.model_client.model_copy(update={"timeout": configured})})
     assert visual._model(config).model_client_config.timeout == expected
-
-
-
-
-
-
-
-

@@ -109,6 +109,7 @@ model = Model(
 > - `ModelClientConfig` validation only requires `api_key` for providers other than `OpenAIAccount`. However, `api_base` is required for every built-in provider, including `OpenAIAccount` — it is never auto-filled, and omitting it raises an error as soon as `ModelClientConfig` is constructed.
 > - The address used above matches the built-in default used by `OpenAIAccountAuthManager` / `OpenAIAccountModelCatalog`. The `OPENJIUWEN_OPENAI_ACCOUNT_BASE_URL` environment variable only affects the default `base_url` for those two classes when it isn't passed explicitly — it does not substitute for the required `ModelClientConfig.api_base` field.
 > - Use `OpenAIAccountModelCatalog.list_model_ids()` to fetch the models currently available to the account; if the live endpoint is unreachable, it falls back to the local cache and then to the built-in model list.
+> - When an agent (`ReActAgent`, and `DeepAgent` through it) runs on this provider, each model call of its agent loop carries the session's cache identity as the `session_id` header (the session id; in an agent team, each member's own id), so the backend can reuse its prompt cache from one turn to the next. An id that can't be sent as it is (non-ASCII or control characters, or more than 256 characters) is sent as a hash of it. With an API key in Responses mode (`api_mode="responses"`), the header goes only to OpenAI's own API hosts such as `api.openai.com`.
 
 ### Configure Custom Headers
 
@@ -266,6 +267,7 @@ Asynchronously calls the large model, obtaining complete response result at once
 - `tool_calls`: Tool call list (if any).
 - `usage_metadata`: Usage statistics.
 - `finish_reason`: Completion reason, `stop` indicates normal end, `tool_calls` indicates tool call needed.
+- `metadata`: Extra data about the reply. In Responses mode (`api_mode="responses"`), `metadata["responses_items"]` holds the model's output items (see `ResponsesModelClient` in the LLM API docs).
 
 **Example**:
 
@@ -349,7 +351,7 @@ Asynchronously streams calls to the large model, returning response content bloc
 
 **Parameters**:
 
-Parameters are the same as the `invoke` method, including the optional `custom_headers`.
+Parameters are the same as the `invoke` method, including the optional `custom_headers`, plus `stream_events` (bool, default `False`, OpenAI Responses API mode only): with `True`, the chunks also carry typed updates, and chunks that hold only updates come too. See [ModelStreamEvent](../API%20Docs/openjiuwen.core/foundation/llm/llm.md#class-openjiuwencorefoundationllmschemastream_eventmodelstreamevent).
 
 **Returns**:
 
@@ -359,6 +361,8 @@ Parameters are the same as the `invoke` method, including the optional `custom_h
 - `tool_calls`: Tool call increment (if any).
 - `usage_metadata`: Usage statistics (usually only included in the last chunk).
 - `finish_reason`: Completion reason.
+- `metadata`: In Responses mode, the closing event's chunk carries `metadata["responses_items"]`.
+- `stream_events`: With `stream_events=True`, the typed updates (`ModelStreamEvent`) the chunk carries; empty otherwise.
 
 **Example**:
 

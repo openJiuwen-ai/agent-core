@@ -13,6 +13,12 @@
 | 硬件 | Atlas **910B4**（NPU） |
 | CANN | **8.3 RC1** |
 | Python | **3.11.10** |
+
+> 本文档描述 **verl 0.7.0 + 元戎 + 昇腾** 的部署路径。`openjiuwen.agent_rl`
+> 同时支持 **verl 0.9.1 + vLLM 0.24 + CUDA**：该路径不安装元戎 patch，rollout
+> 的 sleep/wake 由 verl 的 `checkpoint_manager` 负责，入口见
+> `examples/rl_nl2sql/train.py`（按该示例 README 修改本机路径）。
+> 两条路径的差异由 `openjiuwen/agent_evolving/agent_rl/verl_compat.py` 收敛。
 ### 从源码安装vLLM、vllm-ascend和VERL
 
 vLLM、vllm-ascend和VERL都需从源码进行安装，建议将三个源码放在同一个目录下，如rl_pkgs。
