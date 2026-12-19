@@ -257,6 +257,8 @@ We welcome all forms of contributions, including but not limited to:
 - Submitting code
 - Sharing usage experiences
 
+Issue templates and requirements: [Issue submission guide](docs/en/Contributing%20Guide.md).
+
 ### How to Contribute
 
 1. **Fork the repository** to your own account on AtomGit.
