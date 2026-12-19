@@ -67,6 +67,7 @@ generated: true
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
 | [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
 | [tooling](#module-tooling) |
+| [workflow](#module-workflow) |
 
 <a id="module-agent-evolving"></a>
 
@@ -560,3 +561,11 @@ generated: true
 | [B_20261212_1414_preserve-empty-tool-inputs](tooling/B_20261212_1414_preserve-empty-tool-inputs.md) | B | 工具参数过滤None时丢失显式空容器 | yangchunwanwusheng | 无独立 D：依照现有参数校验契约修复显式空容器丢失，保留过滤None后的折叠语义。 |
 | [B_20261216_1914_rest-pydantic-parameters](tooling/B_20261216_1914_rest-pydantic-parameters.md) | B | RestfulApiCard忽略Pydantic模型中的参数位置 | yangchunwanwusheng | 无独立 D：恢复RestfulApiCard已有的模型类输入支持，保留原有路径校验和请求参数校验。 |
 | [B_20261218_1048_rest-parameter-aliases](tooling/B_20261218_1048_rest-parameter-aliases.md) | B | RestfulApi按输入参数名查找序列化结果时丢失或交换字段值 | yangchunwanwusheng | 无独立 D：保持现有REST输入参数约定和模型校验，按输入Schema中的字段名分派已序列化的值。 |
+
+<a id="module-workflow"></a>
+
+## workflow
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1133_pregel-node-cancellation](workflow/B_20261218_1133_pregel-node-cancellation.md) | B | Pregel节点取消后并行任务继续运行且无法恢复 | yangchunwanwusheng | 无独立 D：沿用图执行器的失败收尾与检查点恢复机制，区分节点取消和调用方取消整张图。 |
