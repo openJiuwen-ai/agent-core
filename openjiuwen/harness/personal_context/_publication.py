@@ -37,7 +37,7 @@ def recover_publication(home: Path, *, retry_pending: bool = True) -> None:
                 if not (
                     item["path"].startswith("workspace/context/")
                     or item["path"].startswith("workspace/source-meta/")
-                    or item["path"] == "state/context_levels.json"
+                    or item["path"] in {"state/context_levels.json", "state/context_usage.json"}
                     or item["path"].startswith("state/cursors/")
                 ):
                     raise ValueError("publication recovery path is outside its owned files")
@@ -67,6 +67,7 @@ def commit_publication(
     publish: Callable[[], None], cursor: tuple[str, bytes] | None = None,
     source_metadata: Mapping[str, tuple[bytes, bytes]] | None = None,
     retry_cursor: tuple[str, bytes] | None = None,
+    track_usage: bool = False,
 ) -> None:
     """Commit content, its sandbox levels and optional cursor, or restore all."""
     from .context_pipeline import _assert_path_chain_no_symlinks, _atomic_write
@@ -78,6 +79,8 @@ def commit_publication(
     journal.mkdir(parents=True)
     targets = {"workspace/context/" + path for path in changed_paths}
     targets.add("state/context_levels.json")
+    if track_usage:
+        targets.add("state/context_usage.json")
     if cursor is not None:
         targets.add(cursor[0])
     files = []

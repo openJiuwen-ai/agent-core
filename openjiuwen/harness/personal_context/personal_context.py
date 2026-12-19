@@ -49,15 +49,17 @@ from openjiuwen.harness.personal_context.context_graph import (
 )
 from openjiuwen.harness.personal_context.context_pipeline import ContextPipelineService
 from openjiuwen.harness.personal_context.fetch.base import ContextFetchService
+from openjiuwen.harness.personal_context.fetch.bilibili_reader import BilibiliReaderFetchService
 from openjiuwen.harness.personal_context.fetch.browser_bookmarks import BrowserBookmarksFetchService
 from openjiuwen.harness.personal_context.fetch.cursor_selection import (
     _failure_resource_prefix,
-    pending_candidate_resources,
-    record_pending_candidates,
     compact_cursor,
+    forget_candidate_resources,
+    pending_candidate_resources,
     quarantined_candidate_diagnostics,
     record_completed_candidates,
     record_failed_candidates,
+    record_pending_candidates,
 )
 from openjiuwen.harness.personal_context.fetch.feishu import (
     FeishuFetchService,
@@ -74,7 +76,6 @@ from openjiuwen.harness.personal_context.fetch.github import GitHubFetchService
 from openjiuwen.harness.personal_context.fetch.local_files import LocalFilesFetchService
 from openjiuwen.harness.personal_context.fetch.rss_feed import RssFeedFetchService
 from openjiuwen.harness.personal_context.fetch.toutiao_reader import ToutiaoReaderFetchService
-from openjiuwen.harness.personal_context.fetch.bilibili_reader import BilibiliReaderFetchService
 from openjiuwen.harness.personal_context.fetch.zhihu_reader import ZhihuReaderFetchService
 from openjiuwen.harness.personal_context.models import FetchBatch, PersonalContextStatus
 from openjiuwen.harness.personal_context.path_safety import service_storage_segment, validate_service_id
@@ -1309,6 +1310,17 @@ class PersonalContext:
             if pipeline is not None:
                 pipeline.replace_configuration(updated)
 
+    async def cleanup_deleted_local_service(self, service: PersonalContextFetchServiceConfig) -> None:
+        """Remove generated pages for a local source after its service has stopped."""
+        from .context_source_cleanup import cleanup_deleted_local_service
+
+        config = self._config
+        if service.provider != "local_files" or config is None:
+            raise _state_error("only a configured runtime can clean up a deleted local source")
+        if any(item.service_id == service.service_id for item in config.fetch_services):
+            raise _state_error("the local source must be removed before cleaning its pages")
+        await cleanup_deleted_local_service(self._home, service, config.fetch_services)
+
     async def _update_fetch_service_config(
         self,
         service: PersonalContextFetchServiceConfig,
@@ -2407,7 +2419,10 @@ class PersonalContext:
         config = self._service_config(service_id)
         # Model selection is immutable for this run, including partial retention.
         visual_config = self._config
+        from .context_source_cleanup import local_root_identity, reconcile_missing_local_pages
         from .context_usage import context_update_lock
+
+        scanned_local_root = None
 
         try:
             journal = self._home / "state" / "context-publication"
@@ -2568,7 +2583,21 @@ class PersonalContext:
             ensure_run_active()
             await provider.commit_run(run_id=run_id)
             ensure_run_active()
-            self._write_cursor(service_id, committed_cursor)
+            cleaned_locators = set()
+            if scanned_local_root is not None and (stop_event is None or not stop_event.is_set()):
+                def cleanup_cursor(locators: set[str]) -> tuple[str, bytes]:
+                    nonlocal committed_cursor
+                    committed_cursor = forget_candidate_resources(committed_cursor, "file", locators)
+                    committed_cursor, payload = self._serialize_cursor(service_id, committed_cursor)
+                    return f"state/cursors/{service_storage_segment(service_id)}.json", payload
+
+                cleaned_locators, removed = await reconcile_missing_local_pages(
+                    self._home, config, scanned_local_root, cleanup_cursor,
+                )
+                if removed:
+                    self._fetch_run_results[service_id]["no_new_content"] = False
+            if not cleaned_locators:
+                self._write_cursor(service_id, committed_cursor)
             commit_completed = True
             if config.provider == "bilibili":
                 state = committed_cursor.get("_bilibili", {})
@@ -2636,6 +2665,8 @@ class PersonalContext:
                 from openjiuwen.harness.personal_context.visual_input import vision_enabled
 
                 provider.set_vision_enabled(visual_config is not None and vision_enabled(visual_config))
+            if isinstance(provider, LocalFilesFetchService):
+                scanned_local_root = await asyncio.to_thread(local_root_identity, config)
             prepared = await provider.prepare_run(
                 run_id=run_id,
                 run_started_at=run_started_at,
