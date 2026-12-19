@@ -37,6 +37,7 @@ generated: true
 | [extension-management](#module-extension-management) |
 | [extensions.tracer_otel](#module-extensions-tracer_otel) |
 | [extensions/observability](#module-extensions-observability) |
+| [extensions/semantic_cache](#module-extensions-semantic_cache) |
 | [extensions/tracer_otel](#module-extensions-tracer_otel) |
 | [harness](#module-harness) |
 | [harness/moa](#module-harness-moa) |
@@ -418,6 +419,14 @@ generated: true
 | [F_20261123_1139_trajectory-sequence-store](F_20261123_1139_trajectory-sequence-store.md) | F | 演进轨迹消息序列共享 | zhangzhongteng | 无独立 D：依据用户在本次任务中提供并要求执行的方案，无独立 D 文件。 |
 | [F_20261123_1804_observability-export-gate](F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
 | [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+
+<a id="module-extensions-semantic_cache"></a>
+
+## extensions/semantic_cache
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261118_0930_semantic_response_cache](F_20261118_0930_semantic_response_cache.md) | F | Optional RedisVL read-only response cache implementation | Liuchenbing-2026 | [D-20261120-2155-semantic-response-cache](../designs/proposals/D-20261120-2155-semantic-response-cache/design.md) |
 
 <a id="module-extensions-tracer_otel"></a>
 
