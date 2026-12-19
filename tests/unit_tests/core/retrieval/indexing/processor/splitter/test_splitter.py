@@ -211,6 +211,21 @@ class TestSentenceSplitter:
             assert chunks[0][1] == 0
             assert chunks[1][1] > chunks[0][1]
 
+    @staticmethod
+    @pytest.mark.parametrize(
+        "last, expected",
+        [("We saw the moon.", "We saw the moon."), ("We left.", "Go now. We left.")],
+    )
+    def test_overlap_fits_remaining_budget(last, expected):
+        splitter = SentenceSplitter(_mock_encode, 4, 2, lan="en")
+        assert splitter.split_text("They left. Go now. " + last) == ["They left. Go now. ", expected]
+
+    @staticmethod
+    def test_overlap_keeps_only_the_suffix_that_fits():
+        splitter = SentenceSplitter(_mock_encode, 6, 4, lan="en")
+        text = "They left. Wait here. Go now. We saw the moon."
+        assert splitter.split_text(text) == ["They left. Wait here. Go now. ", "Go now. We saw the moon."]
+
     @classmethod
     def test_call_chunk_overlap_respects_token_lengths(cls, mock_tokenizer):
         """_flush overlap keeps trailing sentences while token sum ≤ chunk_overlap (not char-based)."""
