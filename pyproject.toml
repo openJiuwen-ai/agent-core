@@ -88,6 +88,8 @@ dependencies = [
     # under fastmcp 2.x it was provided transitively, but fastmcp 3.x (fastmcp-slim)
     # no longer pulls it, so declare it explicitly to keep imports working.
     "opentelemetry-sdk>=1.45.1",
+    # The trajectory codec imports the OTLP encoder when Harness is loaded.
+    "opentelemetry-exporter-otlp-proto-common>=1.45.1",
     # OTel HTTP auto-instrumentation for W3C traceparent propagation. Base
     # dependencies (not an extra) so deployments get the feature by simply
     # installing openjiuwen; the switch itself stays off by default (gated by
