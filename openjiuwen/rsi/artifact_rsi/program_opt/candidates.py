@@ -108,7 +108,11 @@ class CandidateStore:
 
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         path = self.path_for(search_id, digest)
-        if not path.exists():
+        token = f"sha256:{digest}"
+        # The manifest is the completion mark, and get() refuses to serve one
+        # that is missing or truncated (both are crash leftovers). Rebuild on
+        # either, so one partial write cannot poison this hash for the run.
+        if self.get(search_id, token) is None:
             path.mkdir(parents=True, exist_ok=True)
             # Upstream's writer, which re-validates every relative path: this is
             # the last point before a model-authored string becomes a filesystem
@@ -116,14 +120,23 @@ class CandidateStore:
             materialize(files_of(code), str(path))
             # Beside the files, because the directory alone cannot say which of
             # them the evaluator imports, and a resumed run must rebuild the
-            # exact string the hash was taken over.
-            (path / _MANIFEST).write_text(code, encoding="utf-8")
-        return f"sha256:{digest}"
+            # exact string the hash was taken over. Renamed into place so the
+            # completion mark only ever exists whole (see write_tree_snapshot).
+            temporary = path / (_MANIFEST + ".tmp")
+            temporary.write_text(code, encoding="utf-8")
+            os.replace(temporary, path / _MANIFEST)
+        return token
 
     def get(self, search_id: str, code_hash: str) -> Optional[str]:
         path = self.path_for(search_id, code_hash) / _MANIFEST
         if path.exists():
-            return path.read_text(encoding="utf-8")
+            code = path.read_text(encoding="utf-8")
+            # The mark must also match its hash: a manifest truncated by a crash
+            # before it was renamed into place would otherwise restore as a
+            # different genome. An unreadable candidate is put()'s job to
+            # rebuild, not a corrupt one to serve.
+            if code_hash.removeprefix("sha256:") == hashlib.sha256(code.encode("utf-8")).hexdigest():
+                return code
         # A run written before candidates became directories.
         legacy = self.path_for(search_id, code_hash).with_suffix(".py")
         return legacy.read_text(encoding="utf-8") if legacy.exists() else None
