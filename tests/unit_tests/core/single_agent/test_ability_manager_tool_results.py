@@ -9,6 +9,7 @@ raised is reported as a note without its content, and a call in flight as None.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -114,6 +115,59 @@ def _ctx(callbacks):
 
 def _no_raw(seen):
     assert all(content is None or RAW not in content for _, content in seen), "unprocessed content was reported"
+
+
+@pytest.mark.asyncio
+async def test_prepared_arguments_are_shared_by_admission_rails_and_tool(monkeypatch):
+    seen = []
+    prepared_arguments = '{"text": "hello"}'
+
+    class Echo(Step):
+        async def invoke(self, inputs, **kwargs):
+            seen.append(("tool", inputs))
+            return RAW
+
+    class CheckingCallbacks(Callbacks):
+        async def execute(self, event, ctx):
+            if event == AgentCallbackEvent.BEFORE_TOOL_CALL:
+                seen.append(("rail", json.loads(ctx.inputs.tool_args)))
+            await super().execute(event, ctx)
+
+    manager = _manager(monkeypatch, Echo("echo"))
+    parse = manager._parse_tool_arguments_with_repair
+
+    def prepare(arguments):
+        if arguments == "{}":
+            return json.loads(prepared_arguments), prepared_arguments
+        return parse(arguments)
+
+    async def check(ctx, tool_call):
+        seen.append(("admission", json.loads(tool_call.arguments)))
+
+    monkeypatch.setattr(manager, "_parse_tool_arguments_with_repair", prepare)
+    monkeypatch.setattr(manager, "_check_tool_call", check)
+    result, = await manager.execute(_ctx(CheckingCallbacks()), _call("echo-call", "echo"), None)
+
+    assert result[1].content == RAW
+    assert seen == [(stage, {"text": "hello"}) for stage in ("admission", "rail", "tool")]
+
+
+@pytest.mark.asyncio
+async def test_invalid_arguments_still_reach_the_tool_exception_rail(monkeypatch):
+    callbacks = Callbacks()
+    started = asyncio.Event()
+    manager = _manager(monkeypatch, Step("echo", started=started))
+    call = ToolCall(id="echo-call", type="function", name="echo", arguments="invalid JSON")
+
+    (_, message), = await manager.execute(_ctx(callbacks), call, None)
+
+    assert message.content.startswith("Invalid tool arguments JSON:")
+    assert [event for event, _ in callbacks.events] == [
+        AgentCallbackEvent.BEFORE_TOOL_CALL,
+        AgentCallbackEvent.ON_TOOL_EXCEPTION,
+        AgentCallbackEvent.AFTER_TOOL_CALL,
+    ]
+    assert not started.is_set()
 
 
 @pytest.mark.asyncio
