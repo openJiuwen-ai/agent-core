@@ -5,12 +5,20 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import Termination
+from openjiuwen.core.foundation.llm import AssistantMessage
+from openjiuwen.core.single_agent.agents.react_agent import (
+    _truncate_soft_stop_tail,
+)
 from openjiuwen.harness.agent_ras.config import LlmThinkingLoopConfig
 from openjiuwen.harness.agent_ras.detectors.llm_thinking_loop import (
     LlmThinkingLoopDetector,
@@ -1659,3 +1667,117 @@ class TestL1PatternConfig:
 
         with pytest.raises(ValidationError):
             self._config(l1_min_pattern_chars=200, l1_max_pattern_chars=100)
+
+
+# 事故 09:28:45 首个 L3 判决的判官原始输出（confidence 0.95、has_progress=False）。
+_INCIDENT_20261211_VERDICT = {
+    "abnormal": True,
+    "primary_fault": "semantic_deadlock",
+    "has_progress": False,
+    "confidence": 0.95,
+    "rationale": (
+        "反复在'grep file_list'与'read main function'、'直接写脚本'与"
+        "'先验证格式'之间换说法纠结，多次回到同一分析路径，无新信息、"
+        "无下一步结论，属原地打转"
+    ),
+}
+
+
+class TestIncident20261211Replay:
+    """BUG20261211437579 回归：回放事故现场 09:28:45 的真实 L3 excerpt。
+
+    输入为事故日志中 L3 判官的送审原文（逐字 20000 字符，见 fixtures/
+    incident_20261211_b15.json）；判决 JSON 取自同一次调用的判官输出
+    （confidence 0.95、has_progress=False），因此该用例不依赖模型随机性。
+
+    该 excerpt 在新的 L1/L2 配置下已能被字面相似命中；这里用高重复阈值
+    隔离 L1/L2，锁定 L3 语义判决与 abs_start 软停裁剪这条修复链路。
+    """
+
+    FIXTURE = (
+        Path(__file__).parent
+        / "fixtures"
+        / "incident_20261211_b15.json"
+    )
+    HEAD_CHARS = 12000
+
+    @staticmethod
+    def _config() -> LlmThinkingLoopConfig:
+        return LlmThinkingLoopConfig(
+            detection_start_chars=1,
+            semantic_eval_chars=11000,
+            semantic_content_enabled=True,
+            window_max_chars=4096,
+            # 隔离 L1/L2：该 excerpt 在默认阈值下会被字面检测先行命中。
+            loop_repeat_threshold=10000,
+        )
+
+    @staticmethod
+    async def _wait_until(predicate, attempts: int = 300) -> bool:
+        for _ in range(attempts):
+            if predicate():
+                return True
+            await asyncio.sleep(0.01)
+        return predicate()
+
+    @pytest.mark.asyncio
+    async def test_real_excerpt_replays_semantic_deadlock_and_trims_tail(self):
+        excerpt = json.loads(self.FIXTURE.read_text(encoding="utf-8"))["excerpt"]
+        assert len(excerpt) == 20000
+
+        head = "".join(chr(0x4E00 + i) for i in range(self.HEAD_CHARS))
+        agents = _SeqAgents([
+            {"abnormal": False, "primary_fault": "none"},
+            dict(_INCIDENT_20261211_VERDICT),
+        ])
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+
+        assert await det.observe(
+            _stream_chunk(head, chunk_type="llm_reasoning"),
+        ) is None
+        assert await self._wait_until(
+            lambda: len(agents.calls) == 1 and not det.has_eval_in_flight()
+        )
+
+        assert await det.observe(
+            _stream_chunk(excerpt, chunk_type="llm_reasoning"),
+        ) is None
+        assert await self._wait_until(lambda: captured)
+
+        # 真实 excerpt 原样送审（增量恰为该 20000 字符窗口）。
+        assert agents.calls[1] == excerpt
+
+        evidence = captured[0].evidence
+        assert evidence["detection_layer"] == "L3"
+        assert evidence["mode"] == "plan_execution_loop_lock"
+        assert evidence["primary_fault"] == "semantic_deadlock"
+        assert evidence["skill_confidence"] == 0.95
+        assert evidence["skill_has_progress"] is False
+        assert evidence["thinking_excerpt"] == excerpt
+        # 修复点：evidence 携带绝对起点，指向首次送审窗口的开始。
+        assert evidence["abs_start"] == self.HEAD_CHARS
+        assert evidence["excerpt_start_abs"] == self.HEAD_CHARS
+        assert (
+            det._plan_exec_channel("llm_reasoning").repeat_start_abs
+            == self.HEAD_CHARS
+        )
+
+        # 软停裁剪：从 abs_start 截断，保留有产出的头部、丢弃循环尾巴。
+        full_text = head + excerpt
+        message = AssistantMessage(content="", reasoning_content=full_text)
+        termination = Termination(
+            StatusCode.CALLBACK_EXECUTION_ABORTED,
+            msg="Agent RAS stream abort: thinking-loop",
+            details={
+                "chunk_type": "llm_reasoning",
+                "abs_start": evidence["abs_start"],
+            },
+        )
+        _truncate_soft_stop_tail(message, termination)
+        assert message.reasoning_content == head

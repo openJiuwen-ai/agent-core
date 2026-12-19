@@ -181,7 +181,7 @@ robustness_prompts_cn: dict[str, str] = {
         "否则按新策略推进。"
     ),
     "plan_exec_semantic_deadlock_recovery_user_notice": (
-        "检测到思考语义死锁异常，已执行恢复操作"
+        "检测到模型思考语义死锁，已执行恢复操作"
     ),
     "plan_exec_text_degradation_judge_intro": (
         "检测到思考/输出出现断裂、粘连、乱码或词语/URL 被撕碎拼接（**文本崩坏**）。"
@@ -196,13 +196,13 @@ robustness_prompts_cn: dict[str, str] = {
         "否则按新策略推进。"
     ),
     "plan_exec_text_degradation_recovery_user_notice": (
-        "检测到思考文本崩坏异常，已执行恢复操作"
+        "检测到模型思考文本崩坏，已执行恢复操作"
     ),
     "thinking_loop_recovery_user_notice": (
-        "检测到思考循环异常，已执行恢复操作"
+        "检测到模型思考循环，已执行恢复操作"
     ),
     "plan_exec_loop_recovery_user_notice": (
-        "检测到计划执行循环异常，已执行恢复操作"
+        "检测到模型思考计划执行循环，已执行恢复操作"
     ),
     "generic_recovery_user_notice": (
         "检测到 {kind_label} 异常，已执行恢复操作"
@@ -421,7 +421,7 @@ robustness_prompts_en: dict[str, str] = {
         "generating; otherwise proceed with the new strategy."
     ),
     "plan_exec_semantic_deadlock_recovery_user_notice": (
-        "Detected a semantic deadlock anomaly; recovery has been applied"
+        "Detected a semantic deadlock in model thinking; recovery has been applied"
     ),
     "plan_exec_text_degradation_judge_intro": (
         "Thinking/output may show breaks, garbling, or shredded URL/word "
@@ -440,13 +440,13 @@ robustness_prompts_en: dict[str, str] = {
         "generating; otherwise proceed with the new strategy."
     ),
     "plan_exec_text_degradation_recovery_user_notice": (
-        "Detected a text degradation anomaly; recovery has been applied"
+        "Detected text degradation in model thinking; recovery has been applied"
     ),
     "thinking_loop_recovery_user_notice": (
-        "Detected a thinking loop anomaly; recovery has been applied"
+        "Detected a loop in model thinking; recovery has been applied"
     ),
     "plan_exec_loop_recovery_user_notice": (
-        "Detected a plan-execution loop anomaly; recovery has been applied"
+        "Detected a plan-execution loop in model thinking; recovery has been applied"
     ),
     "generic_recovery_user_notice": (
         "Detected a {kind_label} anomaly; recovery has been applied"
