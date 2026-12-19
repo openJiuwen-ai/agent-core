@@ -1,0 +1,27 @@
+name: 功能建议
+description: 提出使用需求或改进建议。
+title: "[Feature]: "
+labels: ["feature"]
+type: "Feature"
+body:
+  - type: textarea
+    id: background
+    attributes:
+      label: 背景与使用场景
+      description: 说明正在解决什么问题，以及现有能力为什么不足。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议改进与预期效果
+      description: 描述希望增加或改进的行为、涉及模块，以及如何判断效果达到预期。
+    validations:
+      required: true
+  - type: textarea
+    id: additional
+    attributes:
+      label: 补充信息
+      description: 可补充备选方案、相关 Issue 链接或其他背景。
+    validations:
+      required: false

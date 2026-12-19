@@ -50,6 +50,8 @@ asyncio.run(main())
 
 宿主可先调用 `runtime.retrieval.bind_search(session_scope=..., visible_capability_ids=..., disabled_capability_ids=..., pin_index_revision=True)` 绑定当前 Agent 的实时可见范围和索引版本。返回的 `SkillFS` 供提示词和状态面板读取。并发会话或团队成员各用自己的 Runtime。重新绑定后，旧工具和游标失效，宿主应重新注册工具。
 
+同一次初始化需要先核算平铺预算再绑定索引时，在工作线程的 `with runtime.retrieval.search_initialization():` 内连续调用 `bind_search`。该同步作用域只复用相同目录集合和扫描策略的原始清单，每次绑定分别应用禁用、来源及可见性。作用域内不跨越 `await`，退出后检索继续读取实时目录。
+
 | 操作 | 接口与返回值 |
 |---|---|
 | 构建分类树 | `await runtime.retrieval.build()` 返回包含 `success`、`version` 和 `diagnostics` 的字典。设置 `retrieval.use_existing_index=True` 后，会话可使用已发布的树。 |
@@ -59,7 +61,7 @@ asyncio.run(main())
 | 只查 MCP 服务 | `await runtime.retrieval.search(type=["mcp"], query=["代码仓库", "代码执行"])` 返回匹配的服务及当前会话可用的工具和 Skill。 |
 | 浏览分类和续页 | `operation="list"` 列出子分类和条目，`category` 可限定范围。混合页的分类带有 `capability_type`。传 `cursor` 即可续页，沿用原类型和操作。只查 Skill 时游标在 `detailed_output["next_cursor"]` 中。 |
 
-多个 Skill 或专家目录可以共用分类树。专家来源配置为 `type="expert"`，独立专家包的 `manifest.json` 需声明 `package_type="agent_template"`、`name` 和 `description`。`name` 用作专家 ID。
+多个 Skill 或专家目录可以共用分类树。同名 Skill 和专家各自保留一个叶节点，读树时可通过 `capability_type` 和 `capability_id` 区分。专家来源配置为 `type="expert"`，独立专家包的 `manifest.json` 需声明 `package_type="agent_template"`、`name` 和 `description`。`name` 用作专家 ID。
 
 宿主通过 `runtime.retrieval.bind_search(catalog_candidates=...)` 提供异步回调。每次搜索、列举或续页时，Core 按 `expert` 或 `mcp` 请求一份当前会话可见的 `CapabilityCandidate` 列表。配置了专家目录时按 manifest 路径取交集。MCP 服务和连接器统一用 `type="mcp"`，按候选声明的 `classification` 浏览，未分类服务直接列在根目录。分类树只扫描 Skill 和专家目录。
 
@@ -113,6 +115,8 @@ Skill 和子智能体编排均以 `graph.metadata.status=ready` 返回有效任�
 分类树支持按类浏览和搜索。关系图按能力的输入输出连接候选。`plan_subagent_graph` 可沿这些关系补充候选专家，规划模型收到的每位专家只有 `id`、`name` 和 `description`。模型先按用户可独立验收的结果划分任务，同一结果由一个节点负责交付，可单独验收且有明确交接产物的支撑工作可以拆分，再按所需能力选择角色。任务说明写明下游如何使用产物、成稿需要保留哪些信息，以及由谁依据什么条件核查最终交付物。已安装专家的专长直接匹配核心工作时采用该专家，匹配较弱时使用内联角色。需要相同能力的独立任务优先复用同一专家或内联角色，分别创建节点，供宿主并行派发。单节点计划同样有效，跨节点交接按实际依赖定义。
 
 ## 管理构建与产物
+
+分类索引状态字段 `build_supported` 供宿主判断是否启动构建。启用检索后，当构建清单中技能与专家的候选元数据合计达到 `retrieval.prompt.candidate_budget_tokens` 时，该字段为真。会话技能提示仍按当前可见技能计算预算。
 
 通过 `runtime.retrieval.status()` 和 `runtime.orchestration.status()` 查看索引与图的状态。两者都支持 `read()` 读取当前产物，关系图还可用 `read(version)` 读取指定版本。首次构建会绑定技能来源，旧版本留下的空图目录或仅含空发布锁的图目录可以继续使用，检查时忽略普通的 Finder 元数据文件 `.DS_Store`。构建可传 `progress` 接收进度，用 `await cancel_build()` 取消。默认配置下，重建失败或取消时仍可读取上次成功发布的版本。
 

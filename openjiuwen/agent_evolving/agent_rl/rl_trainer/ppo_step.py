@@ -35,8 +35,20 @@ def timer(name: str, timing_raw: Dict[str, float]):
     timing_raw[name] += t.last
 
 
+def _update_alignment_size(executor) -> int:
+    """Rows the update stage requires the batch to be a multiple of.
+
+    The rule itself lives on the executor so the alignment floor and the
+    ``update_actor`` mini-batch cannot drift apart.
+    """
+    size_of = getattr(executor, "actor_global_mini_batch_size", None)
+    if callable(size_of):
+        return size_of()
+    return max(1, int(getattr(executor, "mini_batch_size", 1) or 1))
+
+
 def _run_data_alignment(executor, batch, metrics, timing_raw):
-    """Drop long prompts and floor batch to mini_batch_size."""
+    """Drop long prompts and floor the batch to the update alignment size."""
     if "is_drop_mask" in batch.batch:
         keep_indices = (
             (~batch.batch["is_drop_mask"])
@@ -51,7 +63,7 @@ def _run_data_alignment(executor, batch, metrics, timing_raw):
             "Dropped %d samples with long prompts",
             metrics["training/n_triplets_prompt_too_long"],
         )
-    mini_batch_size = executor.mini_batch_size
+    mini_batch_size = _update_alignment_size(executor)
     n_transition = len(batch)
     if n_transition % mini_batch_size != 0:
         random_indices = list(range(n_transition))
@@ -60,6 +72,22 @@ def _run_data_alignment(executor, batch, metrics, timing_raw):
             torch.tensor(random_indices, dtype=torch.int32)
         )
         n_remained = n_transition // mini_batch_size * mini_batch_size
+        if n_remained == 0:
+            # Not enough rows for even one update unit. Hand back an empty batch
+            # so ``run_ppo_step`` takes its existing "skip this step" branch:
+            # raising here would abort a run that a smaller batch used to
+            # survive, and would make ``training/skipped_empty_batch``
+            # unreachable. Failing the whole step is the caller's decision, not
+            # alignment's.
+            metrics["training/n_triplets_dropped_remainder"] = n_transition
+            metrics["training/alignment_below_update_unit"] = 1
+            logger.warning(
+                "Batch of %d samples is smaller than the update alignment size "
+                "%d; dropping all of them so this step is skipped",
+                n_transition,
+                mini_batch_size,
+            )
+            return batch[:0]
         batch = batch[list(range(n_remained))]
         metrics["training/n_triplets_dropped_remainder"] = (
             n_transition - n_remained

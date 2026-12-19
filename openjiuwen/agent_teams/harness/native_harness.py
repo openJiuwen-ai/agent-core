@@ -61,6 +61,7 @@ from openjiuwen.core.runner.callback.framework import AsyncCallbackFramework
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.stream import OutputSchema
+from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.interrupt.response import InterruptKind
 from openjiuwen.core.single_agent.interrupt.state import (
     INTERRUPTION_KEY,
@@ -100,6 +101,7 @@ from openjiuwen.agent_teams.harness.snapshot_rail import (
     capture_snapshot,
 )
 from openjiuwen.agent_teams.harness.state import (
+    follow_up_context,
     ActiveRound,
     HarnessInternalState,
     HarnessState,
@@ -189,7 +191,8 @@ class NativeHarness(DeepAgent):
         agent_spec: "DeepAgentSpec",
         build_context: "BuildContext | None" = None,
         extra_rails: "list[AgentRail] | None" = None,
-        is_team_agent: bool = False,
+        *,
+        resolved_parts: Any = None,
     ) -> None:
         """Initialize a NativeHarness that configures itself from a spec.
 
@@ -206,27 +209,24 @@ class NativeHarness(DeepAgent):
             extra_rails: Additional rails not declared in ``agent_spec.rails``
                 (transitional team-side rails; folded into the spec later).
                 Mounted after the spec rails.
-            is_team_agent: Whether this harness is owned by ``TeamHarness``.
-                Standalone NativeHarness consumers keep the normal prompt event
-                path; team-owned harnesses render their member-local builder.
         """
         from openjiuwen.harness.factory import apply_deep_agent_parts
 
         # Resolve parts before super().__init__ so the spec's real card
         # configures this DeepAgent at construction (mirrors
         # ``DeepAgentSpec.build``'s ``DeepAgent(parts.config.card)``).
-        parts = agent_spec.resolve_parts(build_context)
+        parts = resolved_parts if resolved_parts is not None else agent_spec.resolve_parts(build_context)
         super().__init__(parts.config.card)
 
         self._agent_spec = agent_spec
         self._build_context = build_context
-        self._is_team_agent = is_team_agent
         self._extra_rails: list[AgentRail] = list(extra_rails) if extra_rails else []
         self._session: Session | None = None
         self.track_completed_turn_fork = False
         self._owns_session: bool = False
         self._slow_round_log_after_seconds: float | None = parts.config.completion_timeout
         self._st = HarnessInternalState()
+        self.merge_follow_ups = False
         self._control: asyncio.Queue = asyncio.Queue()
         # Harness-private event bus; consumers subscribe via
         # ``subscribe(on_state=, on_round=)``. Metrics/logging off — these fire
@@ -276,15 +276,14 @@ class NativeHarness(DeepAgent):
         self.add_rail(self._snapshot_rail)
 
     def _wire_inner_react_agent(self, react_agent: Any) -> None:
-        """Apply harness-local prompt and usage identity to an inner agent."""
+        """Apply harness-local usage attribution to an inner agent."""
         react_agent.set_runtime_context(
-            is_team_agent=self._is_team_agent,
             usage_build_context=self._build_context,
             usage_agent_id=self.card.id,
         )
 
     def _create_react_agent(self) -> Any:
-        """Create an inner agent while preserving the harness mode contract."""
+        """Create an inner agent with harness-owned usage attribution."""
         react_agent = super()._create_react_agent()
         self._wire_inner_react_agent(react_agent)
         return react_agent
@@ -348,6 +347,16 @@ class NativeHarness(DeepAgent):
         the round: ``pause -> stop -> start`` becomes ``pause -> resume``.
         """
         return self._st.paused_query
+
+    @property
+    def paused_needs_query_replay(self) -> bool:
+        """Whether resuming the paused round must re-append ``paused_query``.
+
+        True when ``pause()`` interrupted iteration 0's model call before any
+        iteration boundary existed and rolled back to ``pre_round_snapshot``,
+        which unwound the round's originating user turn out of context.
+        """
+        return self._st.paused_needs_query_replay
 
     @property
     def active_round(self) -> ActiveRound | None:
@@ -465,7 +474,7 @@ class NativeHarness(DeepAgent):
                 await self._setup_goal(self._session, self._goal_stop_config)
 
             self._st.supervisor_task = asyncio.create_task(
-                self._supervisor(),
+                self._supervisor(self._session),
                 name=f"native_harness_supervisor[{self.session_id}]",
             )
             self._forwarder_task = asyncio.create_task(
@@ -755,6 +764,18 @@ class NativeHarness(DeepAgent):
         await self._control.put(_CmdSend(msg=msg, ack=ack, require_pending_interrupt=require_pending_interrupt))
         return await ack
 
+    def leader_stop(self) -> dict | None:
+        """Return the persisted explicit-stop barrier, outside rollback state."""
+        if not (self.merge_follow_ups):
+            return None
+        value = self._session.get_state("team_leader_stop") if self._session is not None else None
+        return value if isinstance(value, dict) and value else None
+
+    def set_leader_stop(self, marker: dict | None) -> None:
+        """Only the team mailbox may release this barrier for a new leader input."""
+        if self._session is not None:
+            self._session.update_state({"team_leader_stop": marker})
+
     async def abort(self, *, immediate: bool = False) -> None:
         """Abort the current round; the harness settles to IDLE.
 
@@ -812,7 +833,12 @@ class NativeHarness(DeepAgent):
         await self._control.put(_CmdPause(ack=ack))
         await ack
 
-    async def resume(self, *, query: str | None = None) -> None:
+    async def resume(
+        self,
+        *,
+        query: str | None = None,
+        replay_query: bool = False,
+    ) -> None:
         """Resume a paused round in place, continuing from its boundary.
 
         Starts a continuation round over the preserved context: no new user turn
@@ -823,14 +849,18 @@ class NativeHarness(DeepAgent):
         - **cold** (harness is IDLE and ``query`` is given): this harness was
           rebuilt after a stop and its context was restored from the session
           checkpoint. Continue over that context, using the query the pause
-          recorded.
+          recorded. When ``replay_query`` is True (iteration 0 was paused and
+          rolled back to ``pre_round_snapshot``), re-append ``query`` as a user
+          turn so the originating prompt is not lost.
 
         No-op in any other state.
         """
         self._require_alive()
         clear_cancellation_cause(self.session_id)
         ack: asyncio.Future = asyncio.get_running_loop().create_future()
-        await self._control.put(_CmdResume(ack=ack, query=query))
+        await self._control.put(
+            _CmdResume(ack=ack, query=query, replay_query=replay_query)
+        )
         await ack
 
     # ------------------------------------------------------------------
@@ -942,8 +972,11 @@ class NativeHarness(DeepAgent):
     # Supervisor main loop
     # ------------------------------------------------------------------
 
-    async def _supervisor(self) -> None:
+    async def _supervisor(self, session: Session) -> None:
         """Main supervisor coroutine; sole writer of HarnessInternalState."""
+        # This loop drives the inner ReActAgent directly, bypassing the
+        # AgentRuntime registration in DeepAgent.invoke().
+        self._bind_session_runtime(session)
         self._started_event.set()
         crashed_cmd: Any = None
         crash_exc: BaseException | None = None
@@ -963,6 +996,7 @@ class NativeHarness(DeepAgent):
             logger.exception("[NativeHarness] supervisor crashed; terminating")
             self._st.phase = HarnessState.TERMINATED
         finally:
+            get_agent_runtime().unbind(session.get_session_id(), self)
             # Resolve every ack that will otherwise never be answered, so no
             # external caller hangs forever. Covers the crashed command and
             # anything queued behind it (including commands queued after Stop).
@@ -1036,6 +1070,9 @@ class NativeHarness(DeepAgent):
 
     async def _on_send(self, cmd: _CmdSend) -> None:
         """Route a send according to current phase."""
+        if self.leader_stop() is not None:
+            self._ack(cmd.ack, None)
+            return
         if cmd.require_pending_interrupt:
             if cmd.ack.done():
                 return
@@ -1108,10 +1145,14 @@ class NativeHarness(DeepAgent):
             if msg.immediate and active is not None:
                 # Steer the active round via the shared steering queue that the
                 # executor drains before the next inner model call.
-                self._push_steer(
-                    msg.content,
-                    run_context=msg.run_context,
-                )
+                try:
+                    self._steer_with_follow_ups(msg)
+                except Exception as exc:
+                    # A rejected input must not terminate the running worker.
+                    logger.exception("[NativeHarness] steering admission failed; input remains retryable")
+                    if not cmd.ack.done():
+                        cmd.ack.set_exception(exc)
+                    return
             else:
                 # Keep one FIFO for all deferred inputs so different contexts
                 # cannot overtake same-context messages queued before them.
@@ -1133,6 +1174,7 @@ class NativeHarness(DeepAgent):
                 # An interrupt-resume payload drives its own single round; it
                 # cannot be steered into a continuation.
                 self._st.paused_query = None
+                self._st.paused_needs_query_replay = False
                 active = self._start_round(
                     msg.content,
                     run_context=msg.run_context,
@@ -1143,11 +1185,22 @@ class NativeHarness(DeepAgent):
                 # before its next model call). This supersedes the legacy
                 # "merge onto paused_query and restart the round", which threw
                 # away every iteration the paused round had completed.
+                # When iteration 0 rolled back to pre_round_snapshot, the
+                # originating user turn was unwound out of context: replay it
+                # via DEFAULT so the steered follow-up (e.g. "继续") still has
+                # the original prompt in context.
                 query = self._st.paused_query or ""
+                replay_query = self._st.paused_needs_query_replay and bool(query)
                 self._st.paused_query = None
+                self._st.paused_needs_query_replay = False
+                start_mode = (
+                    _StartMode.DEFAULT
+                    if replay_query
+                    else _StartMode.RESUME_CONTINUATION
+                )
                 active = self._start_round(
                     query,
-                    _StartMode.RESUME_CONTINUATION,
+                    start_mode,
                     run_context=msg.run_context,
                 )
                 self._push_steer(
@@ -1169,12 +1222,17 @@ class NativeHarness(DeepAgent):
           otherwise the started iteration (LLM + tools) runs to completion and
           the loop exits at the following model-call boundary.
         """
+        if cmd.immediate and (self.merge_follow_ups) and self._session is not None:
+            self._drain_follow_ups_discard(self._session)
+            if self.leader_stop() is not None:
+                await self._session.commit()
         phase = self._st.phase
         if phase is HarnessState.IDLE:
             self._ack(cmd.ack, None)
             return
         if phase is HarnessState.PAUSED:
             self._st.paused_query = None
+            self._st.paused_needs_query_replay = False
             await self._transition(HarnessState.IDLE)
             self._ack(cmd.ack, None)
             return
@@ -1196,11 +1254,15 @@ class NativeHarness(DeepAgent):
             await self._rollback_to_snapshot(
                 active.last_iter_snapshot or active.pre_round_snapshot,
             )
+            if (self.merge_follow_ups) and self._session is not None:
+                self._drain_follow_ups_discard(self._session)
             self._reset_coordinator()
             await self._emit_round_aborted(active.round_id, "abort")
             await self._emit_round("aborted", active.round_id)
             self._st.active = None
             await self._transition(HarnessState.IDLE)
+            if self.leader_stop() is not None and self._session is not None:
+                await self._session.commit()
         else:
             # Graceful: PhaseSnapshotRail force-finishes the loop at a model-call
             # boundary; _on_round_done sees ``graceful_abort`` and goes IDLE
@@ -1250,17 +1312,24 @@ class NativeHarness(DeepAgent):
         # An InteractiveInput resume payload is single-round and not replayable,
         # so it is not cached.
         self._st.paused_query = _query_text(active.original_query)
+        self._st.paused_needs_query_replay = False
 
         # Arm the cooperative stop first — it is the correctness authority; the
         # hard-cancel below is only a promptness optimisation.
         active.pause_requested = True
 
         if active.model_call_in_flight:
+            rolled_back_to_pre_round = active.last_iter_snapshot is None
             await self._hard_cancel_round(active)
             await self._rollback_to_snapshot(
                 active.last_iter_snapshot or active.pre_round_snapshot,
             )
             self._reset_coordinator()
+            self._st.paused_needs_query_replay = (
+                rolled_back_to_pre_round
+                and not active.is_resume_continuation
+                and bool(self._st.paused_query)
+            )
             # The interrupted iteration's streamed chunks are void: its
             # AssistantMessage never landed in context.
             await self._emit_round_aborted(active.round_id, "pause")
@@ -1288,18 +1357,29 @@ class NativeHarness(DeepAgent):
         context without appending a new user turn, and keeps that query as
         ``original_query`` so a task-plan continuation can still reuse it.
         """
+        if self.leader_stop() is not None:
+            self._ack(cmd.ack, None)
+            return
         phase = self._st.phase
         if phase is HarnessState.PAUSED:
             query = self._st.paused_query or ""
+            replay_query = self._st.paused_needs_query_replay and bool(query)
         elif phase is HarnessState.IDLE and cmd.query is not None:
             query = cmd.query
+            replay_query = bool(cmd.replay_query) and bool(query)
         else:
             # Only a paused (warm) or checkpoint-restored (cold) harness resumes.
             self._ack(cmd.ack, None)
             return
 
         self._st.paused_query = None
-        active = self._start_round(query, _StartMode.RESUME_CONTINUATION)
+        self._st.paused_needs_query_replay = False
+        start_mode = (
+            _StartMode.DEFAULT
+            if replay_query
+            else _StartMode.RESUME_CONTINUATION
+        )
+        active = self._start_round(query, start_mode)
         await self._transition(HarnessState.RUNNING)
         await self._emit_round("started", active.round_id)
         self._ack(cmd.ack, None)
@@ -1390,7 +1470,7 @@ class NativeHarness(DeepAgent):
 
         # Graceful abort: the round finished; the user asked to stop. Drop any
         # queued follow-ups and go IDLE.
-        if was_graceful:
+        if was_graceful or self.leader_stop() is not None:
             self._drain_follow_ups_discard(session)
             await self._transition(HarnessState.IDLE)
             return
@@ -1615,6 +1695,8 @@ class NativeHarness(DeepAgent):
             The started goal round, or None when no attempt is due. The caller
             announces the round and must not go idle.
         """
+        if self.leader_stop() is not None:
+            return None
         manager = self.goal_manager
         session = self._session
         if manager is None or session is None:
@@ -1696,6 +1778,7 @@ class NativeHarness(DeepAgent):
             await self._hard_cancel_round(active)
             self._st.active = None
         self._st.paused_query = None
+        self._st.paused_needs_query_replay = False
         await self._transition(HarnessState.TERMINATED)
         self._ack(cmd.ack, None)
 
@@ -1765,6 +1848,7 @@ class NativeHarness(DeepAgent):
             run_kind=run_kind,
             turn_opened=turn_opened,
             failure_retry=mode is _StartMode.FAILURE_RETRY,
+            is_resume_continuation=mode is _StartMode.RESUME_CONTINUATION,
             pre_round_snapshot=pre_round,
         )
 
@@ -1946,7 +2030,8 @@ class NativeHarness(DeepAgent):
             )
             await asyncio.sleep(_SLOW_ROUND_REPEAT_LOG_INTERVAL_SECONDS)
 
-    async def _cancel_slow_log_task(self, task: asyncio.Task) -> None:
+    @staticmethod
+    async def _cancel_slow_log_task(task: asyncio.Task) -> None:
         """Cancel a slow-round logger task and swallow its cancellation."""
         if task.done():
             return
@@ -1982,7 +2067,8 @@ class NativeHarness(DeepAgent):
                 )
         await self._cancel_round_task(active)
 
-    async def _cancel_round_task(self, active: ActiveRound) -> None:
+    @staticmethod
+    async def _cancel_round_task(active: ActiveRound) -> None:
         """Cancel the ``_run_round`` task (blocked on wait) and await it.
 
         Swallows the round task's own CancelledError, but re-raises if the
@@ -2009,13 +2095,39 @@ class NativeHarness(DeepAgent):
     # Task-loop bridge helpers
     # ------------------------------------------------------------------
 
+    def _steer_with_follow_ups(self, msg):
+        # The supervisor already owns and serializes this FIFO. Keep its inputs
+        # until steering succeeds; no mailbox writes or second receipt protocol.
+        if not self.merge_follow_ups or not isinstance(msg.content, str):
+            self._push_steer(msg.content, run_context=msg.run_context)
+            return
+        if msg.run_context is None:
+            for content in self._drain_pending_follow_ups(self._session) or []:
+                self._st.pending_queue.append(InboxMessage(
+                    seq=self._st.next_seq(), content=content, immediate=False,
+                ))
+        queued = []
+        for item in self._st.pending_queue:
+            if item.run_context != msg.run_context or not isinstance(item.content, str):
+                break
+            queued.append(item)
+        if queued:
+            content = follow_up_context([item.content for item in queued], msg.content)
+            if not self._push_steer(content, run_context=msg.run_context):
+                raise RuntimeError("Steering input queue is unavailable")
+            for _ in queued:
+                self._st.pending_queue.popleft()
+            return
+        if not self._push_steer(msg.content, run_context=msg.run_context):
+            raise RuntimeError("Steering input queue is unavailable")
+
     def _push_steer(
         self,
         content: str,
         *,
         run_context: RunContext | None = None,
-    ) -> None:
-        """Push a steering message into the shared steering queue."""
+    ) -> bool:
+        """Report acceptance into the shared queue, not model consumption."""
         handler = self.event_handler
         if handler is not None and handler.interaction_queues is not None:
             handler.interaction_queues.push_steer(
@@ -2024,6 +2136,8 @@ class NativeHarness(DeepAgent):
                     run_context=run_context,
                 )
             )
+            return True
+        return False
 
     def _rescue_unconsumed_steers(self) -> list[str | SteeringInput]:
         """Drain steers never delivered to a model call, oldest first.

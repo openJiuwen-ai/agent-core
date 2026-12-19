@@ -387,6 +387,75 @@ async def test_full_turn_maps_messages_to_protocol_events(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
+async def test_a_message_delivered_in_parts_finalizes_its_streamed_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Shaped like a recorded Claude Code run: one API message arrives as one
+    # AssistantMessage per content block, all carrying the message id, while
+    # the stream numbers the blocks across the whole message.
+    sdk, state = _install_fake_sdk(monkeypatch)
+
+    def delta(index: int, text: str) -> Any:
+        return sdk.StreamEvent(
+            uuid=f"d{index}",
+            session_id="s",
+            event={"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}},
+            parent_tool_use_id=None,
+        )
+
+    def part(*content: Any) -> Any:
+        return sdk.AssistantMessage(
+            content=list(content),
+            model="claude-x",
+            parent_tool_use_id=None,
+            error=None,
+            usage=None,
+            message_id="msg-1",
+            stop_reason=None,
+            session_id="s",
+        )
+
+    state.scripts.append(
+        [
+            sdk.StreamEvent(
+                uuid="s1", session_id="s", event={"type": "message_start", "message": {"id": "msg-1"}},
+                parent_tool_use_id=None,
+            ),
+            delta(0, "Intro."),
+            part(sdk.TextBlock(text="Intro.")),
+            part(sdk.ThinkingBlock(thinking="")),
+            delta(2, "Reading"),
+            delta(2, " files."),
+            part(sdk.TextBlock(text="Reading files.")),
+            part(sdk.ToolUseBlock(id="tool-1", name="Read", input={"path": "a"})),
+            sdk.StreamEvent(uuid="s2", session_id="s", event={"type": "message_stop"}, parent_tool_use_id=None),
+            sdk.UserMessage(
+                content=[sdk.ToolResultBlock(tool_use_id="tool-1", content=[{"type": "text", "text": "x"}], is_error=False)],
+                uuid="um-1",
+                parent_tool_use_id=None,
+                tool_use_result=None,
+            ),
+            _result(sdk),
+        ]
+    )
+    harness = ClaudeCodeHarness(ClaudeCodeHarnessConfig(inherit_process_env=False, cwd="/tmp"))
+    await harness.start(_context())
+    receipt = await harness.send(HarnessInput(content="hi"))
+    events = await _turn(harness, receipt.turn_id)
+    outputs = [event.event for event in events if isinstance(event.event, OutputEvent)]
+    texts: dict[str, str] = {}
+    for output in outputs:
+        if output.operation is OutputOperation.DELTA:
+            texts[output.output_id] = texts.get(output.output_id, "") + output.content
+        else:
+            # A FINAL names the block its deltas streamed, with the same text.
+            assert texts.get(output.output_id, output.content) == output.content, output.output_id
+            texts[output.output_id] = output.content
+    assert list(texts.values()) == ["Intro.", "Reading files."]
+    blocks = [block.block_id for message in _terminal(events).result.messages for block in message.content]
+    assert len(blocks) == len(set(blocks))
+    await harness.stop()
+
+
+@pytest.mark.asyncio
 async def test_steer_and_abort_use_the_sdk_client(monkeypatch: pytest.MonkeyPatch) -> None:
     sdk, state = _install_fake_sdk(monkeypatch)
 

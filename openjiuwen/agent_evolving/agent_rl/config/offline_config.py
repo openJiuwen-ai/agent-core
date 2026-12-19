@@ -5,6 +5,8 @@
 Pydantic configuration schemas for RL training.
 """
 
+import os
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
@@ -52,7 +54,10 @@ class TrainingConfig(BaseModel):
     save_freq: int = 20
     test_freq: int = 20
     train_batch_size: int = 32
-    rollout_concurrency: int = 40
+    rollout_concurrency: int = Field(
+        default_factory=lambda: int(os.environ.get("VERL_ROLLOUT_CONCURRENCY", "40")),
+        description="Number of parallel rollout workers (ParallelRuntimeExecutor).",
+    )
 
     # --- hardware ---
     visible_device: str = "0,1,2,3"
@@ -217,8 +222,50 @@ class VerlActorRolloutRefHydraOverlay(BaseModel):
     rollout: VerlRolloutHydraOverlay = Field(default_factory=VerlRolloutHydraOverlay)
 
 
+@lru_cache(maxsize=1)
+def _detect_accelerator() -> str:
+    """Probe the installed torch for the accelerator this host has.
+
+    Cached: the overlays call this once per config composition, and
+    ``torch.npu.is_available()`` may initialise NPU state. Kept separate from
+    :func:`detect_trainer_device` so ``VERL_DEVICE`` stays a live override
+    instead of being frozen by the cache.
+    """
+    try:
+        import torch
+    except ModuleNotFoundError:
+        # No accelerator can be detected without torch; keep verl's historical
+        # Ascend default rather than guessing a CUDA host.
+        return "npu"
+    if not hasattr(torch, "npu"):
+        # On Ascend, ``torch.npu`` is installed by importing ``torch_npu``.
+        # Without this probe an Ascend host whose entrypoint never imported
+        # torch_npu would be misdetected as CUDA.
+        try:
+            import torch_npu  # noqa: F401
+        except (ImportError, OSError, RuntimeError):
+            pass
+    try:
+        return "npu" if torch.npu.is_available() else "cuda"
+    except AttributeError:  # CUDA-only torch builds have no torch.npu
+        return "cuda"
+
+
+def detect_trainer_device() -> str:
+    """Return verl's ``trainer.device`` for this host.
+
+    verl maps this value to the Ray placement-group resource name and, on 0.7,
+    uses it verbatim: ``"npu"`` becomes an ``NPU`` resource request that a CUDA
+    cluster can never satisfy, leaving the placement group pending forever.
+    Ascend hosts keep ``npu``; everything else gets ``cuda``. ``VERL_DEVICE``
+    overrides the detection when a host must be pinned explicitly.
+    """
+    override = os.environ.get("VERL_DEVICE", "").strip()
+    return override or _detect_accelerator()
+
+
 class VerlTrainerHydraOverlay(BaseModel):
-    device: str = "npu"
+    device: str = Field(default_factory=detect_trainer_device)
     runtime_parallel_num: Optional[int] = None
     rollout_max_round: Optional[int] = None
 

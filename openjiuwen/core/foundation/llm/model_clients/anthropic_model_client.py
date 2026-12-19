@@ -79,6 +79,12 @@ from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
+from openjiuwen.core.foundation.llm.utils.request_sanitizer import (
+    EMPTY_MESSAGE_TEXT,
+    EMPTY_MODEL_RESULT_TEXT,
+    EMPTY_TOOL_RESULT_TEXT,
+    sanitize_message_content,
+)
 
 if TYPE_CHECKING:
     import anthropic
@@ -165,7 +171,10 @@ def _sanitize_replay_block(block: Any) -> Optional[dict]:
             return None
         return {"type": "redacted_thinking", "data": opaque_data}
     if block_type == "text":
-        result = {"type": "text", "text": str(data.get("text") or "")}
+        text = data.get("text")
+        if text is None or (isinstance(text, str) and not text.strip()):
+            return None
+        result = {"type": "text", "text": str(text)}
         if data.get("citations") is not None:
             result["citations"] = copy.deepcopy(data["citations"])
         return result
@@ -474,8 +483,7 @@ def _convert_message_schemas(
             result_content = msg.get("content", "")
             result_blocks = _content_to_blocks(result_content)
             if not result_blocks:
-                # Anthropic requires non-empty content for tool_result; pad.
-                result_blocks = [{"type": "text", "text": ""}]
+                result_blocks = [{"type": "text", "text": EMPTY_TOOL_RESULT_TEXT}]
             pending_tool_results.append({
                 "type": "tool_result",
                 "tool_use_id": tool_call_id,
@@ -507,14 +515,14 @@ def _convert_message_schemas(
                     "input": args_obj,
                 })
             if not blocks:
-                blocks = [{"type": "text", "text": ""}]
+                blocks = [{"type": "text", "text": EMPTY_MODEL_RESULT_TEXT}]
             out.append({"role": "assistant", "content": blocks})
             continue
 
         # user role (or anything else we don't recognize -> treat as user)
         blocks = _content_to_blocks(msg.get("content", ""))
         if not blocks:
-            blocks = [{"type": "text", "text": ""}]
+            blocks = [{"type": "text", "text": EMPTY_MESSAGE_TEXT}]
         out.append({"role": "user", "content": blocks})
 
     _flush_tool_results()
@@ -1008,7 +1016,7 @@ class AnthropicModelClient(BaseModelClient):
         # caching. The explicit messages breakpoint above anchors on the last
         # stable message instead (see _apply_messages_cache_breakpoint).
 
-        return params
+        return sanitize_message_content(params, anthropic=True)
 
     def supports_reference_streaming(self) -> bool:
         """Support reference-native streaming independently of model-name aliases."""
@@ -1072,8 +1080,9 @@ class AnthropicModelClient(BaseModelClient):
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
-            if timeout is not None:
-                params["timeout"] = timeout
+            effective_timeout = timeout if timeout is not None else self.model_client_config.timeout
+            if effective_timeout is not None:
+                params["timeout"] = effective_timeout
 
             if reference_contract is None:
                 response = await self._request_fallback.call(
@@ -1218,8 +1227,9 @@ class AnthropicModelClient(BaseModelClient):
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
-            if timeout is not None:
-                params["timeout"] = timeout
+            effective_timeout = timeout if timeout is not None else self.model_client_config.timeout
+            if effective_timeout is not None:
+                params["timeout"] = effective_timeout
 
             # Accumulator state across the stream
             current_text = ""
@@ -1607,8 +1617,24 @@ class AnthropicModelClient(BaseModelClient):
                     finish_reason="null",
                 )
             if self._is_tool_input_json_delta(dtype, idx, tool_use_acc):
-                tool_use_acc[idx]["args_str"] += getattr(delta, "partial_json", "") or ""
-                return None
+                partial = getattr(delta, "partial_json", "") or ""
+                if not partial:
+                    return None
+                first = not tool_use_acc[idx]["args_str"]
+                tool_use_acc[idx]["args_str"] += partial
+                return AssistantMessageChunk(
+                    content="",
+                    reasoning_content=None,
+                    tool_calls=[ToolCall(
+                        id=tool_use_acc[idx]["id"],
+                        type="function",
+                        name=tool_use_acc[idx]["name"] if first else "",
+                        index=idx,
+                        arguments=partial,
+                    )],
+                    usage_metadata=None,
+                    finish_reason="null",
+                )
             return None
 
         if etype == "content_block_stop":
@@ -1622,21 +1648,31 @@ class AnthropicModelClient(BaseModelClient):
                     metadata=_stream_blocks_metadata(tool_use_acc),
                     finish_reason="null",
                 )
-            args_str = block.get("args_str") or "{}"
-            try:
-                block["input"] = json.loads(args_str)
-            except (TypeError, ValueError):
-                block["input"] = {"_raw_arguments": args_str}
-            return AssistantMessageChunk(
-                content="",
-                reasoning_content=None,
-                tool_calls=[ToolCall(
+            streamed_args = block.get("args_str") or ""
+            if streamed_args:
+                try:
+                    block["input"] = json.loads(streamed_args)
+                except (TypeError, ValueError):
+                    block["input"] = {"_raw_arguments": streamed_args}
+                tool_calls = None
+            else:
+                # Zero-argument or start-populated tool calls emit no input_json_delta;
+                # emit the complete ToolCall on stop so accumulation keeps the call.
+                initial_input = block.get("input")
+                args_str = json.dumps(initial_input, ensure_ascii=False) if initial_input else "{}"
+                if not isinstance(initial_input, dict):
+                    block["input"] = {}
+                tool_calls = [ToolCall(
                     id=block["id"],
                     type="function",
                     name=block["name"],
                     arguments=args_str,
                     index=idx,
-                )],
+                )]
+            return AssistantMessageChunk(
+                content="",
+                reasoning_content=None,
+                tool_calls=tool_calls,
                 metadata=_stream_blocks_metadata(tool_use_acc),
                 usage_metadata=None,
                 finish_reason="null",

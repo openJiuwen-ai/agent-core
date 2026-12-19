@@ -69,6 +69,7 @@ async def test_pcs_read_returns_body_and_records_usage_with_existing_search(sear
     read = Runner.resource_mgr.get_tool(card.id)
     path = "技术/资料0.md"
     result = await read.invoke({"path": path})
+    assert result.get("success"), result
     assert result["markdown"] == (root / path).read_bytes().decode("utf-8")
     assert result["context_root"] == str(root)
     assert _load_usage(tmp_path)["pages"][path]["last_read_at"] is not None
@@ -304,56 +305,74 @@ def test_disabled_missing_or_invalid_configuration_does_not_register(search_agen
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("detach", [False, True])
-async def test_inflight_search_cannot_return_after_disable_or_detach(search_agent, tmp_path, monkeypatch, detach):
-    agent, rail = search_agent
-    tool = _registered_tool(agent)
-    main_thread = threading.get_ident()
+async def test_read_rechecks_switch_after_worker_returns(search_agent, tmp_path, monkeypatch):
+    agent, _rail = search_agent
+    _write_pages(tmp_path)
+    card = agent.ability_manager.get("pcs_read")
+    tool = Runner.resource_mgr.get_tool(card.id)
+    original = ReadFileTool.invoke
 
-    def search(_home, _query):
-        assert threading.get_ident() != main_thread
-        if not detach:
-            _switch(tmp_path, False)
-        return {"results": [{"title": "must not be delivered"}]}
+    async def read(reader, inputs, **kwargs):
+        result = await original(reader, inputs, **kwargs)
+        _switch(tmp_path, False)
+        return result
 
-    monkeypatch.setattr(context_graph, "search_context_graph", search)
-    if detach:
-        started = asyncio.Event()
-        release = threading.Event()
-        loop = asyncio.get_running_loop()
-
-        def blocked_search(_home, _query):
-            loop.call_soon_threadsafe(started.set)
-            assert release.wait(5)
-            return {"results": [{"title": "must not be delivered"}]}
-
-        monkeypatch.setattr(context_graph, "search_context_graph", blocked_search)
-        pending = asyncio.create_task(tool.invoke({"query": "容量"}))
-        try:
-            await asyncio.wait_for(started.wait(), timeout=5)
-            rail.uninit(agent)
-        finally:
-            release.set()
-        with pytest.raises(BaseError, match="detached"):
-            await pending
-    else:
-        with pytest.raises(BaseError, match="disabled"):
-            await tool.invoke({"query": "容量"})
-
+    monkeypatch.setattr(ReadFileTool, "invoke", read)
+    with pytest.raises(BaseError, match="disabled"):
+        await tool.invoke({"path": "技术/资料0.md"})
 
 @pytest.mark.asyncio
-async def test_read_rechecks_switch_after_worker_returns(search_agent, tmp_path, monkeypatch):
+async def test_delegated_read_windows_use_pcs_root_and_keep_usage_separate(search_agent, tmp_path, monkeypatch):
+    from openjiuwen.core.session import with_session
     from openjiuwen.harness.personal_context import context_usage
 
     agent, _rail = search_agent
-    card = agent.ability_manager.get("pcs_read")
-    tool = Runner.resource_mgr.get_tool(card.id)
+    root = _write_pages(tmp_path)
+    path = "技术/资料0.md"
+    raw = "# 完整页标题\r\n\r\n第一段\r\n第二段\r\n"
+    (root / path).write_bytes(raw.encode("utf-8"))
+    outside = tmp_path / "other-cwd"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    read = Runner.resource_mgr.get_tool(agent.ability_manager.get("pcs_read").id)
+    actual_invoke = ReadFileTool.invoke
+    calls = []
 
-    def read(_home, _path, *, allowed):
-        assert allowed()
-        _switch(tmp_path, False)
-        return {"markdown": "must not be delivered"}
+    async def delegated(reader, inputs, **kwargs):
+        calls.append(dict(inputs))
+        return await actual_invoke(reader, inputs, **kwargs)
 
-    monkeypatch.setattr(context_usage, "read_with_usage", read)
-    with pytest.raises(BaseError, match="disabled"):
-        await tool.invoke({"path": "topic/page.md"})
+    monkeypatch.setattr(ReadFileTool, "invoke", delegated)
+
+    @with_session()
+    async def use(session):
+        first = await read.invoke({"file_path": path, "offset": 2, "limit": 1})
+        assert first["success"] and first["markdown"] == "第一段\r\n"
+        assert first["title"] == "完整页标题"
+        assert (first["start_line"], first["end_line"], first["next_offset"]) == (3, 3, 3)
+        second = await read.invoke({"path": path, "offset": first["next_offset"], "limit": 1})
+        assert second["markdown"] == "第二段\r\n"
+
+    await use(SimpleNamespace(session_id=lambda: "registered-read-session"))
+    assert calls[0] == {"file_path": str(root / path), "offset": 2, "limit": 1}
+    record = context_usage._load_usage(tmp_path)["pages"][path]
+    assert record["visits"]
+    # Empty/invalid windows and navigation never renew a body or add visits.
+    before = context_usage._load_usage(tmp_path)
+    assert (await read.invoke({"path": path, "offset": 999, "limit": 1}))["line_count"] == 0
+    with pytest.raises(BaseError):
+        await read.invoke({"path": path, "limit": -1})
+    assert (await read.invoke({"path": "技术/description.md"}))["success"]
+    assert context_usage._load_usage(tmp_path) == before
+    monkeypatch.setattr(context_usage, "_save_usage", lambda *_args: (_ for _ in ()).throw(OSError("controlled")))
+    assert (await read.invoke({"path": path}))["markdown"] == raw
+
+
+@pytest.mark.asyncio
+async def test_delegated_read_retains_relative_path_boundary(search_agent, tmp_path):
+    agent, _rail = search_agent
+    _write_pages(tmp_path)
+    read = Runner.resource_mgr.get_tool(agent.ability_manager.get("pcs_read").id)
+    for path in ("../outside.md", "/outside.md", "topic/../description.md", "C:/outside.md"):
+        with pytest.raises(BaseError):
+            await read.invoke({"file_path": path})

@@ -1,0 +1,27 @@
+name: 缺陷报告
+description: 报告错误并提供定位所需的信息。
+title: "[Bug]: "
+labels: ["bug"]
+type: "Bug-Report"
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 问题描述
+      description: 说明发生了什么、预期行为、实际行为及影响范围。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤或日志
+      description: 提供最小复现步骤、代码或必要日志；无法完整复现时说明限制、外部依赖和待核实项。移除密钥及个人信息。
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 版本与环境
+      description: 填写项目版本或 commit、分支、受影响模块，以及相关的系统、Python、依赖和模型服务信息；未知项如实标注。
+    validations:
+      required: true

@@ -7,6 +7,7 @@ from typing import Annotated, List, Literal, Optional, Tuple
 import pytest
 from pydantic import Field, BaseModel
 
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.tool.schema import ToolInfo
 from openjiuwen.core.foundation.tool.tool import tool, ToolCard
 
@@ -143,6 +144,74 @@ class TestToolDecorator:
     @staticmethod
     def assert_not_in(member, container):
         assert member not in container
+
+    @pytest.mark.parametrize("values", [[], [1, 2, 3]])
+    async def test_async_varargs_invoke_executes_body(self, values):
+        calls = []
+
+        @tool
+        async def total(*args):
+            calls.append(args)
+            return sum(args)
+
+        result = await total.invoke({"args": values})
+        try:
+            assert result == sum(values)
+            assert calls == [tuple(values)]
+        finally:
+            if inspect.iscoroutine(result):
+                result.close()
+
+    async def test_async_varargs_mixed_parameters(self):
+        @tool
+        async def total(start: int, *args, scale: int):
+            return (start + sum(args)) * scale
+
+        result = await total.invoke({"start": 2, "args": [3, 4], "scale": 5})
+        try:
+            assert result == 45
+        finally:
+            if inspect.iscoroutine(result):
+                result.close()
+
+    async def test_async_varargs_exception_propagates(self):
+        @tool
+        async def failing(*args):
+            raise ValueError("tool failure")
+
+        with pytest.raises(ValueError, match="tool failure"):
+            result = await failing.invoke({"args": [1]})
+            if inspect.iscoroutine(result):
+                result.close()
+
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    async def test_varargs_generator_stream(self, asynchronous):
+        def sync_values(*args):
+            yield from args
+
+        async def async_values(*args):
+            for value in args:
+                yield value
+
+        wrapped = tool(async_values if asynchronous else sync_values)
+        assert [value async for value in wrapped.stream({"args": [1, 2, 3]})] == [1, 2, 3]
+
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    async def test_varargs_generator_invoke_rejected(self, asynchronous):
+        def sync_values(*args):
+            yield from args
+
+        async def async_values(*args):
+            for value in args:
+                yield value
+
+        wrapped = tool(async_values if asynchronous else sync_values)
+        with pytest.raises(BaseError, match="func can not be generator"):
+            result = await wrapped.invoke({"args": [1, 2]})
+            if inspect.isasyncgen(result):
+                await result.aclose()
+            elif inspect.isgenerator(result):
+                result.close()
 
     async def test_tool_with_var_positional(self):
         result = await tool_with_only_with_var_positional.invoke(inputs={'args': [1, 2, 3]})

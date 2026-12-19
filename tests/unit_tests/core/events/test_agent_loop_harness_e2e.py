@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from typing import Callable
 
 import pytest
 
+from openjiuwen.core.common.run_context import RunContext
 from openjiuwen.core.events import Event, ExtensionEventBus
 from openjiuwen.core.events.builtins.event_types.tool_call import TOOL_CALL
 from openjiuwen.core.events.builtins.event_types.tool_check import TOOL_CHECK, ToolCheckInput, ToolCheckOutput
@@ -30,7 +32,9 @@ from openjiuwen.core.events.types import HandlerLevel
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.factory import create_deep_agent
+from openjiuwen.harness.rails.base import DeepAgentRail
 from tests.system_tests.agent.react_agent.interrupt.test_base import assert_answer_result
 from tests.unit_tests.core.events.conftest import (
     PROBE_ECHO_TOOL_NAME,
@@ -182,6 +186,62 @@ async def test_text_invoke_traces_turn_start_then_turn_complete(tmp_path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_turn_start_ops_tool_call_scopes_run_context_to_direct_calls(tmp_path, invoke_counter: list[int]) -> None:
+    """Tool rails see isolated request data only during the originating turn.start task."""
+    seen: list[str | None] = []
+    results = []
+
+    class CaptureContext(DeepAgentRail):
+        async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
+            run = ctx.extra.get("run_context")
+            seen.append(run.extra["request"]["id"] if run else None)
+            if run:
+                run.extra["request"]["id"] = "modified"
+
+    async def probe(event: Event, ops: EventHandlerOps, event_next: EventNext) -> object:
+        async def call() -> None:
+            output = await ops.tool.call(PROBE_ECHO_TOOL_NAME, {"payload": "ping"})
+            results.append(output.result)
+
+        await call()
+        if event.event_type == TURN_START:
+            await asyncio.create_task(call())
+            await call()
+        return await event_next(event)
+
+    bus = await build_extension_bus()
+    for event_type in (TURN_START, TURN_COMPLETE):
+        bus.register_event_handler(event_type, probe, {}, HandlerLevel.USER)
+    mock_llm = MockLLMModel()
+    mock_llm.set_responses([create_text_response("done")])
+    session_id = uuid.uuid4().hex
+    context = RunContext(extra={"request": {"id": "original"}})
+    async with harness_runner(bus=bus):
+        agent = create_deep_agent(
+            model=fake_model(),
+            card=AgentCard(id=uuid.uuid4().hex, name="TurnOps"),
+            tools=[probe_echo_tool(invoke_counter)],
+            rails=[CaptureContext()],
+            **default_agent_options(tmp_path),
+        )
+        try:
+            with patch_mock_llm(mock_llm):
+                result = await Runner.run_agent(
+                    agent=agent,
+                    inputs={"query": "probe", "conversation_id": session_id, "run": {"context": context}},
+                )
+        finally:
+            get_agent_runtime().unbind(session_id, agent)
+            await agent.aclose()
+
+    assert_answer_result(result)
+    assert invoke_counter == [4]
+    assert results == [{"echo": "ping"}] * 4
+    assert seen == ["original", None, "original", None]
+    assert context.extra["request"]["id"] == "original"
+
+
+@pytest.mark.asyncio
 async def test_extension_turn_complete_rewrites_terminal_output(tmp_path) -> None:
     """USER handler may normalize terminal text via turn.complete output."""
 
@@ -258,7 +318,6 @@ async def test_tool_round_traces_full_agent_loop_event_order(
                 **default_agent_options(tmp_path),
             )
             get_agent_runtime().bind(session_id, sibling)
-            agent.react_agent.set_runtime_context(is_team_agent=True)
         try:
             with patch_mock_llm(mock_llm):
                 result = await Runner.run_agent(

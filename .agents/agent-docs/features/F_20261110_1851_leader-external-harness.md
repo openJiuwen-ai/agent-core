@@ -3,7 +3,6 @@ id: F_20261110_1851_leader-external-harness
 title: Leader 三方 Harness 插拔实施与决策归档
 type: F
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules: [agent_teams]
 files:
   - openjiuwen/agent_teams/spawn/external_leader.py
@@ -117,7 +116,7 @@ pause 降级为 no-op"的表述针对子进程适配器 runtime，未改。
 | --- | --- | --- | --- |
 | 外部 Leader 无 swarmflow / `async_task*` | 已解决（2026-11-10） | 见文末修订 | — |
 | 外部 Leader 的 swarmflow 未跑过真实 worker | 已验证（2026-11-10） | 见文末真实 CLI 验证 | — |
-| 外部 Leader 无 fork / checkpoint 工具 | 有意取舍 | spec 校验拒绝 `enable_fork` | 复用外部会话 fork（F_115） |
+| 外部 Leader 无 fork / checkpoint 工具 | 部分解决（2026-12-03） | 可从原生队友 fork；Leader 自身仍不能作为来源，也没有 `checkpoint` | 见 F_20261203_2023_external-leader-native-fork；以 Leader 为来源可复用外部会话 fork（F_115） |
 | CLI 压缩上下文可能丢失 `build_team` 披露的准则 | 未验证 | 仅 `bootstrap_mode="leader"` 受影响 | 实测后决定是否改走 tracker 投递 |
 | Leader 失败无可靠性通道 | 部分解决（2026-11-10） | 失败 turn 以 `task_failed` 帧上流；没有重试与状态置 ERROR | 需要时为 Leader 设计独立的上报面 |
 | 暂停的轮次不自动续跑 | 有意取舍 | 需要新输入唤起 | — |

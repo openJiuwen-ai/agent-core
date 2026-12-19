@@ -21,6 +21,7 @@ from openjiuwen.core.foundation.llm import (
     ToolMessage,
     UserMessage,
 )
+from openjiuwen.core.foundation.llm.utils.provider_error import is_provider_billing_error
 from openjiuwen.core.runner.callback.errors import AbortError
 from openjiuwen.core.single_agent.rail.base import (
     MODEL_VISIBLE_OUTPUT_EMITTED_KEY,
@@ -200,6 +201,8 @@ def _classify_transient_failure(exc: Optional[BaseException]) -> _TransientDecis
     client_decision = _client_retry_decision(chain)
     if client_decision is not None:
         return client_decision
+    if any(is_provider_billing_error(str(item), status_code=_status_code_of(item)) for item in chain):
+        return _TransientDecision(retryable=False)
     message = " ".join(str(item) for item in chain).lower()
     if any(marker in message for marker in _NON_RETRYABLE_TEXT_MARKERS):
         return _TransientDecision(retryable=False)

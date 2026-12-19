@@ -41,6 +41,7 @@ from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.stream.base import OutputSchema, StreamMode
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgentConfig
+from openjiuwen.core.single_agent.prompts.builder import PromptSection
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentCallbackEvent,
@@ -391,6 +392,28 @@ def test_prompt_attachment_reminder_is_not_in_static_system_prompt() -> None:
     reloaded_prompt = agent._react_agent.config.prompt_template[0]["content"]
     assert "updated identity" in reloaded_prompt
     assert "<prompt-attachment>" not in reloaded_prompt
+
+
+def test_base_prompt_sections_are_registered_at_startup_and_hot_reload() -> None:
+    def config(task: str) -> DeepAgentConfig:
+        return DeepAgentConfig(
+            language="en",
+            system_prompt_sections=(
+                PromptSection("agent_role", {"en": "Role"}, priority=10),
+                PromptSection("task_execution_and_verification", {"en": task}, priority=15),
+            ),
+        )
+
+    agent = DeepAgent(AgentCard(name="flat-prompt")).configure(config("First task"))
+    assert set(agent.system_prompt_builder.get_all_sections()) == {"agent_role", "task_execution_and_verification"}
+    assert agent.system_prompt_builder.build() == "Role\n\nFirst task"
+    assert agent.react_agent.config.prompt_template == [{"role": "system", "content": ""}]
+
+    agent.configure(config("Updated task"))
+    assert set(agent.system_prompt_builder.get_all_sections()) == {"agent_role", "task_execution_and_verification"}
+    assert agent.system_prompt_builder.build() == "Role\n\nUpdated task"
+    assert agent.react_agent.prompt_builder is agent.system_prompt_builder
+    assert agent.react_agent.config.prompt_template == [{"role": "system", "content": ""}]
 
 
 @pytest.mark.asyncio

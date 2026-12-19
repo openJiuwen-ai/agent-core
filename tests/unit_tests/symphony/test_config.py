@@ -156,39 +156,68 @@ def test_disabled_groups_are_still_validated_and_both_can_be_disabled():
     assert not config.retrieval.enabled and not config.orchestration.enabled
 
 
-def test_configuration_does_not_resolve_paths_or_read_environment(monkeypatch):
-    def unexpected(*args, **kwargs):
-        raise AssertionError("配置构造不应访问文件系统")
+def _patch_path_method(monkeypatch, names):
+    """Patch Path methods with a guard that stays inert outside the armed window.
 
-    for name in ("resolve", "exists", "is_dir", "mkdir", "read_text"):
-        monkeypatch.setattr(Path, name, unexpected)
+    These tests patch methods on the ``Path`` class itself. Anything running
+    during fixture teardown or pytest session finish (report plugins, cache
+    writes, tmp-path factories) also calls Path.exists()/is_dir() on real
+    paths; a guard that always raises turns that into an INTERNALERROR which
+    kills the whole test session. The returned state arms the guard only
+    while the config under test is being constructed.
+    """
+    originals = {name: getattr(Path, name) for name in names}
+    state = {"armed": False}
+
+    def make_guard(name, original):
+        def guard(*args, **kwargs):
+            if state["armed"]:
+                raise AssertionError("Path method called while building the config")
+            return original(*args, **kwargs)
+
+        return guard
+
+    for name in names:
+        monkeypatch.setattr(Path, name, make_guard(name, originals[name]))
+    return state
+
+
+def test_configuration_does_not_resolve_paths_or_read_environment(monkeypatch):
+    state = _patch_path_method(
+        monkeypatch, ("resolve", "exists", "is_dir", "mkdir", "read_text")
+    )
     monkeypatch.setenv("SYMPHONY_DISCOVERY_MAX_RESULTS", "999")
-    config = target.SymphonyConfig.model_validate({
-        "capability": {"sources": [{"type": "expert", "root": Path("missing/../capabilities")}]},
-        "storage": {"artifact_root": Path("./artifacts")},
-    })
-    assert config.capability.sources[0].root == "missing/../capabilities"
-    assert config.storage.artifact_root == "artifacts"
-    assert config.retrieval.output.max_results == 10
-    assert target.SymphonyConfig.model_validate_json(config.model_dump_json()) == config
+    state["armed"] = True
+    try:
+        config = target.SymphonyConfig.model_validate({
+            "capability": {"sources": [{"type": "expert", "root": Path("missing/../capabilities")}]},
+            "storage": {"artifact_root": Path("./artifacts")},
+        })
+        assert config.capability.sources[0].root == str(Path("missing/../capabilities"))
+        assert config.storage.artifact_root == str(Path("./artifacts"))
+        assert config.retrieval.output.max_results == 10
+        assert target.SymphonyConfig.model_validate_json(config.model_dump_json()) == config
+    finally:
+        state["armed"] = False
 
 
 def test_root_category_path_is_serialized_without_loading(monkeypatch):
-    def unexpected(*args, **kwargs):
-        raise AssertionError("根分类路径不应在配置阶段读取")
-
-    monkeypatch.setattr(Path, "read_text", unexpected)
-    config = target.SymphonyConfig.model_validate({
-        **MINIMAL,
-        "retrieval": {"index_build": {
-            "structure": {"root_categories": Path("./categories.yaml")},
-            "output": {"display_capability_root": Path("./display")},
-        }},
-    })
-    assert config.retrieval.index_build.structure.root_categories == "categories.yaml"
-    assert config.retrieval.index_build.output.display_capability_root == "display"
-    assert config.capability.sources[0].root == "./capabilities"
-    assert target.SymphonyConfig.model_validate_json(config.model_dump_json()) == config
+    state = _patch_path_method(monkeypatch, ("read_text",))
+    state["armed"] = True
+    try:
+        config = target.SymphonyConfig.model_validate({
+            **MINIMAL,
+            "retrieval": {"index_build": {
+                "structure": {"root_categories": Path("./categories.yaml")},
+                "output": {"display_capability_root": Path("./display")},
+            }},
+        })
+        assert config.retrieval.index_build.structure.root_categories == str(Path("./categories.yaml"))
+        assert config.retrieval.index_build.output.display_capability_root == str(Path("./display"))
+        assert config.capability.sources[0].root == "./capabilities"
+        assert target.SymphonyConfig.model_validate_json(config.model_dump_json()) == config
+    finally:
+        state["armed"] = False
 
 
 def _example(model):

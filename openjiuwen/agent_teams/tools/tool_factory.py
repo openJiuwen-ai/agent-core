@@ -286,7 +286,7 @@ def create_team_tools(
     # → identical to the pre-evolvable ``make_translator`` closure.
     cache = agent_team.workspace_cache
     t = make_translator(lang, ws_cache=cache)
-    loader = make_template_loader(cache)
+    loader = make_template_loader(cache, message_delivery_modes=agent_team.enable_message_delivery_modes)
     task_mgr = agent_team.task_manager
     msg_mgr = agent_team.message_manager
     # Variant selection is a construction-time table lookup: every tool below
@@ -351,6 +351,7 @@ def create_team_tools(
             t,
             desc_key=_VIEW_TASK_DESC_KEY[dispatch_mode],
             language=lang,
+            review_enabled=agent_team.task_verification_enabled(),
         ),
         "claim_task": ClaimTaskTool(task_mgr, t),
         "submit_plan": SubmitPlanTool(task_mgr, t),
@@ -471,6 +472,11 @@ def create_team_tools(
     # list.
     if not agent_team.fork_enabled():
         allowed = allowed - {"checkpoint", "list_checkpoints"}
+    # Task verification (F_62): with it off no task carries reviewers, so a
+    # member is never asked to rule on one. ``verify_task`` goes with the
+    # verify-gate prose the member's policy drops on the same flag.
+    if not agent_team.task_verification_enabled():
+        allowed = allowed - {"verify_task"}
     # Member subtasks (F_128 / F_129): a scheduled member's ``create_task`` and
     # ``update_task`` exist only when the team allows splitting. The leader's
     # are never gated by it.

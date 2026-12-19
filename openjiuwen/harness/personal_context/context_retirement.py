@@ -15,7 +15,7 @@ import stat
 import time
 import uuid
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from filelock import FileLock, Timeout
 
@@ -268,19 +268,62 @@ def _retire(home: Path, relative: str, active_ids: tuple[str, ...] | None, kind:
     }
 
 
-def retire_page(home: Path, relative: str, active_ids: tuple[str, ...] | None = None) -> dict:
+def retire_page(
+    home: Path, relative: str, active_ids: tuple[str, ...] | None = None, *, defer_levels: bool = False,
+) -> dict:
     """Record intent, then atomically move one body on the same filesystem.
 
     The caller holds context_update.lock throughout this operation. A record with
     no .body is a prepared or already cleaned record, never an instruction to touch
     the original path. This module never restores an old body over published data.
     """
-    return _retire(home, relative, active_ids, "page")
+    result = _retire(home, relative, active_ids, "page")
+    if not defer_levels:
+        remove_retired_levels(home, [relative])
+    return result
 
 
-def retire_empty_topic(home: Path, relative: str, active_ids: tuple[str, ...] | None = None) -> dict:
+def retire_empty_topic(
+    home: Path, relative: str, active_ids: tuple[str, ...] | None = None, *, defer_levels: bool = False,
+) -> dict:
     """Atomically retire a topic containing only description.md under the same lock."""
-    return _retire(home, relative, active_ids, "topic")
+    result = _retire(home, relative, active_ids, "topic")
+    if not defer_levels:
+        remove_retired_levels(home, [str(PurePosixPath(relative) / "description.md")])
+    return result
+
+
+def remove_retired_levels(home: Path, relatives: list[str]) -> None:
+    """Update the small level table once per retirement batch without Core imports."""
+    path = _safe_path(home, "state/context_levels.json")
+    if not path.exists() or not relatives:
+        return
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("invalid Context processing level table")
+    for relative in relatives:
+        value.pop(relative, None)
+    _write_record(path, value)
+
+
+def recover_retired_levels(home: Path) -> None:
+    """Finish the level-table side of a worker interrupted after a body move."""
+    table = _safe_path(home, "state/context_levels.json")
+    retired = _safe_path(home, "state/context-retired")
+    if not table.exists() or not retired.exists():
+        return
+    removed = []
+    for entry in retired.glob("*.json"):
+        record_path = _safe_path(retired, entry.name)
+        if not _safe_path(retired, entry.stem + ".body").exists():
+            continue
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        relative = record["relative_path"]
+        if record["kind"] == "topic":
+            relative = str(PurePosixPath(relative) / "description.md")
+        if not _safe_path(home, "workspace/context/" + relative).exists():
+            removed.append(relative)
+    remove_retired_levels(home, removed)
 
 
 def _remove_body(path: Path, kind: str) -> None:
@@ -366,6 +409,13 @@ def cleanup_retired(home: Path, *, seconds: float = 0.02, max_records: int = 32)
                                     continue
                                 if time.monotonic() >= deadline:
                                     break
+                                relative = record["relative_path"]
+                                if kind == "topic":
+                                    relative = str(PurePosixPath(relative) / "description.md")
+                                if body_path.exists() and not _safe_path(
+                                    home, "workspace/context/" + relative,
+                                ).exists():
+                                    remove_retired_levels(home, [relative])
                                 _remove_body(body_path, kind)
                                 record_path.unlink(missing_ok=True)
                                 removed += 1

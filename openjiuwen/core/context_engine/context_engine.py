@@ -746,7 +746,23 @@ class ContextEngine:
             return
         session_id = session.get_session_id()
         states = dict()
-        if context_ids is None:
+        explicit_ids = context_ids is not None
+        if explicit_ids:
+            # Partial save: start from the complete persisted mapping so a
+            # batch save never erases contexts that are persisted but not
+            # loaded in this session (e.g. another sub-agent's context).
+            # Entries actually saved below overwrite their persisted
+            # snapshots; requested-but-not-loaded contexts keep their old
+            # state instead of being dropped.
+            if hasattr(session, "get_state"):
+                existing_states = session.get_state("context")
+            elif hasattr(session, "_inner"):
+                existing_states = getattr(session, "_inner").get_state("context") if session else None
+            else:
+                existing_states = None
+            if isinstance(existing_states, dict):
+                states.update(existing_states)
+        else:
             context_ids = [
                 context.context_id()
                 for context_id, context in self._context_pool.items()

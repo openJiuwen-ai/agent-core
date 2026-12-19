@@ -8,6 +8,10 @@ alwaysApply: false
 
 # Testing Rules
 
+## Document Governance Tasks
+
+For M/D/F/S/B/P governance and related skill/template/rule maintenance, select existing document checks and document tests for the actual naming, metadata associations/backlinks, type, lifecycle, references and indexes changed. Text-only maintenance checks instructions, links and applicable examples; changes to document validators/tests require relevant authorized regressions. This scope alone does not require product-wide tests or product-wide coverage. Skill/template/rule files themselves do not enter asset governance. Follow the [scoped verification guidance](../skills/verification-loop/SKILL.md#document-governance-and-skill-maintenance); the generic product-test examples below do not override it. [来源摘录](../../.agents/agent-docs/history/document-governance/source-c9-document-governance-boundaries.md#testing-rule)。
+
 ## Test Location
 
 - Prefer targeted unit tests that mirror the source path.

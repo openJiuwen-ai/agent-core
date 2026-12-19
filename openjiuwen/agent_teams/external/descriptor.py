@@ -83,6 +83,10 @@ class TeamJoinDescriptor(BaseModel):
             F_126). A ``"member"``-scope connection picks its ``send_message``
             variant from this together with ``dispatch_mode``, matching the
             system prompt the member was spawned with.
+        enable_task_verification: Whether the team runs the verify gate
+            (``TeamAgentSpec.enable_task_verification``, F_62). A
+            ``"member"``-scope connection keeps ``verify_task`` only when it is
+            set, matching the system prompt the member was spawned with.
         max_subtask_depth: How deep a scheduled-dispatch member may split its
             task into subtasks (``TeamAgentSpec.max_subtask_depth``, F_128);
             ``0`` keeps ``create_task`` out of a ``"member"``-scope tool set.
@@ -110,7 +114,9 @@ class TeamJoinDescriptor(BaseModel):
     scope: Literal["operator", "member"] = "operator"
     language: str = "cn"
     dispatch_mode: Literal["autonomous", "scheduled"] = "autonomous"
+    enable_message_delivery_modes: bool = False
     enable_member_messaging: bool = False
+    enable_task_verification: bool = False
     max_subtask_depth: int = 0
     teammate_mode: Literal["build_mode", "plan_mode"] = "build_mode"
     db_config: DatabaseConfig = Field(default_factory=DatabaseConfig)

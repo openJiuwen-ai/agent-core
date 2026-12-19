@@ -11,7 +11,7 @@ Your identity, your channels and how you work are covered in the *Team Role* sec
 ## For anything marked `for="controller"`, autonomous behavior is strictly forbidden
 
 - Do not reply to the sender / assigner, including via `send_message`;
-- Do not autonomously call `member_complete_task`, `claim_task`, `verify_task`, file tools, shell tools, or any other tool to respond or make progress;
+- Do not autonomously call `member_complete_task`, `claim_task`, file tools, shell tools, or any other tool to respond or make progress;
 - Do not express intent or make commitments in plain text (acknowledging an assignment to the team, promising a delivery time, ...).
 
 **Stay silent** and act **only** after the controller follows up via the Inbox with an explicit instruction. A task-assignment notification is no exception: do not start it, do not complete it, do not acknowledge it — wait for the controller.

@@ -121,6 +121,10 @@ class HarnessIOAdapter:
             DeepAgent round emits, so a consumer that already renders those
             sees the failure. For a host with nowhere else to report it.
             Ignored when ``emit_turn_lifecycle`` already reports every turn.
+        emit_turn_answer: Project a finished turn's final output as the
+            ``answer`` chunk a DeepAgent round ends with, so a consumer that
+            commits a reply on that chunk commits this one. Ignored when
+            ``emit_turn_lifecycle`` already reports every turn.
         auto_approve_tools: When ``True`` provider tool-approval requests are
             allowed without asking; when ``False`` they surface as
             ``__interaction__`` chunks resolved by ``{"approved": bool}``.
@@ -141,6 +145,7 @@ class HarnessIOAdapter:
         event_observer: EventObserver | None = None,
         emit_turn_lifecycle: bool = False,
         emit_turn_failure: bool = False,
+        emit_turn_answer: bool = False,
         auto_approve_tools: bool = True,
         stop_on_unsupported_force_abort: bool = False,
         provider_interaction_handler: ProviderInteractionHandler | None = None,
@@ -149,6 +154,7 @@ class HarnessIOAdapter:
         self._event_observer = event_observer
         self._emit_turn_lifecycle = emit_turn_lifecycle
         self._emit_turn_failure = emit_turn_failure
+        self._emit_turn_answer = emit_turn_answer
         self._auto_approve_tools = auto_approve_tools
         self._provider_interaction_handler = provider_interaction_handler
         self._stop_on_unsupported_force_abort = stop_on_unsupported_force_abort
@@ -156,7 +162,17 @@ class HarnessIOAdapter:
         self._event_task: asyncio.Task[None] | None = None
         self._stopped = True
         self._output_index = 0
+        # Output ids are only unique within a turn (Claude numbers messages
+        # per turn), so both buffers start over when a turn starts.
         self._output_text: dict[str, str] = {}
+        # Answer text emitted since the turn started or its last tool call:
+        # the reply segment a host shows as one bubble.
+        self._answer_segment: list[str] = []
+        # Whether the turn streamed any answer text at all. Once it has, the
+        # provider's ``final_output`` may only be that text again (Claude
+        # falls back to the last text it saw), so it never stands in for an
+        # empty closing segment.
+        self._turn_streamed_answer = False
         self._pending: dict[str, _PendingInteraction] = {}
         self._tool_gateway: ToolGateway | None = None
         self._lifecycle_lock = asyncio.Lock()
@@ -465,20 +481,56 @@ class HarnessIOAdapter:
                 if observer is not None:
                     await observer(envelope)
                 payload = envelope.event
+                if isinstance(payload, TurnLifecycleEvent) and payload.kind is TurnEventKind.STARTED:
+                    self._output_text.clear()
+                    self._answer_segment.clear()
+                    self._turn_streamed_answer = False
                 if isinstance(payload, OutputEvent):
                     chunk = self._project_output(payload)
                 elif isinstance(payload, ItemLifecycleEvent):
                     chunk = self._project_item(envelope.item_id, payload)
                 elif isinstance(payload, TurnLifecycleEvent) and self._emit_turn_lifecycle:
                     chunk = self._project_turn_lifecycle(envelope.turn_id, payload)
-                elif isinstance(payload, TurnLifecycleEvent) and self._emit_turn_failure:
-                    chunk = self._project_turn_failure(envelope.turn_id, payload)
+                elif isinstance(payload, TurnLifecycleEvent):
+                    chunk = self._project_turn_terminal(envelope.turn_id, payload)
                 else:
                     chunk = None
                 if chunk is not None:
                     await self._output_queue.put(chunk)
         finally:
             await cursor.aclose()
+
+    def _project_turn_terminal(self, turn_id: str | None, event: TurnLifecycleEvent) -> OutputSchema | None:
+        """Project a terminal turn the host asked to hear about; None otherwise."""
+        if self._emit_turn_failure and event.kind is TurnEventKind.FAILED:
+            return self._project_turn_failure(turn_id, event)
+        if self._emit_turn_answer and event.kind is TurnEventKind.FINISHED:
+            return self._project_turn_answer(event)
+        return None
+
+    def _project_turn_answer(self, event: TurnLifecycleEvent) -> OutputSchema | None:
+        """Project a finished turn's closing reply as a DeepAgent ``answer`` chunk.
+
+        The answer is the reply segment the turn streamed since its last tool
+        call, not the provider's ``final_output`` alone: a consumer replaces the
+        segment's accumulated deltas with the answer, and a turn that answered a
+        steered message in a cycle of its own streamed more than its last
+        message. ``final_output`` stands in only when the turn streamed no
+        answer text at all: after a tool call that nothing followed it is no
+        new reply -- a provider reports the text it last saw there, which the
+        host already showed before the call -- so the turn closes without one.
+        """
+        text = "".join(self._answer_segment)
+        if not text and not self._turn_streamed_answer:
+            final_output = event.result.final_output if event.result is not None else None
+            text = final_output if isinstance(final_output, str) else ""
+        if not text:
+            return None
+        return OutputSchema(
+            type="answer",
+            index=self._next_output_index(),
+            payload={"output": text, "result_type": "answer"},
+        )
 
     def _project_turn_failure(self, turn_id: str | None, event: TurnLifecycleEvent) -> OutputSchema | None:
         """Project a failed turn as a DeepAgent ``task_failed`` frame; None for any other turn event."""
@@ -533,6 +585,9 @@ class HarnessIOAdapter:
             return None
         if not emitted:
             return None
+        if output.channel is OutputChannel.ANSWER:
+            self._answer_segment.append(emitted)
+            self._turn_streamed_answer = True
         chunk_type = "llm_reasoning" if output.channel is OutputChannel.REASONING else "llm_output"
         return OutputSchema(
             type=chunk_type,
@@ -548,6 +603,9 @@ class HarnessIOAdapter:
     def _project_item(self, item_id: str | None, item: ItemLifecycleEvent) -> OutputSchema | None:
         if item.item_type != "tool":
             return None
+        # A tool call closes the reply segment before it, as it does in a host
+        # that turns the call into a bubble boundary.
+        self._answer_segment.clear()
         data = json_value_to_builtin(item.data)
         if not isinstance(data, dict):
             return None

@@ -17,6 +17,7 @@ from openjiuwen.core.common.security.path_checker import is_sensitive_path
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 from openjiuwen.harness.personal_context.path_safety import validate_service_id
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
+from openjiuwen.harness.schema.config import VisionModelConfig, is_vision_model_config_complete
 
 Provider = Literal[
     "local_files",
@@ -379,6 +380,11 @@ class PersonalContextConfig(BaseModel):
     )
     model_client: ModelClientConfig | None = Field(default=None, repr=False)
     model_request: ModelRequestConfig | None = None
+    vision_mode: Literal["auto", "off"] = "auto"
+    native_image_support: bool | None = Field(default=False, strict=True)
+    vision_model_config: VisionModelConfig | None = Field(default=None, repr=False)
+    vision_model_client: ModelClientConfig | None = Field(default=None, repr=False)
+    vision_model_request: ModelRequestConfig | None = Field(default=None, repr=False)
     fetch_services: tuple[PersonalContextFetchServiceConfig, ...]
 
     @classmethod
@@ -432,6 +438,20 @@ class PersonalContextConfig(BaseModel):
             if provider_counts[service.provider] > 20:
                 raise ValueError(f"{service.provider} may define at most 20 fetch services")
         has_client = self.model_client is not None
+        if self.vision_model_request is not None and self.vision_model_client is None:
+            raise ValueError("vision_model_request requires vision_model_client")
+        if self.vision_model_client is not None and self.vision_model_request is None:
+            client = self.vision_model_client
+            selected = self.vision_model_config
+            if selected is None or not selected.model.strip() or not selected.base_url.strip():
+                raise ValueError("vision_model_client requires a matching vision model configuration")
+            if selected.api_key != client.api_key or selected.base_url != client.api_base:
+                raise ValueError("vision_model_client requires a matching vision model configuration")
+        elif (
+            self.vision_model_client is None and self.vision_model_config is not None
+            and not is_vision_model_config_complete(self.vision_model_config)
+        ):
+            raise ValueError("vision_model_config must be complete")
         has_request = self.model_request is not None
         if has_client != has_request:
             raise ValueError("model_client and model_request must be provided together")

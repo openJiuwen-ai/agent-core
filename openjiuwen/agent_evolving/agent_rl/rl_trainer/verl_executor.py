@@ -29,6 +29,7 @@ Class hierarchy::
 """
 
 import importlib
+import importlib.util
 import inspect
 from abc import abstractmethod
 from copy import deepcopy
@@ -123,7 +124,16 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
 
     @staticmethod
     def _detect_tensordict_worker_api() -> bool:
+        """Whether the actor workers take TensorDict (verl >= 0.8) or DataProto.
+
+        The helpers the tensordict path needs exist on 0.7 as well, so capability
+        alone does not tell the versions apart: 0.7's ``compute_log_prob`` still
+        takes a ``DataProto`` and reads ``data.meta_info``. ``fsdp_workers`` is
+        the module 0.8 moved away from, so its presence marks the old protocol.
+        """
         try:
+            if importlib.util.find_spec("verl.workers.fsdp_workers") is not None:
+                return False
             padding = importlib.import_module("verl.workers.utils.padding")
             return (
                 hasattr(DataProto, "to_tensordict")
@@ -140,6 +150,33 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
         from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
         return tu, left_right_2_no_padding, no_padding_2_padding
+
+    def actor_global_mini_batch_size(self) -> int:
+        """Global mini-batch the actor update requires.
+
+        The worker splits it across DP ranks, so the batch handed to
+        ``update_actor`` must be a multiple of ``ppo_mini_batch_size * rollout.n``
+        (see ``ppo_step._run_data_alignment``, which floors to the same value).
+        """
+        actor_cfg = self.config.actor_rollout_ref.actor
+        rollout_n = self.config.actor_rollout_ref.rollout.n or 1
+        return max(1, int(actor_cfg.ppo_mini_batch_size or 1) * max(1, int(rollout_n)))
+
+    def _log_prob_size_divisor(self) -> int:
+        """Rows one ``compute_log_prob`` call must divide into evenly.
+
+        Every DP rank asserts ``size % micro_batch_size_per_gpu == 0``, so the
+        padded size has to cover world size *and* the micro batch.
+        """
+        micro_batch_size = (
+            self.config.actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu
+        )
+        world_size = self.actor_rollout_wg.world_size
+        return max(1, world_size * max(1, int(micro_batch_size or 1)))
+
+    def _pad_for_log_prob(self, batch):
+        """Pad *batch* so one ``compute_log_prob`` dispatch divides evenly."""
+        return pad_dataproto_to_divisor(batch, self._log_prob_size_divisor())
 
     # -- rollout lifecycle (abstract) ----------------------------------------
 
@@ -219,9 +256,7 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
 
     def compute_old_log_prob(self, batch, metrics):
         """Computes the actor's log probabilities and entropy."""
-        batch, unpad_at = pad_dataproto_to_divisor(
-            batch, self.actor_rollout_wg.world_size
-        )
+        batch, unpad_at = self._pad_for_log_prob(batch)
         self.pad_size = unpad_at
 
         if getattr(self, "preserve_provided_old_log_probs", False) and "old_log_probs" in batch.batch:
@@ -516,7 +551,13 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
                     temperature=self.config.actor_rollout_ref.rollout.temperature,
                 )
                 actor_output = self.actor_rollout_wg.update_actor(batch_td)
-                actor_metrics = rename_dict(tu.get(actor_output, "metrics"), "actor/")
+                raw_actor_metrics = tu.get(actor_output, "metrics")
+                if raw_actor_metrics:
+                    actor_metrics = reduce_metrics(
+                        rename_dict(raw_actor_metrics, "actor/")
+                    )
+                else:
+                    actor_metrics = {}
                 if "actor/mfu" in actor_metrics:
                     actor_metrics["perf/mfu/actor"] = actor_metrics.pop("actor/mfu")
             else:

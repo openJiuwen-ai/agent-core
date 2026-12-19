@@ -349,3 +349,66 @@ def test_legacy_adx_provider_aliases():
 
     assert yuanrong.build_yuanrong_shared_scope_key is adx.build_adx_shared_scope_key
     assert yuanrong.delete_yuanrong_sandbox is adx.delete_adx_sandbox
+
+
+def test_download_hard_link_fallback_keeps_non_overwrite_and_cleans_up(monkeypatch, tmp_path: Path):
+    """When os.link is unsupported (FAT32/exFAT/network mounts), the fallback
+    copy must (1) succeed onto a fresh target, (2) refuse to overwrite an
+    existing target without a check-then-write race, and (3) never leave a
+    partial file behind when the copy itself fails."""
+    import asyncio
+    import contextlib
+
+    from openjiuwen.core.sys_operation.sandbox.gateway.gateway import SandboxEndpoint
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx
+    from openjiuwen.extensions.sys_operation.sandbox.providers.adx import AdxFSProvider
+
+    provider = AdxFSProvider(SandboxEndpoint(base_url="http://example.test"))
+    payload = b"hard-link-fallback-payload"
+
+    class _FakeContent:
+        async def iter_chunked(self, _size):
+            yield payload
+
+    class _FakeResponse:
+        content = _FakeContent()
+
+    @contextlib.asynccontextmanager
+    async def fake_open_download(_path):
+        yield _FakeResponse()
+
+    monkeypatch.setattr(provider, "_open_download", fake_open_download)
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("cross-device link not supported")
+
+    monkeypatch.setattr(adx.os, "link", _boom)
+
+    async def _drive(local_path):
+        return await provider.download_file("/remote/file.bin", str(local_path), overwrite=False)
+
+    # 1) Fresh target: fallback copy succeeds, content intact, no temp left.
+    fresh = tmp_path / "fresh.bin"
+    res = asyncio.run(_drive(fresh))
+    assert res.code == StatusCode.SUCCESS.code
+    assert fresh.read_bytes() == payload
+    assert not list(tmp_path.glob("*.tmp"))
+
+    # 2) Existing target: exclusive creation refuses; original bytes survive.
+    existing = tmp_path / "existing.bin"
+    existing.write_bytes(b"original")
+    res = asyncio.run(_drive(existing))
+    assert res.code != StatusCode.SUCCESS.code
+    assert existing.read_bytes() == b"original"
+
+    # 3) Failed copy: no partial target is left behind for other processes.
+    broken = tmp_path / "broken.bin"
+    monkeypatch.setattr(
+        "openjiuwen.extensions.sys_operation.sandbox.providers.adx.shutil.copyfileobj",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with contextlib.suppress(Exception):
+        res = asyncio.run(_drive(broken))
+    assert res.code != StatusCode.SUCCESS.code
+    assert not broken.exists()
+    assert not list(tmp_path.glob("*.tmp"))

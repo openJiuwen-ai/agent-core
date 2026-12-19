@@ -424,6 +424,72 @@ async def test_prompt_attachment_manager_section_is_unique_inside_session():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_group_changed", [False, True])
+async def test_long_attachment_delta_keeps_all_removals(other_group_changed):
+    session_id = "sess1"
+    manager = PromptAttachmentManager(language="en", group_after_user_message=True)
+    context = SessionModelContext(
+        "ctx", session_id, ContextEngineConfig(),
+        history_messages=[UserMessage(content="query")], processors=[],
+    )
+    for section, kind in (("project.old", PromptAttachmentKind.FILE), ("skills.catalog", PromptAttachmentKind.SKILL)):
+        await manager.add_section(session_id=session_id, section=section, kind=kind, source="test", content=section)
+    await manager.sync_to_context(context, session_id)
+    await manager.clear_section(session_id=session_id, section="project.old")
+    await manager.clear_section(session_id=session_id, section="skills.catalog")
+
+    for index in range(5):
+        await manager.add_section(
+            session_id=session_id, section=f"runtime.{index}", kind=PromptAttachmentKind.RUNTIME,
+            source="test", content="x" * 12_000,
+        )
+    if other_group_changed:
+        await manager.add_section(
+            session_id=session_id, section="skills.new", kind=PromptAttachmentKind.SKILL,
+            source="test", content="New skill",
+        )
+    before = len(context.get_messages())
+    await manager.sync_to_context(context, session_id)
+    delta, = context.get_messages()[before:]
+    assert "- `project.old`\n- `skills.catalog`" in delta.content
+    assert "rendered content exceeded max_rendered_chars" in delta.content
+    assert len(delta.content) <= 48_000
+    assert await manager.sync_to_context(context, session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_attachment_delta_that_cannot_fit_removals_leaves_history_untouched():
+    session_id = "sess1"
+    manager = PromptAttachmentManager(language="en", group_after_user_message=True)
+    context = SessionModelContext(
+        "ctx", session_id, ContextEngineConfig(),
+        history_messages=[UserMessage(content="query")], processors=[],
+    )
+    sections = [f"retired.{index:03d}." + "x" * 64 for index in range(600)]
+    for section in sections:
+        await manager.add_section(
+            session_id=session_id, section=section, kind=PromptAttachmentKind.RUNTIME, source="test",
+            content="old runtime",
+        )
+    await manager.sync_to_context(context, session_id)
+    before = context.get_messages()
+    for item in await manager.collect_for_session(session_id):
+        await manager.remove_by_id(item.id, session_id=session_id)
+
+    with pytest.raises(ValueError, match="removal notices"):
+        await manager.sync_to_context(context, session_id)
+    assert context.get_messages() == before
+
+    for section in sections[:20]:
+        await manager.add_section(
+            session_id=session_id, section=section, kind=PromptAttachmentKind.RUNTIME, source="test",
+            content="old runtime",
+        )
+    removal = await manager.sync_to_context(context, session_id)
+    assert removal is not None and removal.content.count("- `retired.") == 580
+
+
+@pytest.mark.asyncio
 async def test_prompt_attachment_manager_filter_and_clear_interfaces():
     manager = PromptAttachmentManager()
     await manager.add_section(

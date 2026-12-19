@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from openjiuwen.agent_teams.team_workspace.workspace_cache import WorkspaceCache
     from openjiuwen.agent_teams.tools.member_options import MemberAgentTemplate, MemberBuiltinModel
 
+from openjiuwen.agent_teams._member_io import MemberPreparationCancelled, finish_member_io
 from openjiuwen.agent_teams.context import get_session_id
 from openjiuwen.agent_teams.i18n import t
 from openjiuwen.agent_teams.interaction.bridge_protocol import BridgeProtocolAdapter
@@ -141,9 +142,11 @@ class TeamBackend:
         current_model_provider: str | None = None,
         dispatch_mode: str = "autonomous",
         enable_task_verification: bool = False,
+        enable_message_delivery_modes: bool = False,
         enable_member_messaging: bool = False,
         max_subtask_depth: int = 0,
         enable_fork: bool = False,
+        leader_forkable: bool = True,
         enable_member_goal: bool = False,
         evolution_enabled: bool = True,
         member_workspace_prefix: bool = True,
@@ -228,6 +231,10 @@ class TeamBackend:
                 Unlike ``enable_hitt``, there is no ``build_team`` override:
                 fork is an execution-time optimization, not a team-shape
                 decision the leader gets to make per instance.
+            leader_forkable: Whether the leader holds a local conversation
+                a fork can inherit. False for a leader on a third-party
+                harness (``LeaderSpec.cli_agent``): forks then have to name
+                a native teammate as their ``fork_source``.
             external_cli_agents: Static launch configs for external CLI
                 agents (``TeamAgentSpec.external_cli_agents``). The
                 non-empty set of declared ``cli_agent`` names is the
@@ -337,6 +344,7 @@ class TeamBackend:
         self._enable_task_verification: bool = enable_task_verification
         # Peer messaging under scheduled dispatch (F_126): static spec gate,
         # read by the tool factory and the prompt builders.
+        self.enable_message_delivery_modes = enable_message_delivery_modes
         self._enable_member_messaging: bool = enable_member_messaging
         # Member subtasks under scheduled dispatch (F_128): static spec gate
         # and depth ceiling in one value.
@@ -450,6 +458,7 @@ class TeamBackend:
         # and whether the spawn tools expose fork properties at all,
         # so everything below stays dormant when fork is off.
         self._enable_fork: bool = enable_fork
+        self._leader_forkable: bool = leader_forkable
         # Capability gate for the per-member goal switch on ``spawn_teammate``.
         self._enable_member_goal: bool = enable_member_goal
         self._pending_forks: dict[str, dict] = {}  # member_name → {fork, since, source}
@@ -550,6 +559,30 @@ class TeamBackend:
         """
         return self._enable_member_goal
 
+    def leader_forkable(self) -> bool:
+        """Whether the leader's own conversation can be a fork source.
+
+        False for a leader on a third-party harness: it has no local
+        conversation to snapshot, so a fork must name a native teammate.
+        """
+        return self._leader_forkable
+
+    def fork_source_error(self, fork_source: str | None) -> str | None:
+        """Return why *fork_source* cannot be forked from, or None when it can.
+
+        Only a leader without a local conversation narrows the sources:
+        an omitted source defaults to the leader, so it is rejected too.
+        """
+        if self._leader_forkable:
+            return None
+        source = str(fork_source or "").strip()
+        if source and source != self.leader_member_name:
+            return None
+        return (
+            "fork_source must name a native in-process teammate: the leader runs on a "
+            "third-party harness and has no local conversation to inherit"
+        )
+
     def set_expert_fork_capture(self, capture: Callable[[str], "ForkContext"]) -> None:
         """Wire the in-process leader's member context capture callback."""
         self._expert_fork_capture = capture
@@ -563,6 +596,9 @@ class TeamBackend:
         capture = self._expert_fork_capture
         if not self.fork_enabled() or capture is None:
             raise ValueError("Expert fork requires enable_fork=True and in-process member spawning")
+        err = self.fork_source_error(source)
+        if err:
+            raise ValueError(err)
         return capture(source)
 
     def member_messaging_enabled(self) -> bool:
@@ -1251,13 +1287,8 @@ class TeamBackend:
 
         try:
             await self._spawn_and_publish(member_name, on_created)
-        except Exception:
-            await self.db.member.try_transition_member_status(
-                member_name,
-                self.team_name,
-                MemberStatus.STARTING,
-                MemberStatus.UNSTARTED,
-            )
+        except (Exception, MemberPreparationCancelled):
+            await self._rollback_member_claim(member_name, MemberStatus.STARTING, MemberStatus.UNSTARTED)
             raise
 
         return True
@@ -1286,6 +1317,13 @@ class TeamBackend:
         current = await self.db.member.get_member_status(self.team_name, member_name)
         return await self._recover_from(member_name, current)
 
+    async def _rollback_member_claim(
+        self, member_name: str, claimed: MemberStatus, source: MemberStatus,
+    ) -> None:
+        await finish_member_io(
+            self.db.member.try_transition_member_status(member_name, self.team_name, claimed, source)
+        )
+
     async def _recover_from(self, member_name: str, current: str | None) -> bool:
         """Claim ``member_name`` out of its already-read status ``current`` and restart it.
 
@@ -1313,6 +1351,9 @@ class TeamBackend:
 
         try:
             restarted = await self._on_member_restarted(member_name)
+        except MemberPreparationCancelled:
+            await self._rollback_member_claim(member_name, MemberStatus.RESTARTING, source)
+            raise
         except Exception as exc:
             team_logger.error("Failed to recover member {}: {}", member_name, exc)
             restarted = False
@@ -1430,6 +1471,7 @@ class TeamBackend:
             content=approval_payload,
             to_member_name=member_name,
             protocol="json",
+            meta={"delivery_source": "system"},
         )
         if not message_id:
             team_logger.error("Failed to persist tool approval for {} / {}", member_name, tool_call_id)
@@ -1647,12 +1689,18 @@ class TeamBackend:
             msg_id = await self.message_manager.send_message(
                 content=t("team.shutdown_request_content"),
                 to_member_name=member_name,
+                meta={"delivery_source": "system"},
             )
             if not msg_id:
                 team_logger.warning(f"Failed to send shutdown request message to member {member_name}")
 
         # Publish shutdown event (for cross-process notification to member)
         await self._publish_member_shutdown(member_name, force, target_status)
+        # Ownership of active tasks is intentionally left alone: a subsequent
+        # leader reassign from a departed owner takes the directed-pending
+        # path (pending + new assignee) so the replacement is not raced by the
+        # claimable pool. Bare reset into the pool remains an explicit
+        # leader/cancel_member choice when there is no designated replacement.
         team_logger.info(f"Shutdown request sent to member {member_name}")
         return MemberOpResult.success()
 
@@ -1733,7 +1781,8 @@ class TeamBackend:
             team_logger.info(f"Reset {reset_count} tasks from member {member_name}")
 
         success = await self.message_manager.send_message(
-            content=t("team.cancel_request_content"), to_member_name=member_name
+            content=t("team.cancel_request_content"), to_member_name=member_name,
+            meta={"delivery_source": "system"},
         )
         if not success:
             team_logger.error(f"Failed to send cancel request message to member {member_name}")
@@ -2285,6 +2334,7 @@ class TeamBackend:
             success = await self.message_manager.send_message(
                 content=content,
                 to_member_name=task.assignee,
+                meta={"delivery_source": "system"},
             )
             if not success:
                 team_logger.warning(f"Failed to send cancellation notification to assignee {task.assignee}")
@@ -3628,13 +3678,15 @@ class TeamBackend:
                 the member resident.
 
         Returns:
-            ``MemberOpResult`` — failure if the backend name is unknown, its
-            optional SDK is not installed, or the underlying ``spawn_member``
-            rejects the registration.
+            ``MemberOpResult`` — failure if the kind is not declared on the
+            spec, its optional SDK is not installed, or the underlying
+            ``spawn_member`` rejects the registration. A declared name the
+            known backends do not recognize is deferred, not rejected here:
+            it resolves through the ``team.create_harness`` extension chain
+            at creation time and fails explicitly there when no plugin
+            supplies a harness.
         """
         from openjiuwen.agent_teams.external.cli_agent.backends import (
-            available_backends,
-            is_known_backend,
             missing_sdk_requirement,
         )
 
@@ -3647,8 +3699,6 @@ class TeamBackend:
                 f"cli_agent '{cli_agent}' is not declared in TeamAgentSpec.external_cli_agents "
                 f"(declared: {declared}); add a static config entry for it first"
             )
-        if not is_known_backend(cli_agent):
-            return MemberOpResult.fail(f"Unknown cli_agent '{cli_agent}'; known: {', '.join(available_backends())}")
         # Fail at registration rather than at the lazy startup triggered by the
         # first message: the SDK is only imported when the member process is
         # spawned, which would otherwise surface as an opaque send failure.

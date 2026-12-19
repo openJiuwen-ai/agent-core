@@ -190,7 +190,6 @@ class ToutiaoReaderFetchService(ContextFetchService):
         cursor: dict[str, object] | None,
         candidates: tuple[dict[str, object], ...],
     ) -> AsyncIterator[FetchBatch]:
-        del run_id
         try:
             source_url = _source_url(self._config)
             token = _profile_token(source_url)
@@ -211,6 +210,7 @@ class ToutiaoReaderFetchService(ContextFetchService):
                 for index in range(0, len(candidates), _BATCH_SIZE):
                     items: list[RawChangeItem] = []
                     success_offsets: list[int] = []
+                    skipped_offsets: list[int] = []
                     failures: list[dict[str, object]] = []
                     end = index + _BATCH_SIZE
                     chunk = candidates[index:end]
@@ -225,19 +225,33 @@ class ToutiaoReaderFetchService(ContextFetchService):
                                 content_truncated,
                                 content_fallback,
                             ) = await _fetch_article_body(session, article, referer=profile_referer)
-                            items.append(
-                                _change_item(
-                                    article,
-                                    article_id=article_id,
-                                    profile_token=token,
-                                    source_url=source_url,
-                                    body=article_body,
-                                    raw_snapshot=raw_snapshot,
-                                    updated_value=updated_value,
-                                    content_truncated=content_truncated,
-                                    content_fallback=content_fallback,
-                                )
+                            from openjiuwen.harness.personal_context.visual_assets import (
+                                image_references, text_without_images, toutiao_assets,
                             )
+                            references = image_references(article_body)
+                            text_body = text_without_images(article_body) if references else article_body
+                            if references and not text_body.strip() and not self._vision_enabled:
+                                skipped_offsets.append(offset)
+                                continue
+                            images = ()
+                            if references and self._vision_enabled:
+                                images = await toutiao_assets(article_body, home=self._home,
+                                                             service_id=self._config.service_id, run_id=run_id)
+                            item = _change_item(
+                                article,
+                                article_id=article_id,
+                                profile_token=token,
+                                source_url=source_url,
+                                body=article_body,
+                                raw_snapshot=raw_snapshot,
+                                updated_value=updated_value,
+                                content_truncated=content_truncated,
+                                content_fallback=content_fallback,
+                            )
+                            if references:
+                                item = item.model_copy(update={"images": images, "text_content": text_body,
+                                                              "visual_text": text_body if not images else None})
+                            items.append(item)
                         except BaseError as exc:
                             if not _is_isolatable_article_error(exc):
                                 raise
@@ -252,6 +266,7 @@ class ToutiaoReaderFetchService(ContextFetchService):
                         items=tuple(items),
                         attempted_count=len(chunk),
                         success_offsets=tuple(success_offsets),
+                        skipped_offsets=tuple(skipped_offsets),
                         failures=tuple(failures),
                         next_cursor=next_cursor,
                     )
@@ -401,7 +416,8 @@ async def _fetch_article_body(
             False,
         )
     except BaseError as exc:
-        if not fallback or _is_session_wide_error(exc):
+        from openjiuwen.harness.personal_context.visual_assets import text_without_images
+        if not fallback or not text_without_images(fallback).strip() or _is_session_wide_error(exc):
             raise
         raw = json.dumps(dict(article), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         content, truncated = _bounded_content(fallback)
@@ -507,6 +523,14 @@ def _bounded_content(value: str) -> tuple[str, bool]:
 
 def _html_to_text(value: str) -> str:
     text = html.unescape(value)
+
+    def preserve_image(match: re.Match[str]) -> str:
+        src = re.search(r'''\b(?:src|data-src)\s*=\s*["']([^"']+)["']''', match.group(0), re.IGNORECASE)
+        if src is None:
+            return ""
+        url = src.group(1).replace(" ", "%20").replace(")", "%29").replace("(", "%28")
+        return f"\n![]({url})\n"
+    text = re.sub(r"<img\b[^>]*>", preserve_image, text, flags=re.IGNORECASE)
     text = re.sub(r"<(?:br\s*/?|/p|/div|/h[1-6]|/li)>", "\n", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]+>", " ", text)
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]

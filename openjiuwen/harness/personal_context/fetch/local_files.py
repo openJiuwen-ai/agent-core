@@ -6,6 +6,7 @@ import asyncio
 import errno
 import hashlib
 import os
+import re
 import stat as stat_module
 import threading
 import zipfile
@@ -33,7 +34,8 @@ from openjiuwen.harness.personal_context.fetch.retry import classify_file_error,
 from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
 
-_SUPPORTED_EXTENSIONS = {".md", ".txt", ".json", ".pdf", ".docx"} | _MARKDOWN_EXTENSIONS
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+_SUPPORTED_EXTENSIONS = {".md", ".txt", ".json", ".pdf", ".docx"} | _MARKDOWN_EXTENSIONS | _IMAGE_EXTENSIONS
 _SKIPPED_DIRECTORIES = {".git", ".venv", "node_modules", "__pycache__", ".personal_context"}
 _BATCH_SIZE = 20
 _DEFAULT_MAX_ITEMS = 100
@@ -108,7 +110,6 @@ class LocalFilesFetchService(ContextFetchService):
         cursor: dict[str, object] | None,
         candidates: tuple[dict[str, object], ...],
     ) -> AsyncIterator[FetchBatch]:
-        del run_id
         next_cursor = dict(cursor) if cursor is not None else {}
         try:
             root = await asyncio.to_thread(_root_dir, self._config)
@@ -125,9 +126,16 @@ class LocalFilesFetchService(ContextFetchService):
                 failures: list[dict[str, object]] = []
                 for offset, candidate in enumerate(chunk):
                     item_ref = _candidate_item_ref(candidate, root=root)
+                    if candidate.get("extension") in _IMAGE_EXTENSIONS and not self._vision_enabled:
+                        skipped_offsets.append(offset)
+                        continue
                     try:
+                        materialize = partial(_materialize_async, candidate)
+                        if candidate.get("extension") in _IMAGE_EXTENSIONS:
+                            materialize = partial(_materialize_image_async, candidate, home=self._home,
+                                                  service_id=self._config.service_id, run_id=run_id)
                         materialized = await retry_provider_read(
-                            partial(_materialize_async, candidate),
+                            materialize,
                             provider="local_files",
                             operation_name="file_read",
                             classify=classify_file_error,
@@ -147,6 +155,75 @@ class LocalFilesFetchService(ContextFetchService):
                     content = materialized.get("content")
                     if not isinstance(content, str):
                         raise _fetch_error("local file materialization returned invalid content")
+                    if (candidate.get("extension") == ".pptx" and not self._vision_enabled
+                            and not re.sub(r"(?m)^## Slide \d+\s*$", "", content).strip()):
+                        skipped_offsets.append(offset)
+                        continue
+                    if self._vision_enabled and candidate.get("extension") == ".pdf":
+                        from openjiuwen.harness.personal_context.visual_assets import pdf_assets
+                        images = await pdf_assets(
+                            Path(str(candidate["path"])), home=self._home,
+                            service_id=self._config.service_id, run_id=run_id,
+                            expected_revision=str(materialized.get("content_revision_id") or ""),
+                        )
+                        if images:
+                            marked = _visual_markers(content, images)
+                            materialized = {**materialized, "images": images, "text_content": content,
+                                            "content": marked}
+                            content = marked
+                    if self._vision_enabled and candidate.get("extension") in {".docx", ".pptx"}:
+                        from openjiuwen.harness.personal_context.visual_assets import failed_visual_asset, office_assets
+                        from openjiuwen.harness.personal_context.visual_io import run_visual_io
+                        try:
+                            images = await run_visual_io(
+                                office_assets, Path(str(candidate["path"])), home=self._home,
+                                service_id=self._config.service_id, run_id=run_id,
+                                expected_revision=str(materialized.get("content_revision_id") or ""),
+                            )
+                        except (OSError, ValueError, zipfile.BadZipFile):
+                            images = (failed_visual_asset(0),)
+                        if images:
+                            text_body = content
+                            if candidate.get("extension") == ".pptx" and not re.sub(
+                                r"(?m)^## Slide \d+\s*$", "", content
+                            ).strip():
+                                text_body = ""
+                            marked = _visual_markers(content, images)
+                            materialized = {**materialized, "images": images, "text_content": text_body,
+                                            "content": marked}
+                            content = marked
+                    if candidate.get("extension") in _IMAGE_EXTENSIONS | {".md", ".html", ".htm"}:
+                        from openjiuwen.harness.personal_context.visual_assets import (
+                            failed_visual_asset, image_references, local_markdown_assets,
+                            text_without_images,
+                        )
+                        from openjiuwen.harness.personal_context.visual_io import run_visual_io
+                        images = ()
+                        text_body = (
+                            "" if candidate.get("extension") in _IMAGE_EXTENSIONS else text_without_images(content)
+                        )
+                        references = image_references(content)
+                        if references and not text_body.strip() and not self._vision_enabled:
+                            skipped_offsets.append(offset)
+                            continue
+                        if self._vision_enabled:
+                            if candidate.get("extension") in _IMAGE_EXTENSIONS:
+                                try:
+                                    images = (await run_visual_io(_store_image, materialized, home=self._home,
+                                              service_id=self._config.service_id, run_id=run_id),)
+                                except (OSError, ValueError, BaseError):
+                                    images = (failed_visual_asset(0),)
+                            elif references:
+                                try:
+                                    images = await run_visual_io(local_markdown_assets, content,
+                                         source=Path(str(candidate["path"])),
+                                         source_root=root, home=self._home,
+                                         service_id=self._config.service_id, run_id=run_id)
+                                except ValueError:
+                                    images = (failed_visual_asset(0),)
+                        if images or references:
+                            materialized = {**materialized, "images": images, "text_content": text_body,
+                                            "visual_text": text_body if not images else None}
                     if not content.strip():
                         skipped_offsets.append(offset)
                         continue
@@ -297,6 +374,8 @@ def _scan_files(root: Path) -> list[dict[str, Any]]:
 
 def _max_size(extension: str) -> int:
     normalized = extension.casefold()
+    if normalized in _IMAGE_EXTENSIONS:
+        return 8 * 1024 * 1024
     if normalized == ".pdf":
         return _PDF_MAX_SIZE
     if normalized == ".docx":
@@ -304,6 +383,31 @@ def _max_size(extension: str) -> int:
     if normalized in OFFICE_EXTENSIONS:
         return 20 * 1024 * 1024
     return _TEXT_MAX_SIZE
+
+
+def _visual_markers(content: str, images: tuple[dict[str, object], ...]) -> str:
+    marked = content + "\n\n" + "\n".join(f"![]({image['id']})" for image in images)
+    return marked if len(marked) <= _MAX_CONTENT_CHARS else content
+
+
+def _store_image(candidate: Mapping[str, Any], *, home: Path, service_id: str, run_id: str):
+    from openjiuwen.harness.personal_context.visual_assets import store_visual_asset
+    data = _read_checked(Path(str(candidate["path"])), extension=str(candidate["extension"]))
+    if _revision_id(data) != candidate["content_revision_id"]:
+        raise ValueError("image changed during visual extraction")
+    return store_visual_asset(data, home=home, service_id=service_id, run_id=run_id, image_id="image-0")
+
+
+async def _materialize_image_async(candidate: Mapping[str, Any], *, home: Path, service_id: str, run_id: str):
+    from openjiuwen.harness.personal_context.visual_io import run_visual_io
+
+    def materialize(*, home, service_id, run_id):
+        return _materialize_candidate(candidate)
+
+    try:
+        return await run_visual_io(materialize, home=home, service_id=service_id, run_id=run_id)
+    except ValueError as exc:
+        raise _file_error("local image read failed", exc) from None
 
 
 def _read_checked(path: Path, *, extension: str) -> bytes:
@@ -358,7 +462,9 @@ def _materialize_candidate(
         raw_bytes = _read_checked(path, extension=extension)
         content_revision_id = _revision_id(raw_bytes)
         conversion_metadata: dict[str, object] = {}
-        if extension == ".pdf":
+        if extension in _IMAGE_EXTENSIONS:
+            content, content_truncated = f"![](<{path.name}>)", False
+        elif extension == ".pdf":
             content, content_truncated = _read_pdf(path)
         elif extension == ".docx":
             content, content_truncated = _read_docx(path)
@@ -511,6 +617,9 @@ def _change_item(root: Path, change: Mapping[str, object]) -> RawChangeItem:
             original_ref=str(absolute_path),
             metadata=metadata,
             raw_snapshot=raw_snapshot,
+            images=cast(tuple[dict[str, object], ...], change.get("images", ())),
+            text_content=cast(str | None, change.get("text_content")),
+            visual_text=cast(str | None, change.get("visual_text")),
         )
     except asyncio.CancelledError:
         raise

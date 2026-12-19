@@ -18,8 +18,8 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/resources/`、`openjiuwen/harness/extension_binder.py`、`openjiuwen/harness/schema/extension_spec.py`、`openjiuwen/harness/schema/deep_agent_spec.py`（Spec 部分） |
-| 最近一次修订日期 | 2026-10-27 |
-| 关联 feature | F_22_agent-template-card-and-async-loader.md |
+| 最近一次修订日期 | 2026-12-03 |
+| 关联 feature | F_22_agent-template-card-and-async-loader.md、B_20261203_1800_bilingual-persona.md |
 
 ## 范围 / 边界
 
@@ -78,6 +78,17 @@ Rail 绑定失败必须撤销该实例的部分初始化，不能只回滚已生
    （`display_name` / `display_description` / `tags`）按 manifest 原样保存（字符串或 `{语言: 文本}`），
    渲染时用 `localized_text` 取语言（`cn` 兼读 `zh`，再回退 `en` / 任意文本）。`runtime` 非空即
    `"external"`，`runtime_provider` 取 `runtime.provider_name`，`runtime_config` 原样取 `runtime.config`（宿主据此把专家的配置交给 provider，不必为读一个字段完整加载包）。展示字段不进入 `AgentTemplateSpec`。
+2c. **persona / 未知单语文案禁止假双语**（B_20261203_1800）：`_build_persona_prompt_sections` 按
+   **语言子目录 → 分语种后缀 → 平铺单槽** 解析 `persona.dir`。**包内中文标识统一为 `zh`**
+   （`persona/zh/`、`*.zh.md`、`instruction.zh`、`AGENT.zh.md`，与 `display_name` 同形）；运行时
+   prompt 槽位仍为 `cn` / `en`，加载器将 `zh` 映射到 `cn`。存量误用的 `cn` 目录 / 后缀 / 字典键仍可读，
+   但规范与新包禁止再写。有分语种资产时 `content` 只含真实语言键；仅有平铺 `*.md` 时只填
+   `persona.language`（或默认 `cn`）一槽，并打 WARN `[persona-single-language]`。**禁止**把同一正文写入
+   `{"cn": text, "en": text}`。`localized_markdown_content` / `localized_markdown_files` /
+   `localized_mapping_content` 是共享原语；未知单语的 `_section_content`（Plugin file section /
+   legacy sidecar）同样只填 `cn`。AgentGroup 侧：`instruction` 接受 `str | {zh|en: str}`（存量
+   `cn` 键仍映射）；leader 规则接受 `AGENT.md` 或 `AGENT.{zh|en}.md`（存量 `AGENT.cn.md` 仍可读），
+   语义与上同——字符串 / 单文件只进单槽，字典 / 分语种文件分立。
 3. **解析唯一入口**：`resolve_plugin_parts(spec, ctx)` / `resolve_agent_template_parts(spec, ctx)`
    产出 `ExtensionParts`（`tools` / `mcps` / `rails` / `prompt_sections` / `skills` /
    `subagents`）；prompt section 文本按 `language` 选择（`_select_content`）、参数经

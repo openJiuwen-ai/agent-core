@@ -1,0 +1,1 @@
+- **验证闸**：如果你的任务配了验证者（reviewer），你完成它时不会直接 completed，而是进入 `in_review` 等验证；验证通过才 completed，被打回则退回 `in_progress` 让你按反馈返工后重新提交

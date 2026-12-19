@@ -59,7 +59,7 @@ class GaussDialect_asyncpg(PGDialect_asyncpg):
    - 便于在代码中区分不同数据库的存储实现
 
 2. **模块隔离**
-   - `DefaultDbStore` 位于 `openjiuwen.core.foundation.store.db`（核心模块）
+   - `DefaultDbStore` 定义于 `openjiuwen.core.foundation.store.db`，经 `openjiuwen.core.foundation.store` 惰性导出（核心模块）
    - `GaussDbStore` 位于 `openjiuwen.extensions.store.db`（扩展模块）
    - 保持核心模块的纯净，将特定数据库实现放在扩展模块
 
@@ -176,7 +176,7 @@ return AsyncAdapt_asyncpg_dbapi(patched_driver)
        from openjiuwen.extensions.store.db import GaussDbStore
    except ImportError:
        # 降级到默认存储
-       from openjiuwen.core.foundation.store.db import DefaultDbStore
+       from openjiuwen.core.foundation.store import DefaultDbStore
    ```
 
 ## 调用链路

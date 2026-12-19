@@ -37,7 +37,7 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/tools/` |
-| 最近一次修订日期 | 2026-11-10 |
+| 最近一次修订日期 | 2026-12-04 |
 | 关联 feature | F_10_temporary-leader-clean-team-stream-end.md、F_13_human-agent-send-message.md、F_24_agent-time-awareness.md、F_38_team-teammate-worktree-isolation-agenttool.md、F_55_create-task-atomic-graph-and-depended-by-contract.md、F_57_tool-variants-and-templated-descriptions.md、F_59_condition-named-task-state-machine-with-verify-gate.md、F_62_scheduled-dispatch-runtime-and-review-voting.md、F_64_message-channel-policy-and-content-size-guard.md、F_75_fork-context-inheritance.md、F_76_leader-progressive-policy-disclosure.md、F_82_reassign-before-a-task-starts.md、F_109_send-message-recipient-parameter-split.md、F_113_external-harness-builtin-model-selection.md、F_118_task-scoped-member-lifetime.md、F_119_scheduled-completion-handoff-via-note.md、F_120_autonomous-completion-summary-and-note.md、F_123_team-tools-direct-under-progressive-exposure.md、F_125_team-expert-catalog-and-spawn.md、F_20261022_2319_inline-member-worktree-isolation.md、F_128_scheduled-member-subtasks.md、F_129_task-revision-and-staleness.md |
 
 ## 范围 / 边界
@@ -392,6 +392,15 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     leader 要的 `True` 收窄成 `False`（`effective = spec and (arg if arg is not None else True)`），
     而这个开关**不像 `enable_hitt` / `enable_bridge` 那样撞天花板就 `raise_error`，是静默收窄**——
     回带生效值是 leader 唯一能发现自己没拿到验证闸的通道，否则它会围绕一个不存在的闸去配 reviewer。
+    **scheduled 下验证闸属性同样随团队的任务验证生效值门控**（B_20261204_0954）：`create_task`（scheduled 形态）
+    的 `reviewer` / `max_review_rounds` 与 `{{create_task_review_fields}}`、`update_task` 的同名属性与
+    `{{update_task_verify_gate}}`、`build_team` 的 `enable_task_verification` 与 `{{build_team_verify_gate}}`，
+    都在构造期读 `TeamBackend.task_verification_enabled()`，为假即与散文一起消失（`build_team` 此时参数无可选择——
+    配置是天花板）。`create_task` / `update_task` 的 `invoke` 对偷传的验证参数在写库前报错拒掉；`build_team`
+    保持静默收窄并回带生效值。构造之后才被 `build_team` 收窄的情形仍按原样在写库时剥掉 reviewer。
+    成员侧同源：开关为假时工厂减掉 `verify_task`，`view_task` 不提供 `in_review` action（描述槽 `{{view_task_in_review}}`
+    与状态过滤说明一起去掉）。成员的值是团队生效值（`team_info`，经 `TeamRuntimeContext.team_task_verification` 在拉起时带入），
+    外部 member-scope 连接经 `TeamJoinDescriptor.enable_task_verification` 拿到同一个值。
 
 22. **`send_message` 的 `content` 有硬上限，超限即拒、且提示如何改走文件通道**（F_64）。
     `tool_message.MAX_CONTENT_CHARS`（当前 2000）以**字符**计——不依赖 tokenizer、不按语言

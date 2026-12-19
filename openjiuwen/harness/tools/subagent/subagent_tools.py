@@ -19,8 +19,11 @@ from openjiuwen.core.foundation.tool import Input, Output, Tool, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.harness.prompts.tools import ToolCardBuildOptions, build_tool_card
 from openjiuwen.harness.prompts.tools.subagent_tools import SUBAGENT_RESUME_IDLE_MESSAGE
-from openjiuwen.harness.subagent_runtime.config import WAIT_TIMEOUT_MS_DEFAULT
+from openjiuwen.harness.subagent_runtime.config import (
+    WAIT_TIMEOUT_MS_DEFAULT, WAIT_TIMEOUT_MS_MIN, WAIT_TIMEOUT_MS_MAX,
+)
 from openjiuwen.harness.subagent_runtime.status_events import map_status_to_view
+from openjiuwen.harness.subagent_type import resolve_subagent_type_name
 from openjiuwen.harness.tools.base_tool import ToolOutput, render_fields
 from openjiuwen.harness.tools.subagent._control_registry import get_subagent_control
 
@@ -52,10 +55,7 @@ def _render_subagent_rows(title: str, rows: list[dict[str, Any]]) -> str:
 
 
 def _attach_call_timeout(card: ToolCard, timeout_s: float) -> ToolCard:
-    card.properties = {
-        **(card.properties if isinstance(card.properties, dict) else {}),
-        "resilience": {"timeout_s": timeout_s},
-    }
+    card.call_timeout = timeout_s
     return card
 
 
@@ -154,7 +154,11 @@ class SubagentSpawnTool(Tool):
         role = payload.get("role")
         _validate_spawn_payload(payload)
 
-        normalized_type = str(subagent_type).strip()
+        normalized_type = resolve_subagent_type_name(
+            self._parent_agent,
+            subagent_type,
+            self._allowed_subagent_types,
+        )
         if (
             self._allowed_subagent_types is not None
             and normalized_type not in self._allowed_subagent_types
@@ -229,6 +233,13 @@ class SubagentSpawnTool(Tool):
 
 class SubagentWaitTool(Tool):
     """Block until subagents reach a final status and return aggregated results."""
+
+    def get_call_timeout(self, inputs: dict, *, default_timeout: float) -> float:
+        """Cover the normalized wait window and allow result delivery."""
+        timeout_ms = inputs.get("timeout_ms", WAIT_TIMEOUT_MS_DEFAULT)
+        if type(timeout_ms) is not int:
+            return default_timeout
+        return min(max(timeout_ms, WAIT_TIMEOUT_MS_MIN), WAIT_TIMEOUT_MS_MAX) / 1000.0 + 10.0
 
     def __init__(
         self,

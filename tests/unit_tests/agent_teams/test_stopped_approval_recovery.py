@@ -550,7 +550,6 @@ async def test_postclaim_broadcast_before_ready_uses_normal_mailbox(tmp_path, mo
         assert successes
         assert not errors
 
-
 @pytest.mark.asyncio
 async def test_unexpected_claim_failure_keeps_this_runs_attempt(tmp_path, monkeypatch):
     async with stopped_worker(tmp_path, monkeypatch) as (leader, backend, manager, _, _, tool):

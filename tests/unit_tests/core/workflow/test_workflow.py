@@ -1509,6 +1509,36 @@ async def test_executor_single_interupt_component():
     assert result['inputs'] == {'a': '测试输入', 'b': '测试输入2'}
 
 
+async def test_executor_single_component_error_propagates_original_exception():
+    """组件执行失败时必须传播原始异常,而不是被 AttributeError 掩盖。
+
+    根因:execute_single_component 内联构造的 SimpleNodeConfig 缺少
+    exception_config 属性,组件失败进入错误恢复路径时
+    vertex._run_error_recovery 读取该属性抛 AttributeError,调用方看到
+    的是 'SimpleNodeConfig' object has no attribute 'exception_config'
+    而非组件真实错误。
+    """
+    from openjiuwen.core.common.exception.codes import StatusCode as _StatusCode
+    from openjiuwen.core.common.exception.errors import raise_error
+
+    class FailingNode(WorkflowComponent):
+        async def invoke(self, inputs: Input, session: Session, context: ModelContext) -> Output:
+            raise_error(_StatusCode.WORKFLOW_EXECUTION_ERROR, reason="组件执行失败")
+
+    component = FailingNode()
+    session = create_workflow_session(session_id="single_component_error")
+    with pytest.raises(BaseError) as exc_info:
+        await execute_single_component(
+            component_id="failing_component",
+            session=session,
+            executor=component,
+            inputs={"a": "输入"},
+            inputs_schema={"a": "${a}"},
+        )
+    assert "组件执行失败" in str(exc_info.value)
+    assert "exception_config" not in str(exc_info.value)
+
+
 async def test_sub_flow_multi_stream_output():
     class SlowInvokeNode(WorkflowComponent):
 
@@ -2548,3 +2578,66 @@ async def test_nested_branch_barrier_cnf_merge():
 
     result = await flow.invoke({"route": "inner", "val": 1}, create_workflow_session())
     assert result.result == {"count": 1}
+
+
+async def test_single_component_checkpoint_failure_logs_warning(monkeypatch):
+    """post_workflow_execute 失败时应记录 warning，且不改变本次返回结果。"""
+    from unittest.mock import MagicMock
+
+    from openjiuwen.core.session import WorkflowSession
+    from openjiuwen.core.workflow import _workflow as workflow_module
+
+    class OkComponent(WorkflowComponent):
+        async def invoke(self, inputs: Input, session: Session, context: ModelContext):
+            return {"result": "ok"}
+
+    class FailingCheckpointer:
+        async def pre_workflow_execute(self, session, inputs):
+            return None
+
+        async def post_workflow_execute(self, session, result, exception):
+            raise RuntimeError("checkpoint write failed")
+
+    monkeypatch.setattr(WorkflowSession, "checkpointer", lambda self: FailingCheckpointer())
+    mock_logger = MagicMock()
+    monkeypatch.setattr(workflow_module, "logger", mock_logger)
+
+    result = await execute_single_component(
+        component_id="checkpoint_failure_component",
+        session=create_workflow_session(session_id="checkpoint-failure"),
+        executor=OkComponent(),
+        inputs={"a": "input"},
+        inputs_schema={"a": "${a}"},
+    )
+
+    assert result == {"result": "ok"}
+    mock_logger.warning.assert_called_once()
+    _, kwargs = mock_logger.warning.call_args
+    assert kwargs.get("exc_info") is not None
+
+
+async def test_single_component_hitl_interrupt_not_logged_as_failure(monkeypatch):
+    """checkpointer 保存后 re-raise 的 GraphInterrupt 属正常控制流，不应记 warning。"""
+    from unittest.mock import MagicMock
+
+    from openjiuwen.core.workflow import _workflow as workflow_module
+
+    class InterruptingComponent(WorkflowComponent):
+        async def invoke(self, inputs: Input, session: Session, context: ModelContext):
+            result = await session.interact("please input:")
+            return {"result": result}
+
+    mock_logger = MagicMock()
+    monkeypatch.setattr(workflow_module, "logger", mock_logger)
+
+    result = await execute_single_component(
+        component_id="hitl_component",
+        session=create_workflow_session(session_id="hitl-interrupt"),
+        executor=InterruptingComponent(),
+        inputs={"a": "input"},
+        inputs_schema={"a": "${a}"},
+    )
+
+    assert result.payload is not None
+    assert result.payload.value is not None
+    mock_logger.warning.assert_not_called()

@@ -8,10 +8,27 @@ from openjiuwen.harness.personal_context.fetch.cursor_selection import (
     quarantined_candidate_diagnostics,
     record_completed_candidates,
     record_failed_candidates,
+    record_pending_candidates,
     select_latest_candidates,
 )
 
 _BASE = datetime(2026, 8, 1, tzinfo=UTC)
+
+
+def test_unpublished_version_survives_cutoff_and_clears_after_success() -> None:
+    unfinished = _candidate(1)
+    available = tuple(_candidate(index) for index in range(40))
+    cursor = record_completed_candidates(None, tuple(_candidate(index) for index in range(2, 40)))
+    cursor = record_pending_candidates(cursor, (unfinished,))
+    cursor = compact_cursor(cursor, target_bytes=1800, hard_limit_bytes=2500)
+    assert cursor["_selection"]["earliest_considered"] > unfinished["candidate_time"]
+    assert select_latest_candidates(available, cursor, 10) == (unfinished,)
+    changed = _candidate(1, revision="revision-2")
+    assert select_latest_candidates((changed,), cursor, 10) == (changed,)
+    assert quarantined_candidate_diagnostics(cursor) == (0, ())
+    completed = record_completed_candidates(cursor, (unfinished,))
+    assert select_latest_candidates(available, completed, 10) == ()
+    assert not completed["_selection"]["pending"]
 
 
 def _candidate(
@@ -230,3 +247,37 @@ def test_compaction_fails_when_non_selection_provider_state_alone_exceeds_limit(
         assert "cursor" in str(exc)
     else:
         raise AssertionError("oversized provider cursor must fail closed")
+
+
+def test_many_unpublished_versions_fit_cursor_and_remain_retryable():
+    count = 10000
+    available = tuple(_candidate(index, revision=f"{index:064x}") for index in range(count))
+    published = available[-1]
+    cursor = record_completed_candidates(None, (published,))
+    cursor["_selection"]["earliest_considered"] = published["candidate_time"]
+    cursor = record_pending_candidates(cursor, available[:-1])
+    compacted = compact_cursor(cursor)
+    encoded = json.dumps(compacted, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) < 512 * 1024
+    assert len(compacted["_selection"]["pending"]) == count - 1
+    selected = select_latest_candidates(available, compacted, count)
+    assert {item["stable_id"] for item in selected} == {item["stable_id"] for item in available[:-1]}
+    finished = record_completed_candidates(compacted, (available[0],))
+    assert select_latest_candidates((available[0], published), finished, count) == ()
+    assert len(finished["_selection"]["pending"]) == count - 2
+
+
+def test_legacy_pending_receipts_remain_retryable_and_clear_after_success() -> None:
+    available = tuple(_candidate(index) for index in range(3))
+    cursor = record_completed_candidates(None, (available[-1],))
+    cursor["_selection"]["earliest_considered"] = available[-1]["candidate_time"]
+    cursor["_selection"]["pending"] = [
+        {key: item[key] for key in ("resource_lane", "stable_id", "revision_id", "candidate_time")}
+        for item in available[:-1]
+    ]
+    assert select_latest_candidates(available, cursor, 10) == tuple(reversed(available[:-1]))
+    normalized = record_pending_candidates(cursor, (available[0],))
+    normalized = json.loads(json.dumps(normalized))
+    assert len(normalized["_selection"]["pending"]) == 2
+    completed = record_completed_candidates(normalized, (available[0],))
+    assert select_latest_candidates(available, completed, 10) == (available[1],)

@@ -13,11 +13,13 @@ from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode
 from openjiuwen.harness.manifest import ensure_builtin_elements_registered, get_catalog
+from openjiuwen.harness.prompts import PromptSection
 from openjiuwen.harness.rails.interrupt.ask_user_rail import AskUserRail
 from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.rails.task_completion_rail import TaskCompletionRail
-from openjiuwen.harness.schema.build_context import BuildContext
+from openjiuwen.harness.schema.build_context import SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY, BuildContext
 from openjiuwen.harness.schema.deep_agent_spec import (
+    BuiltinToolSpec,
     DeepAgentSpec,
     ModelSpec,
     RailSpec,
@@ -52,6 +54,25 @@ def _sys_operation_spec(tmp_path: Path, *, suffix: str) -> SysOperationSpec:
 class TestDeepAgentColdBuild:
     """DeepAgentSpec composition: resolve_parts + build + ensure_initialized."""
 
+    def test_runtime_base_prompt_sections_build_without_identity_wrapper(self) -> None:
+        spec = DeepAgentSpec(
+            card=AgentCard(name="flat-prompt"),
+            language="en",
+            auto_create_workspace=False,
+            enable_sys_operation=False,
+            system_prompt="Fallback",
+        )
+        sections = (
+            PromptSection(name="agent_role", content={"en": "Role"}, priority=10),
+            PromptSection(name="task_execution_and_verification", content={"en": "Task"}, priority=15),
+        )
+        context = BuildContext(extras={SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY: sections})
+        agent = spec.build(context)
+
+        assert agent.system_prompt_builder.build() == "Role\n\nTask"
+        assert not agent.system_prompt_builder.has_section("identity")
+        assert context.extras[SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY] is sections
+
     @pytest.mark.parametrize("enabled", [True, False])
     def test_spec_controls_model_anomaly_rail(self, enabled: bool) -> None:
         from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
@@ -85,6 +106,79 @@ class TestDeepAgentColdBuild:
         ).resolve_parts()
 
         assert parts.config.completion_timeout is None
+
+    @pytest.mark.asyncio
+    async def test_event_registration_falls_back_to_legacy_without_extension_bus(self) -> None:
+        """A deserialized event spec must not queue work without a live bus."""
+        spec = DeepAgentSpec(
+            card=AgentCard(name="event_without_bus"),
+            tools=[BuiltinToolSpec(type="core.audio")],
+            tool_registration_mode="event",
+            event_tool_types=["core.audio"],
+            subagents=[
+                SubAgentSpec(
+                    agent_card=AgentCard(name="event-subagent"),
+                    system_prompt="event subagent",
+                ),
+            ],
+            subagent_registration_mode="event",
+            event_subagent_types=["event-subagent"],
+            auto_create_workspace=False,
+            enable_sys_operation=False,
+            enable_security_rail=False,
+            enable_model_anomaly_detection_rail=False,
+            enable_tool_resilience_rail=False,
+            rails=[],
+        )
+        spec = DeepAgentSpec.model_validate_json(spec.model_dump_json())
+
+        parts = spec.resolve_parts()
+
+        assert parts.extension_bus is None
+        assert parts.config.tool_registration_mode == "legacy"
+        assert parts.config.subagent_registration_mode == "legacy"
+        assert parts.event_tool_instances is None
+        assert parts.config.event_subagent_configs is None
+        assert parts.config.tools
+        assert parts.config.subagents
+
+        agent = spec.build()
+        await agent.ensure_initialized()
+        assert agent._pending_tool_registrations == []
+
+    def test_event_registration_is_preserved_with_extension_bus(self) -> None:
+        """An injected live bus keeps event registration for serialized specs."""
+        spec = DeepAgentSpec(
+            card=AgentCard(name="event_with_bus"),
+            tools=[BuiltinToolSpec(type="core.audio")],
+            tool_registration_mode="event",
+            event_tool_types=["core.audio"],
+            subagents=[
+                SubAgentSpec(
+                    agent_card=AgentCard(name="event-subagent"),
+                    system_prompt="event subagent",
+                ),
+            ],
+            subagent_registration_mode="event",
+            event_subagent_types=["event-subagent"],
+            auto_create_workspace=False,
+            enable_sys_operation=False,
+            enable_security_rail=False,
+            enable_model_anomaly_detection_rail=False,
+            enable_tool_resilience_rail=False,
+            rails=[],
+        )
+        context = BuildContext(extension_bus=object())
+
+        parts = spec.resolve_parts(context)
+
+        assert parts.extension_bus is context.extension_bus
+        assert parts.config.tool_registration_mode == "event"
+        assert parts.config.subagent_registration_mode == "event"
+        assert parts.event_tool_instances is not None
+        assert len(parts.event_tool_instances) == 1
+        assert parts.config.event_subagent_configs is not None
+        assert len(parts.config.event_subagent_configs) == 1
 
     def test_build_publishes_parent_model_without_mutating_caller_extras(self) -> None:
         """build injects core.subagent.* with parent model; caller extras stay untouched."""

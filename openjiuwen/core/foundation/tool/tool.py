@@ -150,6 +150,7 @@ def _handle_prebuilt_card(
             description=overrides.get('description', card.description),
             input_params=overrides.get('input_params', card.input_params),
             stateless=overrides.get('stateless', card.stateless),
+            **({"call_timeout": card.call_timeout} if "call_timeout" in card.model_fields_set else {}),
         )
         return LocalFunction(card=new_card, func=func)
 

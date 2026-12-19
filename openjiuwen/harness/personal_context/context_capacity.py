@@ -26,7 +26,6 @@ from filelock import FileLock, Timeout
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import logger
-from openjiuwen.harness.personal_context._capacity_commit import _markdown_sizes
 from openjiuwen.harness.personal_context.context_pipeline import (
     _DIRECTORY_DESCRIPTION_END,
     _DIRECTORY_DESCRIPTION_START,
@@ -45,9 +44,11 @@ from openjiuwen.harness.personal_context.context_pipeline import (
     _markdown_heading,
     _markdown_label,
     _markdown_link_target,
+    _path_is_file,
     _remove_tree,
     _replace_managed_block,
     _split_markdown_destination,
+    _walk_tree_paths,
 )
 from openjiuwen.harness.personal_context.context_usage import (
     _load_usage, _pages, _reconcile, _save_usage, _state_path, usage_lock,
@@ -131,7 +132,8 @@ async def _stop_worker(home: Path, worker: dict) -> None:
     completion = _reap_worker(home, worker)
     if completion is not None:
         with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(completion)), timeout=0.1)
+            async with asyncio.timeout(0.1):
+                await asyncio.shield(asyncio.wrap_future(completion))
     process = worker.get("process")
     if process is not None and process.poll() is not None:
         _forget_worker(home, worker)
@@ -301,12 +303,10 @@ async def run_capacity_maintenance(
     completed = False
     warming = True
     try:
-        # Lightweight metadata checks and any later reclamation share this budget.
-        while not worker["ready"].done():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or cancelled() or worker["closing"]:
-                return skipped
-            await asyncio.wait({worker["ready"]}, timeout=min(0.05, remaining))
+        # Do not spend foreground collection time waiting for optional imports.
+        # Read-only startup retains its own deadline and can serve a later run.
+        if not worker["ready"].done():
+            return skipped
         if not worker["ready"].result()["ready"]:
             return {**skipped, "reason": worker["ready"].result()["reason"]}
         process = worker["process"]
@@ -320,7 +320,9 @@ async def run_capacity_maintenance(
             process.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             process.stdin.flush()
 
-        await asyncio.wait_for(worker["loop"].run_in_executor(worker["io"], send), timeout=remaining)
+        # A completed write must not mask simultaneous cancellation of the caller.
+        async with asyncio.timeout(remaining):
+            await worker["loop"].run_in_executor(worker["io"], send)
         stage_deadline = deadline
         while True:
             remaining = stage_deadline - time.monotonic()
@@ -481,6 +483,16 @@ def _commit_candidate(
             logger.warning("PersonalContext capacity worker termination is still pending")
         if process.stdout is not None:
             process.stdout.close()
+
+
+def _markdown_sizes(root: Path) -> dict[str, int]:
+    _assert_path_chain_no_symlinks(root)
+    _assert_no_symlinks(root)
+    return {
+        page.relative_to(root).as_posix(): _extended_path(page).stat().st_size
+        for page in _walk_tree_paths(root)
+        if page.suffix.casefold() == ".md" and _path_is_file(page)
+    }
 
 
 def _remove_retired_links(markdown: str, relative: str, removed: set[str]) -> str:

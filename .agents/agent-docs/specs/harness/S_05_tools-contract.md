@@ -18,10 +18,21 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
+
+### 单工具调用超时
+
+- `ToolCard.call_timeout` 是有限正数或 `None`，默认 `DEFAULT_TOOL_CALL_TIMEOUT=300` 秒。显式字段优先于兼容保留的 `properties["resilience"]["timeout_s"]`；`None` 仍受 `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT=3600` 秒兜底约束。该兜底值不截短显式正数配置，例如 `task_timeout_s=7200` 表示 7200 秒。
+- `DeepAgentConfig.tool_call_timeouts` 支持 `tools[ToolCard.name]` 和 `mcp[server_name][原始工具名]`。注册表保留原卡片对象，保证 `ability_manager.get(name) is tool.card`，供 rail 卸载时核对归属；超时覆盖单独保存在各 agent 的执行策略卡片中，不修改共享资源的超时。缺省值和显式 null 在序列化后仍须可区分。
+- 跨模块读取卡片预算使用 `AbilityManager.resolve_call_timeout`；读取包含配置与输入参数的调用预算使用 `manager.get_tool_call_timeout`。浏览器等需要进一步收紧预算时，通过 `manager.get_tool_timeout_card` 操作执行策略卡片，不替换注册表中的卡片。
+- 主 agent 与通过 `create_subagent` 创建或复用的子 agent 继承相同配置。复用实例只更新配置和能力管理器的超时策略，不能因此重建 rails 或清除运行状态；子实例尚未 configure 时跳过其空配置，仍更新能力管理器的策略。
+- 普通工具的输入相关预算不能扩大显式 `call_timeout`。`task_tool` 按目标子 agent 类型选择任务预算；`subagent_wait` 按实际等待参数计时。
+- 渐进式 `tool_call` 外层取目标工具完整外层预算加 10 秒，仍走原授权、回调和工具执行链。MCP 目标的完整预算包含通信清理时间。
+- MCP 通信收到完整调用预算，外层增加 10%（最少 5 秒、最多 60 秒）；120 秒对应外层 132 秒。`None` 兜底不加余量。注册路径和 resource_mgr 回退路径一致。
+- 验证入口：`tests/unit_tests/core/single_agent/test_tool_timeout_configuration.py`、`tests/unit_tests/harness/test_tool_timeout_inheritance.py`。
 
 本规约定义 harness 的工具（tools）子系统契约：工具形态、注册/发现、分组工具、描述与
 i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件），但每类只钉**契约**，
@@ -83,8 +94,7 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      不代表 SenseVoice 支持音频问答。
      Chat 音频编码将 `audio/wav`、`audio/wave` 和 `audio/x-wav` 统一为 `wav`，
      避免不同平台的 MIME 数据库把同一 WAV 文件误标为 `mp3`。
-   - todo：`create_todos_tool()`（`TodoCreateTool` / `TodoListTool` / `TodoGetTool` /
-     `TodoModifyTool`）+ `TodoLockManager`（session 级锁）。
+   - todo：`TodoWriteTool`（`todo_write` 整表写入），由 TaskPlanningRail 绑定运行时 SysOperation。
    - goal：`SubmitGoalReportTool` / `GetCurrentGoalTool` + `GoalReportSink`（接 `S_11`）。
    - 计划模式：`EnterPlanModeTool` / `ExitPlanModeTool` / `SwitchModeTool` +
      `resolve_plan_file_path` / `get_or_create_plan_slug` / `generate_word_slug`。
@@ -97,6 +107,12 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
    - worktree：`WorktreeManager` / `WorktreeConfig` / `WorktreeLifecyclePolicy` +
      `EnterWorktreeTool` / `ExitWorktreeTool`（`tools/worktree/`）。
    - shell：`BashTool` / `PowerShellTool` / `CodeTool`（`tools/shell/` + `code.py`）。
+     本地 Windows 前台 Bash（auto / powershell）及 PowerShell 对可识别的单条字面量
+     `Start-Process -Verb RunAs` 即使省略 `-Wait` 也等待子进程退出，不在启动时返回。
+     超时不代表提权进程已停止。原命令先经权限、白名单、沙箱检查；
+     invoke 与 stream 末态使用同一 `data.windows_elevation`，启动错误码与子进程退出码分离。
+     仅启动阶段的 Win32 1223 表示取消，5 表示访问被拒；无有效状态或等待超时为 unknown。
+     不从普通失败自动提权，不重试，不处理密码。见 [修复记录](../../bugfix/harness/B_20261218_1144_windows-uac-result.md)。
      Bash 前台命令的执行期限统一取输入 `timeout`，经既有校验后默认 300 秒，
      上限由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
      流式执行均直接使用调用方传入的期限，不再读取 `JW_EXECUTE_CMD_MAX_TIMEOUT` 截断。
@@ -159,8 +175,9 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
       浏览器 runtime 工具例外——`BrowserRuntimeRail` 按 JSON 解析其消息，保持默认 JSON。
     - 返回裸 dict 的工具（todo / goal）不改返回形态（CLI todo 视图解析其 `str()`），只覆写渲染。
     - 函数式工具经 `LocalFunction(..., render=...)` 定制，无需子类化。
-    - 自定义渲染抛异常时记录日志并回落默认渲染：工具已执行（可能有副作用），不能因渲染失败
-      转成执行错误并触发重试。
+    - 自定义渲染抛异常时记录日志并回落默认渲染；返回缺失或纯空白文本时也回落默认渲染。
+      空结果的说明使用已有的成功/失败状态，没有明确状态则使用中性说明；失败无错误说明但有载荷时，
+      保留失败提示及载荷。工具已执行（可能有副作用），不能因渲染失败转成执行错误并触发重试。
     - **渲染只作用于发给模型的 `ToolMessage.content`，绝不改写结构化结果**：流式出口
       （`ToolTrackingRail` 的 `str(tool_result)`、native harness `_ObservationRail` 的
       `to_json_safe(tool_result)`）与 observability 读的都是 `tool_result`，上层服务依赖其结构做
@@ -247,7 +264,7 @@ def render_fields(fields: Mapping[str, Any], *, separator: str = "\n") -> str: .
 def create_web_tools(...) -> list[Tool]
 def create_vision_tools(...) -> list[Tool]
 def create_audio_tools(...) -> list[Tool]
-def create_todos_tool(...) -> list[Tool]
+TodoWriteTool(workspace, language="cn", agent_id=None, *, operation=None)
 def create_cron_tools(...) -> list[Tool]
 def create_task_tool(...) -> Tool
 def resolve_subagent_task_timeout_s() -> float   # tools/subagent/task_tool.py
@@ -336,7 +353,7 @@ class WorktreeLifecyclePolicy(str, Enum): ...
 |---|---|---|
 | web | `create_web_tools` | `is_free/paid_search_enabled()` |
 | vision / audio | `create_vision_tools` / `create_audio_tools` | vision/audio config 完整 |
-| todo / task | `create_todos_tool` / `create_task_tool` | — |
+| todo / task | `TodoWriteTool` / `create_task_tool` | — |
 | goal | rail（`TaskCompletionRail` init 注册） | goal 启用 |
 | session | `build_session_tools` | session 工具启用 |
 | subagent | `SubagentRail` init 注册 | `enable_subagent_runtime` |
@@ -656,9 +673,10 @@ budget, dates, object and stopping point; optional phase fields are handoff, not
 
 ## TaskTool cua 委派与续跑（F_21，当前契约）
 
-- **委派上限可配**：task_tool 卡片的 `resilience.timeout_s` 取 `resolve_subagent_task_timeout_s()`：
+- **委派上限可配**：task_tool 卡片的 `call_timeout` 取 `resolve_subagent_task_timeout_s()`：
   环境变量 `OPENJIUWEN_SUBAGENT_TASK_TIMEOUT_S` 为正数时用它，否则用 `DEFAULT_SUBAGENT_TASK_TIMEOUT_S`
-  （720 秒）；非法值记 warning 后回退默认。
+  （720 秒）；非法值记 warning 后回退默认。配置 `subagent_timeouts[类型].task_timeout_s` 时，
+  本次委派采用该类型的预算，单位为秒；显式 None 采用 3600 秒兜底，正数不按此兜底值截短。
 - **显式续跑类型**：`browser_agent` 与 `cua_agent` 都非 sticky（`S_16`），只有它们接受
   `resume_task_id`；值必须以 `{parent_session_id}_sub_{subagent_type}_` 开头，否则拒绝。其他类型
   传入 `resume_task_id` 报 `TOOL_TASK_TOOL_INVOKED`。
@@ -869,6 +887,22 @@ See F_27 for replay boundaries and validation results.
    传输保留变量名大小写及覆盖顺序；只有实际 Windows 执行端合并基础环境时按大小写不敏感处理。
 5. 通用执行层不认识 Git 身份；平台通过 resolver 提供策略，不改共享工具实例和 os.environ。
 6. 进程级环境、外部服务或不经过此调用链的独立 CLI 不会被自动配置。
+
+## 内置英文工具说明的维护
+
+内置说明和参数注释由各工具的 ToolMetadataProvider 直接提供。注册卡片、BM25 目录和模型声明使用同一来源，不在模型调用前按旧文本指纹替换。英文简写同步适用于各宿主；除下述 Todo 接口合并外，说明精简不改变工具名称、参数类型、必填项、枚举、执行校验或权限策略。外部 MCP 和注册的自定义 provider 仍拥有自己的说明。
+
+动态 Agent 目录来自当前配置。内置类型向英文父 Agent 展示用途与浏览器能力约束，省略重复的子工具清单；显式配置的工具和自定义类型仍展示工具信息。
+
+## Todo 整表写入
+
+1. 注册 TodoWriteTool（todo_write），替代 todo_create/list/get/modify。旧工具类、TodoTool 和 create_todos_tool 导出不再提供，宿主需同步迁移。
+2. 输入 todos 为完整有序列表，每项必填 id、content、status。沿用已有 ID；遗漏已有 ID 表示删除，[] 表示清空；同时最多一个 in_progress。已有条目的可选字段省略时保留原值。
+3. 首次建表可省略 revision；更新必须匹配最新版本。冲突时返回 conflict=true 和最新快照，调用方合并后用返回版本重试，不覆盖并发更新。
+4. TaskPlanningRail 通过运行时附件 todo_snapshot 提供当前列表和 revision，替代模型侧的独立读取工具。
+5. TaskPlanningRail 将运行时 SysOperation 传入 TodoWriteTool；全部持久化通过同一 FS 后端，沙箱路径不在宿主 resolve。直接构造时省略 operation 才采用本地默认。
+6. 后端支持并声明 supports_conditional_write 时，首次写入使用 create_if_absent，更新使用 expected_content_sha256。对于没有该能力的沙箱，宿主可以显式提供按待办文件共享的异步互斥锁。同一把锁在读取、版本校验、写回、状态同步和断点恢复期间保护该文件，沙箱仍使用原有文件系统。宿主需确保所有写入进程共用此锁。缺少后端能力及宿主锁时拒绝注册。宿主锁的普通写入路径不保证沙箱进程在写入中断时保留上一版本。
+7. 本地条件写在既有写锁内暂存完整内容后原子发布，失败保留原版本。状态同步和取消按最新列表合并并有限重试，保留并发新增条目；超过重试限额明确报错。
 
 ## read_file 分页与图片边界
 

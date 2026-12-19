@@ -20,7 +20,8 @@ from openjiuwen.agent_teams.mcp.server import build_server
 from openjiuwen.agent_teams.schema.status import TaskStatus
 from openjiuwen.agent_teams.team_workspace.models import TeamWorkspaceConfig
 
-_MEMBER_TOOLS = {"view_task", "claim_task", "verify_task", "send_message"}
+# The descriptor leaves task verification off, so ``verify_task`` is not offered.
+_MEMBER_TOOLS = {"view_task", "claim_task", "send_message"}
 _OPERATOR_TOOLS = {
     "read_inbox",
     "send_message",

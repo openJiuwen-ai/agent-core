@@ -35,6 +35,7 @@ import anyio
 from openjiuwen.core.runner.callback.chain import CallbackChain
 from openjiuwen.core.runner.callback.decorator import (
     _TRANSFORM_NOOP,
+    _signature_cache_key,
     create_emit_after_decorator,
     create_emit_around_decorator,
     create_emit_before_decorator,
@@ -126,12 +127,43 @@ def _log_callback_chain_breakdown(event: str, timings: List[tuple]) -> None:
 
 
 @lru_cache(maxsize=4096)
-def _get_signature(func: Callable):
-    """Get the signature of a function, caching the result."""
+def _signature_from_source(source: Callable) -> Optional[inspect.Signature]:
+    """Cached ``inspect.signature`` of an instance-free callable key."""
     try:
-        return inspect.signature(func)
+        return inspect.signature(source)
     except (ValueError, TypeError):
         return None
+
+
+@lru_cache(maxsize=4096)
+def _signature_without_first(source: Callable) -> Optional[inspect.Signature]:
+    """Cached signature of *source* with its bound ``self`` parameter dropped.
+
+    Mirror ``inspect.signature`` on a bound method: only a leading
+    positional-only or positional-or-keyword parameter is the instance. A
+    leading ``*args`` belongs to the callable itself (e.g. a decorator wrapper
+    defined as ``wrapper(*args, **kwargs)`` without ``functools.wraps``) and
+    must be kept. Dropping it would make :func:`_narrow_call` believe the
+    callback accepts no positional arguments and silently trim them all.
+    """
+    sig = _signature_from_source(source)
+    if sig is None:
+        return None
+    params = list(sig.parameters.values())
+    if params and params[0].kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        params = params[1:]
+    return sig.replace(parameters=params)
+
+
+def _get_signature(func: Callable) -> Optional[inspect.Signature]:
+    """Get the signature of a callable, caching only instance-free keys."""
+    key, drop_first = _signature_cache_key(func)
+    if drop_first:
+        return _signature_without_first(key)
+    return _signature_from_source(key)
 
 
 def _narrow_call(
@@ -178,6 +210,33 @@ def _narrow_call(
         narrowed_kwargs = {k: v for k, v in kwargs.items() if k in accepted}
 
     return narrowed_args, narrowed_kwargs
+
+
+def _resolve_filtered_args(
+    modified_args: Optional[tuple],
+    args: tuple,
+    modified_kwargs: Optional[dict[str, Any]],
+    kwargs: dict[str, Any],
+    copy_kwargs: bool = False,
+) -> tuple[tuple, dict[str, Any]]:
+    """Resolve the call arguments a filter produced.
+
+    ``None`` means the filter did not touch this argument, so the original is
+    used. An **empty** tuple/dict is a real value — e.g. a ``ParamModifyFilter``
+    modifier returning ``(args, {})`` clears every keyword argument — and must
+    not fall back to the originals. Testing with ``or`` conflates the two cases
+    and makes the same filter behave differently from ``_apply_filters``, which
+    already compares against ``None``.
+
+    ``copy_kwargs`` additionally detaches the dict from the caller's. Parallel
+    execution needs it: the session injection performed by each task would
+    otherwise be shared by, and leak into, sibling callbacks and the caller.
+    """
+    resolved_args = args if modified_args is None else tuple(modified_args)
+    resolved_kwargs = kwargs if modified_kwargs is None else modified_kwargs
+    if copy_kwargs:
+        resolved_kwargs = dict(resolved_kwargs)
+    return resolved_args, resolved_kwargs
 
 
 def _inject_session_if_needed(callback, narrowed_args, narrowed_kwargs):
@@ -1109,8 +1168,10 @@ class AsyncCallbackFramework:
                         )
                     continue
 
-                final_args = filter_result.modified_args or args
-                final_kwargs = filter_result.modified_kwargs or kwargs
+                final_args, final_kwargs = _resolve_filtered_args(
+                    filter_result.modified_args, args,
+                    filter_result.modified_kwargs, kwargs,
+                )
 
                 # Execute callback with metrics
                 start_time = time.time()
@@ -1332,9 +1393,19 @@ class AsyncCallbackFramework:
                             )
                         return None
 
-                    final_args = filter_result.modified_args or args
-                    final_kwargs = filter_result.modified_kwargs or kwargs
-                    _inject_session_if_needed(callback, final_args, final_kwargs)
+                    # ``None`` means "filter left it alone"; an empty tuple/dict is a
+                    # real value and must be honoured. The kwargs are copied too:
+                    # without a filter they would alias the caller's dict, and the
+                    # session injection below would leak into siblings and the caller.
+                    final_args, final_kwargs = _resolve_filtered_args(
+                        filter_result.modified_args, args,
+                        filter_result.modified_kwargs, kwargs,
+                        copy_kwargs=True,
+                    )
+                    # ``callback`` is the loop variable of the enclosing scope and is
+                    # late-bound: by the time these tasks run it holds the last
+                    # registered callback. Use the per-task default argument instead.
+                    _inject_session_if_needed(cb, final_args, final_kwargs)
 
                     # Execute with timeout if specified
                     if cb_info.timeout:
@@ -1422,8 +1493,10 @@ class AsyncCallbackFramework:
                 elif filter_result.action == FilterAction.SKIP:
                     continue
 
-                final_args = filter_result.modified_args or args
-                final_kwargs = filter_result.modified_kwargs or kwargs
+                final_args, final_kwargs = _resolve_filtered_args(
+                    filter_result.modified_args, args,
+                    filter_result.modified_kwargs, kwargs,
+                )
 
                 # Execute callback
                 narrowed_args, narrowed_kwargs = _narrow_call(callback, final_args, final_kwargs)
@@ -1606,8 +1679,10 @@ class AsyncCallbackFramework:
                             )
                         continue
 
-                    final_args = filter_result.modified_args or args
-                    final_kwargs = filter_result.modified_kwargs or kwargs
+                    final_args, final_kwargs = _resolve_filtered_args(
+                        filter_result.modified_args, args,
+                        filter_result.modified_kwargs, kwargs,
+                    )
 
                     # Execute callback
                     start_time = time.time()

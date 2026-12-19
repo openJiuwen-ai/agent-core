@@ -645,6 +645,7 @@ class SpawnManager:
         team = await team_backend.get_team_info()
         team_desc = team.desc if team is not None else None
         team_prompt = team.prompt if team is not None else None
+        team_task_verification = bool(team.enable_task_verification) if team is not None else None
 
         return TeamRuntimeContext(
             role=role,
@@ -655,6 +656,7 @@ class SpawnManager:
             team_spec=ctx.team_spec if ctx else None,
             team_desc=team_desc,
             team_prompt=team_prompt,
+            team_task_verification=team_task_verification,
             messager_config=self._configurator.build_member_messager_config(teammate.member_name),
             db_config=ctx.db_config if ctx else None,
             member_model=member_model,

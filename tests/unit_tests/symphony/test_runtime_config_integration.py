@@ -937,3 +937,63 @@ async def test_graph_progress_tail_keeps_build_identity_and_current_operation_co
     assert reused.counts["graph_reused_count"] == 1
     assert reused.counts["relation_resolved_count"] == 0
     await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_initial_bindings_share_only_raw_scan_and_never_cache_authorization(tmp_path, monkeypatch):
+    from openjiuwen.symphony.inventory import DirectoryInventory
+
+    write_capability(tmp_path, "alpha")
+    write_capability(tmp_path, "beta")
+    runtime = SymphonyRuntime(None, make_config(tmp_path))
+    scans = []
+    original = DirectoryInventory._scan_source
+
+    def count(self, source):
+        scans.append(source.root)
+        return original(self, source)
+
+    monkeypatch.setattr(DirectoryInventory, "_scan_source", count)
+    try:
+        with runtime.retrieval.search_initialization():
+            first = runtime.retrieval.bind_search(disabled_capability_ids=["alpha"])
+            second = runtime.retrieval.bind_search(disabled_capability_ids=["beta"])
+            assert set(first.selection_cards(refresh=False)) == {"beta"}
+            assert set(second.selection_cards(refresh=False)) == {"alpha"}
+            assert len(scans) == 1
+        write_capability(tmp_path, "gamma")
+        assert set(second.selection_cards()) == {"alpha", "gamma"}
+        assert len(scans) == 2
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_build_and_cancel_read_index_and_inventory_off_loop(tmp_path, monkeypatch):
+    from openjiuwen.symphony.inventory import DirectoryInventory, RuntimeStorage
+    from openjiuwen.symphony.tree_engine import TreeEngine
+
+    write_capability(tmp_path)
+    runtime = SymphonyRuntime(None, make_config(tmp_path))
+    reads = []
+
+    def check_thread(method):
+        def checked(*args, **kwargs):
+            with pytest.raises(RuntimeError):
+                asyncio.get_running_loop()
+            reads.append(method.__name__)
+            return method(*args, **kwargs)
+
+        return checked
+
+    for owner, name in [(RuntimeStorage, "check"), (TreeEngine, "_status"), (DirectoryInventory, "_scan_source")]:
+        monkeypatch.setattr(owner, name, check_thread(getattr(owner, name)))
+    try:
+        result = await runtime.retrieval.build()
+        assert result["success"]
+        assert {"_status", "check", "_scan_source"} <= set(reads)
+        reads.clear()
+        await runtime.retrieval.cancel_build(build_id="different-id")
+        assert {"_status", "check", "_scan_source"} <= set(reads)
+    finally:
+        await runtime.aclose()

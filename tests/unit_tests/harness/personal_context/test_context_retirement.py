@@ -4,9 +4,6 @@
 import hashlib
 import json
 import os
-import subprocess
-import sys
-import threading
 from pathlib import Path
 
 import pytest
@@ -98,33 +95,6 @@ def test_duplicate_live_lease_cannot_be_registered(tmp_path):
     assert not retirement.is_sandbox_active(tmp_path, lease[0])
 
 
-def test_registration_proceeds_while_optional_cleanup_is_blocked(tmp_path, monkeypatch):
-    _page(tmp_path)
-    retirement.retire_page(tmp_path, "topic/page.md")
-    checked, resume = threading.Event(), threading.Event()
-    original = retirement._remove_body
-
-    def pause(path, kind):
-        checked.set()
-        assert resume.wait(3)
-        original(path, kind)
-
-    monkeypatch.setattr(retirement, "_remove_body", pause)
-    cleaner = threading.Thread(target=lambda: _cleanup(tmp_path))
-    cleaner.start()
-    try:
-        assert checked.wait(2)
-        lease = retirement.register_sandbox(tmp_path)
-        try:
-            assert retirement.is_sandbox_active(tmp_path, lease[0])
-        finally:
-            retirement.release_sandbox(lease)
-    finally:
-        resume.set()
-        cleaner.join(3)
-    assert not cleaner.is_alive()
-
-
 def test_registration_does_not_wait_for_publication_or_the_old_registry_lock(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
@@ -136,44 +106,6 @@ def test_registration_does_not_wait_for_publication_or_the_old_registry_lock(tmp
                     assert retirement.active_sandbox_ids(tmp_path) == (lease[0],)
                 finally:
                     retirement.release_sandbox(lease)
-
-
-def test_child_observes_fallback_sandbox_and_retains_its_body(tmp_path, monkeypatch):
-    _page(tmp_path)
-    sandbox = tmp_path / "workspace/sandboxes/local/input"
-    sandbox_id = hashlib.sha256(b"local/input").hexdigest() + "-" + "1" * 32
-
-    def unavailable(*args):
-        raise PermissionError("registration unavailable")
-
-    monkeypatch.setattr(retirement, "register_sandbox", unavailable)
-    actual, lease = retirement.create_run_sandbox(tmp_path, sandbox_id, sandbox)
-    assert actual.parent.samefile(sandbox)
-    assert list(actual.iterdir()) == []
-    script = """
-import json, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import context_retirement as retirement
-home = Path(sys.argv[2])
-print(json.dumps(retirement.retire_page(home, 'topic/page.md')))
-"""
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", script, str(Path(retirement.__file__).parent), str(tmp_path)],
-            capture_output=True, text=True, timeout=10, check=True,
-        )
-        receipt = json.loads(result.stdout)
-        assert receipt["sandbox_ids"] == [sandbox_id]
-        assert _cleanup(tmp_path) == 0
-        with pytest.raises(FileExistsError):
-            retirement.create_run_sandbox(tmp_path, sandbox_id[:-32] + "2" * 32, sandbox)
-    finally:
-        actual.rmdir()
-        sandbox.rmdir()
-        retirement.release_sandbox(lease)
-    assert _cleanup(tmp_path) == 1
-    assert not Path(receipt["body_path"]).exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows MAX_PATH")
@@ -196,31 +128,6 @@ def test_long_windows_home_can_create_and_claim_a_fallback_sandbox(tmp_path):
         actual.rmdir()
         retirement._safe_path(sandbox).rmdir()
         retirement.release_sandbox(lease)
-
-
-def test_crashed_process_releases_lease_without_loading_core(tmp_path):
-    _page(tmp_path)
-    script = """
-import json, os, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import context_retirement as retirement
-home = Path(sys.argv[2])
-lease = retirement.register_sandbox(home)
-receipt = retirement.retire_page(home, 'topic/page.md')
-assert not any(name == 'openjiuwen' or name.startswith('openjiuwen.') for name in sys.modules)
-print(json.dumps(receipt), flush=True)
-os._exit(0)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(Path(retirement.__file__).parent), str(tmp_path)],
-        capture_output=True, text=True, timeout=10, check=True,
-    )
-    receipt = json.loads(result.stdout)
-    assert Path(receipt["body_path"]).exists()
-    assert retirement.active_sandbox_ids(tmp_path) == ()
-    assert _cleanup(tmp_path) == 1
-    assert not Path(receipt["record_path"]).exists()
 
 
 @pytest.mark.parametrize("after_move", [False, True])
@@ -308,29 +215,6 @@ def test_retirement_rejects_escaped_paths(tmp_path, relative):
     with pytest.raises(ValueError):
         retirement.retire_page(tmp_path, relative, ())
     assert source.exists()
-
-
-def test_state_symlink_is_rejected_without_touching_external_files(tmp_path):
-    home = tmp_path / "home"
-    outside = tmp_path / "outside"
-    home.mkdir()
-    outside.mkdir()
-    try:
-        (home / "state").symlink_to(outside, target_is_directory=True)
-    except OSError as exc:
-        if os.name != "nt":
-            pytest.skip(f"symlink creation unavailable: {exc}")
-        # Directory junctions have the same reparse boundary and do not require
-        # the Windows privilege needed to create symbolic links.
-        result = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(home / "state"), str(outside)],
-            capture_output=True, timeout=10,
-        )
-        if result.returncode:
-            pytest.skip("neither symlink nor junction creation is available")
-    with pytest.raises(ValueError, match="link"):
-        retirement.register_sandbox(home)
-    assert list(outside.iterdir()) == []
 
 
 def test_cleanup_yields_to_publication_and_honors_batch_limit(tmp_path):

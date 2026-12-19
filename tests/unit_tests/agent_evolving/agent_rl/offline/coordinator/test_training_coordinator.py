@@ -73,7 +73,7 @@ class TestBuildInitialTasks:
     @staticmethod
     def test_build_initial_tasks_returns_dict_keyed_by_task_id_and_round_num(coordinator):
         rl_data = {"col_a": [1, 2], "col_b": [3, 4]}
-        tasks = coordinator.build_initial_tasks(rl_data)
+        tasks = coordinator._build_initial_tasks(rl_data)
         assert isinstance(tasks, dict)
         rollout_n = 2
         batch_size = 2
@@ -85,7 +85,7 @@ class TestBuildInitialTasks:
     @staticmethod
     def test_build_initial_tasks_empty_batch_returns_empty_dict(coordinator):
         rl_data = {"col_a": [], "col_b": []}
-        tasks = coordinator.build_initial_tasks(rl_data)
+        tasks = coordinator._build_initial_tasks(rl_data)
         assert tasks == {}
 
 
@@ -105,24 +105,25 @@ class TestClearUpData:
     def test_clear_up_data_resets_caches_and_datastore(coordinator):
         coordinator.positive_cache["u1"] = [object()]
         coordinator.negative_cache["u2"] = [object()]
-        coordinator.add_round_stats(1, [0.5])
+        coordinator._turn_counts.append(1)
+        coordinator._reward_lists.append([0.5])
         coordinator.clear_up_data()
         assert coordinator.positive_cache == {}
         assert coordinator.negative_cache == {}
-        assert coordinator.get_turn_counts() == []
-        assert coordinator.get_reward_lists() == []
+        assert coordinator._turn_counts == []
+        assert coordinator._reward_lists == []
         assert coordinator.datastore.is_finished()
 
 
 class TestConfigureParallelExecutor:
     @staticmethod
     def test_configure_parallel_executor_calls_setters_on_executor(coordinator):
-        def _task_runner(t):
-            return None
+        def _task_data_fn(task):
+            return task
 
-        coordinator.configure_parallel_executor(task_runner=_task_runner)
+        coordinator.configure_parallel_executor(task_data_fn=_task_data_fn)
         assert coordinator.parallel_executor is not None
-        assert coordinator.parallel_executor.task_runner is _task_runner
+        assert coordinator.parallel_executor._task_data_fn is _task_data_fn
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch and tensordict required")
@@ -150,7 +151,7 @@ class TestBuildRlBatchFromCaches:
             )
         ]
         device = torch.device("cpu")
-        rl_batch, merged_dict = coordinator.build_rl_batch_from_caches(device)
+        rl_batch, merged_dict = coordinator._build_rl_batch_from_caches(device)
         assert isinstance(rl_batch, tuple)
         assert len(rl_batch) == 2
         assert hasattr(rl_batch[0], "batch_size") or isinstance(rl_batch[0], dict)
@@ -165,4 +166,4 @@ class TestBuildRlBatchFromCaches:
         coordinator.negative_cache = {}
         device = torch.device("cpu")
         with pytest.raises((Exception, BaseError)):
-            coordinator.build_rl_batch_from_caches(device)
+            coordinator._build_rl_batch_from_caches(device)

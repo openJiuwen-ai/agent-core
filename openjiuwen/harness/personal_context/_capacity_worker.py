@@ -36,11 +36,8 @@ def serve(startup_seconds: float) -> None:
     package_root = str(Path(__file__).resolve().parents[3])
     if package_root not in sys.path:
         sys.path.append(package_root)
-    # File-path startup avoids importing the Agent runtime for an under-limit scan.
-    worker_root = str(Path(__file__).resolve().parent)
-    if worker_root not in sys.path:
-        sys.path.append(worker_root)
-    from _capacity_commit import _markdown_sizes, _publication_waiting, commit
+    from openjiuwen.harness.personal_context import context_capacity as capacity
+    from openjiuwen.harness.personal_context._capacity_commit import _publication_waiting, commit
 
     def send(message):
         output.write(json.dumps(message) + "\n")
@@ -74,18 +71,10 @@ def serve(startup_seconds: float) -> None:
             request = json.loads(line)
             deadline[0] = request["deadline"]
             active_state[0] = Path(request["home"]) / "state"
-            before_bytes = sum(_markdown_sizes(Path(request["home"]) / "workspace/context").values())
-            result = {
-                "status": "succeeded", "limit_bytes": request["limit_bytes"], "before_bytes": before_bytes,
-                "after_bytes": before_bytes, "removed_count": 0, "oversized_count": 0,
-            }
-            if before_bytes > request["limit_bytes"]:
-                from openjiuwen.harness.personal_context import context_capacity as capacity
-
-                result = capacity.maintain_capacity(
-                    Path(request["home"]), limit_bytes=request["limit_bytes"], deadline=request["deadline"],
-                    commit_candidate=commit_in_process,
-                )
+            result = capacity.maintain_capacity(
+                Path(request["home"]), limit_bytes=request["limit_bytes"], deadline=request["deadline"],
+                commit_candidate=commit_in_process,
+            )
         except Exception as exc:
             result = {"status": "failed", "reason": type(exc).__name__}
         active_state[0] = None

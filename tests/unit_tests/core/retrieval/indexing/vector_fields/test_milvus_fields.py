@@ -661,6 +661,46 @@ class TestMilvusHNSW:
         assert any("invalid_extra_args" in str(error) for error in errors)
 
     @staticmethod
+    def test_validation_bool_refine_k_rejected():
+        """bool must not pass as refine_k: bool is an int subclass, True == 1"""
+        with pytest.raises(ValidationError) as exc_info:
+            MilvusIVF(variant="RABITQ", extra_search={"refine_k": True})
+        errors = exc_info.value.errors()
+        assert any("invalid_extra_args" in str(error) for error in errors)
+
+    @staticmethod
+    def test_validation_bool_rbq_query_bits_rejected():
+        """bool must not pass as rbq_query_bits: bool is an int subclass"""
+        with pytest.raises(ValidationError) as exc_info:
+            MilvusIVF(variant="RABITQ", extra_search={"rbq_query_bits": True})
+        errors = exc_info.value.errors()
+        assert any("invalid_extra_args" in str(error) for error in errors)
+
+    @staticmethod
+    def test_validation_pq_bool_m_rejected():
+        """bool must not pass as PQ m: bool is an int subclass"""
+        with pytest.raises(ValidationError) as exc_info:
+            MilvusHNSW(variant="PQ", extra_construct={"m": True, "nbits": 8})
+        errors = exc_info.value.errors()
+        assert any("invalid_extra_args" in str(error) for error in errors)
+
+    @staticmethod
+    def test_validation_pq_bool_nbits_rejected():
+        """bool must not pass as PQ nbits: bool is an int subclass"""
+        with pytest.raises(ValidationError) as exc_info:
+            MilvusHNSW(variant="PQ", extra_construct={"m": 64, "nbits": True})
+        errors = exc_info.value.errors()
+        assert any("invalid_extra_args" in str(error) for error in errors)
+
+    @staticmethod
+    def test_validation_prq_bool_nrq_rejected():
+        """bool must not pass as PRQ nrq: bool is an int subclass"""
+        with pytest.raises(ValidationError) as exc_info:
+            MilvusHNSW(variant="PRQ", extra_construct={"nrq": True})
+        errors = exc_info.value.errors()
+        assert any("invalid_extra_args" in str(error) for error in errors)
+
+    @staticmethod
     def test_validation_prq_invalid_nrq():
         """Test validation error for PRQ variant with invalid nrq"""
         with pytest.raises(ValidationError) as exc_info:

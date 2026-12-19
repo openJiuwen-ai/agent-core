@@ -185,7 +185,7 @@ class InMemoryCommitState(CommitStateLike):
         return self._state.get_by_prefix(key, nested_prefix)
 
     def get_updates(self) -> dict:
-        return self._updates
+        return deepcopy(self._updates)
 
     def set_updates(self, updates: dict):
         if updates:

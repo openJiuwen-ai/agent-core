@@ -59,7 +59,7 @@ Although `GaussDbStore` and `DefaultDbStore` currently have almost identical imp
    - Makes it easy to distinguish different database storage implementations in code
 
 2. **Module Isolation**
-   - `DefaultDbStore` is located in `openjiuwen.core.foundation.store.db` (core module)
+   - `DefaultDbStore` is defined in `openjiuwen.core.foundation.store.db`, lazily re-exported from `openjiuwen.core.foundation.store` (core module)
    - `GaussDbStore` is located in `openjiuwen.extensions.store.db` (extension module)
    - Keeps the core module clean, placing specific database implementations in extension modules
 
@@ -176,7 +176,7 @@ return AsyncAdapt_asyncpg_dbapi(patched_driver)
        from openjiuwen.extensions.store.db import GaussDbStore
    except ImportError:
        # Fallback to default storage
-       from openjiuwen.core.foundation.store.db import DefaultDbStore
+       from openjiuwen.core.foundation.store import DefaultDbStore
    ```
 
 ## Call Chain

@@ -1506,3 +1506,35 @@ async def test_failed_turn_is_put_on_the_stream_when_nobody_else_is_told() -> No
 @pytest.mark.level1
 async def test_failed_turn_stays_off_the_stream_by_default() -> None:
     assert await _failed_turn_outputs(surface_turn_failures=False) == []
+
+
+async def _finished_turn_outputs(*, surface_turn_failures: bool, final_output: str | None) -> list[Any]:
+    harness = _FakeHarness()
+    runtime = ExternalHarnessMemberRuntime(
+        harness=harness,
+        context=_context(),
+        surface_turn_failures=surface_turn_failures,
+    )
+    await runtime.start()
+    result = TurnResult(status=TurnStatus.COMPLETED, final_output=final_output)
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.FINISHED, result=result), turn_id="turn-1")
+    await runtime.stop()
+    return await _all_outputs(runtime)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_finished_turn_ends_the_stream_with_its_answer_when_nobody_else_is_told() -> None:
+    """A leader's reply is committed on the answer chunk a DeepAgent round ends with."""
+    chunks = await _finished_turn_outputs(surface_turn_failures=True, final_output="Done.")
+
+    assert [(chunk.type, chunk.payload) for chunk in chunks] == [
+        ("answer", {"output": "Done.", "result_type": "answer"})
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+@pytest.mark.parametrize(("surface", "final_output"), [(False, "Done."), (True, None), (True, "")])
+async def test_finished_turn_puts_no_answer_otherwise(surface: bool, final_output: str | None) -> None:
+    assert await _finished_turn_outputs(surface_turn_failures=surface, final_output=final_output) == []

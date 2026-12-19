@@ -18,6 +18,7 @@ import pytest
 from openjiuwen.agent_teams.experts import (
     ExpertRef,
     aload_agent_group_package,
+    load_agent_group_card,
     load_agent_group_package,
     load_agent_group_package_bundle,
     read_agent_group_card,
@@ -360,6 +361,63 @@ def test_narrow_leader_persona_mounts_agent_md_once(tmp_path: Path) -> None:
     leader = load_agent_group_package(group)["leader"]
     names = [section.name for section in leader.prompt_sections]
     assert names == ["identity", "agent_group_leader_rules", "agent_group_instruction"]
+    instruction = next(
+        section for section in leader.prompt_sections if section.name == "agent_group_instruction"
+    )
+    assert instruction.content == {"cn": "Work together."}
+    leader_rules = next(
+        section for section in leader.prompt_sections if section.name == "agent_group_leader_rules"
+    )
+    assert leader_rules.content == {"cn": "# Leader rules\n"}
+
+
+@pytest.mark.level1
+def test_instruction_dict_fills_language_slots(tmp_path: Path) -> None:
+    group = _minimal_group(tmp_path)
+    _update_manifest(
+        group / "manifest.json",
+        instruction={"zh": "协作规则", "en": "Collaboration rules"},
+    )
+
+    package = load_agent_group_package_bundle(group)
+    instruction = next(
+        section
+        for section in package.templates["member1"].prompt_sections
+        if section.name == "agent_group_instruction"
+    )
+
+    assert instruction.content == {"cn": "协作规则", "en": "Collaboration rules"}
+    assert package.instruction == "协作规则"
+    card = load_agent_group_card(group)
+    assert card.instruction == {"zh": "协作规则", "en": "Collaboration rules"}
+
+
+@pytest.mark.level1
+def test_leader_agent_language_suffix_files(tmp_path: Path) -> None:
+    group = _minimal_group(tmp_path)
+    _update_manifest(group / "agents" / "leader" / "manifest.json", persona={"dir": "./persona"})
+    leader_dir = group / "agents" / "leader"
+    (leader_dir / "AGENT.md").unlink()
+    (leader_dir / "AGENT.zh.md").write_text("# 中文规则\n", encoding="utf-8")
+    (leader_dir / "AGENT.en.md").write_text("# English rules\n", encoding="utf-8")
+
+    leader = load_agent_group_package(group)["leader"]
+    leader_rules = next(
+        section for section in leader.prompt_sections if section.name == "agent_group_leader_rules"
+    )
+
+    assert leader_rules.content == {"cn": "# 中文规则\n", "en": "# English rules\n"}
+
+
+@pytest.mark.level1
+def test_flat_member_persona_is_single_slot(tmp_path: Path) -> None:
+    group = _minimal_group(tmp_path)
+
+    member = load_agent_group_package(group)["member1"]
+    identity = next(section for section in member.prompt_sections if section.name == "identity")
+
+    assert identity.content == {"cn": "# member1\n"}
+    assert "en" not in identity.content
 
 
 # ---------------------------------------------------------------------------

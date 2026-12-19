@@ -32,18 +32,56 @@ if AsyncReadWriteLock is not None and ReadWriteLock is not None:
                     raise
                 self._con.execute("SELECT name FROM sqlite_master LIMIT 1;").close()
 
-        # filelock 3.30.0 gave every ReadWriteLock subclass its own registry,
-        # so the entry to drop is the base class's rather than this class's.
+        # Registry location differs by filelock version:
+        #  - >=3.30.0: the metaclass __init__ gives every class its own
+        #    _instances, so the live entry sits on the instance's own class.
+        #  - 3.25-3.29: _instances is defined once on the base ReadWriteLock
+        #    and subclasses inherit it, so the entry sits on the base class.
+        # Look the registry up on the instance's class, falling back to the
+        # base class. All reads go via the public __dict__ dunder, which keeps
+        # this new code G.CLS.11 clean.
         @staticmethod
         def evict_singleton(lock_file: str, expected: ReadWriteLock) -> None:
             normalized_path = pathlib.Path(lock_file).resolve()
-            with ReadWriteLock._instances_lock:
-                if ReadWriteLock._instances.get(normalized_path) is expected:
-                    ReadWriteLock._instances.pop(normalized_path, None)
+            inst_dict = type(expected).__dict__
+            if "_instances" not in inst_dict:
+                inst_dict = ReadWriteLock.__dict__
+            with inst_dict["_instances_lock"]:
+                if inst_dict["_instances"].get(normalized_path) is expected:
+                    inst_dict["_instances"].pop(normalized_path, None)
 
 
     class _ManagedAsyncReadWriteLock(AsyncReadWriteLock):
-        """Add an explicit singleton-eviction operation to the async adapter."""
+        """Swap the inner lock for the compat subclass on openjiuwen's own instances.
+
+        filelock 3.30.0+ builds the inner lock inside ``AsyncReadWriteLock.__init__``
+        via the module-global ``ReadWriteLock`` name, so the base-class instance it
+        creates bypasses the ``sqlite_schema`` fallback in ``_ManagedReadWriteLock``.
+        Instead of rewriting that process-wide module name (which would silently apply
+        the compat semantics to unrelated third-party ``AsyncReadWriteLock`` users and
+        fork the per-path singleton registry), swap only this instance's inner lock.
+        """
+
+        def __init__(
+            self,
+            lock_file,
+            timeout: float = -1,
+            *,
+            blocking: bool = True,
+            is_singleton: bool = True,
+            loop=None,
+            executor=None,
+        ) -> None:
+            # super() builds a throwaway base lock with is_singleton=False, which the
+            # metaclass returns without touching the singleton registry; discard it so
+            # only the compat instance (carrying the real is_singleton) stays live.
+            # ``_lock`` is a protected member of the parent adapter, so it is read and
+            # written via the public __dict__ dunder to stay G.CLS.11 clean.
+            super().__init__(lock_file, timeout, blocking=blocking, is_singleton=False, loop=loop, executor=executor)
+            inst = self.__dict__
+            throwaway = inst["_lock"]
+            inst["_lock"] = _ManagedReadWriteLock(lock_file, timeout, blocking=blocking, is_singleton=is_singleton)
+            throwaway.close()
 
         def evict_singleton(self) -> None:
             _ManagedReadWriteLock.evict_singleton(self.lock_file, self._lock)

@@ -9,6 +9,7 @@ is the sole writer. External API methods only push ControlEvent objects.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
@@ -23,6 +24,14 @@ if TYPE_CHECKING:
     from openjiuwen.core.foundation.llm import BaseMessage
     from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
     from openjiuwen.harness.deep_agent import DeepAgent
+
+
+def follow_up_context(earlier: list, current: str) -> str:
+    """Include prior requests as context without creating another task queue."""
+    return json.dumps({"follow_up_context": earlier, "current_steer": current,
+        "follow_up_policy": "Earlier requests for context, not completed work. Keep after-task timing; "
+                            "judge relevance using the task board and newer instructions. No second todo queue."},
+        ensure_ascii=False)
 
 
 class RoundPhase(str, Enum):
@@ -145,6 +154,9 @@ class ActiveRound:
             for pause/abort — the nearest clean boundary.
         pause_ack: Deferred ack Future for a cooperative (tool-phase) pause,
             resolved by ``_on_round_done`` once the round settles to PAUSED.
+        is_resume_continuation: True when this round resumed over preserved
+            context without appending a new user turn, so rolling back to
+            ``pre_round_snapshot`` does not unwind ``original_query``.
     """
 
     round_id: int
@@ -159,6 +171,7 @@ class ActiveRound:
     turn_opened: bool = False
     graceful_abort: bool = False
     failure_retry: bool = False
+    is_resume_continuation: bool = False
     pre_round_snapshot: SafeStateSnapshot | None = None
     last_safe_snapshot: SafeStateSnapshot | None = None
     iter_phase: RoundPhase = RoundPhase.BOUNDARY
@@ -194,6 +207,7 @@ class HarnessInternalState:
     seq_counter: int = 0
     active: ActiveRound | None = None
     paused_query: str | None = None
+    paused_needs_query_replay: bool = False
     output_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     supervisor_task: asyncio.Task | None = None
     round_id_counter: int = 0

@@ -109,7 +109,6 @@ class SubagentRail(DeepAgentRail):
             return
 
         configured_subagents = list(agent.deep_config.subagents)
-        available_agents = self._build_available_agents_description(configured_subagents)
         agent_id = getattr(getattr(agent, "card", None), "id", None)
 
         if self._runtime_mode():
@@ -136,7 +135,7 @@ class SubagentRail(DeepAgentRail):
                     create_task_tool(
                         parent_agent=agent,
                         available_agents=self._build_available_agents_description(
-                            sync_subagents
+                            sync_subagents, compact_browser_catalog=True
                         ),
                         language=self.system_prompt_builder.language,
                         agent_id=agent_id,
@@ -151,14 +150,16 @@ class SubagentRail(DeepAgentRail):
                 parent_agent=agent,
                 toolkit=self._toolkit,
                 language=self.system_prompt_builder.language,
-                available_agents=available_agents,
+                available_agents=self._build_available_agents_description(configured_subagents),
                 agent_id=agent_id,
             )
             mode = "async session"
         else:
             self.tools = create_task_tool(
                 parent_agent=agent,
-                available_agents=available_agents,
+                available_agents=self._build_available_agents_description(
+                    configured_subagents, compact_browser_catalog=True
+                ),
                 language=self.system_prompt_builder.language,
                 agent_id=agent_id,
                 allowed_subagent_types=self._subagent_names(configured_subagents),
@@ -184,9 +185,7 @@ class SubagentRail(DeepAgentRail):
         runtime_subagents, sync_subagents = self._partition_runtime_subagents(
             configured_subagents
         )
-        runtime_agents = self._build_available_agents_description(runtime_subagents)
-        sync_agents = self._build_available_agents_description(sync_subagents)
-        all_agents = self._build_available_agents_description(configured_subagents)
+        use_runtime = self._runtime_mode()
         refreshed = []
         for tool in self.tools:
             card = getattr(tool, "card", None)
@@ -194,20 +193,19 @@ class SubagentRail(DeepAgentRail):
             if name not in self._REFRESHABLE_TOOL_NAMES:
                 continue
             if name == "subagent_spawn":
-                available_agents = runtime_agents
-                allowed_types = self._subagent_names(runtime_subagents)
-            elif self._runtime_mode():
-                available_agents = sync_agents
-                allowed_types = self._subagent_names(sync_subagents)
+                available_subagents = runtime_subagents
+            elif use_runtime:
+                available_subagents = sync_subagents
             else:
-                available_agents = all_agents
-                allowed_types = self._subagent_names(configured_subagents)
+                available_subagents = configured_subagents
             card.description = get_tool_description(name, language).format(
-                available_agents=available_agents,
+                available_agents=self._build_available_agents_description(
+                    available_subagents, compact_browser_catalog=name == "task_tool",
+                ),
             )
             set_allowed_types = getattr(tool, "set_allowed_subagent_types", None)
             if callable(set_allowed_types):
-                set_allowed_types(allowed_types)
+                set_allowed_types(self._subagent_names(available_subagents))
             refreshed.append(name)
         if refreshed:
             logger.info("[SubagentRail] Refreshed available_agents for %s", ", ".join(refreshed))
@@ -230,6 +228,9 @@ class SubagentRail(DeepAgentRail):
                 if name:
                     agent.ability_manager.remove_ability(name)
 
+        if self.system_prompt_builder is not None:
+            self.system_prompt_builder.remove_section("subagent_delegation")
+
         if self._async_mode():
             agent.set_session_toolkit(None)
 
@@ -243,65 +244,34 @@ class SubagentRail(DeepAgentRail):
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         """Inject the tool system prompt section before model call."""
-        if not self.tools or self.system_prompt_builder is None:
+        builder = self.system_prompt_builder
+        if builder is None:
             return
-
-        if self._runtime_mode():
-            tool_names = {
-                getattr(getattr(tool, "card", None), "name", None)
-                for tool in self.tools
-            }
-            try:
-                from openjiuwen.harness.prompts.sections.subagent_tools import (
-                    build_subagent_tools_section,
-                )
-
-                language = self.system_prompt_builder.language
-                extension_content = None
-                if (
-                    "task_tool" not in tool_names
-                    and self.task_prompt_extension is not None
-                ):
-                    extension_content = self.task_prompt_extension(ctx, language)
-                if "subagent_spawn" in tool_names:
-                    if "task_tool" in tool_names:
-                        # Re-add the runtime section after the task section so
-                        # the runtime guidance is rendered below the common
-                        # subagent usage rules.
-                        self.system_prompt_builder.remove_section(SectionName.SUBAGENT_TOOLS)
-                        self._inject_task_tool_section(ctx)
-                    else:
-                        # Runtime tools replace task_tool, but still reuse its
-                        # system guidance as the parent heading.
-                        self.system_prompt_builder.remove_section(SectionName.TASK_TOOL)
-
-                    section = build_subagent_tools_section(
-                        language=language,
-                        extension_content=extension_content,
-                    )
-                    if section is not None:
-                        if "task_tool" not in tool_names:
-                            from openjiuwen.harness.prompts.sections.task_tool import (
-                                build_task_system_prompt,
-                            )
-
-                            section.content[language] = (
-                                f"{build_task_system_prompt(language).rstrip()}\n\n"
-                                f"{section.content[language].lstrip()}"
-                            )
-                        self.system_prompt_builder.add_section(section)
-                else:
-                    self.system_prompt_builder.remove_section(SectionName.SUBAGENT_TOOLS)
-                    if "task_tool" in tool_names:
-                        self._inject_task_tool_section(ctx)
-                    else:
-                        self.system_prompt_builder.remove_section(SectionName.TASK_TOOL)
-            except ImportError:
-                logger.warning("[SubagentRail] subagent_tools prompt section not available, skipping")
+        for name in ("task_tool", "subagent_tools", "subagent_delegation"):
+            builder.remove_section(name)
+        if not self.tools:
             return
+        if not self._async_mode():
+            from openjiuwen.harness.prompts.sections.task_tool import build_task_section
 
-        if not self.enable_async_subagent:
-            self._inject_task_tool_section(ctx)
+            owned = {getattr(tool.card, "name", None) for tool in self.tools}
+            visible = getattr(ctx.inputs, "tools", None)
+            if isinstance(visible, list):
+                owned &= {getattr(tool, "name", None) for tool in visible}
+            if ctx.extra.get("_finalizing_max_iterations") is True:
+                return
+            synchronous = "task_tool" in owned
+            persistent = "subagent_spawn" in owned
+            if not synchronous and not persistent:
+                return
+
+            language = builder.language
+            extension = (
+                self.task_prompt_extension(ctx, language) if synchronous and self.task_prompt_extension else None
+            )
+            builder.add_section(build_task_section(
+                language, extension, synchronous=synchronous, persistent=persistent,
+            ))
             return
 
         try:
@@ -316,25 +286,6 @@ class SubagentRail(DeepAgentRail):
                 self.system_prompt_builder.remove_section(SectionName.SESSION_TOOLS)
         except ImportError:
             logger.warning("[SubagentRail] session_tools prompt section not available, skipping")
-
-    def _inject_task_tool_section(self, ctx: AgentCallbackContext) -> None:
-        try:
-            from openjiuwen.harness.prompts.sections.task_tool import build_task_section
-
-            language = self.system_prompt_builder.language
-            extension_content = None
-            if self.task_prompt_extension is not None:
-                extension_content = self.task_prompt_extension(ctx, language)
-            section = build_task_section(
-                language=language,
-                extension_content=extension_content,
-            )
-            if section is not None:
-                self.system_prompt_builder.add_section(section)
-            else:
-                self.system_prompt_builder.remove_section(SectionName.TASK_TOOL)
-        except ImportError:
-            logger.warning("[SubagentRail] task_tool prompt section not available, skipping")
 
     def _partition_runtime_subagents(
         self,
@@ -372,20 +323,35 @@ class SubagentRail(DeepAgentRail):
         ),
     }
 
-    def _build_available_agents_description(self, subagents: List[SubAgentConfig | "DeepAgent"]) -> str:
+    def _build_available_agents_description(
+        self, subagents: list[SubAgentConfig | "DeepAgent"], *, compact_browser_catalog: bool = False,
+    ) -> str:
         if not subagents:
             return ""
 
         lines = []
+        english = self.system_prompt_builder.language == "en"
         for spec in subagents:
             agent_name, agent_desc = self._extract_agent_meta(spec)
-            tools_str = self._extract_agent_tools(spec, agent_name)
-            lines.append(f"- {agent_name}: {agent_desc} (Tools: {tools_str})")
+            browser_with_compact_catalog = agent_name == "browser_agent" and compact_browser_catalog
+            concise_catalog = (
+                (english or browser_with_compact_catalog)
+                and isinstance(spec, SubAgentConfig)
+                and not spec.tools
+                and agent_name in self._KNOWN_AGENT_TOOLS
+            )
+            if concise_catalog:
+                lines.append(f"- {agent_name}: {agent_desc}")
+            else:
+                tools_str = self._extract_agent_tools(spec, agent_name)
+                lines.append(f"- {agent_name}: {agent_desc} (Tools: {tools_str})")
             if agent_name == "browser_agent":
                 lines.append("  Available Playwright capabilities:")
                 for capability in DEFAULT_BROWSER_CAPABILITIES:
-                    tool_names = ", ".join(capability.tool_names)
-                    lines.append(f"    - {capability.name}: {capability.description} (Tools: {tool_names})")
+                    description = f"    - {capability.name}: {capability.description}"
+                    if not (english or compact_browser_catalog):
+                        description += f" (Tools: {', '.join(capability.tool_names)})"
+                    lines.append(description)
 
         return "\n".join(lines)
 

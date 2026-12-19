@@ -15,6 +15,7 @@ from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.schema.events import TeamEvent
 from openjiuwen.agent_teams.schema.status import (
     MemberMode,
+    MemberStatus,
     TaskStatus,
 )
 from openjiuwen.agent_teams.context import (
@@ -70,7 +71,7 @@ async def task_manager(db, message_bus):
             team_name="test_team",
             display_name="member1",
         agent_card=AgentCard().model_dump_json(),
-        status="BUSY",
+        status=MemberStatus.BUSY.value,
         mode=MemberMode.BUILD_MODE.value
     )
     return TeamTaskManager(team_name="test_team", member_name="member1", db=db, messager=message_bus)
@@ -1318,6 +1319,274 @@ async def test_plan_mode_submit_approve_and_complete(db, message_bus, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_plan_mode_submit_plan_starts_preassigned_pending_task(db, message_bus, tmp_path):
+    """A pre-assigned PENDING task can enter the plan gate via submit_plan."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+    task = await manager.get("preassigned")
+    assert task.status == TaskStatus.PENDING.value
+    assert task.assignee == "member1"
+
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+    result = await manager.submit_plan("preassigned", plan_path=str(plan_path))
+
+    assert result["success"] is True
+    assert result["status"] == TaskStatus.PLANNING.value
+    updated = await manager.get("preassigned")
+    assert updated.status == TaskStatus.PLANNING.value
+    assert updated.assignee == "member1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_scheduled_waits_for_scheduler(db, message_bus, tmp_path):
+    """Scheduled dispatch leaves a pre-assigned PENDING task to the scheduler."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+        dispatch_mode="scheduled",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    result = await manager.submit_plan("preassigned", plan_path=str(plan_path))
+
+    assert result["success"] is True
+    assert result["status"] == TaskStatus.PENDING.value
+    assert result["pending_dispatch"] is True
+    updated = await manager.get("preassigned")
+    assert updated.status == TaskStatus.PENDING.value
+    assert updated.assignee == "member1"
+    assert _published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST) == []
+    assert _published_events(message_bus, TeamEvent.TASK_STARTED) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_scheduled_rejects_unassigned_task(db, message_bus, tmp_path):
+    """Scheduled members must not self-claim an unassigned task via submit_plan."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+        dispatch_mode="scheduled",
+    )
+    task = await manager.add(title="Plan task", content="Do work")
+    assert task.ok
+    assert task.assignee is None
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    result = await manager.submit_plan(task.task_id, plan_path=str(plan_path))
+
+    assert result["success"] is False
+    assert result["status"] == TaskStatus.PENDING.value
+    assert "has no assignee" in result["message"]
+    updated = await manager.get(task.task_id)
+    assert updated.status == TaskStatus.PENDING.value
+    assert updated.assignee is None
+    assert _published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST) == []
+    assert _published_events(message_bus, TeamEvent.TASK_STARTED) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_scheduled_after_start_records_plan_once(db, message_bus, tmp_path):
+    """After the scheduler starts the task, the same plan_id is recorded once."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+        dispatch_mode="scheduled",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    first = await manager.submit_plan("preassigned", plan_path=str(plan_path), plan_id="plan-a")
+    assert first["success"] is True
+    assert first["status"] == TaskStatus.PENDING.value
+    assert first["pending_dispatch"] is True
+    assert _published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST) == []
+    assert not (tmp_path / "plans" / "index.json").exists()
+
+    started = await manager.start_task("preassigned")
+    assert started.ok
+    updated = await manager.get("preassigned")
+    assert updated.status == TaskStatus.PLANNING.value
+    assert len(_published_events(message_bus, TeamEvent.TASK_STARTED)) == 1
+
+    second = await manager.submit_plan("preassigned", plan_path=str(plan_path), plan_id="plan-a")
+    assert second["success"] is True
+    assert second["status"] == TaskStatus.PLANNING.value
+    assert second["plan_id"] == "plan-a"
+
+    plan_index = json.loads((tmp_path / "plans" / "index.json").read_text(encoding="utf-8"))
+    assert plan_index["task_plans"]["plan-a"]["decision"] == "pending"
+    assert plan_index["tasks"]["preassigned"]["latest_plan_id"] == "plan-a"
+    assert len(_published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST)) == 1
+    leader_messages = await db.message.get_messages("plan_team", "leader")
+    assert len(leader_messages) == 1
+    assert "plan-a" in leader_messages[0].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_rejects_in_progress_task(db, message_bus, tmp_path):
+    """A plan cannot be submitted after approval; the plan gate is closed."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    task = await manager.add(title="Plan task", content="Do work")
+    assert task.ok
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    submitted = await manager.submit_plan(task.task_id, plan_path=str(plan_path), plan_id="plan-a")
+    assert submitted["success"] is True
+    approved = await manager.approve_plan(plan_id="plan-a", approved=True, leader_name="leader")
+    assert approved.ok
+    in_progress = await manager.get(task.task_id)
+    assert in_progress.status == TaskStatus.IN_PROGRESS.value
+
+    revised_plan_path = tmp_path / "revised_member_plan.md"
+    revised_plan_path.write_text("1. inspect deeper\n2. implement\n", encoding="utf-8")
+    resubmitted = await manager.submit_plan(
+        task.task_id,
+        plan_path=str(revised_plan_path),
+        plan_id="plan-b",
+    )
+
+    assert resubmitted["success"] is False
+    assert resubmitted["status"] == TaskStatus.IN_PROGRESS.value
+    assert "already in progress" in resubmitted["message"]
+    still_in_progress = await manager.get(task.task_id)
+    assert still_in_progress.status == TaskStatus.IN_PROGRESS.value
+    plan_index = json.loads((tmp_path / "plans" / "index.json").read_text(encoding="utf-8"))
+    assert "plan-b" not in plan_index["task_plans"]
+    assert plan_index["tasks"][task.task_id]["latest_plan_id"] == "plan-a"
+    assert len(_published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST)) == 1
+    leader_messages = await db.message.get_messages("plan_team", "leader")
+    assert len(leader_messages) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_claims_unassigned_pending_task(db, message_bus, tmp_path):
+    """An unassigned PENDING task is still claimed by the first autonomous submission."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    task = await manager.add(title="Plan task", content="Do work")
+    assert task.ok
+    assert task.status == TaskStatus.PENDING.value
+    assert task.assignee is None
+
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+    result = await manager.submit_plan(task.task_id, plan_path=str(plan_path))
+
+    assert result["success"] is True
+    assert result["status"] == TaskStatus.PLANNING.value
+    updated = await manager.get(task.task_id)
+    assert updated.status == TaskStatus.PLANNING.value
+    assert updated.assignee == "member1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_in_progress_task_rejects_new_dependency(db, message_bus, tmp_path):
     """An IN_PROGRESS task is being executed, so it cannot gain a new prerequisite."""
     await db.team.create_team(team_name="dep_team", display_name="DT", leader_member_name="leader")
@@ -1453,7 +1722,7 @@ async def member2(task_manager, db):
         team_name="test_team",
         display_name="member2",
         agent_card=AgentCard().model_dump_json(),
-        status="BUSY",
+        status=MemberStatus.BUSY.value,
         mode=MemberMode.BUILD_MODE.value,
     )
     return "member2"
@@ -1511,6 +1780,102 @@ async def test_reassign_transfers_task_and_revokes_old_assignee(task_manager, me
 
     # Atomic swap: no reset means no spurious TASK_RELEASED for idle teammates.
     assert _published_events(message_bus, TeamEvent.TASK_RELEASED) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_reassign_from_departed_owner_lands_directed_pending(
+    task_manager, member2, db, message_bus
+):
+    """A working task handed off a shut-down owner becomes pending under the
+    replacement — never an ownerless claimable-pool row, and never a fake
+    in_progress the replacement has not started."""
+    task = await task_manager.add(title="T", content="c")
+    assert (await task_manager.assign(task.task_id, "member1")).ok
+    # Legal shutdown path: BUSY -> shutdown_requested -> shut_down.
+    assert await db.member.update_member_status(
+        "member1", "test_team", MemberStatus.SHUTDOWN_REQUESTED.value
+    )
+    assert await db.member.update_member_status(
+        "member1", "test_team", MemberStatus.SHUTDOWN.value
+    )
+    message_bus.publish.reset_mock()
+
+    result = await task_manager.reassign(task.task_id, "member2")
+    assert result.ok, result.reason
+
+    refreshed = await task_manager.get(task.task_id)
+    assert refreshed.assignee == "member2"
+    assert refreshed.status == TaskStatus.PENDING.value
+
+    assert _published_events(message_bus, TeamEvent.TASK_RELEASED) == []
+    revoked = _published_events(message_bus, TeamEvent.TASK_REVOKED)
+    assert [e.payload["member_name"] for e in revoked] == ["member1"]
+    claimed = _published_events(message_bus, TeamEvent.TASK_CLAIMED)
+    assert any(c.payload["member_name"] == "member2" for c in claimed)
+
+    # Another teammate cannot steal the directed pending assignment.
+    steal = await task_manager.claim(task.task_id)
+    assert not steal.ok
+    still = await task_manager.get(task.task_id)
+    assert still.assignee == "member2"
+    assert still.status == TaskStatus.PENDING.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_reassign_from_legacy_shutdown_label_lands_directed_pending(
+    task_manager, member2, db, message_bus
+):
+    """Legacy / fixture rows may store the enum *name* ``SHUTDOWN``.
+
+    ``"SHUTDOWN".lower()`` is ``"shutdown"``, which is not the canonical
+    value ``"shut_down"``. Parsing must still recognize the owner as
+    departed so reassign takes the directed-pending path.
+    """
+    from openjiuwen.agent_teams.tools.models import TeamMember
+    from sqlalchemy import update
+
+    task = await task_manager.add(title="T", content="c")
+    assert (await task_manager.assign(task.task_id, "member1")).ok
+    # Bypass transition validation: write the historical label directly.
+    async with db.member._sessions.write() as session:
+        await session.execute(
+            update(TeamMember)
+            .where(
+                TeamMember.member_name == "member1",
+                TeamMember.team_name == "test_team",
+            )
+            .values(status="SHUTDOWN")
+        )
+        await session.commit()
+    message_bus.publish.reset_mock()
+
+    result = await task_manager.reassign(task.task_id, "member2")
+    assert result.ok, result.reason
+
+    refreshed = await task_manager.get(task.task_id)
+    assert refreshed.assignee == "member2"
+    assert refreshed.status == TaskStatus.PENDING.value
+    assert _published_events(message_bus, TeamEvent.TASK_RELEASED) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("shut_down", MemberStatus.SHUTDOWN),
+        ("SHUTDOWN", MemberStatus.SHUTDOWN),
+        ("shutdown_requested", MemberStatus.SHUTDOWN_REQUESTED),
+        ("SHUTDOWN_REQUESTED", MemberStatus.SHUTDOWN_REQUESTED),
+        ("BUSY", MemberStatus.BUSY),
+        ("busy", MemberStatus.BUSY),
+        ("not-a-status", None),
+    ],
+)
+async def test_parse_member_status_accepts_value_and_enum_name(raw, expected):
+    assert TeamTaskManager._parse_member_status(raw) is expected
 
 
 @pytest.mark.asyncio

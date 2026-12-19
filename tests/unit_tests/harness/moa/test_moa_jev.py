@@ -26,14 +26,13 @@ from openjiuwen.core.foundation.llm.system_one import (
 )
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.session.agent import Session
-from openjiuwen.core.sys_operation import SysOperation, SysOperationCard
 from openjiuwen.harness.moa import JevConfig, MoAConfig, VerifierConfig
 from openjiuwen.harness.moa.state import MoAState, get_moa_snapshot
 from openjiuwen.harness.moa.verifier.jev_verifier.verifier import _decode_decision, build_jev_state, decide_reference
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.schema.build_context import BuildContext
 from openjiuwen.harness.schema.task import TodoItem, TodoStatus
-from openjiuwen.harness.tools.todo import TodoTool
+from openjiuwen.harness.tools.todo import TodoWriteTool
 from tests.unit_tests.harness.moa.helpers import Echo, _spec, agent, model, primary
 
 
@@ -473,7 +472,7 @@ async def test_timeout_and_invalid_execution_continue_without_verifier_fallback(
 @pytest.mark.asyncio
 async def test_no_native_todo_reads(monkeypatch):
     reader = AsyncMock(side_effect=AssertionError("must not read Todo"))
-    monkeypatch.setattr(TodoTool, "load_todos", reader)
+    monkeypatch.setattr(TodoWriteTool, "load_todos", reader)
     client = _scoring_client(execution=0.9)
     deep = agent(primary(_step(1), AssistantMessage(content="done")), _config(client, interval=1), tools=[Echo()])
     await deep.invoke("task", session=Session(card=deep.card))

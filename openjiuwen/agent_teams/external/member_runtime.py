@@ -262,10 +262,13 @@ class ExternalHarnessMemberRuntime:
             factory. Knowing it up front lets ``start`` open the member's own
             session before the factory and the startup hooks run, so both can
             read what that session holds. A ready ``context`` carries its own.
-        surface_turn_failures: Put a failed turn on the output stream as a
-            ``task_failed`` frame. A teammate reports its failures to the
-            leader's mailbox (``bind_reliability_context``); a leader has
-            nobody above it, so its stream is the only place left.
+        surface_turn_failures: Make the output stream the turn's outlet: a
+            failed turn as a ``task_failed`` frame, a finished one as the
+            ``answer`` chunk carrying its final output. A teammate reports its
+            failures to the leader's mailbox (``bind_reliability_context``) and
+            its replies reach the team as messages; a leader has nobody above
+            it, so its stream is the only place left, and the host commits the
+            leader's reply on that ``answer`` the way a DeepAgent round ends.
         inject_mcp: Whether the spawn path should mount the team MCP server.
         mcp_server_name: Logical name of the team MCP server.
     """
@@ -304,6 +307,7 @@ class ExternalHarnessMemberRuntime:
             harness,
             event_observer=self._on_event,
             emit_turn_failure=surface_turn_failures,
+            emit_turn_answer=surface_turn_failures,
             auto_approve_tools=True,
             stop_on_unsupported_force_abort=stop_on_unsupported_force_abort,
             provider_interaction_handler=self._on_provider_interaction,

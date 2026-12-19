@@ -18,6 +18,8 @@ from openjiuwen.agent_evolving.agent_rl.offline.runtime.runtime_executor import 
 from openjiuwen.agent_evolving.agent_rl.schemas import RLTask
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.agent_evolving.agent_rl.offline.coordinator.task_queue import TaskQueue
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.extensions.observability.config import ObservabilityConfig
 from openjiuwen.extensions.observability.setup import (
@@ -58,6 +60,7 @@ class ParallelRuntimeExecutor:
         self._runtime_tasks: List[asyncio.Task] = []
         self._trajectory_span_processor: TrajectorySpanProcessor | None = None
         self._owns_observability_runtime = False
+        self._owns_harness_tracing = False
 
     def _prepare_observability(self) -> None:
         """Register the shared trajectory processor and record runtime ownership."""
@@ -74,6 +77,63 @@ class ParallelRuntimeExecutor:
         except BaseException:
             self._owns_observability_runtime = False
             raise
+
+        # Open the harness-tier run root span gate. ``init_observability`` only
+        # installs the provider + span processors; without
+        # ``acquire_observability`` the harness keeps ``_tracing_enabled``
+        # False, so DeepAgent never opens a root ``agent.*`` span. That makes
+        # ``EvolutionRail._single_agent_trace_id()`` return None, the RLRail
+        # subscribes with ``trace_id=None``, and no LLM span reaches the
+        # trajectory processor -> ``get_trajectory()`` is always None and every
+        # rollout ends with empty turns ("expected a Trajectory or OTLP
+        # mapping"). Export is deliberately disabled: RL only needs spans
+        # captured for trajectory assembly, not shipped to a collector.
+        from openjiuwen.harness.observability import acquire_observability
+        from openjiuwen.harness.observability.setup import is_tracing_enabled
+
+        if not is_tracing_enabled():
+            acquire_observability(config, export=False)
+            self._owns_harness_tracing = True
+            logger.debug("harness tracing acquired for trajectory capture")
+        if not is_tracing_enabled():
+            # Without the gate every rollout returns no trajectory ("0 samples
+            # collected"), which silently trains on an empty batch. Fail here —
+            # but roll this call's own acquire back first: this method runs
+            # outside ``start()``'s try block, so its rollback never covers us.
+            # Leaving the flags set would make a retry (or a second coordinator
+            # rebuilding the executor) init/acquire a second time on top of a
+            # provider nobody shuts down.
+            self._rollback_observability()
+            raise build_error(
+                StatusCode.AGENT_RL_DEPENDENCY_INIT_FAILED,
+                error_msg=(
+                    "harness tracing did not enable; rollouts would collect no "
+                    "trajectory"
+                ),
+            )
+
+    def _rollback_observability(self) -> None:
+        """Undo whatever this executor owns, newest layer first.
+
+        Idempotent: each flag is cleared only after its release succeeds, so a
+        partially released state stays visible instead of being hidden.
+        """
+        if self._owns_harness_tracing:
+            try:
+                from openjiuwen.harness.observability.setup import release_observability
+
+                release_observability()
+            except Exception as exc:  # noqa: BLE001 - best effort
+                logger.warning("failed to release harness tracing: %s", exc)
+            else:
+                self._owns_harness_tracing = False
+        if self._owns_observability_runtime:
+            try:
+                shutdown_observability()
+            except Exception as exc:  # noqa: BLE001 - best effort
+                logger.warning("failed to shut observability runtime down: %s", exc)
+            else:
+                self._owns_observability_runtime = False
 
     async def start(self) -> None:
         """Launch all worker loops."""
@@ -94,9 +154,7 @@ class ParallelRuntimeExecutor:
             if self._runtime_tasks:
                 await asyncio.gather(*self._runtime_tasks, return_exceptions=True)
                 self._runtime_tasks.clear()
-            if self._owns_observability_runtime:
-                shutdown_observability()
-                self._owns_observability_runtime = False
+            self._rollback_observability()
             raise
 
     async def stop(self) -> None:
@@ -107,9 +165,7 @@ class ParallelRuntimeExecutor:
                 await asyncio.gather(*self._runtime_tasks, return_exceptions=True)
                 self._runtime_tasks.clear()
         finally:
-            if self._owns_observability_runtime:
-                shutdown_observability()
-                self._owns_observability_runtime = False
+            self._rollback_observability()
             logger.info("ParallelRuntimeExecutor stopped")
 
     def is_running(self) -> bool:

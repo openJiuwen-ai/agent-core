@@ -23,6 +23,14 @@ from openjiuwen.agent_evolving.evaluator.evaluator_pipeline.models import (
     Task,
 )
 
+# Windows neither enforces POSIX permission bits (chmod keeps only the
+# read-only flag) nor allows unprivileged symlink creation, so the tests
+# asserting exact owner-only modes or planting symlinks cannot run there.
+_SKIP_NO_POSIX_MODE = pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows does not enforce POSIX permission bits or unprivileged symlinks",
+)
+
 
 class TestJiuWenSwarmAgentInit:
     """Test JiuWenSwarmAgent initialization."""
@@ -97,6 +105,7 @@ class TestJiuWenSwarmAgentValidateConfig:
 class TestStagedFile:
     """The staging helper must not expose its content to other local accounts."""
 
+    @_SKIP_NO_POSIX_MODE
     @staticmethod
     def test_staged_file_is_private_to_its_owner():
         with _staged_file("payload") as path:
@@ -201,6 +210,7 @@ class TestStagedFile:
 class TestDebugOutput:
     """Debug output must not be writable, or readable, by other local accounts."""
 
+    @_SKIP_NO_POSIX_MODE
     @staticmethod
     def test_debug_dir_is_private_and_unpredictable():
         first = _debug_dir()
@@ -213,6 +223,7 @@ class TestDebugOutput:
             first.rmdir()
             second.rmdir()
 
+    @_SKIP_NO_POSIX_MODE
     @staticmethod
     def test_write_private_creates_an_owner_only_file(tmp_path):
         target = tmp_path / "raw_output.txt"
@@ -229,6 +240,7 @@ class TestDebugOutput:
 
         assert target.read_text(encoding="utf-8") == "short"
 
+    @_SKIP_NO_POSIX_MODE
     @staticmethod
     def test_write_private_refuses_to_follow_a_symlink(tmp_path):
         victim = tmp_path / "victim.txt"
@@ -241,6 +253,7 @@ class TestDebugOutput:
 
         assert victim.read_text(encoding="utf-8") == "untouched"
 
+    @_SKIP_NO_POSIX_MODE
     @staticmethod
     @pytest.mark.asyncio
     async def test_run_sends_its_output_through_the_private_helpers(tmp_path):
@@ -299,6 +312,7 @@ class TestJiuWenSwarmAgentCredentialStaging:
         )
         return agent, env
 
+    @_SKIP_NO_POSIX_MODE
     @pytest.mark.asyncio
     async def test_env_file_is_staged_privately_and_unpredictably(self):
         staged: dict[str, tuple[Path, int]] = {}
@@ -351,6 +365,7 @@ class TestJiuWenSwarmAgentSkillStaging:
         env.copy_to = AsyncMock(side_effect=copy_to)
         return env
 
+    @_SKIP_NO_POSIX_MODE
     @pytest.mark.asyncio
     async def test_skill_payloads_are_staged_privately(self):
         staged: list[tuple[Path, int]] = []

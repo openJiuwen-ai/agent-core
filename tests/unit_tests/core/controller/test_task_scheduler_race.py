@@ -39,8 +39,8 @@ class _CancelAfterReadTaskManager(TaskManager):
         super().__init__(config={})
         self._cancel_after_read = True
 
-    async def get_task(self, task_filter=None):
-        tasks = await super().get_task(task_filter)
+    async def get_task(self, task_filter=None, *, deep_copy: bool = True):
+        tasks = await super().get_task(task_filter, deep_copy=deep_copy)
         if self._cancel_after_read and tasks:
             self._cancel_after_read = False
             await super().update_task_status(tasks[0].task_id, TaskStatus.CANCELED)

@@ -131,6 +131,9 @@ StreamController 经 `subscribe(on_state=_map_state, on_round=_map_round)` 一�
   DeepAgent 完全一致。构造即配置：`__init__` 末尾同步跑 `_prepare_config()`（forward
   construction：resolve_parts + apply_deep_agent_parts），异步初始化在
   `_prepare()`（ensure_initialized）+ `start(session)`，二者均私有/内部，外部不再可见。
+  supervisor 接收首轮输入前将当前 NativeHarness 按 `(session_id, agent_id)` 登记到
+  `AgentRuntime`。supervisor 停止或异常退出时释放当前实例的绑定，同一会话的其他成员继续可用。
+  流式 Agent Loop 通过该绑定解析 `prompt.compose` 的当前成员。
 - **TeamHarness**：组合单个 `NativeHarness`（per-cycle）。build 时只构造 native——native
   在构造函数内已同步配好（configurator 可立即读 workspace / sys_operation）；
   `start(team_session)` 建 child agent_session（复用 team session_id，
@@ -145,7 +148,7 @@ StreamController 经 `subscribe(on_state=_map_state, on_round=_map_round)` 一�
   （消费 `runtime.outputs()`→`_tag_chunk`→stream_queue+observers）+ 经
   `subscribe(on_state=, on_round=)` 注册 phase/round 回调；不再驱动 round / 排 pending /
   自重启。transient
-  retry（181001 可重试）在 `_forward_outputs` 的 `_handle_retry`：swallow 失败轮
+  retry（181001 默认可重试，直连模型欠费除外）在 `_forward_outputs` 的 `_handle_retry`：swallow 失败轮
   + `send(_RETRY_QUERY)` 重驱；exhausted/non-retryable 转发 task_failed 给 consumer
   （不再 raise）。
 

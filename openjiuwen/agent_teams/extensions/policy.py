@@ -37,7 +37,7 @@ def get_member_capability_context(backend: object | None) -> dict[str, bool]:
     not manufacture always-false getter implementations for older backends.
     """
     capabilities = {}
-    for name in ("member_messaging", "member_subtasks"):
+    for name in ("member_messaging", "member_subtasks", "task_verification"):
         getter = getattr(backend, name + "_enabled", None)
         if callable(getter):
             capabilities[name] = getter() is True
@@ -181,6 +181,12 @@ def _member_capability_options(builder, context: TeamPolicyContext) -> dict[str,
             result[name] = enabled
         elif enabled:
             raise ValueError(f"This prompt builder does not support {name}")
+    # Task verification gates the other way round: on is the builder's
+    # unconditional behavior, so only turning it off needs the parameter.
+    if "task_verification" in parameters:
+        result["task_verification"] = context.task_verification
+    elif not context.task_verification:
+        raise ValueError("This prompt builder does not support task_verification")
     return result
 
 

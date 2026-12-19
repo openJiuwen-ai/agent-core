@@ -66,6 +66,7 @@ from openjiuwen.core.events.builtins.event_types.turn import (
     TurnStartInput,
     TurnStartOutput,
 )
+from openjiuwen.core.events.builtins.handler_ops.tool_ops import bind_turn_start_context
 from openjiuwen.core.events.types import Event, SessionContext
 from openjiuwen.core.foundation.llm import BaseMessage, SystemMessage
 from openjiuwen.core.foundation.tool import Tool, ToolCard
@@ -127,6 +128,11 @@ from openjiuwen.harness.schema.stop_condition import (
     StopConditionEvaluator,
 )
 from openjiuwen.harness.security.factory import build_permission_interrupt_rail
+from openjiuwen.harness.subagent_type import (
+    canonical_subagent_key,
+    normalize_subagent_type,
+    registered_subagent_name,
+)
 from openjiuwen.harness.task_loop.event_manager import EventManager
 from openjiuwen.harness.task_loop.loop_coordinator import (
     LoopCoordinator,
@@ -250,10 +256,7 @@ _DEFAULT_DIRECT_TOOL_NAMES = frozenset(
         "subagent_close",
         "subagent_resume",
         "ask_user",
-        "todo_create",
-        "todo_list",
-        "todo_get",
-        "todo_modify",
+        "todo_write",
         "skill_tool",
         "memory_search",
         "memory_get",
@@ -275,6 +278,7 @@ _DEFAULT_DIRECT_TOOL_NAMES = frozenset(
 
 
 _ROUND_BOUNDARY = object()
+_TURN_START_FAILED = "turn_start_failed"
 
 FreshInputContextFactory = Callable[[], AbstractAsyncContextManager[None]]
 
@@ -589,6 +593,7 @@ class DeepAgent(BaseAgent):
         # the factory adds ``config.tools`` and before rails can register their
         # own tools; the AbilityManager then resolves each card exactly once at
         # registration time.
+        self.ability_manager.set_tool_call_timeouts(config.tool_call_timeouts)
         self.ability_manager.set_tool_exposure_policy(
             config.progressive_tool_enabled,
             direct_tool_names=_DEFAULT_DIRECT_TOOL_NAMES,
@@ -680,6 +685,7 @@ class DeepAgent(BaseAgent):
         previous_config = self._deep_config
         config = self._prepare_event_subagent_hot_reconfigure(config, previous_config)
         self._deep_config = config
+        self.ability_manager.set_tool_call_timeouts(config.tool_call_timeouts)
         self.ability_manager.set_tool_exposure_policy(
             config.progressive_tool_enabled,
             direct_tool_names=_DEFAULT_DIRECT_TOOL_NAMES,
@@ -700,7 +706,10 @@ class DeepAgent(BaseAgent):
                 deferred_event_tool_card_ids=deferred_event_tool_card_ids,
             )
 
-        if config.system_prompt is not None and self._react_agent is not None:
+        if (
+            self._react_agent is not None
+            and (config.system_prompt is not None or config.system_prompt_sections is not None)
+        ):
             self._hot_reload_system_prompt(config)
 
         self._queue_pending_rails(config)
@@ -976,13 +985,8 @@ class DeepAgent(BaseAgent):
             self._ensure_builtin_tool_resource(card, config)
         self.ability_manager.reorder_tools(list(new_by_name))
 
-    def _hot_reload_system_prompt(self, config: DeepAgentConfig) -> None:
-        """Rebuild the SystemPromptBuilder and update both agents during hot-reconfigure.
-
-        The same builder object must be referenced by both DeepAgent.system_prompt_builder
-        and react_agent.system_prompt_builder so that rails mutating the builder before
-        model calls see a consistent view.
-        """
+    def _build_system_prompt(self, config: DeepAgentConfig) -> SystemPromptBuilder:
+        """Register the configured base prompt in a fresh builder."""
         language = resolve_language(config.language)
         mode = resolve_mode(config.prompt_mode)
         self.prompt_attachment_manager.language = language
@@ -990,7 +994,16 @@ class DeepAgent(BaseAgent):
         prompt_builder = SystemPromptBuilder(language=language, mode=mode)
         if priority_registry is not None:
             prompt_builder.set_priority_registry(priority_registry)
-        if config.system_prompt:
+        if config.system_prompt_sections is not None:
+            for section in config.system_prompt_sections:
+                prompt_builder.add_section(PromptSection(
+                    name=section.name,
+                    content=section.content,
+                    priority=section.priority,
+                    category=section.category,
+                    carrier=section.carrier,
+                ))
+        elif config.system_prompt:
             prompt_builder.add_section(PromptSection(
                 name=SectionName.IDENTITY,
                 content={"cn": config.system_prompt, "en": config.system_prompt},
@@ -998,6 +1011,12 @@ class DeepAgent(BaseAgent):
             ))
         else:
             prompt_builder.add_section(build_identity_section(language))
+        return prompt_builder
+
+    def _hot_reload_system_prompt(self, config: DeepAgentConfig) -> None:
+        """Rebuild the prompt shared by DeepAgent, ReActAgent and their rails."""
+        prompt_builder = self._build_system_prompt(config)
+        language = prompt_builder.language
         new_react_config = self._react_agent.config.model_copy()
         new_react_config.prompt_template = [
             {"role": "system", "content": _render_identity_prompt(prompt_builder, language)}
@@ -1614,21 +1633,11 @@ class DeepAgent(BaseAgent):
 
         react_config.parallel_tool_calls = cfg.parallel_tool_calls
 
-        language = resolve_language(cfg.language)
-        mode = resolve_mode(cfg.prompt_mode)
-        self.prompt_attachment_manager.language = language
-        prompt_builder = SystemPromptBuilder(language=language, mode=mode)
-        if cfg.system_prompt:
-            # Wrap the provided prompt as the identity section so all
-            # rails can consistently operate on prompt_builder.
-            prompt_builder.add_section(PromptSection(
-                name=SectionName.IDENTITY,
-                content={"cn": cfg.system_prompt, "en": cfg.system_prompt},
-                priority=10,
-            ))
-        else:
-            prompt_builder.add_section(build_identity_section(language))
-        prompt = prompt_builder.build()
+        prompt_builder = self._build_system_prompt(cfg)
+        prompt = (
+            _render_identity_prompt(prompt_builder, prompt_builder.language)
+            if cfg.system_prompt_sections is not None else prompt_builder.build()
+        )
         react_config.prompt_template = [{"role": "system", "content": prompt}]
 
         if cfg.model is not None:
@@ -2017,6 +2026,15 @@ class DeepAgent(BaseAgent):
             spec = self._bind_inherited_artifact_root(spec)
             parent_log_dir = self._deep_config.invocation_log_dir if self._deep_config is not None else None
             spec.inherit_invocation_log_dir(parent_log_dir)
+            # Updating timeout policy must not rebuild an already-running
+            # child's rails or discard its conversation state.
+            parent_config = self._deep_config
+            child_config = spec.deep_config
+            if parent_config is not None:
+                if child_config is not None:
+                    child_config.tool_call_timeouts = parent_config.tool_call_timeouts
+                    child_config.subagent_timeouts = parent_config.subagent_timeouts
+                spec.ability_manager.set_tool_call_timeouts(parent_config.tool_call_timeouts)
             return spec
 
         if not self._deep_config.workspace or isinstance(self._deep_config.workspace, str):
@@ -2046,6 +2064,8 @@ class DeepAgent(BaseAgent):
 
         create_kwargs = {
             "model": spec.model or self._deep_config.model,
+            "tool_call_timeouts": self._deep_config.tool_call_timeouts,
+            "subagent_timeouts": self._deep_config.subagent_timeouts,
             "card": spec.agent_card,
             "system_prompt": spec.system_prompt,
             "tools": spec.tools,
@@ -2214,6 +2234,11 @@ class DeepAgent(BaseAgent):
     def _find_subagent_spec(self, subagent_type: str) -> Optional["SubAgentConfig | DeepAgent"]:
         """Find SubAgentConfig matching subagent_type.
 
+        ``subagent_type`` comes from a model tool call, so match the exact
+        registered name first, then Unicode variants, then a unique
+        separator/case-insensitive key. Ambiguous canonical matches return
+        ``None`` so the caller keeps the original "not found" error.
+
         Args:
             subagent_type: Type of subagent to find.
 
@@ -2225,14 +2250,31 @@ class DeepAgent(BaseAgent):
 
         from openjiuwen.harness.schema.config import SubAgentConfig
 
+        candidates: List[Tuple[Any, str]] = []
         for spec in self._deep_config.subagents or []:
-            if isinstance(spec, SubAgentConfig) and spec.agent_card.name == subagent_type:
+            if isinstance(spec, (SubAgentConfig, DeepAgent)):
+                candidates.append((spec, registered_subagent_name(spec)))
+
+        for spec, name in candidates:
+            if name == subagent_type:
                 return spec
-            if isinstance(spec, DeepAgent):
-                card = getattr(spec, "card", None)
-                if getattr(card, "name", None) == subagent_type:
+
+        normalized = normalize_subagent_type(subagent_type)
+        if normalized != subagent_type:
+            for spec, name in candidates:
+                if name == normalized:
                     return spec
 
+        key = canonical_subagent_key(subagent_type)
+        if not key:
+            return None
+        matches = [
+            (spec, name)
+            for spec, name in candidates
+            if name and canonical_subagent_key(name) == key
+        ]
+        if len(matches) == 1:
+            return matches[0][0]
         return None
 
     def _normalize_inputs(self, inputs: Any) -> InvokeInputs:
@@ -3252,19 +3294,20 @@ class DeepAgent(BaseAgent):
         bus = Runner.get_extension_bus()
         if bus is None:
             return
-        output = cast(
-            TurnStartOutput,
-            await bus.trigger(
-                Event(
-                    TURN_START,
-                    TurnStartInput(
-                        turn_id=turn_state.turn_id,
-                        text=str(ctx.inputs.query),
+        with bind_turn_start_context(ctx):
+            output = cast(
+                TurnStartOutput,
+                await bus.trigger(
+                    Event(
+                        TURN_START,
+                        TurnStartInput(
+                            turn_id=turn_state.turn_id,
+                            text=str(ctx.inputs.query),
+                        ),
                     ),
+                    session,
                 ),
-                session,
-            ),
-        )
+            )
         if output.turn_id != turn_state.turn_id:
             raise_error(
                 StatusCode.EVENTS_PAYLOAD_INVALID,
@@ -4323,8 +4366,13 @@ class DeepAgent(BaseAgent):
             return
 
         try:
-            tasks = await scheduler.task_manager.get_task(
-                task_filter=TaskFilter(session_id=session_id)
+            # Filter statuses in TaskManager and use lightweight views to avoid
+            # deep-copying the full session task history on every disconnect.
+            views = await scheduler.task_manager.list_task_views(
+                task_filter=TaskFilter(
+                    session_id=session_id,
+                    statuses=[TaskStatus.SUBMITTED, TaskStatus.WORKING],
+                )
             )
         except Exception as e:
             logger.warning(
@@ -4334,19 +4382,15 @@ class DeepAgent(BaseAgent):
             )
             return
 
-        cancellable = {
-            TaskStatus.SUBMITTED,
-            TaskStatus.WORKING,
-        }
-        for task in tasks:
-            if task.task_type != DEEP_TASK_TYPE or task.status not in cancellable:
+        for view in views:
+            if view.task_type != DEEP_TASK_TYPE:
                 continue
             try:
-                await scheduler.cancel_task(task.task_id)
+                await scheduler.cancel_task(view.task_id)
             except Exception as e:
                 logger.warning(
                     "Failed to cancel deep task %s during stream cancel: %s",
-                    task.task_id,
+                    view.task_id,
                     e,
                     exc_info=True,
                 )
@@ -4430,6 +4474,7 @@ class DeepAgent(BaseAgent):
         proposal_succeeded = False
         proposal_result = None
         next_work = None
+        binding_new_turn = False
         self._invoke_active = True
         try:
             coordinator, controller = await self.prepare_interaction_task_loop(session)
@@ -4454,11 +4499,11 @@ class DeepAgent(BaseAgent):
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
-                await self._bind_turn_state(
-                    ctx,
-                    session,
-                    is_resume_input,
+                binding_new_turn = (
+                    work.kind == "user" and work.reset_loop and not work.is_follow_up and not is_resume_input
                 )
+                await self._bind_turn_state(ctx, session, is_resume_input)
+                binding_new_turn = False
                 await self._sync_expert_role_attachment(invoke_inputs, session)
                 if is_resume_input:
                     result = await self._run_single_round_invoke(
@@ -4505,7 +4550,7 @@ class DeepAgent(BaseAgent):
         except Exception as exc:
             logger.exception("[DeepAgent] interaction round execution failed")
             return RoundOutcome(
-                error_code="round_execution_error",
+                error_code=_TURN_START_FAILED if binding_new_turn else "round_execution_error",
                 error_message=str(exc) or "interaction round execution failed",
             )
         finally:
@@ -5285,6 +5330,26 @@ class DeepAgent(BaseAgent):
             logger.debug("[DeepAgent] unable to emit ordered round boundary", exc_info=True)
             return False
 
+    async def _emit_turn_start_failure(self, message: str, session: Session) -> None:
+        """Only an independent user turn can end the stream with an error answer."""
+        async with self._interaction_control_lock:
+            # The normal idle check also counts this round and may enqueue Goal work.
+            record = self._load_goal_record_locked()
+            shared = (
+                self._event_manager.has_pending_work()
+                or (record is not None and record.status is GoalStatus.ACTIVE)
+                or (self.loop_controller is not None and self.loop_controller.has_follow_up())
+            )
+        if not shared and self._react_agent is not None:
+            try:
+                await self._write_round_result_to_stream({"result_type": "error", "output": message}, session)
+                return
+            except Exception:
+                logger.exception("[DeepAgent] failed to write turn start error")
+        self._emit_interaction_event(
+            InteractionEvent.execution_error(code="round_execution_error", message=message)
+        )
+
     async def _execute_round(self, work: RoundWorkItem) -> None:
         if not self._is_interaction_running():
             return
@@ -5321,7 +5386,9 @@ class DeepAgent(BaseAgent):
                 continuation_enqueued = True
                 self._notify_work()
             round_succeeded = outcome.error_code is None
-            if outcome.error_code is not None:
+            if outcome.error_code == _TURN_START_FAILED:
+                await self._emit_turn_start_failure(outcome.error_message or "", session)
+            elif outcome.error_code is not None:
                 self._emit_interaction_event(
                     InteractionEvent.execution_error(
                         code=outcome.error_code,

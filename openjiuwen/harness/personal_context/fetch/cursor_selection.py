@@ -14,6 +14,7 @@ _SELECTION_KEY = "_selection"
 _RECEIPT_FIELDS = ("resource_lane", "stable_id", "revision_id", "candidate_time")
 _FAILURE_FIELDS = ("token", "item_ref", "code", "message", "failed_at")
 _FAILURE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{32}$")
+_RESOURCE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{16}$")
 _FAILURE_EXAMPLE_LIMIT = 20
 
 
@@ -125,7 +126,7 @@ def _selection_copy(cursor: Mapping[str, object] | None) -> dict[str, object]:
         }
     if not isinstance(raw, Mapping):
         raise ValueError("cursor _selection must be an object")
-    unknown = set(raw) - {"completed", "latest_seen_time", "earliest_considered", "failed"}
+    unknown = set(raw) - {"completed", "latest_seen_time", "earliest_considered", "failed", "pending"}
     if unknown:
         raise ValueError("cursor _selection contains unknown fields")
     raw_completed = raw.get("completed", [])
@@ -138,12 +139,31 @@ def _selection_copy(cursor: Mapping[str, object] | None) -> dict[str, object]:
         completed.append(_receipt(_candidate_copy({**raw_receipt, "locator": "cursor://receipt"})))
     latest = raw.get("latest_seen_time")
     earliest = raw.get("earliest_considered")
-    return {
+    result = {
         "completed": completed,
         "latest_seen_time": _normalized_time(latest) if latest is not None else None,
         "earliest_considered": _normalized_time(earliest) if earliest is not None else None,
         "failed": _failed_selection_copy(raw.get("failed")),
     }
+    if "pending" in raw:
+        if not isinstance(raw["pending"], list):
+            raise ValueError("cursor pending organization receipts must be a list")
+        pending = set()
+        for receipt in raw["pending"]:
+            if isinstance(receipt, str) and _RESOURCE_TOKEN.fullmatch(receipt):
+                pending.add(receipt)
+            elif isinstance(receipt, Mapping) and set(receipt) == set(_RECEIPT_FIELDS):
+                candidate = _candidate_copy({**receipt, "locator": "cursor://receipt"})
+                pending.add(_failure_resource_prefix(candidate))
+            else:
+                raise ValueError("cursor contains an invalid pending organization receipt")
+        result["pending"] = sorted(pending)
+    return result
+
+
+def pending_candidate_resources(cursor: Mapping[str, object] | None) -> set[str]:
+    """Read resource fingerprints, including legacy complete retry receipts."""
+    return set(cast(list[str], _selection_copy(cursor).get("pending", [])))
 
 
 def _time_sort_value(value: object) -> int:
@@ -223,6 +243,8 @@ def select_latest_candidates(
     latest_seen = selection["latest_seen_time"]
     earliest = selection["earliest_considered"]
 
+    organization_pending = set(selection.get("pending", []))
+
     deduplicated: dict[tuple[str, str, str], dict[str, object]] = {}
     for raw_candidate in candidates:
         candidate = _candidate_copy(raw_candidate)
@@ -244,24 +266,21 @@ def select_latest_candidates(
         resource_key = _resource_key(candidate)
         revisions = known_revisions.get(resource_key, set())
         changed_revision = bool(revisions) and str(candidate["revision_id"]) not in revisions
-        changed_failed_revision = (
-            _failure_resource_prefix(candidate) in failed_resource_prefixes and not quarantined
-        )
+        resource_prefix = _failure_resource_prefix(candidate)
+        changed_failed_revision = resource_prefix in failed_resource_prefixes and not quarantined
         before_earliest = earliest is not None and _time_sort_value(candidate["candidate_time"]) < _time_sort_value(
             earliest
         )
         changed_after_failure = changed_revision or changed_failed_revision
-        if before_earliest and not changed_after_failure:
+        if before_earliest and not changed_after_failure and resource_prefix not in organization_pending:
             continue
         newly_visible = latest_seen is None or _time_sort_value(candidate["candidate_time"]) > _time_sort_value(
             latest_seen
         )
-        pending.append(
-            (
-                0 if changed_revision or changed_failed_revision or newly_visible or quarantined else 1,
-                candidate,
-            )
-        )
+        is_priority = changed_revision or changed_failed_revision or newly_visible
+        if not is_priority:
+            is_priority = quarantined or resource_prefix in organization_pending
+        pending.append((0 if is_priority else 1, candidate))
 
     pending.sort(
         key=lambda item: (
@@ -294,9 +313,11 @@ def record_completed_candidates(
     earliest = selection["earliest_considered"]
     by_key = {_version_key(receipt): receipt for receipt in receipts}
     latest = selection["latest_seen_time"]
+    pending_resources = set(selection.get("pending", []))
     for raw_candidate in completed:
         candidate = _candidate_copy(raw_candidate)
         resource_prefix = _failure_resource_prefix(candidate)
+        pending_resources.discard(resource_prefix)
         failed_tokens = {token for token in failed_tokens if not token.startswith(resource_prefix)}
         failure_examples = [
             example
@@ -314,10 +335,33 @@ def record_completed_candidates(
         if latest is None or _time_sort_value(candidate_time) > _time_sort_value(latest):
             latest = candidate_time
     selection["completed"] = sorted(by_key.values(), key=_receipt_sort_key)
+    if "pending" in selection:
+        selection["pending"] = sorted(pending_resources)
     selection["latest_seen_time"] = latest
     failed_selection["tokens"] = sorted(failed_tokens)
     failed_selection["examples"] = failure_examples
     selection["failed"] = failed_selection
+    updated[_SELECTION_KEY] = selection
+    return updated
+
+
+def record_pending_candidates(
+    cursor: dict[str, object] | None,
+    pending: tuple[dict[str, object], ...],
+) -> dict[str, object]:
+    """Keep organization failures retryable beyond receipt compaction's cutoff.
+
+    This is a retry receipt, not quarantine and not a persisted fallback level.
+    Providers still apply their configured time range and enumeration budget.
+    """
+    updated = deepcopy(cursor) if cursor is not None else {}
+    selection = _selection_copy(updated)
+    resources = set(selection.get("pending", []))
+    for raw_candidate in pending:
+        candidate = _candidate_copy(raw_candidate)
+        resources.add(_failure_resource_prefix(candidate))
+    if resources:
+        selection["pending"] = sorted(resources)
     updated[_SELECTION_KEY] = selection
     return updated
 
@@ -423,6 +467,11 @@ def compact_cursor(
     if _SELECTION_KEY not in compacted:
         raise ValueError("cursor cannot be compacted below the hard limit")
     selection = _selection_copy(compacted)
+    if "pending" in selection:
+        # Compact legacy retry receipts before discarding successful versions.
+        compacted[_SELECTION_KEY] = selection
+        if _encoded_size(compacted) <= target_bytes:
+            return compacted
     receipts = cast(list[dict[str, str]], selection["completed"])
     existing_cutoff = selection["earliest_considered"]
     if existing_cutoff is not None:

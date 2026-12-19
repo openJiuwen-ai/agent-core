@@ -139,7 +139,7 @@ class PackageInstallReport:
 
     async def _transaction(
         self, change: Callable[[dict[str, Any]], _T], *, write: bool = True,
-        timeout: float | None = None,
+        timeout: float | None = None, allow_install_dir_mismatch: bool = False,
     ) -> _T:
         def operate() -> _T:
             try:
@@ -148,7 +148,7 @@ class PackageInstallReport:
                     timeout=self.lock_timeout if timeout is None else timeout,
                     check_interval=min(0.05, self.lock_timeout),
                 ):
-                    data = self._read()
+                    data = self._read(allow_install_dir_mismatch=allow_install_dir_mismatch)
                     result = change(data)
                     if write:
                         self._write(data)
@@ -160,7 +160,7 @@ class PackageInstallReport:
 
         return await run_file_operation(operate)
 
-    def _read(self) -> dict[str, Any]:
+    def _read(self, *, allow_install_dir_mismatch: bool = False) -> dict[str, Any]:
         if self.path.is_symlink():
             _report_error("report path is a symbolic link")
         if not self.path.exists():
@@ -209,8 +209,21 @@ class PackageInstallReport:
                 if not isinstance(pending.get("requires"), dict):
                     _report_error("invalid pending dependencies")
         if self.install_dir is not None and Path(data["install_dir"]).resolve() != self.install_dir:
-            _report_error("report belongs to another installation directory")
+            if not allow_install_dir_mismatch:
+                _report_error("report belongs to another installation directory")
         return data
+
+    def _backup_orphan_report(self) -> None:
+        if not self.path.exists():
+            return
+        backup = self.path.with_name(f"{self.path.name}.bak-{uuid.uuid4().hex[:8]}")
+        try:
+            os.replace(self.path, backup)
+        except OSError as exc:
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_REPORT_FAILED,
+                reason=f"cannot back up stale report: {exc}",
+            ) from exc
 
     def _write(self, data: dict[str, Any]) -> None:
         raw = yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8")
@@ -266,6 +279,13 @@ class PackageInstallReport:
             held = any(self._locked(path) for path in self.lock_directory.glob("*.lock"))
             if not data and held:
                 _report_error("report missing while an installation owner is alive")
+            if data.get("install_dir") and Path(data["install_dir"]).resolve() != self.install_dir:
+                if live or held:
+                    _report_error(
+                        "report belongs to another installation directory: "
+                        f"report install_dir={data['install_dir']}, current={self.install_dir}"
+                    )
+                self._backup_orphan_report()
             duplicate_scope = any(
                 owner["domain"] == domain or owner["domain"] is None or domain is None
                 for owner in live.values()
@@ -310,7 +330,7 @@ class PackageInstallReport:
             self.run_id = data["run_id"]
 
         try:
-            await self._transaction(register)
+            await self._transaction(register, allow_install_dir_mismatch=True)
         except BaseException:
             if self._owner_lock is not None:
                 self._owner_lock.release()

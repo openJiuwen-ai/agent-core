@@ -145,6 +145,8 @@ def test_online_ppo_preserves_captured_old_logprobs() -> None:
         actor_rollout_wg=SimpleNamespace(world_size=1),
         pad_size=None,
         preserve_provided_old_log_probs=True,
+        # Duck-typed stand-in for the base class helper the padding step calls.
+        _pad_for_log_prob=lambda batch: (batch, None),
     )
 
     result = BaseVerlTrainingExecutor.compute_old_log_prob(executor, batch, {})

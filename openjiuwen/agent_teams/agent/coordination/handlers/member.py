@@ -129,7 +129,16 @@ class MemberHandler(BaseCoordinationHandler):
         await self._announce_external_team_context()
 
     async def on_refresh_team_context(self, _event: CoordinationEvent) -> None:
-        """Announce any team state this member has not been told about yet."""
+        """Announce any team state this member has not been told about yet.
+
+        Not for the leader. A leader is always woken by an input, and the
+        runtime folds the pending team state into that input, the way an
+        in-process leader's tracker rides its next model call. Announcing it
+        on its own would start a turn of its own ahead of the user's message,
+        splitting one request into two turns.
+        """
+        if self._blueprint.role == TeamRole.LEADER:
+            return
         await self._announce_external_team_context()
 
     async def _announce_external_team_context(self) -> None:

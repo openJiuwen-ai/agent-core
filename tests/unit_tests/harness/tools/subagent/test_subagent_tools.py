@@ -69,7 +69,7 @@ def test_build_subagent_tools_wait_declares_call_timeout() -> None:
     tools = build_subagent_tools(_parent(), language="cn")
     wait_tool = next(tool for tool in tools if tool.card.name == "subagent_wait")
     expected_timeout_s = WAIT_TIMEOUT_MS_DEFAULT / 1000.0
-    assert wait_tool.card.properties["resilience"]["timeout_s"] == expected_timeout_s
+    assert wait_tool.card.call_timeout == expected_timeout_s
     assert AbilityManager._resolve_call_timeout(wait_tool.card) == expected_timeout_s
 
 

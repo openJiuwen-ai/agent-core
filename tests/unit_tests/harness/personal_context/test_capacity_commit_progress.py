@@ -1,11 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Snapshot checks must not consume the short publication mutation window."""
 
-from pathlib import Path
-
 import pytest
-from filelock import FileLock
-
 from openjiuwen.harness.personal_context import _capacity_commit as worker
 from openjiuwen.harness.personal_context import context_capacity as capacity
 from openjiuwen.harness.personal_context import context_retirement as retirement
@@ -98,8 +94,8 @@ def test_sandbox_registered_between_deletions_is_associated_with_later_body(tmp_
     receipts = []
     retire_page = worker.retire_page
 
-    def retire(home, relative):
-        receipts.append(retire_page(home, relative))
+    def retire(home, relative, **kwargs):
+        receipts.append(retire_page(home, relative, **kwargs))
         if len(receipts) == 1:
             leases.append(retirement.register_sandbox(home))
 

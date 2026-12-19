@@ -31,7 +31,6 @@ from openjiuwen.agent_teams.agent.member_activity import (
 )
 from openjiuwen.agent_teams.agent.goal_coordinator import TeamGoalCoordinator
 from openjiuwen.agent_teams.agent.member_factory import create_member_handle
-from openjiuwen.agent_teams.harness import TeamHarness
 from openjiuwen.agent_teams.agent.recovery_manager import RecoveryManager
 from openjiuwen.agent_teams.agent.session_manager import SessionManager
 from openjiuwen.agent_teams.agent.spawn_manager import SpawnManager
@@ -67,6 +66,7 @@ from openjiuwen.harness.execution_subject import (
     ExecutionSubject,
     execution_subject_scope,
 )
+from openjiuwen.harness.schema.deep_agent_spec import supports_member_preparation
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.agent.member_runtime import MemberRuntime
@@ -210,6 +210,7 @@ class TeamAgent(BaseAgent):
         super().__init__(card)
         self._configurator = AgentConfigurator(card)
         self._state = TeamAgentState()
+        self._leader_stop_marker = None
         self._named_checkpoints: dict[str, dict] = {}  # name → {count, description, created_by}
         # Local startup diagnostics, not persisted task/member state: members
         # whose current startup failure the leader has already been told about.
@@ -575,6 +576,10 @@ class TeamAgent(BaseAgent):
     def has_in_flight_round(self) -> bool:
         return self._has_in_flight_round()
 
+    def active_input_snapshot(self) -> tuple[object, str] | None:
+        snapshot = getattr(self.harness, "active_input_snapshot", None)
+        return snapshot() if snapshot is not None else None
+
     async def announce_task_revisions(self) -> None:
         """Have the member runtime deliver its pending task edit notice now (F_129).
 
@@ -634,6 +639,19 @@ class TeamAgent(BaseAgent):
         """Drop the delivery signal so a later review wait starts clean."""
         self._user_input_delivered = None
 
+    def leader_stop(self) -> dict | None:
+        if getattr(self.team_backend, "enable_message_delivery_modes", False) is not True:
+            return None
+        getter = getattr(self.harness, "leader_stop", None)
+        return getter() if getter is not None else getattr(self, "_leader_stop_marker", None)
+
+    def set_leader_stop(self, marker: dict | None) -> None:
+        setter = getattr(self.harness, "set_leader_stop", None)
+        if setter is not None:
+            setter(marker)
+        else:
+            self._leader_stop_marker = marker
+
     async def deliver_input(
         self,
         content: Any,
@@ -644,10 +662,16 @@ class TeamAgent(BaseAgent):
         # The runtime's single supervisor serialises inputs: send() starts a
         # round when idle, steers (use_steer) or queues a follow-up when running.
         # No transition-window race, so no manual branch / pending queue here.
+        if self.leader_stop() is not None:
+            return
         harness = self.harness
         if harness is None:
             return
-        if run_context is None:
+        # Only TeamHarness carries a request-local context into its model
+        # loop; MemberRuntime.send has no such argument, so an external
+        # harness (a leader or member on a third-party CLI) takes the input
+        # alone, as resume_interrupt already does.
+        if run_context is None or not isinstance(harness, TeamHarness):
             await harness.send(content, immediate=use_steer)
             return
         await harness.send(
@@ -832,6 +856,15 @@ class TeamAgent(BaseAgent):
         self._setup_agent(spec, context, member_runtime=member_runtime)
         return self
 
+    async def configure_async(self, spec: TeamAgentSpec, context: TeamRuntimeContext) -> TeamAgent:
+        """Keep sync hosts on the original path and await opt-in provider preparation."""
+        if not supports_member_preparation(spec.build_context):
+            return self.configure(spec, context)
+        self._setup_infra(spec, context)
+        await self._configurator.setup_agent_async(spec, context)
+        self._finish_agent_setup(spec, context)
+        return self
+
     # ------------------------------------------------------------------
     # Team-specific configuration
     # ------------------------------------------------------------------
@@ -876,6 +909,9 @@ class TeamAgent(BaseAgent):
             ctx,
             member_runtime=member_runtime,
         )
+        self._finish_agent_setup(spec, ctx)
+
+    def _finish_agent_setup(self, spec: TeamAgentSpec, ctx: TeamRuntimeContext) -> None:
         if self.task_manager is not None:
             from openjiuwen.agent_teams.memory.jiuwen import record_jiuwen_task_delivery, submit_jiuwen_task_acceptance
 
@@ -920,6 +956,46 @@ class TeamAgent(BaseAgent):
         self._coordination.setup(role=ctx.role)
         self._register_team_completion_callbacks()
         self._register_reliability_local_sink()
+        self._setup_self_unblocked_notice(ctx)
+
+    def _setup_self_unblocked_notice(self, ctx: TeamRuntimeContext) -> None:
+        """Wire the direct notice for self-assigned tasks this member unblocks.
+
+        The completer's own ``TASK_UNBLOCKED`` events are dropped by the
+        kernel self-filter, so when a completion flips a dependent task to
+        PENDING with this same member as assignee, nothing event-driven
+        ever reaches it (B_20261215). The notice rides ``deliver_input`` —
+        mailbox-free, queued as a follow-up while the closing round is
+        still running and read right after it, so it never interrupts the
+        member's work.
+
+        Coordinated members (``TEAMMATE`` and ``EXTERNAL_CLI`` — the latter
+        runs its TeamAgent in-process with an external CLI runtime whose
+        ``send`` carries the same follow-up semantics) plus bridge avatars
+        get the listener. The rest never need it: the leader cannot be an
+        assignee, a live human's ready tasks are auto-started by the task
+        manager (their notice rides the HITT channel), passive humans have
+        no avatar, host-managed members cannot be assigned tasks, and
+        swarmflow workers never claim. Scheduled dispatch hands unblocked
+        work over through the scheduler's start+handoff channel — a second
+        direct notice there would double-deliver.
+        """
+        task_manager = self.task_manager
+        if task_manager is None:
+            return
+        if not (ctx.role.is_coordinated_member or ctx.role == TeamRole.BRIDGE_AGENT):
+            return
+        if task_manager.dispatch_mode != "autonomous":
+            return
+
+        from openjiuwen.agent_teams.inbound_render import render_event
+
+        async def on_self_unblocked(tasks: list) -> None:
+            lines = "\n".join(f"- {task.task_id} · {task.title or ''}" for task in tasks)
+            body = t("dispatcher.task_unblocked_to_self", tasks=lines)
+            await self.deliver_input(render_event(kind="task-unblocked", body=body), use_steer=False)
+
+        task_manager.set_self_unblocked_listener(on_self_unblocked)
 
     def _register_team_completion_callbacks(self) -> None:
         """Wire optional team-completion callbacks into the coordination layer.
@@ -963,11 +1039,16 @@ class TeamAgent(BaseAgent):
         handler = getattr(dispatcher, "reliability", None)
         if handler is None:
             return
+        from openjiuwen.agent_teams.reliability.pending_rail import PendingReliabilityRail
         from openjiuwen.agent_teams.reliability.rail import ReliabilityRail
 
-        for rail in harness.find_rails(ReliabilityRail):
-            rail.bind_local_sink(handler.handle_local_anomaly)
-            rail.bind_route_notice_source(handler.take_pending_route_notices)
+        # The pending rail is not a ReliabilityRail subclass (it becomes one
+        # after the deferred build), so it needs its own lookup; its binding
+        # methods cache until the build completes.
+        for rail_type in (ReliabilityRail, PendingReliabilityRail):
+            for rail in harness.find_rails(rail_type):
+                rail.bind_local_sink(handler.handle_local_anomaly)
+                rail.bind_route_notice_source(handler.take_pending_route_notices)
 
     def _resolve_agent_spec(
         self,
@@ -1622,7 +1703,7 @@ class TeamAgent(BaseAgent):
             description=f"Teammate: {context.desc}" if context.desc else "Teammate",
         )
         agent = cls(card)
-        agent.configure(spec, context)
+        await agent.configure_async(spec, context)
         return agent
 
     async def _on_teammate_created(self, teammate_id: str):
@@ -2226,10 +2307,22 @@ class TeamAgent(BaseAgent):
             ValueError: When the session has no bucket for ``team_name`` or
                 the bucket is missing the leader spec.
         """
-        from openjiuwen.agent_teams.runtime.metadata import (
-            read_team_checkpoints,
-            read_team_namespace,
-        )
+        agent, spec, context, bucket = cls._recovery_inputs(session, team_name, runtime_spec)
+        agent.configure(spec, context)
+        return cls._finish_recovery(agent, session, team_name, bucket)
+
+    @classmethod
+    async def recover_from_session_async(cls, session: Any, team_name: str, runtime_spec: TeamAgentSpec) -> TeamAgent:
+        """Recover a leader while allowing asynchronous member preparation."""
+        agent, spec, context, bucket = cls._recovery_inputs(session, team_name, runtime_spec)
+        await agent.configure_async(spec, context)
+        return cls._finish_recovery(agent, session, team_name, bucket)
+
+    @classmethod
+    def _recovery_inputs(
+        cls, session: Any, team_name: str, runtime_spec: TeamAgentSpec | None,
+    ) -> tuple[TeamAgent, TeamAgentSpec, TeamRuntimeContext, dict]:
+        from openjiuwen.agent_teams.runtime.metadata import read_team_namespace
         from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
         bucket = read_team_namespace(session, team_name)
@@ -2347,8 +2440,12 @@ class TeamAgent(BaseAgent):
             id=card_id,
             name=context.member_name or "leader",
         )
-        agent = cls(card)
-        agent.configure(spec, context)
+        return cls(card), spec, context, bucket
+
+    @staticmethod
+    def _finish_recovery(agent: TeamAgent, session: Any, team_name: str, bucket: dict) -> TeamAgent:
+        from openjiuwen.agent_teams.runtime.metadata import read_team_checkpoints
+
         allocator_state = bucket.get("model_allocator_state")
         if allocator_state:
             agent.restore_allocator_state(allocator_state)

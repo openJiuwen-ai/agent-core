@@ -107,13 +107,47 @@ class DashscopeEmbedding(APIEmbedding):
             self._dimension = dimension
             self._request_params["dimension"] = self._dimension
 
-    def __del__(self):
-        """Custom destructor to close at delete"""
-        if self.aio_connector is not None:
+    async def aclose(self) -> None:
+        """Close the shared TCPConnector and the sync request session.
+
+        Intended for explicit teardown (e.g. embedding shutdown at the end of
+        a knowledge-base lifecycle). The instance-level connector outlives
+        per-call ClientSessions, so it needs its own async close: the aiohttp
+        connector must be closed from a running event loop. Individual close
+        failures are logged and do not prevent the rest of the cleanup.
+        """
+        connector = self.aio_connector
+        self.aio_connector = None
+        if connector is not None:
             try:
-                asyncio.create_task(self.aio_connector.close())
-            except Exception:
-                self.aio_connector = None
+                await connector.close()
+            except Exception as e:  # pragma: no cover - defensive cleanup
+                logger.warning(f"Error closing shared dashscope TCPConnector: {e}")
+        session = self.req_session
+        self.req_session = None
+        if session is not None:
+            try:
+                session.close()
+            except Exception as e:  # pragma: no cover - defensive cleanup
+                logger.warning(f"Error closing dashscope request session: {e}")
+
+    def __del__(self):
+        """Custom destructor: best-effort synchronous cleanup at delete.
+
+        A TCPConnector must be closed from a running event loop, which cannot
+        be guaranteed inside __del__ (the GC often runs outside any loop, and
+        even inside one the created task may never be awaited before the loop
+        closes). Prefer calling :meth:`aclose` during explicit teardown; the
+        fallback here only logs so the leak is at least observable instead of
+        silently swallowed.
+        """
+        if self.aio_connector is not None:
+            logger.warning(
+                "DashscopeEmbedding with a shared TCPConnector was garbage-collected "
+                "without aclose(); the connector may leak until process exit. Call "
+                "aclose() during explicit teardown."
+            )
+            self.aio_connector = None
         if self.req_session is not None:
             try:
                 self.req_session.close()
@@ -146,7 +180,11 @@ class DashscopeEmbedding(APIEmbedding):
         indices = list(range(0, len(non_empty), bsz))
         callback_obj = kwargs.get("callback_cls", BaseCallback)(seq=indices)
 
-        async with aiohttp.ClientSession(connector=self.aio_connector) as session:
+        # connector_owner=False only applies to the instance-shared connector:
+        # with aio_connector=None the session builds its own connector and
+        # must stay its owner, or each call leaks that self-built connector.
+        session_kwargs = {"connector_owner": False} if self.aio_connector is not None else {}
+        async with aiohttp.ClientSession(connector=self.aio_connector, **session_kwargs) as session:
 
             async def process_batch(i: int) -> list[list[float]]:
                 """Process a single batch with semaphore for concurrency control."""
@@ -203,7 +241,8 @@ class DashscopeEmbedding(APIEmbedding):
                 StatusCode.RETRIEVAL_EMBEDDING_INPUT_INVALID,
                 error_msg="input provided for multimodal embedding is not a MultimodalDocument",
             )
-        async with aiohttp.ClientSession(connector=self.aio_connector) as session:
+        session_kwargs = {"connector_owner": False} if self.aio_connector is not None else {}
+        async with aiohttp.ClientSession(connector=self.aio_connector, **session_kwargs) as session:
             embeddings = await self._get_embeddings([doc.dashscope_input], session=session, **kwargs)
             return embeddings[0]
 

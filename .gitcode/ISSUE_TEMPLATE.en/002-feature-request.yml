@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a capability or improvement.
+title: "[Feature]: "
+labels: ["feature"]
+type: "Feature"
+body:
+  - type: textarea
+    id: background
+    attributes:
+      label: Background and use case
+      description: Explain the problem and why existing capabilities are insufficient.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed improvement and expected outcome
+      description: Describe the desired behavior, affected modules and how to recognize the expected outcome.
+    validations:
+      required: true
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional information
+      description: Optionally include alternatives, related issue links or other context.
+    validations:
+      required: false

@@ -15,6 +15,7 @@ from openjiuwen.core.foundation.tool.base import (
     Tool,
     ToolCard,
     render_payload_text,
+    render_tool_output,
 )
 from openjiuwen.core.foundation.tool.schema import McpToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -150,6 +151,11 @@ class McpServerConfig(BaseModel):
         ),
     )
 
+    @property
+    def server_tls_verify(self) -> bool:
+        """Whether HTTPS connections for this MCP transport verify the peer certificate."""
+        return self.params.get("server_tls_verify") is not False
+
 
 class McpToolResult(BaseModel):
     """Tool result carrying failure status or multimodal data from an MCP server.
@@ -239,5 +245,7 @@ class MCPTool(Tool):
         the value itself (text as-is, structured values as JSON) instead of the
         wrapper. A multimodal ``McpToolResult`` renders its ``content`` text.
         """
-        payload = output.data if isinstance(output, McpToolResult) else output["result"]
-        return render_payload_text(payload) or EMPTY_SUCCESS_TEXT
+        if isinstance(output, McpToolResult):
+            return render_tool_output(output)
+        text = render_payload_text(output["result"])
+        return text if text.strip() else EMPTY_SUCCESS_TEXT

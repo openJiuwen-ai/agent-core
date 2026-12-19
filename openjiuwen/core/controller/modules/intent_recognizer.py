@@ -351,7 +351,7 @@ class EventHandlerWithIntentRecognition(EventHandler):
         for task_id in intent.depend_task_id:
             old_tasks = await self.task_manager.get_task(TaskFilter(task_id=task_id))
             if old_tasks:
-                previous_events.extend(old_tasks[0].inputs)
+                previous_events.extend(old_tasks[0].inputs or [])
                 context_id = old_tasks[0].context_id
                 context_ids.append(context_id)
         event: InputEvent = intent.event

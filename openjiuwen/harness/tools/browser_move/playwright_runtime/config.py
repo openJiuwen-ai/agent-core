@@ -52,6 +52,8 @@ PLAYWRIGHT_MCP_CAPABILITY_NAMES = tuple(_playwright_mcp_capability_names)
 
 @dataclass
 class BrowserRunGuardrails:
+    """Compatibility worker settings; timeout_s covers one BrowserService.run_task call including retries."""
+
     max_steps: int = DEFAULT_GUARDRAIL_MAX_STEPS
     max_failures: int = DEFAULT_GUARDRAIL_MAX_FAILURES
     timeout_s: int = DEFAULT_BROWSER_TIMEOUT_S

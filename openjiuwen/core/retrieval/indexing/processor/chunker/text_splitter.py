@@ -107,7 +107,7 @@ class IndexSentenceSplitter(TextSplitter):
 
         self._splitter = SentenceSplitter(
             chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap or chunk_size // 5,
+            chunk_overlap=chunk_overlap if chunk_overlap is not None else chunk_size // 5,
             tokenizer=tokenizer_fn,
             tokenizer_dec=tokenizer_dec,
             lan=language,

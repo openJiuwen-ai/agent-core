@@ -65,6 +65,30 @@ def test_one_shot_repair_and_retries_share_one_loop_and_account_usage():
     assert {name for leaf in result.leaves for name in leaf.skills} == {"Alpha", "Beta"}
 
 
+def test_casefolded_names_use_worker_ids_for_entire_batch_and_repair():
+    skills = [
+        OneShotSkill("Ledger", "Skill description", "skill:ledger", "ledger/SKILL.md"),
+        OneShotSkill("ledger", "Expert description", "expert:ledger"),
+        OneShotSkill("expert:ledger", "Another skill", "skill:other"),
+    ]
+    replies = iter([
+        '{"skills/invoices": ["skill:ledger", "skill:other"]}',
+        '{"skills/audits": ["expert:ledger"]}',
+    ])
+    model = RecordingModel(lambda _: next(replies))
+    result = OneShotSkillTreeBuilder(model=model).build(skills)
+    first, repair = [call["messages"][-1]["content"] for call in model.calls]
+    assert all("### " + skill.worker_id in first and skill.description in first for skill in skills)
+    assert "名称：Ledger" in first and "名称：ledger" in first
+    assert "### expert:ledger" in repair and "Expert description" in repair
+    assert "### skill:" not in repair
+    leaves = [(leaf.path, leaf.skills) for leaf in result.leaves]
+    assert leaves == [(("audits",), ("expert:ledger",)), (("invoices",), ("skill:ledger", "skill:other"))]
+    nodes = {node["worker_id"]: node for node in result.tree_preset["nodes"] if node["type"] == "leaf"}
+    assert nodes["skill:ledger"]["skill_path"] == "ledger/SKILL.md"
+    assert nodes["expert:ledger"]["description"] == "Expert description"
+
+
 def test_one_shot_uses_the_config_module_budget_model():
     model = RecordingModel()
     OneShotSkillTreeBuilder(
@@ -443,8 +467,16 @@ async def test_timeout_waits_for_model_cleanup_before_retry_and_return(tmp_path)
 
 @pytest.mark.parametrize("signal", ["cancel", "deadline"])
 @pytest.mark.asyncio
-async def test_interruption_waits_for_model_cleanup_before_return(tmp_path, signal):
+async def test_interruption_waits_for_model_cleanup_before_return(tmp_path, signal, monkeypatch):
     import threading
+    import openjiuwen.symphony.agent.retrieval_toolkit as retrieval_module
+
+    deadline_expired = threading.Event()
+    if signal == "deadline":
+        # Expire the build budget only after model entry; do not race CI startup.
+        clock = SimpleNamespace(**vars(retrieval_module.time))
+        clock.monotonic = lambda: 1.0 if deadline_expired.is_set() else 0.0
+        monkeypatch.setattr(retrieval_module, "time", clock)
 
     entered = asyncio.Event()
     cleaned = asyncio.Event()
@@ -467,14 +499,24 @@ async def test_interruption_waits_for_model_cleanup_before_return(tmp_path, sign
         model=_bind_model_to_loop(CleaningModel(), asyncio.get_running_loop()),
     )
     build = asyncio.create_task(asyncio.to_thread(toolkit.build_index, cancel_token=cancel))
-    await asyncio.wait_for(entered.wait(), 1)
-    if signal == "cancel":
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        if signal == "cancel":
+            cancel.set()
+        else:
+            deadline_expired.set()
+        result = await asyncio.wait_for(asyncio.shield(build), 5)
+        assert not result["success"]
+        assert cleaned.is_set()
+        assert len(calls) == 1
+        assert not toolkit.index_dir.exists()
+        if signal == "deadline":
+            assert "exceeded total timeout" in result["result"].lower()
+        else:
+            assert result["error"]["code"] == "cancelled"
+    finally:
         cancel.set()
-    result = await build
-    assert not result["success"]
-    assert cleaned.is_set()
-    assert len(calls) == 1
-    assert not toolkit.index_dir.exists()
+        await asyncio.wait_for(asyncio.shield(build), 5)
 
 
 @pytest.mark.asyncio

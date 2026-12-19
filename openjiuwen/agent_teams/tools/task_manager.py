@@ -44,8 +44,10 @@ from openjiuwen.agent_teams.schema.events import (
     TeamTopic,
 )
 from openjiuwen.agent_teams.schema.status import (
+    MEMBER_DEPARTED_STATUSES,
     TASK_TRANSITIONS,
     MemberMode,
+    MemberStatus,
     TaskStatus,
     is_valid_transition,
 )
@@ -164,6 +166,7 @@ class TeamTaskManager:
         self._dispatch_mode = dispatch_mode
         self._acceptance_listener: Callable[[TaskAcceptedEvent], Awaitable[None]] | None = None
         self._delivery_listener: Callable[[str, str], None] | None = None
+        self._self_unblocked_listener: Callable[[List[TeamTaskBase]], Awaitable[None]] | None = None
 
     def set_task_acceptance_listener(
         self, listener: Callable[[TaskAcceptedEvent], Awaitable[None]],
@@ -171,6 +174,18 @@ class TeamTaskManager:
     ) -> None:
         self._acceptance_listener = listener
         self._delivery_listener = on_delivery
+
+    def set_self_unblocked_listener(self, listener: Callable[[List[TeamTaskBase]], Awaitable[None]]) -> None:
+        """Register the direct-notice callback for self-assigned unblocked tasks.
+
+        Fired by ``_handle_unblocked_tasks`` for tasks that just flipped to
+        PENDING with this manager's member as their assignee: the member's
+        own ``TASK_UNBLOCKED`` events are dropped by the kernel self-filter
+        (B_20261203_1742), so a mailbox-free direct delivery is the only
+        channel guaranteed to reach the completer itself. Best-effort —
+        listener failures are logged, never raised.
+        """
+        self._self_unblocked_listener = listener
 
     @staticmethod
     def _acceptance_version(task: TeamTaskBase) -> str:
@@ -671,10 +686,23 @@ class TeamTaskManager:
                 "leader approval moves the task from planning to in_progress"
             )
 
-        # Idempotent re-claim: if the caller already owns this task, succeed silently.
-        if task.assignee == member_name and task.status == TaskStatus.IN_PROGRESS.value:
-            team_logger.debug(f"Task {task_id} already claimed by {member_name}; no-op")
-            return TaskOpResult.success()
+        # Idempotent re-claim: a task the caller already owns succeeds
+        # silently whatever its current state. Late "go claim" instructions
+        # (self-unblocked notice, stale sweep, board nudge) can reach the
+        # member after it has already claimed — or finished — the task; a
+        # success result lets the model continue instead of burning a round
+        # reacting to a state-transition error. ``already`` carries the
+        # task's real status so the tool layer renders what is true instead
+        # of a pending→in_progress transition that never happened.
+        if task.assignee == member_name and task.status in (
+            TaskStatus.IN_PROGRESS.value,
+            TaskStatus.COMPLETED.value,
+            TaskStatus.IN_REVIEW.value,
+        ):
+            team_logger.debug(f"Task {task_id} already claimed by {member_name} (status {task.status}); no-op")
+            return TaskOpResult.success(
+                data={"already": True, "assignee": task.assignee, "status": task.status}
+            )
         if task.assignee == member_name and task.status == TaskStatus.PENDING.value:
             started = await self.db.task.start_task(task_id, member_name, to_status=TaskStatus.IN_PROGRESS)
             if not started:
@@ -1279,6 +1307,7 @@ class TeamTaskManager:
             return await message_manager.send_message(
                 content=self._render_plan_review_message(plan_record),
                 to_member_name=leader_member_name,
+                meta={"delivery_source": "system"},
             )
         except Exception as exc:
             team_logger.warning(
@@ -1365,14 +1394,24 @@ class TeamTaskManager:
                 "task_id": task_id,
                 "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
             }
-        # PENDING (first submission, reserved into PLANNING below), PLANNING
-        # (re-submit after a reject, stays PLANNING), and IN_PROGRESS (scheduled
-        # owner submits a plan against an already-started task without
-        # re-claiming) are the states a member plan can be recorded from.
+        # PENDING (first submission, reserved into PLANNING below) and PLANNING
+        # (re-submit after a reject, stays PLANNING) are the only states a
+        # member plan can be recorded from. IN_PROGRESS is rejected: the plan
+        # gate is closed once execution starts, so a new plan could never be
+        # approved and recording it would only mislead the member.
+        if task.status == TaskStatus.IN_PROGRESS.value:
+            return {
+                "success": False,
+                "task_id": task_id,
+                "status": task.status,
+                "message": (
+                    f"Task {task_id} is already in progress; its plan was approved before "
+                    "execution and cannot be submitted again"
+                ),
+            }
         if task.status not in (
             TaskStatus.PENDING.value,
             TaskStatus.PLANNING.value,
-            TaskStatus.IN_PROGRESS.value,
         ):
             return {
                 "success": False,
@@ -1400,13 +1439,56 @@ class TeamTaskManager:
             }
 
         if task.status == TaskStatus.PENDING.value:
-            # A PENDING task with no owner is reserved into the plan gate
-            # (PENDING -> PLANNING) by the first submission. Scheduled tasks
-            # never reach here as PENDING with a free assignee.
-            claimed = await self.db.task.claim_task(task_id, member_name, to_status=TaskStatus.PLANNING)
-            if not claimed:
-                return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
-            active_status = TaskStatus.PLANNING.value
+            # Scheduled dispatch owns every start, including the unassigned
+            # case: a member must not self-claim a task the leader has not
+            # assigned. The scheduler's scan only starts PENDING(assignee).
+            if self._dispatch_mode == "scheduled":
+                if task.assignee == member_name:
+                    # The scheduler's scan takes PENDING(assignee) to
+                    # PLANNING/IN_PROGRESS and sends the matching start
+                    # handoff; starting it here would race that scan and leave
+                    # the task without a handoff.
+                    return {
+                        "success": True,
+                        "task_id": task_id,
+                        "status": TaskStatus.PENDING.value,
+                        "pending_dispatch": True,
+                        "message": (
+                            f"Task {task_id} is waiting for the scheduler to start it; "
+                            "no plan was recorded. Submit the plan again after the start notice."
+                        ),
+                    }
+                return {
+                    "success": False,
+                    "task_id": task_id,
+                    "status": TaskStatus.PENDING.value,
+                    "message": (
+                        f"Task {task_id} has no assignee; the scheduler starts only assigned "
+                        "tasks. Wait for the leader to assign an owner before submitting a plan."
+                    ),
+                }
+            # Autonomous dispatch has no scheduler: the owner starts its own
+            # pre-assigned task into the plan gate, while an unassigned task is
+            # claimed by the first submitter. claim_task only accepts rows
+            # whose assignee is still NULL.
+            if task.assignee == member_name:
+                moved = await self.db.task.start_task(
+                    task_id,
+                    member_name,
+                    to_status=TaskStatus.PLANNING,
+                )
+                if not moved:
+                    return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
+                active_status = TaskStatus.PLANNING.value
+            else:
+                claimed = await self.db.task.claim_task(
+                    task_id,
+                    member_name,
+                    to_status=TaskStatus.PLANNING,
+                )
+                if not claimed:
+                    return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
+                active_status = TaskStatus.PLANNING.value
         elif task.assignee != member_name:
             return {
                 "success": False,
@@ -1414,9 +1496,9 @@ class TeamTaskManager:
                 "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
             }
         else:
-            # Already owned by this member: PLANNING (re-plan after reject) or
-            # IN_PROGRESS (scheduled). Planning records against it without a
-            # status change.
+            # Already owned by this member in PLANNING (re-plan after a
+            # reject). The plan gate records against it without a status
+            # change.
             active_status = task.status
 
         member_plan_path = self._task_plan_path(task_id, plan_id)
@@ -1593,10 +1675,61 @@ class TeamTaskManager:
         return True
 
     async def _handle_unblocked_tasks(self, unblocked_tasks: List[TeamTaskBase]) -> None:
-        """Handle tasks whose dependencies were just satisfied."""
+        """Handle tasks whose dependencies were just satisfied.
+
+        A task that stays PENDING with this member as its assignee also gets
+        a direct listener notice: the member's own ``TASK_UNBLOCKED`` events
+        are dropped by the kernel self-filter, and the unblocked-facts text
+        in the tool result proved not to drive every model (B_20261215).
+        """
         for task in unblocked_tasks:
             await self._start_human_assigned_task_if_ready(task)
         await self._publish_unblocked_events(unblocked_tasks)
+        await self._notify_self_unblocked_tasks(unblocked_tasks)
+
+    async def _notify_self_unblocked_tasks(self, unblocked_tasks: List[TeamTaskBase]) -> None:
+        """Directly notify this member about unblocked tasks assigned to it.
+
+        The listener is injected by the hosting TeamAgent (autonomous
+        teammate only); when absent this is a no-op. A task that was just
+        auto-started for a live human assignee is skipped by the PENDING
+        filter — its owner is notified through the HITT channel instead.
+
+        Rows are re-fetched before rendering: the snapshot list was taken
+        inside the same tool call that fired the listener, so the only way a
+        task moved on since is a concurrent writer (leader reassign / cancel
+        racing the completion); a task no longer PENDING-and-mine is not the
+        member's to start, and delivering a stale "go claim" notice would
+        cost a wasted confirmation round.
+        """
+        if self._self_unblocked_listener is None:
+            return
+        # The whole notice — re-fetch included — is best-effort: it runs on the
+        # committed side of complete()/verify_task(), so a failing read must
+        # degrade to "no notice" (the TASK_UNBLOCKED events are already out)
+        # rather than surface as a tool error over an operation that succeeded.
+        try:
+            still_pending: List[TeamTaskBase] = []
+            for task in unblocked_tasks:
+                if task.assignee != self.member_name or task.status != TaskStatus.PENDING.value:
+                    continue
+                current = await self.get(task.task_id)
+                if (
+                    current is not None
+                    and current.status == TaskStatus.PENDING.value
+                    and current.assignee == self.member_name
+                ):
+                    still_pending.append(current)
+            if not still_pending:
+                return
+            await self._self_unblocked_listener(still_pending)
+        except Exception as exc:
+            team_logger.warning(
+                "Self-unblocked notice for member {} ({} task(s)) failed: {}",
+                self.member_name,
+                len(unblocked_tasks),
+                exc,
+            )
 
     async def _publish_unblocked_events(self, unblocked_tasks: List[TeamTaskBase]) -> None:
         """Notify the team about tasks that just transitioned to PENDING."""
@@ -1979,17 +2112,22 @@ class TeamTaskManager:
     async def reassign(self, task_id: str, new_assignee: str) -> TaskOpResult:
         """Hand an owned task from its current owner to another member.
 
-        Atomic assignee swap — **the task keeps whatever status it had** and
-        never bounces through PENDING, so no spurious ``TASK_RELEASED`` wakes
-        idle teammates and there is no claimable-pool window to race into.
-        Works across ``TASK_REASSIGNABLE_STATUSES``: an assigned-but-not-yet-
-        started task (``PENDING`` / ``BLOCKED`` — the scheduled mode's resting
-        state) is in fact the cheapest thing to hand over, since no reasoning
-        is in flight to discard. Fires exactly two targeted events:
-        ``TASK_REVOKED`` tells the former owner to steer off the now-foreign
-        task, ``TASK_CLAIMED`` tells the new owner it is theirs. The former
-        owner's other claims and in-flight round stay intact — this touches
-        only the one task.
+        Live-owner path: atomic assignee swap — **the task keeps whatever
+        status it had** and never bounces through PENDING, so no spurious
+        ``TASK_RELEASED`` wakes idle teammates and there is no claimable-pool
+        window to race into.
+
+        Departed-owner path (``SHUTDOWN_REQUESTED`` / ``SHUTDOWN``): an
+        ``IN_PROGRESS`` task is redirected to ``PENDING`` *with*
+        ``new_assignee`` already set. Keeping the assignee closes the public
+        claimable-pool race; landing on ``PENDING`` makes the new owner's
+        startup board survey see the work even if the transient
+        ``TASK_CLAIMED`` event was published before its runtime was up.
+
+        Works across ``TASK_REASSIGNABLE_STATUSES``. Fires exactly two
+        targeted events: ``TASK_REVOKED`` for the former owner,
+        ``TASK_CLAIMED`` for the new owner (never ``TASK_RELEASED`` on either
+        path — the task stays owned throughout).
 
         The new member is validated *before* the swap so a bad target never
         disturbs the task.
@@ -2023,12 +2161,31 @@ class TeamTaskManager:
                 "wait for the subtasks to finish, or cancel them first"
             )
 
-        swapped = await self.db.task.reassign_task(task_id, old_assignee, new_assignee)
-        if not swapped:
-            return TaskOpResult.fail(
-                f"Task {task_id} could not be reassigned; it is either no longer held by "
-                f"{old_assignee}, or its status ({task.status}) does not allow handing it over"
+        if (
+            task.status == TaskStatus.IN_PROGRESS.value
+            and await self._owner_is_departed(old_assignee)
+        ):
+            redirected = await self.db.task.redirect_working_task_to_pending(
+                task_id, old_assignee, new_assignee
             )
+            if not redirected:
+                return TaskOpResult.fail(
+                    f"Task {task_id} could not be redirected to pending under {new_assignee}; "
+                    f"it is either no longer held by {old_assignee}, or not in_progress"
+                )
+            team_logger.info(
+                "Task %s handed from departed %s to %s as directed pending",
+                task_id,
+                old_assignee,
+                new_assignee,
+            )
+        else:
+            swapped = await self.db.task.reassign_task(task_id, old_assignee, new_assignee)
+            if not swapped:
+                return TaskOpResult.fail(
+                    f"Task {task_id} could not be reassigned; it is either no longer held by "
+                    f"{old_assignee}, or its status ({task.status}) does not allow handing it over"
+                )
 
         await self._publish_task_event(
             TaskRevokedEvent(team_name=self.team_name, task_id=task_id, member_name=old_assignee),
@@ -2039,6 +2196,49 @@ class TeamTaskManager:
             error_label=f"Task claimed event for {task_id} (to {new_assignee})",
         )
         return TaskOpResult.success()
+
+    @staticmethod
+    def _parse_member_status(status: str | None) -> MemberStatus | None:
+        """Normalize a persisted member status into ``MemberStatus``.
+
+        Accepts the canonical enum value (``shut_down``), a lower-cased value
+        (``BUSY`` → ``busy``), and the enum *name* used by some fixtures /
+        legacy rows (``SHUTDOWN`` → ``MemberStatus.SHUTDOWN``). The last form
+        matters because ``"SHUTDOWN".lower()`` is ``"shutdown"``, which is
+        *not* the value ``"shut_down"``.
+        """
+        if status is None:
+            return None
+        raw = str(status).strip()
+        if not raw:
+            return None
+        for candidate in (raw, raw.lower()):
+            try:
+                return MemberStatus(candidate)
+            except ValueError:
+                pass
+        try:
+            return MemberStatus[raw.upper()]
+        except KeyError:
+            return None
+
+    async def _owner_is_departed(self, member_name: str) -> bool:
+        """Whether ``member_name`` has been released by the leader (shutdown)."""
+        status = await self.db.member.get_member_status(self.team_name, member_name)
+        if not status:
+            # Missing roster row: treat as gone so the task is not left on a ghost.
+            return True
+        member_status = self._parse_member_status(status)
+        if member_status is None:
+            team_logger.warning(
+                "Unrecognized member status %r for %s in team %s; "
+                "treating owner as still on the team (not departed)",
+                status,
+                member_name,
+                self.team_name,
+            )
+            return False
+        return member_status in MEMBER_DEPARTED_STATUSES
 
     async def approve_plan(
         self,
