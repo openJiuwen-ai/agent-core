@@ -9,7 +9,14 @@ import json
 import httpx
 import pytest
 
-from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig, SystemMessage, UserMessage
+from openjiuwen.core.foundation.llm import (
+    Model,
+    ModelClientConfig,
+    ModelRequestConfig,
+    SystemMessage,
+    ToolCall,
+    UserMessage,
+)
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import DEFAULT_OPENAI_ACCOUNT_BASE_URL
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body, convert_messages
@@ -132,6 +139,25 @@ def test_dict_with_a_role_is_still_read_as_a_message():
         {"role": "user", "content": [{"type": "input_text", "text": "And again"}]},
         {"role": "user", "content": [{"type": "input_text", "text": "Listen."}]},
     ]
+
+
+@pytest.mark.parametrize(("tool_call", "item_id"), [
+    pytest.param(ToolCall(id="call_1", type="function", name="f", arguments="{}", response_item_id="fc_1"), "fc_1",
+                 id="saved_item_id"),
+    pytest.param(ToolCall(id="call_1", type="function", name="f", arguments="{}"), None, id="call_id_only"),
+    pytest.param({"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}, None,
+                 id="chat_dict"),
+    pytest.param({"id": "call_1", "response_item_id": "fc_1", "name": "f", "arguments": "{}"}, "fc_1",
+                 id="dumped_tool_call"),
+])
+def test_a_replayed_tool_call_sends_an_item_id_only_when_it_is_a_real_one(tool_call, item_id):
+    """OpenAI refuses a ``function_call`` item id that doesn't start with ``fc``; the field is optional."""
+    reply = {"role": "assistant", "content": "", "tool_calls": [tool_call]}
+
+    _, items = convert_messages([{"role": "user", "content": "Hi"}, reply])
+
+    assert items[-1].get("id") == item_id
+    assert items[-1]["call_id"] == "call_1"
 
 
 def test_request_body_keeps_ready_made_items():

@@ -38,12 +38,16 @@ _DASHSCOPE_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 
 def _client_config(api_base: str = _OPENAI_BASE, **settings: Any) -> ModelClientConfig:
+    # These cases check how reasoning settings are translated, so reasoning replay is off: what a
+    # reasoning request asks for when it is on is tested in test_responses_reasoning_replay.py.
+    extensions = {"responses": {"reasoning_replay": "off"}, **settings.pop("extensions", {})}
     return ModelClientConfig(
         client_provider="OpenAI",
         api_key="sk-test",
         api_base=api_base,
         api_mode="responses",
         verify_ssl=False,
+        extensions=extensions,
         **settings,
     )
 
@@ -356,7 +360,7 @@ def test_client_without_api_mode_uses_the_responses_rules_on_a_config_copy(provi
         messages="hello", tools=None, temperature=None, top_p=None, model=None, max_tokens=None, stop=None
     )
 
-    assert body["reasoning"] == {"effort": "high"}
+    assert body["reasoning"]["effort"] == "high"
     assert not {"thinking", "enable_thinking", "thinking_budget"} & body.keys()
     assert client.model_client_config.api_mode == LLMApiMode.Responses
     assert client_config.api_mode is None

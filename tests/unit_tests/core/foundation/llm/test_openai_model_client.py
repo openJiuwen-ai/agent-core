@@ -1367,6 +1367,63 @@ class TestOpenAIResponsesApiKeyMode:
         assert ["temperature" in body for body in sent_bodies] == [True, False, False]
         assert client._responses_client._affinity_warning_logged
 
+    @pytest.mark.asyncio
+    async def test_hand_off_sends_a_refused_sealed_copy_in_the_new_endpoint_s_form(self):
+        """After a config change, the text retry builds what the new endpoint takes, not the old one."""
+        import httpx
+
+        from openjiuwen.core.foundation.llm.utils.responses_plan import request_origin
+
+        sent_inputs = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            sent = json.loads(request.content.decode())["input"]
+            sent_inputs.append(sent)
+            if any(item.get("encrypted_content") for item in sent):
+                error = {"message": "The encrypted content could not be verified.", "type": "invalid_request_error",
+                         "code": "invalid_encrypted_content"}
+                return httpx.Response(400, json={"error": error})
+            return httpx.Response(
+                200,
+                content=self._responses_stream_body(),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        client = self._make_responses_client(OpenAIModelClient)
+        openai_config = client.model_client_config
+        client.model_client_config = openai_config.model_copy(
+            update={"api_base": "http://localhost:30000/v1", "endpoint_profile": "sglang"}
+        )
+        reasoning = {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan."}],
+                     "encrypted_content": "gAAAA-elsewhere"}
+        saved = {"version": 1, "origin": request_origin(openai_config, model="gpt-5.4-mini"), "reasoning_tokens": 40,
+                 "items": [reasoning, {"type": "function_call", "call_id": "call_1", "name": "get_weather"}]}
+        history = [
+            UserMessage(content="Weather?"),
+            AssistantMessage(content="", metadata={"responses_items": saved}, tool_calls=[
+                ToolCall(id="call_1", type="function", name="get_weather", arguments="{}", index=0)]),
+            ToolMessage(content="Sunny.", tool_call_id="call_1"),
+        ]
+        with patch.object(
+            ResponsesModelClient,
+            "_make_responses_transport",
+            autospec=True,
+            side_effect=lambda responses_client, **_: OpenAIAccountResponsesTransport(
+                base_url=responses_client.model_client_config.api_base,
+                transport=httpx.MockTransport(handler),
+                request_fallback=responses_client._responses_request_fallback,
+            ),
+        ):
+            await client.invoke("hello")
+            client.model_client_config = openai_config
+            await client.invoke(history)
+
+        retried = [item for item in sent_inputs[-1]
+                   if item.get("type") == "reasoning" or item.get("role") == "assistant"]
+        assert retried == [
+            {"role": "assistant", "content": [{"type": "output_text", "text": "[Earlier reasoning]\nPlan."}]}
+        ]
+
     def test_responses_client_does_not_use_the_chat_client(self):
         import inspect
         from pathlib import Path
