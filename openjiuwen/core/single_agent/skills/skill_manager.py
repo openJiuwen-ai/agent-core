@@ -1,11 +1,13 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import asyncio
+import re
 from typing import Dict, Optional, Union, List
 
 from pathlib import Path
 import yaml
 from pydantic import BaseModel
 
+_FRONT_MATTER_DELIMITER = re.compile(r"^---[ \t]*\r?$", re.MULTILINE)
 
 
 class Skill(BaseModel):
@@ -76,10 +78,14 @@ class SkillManager:
 
         text = content if isinstance(content, str) else str(content)
 
-        if text.startswith("---"):
-            _, yaml_block, body = text.split("---", 2)
-            return yaml.safe_load(yaml_block), body.lstrip()
-        return None, text
+        opening = _FRONT_MATTER_DELIMITER.match(text)
+        if opening is None:
+            return None, text
+        closing = _FRONT_MATTER_DELIMITER.search(text, opening.end())
+        if closing is None:
+            raise ValueError("Missing closing delimiter in skill front matter")
+        yaml_block = text[opening.end():closing.start()]
+        return yaml.safe_load(yaml_block), text[closing.end():].lstrip()
 
     async def _load_description(self, path: Path, session_id: str) -> str:
         """Load the description from a skill file's YAML front matter.
