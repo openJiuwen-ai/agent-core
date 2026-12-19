@@ -7,7 +7,7 @@
 **参数**：
 
 * **LOCAL**：表示系统操作在本地环境中执行。
-* **SANDBOX**：表示系统操作在隔离的沙箱环境中执行。其中，沙箱模式在当前版本暂不支持。
+* **SANDBOX** 通过配置的沙箱提供者执行系统操作。
 
 ## class LocalWorkConfig
 
@@ -30,7 +30,7 @@ class SysOperationCard(BaseCard)
 
 * **mode**([OperationMode](#class-operationmode), 可选)：运行模式。默认值：`OperationMode.LOCAL`。
 * **work_config**([LocalWorkConfig](#class-localworkconfig), 可选)：本地工作配置。默认值：`None`。
-* **gateway_config**(SandboxGatewayConfig, 可选)：沙箱网关配置。默认值：`None`。
+* **gateway_config** 默认为 `None`。使用 `OperationMode.SANDBOX` 时，请传入沙箱网关配置，并为所选提供者配置启动器。 [SandboxGatewayConfig](./sandbox/sandbox_config.md#class-sandboxgatewayconfig)
 
 ### staticmethod generate_tool_id
 
