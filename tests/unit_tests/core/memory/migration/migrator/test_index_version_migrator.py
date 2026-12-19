@@ -236,6 +236,56 @@ class TestIndexVersionMigrator(unittest.IsolatedAsyncioTestCase):
         self.mock_index.restore_backup.assert_called_once_with("backup123")
         self.mock_index.cleanup_backup.assert_called_once_with("backup123")
 
+    async def test_multi_batch_migration_does_not_skip_or_double_transform_documents(self):
+        """Paginating and mutating an insertion-ordered index (>100 docs) must migrate every doc exactly once."""
+        stored_docs = [
+            MemoryDoc(
+                id=f"doc_{i}",
+                text=f"Test document {i}",
+                type="fragment",
+                timestamp=datetime.fromtimestamp(1234567890.0 + i, tz=timezone.utc),
+                fields={"score": 1},
+            )
+            for i in range(150)
+        ]
+
+        live_index = Mock(spec=BaseMemoryIndex)
+        live_index.get_schema_version.return_value = 0
+        live_index.update_schema_version = Mock()
+        live_index.list_user_scopes = AsyncMock(return_value=[("user1", "scope1")])
+        live_index.create_backup = AsyncMock(return_value="backup_multi")
+        live_index.restore_backup = AsyncMock()
+        live_index.cleanup_backup = AsyncMock()
+
+        async def _list_memories(_user_id, _scope_id, offset, limit):
+            return list(stored_docs[offset:offset + limit])
+
+        async def _delete_memories(_user_id, _scope_id, doc_ids):
+            to_delete = set(doc_ids)
+            stored_docs[:] = [d for d in stored_docs if d.id not in to_delete]
+
+        async def _add_memories(_user_id, _scope_id, docs):
+            stored_docs.extend(docs)
+
+        live_index.list_memories.side_effect = _list_memories
+        live_index.delete_memories.side_effect = _delete_memories
+        live_index.add_memories.side_effect = _add_memories
+
+        op = TransformMemoryDocFieldOperation(
+            metadata=OperationMetadata(schema_version=1, description="Scale score by 10"),
+            field_name="score",
+            transform_func=lambda x: x * 10,
+        )
+
+        migrator = IndexVersionMigrator()
+        result = await migrator.try_migrate(live_index, [op])
+
+        self.assertTrue(result)
+        self.assertEqual(len(stored_docs), 150)
+        self.assertEqual({doc.id for doc in stored_docs}, {f"doc_{i}" for i in range(150)})
+        for doc in stored_docs:
+            self.assertEqual(doc.fields["score"], 10, f"{doc.id} was skipped or double-transformed")
+
 
 if __name__ == "__main__":
     unittest.main()
