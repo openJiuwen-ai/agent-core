@@ -48,17 +48,22 @@ def submit_usage_io(action: Callable[[float], None], *, cleanup: bool = False) -
         now = time.monotonic()
         while _pending and _pending[0][0] <= now:
             _pending.popleft()
-        if len(_pending) >= _MAX_PENDING:
-            return
-        # Deletion must follow a write already in os.replace, even if that
-        # write outlives the usual queue budget. It still runs off the caller.
-        deadline = float("inf") if cleanup else now + _QUEUE_TIMEOUT
-        _pending.append((deadline, action))
+        if len(_pending) < _MAX_PENDING:
+            # Deletion must follow a write already in os.replace, even if that
+            # write outlives the usual queue budget. It still runs off the caller.
+            deadline = float("inf") if cleanup else now + _QUEUE_TIMEOUT
+            _pending.append((deadline, action))
+        # At capacity the entry is dropped, but a queue that filled while the
+        # drain thread was down (failed starts keep the entries) must still
+        # get a consumer once thread resources recover.
         if _worker is None or not _worker.is_alive():
             _worker = threading.Thread(target=_drain, name="pcs-run-usage", daemon=True)
             _worker.start()
     except Exception:
-        _pending.clear()
+        # Starting the drain thread can fail (e.g. thread exhaustion). The
+        # queued work — including other sessions' pending writes/deletions —
+        # is still valid: keep it and only reset the worker slot so a later
+        # submit retries the start.
         _worker = None
     finally:
         _pending_lock.release()
