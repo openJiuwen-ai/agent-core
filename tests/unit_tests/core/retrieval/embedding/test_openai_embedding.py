@@ -240,3 +240,163 @@ class TestOpenAIEmbedding:
         await model.embed_query("test")
         # Dimension should have been retrieved from response
         assert model.dimension == 768
+
+    @pytest.mark.asyncio
+    async def test_sdk_clients_disable_internal_retries_no_amplification(self, embedding_config, monkeypatch):
+        """OpenAI SDK retries stay disabled and outer retries apply exponential backoff."""
+        http_calls = 0
+        async_sleeps: list[float] = []
+        sync_sleeps: list[float] = []
+
+        async def fake_async_sleep(delay: float) -> None:
+            async_sleeps.append(delay)
+
+        monkeypatch.setattr("openjiuwen.core.retrieval.embedding.openai_embedding.asyncio.sleep", fake_async_sleep)
+        monkeypatch.setattr("openjiuwen.core.retrieval.embedding.openai_embedding.time.sleep", sync_sleeps.append)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal http_calls
+            http_calls += 1
+            return httpx.Response(503, json={"error": {"message": "overloaded"}}, request=request)
+
+        model = OpenAIEmbedding(
+            timeout=1,
+            config=embedding_config,
+            max_retries=3,
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            assert model.async_client.max_retries == 0
+            assert model.client.max_retries == 0
+            with pytest.raises(BaseError, match="attempts=3/3"):
+                await model.embed_query("test query")
+            assert http_calls == 3
+            assert async_sleeps == [0.5, 1.0]
+
+            http_calls = 0
+            with pytest.raises(BaseError, match="attempts=3/3"):
+                model.embed_query_sync("test query")
+            assert http_calls == 3
+            assert sync_sleeps == [0.5, 1.0]
+        finally:
+            await model.aclose()
+
+    @pytest.mark.asyncio
+    async def test_retry_honors_retry_after_header_async_and_sync(self, embedding_config, monkeypatch):
+        """429 Retry-After / retry-after-ms headers override default backoff."""
+        async_sleeps: list[float] = []
+        sync_sleeps: list[float] = []
+
+        async def fake_async_sleep(delay: float) -> None:
+            async_sleeps.append(delay)
+
+        monkeypatch.setattr("openjiuwen.core.retrieval.embedding.openai_embedding.asyncio.sleep", fake_async_sleep)
+        monkeypatch.setattr("openjiuwen.core.retrieval.embedding.openai_embedding.time.sleep", sync_sleeps.append)
+
+        req = httpx.Request("POST", "https://api.example.com/v1/embeddings")
+        err_sec = openai.RateLimitError(
+            "rate limited",
+            response=httpx.Response(429, headers={"Retry-After": "2.5"}, request=req),
+            body=None,
+        )
+        err_ms = openai.RateLimitError(
+            "rate limited",
+            response=httpx.Response(429, headers={"retry-after-ms": "1200"}, request=req),
+            body=None,
+        )
+        ok_resp = Mock(data=[Mock(embedding=[0.4] * 4)])
+        model = OpenAIEmbedding(timeout=10, config=embedding_config, max_retries=3)
+        try:
+            model.async_client.embeddings.create = AsyncMock(side_effect=[err_sec, ok_resp])
+            assert await model.embed_query("hello") == [0.4] * 4
+            assert async_sleeps == [2.5]
+
+            model.client.embeddings.create = Mock(side_effect=[err_ms, ok_resp])
+            assert model.embed_query_sync("hello") == [0.4] * 4
+            assert sync_sleeps == [1.2]
+        finally:
+            await model.aclose()
+
+    @pytest.mark.asyncio
+    async def test_max_retries_zero_runs_single_attempt_async_and_sync(self, embedding_config):
+        """max_retries=0 still performs one attempt instead of hitting unreachable error."""
+        mock_response = Mock(data=[Mock(embedding=[0.2] * 4)])
+        model = OpenAIEmbedding(timeout=1, config=embedding_config, max_retries=0)
+        try:
+            model.async_client.embeddings.create = AsyncMock(return_value=mock_response)
+            model.client.embeddings.create = Mock(return_value=mock_response)
+
+            assert await model.embed_query("hello") == [0.2] * 4
+            assert model.async_client.embeddings.create.call_count == 1
+
+            assert model.embed_query_sync("hello") == [0.2] * 4
+            assert model.client.embeddings.create.call_count == 1
+
+            req = httpx.Request("POST", "https://api.example.com/v1/embeddings")
+            model.async_client.embeddings.create = AsyncMock(
+                side_effect=openai.APIConnectionError(message="down", request=req)
+            )
+            with pytest.raises(BaseError, match="attempts=1/1, max_retries=0"):
+                await model.embed_query("hello")
+        finally:
+            await model.aclose()
+
+    @pytest.mark.asyncio
+    async def test_permanent_4xx_fails_fast_while_429_retries(self, embedding_config, monkeypatch):
+        """Permanent 4xx errors fail immediately; transient 429 errors still retry."""
+        async def fake_async_sleep(_delay: float) -> None:
+            return None
+
+        monkeypatch.setattr("openjiuwen.core.retrieval.embedding.openai_embedding.asyncio.sleep", fake_async_sleep)
+        req = httpx.Request("POST", "https://api.example.com/v1/embeddings")
+        auth_err = openai.AuthenticationError(
+            "invalid api key",
+            response=httpx.Response(401, request=req),
+            body=None,
+        )
+        rate_err = openai.RateLimitError(
+            "rate limited",
+            response=httpx.Response(429, request=req),
+            body=None,
+        )
+        model = OpenAIEmbedding(timeout=1, config=embedding_config, max_retries=3)
+        try:
+            model.async_client.embeddings.create = AsyncMock(side_effect=auth_err)
+            with pytest.raises(BaseError):
+                await model.embed_query("hello")
+            assert model.async_client.embeddings.create.call_count == 1
+
+            model.client.embeddings.create = Mock(side_effect=auth_err)
+            with pytest.raises(BaseError):
+                model.embed_query_sync("hello")
+            assert model.client.embeddings.create.call_count == 1
+
+            model.async_client.embeddings.create = AsyncMock(
+                side_effect=[rate_err, Mock(data=[Mock(embedding=[0.5] * 4)])]
+            )
+            assert await model.embed_query("hello") == [0.5] * 4
+            assert model.async_client.embeddings.create.call_count == 2
+        finally:
+            await model.aclose()
+
+    @pytest.mark.asyncio
+    async def test_aclose_and_close_release_underlying_clients(self, embedding_config):
+        """aclose() closes async and sync HTTP clients cleanly and idempotently."""
+        model = OpenAIEmbedding(timeout=1, config=embedding_config)
+        assert not model.async_client.is_closed()
+        assert not model.client.is_closed()
+        await model.aclose()
+        assert model.async_client.is_closed()
+        assert model.client.is_closed()
+        await model.aclose()
+
+    @pytest.mark.asyncio
+    async def test_aclose_still_closes_sync_client_when_async_close_fails(self, embedding_config):
+        """If async_client.close() raises, finally still tears down sync client and executor."""
+        model = OpenAIEmbedding(timeout=1, config=embedding_config)
+        _ = model.executor
+        model.async_client.close = AsyncMock(side_effect=RuntimeError("close boom"))
+        with pytest.raises(RuntimeError, match="close boom"):
+            await model.aclose()
+        assert model.client.is_closed()
+        assert model._executor is None
