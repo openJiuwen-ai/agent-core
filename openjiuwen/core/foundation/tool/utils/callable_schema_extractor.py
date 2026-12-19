@@ -1,6 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
+import copy
 import inspect
 import re
 from enum import Enum
@@ -128,50 +129,57 @@ class CallableSchemaExtractor:
         """Generate JSON Schema from Pydantic BaseModel with all $defs expanded inline"""
         schema = model.model_json_schema()
 
-        def expand_all_refs(schema_part: Any, definitions: Dict) -> Any:
+        def expand_all_refs(schema_part: Any, definitions: Dict, visited: frozenset = frozenset()) -> Any:
             if isinstance(schema_part, dict):
                 if '$ref' in schema_part:
                     ref_path = schema_part['$ref']
                     if ref_path.startswith('#/$defs/') or ref_path.startswith('#/definitions/'):
                         ref_key = ref_path.split('/')[-1]
                         if ref_key in definitions:
-                            ref_schema = definitions[ref_key].copy()
-                            return expand_all_refs(ref_schema, definitions)
+                            if ref_key in visited:
+                                return {"type": "object"}
+                            ref_schema = copy.deepcopy(definitions[ref_key])
+                            return expand_all_refs(ref_schema, definitions, visited | {ref_key})
                     return schema_part
 
                 for key in ['allOf', 'anyOf', 'oneOf']:
                     if key in schema_part:
-                        schema_part[key] = [expand_all_refs(item, definitions) for item in schema_part[key]]
+                        schema_part[key] = [
+                            expand_all_refs(item, definitions, visited) for item in schema_part[key]
+                        ]
 
                 if 'items' in schema_part:
-                    schema_part['items'] = expand_all_refs(schema_part['items'], definitions)
+                    schema_part['items'] = expand_all_refs(schema_part['items'], definitions, visited)
 
                 if 'properties' in schema_part:
                     new_properties = {}
                     for prop_name, prop_schema in schema_part['properties'].items():
-                        expanded_prop = expand_all_refs(prop_schema, definitions)
+                        expanded_prop = expand_all_refs(prop_schema, definitions, visited)
                         if isinstance(expanded_prop, dict) and 'description' not in expanded_prop:
                             expanded_prop['description'] = CallableSchemaExtractor._humanize_name(prop_name)
                         new_properties[prop_name] = expanded_prop
                     schema_part['properties'] = new_properties
 
                 if 'additionalProperties' in schema_part and isinstance(schema_part['additionalProperties'], dict):
-                    schema_part['additionalProperties'] = expand_all_refs(schema_part['additionalProperties'],
-                                                                          definitions)
+                    schema_part['additionalProperties'] = expand_all_refs(
+                        schema_part['additionalProperties'],
+                        definitions,
+                        visited,
+                    )
 
                 if 'patternProperties' in schema_part:
                     schema_part['patternProperties'] = {
-                        k: expand_all_refs(v, definitions)
+                        k: expand_all_refs(v, definitions, visited)
                         for k, v in schema_part['patternProperties'].items()
                     }
 
                 result = {}
                 for k, v in schema_part.items():
-                    result[k] = expand_all_refs(v, definitions)
+                    result[k] = expand_all_refs(v, definitions, visited)
                 return result
 
             elif isinstance(schema_part, list):
-                return [expand_all_refs(item, definitions) for item in schema_part]
+                return [expand_all_refs(item, definitions, visited) for item in schema_part]
             else:
                 return schema_part
 
