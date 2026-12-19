@@ -21,6 +21,9 @@ SKILL.md 文件包含：
 - YAML 头部字段 `name` and `description` (必需)
   - `name` ：skill的唯一标识符
   - `description` ：定义skill用途，并列出若干触发条件
+- YAML 头部字段 `metadata.include_tools` (可选)
+  - 空格或逗号分隔的工具名列表，声明该技能激活后可用的工具
+  - 配合 `SkillUseRail` 的 `mcp_servers` / `skill_tools` 参数实现技能门控的工具按需披露（详见 [技能门控工具披露](技能门控工具披露.md)）
 - SKILL.md 的正文内容（必需），包括
   - 实际执行指引
   - 如何使用该 skill 的详细说明
@@ -74,6 +77,7 @@ result = await agent.invoke({"query": "Use the domain-guide skill to summarize i
 - `skill_mode="auto_list"`（默认）注册 `list_skill`，由模型先查看可用 Skill，再通过 `skill_tool` 按需读取 `SKILL.md` 正文；适合领域知识较多、希望控制静态提示词体积的场景。
 - `skill_mode="all"` 将全部已启用 Skill 的列表注入系统提示词，并通过 `skill_tool` 读取正文；适合少量、稳定的 Skill。当前版本没有 `auto_load` 模式。
 - `include_tools=False` 只关闭 Rail 附带的 `read_file`、`bash` 等后备工具，`skill_tool` 和 `list_skill` 仍由 Rail 注册；适合服务侧已有文件系统工具或不希望授予 Shell 能力的场景。
+- `mcp_servers` / `skill_tools` 可选参数把 MCP 工具或本地工具挂起为技能门控资源，`SKILL.md` 的 `metadata.include_tools` 名单命中后披露。详见 [技能门控工具披露](技能门控工具披露.md)。
 - 目录、新增和修改的 `SKILL.md` 会在调用前扫描；缓存按文件修改时间增量刷新。每个 Skill 需要独立目录和含 `name`、`description` 的 YAML 头部。
 
 当前直接配置的 `ReActAgent` 使用 `agent.invoke()`，不使用 `Runner.run_agent()`。`SkillUseRail` 复用 Harness 能力，但不要求使用 `DeepAgent`；其他 `DeepAgentRail` 是否可直接挂载取决于其所需的 Harness 生命周期和上下文。
