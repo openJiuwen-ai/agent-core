@@ -58,13 +58,23 @@ class ExternalMemoryRail(DeepAgentRail):
         # Per-invoke prefetch cache
         self._prefetch_cache: Optional[str] = None
         self._prefetch_invoke_id: Optional[int] = None
+        # Close-out state: uninit() schedules provider shutdown on the running
+        # loop, so a second uninit() must not schedule it twice.
+        self._shutdown_task: Optional[asyncio.Task] = None
+        self._shutdown_started = False
         # Serialized sync_turn + circuit breaker
         self._sync_task: Optional[asyncio.Task] = None
         self._sync_consecutive_failures: int = 0
         self._sync_breaker_until: float = 0.0
     
     def init(self, agent) -> None:
+        if self._shutdown_task is not None and not self._shutdown_task.done():
+            raise RuntimeError(
+                "ExternalMemoryRail is closing; await wait_closed() before init()"
+            )
         super().init(agent)
+        self._shutdown_task = None
+        self._shutdown_started = False
         self.system_prompt_builder = getattr(agent, "system_prompt_builder", None)
         self.attachment_manager = getattr(agent, "prompt_attachment_manager", None)
         self._register_provider_tools(agent)
@@ -99,29 +109,41 @@ class ExternalMemoryRail(DeepAgentRail):
             self.system_prompt_builder = None
         self.attachment_manager = None
         
-        # Async shutdown via LspRail pattern
+        # 关闭 provider。uninit() 是同步钩子，宿主一定在已经运行的事件循环里
+        # 调用它；此时把协程投回同一个循环再同步等结果，协程永远排不上队，只会
+        # 一直等到超时，把宿主的拆除时间全部耗掉。同循环时只调度、不等待，
+        # 需要确定清理完成的一方调 wait_closed()。
+        self._initialized = False
+        if self._shutdown_started:
+            return
+        self._shutdown_started = True
+
+        async def _shutdown_with_timeout() -> None:
+            try:
+                await asyncio.wait_for(self._provider.shutdown(), timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.warning("[ExternalMemoryRail] provider shutdown timed out")
+            except Exception as exc:
+                logger.warning(f"[ExternalMemoryRail] provider shutdown error: {exc}")
+
         try:
             loop = asyncio.get_running_loop()
-
-            async def _shutdown_with_timeout():
-                try:
-                    await asyncio.wait_for(self._provider.shutdown(), timeout=10.0)
-                except asyncio.TimeoutError:
-                    logger.warning("[ExternalMemoryRail] provider shutdown timed out")
-                except Exception as e:
-                    logger.warning(f"[ExternalMemoryRail] provider shutdown error: {e}")
-
-            future = asyncio.run_coroutine_threadsafe(_shutdown_with_timeout(), loop)
-            future.result(timeout=15.0)
         except RuntimeError:
             try:
-                asyncio.run(self._provider.shutdown())
+                asyncio.run(_shutdown_with_timeout())
             except Exception as exc:
                 logger.warning(f"[ExternalMemoryRail] shutdown failed: {exc}")
-        except Exception as exc:
-            logger.warning(f"[ExternalMemoryRail] shutdown failed: {exc}")
-        
-        self._initialized = False
+        else:
+            self._shutdown_task = loop.create_task(_shutdown_with_timeout())
+
+    async def wait_closed(self) -> None:
+        """等待 uninit() 调度的清理跑完。
+
+        取消等待方不会连带取消清理；宿主需要让事件循环继续跑到它结束。
+        """
+        task = self._shutdown_task
+        if task is not None:
+            await asyncio.shield(task)
     
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         # Clear prefetch cache
