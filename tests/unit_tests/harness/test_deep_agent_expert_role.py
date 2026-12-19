@@ -251,6 +251,27 @@ async def test_silent_switch_clears_previous_role_attachment(stub_extension_hot:
 
 
 @pytest.mark.asyncio
+async def test_silent_template_only_updates_the_invoked_session(stub_extension_hot: None) -> None:
+    agent = _configured_agent()
+    first = await agent.load_agent_template_spec(_template("A"))
+    await agent.invoke({"query": "with-a"}, session=_session())
+
+    await agent.load_agent_template_spec(_template("B"), announce_role=False)
+    await agent.unload_extension(first)
+    await agent.invoke({"query": "silent-b"}, session=_session("sess-b"))
+    assert await _expert_role(agent, "sess-b") is None
+    assert (await _expert_role(agent, _SESSION_ID)).metadata["role_name"] == "A"
+
+    await agent.invoke({"query": "silent-b"}, session=_session())
+    assert await _expert_role(agent, _SESSION_ID) is None
+
+    await agent.load_agent_template_spec(_template("B"))
+    await agent.invoke({"query": "announce-b"}, session=_session("sess-b"))
+    assert (await _expert_role(agent, "sess-b")).content == _expert_role_load_content("B")
+    assert await _expert_role(agent, _SESSION_ID) is None
+
+
+@pytest.mark.asyncio
 async def test_unload_plugin_or_unknown_load_id_keeps_current_role(
     stub_extension_hot: None,
 ) -> None:
