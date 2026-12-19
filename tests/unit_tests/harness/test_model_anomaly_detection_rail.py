@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import MagicMock
 
@@ -20,6 +21,7 @@ from openjiuwen.core.foundation.llm import (
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
+from openjiuwen.core.foundation.llm.utils.responses_utils import ResponsesStreamInterruptedError
 from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.rail.base import (
     MODEL_VISIBLE_OUTPUT_EMITTED_KEY,
@@ -498,9 +500,9 @@ async def test_rail_retries_transient_failure_after_tool_call_deltas():
     assert model.call_count == 2
 
 
-# Responses streams that break raise ResponsesStreamInterruptedError. This rail retries it like other
-# transient failures, as long as no answer text was shown: before any output, after reasoning only
-# (reasoning models stream it first), or while tool-call arguments are written. Not after answer text.
+# Responses streams that break raise ResponsesStreamInterruptedError. This rail retries it from the start,
+# whatever was shown: nothing, reasoning, tool-call arguments or answer text. The agent tells callers to
+# drop the partial answer, and the partial answer is never stored. A cancelled stream is never retried.
 _RESPONSES_TEXT = 'event: response.output_text.delta\ndata: {"delta": "%s"}\n\n'
 _RESPONSES_COMPLETED = 'event: response.completed\ndata: {"response": {"status": "completed"}}\n\n'
 _RESPONSES_CANCELLED = 'event: response.cancelled\ndata: {"response": {"status": "cancelled"}}\n\n'
@@ -565,6 +567,9 @@ def _responses_model(monkeypatch, first_body: str, *, drop: bool) -> tuple[Model
         (_RESPONSES_REASONING, False),
         (_RESPONSES_REASONING + _RESPONSES_TOOL_ARGUMENTS, True),
         (_RESPONSES_REASONING + _RESPONSES_TOOL_ARGUMENTS, False),
+        (_RESPONSES_TEXT % "partial", True),
+        (_RESPONSES_TEXT % "partial", False),
+        (_RESPONSES_REASONING + _RESPONSES_TEXT % "partial", True),
     ],
     ids=[
         "dropped_before_output",
@@ -574,11 +579,14 @@ def _responses_model(monkeypatch, first_body: str, *, drop: bool) -> tuple[Model
         "no_closing_event_after_reasoning",
         "dropped_in_tool_arguments_after_reasoning",
         "no_closing_event_in_tool_arguments_after_reasoning",
+        "dropped_after_text",
+        "no_closing_event_after_text",
+        "dropped_after_reasoning_and_text",
     ],
 )
-async def test_rail_retries_broken_responses_stream_before_answer_text(monkeypatch, first_body, drop):
+async def test_rail_retries_a_broken_responses_stream_whatever_it_showed(monkeypatch, first_body, drop):
     agent = _make_agent()
-    await agent.register_rail(ModelAnomalyDetectionRail(transient_base_delay_seconds=0.0))
+    await agent.register_rail(ModelAnomalyDetectionRail(backoff_seconds=[0.0]))
     model, requests = _responses_model(monkeypatch, first_body, drop=drop)
     agent.set_llm(model)
 
@@ -586,32 +594,26 @@ async def test_rail_retries_broken_responses_stream_before_answer_text(monkeypat
 
     assert result["output"] == "recovered"
     assert len(requests) == 2
-    # The half-written tool call was neither run nor kept in the conversation.
+    # Neither the half-written tool call nor the partial text was run or kept in the conversation.
     retried_input = json.loads(requests[1].content)["input"]
-    assert [item for item in retried_input if item.get("type") == "function_call"] == []
+    assert [item.get("role") for item in retried_input] == ["user"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("first_body", "drop"),
     [
-        (_RESPONSES_TEXT % "partial", True),
-        (_RESPONSES_TEXT % "partial", False),
-        (_RESPONSES_REASONING + _RESPONSES_TEXT % "partial", True),
         (_RESPONSES_CANCELLED, False),
         (_RESPONSES_REASONING + _RESPONSES_CANCELLED, False),
     ],
     ids=[
-        "dropped_after_text",
-        "no_closing_event_after_text",
-        "dropped_after_reasoning_and_text",
         "cancelled",
         "cancelled_after_reasoning",
     ],
 )
-async def test_rail_does_not_retry_broken_responses_stream_after_text_or_cancel(monkeypatch, first_body, drop):
+async def test_rail_does_not_retry_a_cancelled_responses_stream(monkeypatch, first_body, drop):
     agent = _make_agent()
-    await agent.register_rail(ModelAnomalyDetectionRail(transient_base_delay_seconds=0.0))
+    await agent.register_rail(ModelAnomalyDetectionRail(transient_base_delay_seconds=0.0, backoff_seconds=[0.0]))
     model, requests = _responses_model(monkeypatch, first_body, drop=drop)
     agent.set_llm(model)
 
@@ -619,3 +621,168 @@ async def test_rail_does_not_retry_broken_responses_stream_after_text_or_cancel(
         await agent.invoke({"query": "broken stream"}, _streaming=True)
 
     assert len(requests) == 1
+
+
+_ANSWER_BODY = _RESPONSES_TEXT % "recovered" + _RESPONSES_COMPLETED
+
+
+def _sse(event_type: str, **data) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+
+_CALL_ITEM = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "write", "arguments": "{}"}
+_TOOL_CALL_BODY = (
+    _sse("response.output_item.added", output_index=0, item={**_CALL_ITEM, "arguments": ""})
+    + _sse("response.function_call_arguments.delta", item_id="fc_1", output_index=0, delta="{}")
+    + _sse("response.output_item.done", output_index=0, item=_CALL_ITEM)
+    + _RESPONSES_COMPLETED
+)
+
+
+def _scripted_responses(monkeypatch, replies: list[tuple[str, bool]]) -> tuple[Model, list]:
+    """A Responses-mode model answering request N with ``replies[N]`` (body, drop); the last one repeats."""
+    model, requests = _responses_model(monkeypatch, "", drop=False)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        body, drop = replies[min(len(requests), len(replies)) - 1]
+        headers = {"content-type": "text/event-stream"}
+        if drop:
+            return httpx.Response(200, stream=_DroppedBody(body), headers=headers)
+        return httpx.Response(200, content=body.encode(), headers=headers)
+
+    monkeypatch.setattr(
+        OpenAIAccountResponsesTransport,
+        "_make_client",
+        lambda _: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    return model, requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("max_retries", "drops", "expected_requests"),
+    [(2, 1, 2), (2, 2, 3), (2, 3, 3), (1, 2, 2), (0, 1, 1)],
+    ids=["drop_once", "drop_twice", "drop_always", "limit_one", "limit_zero"],
+)
+async def test_broken_stream_is_retried_up_to_its_own_limit(monkeypatch, max_retries, drops, expected_requests):
+    agent = _make_agent()
+    rail = ModelAnomalyDetectionRail(stream_interrupt_max_retries=max_retries, backoff_seconds=[0.0])
+    await agent.register_rail(rail)
+    replies = [(_RESPONSES_TEXT % "partial", True)] * drops + [(_ANSWER_BODY, False)]
+    model, requests = _scripted_responses(monkeypatch, replies)
+    agent.set_llm(model)
+
+    if drops <= max_retries:
+        result = await agent.invoke({"query": "broken stream"}, _streaming=True)
+        assert result["output"] == "recovered"
+    else:
+        with pytest.raises(BaseError, match="lost or timed out"):
+            await agent.invoke({"query": "broken stream"}, _streaming=True)
+    assert len(requests) == expected_requests
+    # Other failures keep their own budget.
+    assert rail.transient_retry_count == 0
+
+
+@pytest.mark.asyncio
+async def test_each_model_call_gets_its_own_broken_stream_retries(monkeypatch):
+    agent = _make_agent()
+    await agent.register_rail(ModelAnomalyDetectionRail(stream_interrupt_max_retries=1, backoff_seconds=[0.0]))
+    replies = [
+        (_RESPONSES_TEXT % "partial", True),
+        (_TOOL_CALL_BODY, False),
+        (_RESPONSES_TEXT % "partial", True),
+        (_ANSWER_BODY, False),
+    ]
+    model, requests = _scripted_responses(monkeypatch, replies)
+    agent.set_llm(model)
+
+    result = await agent.invoke({"query": "two model calls"}, _streaming=True)
+
+    assert result["output"] == "recovered"
+    assert len(requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_each_session_keeps_its_own_broken_stream_retries(monkeypatch):
+    """Session B's model call starts while session A retries a broken stream; A's count stays."""
+    agent = _make_agent()
+    await agent.register_rail(ModelAnomalyDetectionRail(stream_interrupt_max_retries=1, backoff_seconds=[0.0]))
+    model, _ = _responses_model(monkeypatch, "", drop=False)
+    a_retries, b_asks = asyncio.Event(), asyncio.Event()
+    a_requests = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        headers = {"content-type": "text/event-stream"}
+        if "session B" in request.content.decode():
+            b_asks.set()
+            return httpx.Response(200, content=_ANSWER_BODY.encode(), headers=headers)
+        a_requests.append(request)
+        if len(a_requests) == 2:
+            # A's retry breaks too, once B's model call has started.
+            a_retries.set()
+            await asyncio.wait_for(b_asks.wait(), timeout=5)
+        if len(a_requests) <= 2:
+            return httpx.Response(200, stream=_DroppedBody(_RESPONSES_TEXT % "partial"), headers=headers)
+        return httpx.Response(200, content=_ANSWER_BODY.encode(), headers=headers)
+
+    monkeypatch.setattr(
+        OpenAIAccountResponsesTransport,
+        "_make_client",
+        lambda _: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    agent.set_llm(model)
+
+    async def session_b() -> dict:
+        await a_retries.wait()
+        return await agent.invoke({"query": "session B", "conversation_id": "b"}, _streaming=True)
+
+    b_result = asyncio.create_task(session_b())
+    with pytest.raises(BaseError, match="lost or timed out"):
+        await agent.invoke({"query": "session A", "conversation_id": "a"}, _streaming=True)
+
+    assert (await b_result)["output"] == "recovered"
+    # A's model call got its one retry, no more.
+    assert len(a_requests) == 2
+
+
+def _broken_stream_error(message="Responses stream connection was lost.", details=None):
+    cause = ResponsesStreamInterruptedError(message, reason=ResponsesStreamInterruptedError.CONNECTION_LOST)
+    return build_error(StatusCode.MODEL_CALL_FAILED, error_msg=message, cause=cause, details=details)
+
+
+@pytest.mark.asyncio
+async def test_broken_stream_is_retried_after_output_was_shown():
+    """Pins the default backoff: 0.5 s before the first retry, with output already shown
+    (when the transient rule would not retry). The end-to-end cases above cover the retry."""
+    rail = ModelAnomalyDetectionRail()
+    ctx = _retry_ctx(extra={MODEL_VISIBLE_OUTPUT_EMITTED_KEY: True})
+    ctx.exception = _broken_stream_error()
+
+    await rail.on_model_exception(ctx)
+
+    ctx.request_retry.assert_called_once_with(delay_seconds=0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "details"),
+    [
+        ("Responses stream connection was lost.", {"should_retry": False}),
+        ("Responses stream ended: maximum context length reached.", None),
+    ],
+    ids=["dont_retry_marker", "context_length"],
+)
+async def test_broken_stream_with_a_dont_retry_sign_is_not_retried(message, details):
+    rail = ModelAnomalyDetectionRail()
+    ctx = _retry_ctx()
+    ctx.exception = _broken_stream_error(message, details)
+
+    await rail.on_model_exception(ctx)
+
+    ctx.request_retry.assert_not_called()
+
+
+def test_stream_interrupt_max_retries_must_not_be_negative():
+    with pytest.raises(ValueError, match="stream_interrupt_max_retries"):
+        ModelAnomalyDetectionRail(stream_interrupt_max_retries=-1)

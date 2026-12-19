@@ -416,6 +416,29 @@ def test_base_prompt_sections_are_registered_at_startup_and_hot_reload() -> None
     assert agent.react_agent.config.prompt_template == [{"role": "system", "content": ""}]
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_stream_update_options_reach_the_inner_react_agent(enabled: bool) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(
+        DeepAgentConfig(enable_task_loop=False, stream_model_events=enabled, interrupt_stream_on_steer=enabled)
+    )
+
+    assert agent.react_agent.config.stream_model_events is enabled
+    assert agent.react_agent.config.interrupt_stream_on_steer is enabled
+
+    # A hot reload with a new model copies them again.
+    agent.configure(
+        DeepAgentConfig(
+            model=_create_dummy_model(),
+            enable_task_loop=False,
+            stream_model_events=not enabled,
+            interrupt_stream_on_steer=not enabled,
+        )
+    )
+
+    assert agent.react_agent.config.stream_model_events is not enabled
+    assert agent.react_agent.config.interrupt_stream_on_steer is not enabled
+
+
 @pytest.mark.asyncio
 async def test_add_rail_lazy_register_on_first_invoke() -> None:
     agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=False))

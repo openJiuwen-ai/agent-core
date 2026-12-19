@@ -434,3 +434,32 @@ async def test_stream_timing_distinguishes_framing_reasoning_content_and_failure
     assert metrics["status"] == {"success": "succeeded", "disconnect": "failed", "cancel": "cancelled"}[ending]
     assert private_reasoning not in str(timing)
     assert collect(session)["llm"]["usage_unknown_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_typed_updates_alone_pass_through_uncounted_and_without_policy_metadata(monkeypatch):
+    from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+    from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent, ModelStreamEventKind
+    from openjiuwen.harness.tools.browser_move.decision import policy_model as module
+    from tests.unit_tests.harness.tools.browser_move.test_browser_jev_policy import answer
+    from tests.unit_tests.harness.tools.browser_move.test_browser_model_usage import prepared
+
+    policy, llm, client, messages, _, _, _ = await prepared()
+    client.evaluate.return_value = answer("HANDOFF")
+    logs = []
+    monkeypatch.setattr(module, "browser_agent_log_info", lambda fmt, *args: logs.append(fmt % args))
+    started = AssistantMessageChunk(stream_events=[ModelStreamEvent(kind=ModelStreamEventKind.RESPONSE_STARTED)])
+
+    async def stream(**_):
+        yield started
+        yield AssistantMessageChunk(content="answer")
+
+    llm.stream = stream
+    chunks = [chunk async for chunk in policy.stream(messages)]
+
+    # The update chunk reaches the caller as it came; the policy metadata waits for the answer.
+    assert chunks[0] is started
+    assert "browser_policy" in chunks[1].metadata
+    timing = [json.loads(item.split("[BROWSER_TIMING] ")[1]) for item in logs if "[BROWSER_TIMING]" in item]
+    metrics = next(item["stream"] for item in timing if item["component"] == "llm")
+    assert metrics["chunk_count"] == 1 and metrics["output_chunk_count"] == 1

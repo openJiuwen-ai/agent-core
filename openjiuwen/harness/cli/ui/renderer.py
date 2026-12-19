@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Stream renderer — maps OutputSchema chunks to terminal output.
 
-Supports eight chunk types:
+Supports nine chunk types:
 
 - ``llm_output``      — LLM generated text (accumulated into result)
 - ``llm_reasoning``   — reasoning / thinking (hidden by default)
@@ -12,6 +12,7 @@ Supports eight chunk types:
 - ``tool_call``       — tool execution start (● ToolName)
 - ``tool_result``     — tool execution result (⎿ summary)
 - ``todo.updated``    — todo list change (checkbox rendering)
+- ``llm_stream_restart`` — the model answer restarts (one dim line; partial text dropped)
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from openjiuwen.harness.cli.ui.todo_render import (
     parse_todo_tool_args,
     render_todo_list,
 )
+from openjiuwen.harness.stream_restart import AnswerStart, restart_notice
 
 
 def _write_terminal(text: str, *, utf8_redirect: bool = False) -> None:
@@ -74,6 +76,7 @@ CHUNK_TOOL_CALL = "tool_call"
 CHUNK_TOOL_RESULT = "tool_result"
 CHUNK_TODO_UPDATED = "todo.updated"
 CHUNK_CONTROLLER_OUTPUT = "controller_output"
+CHUNK_LLM_STREAM_RESTART = "llm_stream_restart"
 
 
 @dataclass
@@ -294,12 +297,15 @@ async def render_stream(
     todo_items: Optional[list[dict[str, Any]]] = None
     visible_chunk_seen = False
     seen_chunk_types: set[str] = set()
+    # Drops the text of a model answer that restarts from result_parts.
+    answer_start = AnswerStart()
 
     async for chunk in stream:
         chunk_count += 1
         chunk_type = getattr(chunk, "type", "")
         if chunk_type:
             seen_chunk_types.add(chunk_type)
+        answer_start.see(chunk_type, result_parts)
 
         if chunk_type != CHUNK_LLM_OUTPUT and in_llm_output:
             _write_terminal("\n")
@@ -317,6 +323,12 @@ async def render_stream(
                 result_parts.append(text)
                 _write_terminal(text)
                 visible_chunk_seen = True
+
+        elif chunk_type == CHUNK_LLM_STREAM_RESTART:
+            # The answer shown so far was dropped above; the next attempt streams it again.
+            has_llm_output = bool(result_parts)
+            console.print(f"[dim]  \u26a0 {restart_notice(chunk.payload)}[/dim]")
+            visible_chunk_seen = True
 
         elif chunk_type == CHUNK_ANSWER:
             # The answer chunk duplicates llm_output content.

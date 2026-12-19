@@ -87,6 +87,7 @@ from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.session.stream.base import StreamMode, stream_mode_for_chunk
+from openjiuwen.core.single_agent.agents import _model_stream
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.interrupt.handler import ResumeContext, ToolInterruptHandler
@@ -405,6 +406,22 @@ class ReActAgentConfig(BaseModel):
             "When a turn is cancelled or fails mid-batch, keep the tool calls already issued and the "
             "results already obtained instead of dropping incomplete tool call groups. Calls still without "
             "a result are left for the caller to resolve."
+        ),
+    )
+
+    stream_model_events: bool = Field(
+        default=False,
+        description=(
+            "Pass typed model stream updates (ModelStreamEvent) on to stream callers as llm_stream_event "
+            "frames. Only OpenAI Responses API models give them; other models stream as before."
+        ),
+    )
+    interrupt_stream_on_steer: bool = Field(
+        default=False,
+        description=(
+            "Stop a streaming model answer as soon as a user instruction (steer) arrives, so the turn "
+            "takes it at once instead of after the answer. Instructions a rail leaves in the queue for later "
+            "model calls don't stop it."
         ),
     )
 
@@ -1181,6 +1198,8 @@ class ReActAgent(BaseAgent):
 
         finalizing = bool(ctx.extra.get("_finalizing_max_iterations"))
         rail_attempt_cap = {"_rail_max_attempts": 1} if finalizing else {}
+        # A new model call: its streamed attempts are counted from 0 again.
+        ctx.extra.pop(_model_stream.ATTEMPT_KEY, None)
         try:
             ai_message = await self._railed_model_call(ctx, **rail_attempt_cap)
         except _PromptAttachmentRecoveryError:
@@ -2263,6 +2282,23 @@ class ReActAgent(BaseAgent):
             return ai_message
 
         # Streaming path: accumulate chunks via __add__, write to session in real-time
+        # This call's attempt, counted across the rails' retries and context recovery.
+        attempt = ctx.extra.get(_model_stream.ATTEMPT_KEY, -1) + 1
+        ctx.extra[_model_stream.ATTEMPT_KEY] = attempt
+        # A previous attempt of this call showed part of an answer: tell every caller to drop it.
+        restart_reason = ctx.extra.pop(_model_stream.RESTART_REASON_KEY, None)
+        if restart_reason is not None:
+            await session.write_stream(_model_stream.stream_restart_frame(restart_reason, attempt))
+        # A stop asked for while no answer streamed has nothing to stop.
+        ctx.consume_model_stream_stop()
+        # Steers the drain before this model call left waiting are for later calls; every attempt
+        # compares with that count, so a steer that came after the drain stops the answer.
+        steers_left = ctx.extra.get(_model_stream.STEERS_LEFT_KEY, 0)
+        update_trail = _model_stream.StreamUpdateTrail() if self._config.stream_model_events else None
+        if update_trail is not None:
+            extra_kwargs["stream_events"] = True
+        shown = False
+        stop_reason = None
         accumulated_chunk = None
         chunk_index = 0
         call_start_time = time.monotonic()
@@ -2283,6 +2319,14 @@ class ReActAgent(BaseAgent):
             # is not left open until garbage collection.
             async with closing_quietly(chunks) as stream:
                 async for chunk in stream:
+                    # Typed updates alone are no model output: passed on, never counted or timed.
+                    if _model_stream.carries_only_stream_events(chunk):
+                        chunk_index = await self._write_stream_updates(session, update_trail, chunk, chunk_index)
+                        shown = shown or update_trail is not None
+                        if self._should_stop_stream(ctx, steers_left):
+                            stop_reason = ctx.consume_model_stream_stop()
+                            break
+                        continue
                     if accumulated_chunk is None:
                         accumulated_chunk = chunk
                     else:
@@ -2304,6 +2348,11 @@ class ReActAgent(BaseAgent):
                         if asyncio.iscoroutine(inspect_result):
                             await inspect_result
 
+                    if update_trail is not None and _model_stream.stream_events_of(chunk):
+                        chunk_index = await self._write_stream_updates(session, update_trail, chunk, chunk_index)
+                        shown = True
+                    if chunk.reasoning_content or chunk.content:
+                        shown = True
                     if chunk.reasoning_content:
                         ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
                         await session.write_stream(
@@ -2342,7 +2391,13 @@ class ReActAgent(BaseAgent):
                                 )
                             )
                             chunk_index += 1
+                            shown = True
+                    if self._should_stop_stream(ctx, steers_left):
+                        stop_reason = ctx.consume_model_stream_stop()
+                        break
         except Exception as exc:
+            failure_reason = _model_stream.stream_failure_reason(exc)
+            await self._close_stream_updates(session, update_trail, failure_reason, str(exc), chunk_index)
             usage = getattr(accumulated_chunk, "usage_metadata", None)
             if self._has_reported_input_tokens(usage):
                 await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
@@ -2358,6 +2413,8 @@ class ReActAgent(BaseAgent):
                     )
                 )
                 return ai_message
+            if shown:
+                ctx.extra[_model_stream.RESTART_REASON_KEY] = failure_reason
             raise
 
         if accumulated_chunk is None:
@@ -2378,8 +2435,19 @@ class ReActAgent(BaseAgent):
                 provider_metadata=accumulated_chunk.provider_metadata,
                 provider_content=accumulated_chunk.provider_content,
             )
+        if stop_reason is not None:
+            await self._close_stream_updates(
+                session, update_trail, _model_stream.STREAM_STOPPED_REASON, stop_reason, chunk_index
+            )
+            return await self._stopped_stream_message(ctx, context_window, ai_message, stop_reason)
         ctx.inputs.response = ai_message
-        await self._report_model_response(ctx, context_window, ai_message)
+        try:
+            await self._report_model_response(ctx, context_window, ai_message)
+        except Exception as exc:
+            # The stream ended but its response failed the check: a retry restarts what was shown too.
+            if shown:
+                ctx.extra[_model_stream.RESTART_REASON_KEY] = _model_stream.stream_failure_reason(exc)
+            raise
         if ai_message.usage_metadata:
             perf_metrics = {}
             call_latency = (time.monotonic() - call_start_time) * 1000
@@ -2425,6 +2493,96 @@ class ReActAgent(BaseAgent):
                 )
             )
         return ai_message
+
+    def _should_stop_stream(self, ctx: AgentCallbackContext, steers_left: int) -> bool:
+        """Whether the streaming answer stops here: a rail asked, or a steer came during the model call.
+
+        ``steers_left`` is how many steers the steering drain before this model call left waiting;
+        those don't stop it.
+        """
+        if self._config.interrupt_stream_on_steer and ctx.steering_pending_count() > steers_left:
+            ctx.request_model_stream_stop(_model_stream.STEERING_STOP_REASON)
+        return ctx.has_model_stream_stop_request
+
+    @staticmethod
+    async def _write_stream_updates(
+        session: Session,
+        update_trail: Optional[_model_stream.StreamUpdateTrail],
+        chunk: Any,
+        chunk_index: int,
+    ) -> int:
+        """Pass a chunk's typed updates on as ``llm_stream_event`` frames; returns the next frame index."""
+        if update_trail is None:
+            return chunk_index
+        for event in _model_stream.stream_events_of(chunk):
+            update_trail.note(event)
+            await session.write_stream(_model_stream.stream_event_frame(event, chunk_index))
+            chunk_index += 1
+        return chunk_index
+
+    @staticmethod
+    async def _close_stream_updates(
+        session: Session,
+        update_trail: Optional[_model_stream.StreamUpdateTrail],
+        reason: str,
+        message: str,
+        chunk_index: int,
+    ) -> None:
+        """End updates the provider left open (a timeout, a stop, another error) with ``stream_interrupted``."""
+        event = update_trail.closing_event(reason, message) if update_trail is not None else None
+        if event is None:
+            return
+        try:
+            await session.write_stream(_model_stream.stream_event_frame(event, chunk_index))
+        except Exception:
+            logger.warning("Could not pass on the closing stream update", exc_info=True)
+
+    async def _stopped_stream_message(
+        self,
+        ctx: AgentCallbackContext,
+        context_window: Any,
+        ai_message: AssistantMessage,
+        stop_reason: str,
+    ) -> AssistantMessage:
+        """The answer of a stream stopped partway: its text so far, none of its tool calls."""
+        message = ai_message.model_copy(update={"tool_calls": []})
+        ctx.inputs.response = message
+        ctx.extra[_model_stream.STOP_REASON_KEY] = stop_reason
+        await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=message.usage_metadata)
+        logger.info(
+            "[ReActAgent] model stream stopped partway: reason=%s text_chars=%s dropped_tool_calls=%s",
+            stop_reason,
+            len(message.content) if isinstance(message.content, str) else 0,
+            len(ai_message.tool_calls or []),
+        )
+        return message
+
+    async def _keep_stopped_answer(
+        self,
+        ctx: AgentCallbackContext,
+        context: ModelContext,
+        session: Session,
+        invoke_inputs: InvokeInputs,
+        ai_message: AssistantMessage,
+    ) -> bool:
+        """Store a stopped answer's text; True when a waiting instruction continues the turn."""
+        text = ai_message.content if isinstance(ai_message.content, str) else ""
+        if text.strip():
+            await context.add_messages(
+                AssistantMessage(
+                    content=text,
+                    metadata=ai_message.metadata,
+                    reasoning_content=ai_message.reasoning_content,
+                    response_id=ai_message.response_id,
+                    response_model=ai_message.response_model,
+                )
+            )
+        if ctx.has_pending_steering():
+            return True
+        await self.context_engine.save_contexts(session)
+        invoke_inputs.result = {"output": text, "result_type": "answer"}
+        ctx.finish(AgentTerminationReason.STREAM_STOPPED)
+        return False
 
     def _has_configured_output_limit(self) -> bool:
         """Return whether this agent explicitly limits a single model response."""
@@ -3585,6 +3743,8 @@ class ReActAgent(BaseAgent):
                         # Inject the steering messages the rails let through
                         # before the next model call.
                         steering = await self._drain_steering_batch(ctx)
+                        # Steers still waiting were held back by a rail: they don't stop this call's answer.
+                        ctx.extra[_model_stream.STEERS_LEFT_KEY] = ctx.steering_pending_count()
                         if steering:
                             await self._admit_user_message(
                                 ctx,
@@ -3630,6 +3790,13 @@ class ReActAgent(BaseAgent):
                             record_termination_reason(
                                 reason_for_result(invoke_inputs.result, AgentTerminationReason.MODEL_ERROR)
                             )
+                            break
+
+                        # An answer stopped partway keeps its text; the turn takes a waiting
+                        # instruction, or ends with it.
+                        if ctx.extra.pop(_model_stream.STOP_REASON_KEY, None) is not None:
+                            if await self._keep_stopped_answer(ctx, context, session, invoke_inputs, ai_message):
+                                continue
                             break
 
                         await context.add_messages(
