@@ -5,7 +5,8 @@
 A backend is bound to a single session's space; ``fork`` creates a fresh
 backend for the new session_id. All records are JSON (never pickle). A
 ``LogEntry`` carries a crc32 over its canonical JSON (excluding ``crc``), so
-torn / partial writes are detected and stopped at on read.
+torn / partial writes are detected; the jsonl backend isolates and skips a
+corrupt record on read, keeping later events readable.
 """
 import json
 import zlib
@@ -58,7 +59,7 @@ class VersioningBackend(Protocol):
         ...
 
     async def read_log(self, *, since_event_id: int = 0) -> list[LogEntry]:
-        """Read entries with event_id > since; stop at the first corrupt entry."""
+        """Read entries with event_id > since; jsonl skips corrupt records, kv stops at the first one."""
         ...
 
     async def put_snapshot(self, snap: Snapshot) -> None:
