@@ -23,6 +23,7 @@ DESCRIPTION: Dict[str, str] = {
         "用 workdir 指定目录。彼此独立的工具调用在同一条消息中发出，依赖命令在同一次调用中用 && 串联。"
         "用 glob 查找文件，用 grep 定位文本，用 read_file 读取文件。新建文件用 write_file，局部修改用 edit_file。"
         "同一份日志或 CSV 的多项统计尽量用一个脚本完成，只返回关键结果。"
+        "可通过 timeout 指定超时秒数，默认 300 秒，上限 3600 秒，长任务可适当调大。"
         "后台任务用 run_in_background，命令末尾无需加 &，等待完成通知即可。超限输出可按返回路径读取。"
         "删除或移动前核对路径，按当前审批规则处理。"
         "Git 优先新提交和安全操作，未经明确授权不绕过 hooks 或签名。"
@@ -35,6 +36,7 @@ DESCRIPTION: Dict[str, str] = {
         "Use glob to find files, grep to locate text, and read_file to read files. "
         "Use write_file to create files and edit_file for targeted edits. "
         "Collect related statistics from the same log or CSV in one script and return only key results. "
+        "Set timeout in seconds to override the budget: default 300s, max 3600s; increase it for long work. "
         "For background work use run_in_background without trailing & and await notification. "
         "Read clipped output from the returned path. Check paths before moving/deleting and "
         "follow approval rules. Prefer new Git commits and safer operations; do not bypass hooks "
@@ -57,7 +59,7 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
     },
     "timeout": {
         "cn": "超时秒数，默认 300，上限 3600。",
-        "en": "Seconds: default 300, max 3600; increase for long work."
+        "en": "Seconds: default 300, max 3600; increase for long work.",
     },
     "description": {
         "cn": _DESCRIPTION_PARAM_CN,

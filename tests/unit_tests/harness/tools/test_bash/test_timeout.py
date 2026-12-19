@@ -22,7 +22,6 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import ability_manager as am_mod
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
-from openjiuwen.core.sys_operation.local.utils import AsyncProcessHandler, OperationUtils
 from openjiuwen.harness.tools.shell.bash._tool import BashTool
 
 
@@ -95,13 +94,14 @@ async def test_timeout_reaches_subprocess_without_outer_or_shell_truncation(
     monkeypatch.setattr(am_mod, "DEFAULT_TOOL_CALL_TIMEOUT", 0)
     monkeypatch.setenv("JW_EXECUTE_CMD_MAX_TIMEOUT", "1")
     observed: list[int] = []
-    create_handler = OperationUtils.create_handler
+    shell = bash_tool._operation.shell()
+    fallback = shell.execute_cmd_with_background_fallback
 
-    def record_handler(**kwargs: Any) -> AsyncProcessHandler:
+    async def record_fallback(*args: Any, **kwargs: Any) -> Any:
         observed.append(kwargs["timeout"])
-        return create_handler(**kwargs)
+        return await fallback(*args, **kwargs)
 
-    monkeypatch.setattr(OperationUtils, "create_handler", record_handler)
+    monkeypatch.setattr(shell, "execute_cmd_with_background_fallback", record_fallback)
     inputs = {"command": "echo completed", "workdir": str(tmp_path), **timeout_input}
     result = await _execute(monkeypatch, bash_tool, inputs, registered=registered)
 
@@ -135,13 +135,13 @@ async def test_command_can_outlive_previous_shell_cap(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registered", [True, False])
-async def test_command_deadline_returns_partial_output_and_reaps_process(
+async def test_command_deadline_detaches_and_preserves_partial_output(
         monkeypatch: pytest.MonkeyPatch,
         bash_tool: BashTool,
         tmp_path: Path,
         registered: bool,
 ) -> None:
-    """The shell owns timeout reporting and cleanup instead of outer cancellation."""
+    """On timeout the shell detaches the command instead of killing it."""
     monkeypatch.setattr(am_mod, "DEFAULT_TOOL_CALL_TIMEOUT", 0.05)
     processes: list[asyncio.subprocess.Process] = []
     shell = bash_tool._operation.shell()
@@ -161,12 +161,25 @@ async def test_command_deadline_returns_partial_output_and_reaps_process(
         "timeout": 1,
     }
     result = await _execute(monkeypatch, bash_tool, inputs, registered=registered)
+    try:
+        assert result.success, result.error
+        assert result.data["status"] == "running"
+        assert result.data["timed_out"] is True
+        assert "partial" in result.data["partial_stdout"]
+        assert result.data["task_id"]
+        assert result.data["stdout_path"]
+        assert len(processes) == 1
+        assert processes[0].returncode is None
+    finally:
+        try:
+            import psutil
 
-    assert not result.success
-    assert "execution timeout after 1 seconds" in result.error
-    assert "partial" in result.data["content"]
-    assert len(processes) == 1
-    assert processes[0].returncode is not None
+            proc_obj = psutil.Process(result.data["pid"])
+            for child in reversed(proc_obj.children(recursive=True)):
+                child.kill()
+            proc_obj.kill()
+        except psutil.Error:
+            pass
 
 
 def test_background_launch_keeps_default_invocation_budget(bash_tool: BashTool) -> None:
