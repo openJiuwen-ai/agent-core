@@ -1,14 +1,14 @@
 # Skill-Gated Tool Disclosure
 
-`SkillUseRail` can keep MCP tools or local tools **suspended** until the skill that declares them is activated: the tools stay out of the context (the model cannot see them before reading the skill), and once the skill is activated (`skill_tool` reading its `SKILL.md`), the tools listed under `metadata.include_tools` are disclosed.
+`SkillUseRail` can keep MCP tools or local tools **suspended** until the skill that declares them is activated (visible to the model) and callable: gated tools **never enter the model's static tools array** (the array stays constant, prompt-cache friendly); once the skill is activated (`skill_tool` reading its `SKILL.md`), the tools listed under `metadata.include_tools` are authorized — their calling schemas ride the skill activation result, and the model invokes them through the `tool_call` relay.
 
 ## Semantics at a Glance
 
 | Layer | Responsibility |
 |---|---|
 | `metadata.include_tools` in `SKILL.md` | The **only opt-in switch**: the tool list available once the skill is activated |
-| `SkillUseRail(mcp_servers=...)` | Configures MCP servers; disclosed once the `metadata.include_tools` list in `SKILL.md` matches |
-| `SkillUseRail(skill_tools=...)` | Configures tool instances or a resolver callback; disclosed once the `metadata.include_tools` list in `SKILL.md` matches |
+| `SkillUseRail(mcp_servers=...)` | Configures MCP servers; authorized once the `metadata.include_tools` list in `SKILL.md` matches |
+| `SkillUseRail(skill_tools=...)` | Configures tool instances or a resolver callback; authorized once the `metadata.include_tools` list in `SKILL.md` matches |
 
 ## Declaring include_tools in SKILL.md
 
@@ -38,9 +38,7 @@ skill_rail = SkillUseRail(
 )
 ```
 
-Without `skill_tools` there is no additional candidate cap: after the skill is activated, every `metadata.include_tools` entry that matches an underlying tool name of the owned servers is disclosed (mapped to its `mcp_<server_name>_<tool>` model-facing name). In the example above, activating `weather-search` makes `get_weather` visible to the model.
-
-The ability layer (allowlist) is capped at: the union of all skills' `include_tools` ∩ the server's tool names.
+After the skill is activated, the tools in its `metadata.include_tools` list become visible (the skill's `metadata.include_tools` ∩ mcp_servers). In the example above, activating `weather-search` makes `get_weather` visible to the model.
 
 ### Form 1: Tool instances
 

@@ -34,9 +34,11 @@ from openjiuwen.core.single_agent.rail.base import (
     ModelCallInputs,
     ToolCallInputs,
 )
+from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.rails.skills.skill_use_rail import (
     SkillUseRail,
     _DISCLOSED_SKILL_TOOLS_KEY,
+    _SKILL_RELAY_NESTED_KEY,
     _parse_include_tools,
     get_current_skill_name,
     set_current_skill_name,
@@ -111,6 +113,61 @@ def _tools_ctx(names: List[str], session: _SessionState) -> AgentCallbackContext
         inputs=ModelCallInputs(tools=[SimpleNamespace(name=n) for n in names]),
         session=session,
     )
+
+
+class _RelayAbilityManager:
+    """Ability-manager double for exercising the tool_call relay dispatch."""
+
+    def __init__(self, cards: Optional[Dict[str, Any]] = None):
+        self._cards = cards or {}
+        self.executed: Optional[Any] = None
+
+    def get(self, name: str):
+        return self._cards.get(name)
+
+    async def execute(self, ctx, tool_call, session, parallel_tool_calls=False):
+        from openjiuwen.core.foundation.llm.schema.message import ToolMessage
+
+        self.executed = tool_call
+        return [
+            (
+                ToolOutput(success=True, data={"ok": True}),
+                ToolMessage(content="relay-done", tool_call_id=tool_call.id),
+            )
+        ]
+
+
+def _relay_call_ctx(
+    session: Any,
+    context: Any = None,
+    cards: Optional[Dict[str, Any]] = None,
+) -> AgentCallbackContext:
+    """A callback context shaped like the tool_call relay receives."""
+    from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+
+    am = _RelayAbilityManager(cards)
+    return AgentCallbackContext(
+        agent=SimpleNamespace(ability_manager=am),
+        inputs=ToolCallInputs(
+            tool_call=ToolCall(id="c1", type="function", name="tool_call", arguments="{}"),
+            tool_name="tool_call",
+            tool_args={"name": "x"},
+        ),
+        session=session,
+        context=context,
+    )
+
+
+async def _relay(
+    rail: SkillUseRail,
+    tool_name: str,
+    session: Any,
+    context: Any = None,
+    cards: Optional[Dict[str, Any]] = None,
+) -> "ToolOutput":
+    """Invoke the rail's relay with a fake dispatch environment."""
+    ctx = _relay_call_ctx(session, context, cards)
+    return await rail._relay_skill_tool(tool_name, {}, session, ctx)
 
 
 def _disclosed(session: _SessionState) -> set:
@@ -792,26 +849,35 @@ async def test_stale_disclosure_is_pruned_when_skill_view_shrinks(tmp_path: Path
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
     assert _disclosed(session) == {"mcp_srv_tool_a", "my_local_tool"}
 
-    # Both visible while the skill still lists them.
+    # Governed names stay out of the array; the relay dispatches what the
+    # current view still admits.
     ctx = _tools_ctx(["skill_tool", "mcp_srv_tool_a", "my_local_tool"], session)
     await rail.before_model_call(ctx)
-    assert [t.name for t in ctx.inputs.tools] == [
-        "skill_tool", "mcp_srv_tool_a", "my_local_tool",
-    ]
+    assert [t.name for t in ctx.inputs.tools] == ["skill_tool"]
+    cards = {
+        "mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a"),
+        "my_local_tool": ToolCard(id="y", name="my_local_tool"),
+    }
+    assert (await _relay(rail, "mcp_srv_tool_a", session, cards=cards)).success is True
+    assert (await _relay(rail, "my_local_tool", session, cards=cards)).success is True
 
     # The skill view shrinks: only tool_a remains declared. tool_a keeps its
-    # disclosure; the stale instance name is pruned and hidden again even
-    # though nothing but the skill view changed.
+    # disclosure; the stale instance name is pruned and rejected by the relay
+    # even though nothing but the skill view changed.
     rail.skills = [SimpleNamespace(include_tools=["tool_a"])]
     ctx = _tools_ctx(["skill_tool", "mcp_srv_tool_a", "my_local_tool"], session)
     await rail.before_model_call(ctx)
-    assert [t.name for t in ctx.inputs.tools] == ["skill_tool", "mcp_srv_tool_a"]
+    assert [t.name for t in ctx.inputs.tools] == ["skill_tool"]
+    assert (await _relay(rail, "mcp_srv_tool_a", session, cards=cards)).success is True
+    stale = await _relay(rail, "my_local_tool", session, cards=cards)
+    assert stale.success is False
 
     # The skill disappears entirely: both disclosures stop counting.
     rail.skills = []
     ctx = _tools_ctx(["skill_tool", "mcp_srv_tool_a", "my_local_tool"], session)
     await rail.before_model_call(ctx)
     assert [t.name for t in ctx.inputs.tools] == ["skill_tool"]
+    assert (await _relay(rail, "mcp_srv_tool_a", session, cards=cards)).success is False
 
     # The session map itself is untouched (read-time pruning only).
     assert _disclosed(session) == {"mcp_srv_tool_a", "my_local_tool"}
@@ -840,11 +906,13 @@ async def test_resolver_disclosed_names_are_not_pruned_by_union(tmp_path: Path):
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
     assert _disclosed(session) == {"mcp_srv_tool_b"}
 
-    # The resolver-disclosed name stays visible even though it is not
+    # The resolver-disclosed name is relay-authorized even though it is not
     # derivable from the union (tool_b is not in any include_tools list).
     ctx = _tools_ctx(["skill_tool", "mcp_srv_tool_b", "mcp_srv_tool_a"], session)
     await rail.before_model_call(ctx)
-    assert [t.name for t in ctx.inputs.tools] == ["skill_tool", "mcp_srv_tool_b"]
+    assert [t.name for t in ctx.inputs.tools] == ["skill_tool"]
+    result = await _relay(rail, "mcp_srv_tool_b", session, cards={"mcp_srv_tool_b": ToolCard(id="x", name="mcp_srv_tool_b")})
+    assert result.success is True
 
 
 @pytest.mark.level1
@@ -916,21 +984,34 @@ async def test_instance_form_full_chain_with_real_ability_manager(tmp_path: Path
 
     session = _SessionState("s1")
 
-    # Hidden until the listing skill is activated.
+    # Kept out of the array; the relay rejects before activation.
     ctx = _tools_ctx(["skill_tool", "my_local_tool"], session)
     await rail.before_model_call(ctx)
     assert [t.name for t in ctx.inputs.tools] == ["skill_tool"]
+    denied = await _relay(rail, "my_local_tool", session, cards={"my_local_tool": local.card})
+    assert denied.success is False
 
-    # Activation discloses by the include_tools match on card.name.
+    # Activation discloses by the include_tools match on card.name, and the
+    # schema appendix rides the skill_tool result.
     skill = await rail._load_skill(skill_dir, 0.0)
     rail.skills = [skill]
-    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
+    inputs = ToolCallInputs(
+        tool_name="skill_tool",
+        tool_args={"skill_name": "alpha"},
+        tool_result=SimpleNamespace(success=True, data={"content": "SKILL body"}),
+        tool_msg=SimpleNamespace(content="SKILL body"),
+    )
+    await rail.after_tool_call(AgentCallbackContext(agent=None, inputs=inputs, session=session))
     assert _disclosed(session) == {"my_local_tool"}
+    assert "my_local_tool" in str(inputs.tool_msg.content)
+    assert "tool_call" in str(inputs.tool_msg.content)
 
-    # Revealed on the next model call.
+    # The relay dispatches on the next call; the array stays constant.
     ctx2 = _tools_ctx(["skill_tool", "my_local_tool"], session)
     await rail.before_model_call(ctx2)
-    assert [t.name for t in ctx2.inputs.tools] == ["skill_tool", "my_local_tool"]
+    assert [t.name for t in ctx2.inputs.tools] == ["skill_tool"]
+    ok = await _relay(rail, "my_local_tool", session, cards={"my_local_tool": local.card})
+    assert ok.success is True
 
 
 @pytest.mark.level1
@@ -955,6 +1036,395 @@ async def test_resolver_receives_the_session(tmp_path: Path):
     session = _SessionState("s1")
     await rail._resolve_disclosure_names(["tool_a", "tool_b"], session)
     assert seen == {"tool_a": session, "tool_b": session}
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_sessionless_disclosure_does_not_leak_across_invokes(tmp_path: Path):
+    """The sessionless fallback is invoke-scoped.
+
+    A disclosure made during one sessionless invoke (no session, or a session
+    without get_state) must not carry into the next invoke on the same rail:
+    the second invoke hides the tools again until the skill is re-activated.
+    Within one invoke the disclosure still survives between model calls.
+    """
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[_fake_mcp_config()],
+    )
+    skill_dir = _write_skill_with_include_tools(tmp_path, "alpha", "tool_a")
+    skill = await rail._load_skill(skill_dir, 0.0)
+    rail.skills = [skill]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+
+    # Invoke 1 (sessionless): activation discloses into the fallback...
+    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, None))
+    assert rail._get_disclosed_tool_names(None) == {"mcp_srv_tool_a"}
+
+    # ...and the disclosure survives between the invoke's model calls (the
+    # array stays constant; the relay accepts within the invoke).
+    ctx = _tools_ctx(["skill_tool", "mcp_srv_tool_a"], None)
+    await rail.before_model_call(ctx)
+    assert [t.name for t in ctx.inputs.tools] == ["skill_tool"]
+    assert (await _relay(rail, "mcp_srv_tool_a", None, cards={"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")})).success is True
+
+    # The invoke ends: attribution and the fallback are both dropped.
+    await rail.after_invoke(SimpleNamespace(session=None))
+    assert rail._get_disclosed_tool_names(None) == set()
+
+    # Invoke 2 (sessionless): the relay rejects again until re-activation —
+    # the previous invoke's authorization must not leak.
+    ctx2 = _tools_ctx(["skill_tool", "mcp_srv_tool_a"], None)
+    await rail.before_model_call(ctx2)
+    assert [t.name for t in ctx2.inputs.tools] == ["skill_tool"]
+    assert (await _relay(rail, "mcp_srv_tool_a", None, cards={"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")})).success is False
+
+    # Re-activation in invoke 2 discloses afresh.
+    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, None))
+    ctx3 = _tools_ctx(["skill_tool", "mcp_srv_tool_a"], None)
+    await rail.before_model_call(ctx3)
+    assert [t.name for t in ctx3.inputs.tools] == ["skill_tool"]
+    assert (await _relay(rail, "mcp_srv_tool_a", None, cards={"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")})).success is True
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_after_invoke_boundary_clears_only_the_sessionless_fallback(tmp_path: Path):
+    """The after_invoke boundary contract in one place.
+
+    The boundary drops the skill attribution and the sessionless fallback
+    (cross-invocation leak guard), while a session-backed disclosure
+    SURVIVES it — the boundary is not a revoke; revocation is
+    skill_complete's job. Without the survival half, every cross-invoke
+    revoke test could pass vacuously on an over-clearing boundary.
+    """
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[_fake_mcp_config()],
+    )
+    skill_dir = _write_skill_with_include_tools(tmp_path, "alpha", "tool_a")
+    skill = await rail._load_skill(skill_dir, 0.0)
+    rail.skills = [skill]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+
+    session = _SessionState("s1")
+    # One sessionless disclosure (into the fallback) and one session-backed
+    # disclosure (into session state).
+    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, None))
+    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
+    assert rail._disclosed_without_session != {}
+    set_current_skill_name("alpha", session=session)
+
+    await rail.after_invoke(SimpleNamespace(session=session))
+
+    # Attribution dropped, sessionless fallback dropped...
+    assert get_current_skill_name(session) is None
+    assert rail._disclosed_without_session == {}
+    # ...session-backed disclosure intact.
+    assert _disclosed(session) == {"mcp_srv_tool_a"}
+    # And the relay still dispatches after the boundary.
+    assert (await _relay(rail, "mcp_srv_tool_a", session, cards={"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")})).success is True
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_skill_manager_path_fills_include_tools(monkeypatch, tmp_path: Path):
+    """SkillManager (the other Skill production path) fills include_tools
+    with the same shared parser SkillUseRail uses, so both paths agree on
+    what a Skill carries."""
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.core.single_agent.skills import skill_manager as sm_mod
+
+    skill_dir = tmp_path / "alpha"
+    skill_dir.mkdir()
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text(
+        "---\ndescription: alpha skill\nmetadata:\n  include_tools: tool_a tool_b\n---\nbody",
+        encoding="utf-8",
+    )
+
+    class _FakeFs:
+        async def read_file(self, path, **kwargs):
+            return SimpleNamespace(
+                code=0, message="ok", data=SimpleNamespace(content=skill_md.read_text(encoding="utf-8"))
+            )
+
+    class _FakeOp:
+        def fs(self):
+            return _FakeFs()
+
+    monkeypatch.setattr(
+        Runner, "resource_mgr", SimpleNamespace(get_sys_operation=lambda oid: _FakeOp())
+    )
+
+    manager = sm_mod.SkillManager(sys_operation_id="test-op")
+    skill = await manager._create_skill_from_path(skill_md, "sess-1")
+    assert skill.name == "alpha"
+    assert skill.description == "alpha skill"
+    assert skill.include_tools == ["tool_a", "tool_b"]
+    # The two production paths share the parser: identical front matter
+    # yields identical include_tools on both.
+    rail = SkillUseRail(skills_dir=str(tmp_path), skill_mode="all", mcp_servers=[_fake_mcp_config()])
+    rail_skill = await rail._load_skill(skill_dir, 0.0)
+    assert rail_skill.include_tools == skill.include_tools
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_skill_manager_null_description_skips_skill(monkeypatch, tmp_path: Path):
+    """A present-but-empty ``description:`` skips the skill (legacy
+    semantics), instead of feeding None into the str-typed field; a missing
+    description key keeps raising KeyError."""
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.core.single_agent.skills import skill_manager as sm_mod
+
+    skill_dir = tmp_path / "alpha"
+    skill_dir.mkdir()
+    null_md = skill_dir / "SKILL.md"
+    null_md.write_text("---\ndescription:\nmetadata:\n  include_tools: tool_a\n---\nbody", encoding="utf-8")
+
+    class _FakeFs:
+        def __init__(self, text):
+            self._text = text
+
+        async def read_file(self, path, **kwargs):
+            return SimpleNamespace(code=0, message="ok", data=SimpleNamespace(content=self._text))
+
+    class _FakeOp:
+        def __init__(self, text):
+            self._fs = _FakeFs(text)
+
+        def fs(self):
+            return self._fs
+
+    monkeypatch.setattr(
+        Runner, "resource_mgr", SimpleNamespace(get_sys_operation=lambda oid: _FakeOp(null_md.read_text(encoding="utf-8")))
+    )
+    manager = sm_mod.SkillManager(sys_operation_id="test-op")
+    # description: null → skill skipped, no ValidationError.
+    assert await manager._create_skill_from_path(null_md, "sess-1") is None
+
+    # Missing description key → KeyError (legacy _load_description contract).
+    missing_md = skill_dir / "SKILL2.md"
+    missing_md.write_text("---\nname: x\n---\nbody", encoding="utf-8")
+    monkeypatch.setattr(
+        Runner, "resource_mgr", SimpleNamespace(get_sys_operation=lambda oid: _FakeOp(missing_md.read_text(encoding="utf-8")))
+    )
+    with pytest.raises(KeyError):
+        await manager._create_skill_from_path(missing_md, "sess-1")
+
+
+@pytest.mark.level1
+def test_id_keyed_slot_rebinds_on_identity_mismatch():
+    """A stale entry under a reused id can never leak into a live invoke:
+    the slot store keeps a strong reference and verifies identity."""
+    rail = SkillUseRail(skills_dir="./nowhere", skill_mode="all")
+
+    class _Ctx:
+        pass
+
+    live = _Ctx()
+    other = _Ctx()
+    # Simulate a stale entry that happens to sit at live's id.
+    rail._disclosed_by_context[id(live)] = (other, {"alpha": ["mcp_srv_tool_a"]})
+    slot = rail._sessionless_disclosed_slot(live)
+    assert slot == {}  # rebound to the live context, stale content dropped
+    assert rail._disclosed_by_context[id(live)][0] is live
+    # The strong reference pins the context: a second access returns the
+    # same slot object.
+    assert rail._sessionless_disclosed_slot(live) is slot
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_concurrent_sessionless_invokes_are_isolated_by_context(tmp_path: Path):
+    """Concurrent sessionless invokes each get their own disclosure slot.
+
+    The slot is keyed by the invoke's ModelContext — the one object shared
+    by that invoke's model calls and tool calls — so invoke A's disclosure
+    is invisible to a concurrently running invoke B until B activates the
+    skill itself, and B's boundary cleanup does not erase A's state.
+    """
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[_fake_mcp_config()],
+    )
+    skill_dir = _write_skill_with_include_tools(tmp_path, "alpha", "tool_a")
+    skill = await rail._load_skill(skill_dir, 0.0)
+    rail.skills = [skill]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+
+    class _ModelContext:
+        pass
+
+    context_a = _ModelContext()  # invoke A
+    context_b = _ModelContext()  # invoke B (concurrent, never activates)
+
+    # Invoke A activates and discloses.
+    await rail.after_tool_call(
+        AgentCallbackContext(agent=None, inputs=ToolCallInputs(
+            tool_name="skill_tool",
+            tool_args={"skill_name": "alpha"},
+            tool_result=SimpleNamespace(success=True),
+        ), session=None, context=context_a)
+    )
+
+    # Invoke B's model call: the relay rejects (no leak from A).
+    ctx_b = AgentCallbackContext(
+        agent=None, inputs=ModelCallInputs(
+            tools=[SimpleNamespace(name="skill_tool"), SimpleNamespace(name="mcp_srv_tool_a")]
+        ), session=None, context=context_b,
+    )
+    await rail.before_model_call(ctx_b)
+    assert [t.name for t in ctx_b.inputs.tools] == ["skill_tool"]
+    cards = {"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")}
+    assert (await _relay(rail, "mcp_srv_tool_a", None, context=context_b, cards=cards)).success is False
+
+    # Invoke A's model call: its own disclosure dispatches.
+    ctx_a = AgentCallbackContext(
+        agent=None, inputs=ModelCallInputs(
+            tools=[SimpleNamespace(name="skill_tool"), SimpleNamespace(name="mcp_srv_tool_a")]
+        ), session=None, context=context_a,
+    )
+    await rail.before_model_call(ctx_a)
+    assert [t.name for t in ctx_a.inputs.tools] == ["skill_tool"]
+    assert (await _relay(rail, "mcp_srv_tool_a", None, context=context_a, cards=cards)).success is True
+
+    # Invoke B ends (empty, no activation): its boundary cleanup must not
+    # erase invoke A's still-live disclosure.
+    await rail.after_invoke(
+        AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None, context=context_b)
+    )
+    assert (await _relay(rail, "mcp_srv_tool_a", None, context=context_a, cards=cards)).success is True
+
+    # Invoke A ends: its own slot is dropped.
+    await rail.after_invoke(
+        AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None, context=context_a)
+    )
+    assert rail._disclosed_by_context == {}
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_direct_call_to_governed_tool_is_rejected(tmp_path: Path):
+    """A hallucinated direct call to a governed name is rejected with a
+    pointer at the relay; the nested relay dispatch passes through."""
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[_fake_mcp_config()],
+    )
+    rail.skills = [SimpleNamespace(include_tools=["tool_a"])]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+    session = _SessionState("s1")
+
+    from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+
+    ctx = AgentCallbackContext(
+        agent=None,
+        inputs=ToolCallInputs(
+            tool_call=ToolCall(id="c1", type="function", name="mcp_srv_tool_a", arguments="{}"),
+            tool_name="mcp_srv_tool_a",
+            tool_args={},
+        ),
+        session=session,
+    )
+    await rail.before_tool_call(ctx)
+    # Execution is skipped and the model gets a normal, guiding error.
+    assert ctx.extra.get("_skip_tool") is True
+    assert ctx.inputs.tool_result["success"] is False
+    assert "tool_call" in ctx.inputs.tool_msg.content
+
+    # Base tools are untouched.
+    ctx2 = AgentCallbackContext(
+        agent=None,
+        inputs=ToolCallInputs(
+            tool_call=ToolCall(id="c2", type="function", name="read_file", arguments="{}"),
+            tool_name="read_file",
+            tool_args={},
+        ),
+        session=session,
+    )
+    await rail.before_tool_call(ctx2)
+    assert ctx2.extra.get("_skip_tool") is None
+
+    # Nested relay dispatch (flag set) passes the interception.
+    ctx3 = AgentCallbackContext(
+        agent=None,
+        inputs=ToolCallInputs(
+            tool_call=ToolCall(id="c3", type="function", name="mcp_srv_tool_a", arguments="{}"),
+            tool_name="mcp_srv_tool_a",
+            tool_args={},
+        ),
+        session=session,
+        extra={_SKILL_RELAY_NESTED_KEY: True},
+    )
+    await rail.before_tool_call(ctx3)
+    assert ctx3.extra.get("_skip_tool") is None
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_relay_dispatches_through_ability_manager(tmp_path: Path):
+    """The relay forwards to ability_manager.execute with a nested ToolCall
+    and relays the target's rendered text."""
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[_fake_mcp_config()],
+    )
+    rail.skills = [SimpleNamespace(include_tools=["tool_a"])]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+    session = _SessionState("s1")
+    session.update_state(
+        {_DISCLOSED_SKILL_TOOLS_KEY: json.dumps({"alpha": ["mcp_srv_tool_a"]})}
+    )
+
+    ctx = _relay_call_ctx(
+        session, cards={"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")}
+    )
+    result = await rail._relay_skill_tool("mcp_srv_tool_a", {"a": 1}, session, ctx)
+    assert result.success is True
+    am = ctx.agent.ability_manager
+    # The nested call targets the real tool name with serialized args.
+    assert am.executed.name == "mcp_srv_tool_a"
+    assert json.loads(am.executed.arguments) == {"a": 1}
+    # The target's rendered text rides the RelayedToolOutput.
+    assert result.rendered_text == "relay-done"
+
+    # Unregistered name -> error, not a crash.
+    missing = await rail._relay_skill_tool("mcp_srv_nothere", {}, session, ctx)
+    assert missing.success is False
+
+
+@pytest.mark.level1
+def test_tool_call_relay_registered_and_uninited():
+    """Governance-enabled rails register the tool_call relay at init and
+    remove it on uninit."""
+    local = _LocalTool("my_local_tool")
+    am = AbilityManager(owner_id="test-agent")
+    rail = SkillUseRail(skills_dir="./nowhere", skill_mode="all", skill_tools=[local])
+    agent = _fake_agent(am)
+    rail.init(agent)
+    assert am.get("tool_call") is not None
+    assert "tool_call" in rail._owned_skill_tool_cards
+
+    rail.uninit(agent)
+    assert am.get("tool_call") is None
+
+    # Non-governed rails do not register the relay.
+    am2 = AbilityManager(owner_id="test-agent")
+    plain = SkillUseRail(skills_dir="./nowhere", skill_mode="all")
+    plain.init(_fake_agent(am2))
+    assert am2.get("tool_call") is None
 
 
 @pytest.mark.level1
@@ -1149,7 +1619,12 @@ async def test_instance_form_discloses_by_registered_name(tmp_path: Path):
 
 @pytest.mark.level1
 @pytest.mark.asyncio
-async def test_filter_hides_undisclosed_and_reveals_disclosed(tmp_path: Path):
+async def test_governed_tools_never_enter_array_and_relay_gates(tmp_path: Path):
+    """Relay mode: the array is constant (cache-stable) and the relay gates.
+
+    Governed tools are removed from the model-facing array before AND after
+    disclosure; per-session authorization is the relay's job — rejected
+    before activation, accepted after."""
     local = _LocalTool("my_local_tool")
     rail = SkillUseRail(
         skills_dir=str(tmp_path),
@@ -1165,22 +1640,26 @@ async def test_filter_hides_undisclosed_and_reveals_disclosed(tmp_path: Path):
     all_tools = ["skill_tool", "read_file", "my_local_tool",
                  "mcp_srv_tool_a", "mcp_srv_tool_b"]
 
-    # Nothing disclosed: instance + MCP governed tools are hidden, the rest
-    # pass. Filtering goes through the public before_model_call hook so the
-    # wiring from the hook to the filter is covered, not just the filter.
+    # Nothing disclosed: governed tools stay out of the array.
     ctx = _tools_ctx(all_tools, session)
     await rail.before_model_call(ctx)
     assert [t.name for t in ctx.inputs.tools] == ["skill_tool", "read_file"]
 
-    # After disclosure only the disclosed subset comes back.
+    # After disclosure the array is UNCHANGED — the static tools list is
+    # constant across the conversation (prompt-cache friendly).
     session.update_state(
         {_DISCLOSED_SKILL_TOOLS_KEY: json.dumps({"alpha": ["mcp_srv_tool_a", "my_local_tool"]})}
     )
     ctx = _tools_ctx(all_tools, session)
     await rail.before_model_call(ctx)
-    assert [t.name for t in ctx.inputs.tools] == [
-        "skill_tool", "read_file", "my_local_tool", "mcp_srv_tool_a",
-    ]
+    assert [t.name for t in ctx.inputs.tools] == ["skill_tool", "read_file"]
+
+    # The relay gates instead: disclosed names dispatch, others are rejected.
+    ok = await _relay(rail, "mcp_srv_tool_a", session, cards={"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")})
+    assert ok.success is True
+    denied = await _relay(rail, "mcp_srv_tool_b", session)
+    assert denied.success is False
+    assert "not authorized" in denied.error
 
 
 @pytest.mark.level1
@@ -1212,7 +1691,7 @@ async def test_fresh_session_does_not_inherit_disclosure_from_other_sessions(tmp
 
 @pytest.mark.level1
 @pytest.mark.asyncio
-async def test_filter_rebinds_and_disclosed_tool_reappears_next_step():
+async def test_filter_rebinds_and_relay_accepts_after_disclosure():
     """Lock two contracts of the visibility filter:
 
     1. **No in-place trimming.** The caller-owned list handed to
@@ -1221,10 +1700,9 @@ async def test_filter_rebinds_and_disclosed_tool_reappears_next_step():
        that reuses its own list object must stay safe too — so the first step
        below passes the list *directly* (not a copy), and an in-place trim
        shows up as the caller's list losing its tools.
-    2. **Same-invoke reappearance.** The react loop re-copies the same
-       loop-level list (re-listed only when the ability registry revision
-       changes), so a tool disclosed between two model steps must reappear on
-       the very next call.
+    2. **Relay authorization survives between model steps.** A tool
+       disclosed between two model steps is accepted by the relay on the
+       very next call, while the array stays constant.
     """
     mcp_config = McpServerConfig(
         server_id="srv", server_name="srv",
@@ -1245,7 +1723,7 @@ async def test_filter_rebinds_and_disclosed_tool_reappears_next_step():
 
     # Model step 1 — the strictest caller hands over its own list object
     # (the very object the filter receives), not a defensive copy. The
-    # undisclosed tool is hidden from the model call...
+    # governed tool is kept out of the model call...
     ctx = AgentCallbackContext(
         agent=None, inputs=ModelCallInputs(tools=loop_tools), session=session
     )
@@ -1262,12 +1740,17 @@ async def test_filter_rebinds_and_disclosed_tool_reappears_next_step():
     )
 
     # Model step 2 — the react agent's actual discipline: a fresh copy taken
-    # from the same loop-level list; the disclosed tool reappears.
+    # from the same loop-level list; the array is STILL constant...
     ctx2 = AgentCallbackContext(
         agent=None, inputs=ModelCallInputs(tools=list(loop_tools)), session=session
     )
     await rail.before_model_call(ctx2)
-    assert [t.name for t in ctx2.inputs.tools] == ["skill_tool", "mcp_srv_tool_a"]
+    assert [t.name for t in ctx2.inputs.tools] == ["skill_tool"]
+    # ...and the relay now dispatches the disclosed tool.
+    result = await _relay(
+        rail, "mcp_srv_tool_a", session, cards={"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")}
+    )
+    assert result.success is True
 
 
 @pytest.mark.level1
@@ -1306,9 +1789,13 @@ async def test_prefix_extending_server_name_is_not_caught_by_filter():
         ["skill_tool", "mcp_srv_extra_tool_x", "mcp_srv_tool_a"], session
     )
     await rail.before_model_call(ctx)
-    assert [t.name for t in ctx.inputs.tools] == [
-        "skill_tool", "mcp_srv_extra_tool_x", "mcp_srv_tool_a",
-    ]
+    # Even after disclosure the owned tool stays out of the array; the relay
+    # is the execution path.
+    assert [t.name for t in ctx.inputs.tools] == ["skill_tool", "mcp_srv_extra_tool_x"]
+    result = await _relay(
+        rail, "mcp_srv_tool_a", session, cards={"mcp_srv_tool_a": ToolCard(id="x", name="mcp_srv_tool_a")}
+    )
+    assert result.success is True
 
 
 @pytest.mark.level1
@@ -1361,6 +1848,9 @@ async def test_cross_invoke_skill_complete_revokes_without_reactivation(tmp_path
     assert _disclosed(session) == {"mcp_srv_tool_a"}
     await rail.after_invoke(SimpleNamespace(session=session))
     assert get_current_skill_name(session) is None
+    # Session-backed disclosure SURVIVES the invoke boundary — the revoke
+    # below must be doing the revoking, not the boundary.
+    assert _disclosed(session) == {"mcp_srv_tool_a"}
 
     # Invoke 2: skill_complete names the skill (no re-activation) — the
     # disclosure is still revoked despite the cleared attribution.
@@ -1395,6 +1885,8 @@ async def test_empty_args_skill_complete_revokes_all_disclosures(tmp_path: Path)
     session = _SessionState("s1")
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
     await rail.after_invoke(SimpleNamespace(session=session))  # attribution cleared
+    # Disclosure survives the boundary; the revoke below is not vacuous.
+    assert _disclosed(session) == {"mcp_srv_tool_a"}
 
     # Single disclosed skill: revoked.
     await rail.after_tool_call(_tool_call_ctx({}, session, tool_name="skill_complete"))
@@ -1404,6 +1896,8 @@ async def test_empty_args_skill_complete_revokes_all_disclosures(tmp_path: Path)
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "beta"}, session))
     await rail.after_invoke(SimpleNamespace(session=session))
+    # Both survive the boundary before the empty-args complete.
+    assert _disclosed(session) == {"mcp_srv_tool_a", "mcp_srv_tool_b"}
     await rail.after_tool_call(_tool_call_ctx({}, session, tool_name="skill_complete"))
     assert _disclosed(session) == set()
 
@@ -1434,6 +1928,8 @@ async def test_skill_complete_reads_skill_name_from_tool_msg_metadata(tmp_path: 
     session = _SessionState("s1")
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
     await rail.after_invoke(SimpleNamespace(session=session))
+    # Disclosure survives the boundary; the revoke below is not vacuous.
+    assert _disclosed(session) == {"mcp_srv_tool_a"}
 
     inputs = ToolCallInputs(
         tool_name="skill_complete",
@@ -1768,7 +2264,8 @@ async def test_agent_level_mcps_coexist_with_rail_governed_server(monkeypatch, t
     assert "mcp_agent_srv_agent_tool" in visible
     assert "mcp_srv_gated_tool" not in visible
 
-    # After disclosure both are visible: coexistence, no interference.
+    # After disclosure: agent tools stay visible, the gated tool stays out
+    # of the array, and the relay dispatches it — coexistence, no interference.
     session.update_state(
         {_DISCLOSED_SKILL_TOOLS_KEY: json.dumps({"alpha": ["mcp_srv_gated_tool"]})}
     )
@@ -1777,7 +2274,9 @@ async def test_agent_level_mcps_coexist_with_rail_governed_server(monkeypatch, t
     await rail.before_model_call(ctx)
     visible = [t.name for t in ctx.inputs.tools]
     assert "mcp_agent_srv_agent_tool" in visible
-    assert "mcp_srv_gated_tool" in visible
+    assert "mcp_srv_gated_tool" not in visible
+    result = await _relay(rail, "mcp_srv_gated_tool", session, cards={"mcp_srv_gated_tool": ToolCard(id="x", name="mcp_srv_gated_tool")})
+    assert result.success is True
 
 
 @pytest.mark.level1
