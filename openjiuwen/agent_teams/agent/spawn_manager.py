@@ -645,6 +645,7 @@ class SpawnManager:
         team = await team_backend.get_team_info()
         team_desc = team.desc if team is not None else None
         team_prompt = team.prompt if team is not None else None
+        team_task_verification = bool(team.enable_task_verification) if team is not None else None
 
         return TeamRuntimeContext(
             role=role,
@@ -655,6 +656,7 @@ class SpawnManager:
             team_spec=ctx.team_spec if ctx else None,
             team_desc=team_desc,
             team_prompt=team_prompt,
+            team_task_verification=team_task_verification,
             messager_config=self._configurator.build_member_messager_config(teammate.member_name),
             db_config=ctx.db_config if ctx else None,
             member_model=member_model,
@@ -695,14 +697,18 @@ class SpawnManager:
             team_logger.error("Failed to publish restart event for {}: {}", member_name, e)
 
     async def shutdown_all_handles(self) -> None:
-        # Route through cleanup_teammate so chunk forwarders are
-        # detached the same way as the single-member teardown path —
-        # otherwise inprocess observers would leak across team shutdowns.
-        for member_name in list(self.spawned_handles.keys()):
-            try:
-                await self.cleanup_teammate(member_name)
-            except Exception as e:
-                team_logger.error("Error shutting down teammate {}: {}", member_name, e)
+        # Route through cleanup_teammate concurrently so chunk forwarders are
+        # detached the same way as the single-member teardown path without
+        # serializing one teammate's teardown behind another.
+        member_names = list(self.spawned_handles.keys())
+        if member_names:
+            results = await asyncio.gather(
+                *(self.cleanup_teammate(name) for name in member_names),
+                return_exceptions=True,
+            )
+            for member_name, result in zip(member_names, results):
+                if isinstance(result, Exception):
+                    team_logger.error("Error shutting down teammate {}: {}", member_name, result)
         self.spawned_handles.clear()
 
     async def cancel_recovery_tasks(self) -> None:

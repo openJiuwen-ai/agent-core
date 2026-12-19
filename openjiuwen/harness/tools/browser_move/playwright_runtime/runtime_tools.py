@@ -130,6 +130,10 @@ _PROBE_CARDS_DESC = (
     "Return up to 12 compact cards from the selected page range. viewport_only=true reads the current "
     "viewport after scrolling; false reads from the start across the page, not the next batch or all results. "
     "read_scope, truncated and limit_reached describe coverage, not business completion. "
+    "With viewport_only=true, outside_viewport estimates from page structure how many cards of the same "
+    "list sit above and below the window and were left out; when no result card is in the window it "
+    "counts the result cards elsewhere on the page. truncated is true when there are any. "
+    "outside_viewport=null with truncated=true means the count failed and coverage is unknown. "
     "Use this first on product pages, marketplace pages, search-result pages, catalog pages, "
     "article-list pages, table/list-row result pages, or any page with repeated visible cards/listings. "
     "The result includes compact PageState with generation-scoped card/control target_id values, "
@@ -199,7 +203,7 @@ _BATCH_INTERACT_PARAMS: Dict[str, Any] = {
                 "autocomplete, select_visible_text, press, select_option, set_checked, "
                 "wait_for_selector, wait_for_text, wait_for_load_state, wait_for_url, "
                 "wait_for_sort_state, wait_for_tab, extract_text, "
-                "extract_value, screenshot. Common waits: wait_for_selector + target_id/ref; "
+                "extract_value. Common waits: wait_for_selector + target_id/ref; "
                 "wait_for_text + text; wait_for_url + url_contains (also checks this action's popups). "
                 "wait_for_sort_state requires the observed clicked target. Only wait for an observed URL or "
                 "known destination, never a guessed sort query parameter. If no expected change is known, "
@@ -231,7 +235,6 @@ _BATCH_INTERACT_PARAMS: Dict[str, Any] = {
                             "wait_for_tab",
                             "extract_text",
                             "extract_value",
-                            "screenshot",
                         ],
                     },
                     "target_id": {
@@ -440,14 +443,6 @@ _BATCH_INTERACT_PARAMS: Dict[str, Any] = {
                     "max_chars": {
                         "type": "integer",
                         "description": "Maximum characters for extract_text.",
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "Screenshot path for op=screenshot.",
-                    },
-                    "full_page": {
-                        "type": "boolean",
-                        "description": "When true, screenshot the full page.",
                     },
                     "description": {
                         "type": "string",

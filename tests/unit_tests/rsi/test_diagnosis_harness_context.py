@@ -51,7 +51,7 @@ def test_context_uses_evaluated_role_and_full_instructions_not_candidate(tmp_pat
         item["name"]: json.loads((workspace / item["path"]).read_text(encoding="utf-8"))
         for item in role["prompt_sections"]
     }
-    assert prompts["procedure"]["en"] == text
+    assert prompts["procedure"]["cn"] == text
     assert "Evaluated identity" in str(prompts)
     assert role["skills"][0]["name"] == "trace_owner"
     assert "Read owner." in (workspace / role["skills"][0]["path"]).read_text(encoding="utf-8")

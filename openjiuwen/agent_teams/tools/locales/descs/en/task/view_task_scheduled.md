@@ -1,6 +1,6 @@
 View team task information.
 
-**Constraint**: Task state changes (creation, start, completion, assignment, unblocking, verification verdicts) are pushed to you immediately — do NOT call repeatedly to poll for progress. This team runs in **scheduled assignment mode**: the scheduling framework assigns tasks and notifies you when to start — **do not use this tool to hunt for work**.
+**Constraint**: Task state changes (creation, start, completion, assignment, unblocking) are pushed to you immediately — do NOT call repeatedly to poll for progress. This team runs in **scheduled assignment mode**: the scheduling framework assigns tasks and notifies you when to start — **do not use this tool to hunt for work**.
 
 ## When to Use
 
@@ -15,8 +15,7 @@ View team task information.
 ### action=note (requires task_id)
 - Read a task's full completion summary (`summary`) and completion detail (`note`) — the summaries in digests and upstream lists are one truncated line
 
-### action=in_review
-- As a reviewer, list the tasks awaiting your verdict
+{{view_task_in_review}}
 
 ## Output
 
@@ -33,4 +32,4 @@ A task's completion summary (`summary`) and full completion detail (`note`), unt
 ## Tips
 
 - list omits content, keeping token cost low. Use get for detail on a specific task.
-- Starts, reviews and handoffs are all performed by the scheduling framework; this tool is for **looking**, not for deciding what to do next.
+- Starts and handoffs are all performed by the scheduling framework; this tool is for **looking**, not for deciding what to do next.

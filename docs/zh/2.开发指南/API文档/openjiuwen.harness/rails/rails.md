@@ -32,7 +32,7 @@ class DeepAgentRail(AgentRail): ...
 | `AskUserRail` | 用户交互护栏，拦截 `ask_user` 工具调用并生成 HITL 中断 |
 | `ConfirmInterruptRail` | 确认中断护栏，在危险操作前请求用户确认 |
 | `BaseInterruptRail` | 中断基类护栏，`AskUserRail` 和 `ConfirmInterruptRail` 的公共基类 |
-| `SysOperationRail` | 文件系统护栏，注册文件系统工具（ReadFile、WriteFile、EditFile、Glob、Grep、ListDir） |
+| `SysOperationRail` | 文件系统护栏，注册文件系统与 Shell 工具（ReadFile、WriteFile、EditFile、Glob、Grep、ListDir、Bash）。`read_only=True` 只移除写入/编辑/代码工具，Bash 仍可改动文件；需要真正只读（如审查类 Agent）时再加 `allow_shell=False` |
 | `ContextEngineeringRail` | 上下文工程护栏，在模型调用前动态调整上下文窗口 |
 | `HeartbeatRail` | 心跳护栏，周期性写入 HEARTBEAT.md 状态文件 |
 | `ProgressiveToolRail` | 渐进式工具护栏，根据需要动态暴露/隐藏工具，控制可见工具数量 |

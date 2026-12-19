@@ -5,19 +5,21 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 
 from openjiuwen.agent_teams.harness.native_harness import NativeHarness
 from openjiuwen.agent_teams.schema.deep_agent_spec import DeepAgentSpec
+from openjiuwen.core.foundation.llm import Model
 from openjiuwen.harness import deep_agent as deep_agent_module
 from openjiuwen.harness.deep_agent import DeepAgent
-from openjiuwen.harness.resources import LoadRecord
+from openjiuwen.harness.resources import LoadRecord, ResourceKind
 from openjiuwen.harness.schema.build_context import BuildContext
+from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.schema.extension_spec import AgentTemplateSpec
-from tests.unit_tests.agent_teams.harness.fixtures import make_spec
+from tests.unit_tests.agent_teams.harness.fixtures import make_card, make_spec
 
 
 def _template_snapshot(agent_id: str = "member1") -> dict[str, Any]:
@@ -46,56 +48,26 @@ def test_deep_agent_spec_round_trips_agent_template_snapshot() -> None:
 
 
 @pytest.mark.asyncio
-async def test_load_agent_template_spec_uses_in_memory_resolver(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_load_agent_template_spec_uses_in_memory_resolver() -> None:
     template = AgentTemplateSpec.model_validate(_template_snapshot())
-    resolved_parts = object()
-    captured: dict[str, object] = {}
+    parent_model = Mock(spec=Model, model_config=None, model_client_config=None)
+    host = DeepAgent(make_card()).configure(DeepAgentConfig(model=parent_model, enable_task_loop=False, rails=[]))
 
-    def _resolve(
-        value: AgentTemplateSpec,
-        context: BuildContext,
-    ) -> object:
-        captured["template"] = value
-        captured["context"] = context
-        return resolved_parts
+    with patch.object(
+        deep_agent_module, "resolve_agent_template_parts", wraps=deep_agent_module.resolve_agent_template_parts,
+    ) as resolve:
+        result = await host.load_agent_template_spec(template)
 
-    class _Host:
-        deep_config = SimpleNamespace(model="parent-model")
-
-        def _new_extension_context(
-            self,
-            context: BuildContext | None,
-        ) -> BuildContext:
-            return BuildContext() if context is None else context.derive()
-
-        async def _apply_extension_parts(
-            self,
-            parts: object,
-            *,
-            source_uri: str | None,
-        ) -> LoadRecord:
-            captured["parts"] = parts
-            captured["source_uri"] = source_uri
-            return LoadRecord(source_uri=source_uri)
-
-    monkeypatch.setattr(
-        deep_agent_module,
-        "resolve_agent_template_parts",
-        _resolve,
-    )
-
-    result = await DeepAgent.load_agent_template_spec(_Host(), template)  # type: ignore[arg-type]
-
+    resolve.assert_called_once()
+    value, context = resolve.call_args.args
+    assert value is template
+    assert isinstance(context, BuildContext)
+    assert context.extras["_parent_model"] is parent_model
     assert isinstance(result, LoadRecord)
     assert result.source_uri is None
-    assert captured["parts"] is resolved_parts
-    assert captured["source_uri"] is None
-    assert captured["template"] is template
-    context = captured["context"]
-    assert isinstance(context, BuildContext)
-    assert context.extras["_parent_model"] == "parent-model"
+    assert [(ref.kind, ref.identity) for ref in result.refs] == [(ResourceKind.PROMPT_SECTION, "identity")]
+    assert host.system_prompt_builder.get_section("identity").content["en"] == "expert identity"
+    await host.unload_extension(result)
 
 
 @pytest.mark.asyncio

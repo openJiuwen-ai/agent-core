@@ -1,5 +1,5 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 from __future__ import annotations
 
 """Task Scheduler Module
@@ -19,8 +19,10 @@ Workflow:
 
 import asyncio
 from abc import abstractmethod, ABC
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
-from typing import AsyncIterator, Callable, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import AsyncIterator, Callable, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
 from openjiuwen.core.context_engine import ContextEngine
 from openjiuwen.core.controller.config import ControllerConfig
@@ -273,6 +275,16 @@ class TaskScheduler:
         # Event-driven wakeup for new SUBMITTED tasks
         self._submit_event = asyncio.Event()
 
+        # Sessions whose completion signal is temporarily suppressed while a
+        # caller cancels a task only to immediately resubmit it (e.g. the
+        # modify-task flow). The cancelled executor's wrapper still runs its
+        # finally block during cancel_task, but the store shows no active task
+        # at that moment, so the signal check would wrongly emit
+        # ``all_tasks_processed`` with ``last_chunk=True`` ahead of the
+        # resubmitted task and truncate the turn for last_chunk-aware clients.
+        self._completion_signal_suppressed: Set[str] = set()
+        self._delivered_task_events: Set[str] = set()
+
     @property
     def config(self) -> ControllerConfig:
         """Get configuration"""
@@ -321,8 +333,13 @@ class TaskScheduler:
             session: Session object
             error_message: Error message to publish
         """
-        # Update task status to FAILED
-        await self._task_manager.update_task_status(task_id, TaskStatus.FAILED, error_message=error_message)
+        tasks = await self._task_manager.get_task(TaskFilter(task_id=task_id))
+        terminal_status = tasks[0].status if tasks else None
+        if task_id in self._delivered_task_events or terminal_status is TaskStatus.CANCELED:
+            return
+        preserve_status = terminal_status in (TaskStatus.COMPLETED, TaskStatus.INPUT_REQUIRED)
+        if not preserve_status:
+            await self._task_manager.update_task_status(task_id, TaskStatus.FAILED, error_message=error_message)
 
         # Publish failure event
         failed_chunk = ControllerOutputChunk(
@@ -333,7 +350,13 @@ class TaskScheduler:
                 data=[TextDataFrame(type="text", text=error_message)]
             )
         )
-        await self._publish_task_event(task_id, session, failed_chunk)
+        try:
+            await self._publish_task_event(task_id, session, failed_chunk)
+        except Exception:
+            if not preserve_status:
+                raise
+            logger.exception("Failed to deliver fallback event for terminal task %s", task_id)
+        await self._prune_session_finished(session)
 
     async def _execute_task_wrapper(self, task_id: str, session: Session):
         """Task execution wrapper
@@ -345,10 +368,11 @@ class TaskScheduler:
             session: Session object
         """
         try:
-            await asyncio.wait_for(
-                self.execute_task(task_id, session),
-                timeout=self._config.task_timeout
-            )
+            if self._config.task_timeout is not None:
+                async with asyncio.timeout(self._config.task_timeout):
+                    await self.execute_task(task_id, session)
+            else:
+                await self.execute_task(task_id, session)
 
         except asyncio.TimeoutError:
             # Task exceeded configured task_timeout
@@ -367,6 +391,7 @@ class TaskScheduler:
             await self._handle_task_execution_failure(task_id, session, str(e))
 
         finally:
+            self._delivered_task_events.discard(task_id)
             # Cleanup: remove from running tasks (if not already removed by pause/cancel)
             async with self._lock:
                 if task_id in self._running_tasks:
@@ -394,8 +419,11 @@ class TaskScheduler:
             task_id: Task ID
             session: Session object
         """
-        # 1. Get task object
-        tasks = await self._task_manager.get_task(task_filter=TaskFilter(task_id=task_id))
+        # 1. Get task object (read-only; claim_task mutates via TaskManager APIs)
+        tasks = await self._task_manager.get_task(
+            task_filter=TaskFilter(task_id=task_id),
+            deep_copy=False,
+        )
         if not tasks:
             logger.error(f"Task {task_id} not found")
             raise build_error(
@@ -431,56 +459,73 @@ class TaskScheduler:
                 _, exec_task = self._running_tasks[task_id]
                 self._running_tasks[task_id] = (executor, exec_task)
 
-        # 3. Execute task in streaming mode
-        async for chunk in executor.execute_ability(task_id, session):
-            # 4.1 Write to session stream (so ControllerAgent can read)
-            await session.write_stream(chunk)
+        # Close generator executors in the scheduler task that consumed them.
+        async with AsyncExitStack() as stack:
+            ability = executor.execute_ability(task_id, session)
+            generator = ability if isinstance(ability, AsyncGenerator) else None
+            if generator is not None:
+                await stack.enter_async_context(aclosing(generator))
+            async for chunk in ability:
+                payload_type = chunk.payload.type if chunk.payload else None
+                if generator is not None and payload_type in (
+                    EventType.TASK_COMPLETION,
+                    EventType.TASK_INTERACTION,
+                    EventType.TASK_FAILED,
+                ):
+                    # Keep the task active until teardown so concurrent pruning cannot race the terminal event.
+                    try:
+                        await generator.aclose()
+                    except Exception:
+                        logger.warning("Executor generator teardown failed for task %s", task_id, exc_info=True)
 
-            # 4.2 Check output type and decide whether to stop the task
-            if chunk.payload and chunk.payload.type:
-                payload_type = chunk.payload.type
+                # 4.1 Write to session stream (so ControllerAgent can read)
+                await session.write_stream(chunk)
 
-                # Task completed
-                if payload_type == EventType.TASK_COMPLETION:
-                    logger.info(f"Task {task_id} completed")
-                    await self._task_manager.update_task_status(task_id, TaskStatus.COMPLETED)
-                    # Clean up running-task bookkeeping BEFORE publishing the
-                    # event so that _resolve_future consumers (NativeHarness)
-                    # never see a stale _running_tasks entry.  This eliminates
-                    # the race where the harness transitions to IDLE while the
-                    # scheduler's finally block hasn't run yet.
-                    async with self._lock:
-                        if task_id in self._running_tasks:
-                            del self._running_tasks[task_id]
-                    self._submit_event.set()
-                    await self._publish_task_event(task_id, session, chunk)
-                    break
+                # 4.2 Check output type and decide whether to stop the task
+                if payload_type:
+                    # Task completed
+                    if payload_type == EventType.TASK_COMPLETION:
+                        logger.info(f"Task {task_id} completed")
+                        await self._task_manager.update_task_status(task_id, TaskStatus.COMPLETED)
+                        # Clean up running-task bookkeeping BEFORE publishing the
+                        # event so that _resolve_future consumers (NativeHarness)
+                        # never see a stale _running_tasks entry.  This eliminates
+                        # the race where the harness transitions to IDLE while the
+                        # scheduler's finally block hasn't run yet.
+                        async with self._lock:
+                            if task_id in self._running_tasks:
+                                del self._running_tasks[task_id]
+                        self._submit_event.set()
+                        await self._publish_task_event(task_id, session, chunk)
+                        await self._prune_session_finished(session)
+                        break
 
-                # Task requires interaction
-                elif payload_type == EventType.TASK_INTERACTION:
-                    logger.info(f"Task {task_id} requires interaction")
-                    await self._task_manager.update_task_status(task_id, TaskStatus.INPUT_REQUIRED)
-                    async with self._lock:
-                        if task_id in self._running_tasks:
-                            del self._running_tasks[task_id]
-                    self._submit_event.set()
-                    await self._publish_task_event(task_id, session, chunk)
-                    break
+                    # Task requires interaction
+                    elif payload_type == EventType.TASK_INTERACTION:
+                        logger.info(f"Task {task_id} requires interaction")
+                        await self._task_manager.update_task_status(task_id, TaskStatus.INPUT_REQUIRED)
+                        async with self._lock:
+                            if task_id in self._running_tasks:
+                                del self._running_tasks[task_id]
+                        self._submit_event.set()
+                        await self._publish_task_event(task_id, session, chunk)
+                        break
 
-                # Task failed
-                elif payload_type == EventType.TASK_FAILED:
-                    logger.error(f"Task {task_id} failed")
-                    await self._task_manager.update_task_status(task_id, TaskStatus.FAILED)
-                    async with self._lock:
-                        if task_id in self._running_tasks:
-                            del self._running_tasks[task_id]
-                    self._submit_event.set()
-                    await self._publish_task_event(task_id, session, chunk)
-                    break
+                    # Task failed
+                    elif payload_type == EventType.TASK_FAILED:
+                        logger.error(f"Task {task_id} failed")
+                        await self._task_manager.update_task_status(task_id, TaskStatus.FAILED)
+                        async with self._lock:
+                            if task_id in self._running_tasks:
+                                del self._running_tasks[task_id]
+                        self._submit_event.set()
+                        await self._publish_task_event(task_id, session, chunk)
+                        await self._prune_session_finished(session)
+                        break
 
-                # Processing (continue execution)
-                elif payload_type == "processing":
-                    continue
+                    # Processing (continue execution)
+                    elif payload_type == "processing":
+                        continue
 
     async def _are_all_tasks_completed(self, session_id: str) -> bool:
         """Check if all tasks for a session are in terminal status
@@ -500,17 +545,13 @@ class TaskScheduler:
             bool: True if all tasks are completed, False otherwise
         """
         try:
-            session_tasks = await self._task_manager.get_task(task_filter=TaskFilter(session_id=session_id))
-            if not session_tasks:
-                logger.warning(f"No tasks found for session {session_id}")
-                return True
-
-            # Check if any task is still actively working or submitted
-            active_states = {TaskStatus.SUBMITTED, TaskStatus.WORKING}
-            has_active_tasks = any(task.status in active_states for task in session_tasks)
-
-            # If no active tasks, consider all tasks as "done" (even if some are WAITING)
-            if not has_active_tasks:
+            active_views = await self._task_manager.list_task_views(
+                task_filter=TaskFilter(
+                    session_id=session_id,
+                    statuses=[TaskStatus.SUBMITTED, TaskStatus.WORKING],
+                )
+            )
+            if not active_views:
                 logger.info(f"No active tasks for session {session_id}")
                 return True
 
@@ -539,6 +580,12 @@ class TaskScheduler:
             session_id: Session ID
         """
         if self._config.suppress_completion_signal:
+            return
+
+        if session_id in self._completion_signal_suppressed:
+            # A cancel-then-resubmit caller (modify flow) owns this window;
+            # the resubmitted task re-arms the signal when it finishes.
+            logger.info(f"Completion signal suppressed for session {session_id} during task restart")
             return
 
         try:
@@ -571,6 +618,20 @@ class TaskScheduler:
 
         except Exception as e:
             logger.error(f"Unexpected error in _ensure_session_completion_signal: {e}", exc_info=True)
+
+    async def _prune_session_finished(self, session: Session) -> None:
+        """Prune terminal tasks for a session after events are published."""
+        try:
+            await self._task_manager.prune_finished(
+                session_id=session.get_session_id()
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to prune finished tasks for session %s: %s",
+                session.get_session_id(),
+                e,
+                exc_info=True,
+            )
 
     async def _publish_task_event(
             self,
@@ -620,7 +681,9 @@ class TaskScheduler:
                 task.error_message = error_msg
             event = TaskFailedEvent(
                 error_message=error_msg,
-                task=task,
+                # A failed terminal event may originate in Task validation.
+                # Correlate the error without revalidating that same snapshot.
+                task=None if task.status in (TaskStatus.COMPLETED, TaskStatus.INPUT_REQUIRED) else task,
                 metadata=payload_metadata,
             )
         else:
@@ -634,9 +697,12 @@ class TaskScheduler:
                 event.metadata = {}
             event.metadata.update(task.metadata)
 
+        event.metadata.setdefault("task_id", task_id)
+        event.metadata.setdefault("task_type", task.task_type)
         await self._event_queue.publish_event(
             self._card.id, session, event
         )
+        self._delivered_task_events.add(task_id)
         logger.info(f"Published {payload_type} for task {task_id}")
 
     async def pause_task(self, task_id: str) -> bool:
@@ -657,11 +723,13 @@ class TaskScheduler:
         Returns:
             bool: Whether it was successfully paused
         """
-        tasks = await self._task_manager.get_task(task_filter=TaskFilter(task_id=task_id))
-        if not tasks:
+        views = await self._task_manager.list_task_views(
+            task_filter=TaskFilter(task_id=task_id)
+        )
+        if not views:
             logger.error(f"Task {task_id} not found in TaskManager")
             return False
-        task = tasks[0]
+        task = views[0]
 
         session = self._sessions.get(task.session_id)
         if not session:
@@ -716,7 +784,7 @@ class TaskScheduler:
         logger.info(f"Task {task_id} paused successfully")
         return True
 
-    async def cancel_task(self, task_id: str) -> bool:
+    async def cancel_task(self, task_id: str, *, skip_completion_signal: bool = False) -> bool:
         """Cancel task
 
         Can be called directly by EventHandler in callbacks.
@@ -729,15 +797,23 @@ class TaskScheduler:
 
         Args:
             task_id: Task ID
+            skip_completion_signal: Suppress the session completion signal that
+                the cancelled executor's wrapper emits while it unwinds. Callers
+                that cancel only to immediately resubmit the task (modify flow)
+                must set this, otherwise the store shows no active task during
+                the cancellation await and the signal goes out with
+                ``last_chunk=True`` before the resubmitted task even starts.
 
         Returns:
             bool: Whether it was successfully canceled
         """
-        tasks = await self._task_manager.get_task(task_filter=TaskFilter(task_id=task_id))
-        if not tasks:
+        views = await self._task_manager.list_task_views(
+            task_filter=TaskFilter(task_id=task_id)
+        )
+        if not views:
             logger.error(f"Task {task_id} not found in TaskManager")
             return False
-        task = tasks[0]
+        task = views[0]
 
         session = self._sessions.get(task.session_id)
         if not session:
@@ -747,6 +823,7 @@ class TaskScheduler:
         # Handle SUBMITTED tasks (not yet running)
         if task.status == TaskStatus.SUBMITTED:
             await self._task_manager.update_task_status(task_id, TaskStatus.CANCELED)
+            await self._prune_session_finished(session)
             logger.info(f"Task {task_id} cancelled (was SUBMITTED, not yet started)")
             return True
 
@@ -790,8 +867,14 @@ class TaskScheduler:
 
         # Update task status
         await self._task_manager.update_task_status(task_id, TaskStatus.CANCELED)
+        await self._prune_session_finished(session)
 
         if exec_task:
+            if skip_completion_signal:
+                # The wrapper's finally block runs inside the await below, so
+                # the suppression window must cover it. asyncio is single
+                # threaded: add/remove around the await is race free.
+                self._completion_signal_suppressed.add(session.get_session_id())
             try:
                 await exec_task
             except asyncio.CancelledError:
@@ -799,6 +882,8 @@ class TaskScheduler:
             except Exception as e:
                 logger.error(f"Error cancelling task {task_id}: {e}", exc_info=True)
                 return False
+            finally:
+                self._completion_signal_suppressed.discard(session.get_session_id())
 
         logger.info(f"Task {task_id} cancelled successfully")
         return True
@@ -818,8 +903,10 @@ class TaskScheduler:
         logger.info("TaskScheduler schedule loop started")
         while self._running:
             try:
-                # 1. Get tasks to execute
-                submitted_tasks = await self._task_manager.get_task(task_filter=TaskFilter(status=TaskStatus.SUBMITTED))
+                # 1. Get tasks to execute (lightweight views; avoid deepcopy churn)
+                submitted_tasks = await self._task_manager.list_task_views(
+                    task_filter=TaskFilter(status=TaskStatus.SUBMITTED)
+                )
 
                 # 2. Concurrently start all new tasks (non-blocking)
                 for task in submitted_tasks:
@@ -955,3 +1042,15 @@ class TaskScheduler:
                 pass
 
         logger.info(f"TaskScheduler stopped")
+
+    async def stop_and_wait_for_tasks(self) -> None:
+        """Stop scheduling and wait for executions even if the scheduler loop failed."""
+        try:
+            await self.stop()
+        except Exception:
+            if self._running:
+                raise
+            logger.warning("TaskScheduler stop failed; draining the remaining executions", exc_info=True)
+        if self._scheduler_task is not None:
+            await asyncio.wait((self._scheduler_task,))
+        await self._wait_all_tasks_complete()

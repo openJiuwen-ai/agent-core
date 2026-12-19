@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -31,6 +32,52 @@ def _make_tool_mock() -> Mock:
     mock_tool = Mock()
     mock_tool.card = Mock()
     return mock_tool
+
+
+@pytest.mark.level0
+@pytest.mark.asyncio
+async def test_subagent_list_tracks_dispatch_routes_after_reload() -> None:
+    def spec(name: str) -> SubAgentConfig:
+        return SubAgentConfig(agent_card=AgentCard(name=name, description=name), system_prompt=name)
+
+    parent = SimpleNamespace(
+        card=AgentCard(id="list-parent", name="parent"),
+        deep_config=SimpleNamespace(subagents=[spec("writer"), spec("reader")]),
+        ability_manager=Mock(),
+        system_prompt_builder=SimpleNamespace(language="en"),
+    )
+    rail = SubagentRail(enable_subagent_runtime=True, synchronous_subagent_types={"reader"})
+    rail.init(parent)
+    listing = next(tool for tool in rail.tools if tool.card.name == "subagent_list")
+    live = [{"subagent_id": "old", "subagent_type": "writer", "status": "idle"}]
+    instances = {
+        "capacity": {"used": 1, "max": 10}, "live_subagents": live, "subagents": live,
+        "closed_subagents": [], "summary": {"live_count": 1, "closed_count": 0},
+    }
+
+    with patch(
+        "openjiuwen.harness.tools.subagent.subagent_tools.get_subagent_control",
+        return_value=SimpleNamespace(describe_list=lambda: instances),
+    ):
+        original = await listing.invoke({})
+        parent.deep_config.subagents = [spec("reviewer"), spec("reader")]
+        rail.refresh_available_agents(parent)
+        updated = await listing.invoke({})
+        rail.tools = [tool for tool in rail.tools if tool.card.name != "task_tool"]
+        rail.refresh_available_agents(parent)
+        detached = await listing.invoke({})
+        parent.deep_config.subagents = []
+        rail.refresh_available_agents(parent)
+        empty = await listing.invoke({})
+
+    assert original.data["available_types"] == {"subagent_spawn": ["writer"], "task_tool": ["reader"]}
+    assert updated.data["available_types"] == {"subagent_spawn": ["reviewer"], "task_tool": ["reader"]}
+    assert empty.data["available_types"] == {"subagent_spawn": [], "task_tool": []}
+    assert detached.data["available_types"] == {"subagent_spawn": ["reviewer"], "task_tool": []}
+    assert empty.data["live_subagents"] == live
+    text = listing.render_for_llm(updated)
+    assert "subagent_spawn: reviewer" in text and "task_tool: reader" in text
+    assert "subagent_type: writer" in text and "Capacity: 1/10" in text
 
 
 class TestSubagentRail:
@@ -360,9 +407,10 @@ class TestSubagentRail:
     @staticmethod
     @pytest.mark.asyncio
     @patch("openjiuwen.harness.rails.subagent.subagent_rail.create_task_tool")
-    async def test_before_model_call_sync_is_noop(mock_create):
-        """before_model_call is a no-op in sync mode (enable_async_subagent=False)."""
+    async def test_before_model_call_sync_adds_delegation(mock_create):
+        """The existing rail assembles synchronous delegation guidance."""
         mock_tool = _make_tool_mock()
+        mock_tool.card.name = "task_tool"
         mock_create.return_value = [mock_tool]
 
         system_prompt_builder = Mock()
@@ -385,8 +433,10 @@ class TestSubagentRail:
     @pytest.mark.asyncio
     @patch("openjiuwen.harness.rails.subagent.subagent_rail.create_task_tool")
     async def test_before_model_call_appends_task_prompt_extension(mock_create):
-        """Product guidance is appended to the existing task_tool section."""
-        mock_create.return_value = [_make_tool_mock()]
+        """Append the host extension inside the shared delegation section."""
+        tool = _make_tool_mock()
+        tool.card.name = "task_tool"
+        mock_create.return_value = [tool]
         system_prompt_builder = Mock(language="en")
         mock_agent = Mock(
             deep_config=Mock(subagents=[_minimal_subagent_spec()]),
@@ -402,7 +452,7 @@ class TestSubagentRail:
 
         extension.assert_called_once_with(ctx, "en")
         section = system_prompt_builder.add_section.call_args.args[0]
-        assert section.name == "task_tool"
+        assert section.name == "subagent_delegation"
         assert "# Subagent Usage Rules" in section.content["en"]
         assert "## task_tool" not in section.content["en"]
         assert "## Browser Agent" in section.content["en"]
@@ -576,7 +626,7 @@ class TestSubagentRailAsyncMode:
             ctx = Mock()
             await rail.before_model_call(ctx)
 
-            system_prompt_builder.remove_section.assert_called_once()
+            system_prompt_builder.remove_section.assert_any_call(SectionName.SESSION_TOOLS)
 
 
 class TestSubagentRailRuntimeMode:
@@ -669,14 +719,15 @@ class TestSubagentRailRuntimeMode:
 
         mock_agent.system_prompt_builder.add_section.assert_called_once()
         section = mock_agent.system_prompt_builder.add_section.call_args[0][0]
-        assert section.name == SectionName.SUBAGENT_TOOLS
+        assert section.name == "subagent_delegation"
         prompt = section.content["cn"]
-        assert prompt.index("# 子智能体使用规则") < prompt.index("## 常驻子代理工具")
+        assert prompt.count("# 子智能体使用规则") == 1
+        assert "明确要求委派" in prompt
 
     @staticmethod
     @pytest.mark.asyncio
     @patch("openjiuwen.harness.rails.subagent.subagent_rail.build_subagent_tools")
-    async def test_runtime_before_model_call_appends_task_prompt_extension(
+    async def test_runtime_without_sync_tool_omits_sync_extension(
         mock_build_subagent_tools,
     ) -> None:
         mock_tool = _make_tool_mock()
@@ -698,17 +749,15 @@ class TestSubagentRailRuntimeMode:
 
         await rail.before_model_call(ctx)
 
-        extension.assert_called_once_with(ctx, "en")
+        extension.assert_not_called()
         section = system_prompt_builder.add_section.call_args.args[0]
-        assert section.name == SectionName.SUBAGENT_TOOLS
-        assert "subagent_spawn" in section.content["en"]
+        assert section.name == "subagent_delegation"
         assert "# Subagent Usage Rules" in section.content["en"]
-        assert "## Browser Agent" in section.content["en"]
-        assert "Delegate browser work." in section.content["en"]
+        assert "## Browser Agent" not in section.content["en"]
 
     @staticmethod
     @pytest.mark.asyncio
-    async def test_runtime_sync_override_injects_separate_prompt_sections() -> None:
+    async def test_runtime_sync_override_injects_one_prompt_section() -> None:
         runtime_tool = _make_tool_mock()
         runtime_tool.card.name = "subagent_spawn"
         task_tool = _make_tool_mock()
@@ -746,19 +795,11 @@ class TestSubagentRailRuntimeMode:
         ctx = Mock()
         await rail.before_model_call(ctx)
 
-        sections = {
-            call.args[0].name: call.args[0]
-            for call in system_prompt_builder.add_section.call_args_list
-        }
-        ordered_names = [
-            call.args[0].name
-            for call in system_prompt_builder.add_section.call_args_list
-        ]
-        assert ordered_names == [SectionName.TASK_TOOL, SectionName.SUBAGENT_TOOLS]
-        assert SectionName.SUBAGENT_TOOLS in sections
-        assert SectionName.TASK_TOOL in sections
-        assert "## Browser Route" not in sections[SectionName.SUBAGENT_TOOLS].content["en"]
-        assert "## Browser Route" in sections[SectionName.TASK_TOOL].content["en"]
+        system_prompt_builder.add_section.assert_called_once()
+        section = system_prompt_builder.add_section.call_args.args[0]
+        assert section.name == "subagent_delegation"
+        assert section.content["en"].count("## Browser Route") == 1
+        assert "persistent subagents" in section.content["en"]
         extension.assert_called_once_with(ctx, "en")
 
     @staticmethod

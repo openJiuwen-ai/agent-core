@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import mimetypes
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 from urllib.parse import urlparse
@@ -234,6 +235,8 @@ class VisualQuestionAnsweringTool(Tool):
         language: str = "cn",
         vision_model_config: Optional[VisionModelConfig] = None,
         agent_id: Optional[str] = None,
+        *,
+        model_caller: Callable[[str, str, VisionModelConfig | None], Awaitable[tuple[str, str]]] | None = None,
     ):
         super().__init__(
             build_tool_card(
@@ -244,6 +247,7 @@ class VisualQuestionAnsweringTool(Tool):
             )
         )
         self.vision_model_config = vision_model_config
+        self._model_caller = model_caller
 
     async def invoke(self, inputs: Dict[str, Any], **kwargs) -> ToolOutput:
         _ = kwargs
@@ -255,8 +259,9 @@ class VisualQuestionAnsweringTool(Tool):
         try:
             ocr_text = ""
             model = ""
+            call_model = self._model_caller or _call_vision_model
             if include_ocr:
-                ocr_text, model = await _call_vision_model(
+                ocr_text, model = await call_model(
                     image_path_or_url,
                     ocr_prompt,
                     self.vision_model_config,
@@ -267,7 +272,7 @@ class VisualQuestionAnsweringTool(Tool):
                 if include_ocr
                 else question
             )
-            answer, answer_model = await _call_vision_model(
+            answer, answer_model = await call_model(
                 image_path_or_url,
                 prompt,
                 self.vision_model_config,

@@ -13,6 +13,7 @@ import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.events.builtins.event_types.tool_call import TOOL_CALL, ToolCallEventOutput
+from openjiuwen.core.events.builtins.event_types.tool_check import TOOL_CHECK
 from openjiuwen.core.events.bus import ExtensionEventBus
 from openjiuwen.core.events.event_next import EventNext
 from openjiuwen.core.events.ops import EventHandlerOps
@@ -145,8 +146,8 @@ async def test_empty_extension_chain_matches_direct_path(parallel: bool) -> None
         Runner.set_extension_bus(None)
         await Runner.stop()
 
-    assert trigger.await_count == 1
-    assert trigger.await_args.args[0].event_type == TOOL_CALL
+    event_types = [call.args[0].event_type for call in trigger.await_args_list]
+    assert event_types == [TOOL_CALL, *([TOOL_CHECK] * len(_tool_calls()))]
     assert execute.await_count == 1
     assert execute.await_args.kwargs["parallel_tool_calls"] is parallel
     assert via_bus == direct

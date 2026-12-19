@@ -94,10 +94,13 @@ async def test_precompute_does_not_install_and_matching_candidate_is_reused():
     candidate = await engine.compact_context(trigger="precompute")
     assert candidate.tokens_after is None
     assert message_fingerprint(context.get_messages()) == before
+    assert context.summary_compaction_id is None
     await engine.compact_context(trigger="plugin")
     assert seen == ["precompute", "plugin"]
     assert len(calls) == 1
     assert message_fingerprint(context.get_messages()) != before
+    assert context.save_state()["summary_compaction_id"] == context.summary_compaction_id
+    assert context.summary_compaction_id is not None
 
 
 @pytest.mark.asyncio
@@ -111,6 +114,7 @@ async def test_native_auto_add_does_not_enter_staged_compaction_hook():
     hook.assert_not_awaited()
     assert len(calls) == 1
     assert "Tests pending" in " ".join(message.content for message in context.get_messages())
+    assert context.summary_compaction_id is not None
 
 
 @pytest.mark.asyncio
@@ -128,6 +132,7 @@ async def test_native_auto_get_calls_original_processor_without_staged_hook():
     context._processors[0].on_get_context_window.assert_awaited_once()
     assert window.context_messages[0].content == "original processor result"
     assert not calls
+    assert context.summary_compaction_id is None
 
 
 @pytest.mark.asyncio
@@ -268,6 +273,34 @@ async def test_cancellation_during_commit_waits_for_real_commit_and_keeps_receip
     assert context._last_compaction["status"] == "completed"
     assert not context._compaction_uncertain
     context.get_session_ref().commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_receipt_keeps_session_usable_when_messages_are_committed():
+    engine, context, calls = await _engine()
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_record = context.record_compaction
+
+    async def receipt(record, state_input, *args, **kwargs):
+        completed = getattr(state_input, "status", None) == "completed" or (
+            isinstance(record, dict) and record.get("status") == "completed"
+        )
+        if completed:
+            entered.set()
+            await release.wait()
+            raise OSError("receipt failed")
+        return await original_record(record, state_input, *args, **kwargs)
+
+    context.record_compaction = receipt
+    task = asyncio.create_task(engine.compact_context())
+    await entered.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not context._compaction_uncertain
+    await context.add_messages(UserMessage(content="session stays usable"))
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from openjiuwen.core.common.security.path_checker import is_sensitive_path
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 from openjiuwen.harness.personal_context.path_safety import validate_service_id
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
+from openjiuwen.harness.schema.config import VisionModelConfig, is_vision_model_config_complete
 
 Provider = Literal[
     "local_files",
@@ -26,6 +27,7 @@ Provider = Literal[
     "browser_bookmarks",
     "zhihu_reader",
     "toutiao_reader",
+    "bilibili",
     "rss_feed",
 ]
 
@@ -299,6 +301,16 @@ def _normalize_service_source(provider: str, source: object) -> dict[str, Any]:
             raise ValueError("profile_url must be a Toutiao profile homepage URL")
         return {"profile_url": profile_url}
 
+    if provider == "bilibili":
+        if set(raw) != {"profile_url"}:
+            raise ValueError("bilibili source must contain only profile_url")
+        text = _non_empty_text(raw["profile_url"], name="profile_url")
+        parsed = urlsplit(text)
+        if (parsed.scheme != "https" or parsed.netloc.casefold() != "space.bilibili.com"
+                or not re.fullmatch(r"/[1-9][0-9]{0,19}(?:/(?:upload/video|upload/article|dynamic))?/?", parsed.path)):
+            raise ValueError("profile_url must be a Bilibili UP homepage URL")
+        return {"profile_url": f"https://space.bilibili.com/{parsed.path.split('/')[1]}"}
+
     if provider == "rss_feed":
         if set(raw) != {"feed_url"}:
             raise ValueError("rss_feed source must contain only feed_url")
@@ -309,7 +321,9 @@ def _normalize_service_source(provider: str, source: object) -> dict[str, Any]:
 
 def _normalize_credentials(provider: str, credentials: object) -> dict[str, str]:
     raw = _mapping(credentials, name="credentials")
-    if provider in {"local_files", "feishu", "browser_bookmarks", "zhihu_reader", "toutiao_reader", "rss_feed"}:
+    if provider in {
+        "local_files", "feishu", "browser_bookmarks", "zhihu_reader", "toutiao_reader", "rss_feed", "bilibili",
+    }:
         if raw:
             raise ValueError(f"{provider} does not accept credentials")
         return {}
@@ -379,6 +393,11 @@ class PersonalContextConfig(BaseModel):
     )
     model_client: ModelClientConfig | None = Field(default=None, repr=False)
     model_request: ModelRequestConfig | None = None
+    vision_mode: Literal["auto", "off"] = "auto"
+    native_image_support: bool | None = Field(default=False, strict=True)
+    vision_model_config: VisionModelConfig | None = Field(default=None, repr=False)
+    vision_model_client: ModelClientConfig | None = Field(default=None, repr=False)
+    vision_model_request: ModelRequestConfig | None = Field(default=None, repr=False)
     fetch_services: tuple[PersonalContextFetchServiceConfig, ...]
 
     @classmethod
@@ -427,11 +446,31 @@ class PersonalContextConfig(BaseModel):
         if len(service_ids) != len(set(service_ids)):
             raise ValueError("fetch_services service_id values must be unique")
         provider_counts: dict[str, int] = {}
+        bilibili_profiles: set[str] = set()
         for service in self.fetch_services:
+            if service.provider == "bilibili":
+                profile = service.source["profile_url"]
+                if profile in bilibili_profiles:
+                    raise ValueError("a Bilibili UP profile may define only one fetch service")
+                bilibili_profiles.add(profile)
             provider_counts[service.provider] = provider_counts.get(service.provider, 0) + 1
             if provider_counts[service.provider] > 20:
                 raise ValueError(f"{service.provider} may define at most 20 fetch services")
         has_client = self.model_client is not None
+        if self.vision_model_request is not None and self.vision_model_client is None:
+            raise ValueError("vision_model_request requires vision_model_client")
+        if self.vision_model_client is not None and self.vision_model_request is None:
+            client = self.vision_model_client
+            selected = self.vision_model_config
+            if selected is None or not selected.model.strip() or not selected.base_url.strip():
+                raise ValueError("vision_model_client requires a matching vision model configuration")
+            if selected.api_key != client.api_key or selected.base_url != client.api_base:
+                raise ValueError("vision_model_client requires a matching vision model configuration")
+        elif (
+            self.vision_model_client is None and self.vision_model_config is not None
+            and not is_vision_model_config_complete(self.vision_model_config)
+        ):
+            raise ValueError("vision_model_config must be complete")
         has_request = self.model_request is not None
         if has_client != has_request:
             raise ValueError("model_client and model_request must be provided together")

@@ -37,6 +37,7 @@ class OtelSpanState:
     inputs: Any | None = None
     # Track which workflow this span belongs to for cross-workflow isolation.
     workflow_id: str | None = None
+    session_id: str | None = None
     # Marks tool spans emitted by OtelRail's tool hooks, as opposed to the
     # legacy session-tracer decorator's tool event. Used by
     # OtelAgentSpanManager.has_open_tool_span; deliberately an internal

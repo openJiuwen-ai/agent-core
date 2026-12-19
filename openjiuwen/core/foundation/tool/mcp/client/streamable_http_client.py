@@ -9,7 +9,7 @@ import httpx
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import McpServerConfig, McpToolCard
 from openjiuwen.core.foundation.tool.auth.auth import ToolAuthConfig, ToolAuthResult
-from openjiuwen.core.foundation.tool.mcp.base import NO_TIMEOUT, extract_mcp_tool_result_content
+from openjiuwen.core.foundation.tool.mcp.base import NO_TIMEOUT, extract_mcp_tool_result_content, mcp_tool_annotations
 from openjiuwen.core.foundation.tool.mcp.client.mcp_client import McpClient
 from openjiuwen.core.foundation.tool.mcp.client.reconnect import (
     mark_reconnect_applied,
@@ -304,13 +304,16 @@ class StreamableHttpClient(McpClient):
                         self._server_path,
                         timeout=actual_timeout,
                         auth=self._auth_provider,
+                        **self._http_client_factory_options(),
                     )
                 else:
                     http_client = await self._exit_stack.enter_async_context(
                         httpx.AsyncClient(
                             timeout=httpx.Timeout(actual_timeout, read=300.0),
                             auth=self._auth_provider,
-                            follow_redirects=True,
+                            verify=self._server_tls_verify,
+                            # An exception for this endpoint must not follow an arbitrary redirect.
+                            follow_redirects=self._server_tls_verify,
                         )
                     )
                     self._client = streamable_http_module.streamable_http_client(
@@ -512,6 +515,7 @@ class StreamableHttpClient(McpClient):
                     server_name=self._name,
                     description=getattr(tool, "description", ""),
                     input_params=getattr(tool, "inputSchema", {}),
+                    annotations=mcp_tool_annotations(tool),
                 )
                 for tool in tools_response.tools
             ]

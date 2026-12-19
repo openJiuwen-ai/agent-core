@@ -19,10 +19,14 @@ from openjiuwen.core.foundation.tool import Input, Output, Tool, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.harness.prompts.tools import ToolCardBuildOptions, build_tool_card
 from openjiuwen.harness.prompts.tools.subagent_tools import SUBAGENT_RESUME_IDLE_MESSAGE
-from openjiuwen.harness.subagent_runtime.config import WAIT_TIMEOUT_MS_DEFAULT
+from openjiuwen.harness.subagent_runtime.config import (
+    WAIT_TIMEOUT_MS_DEFAULT, WAIT_TIMEOUT_MS_MIN, WAIT_TIMEOUT_MS_MAX,
+)
 from openjiuwen.harness.subagent_runtime.status_events import map_status_to_view
+from openjiuwen.harness.subagent_type import registered_subagent_name, resolve_subagent_type_name
 from openjiuwen.harness.tools.base_tool import ToolOutput, render_fields
 from openjiuwen.harness.tools.subagent._control_registry import get_subagent_control
+from openjiuwen.harness.tools.subagent.task_tool import TaskTool
 
 if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import DeepAgent
@@ -52,10 +56,7 @@ def _render_subagent_rows(title: str, rows: list[dict[str, Any]]) -> str:
 
 
 def _attach_call_timeout(card: ToolCard, timeout_s: float) -> ToolCard:
-    card.properties = {
-        **(card.properties if isinstance(card.properties, dict) else {}),
-        "resilience": {"timeout_s": timeout_s},
-    }
+    card.call_timeout = timeout_s
     return card
 
 
@@ -130,6 +131,11 @@ class SubagentSpawnTool(Tool):
         self._language = language
         self.set_allowed_subagent_types(allowed_subagent_types)
 
+    @property
+    def allowed_subagent_types(self) -> frozenset[str] | None:
+        """Return the current dispatch allowlist, or None for all configured types."""
+        return self._allowed_subagent_types
+
     def set_allowed_subagent_types(
         self,
         allowed_subagent_types: Collection[str] | None,
@@ -154,7 +160,11 @@ class SubagentSpawnTool(Tool):
         role = payload.get("role")
         _validate_spawn_payload(payload)
 
-        normalized_type = str(subagent_type).strip()
+        normalized_type = resolve_subagent_type_name(
+            self._parent_agent,
+            subagent_type,
+            self._allowed_subagent_types,
+        )
         if (
             self._allowed_subagent_types is not None
             and normalized_type not in self._allowed_subagent_types
@@ -230,6 +240,13 @@ class SubagentSpawnTool(Tool):
 class SubagentWaitTool(Tool):
     """Block until subagents reach a final status and return aggregated results."""
 
+    def get_call_timeout(self, inputs: dict, *, default_timeout: float) -> float:
+        """Cover the normalized wait window and allow result delivery."""
+        timeout_ms = inputs.get("timeout_ms", WAIT_TIMEOUT_MS_DEFAULT)
+        if type(timeout_ms) is not int:
+            return default_timeout
+        return min(max(timeout_ms, WAIT_TIMEOUT_MS_MIN), WAIT_TIMEOUT_MS_MAX) / 1000.0 + 10.0
+
     def __init__(
         self,
         card: ToolCard,
@@ -291,7 +308,7 @@ class SubagentWaitTool(Tool):
 
 
 class SubagentListTool(Tool):
-    """List live subagents and current capacity for the parent session."""
+    """List dispatchable types separately from session instances and capacity."""
 
     def __init__(
         self,
@@ -302,26 +319,54 @@ class SubagentListTool(Tool):
         super().__init__(card)
         self._parent_agent = parent_agent
         self._language = language
+        self._dispatch_tools: dict[str, SubagentSpawnTool | TaskTool] = {}
+
+    def bind_dispatch_tools(self, tools: Collection[Tool]) -> None:
+        """Keep the current dispatchers so allowlist updates are visible at query time."""
+        self._dispatch_tools = {
+            tool.card.name: tool
+            for tool in tools
+            if isinstance(tool, (SubagentSpawnTool, TaskTool)) and tool.card.name in ("subagent_spawn", "task_tool")
+        }
+
+    def _available_types(self) -> dict[str, list[str]]:
+        result: dict[str, list[str]] = {"subagent_spawn": [], "task_tool": []}
+        for name, tool in self._dispatch_tools.items():
+            allowed = tool.allowed_subagent_types
+            if allowed is None:
+                config = getattr(self._parent_agent, "deep_config", None)
+                specs = getattr(config, "subagents", None) or []
+                names = (registered_subagent_name(spec) for spec in specs)
+                allowed = frozenset(name for name in names if name)
+            result[name] = sorted(allowed)
+        return result
 
     async def invoke(self, inputs: Input, **kwargs) -> ToolOutput:
         _ = _require_dict_inputs(inputs)
         control = get_subagent_control(self._parent_agent, kwargs.get("session"))
         return ToolOutput(
             success=True,
-            data=control.describe_list(),
+            data={**control.describe_list(), "available_types": self._available_types()},
         )
 
     def render_for_llm(self, output: ToolOutput) -> str:
-        """Render capacity plus one line per live and closed subagent."""
+        """Render the same dispatch snapshot as the structured result."""
         data = output.data
         capacity = data["capacity"]
-        return "\n\n".join(
-            [
-                f"Capacity: {capacity['used']}/{capacity['max']} subagents in use.",
-                _render_subagent_rows("Live subagents", data["live_subagents"]),
-                _render_subagent_rows("Closed subagents (resumable)", data["closed_subagents"]),
-            ]
-        )
+        sections = []
+        if "available_types" in data:
+            routes = data["available_types"]
+            count = sum(len(names) for names in routes.values())
+            title = f"当前可派发的子代理类型（共 {count} 个）" if self._language == "cn" else f"Available subagent types ({count})"
+            lines = [f"{title} [available_types]"]
+            lines.extend(f"- {name}: {', '.join(names) or '[]'}" for name, names in routes.items())
+            sections.append("\n".join(lines))
+        sections.extend([
+            f"Capacity: {capacity['used']}/{capacity['max']} subagents in use.",
+            _render_subagent_rows("Live subagents", data["live_subagents"]),
+            _render_subagent_rows("Closed subagents (resumable)", data["closed_subagents"]),
+        ])
+        return "\n\n".join(sections)
 
     async def stream(self, inputs: Input, **kwargs) -> AsyncIterator[Output]:
         yield await self.invoke(inputs, **kwargs)
@@ -529,7 +574,8 @@ def build_subagent_tools(
         language=language,
         agent_id=agent_id,
     )
-    return [
+    list_tool = SubagentListTool(list_card, parent_agent, language=language)
+    tools = [
         SubagentSpawnTool(
             spawn_card,
             parent_agent,
@@ -537,11 +583,13 @@ def build_subagent_tools(
             allowed_subagent_types=allowed_subagent_types,
         ),
         SubagentWaitTool(wait_card, parent_agent, language=language),
-        SubagentListTool(list_card, parent_agent, language=language),
+        list_tool,
         SubagentSendInputTool(send_input_card, parent_agent, language=language),
         SubagentCloseTool(close_card, parent_agent, language=language),
         SubagentResumeTool(resume_card, parent_agent, language=language),
     ]
+    list_tool.bind_dispatch_tools(tools)
+    return tools
 
 
 __all__ = [

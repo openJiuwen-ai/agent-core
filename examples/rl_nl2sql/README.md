@@ -19,13 +19,42 @@
 运行步骤
 --------
 
-1. 安装SQL依赖：
+1. 安装 SQL 依赖：
 
    ```bash
    pip install sqlparse
    ```
 
-2. 下载 Spider 数据：从 [spider_data.zip](https://drive.google.com/file/d/1uHoxsz3yaalgv3QMfq910UqdvQu3-KwM/view?usp=drive_link) 下载压缩包并解压，得到包含 `database/`、`train.json` 等文件的 Spider 数据根目录（下文记为 `SPIDER_DIR`）。
+2. 准备 Spider 数据（两种来源，任选其一；两者目录结构相同，后续步骤一致）：
+
+   **方式 A：示例自带的压缩包**
+
+   从 [spider_data.zip](https://drive.google.com/file/d/1uHoxsz3yaalgv3QMfq910UqdvQu3-KwM/view?usp=drive_link)
+   下载压缩包并解压，得到 Spider 数据根目录（下文记为 `SPIDER_DIR`）。
+
+   **方式 B：按 Spider 官方指引下载**
+
+   按 <https://yale-lily.github.io/spider> 页面的 Download 指引，下载
+   `spider_data.zip`（官方在 Google Drive 上的同一份打包）。解压后目录结构为：
+
+   ```
+   $SPIDER_DIR/
+     train_spider.json       # 7000 条 / 140 库
+     train_others.json       # 1659 条 / 6 库（与上者合并才是官方训练集）
+     dev.json                # 1034 条 / 20 库
+     tables.json             # 166 个库的表结构
+     database/<db_id>/<db_id>.sqlite
+     test.json, test_tables.json, test_database/   # 可选，仅 test 集需要
+   ```
+
+   两种来源解压出来是同一套文件，`prepare_data.py` 不区分来源，**无需额外转换**，
+   直接走第 3 步。它按固定文件名读取：
+   - 训练集 = `train_spider.json` + `train_others.json`（后者存在才合并）；
+   - 验证集 = `dev.json`；
+   - `test.json` 存在时额外生成 `test.parquet`，并优先用 `test_tables.json`。
+
+   若下载到的压缩包多套了一层目录（如 `spider_data/spider_data/...`），把
+   `SPIDER_DIR` 指到真正含 `tables.json` 的那一层即可。
 
 3. 准备数据库环境变量：
 
@@ -43,7 +72,8 @@
      --output_dir /path/to/output
    ```
 
-   会在输出目录下生成 `train.parquet` / `dev.parquet`（以及可选的 `test.parquet`）。
+   会在输出目录下生成 `train.parquet` / `dev.parquet`（以及可选的 `test.parquet`），
+   列为 `question / gold_sql / db_id / db_source / schema_text`。
 
 5. 配置 Spider 数据路径供工具和奖励函数使用：
 
@@ -107,3 +137,44 @@ export VLLM_USE_V1=1
    ```bash
    yr stop
    ```
+
+运行设备与分布式后端
+--------------------
+
+上面是昇腾（NPU）+ 元戎（`yr`）的默认路径。在非昇腾（GPU）主机上按下面做。
+
+**GPU 主机**：`trainer.device` 自动判定为 `cuda`，无需在 `train.py` 里设置。
+需要强制指定时：
+
+```bash
+export VERL_DEVICE=cuda
+```
+
+卡数与可见设备仍由 `TrainingConfig` 的 `n_gpus_per_node` / `visible_device` 决定。
+
+**没有 OpenYuanrong（`yr`）时**：跳过元戎相关步骤。
+
+- 不执行 `yr start` / `yr stop`。
+- 不设置 `DISTRIBUTED_BACKEND` 及 HCCL 相关变量。
+- 分布式后端自动回退到上游 Ray。
+
+Ray 临时目录与 `PYTHONPATH`：
+
+```bash
+export RAY_TMPDIR=/path/to/large/disk/ray
+export PYTHONPATH="$REPO_ROOT:$EXAMPLE_DIR"
+```
+
+GPU 主机上建议设置：
+
+```bash
+export VERL_DISABLE_IMAGE_PROBE=1
+export VERL_ROLLOUT_CONCURRENCY=4
+export VERL_AGENT_MAX_ITERATIONS=4
+```
+
+| 变量 | 说明 |
+|---|---|
+| `VERL_DISABLE_IMAGE_PROBE` | 置 1 跳过图像能力探测 |
+| `VERL_ROLLOUT_CONCURRENCY` | 并行 rollout worker 数，默认 40 |
+| `VERL_AGENT_MAX_ITERATIONS` | 单次 rollout 内 ReAct 迭代上限，默认 10 |

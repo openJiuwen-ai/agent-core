@@ -458,8 +458,8 @@ async def test_build_request_can_fail_the_call_without_contacting_the_client(tmp
 
 @pytest.mark.asyncio
 async def test_deny_added_while_the_client_runs_applies_to_later_calls(tmp_path, runner):
-    from openjiuwen.harness.security.core import PermissionEngine
-    from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
+    from agent_shield.tool_permission.manager import PermissionManager
+    from openjiuwen.harness.security.models import PermissionLevel, PermissionResult
 
     tool = SectionTool()
     recorder = RecordingRail()
@@ -473,7 +473,7 @@ async def test_deny_added_while_the_client_runs_applies_to_later_calls(tmp_path,
     denied = PermissionResult(permission=PermissionLevel.DENY, matched_rule="tools.edit_section", reason="now blocked")
     with scripted(llm):
         [(_, request)] = pending(await run(agent, "edit section 3", "late"))
-        with patch.object(PermissionEngine, "check_permission", return_value=denied):
+        with patch.object(PermissionManager, "check_permission", return_value=denied):
             result = await run(agent, by_interrupt_id(request, "section 3 updated"), "late")
 
     assert result["result_type"] == "answer"
@@ -770,3 +770,34 @@ async def test_parallel_safe_false_does_not_hold_back_later_calls_across_a_clien
         await run(agent, by_interrupt_id(request, "edited"), "barrier")
 
     assert sorted(call for call, _ in tool_results_seen(llm)) == ["call_a", "call_b"]
+
+
+@pytest.mark.asyncio
+async def test_client_tool_check_runs_once_before_client_pause(tmp_path, runner):
+    from openjiuwen.core.events import Event, ExtensionEventBus
+    from openjiuwen.core.events.builtins.event_types.tool_check import TOOL_CHECK
+    from openjiuwen.core.events.types import HandlerLevel, OPS_BUILD_EVENT_TYPE
+
+    bus = ExtensionEventBus()
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    seen = []
+
+    async def audit(event, ops, event_next):
+        seen.append(event.event_input.tool_call_id)
+        return await event_next(event)
+
+    bus.register_event_handler(TOOL_CHECK, audit, {}, HandlerLevel.USER)
+    previous = Runner.get_extension_bus()
+    Runner.set_extension_bus(bus)
+    try:
+        tool = SectionTool()
+        agent = make_deep_agent(tmp_path, tools=[tool])
+        llm = _script(create_tool_call_response("edit_section", '{"section": 1}', tool_call_id="client-check"))
+        with scripted(llm):
+            [(call_id, request)] = pending(await run(agent, "edit", "client-check"))
+            assert call_id == "client-check" and seen == ["client-check"]
+            result = await run(agent, by_interrupt_id(request, "edited"), "client-check")
+        assert result["result_type"] == "answer"
+        assert seen == ["client-check"]
+    finally:
+        Runner.set_extension_bus(previous)

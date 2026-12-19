@@ -31,6 +31,8 @@ from openjiuwen.core.foundation.llm.schema.config import (
 
 
 UNSET_REASONING = object()
+# Logged when an old thinking switch overrides a reasoning config.
+REASONING_CONFIG_IGNORED = "reasoning config ignored because explicit legacy reasoning controls are already set"
 
 _NEW_REASONING_KEYS = {"mode", "effort", "budget_tokens"}
 _LEGACY_REASONING_TOP_LEVEL_FIELDS = {
@@ -102,6 +104,16 @@ def provider_identity(client_config: ModelClientConfig) -> str:
     return str(_value(provider) or "").strip()
 
 
+def provider_key(client_config: ModelClientConfig) -> str:
+    """Short, lowercase provider name of a model config, as the per-provider rules use it.
+
+    The endpoint profile when it names a provider (``deepseek``, ``openrouter``, ...); else the
+    provider whose host ``api_base`` points at; else the profile or the provider name. For
+    example ``"openai"`` for ``client_provider="OpenAI"`` on ``api.openai.com``.
+    """
+    return _provider_key(client_config)
+
+
 def _provider_key(client_config: ModelClientConfig) -> str:
     return _provider_key_from_values(
         provider=provider_identity(client_config),
@@ -112,11 +124,11 @@ def _provider_key(client_config: ModelClientConfig) -> str:
 
 def _provider_key_from_values(*, provider: Any, endpoint_profile: Any, api_base: Any) -> str:
     profile = str(endpoint_profile or "").strip().lower().replace("_", "-")
-    provider_key = str(_value(provider) or "").strip().lower().replace("_", "-")
+    provider_name = str(_value(provider) or "").strip().lower().replace("_", "-")
     if profile not in _GENERIC_ENDPOINT_PROFILES:
         return profile
     inferred = _provider_from_api_base(api_base)
-    return inferred or profile or provider_key
+    return inferred or profile or provider_name
 
 
 def _provider_from_api_base(api_base: Any) -> str:
@@ -166,12 +178,12 @@ def get_reasoning_capability(
         protocol_key = LLMApiMode.AnthropicMessages.value
     elif protocol_key in {"openai", "chat", "chat-completions"}:
         protocol_key = LLMApiMode.ChatCompletions.value
-    provider_key = _provider_key_from_values(
+    resolved_provider = _provider_key_from_values(
         provider=provider,
         endpoint_profile=endpoint_profile,
         api_base=api_base,
     )
-    profile = find_reasoning_profile(provider_key, model)
+    profile = find_reasoning_profile(resolved_provider, model)
     if profile is not None:
         return profile_reasoning_capability(profile, protocol_key)
     return standard_reasoning_capability(protocol_key)
@@ -185,13 +197,18 @@ def get_provider_reasoning_rules(
 ) -> list[dict[str, Any]]:
     """Return provider-scoped pattern rules for frontend capability matching.
 
+    Each rule's ``"openai"`` capability describes Chat Completions requests
+    and its ``"anthropic"`` capability Anthropic Messages requests. Responses
+    mode can offer other options for some models: use
+    ``get_reasoning_capability()`` with ``protocol="responses"`` for it.
+
     Order matters: callers must apply the first matching rule, mirroring
     ``find_reasoning_profile``. Models not matched by any rule should fall
     back to the cross-provider model fallbacks and protocol defaults from
     ``get_reasoning_capability_catalog()``.
     """
 
-    provider_key = _provider_key_from_values(
+    resolved_provider = _provider_key_from_values(
         provider=provider,
         endpoint_profile=endpoint_profile,
         api_base=api_base,
@@ -211,12 +228,18 @@ def get_provider_reasoning_rules(
             },
         }
         for profile in REASONING_PROFILES
-        if profile.provider == provider_key
+        if profile.provider == resolved_provider
     ]
 
 
 def get_reasoning_capability_catalog() -> dict[str, Any]:
-    """Return the compact frontend catalog for custom-model resolution."""
+    """Return the compact frontend catalog for custom-model resolution.
+
+    As in ``get_provider_reasoning_rules()``, ``"openai"`` describes Chat
+    Completions requests and ``"anthropic"`` Anthropic Messages requests.
+    Responses mode can offer other options for some models: use
+    ``get_reasoning_capability()`` with ``protocol="responses"`` for it.
+    """
 
     return {
         "protocol_defaults": {
@@ -331,9 +354,7 @@ def resolve_reasoning_plan(
 
     legacy_values = dict(explicit_kwargs) if has_explicit_reasoning else current_values
     if _has_legacy_reasoning_controls(legacy_values):
-        return ReasoningPlan(
-            warnings=["reasoning config ignored because explicit legacy reasoning controls are already set"]
-        )
+        return ReasoningPlan(warnings=[REASONING_CONFIG_IGNORED])
 
     if protocol == LLMApiMode.AnthropicMessages.value:
         return _anthropic_reasoning_plan(
@@ -342,7 +363,7 @@ def resolve_reasoning_plan(
             model=model,
         )
     if protocol == LLMApiMode.Responses.value:
-        return _openai_responses_reasoning_plan(reasoning)
+        return _openai_responses_reasoning_plan(reasoning, provider=provider, model=model)
     return _openai_chat_reasoning_plan(
         provider=provider,
         model=model,
@@ -399,9 +420,14 @@ def _standard_anthropic_reasoning_plan(reasoning: ReasoningConfig) -> ReasoningP
     return ReasoningPlan(sdk_params=sdk_params)
 
 
-def _openai_responses_reasoning_plan(reasoning: ReasoningConfig) -> ReasoningPlan:
-    if reasoning.mode == "disabled":
-        return ReasoningPlan(sdk_params={"reasoning": None})
+def _openai_responses_reasoning_plan(reasoning: ReasoningConfig, *, provider: str, model: str) -> ReasoningPlan:
+    if reasoning.mode == "disabled" or _is_disabled_reasoning_effort(reasoning.effort):
+        # A model the capability table lists without "off" always thinks, so it gets no reasoning.
+        profile = find_reasoning_profile(provider, model)
+        capability = profile_reasoning_capability(profile, LLMApiMode.Responses.value) if profile else None
+        if capability is not None and "off" not in capability.options:
+            return ReasoningPlan(sdk_params={"reasoning": None})
+        return ReasoningPlan(sdk_params={"reasoning": {"effort": "none"}})
     payload: dict[str, Any] = {}
     if reasoning.effort:
         payload["effort"] = reasoning.effort

@@ -8,6 +8,7 @@ the original document and returns Markdown through a pipe, without a disk copy.
 from __future__ import annotations
 
 import contextlib
+import base64
 import csv
 import hashlib
 import io
@@ -587,6 +588,8 @@ def _odf(raw: bytes, extension: str, max_chars: int) -> tuple[str, bool]:
 
 def render_document(raw: bytes, extension: str, origin: str, max_chars: int) -> dict[str, object]:
     """Render one bounded input without changing the original file or network."""
+    if extension == ".pdf-images":
+        return _pdf_images(raw)
     degraded = False
     truncated = False
     if extension in {".html", ".htm"}:
@@ -621,6 +624,34 @@ def render_document(raw: bytes, extension: str, origin: str, max_chars: int) -> 
         "content": text[:max_chars], "content_truncated": truncated or len(text) > max_chars,
         "conversion_metadata": {"content_format": "markdown", "converter_version": 1, "conversion_degraded": degraded},
     }
+
+
+def _pdf_images(raw: bytes) -> dict[str, object]:
+    """Render a bounded set of graphical PDF pages inside the existing worker."""
+    import pdfplumber
+
+    images = []
+    total = 0
+    truncated = False
+    with pdfplumber.open(io.BytesIO(raw)) as pdf:
+        for index, page in enumerate(pdf.pages, 1):
+            if not (page.images or page.curves or page.lines or page.rects) and page.chars:
+                continue
+            if len(images) >= 8:
+                truncated = True
+                break
+            # Bound dimensions before allocating the bitmap. Very large sheets
+            # use a lower resolution rather than exhausting parser memory.
+            resolution = min(96, 72 * (2_000_000 / max(1, page.width * page.height)) ** 0.5)
+            output = io.BytesIO()
+            page.to_image(resolution=resolution).original.save(output, format="PNG")
+            data = output.getvalue()
+            total += len(data)
+            if len(data) > 8 * 1024 * 1024 or total > 64 * 1024 * 1024:
+                raise ValueError("PDF image output exceeds limit")
+            images.append({"page": index, "data": base64.b64encode(data).decode("ascii")})
+    return {"content": "", "content_truncated": False, "images": images,
+            "conversion_metadata": {"visual_truncated": truncated}}
 
 
 if __name__ == "__main__":

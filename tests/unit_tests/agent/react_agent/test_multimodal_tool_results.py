@@ -2,6 +2,13 @@
 
 from unittest.mock import MagicMock
 
+from openjiuwen.core.foundation.llm import (
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    AssistantMessage,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
 from openjiuwen.core.foundation.tool.base import render_tool_output
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 from openjiuwen.harness.tools.base_tool import ToolOutput
@@ -128,6 +135,51 @@ def test_react_agent_labels_mcp_sourced_images() -> None:
         "type": "image_url",
         "image_url": {"url": "data:image/png;base64,abc"},
     }
+
+
+def test_react_agent_reads_images_from_plain_dict_tool_result() -> None:
+    # Rails such as BrowserRuntimeRail unwrap a ToolOutput / McpToolResult into its data dict.
+    result = {
+        "content": "### Result\n- [Screenshot of viewport](page.png)",
+        "executed": True,
+        "multimodal": [
+            {
+                "type": "image",
+                "source": "mcp",
+                "source_path": "browser_take_screenshot",
+                "data_url": "data:image/png;base64,abc",
+            }
+        ],
+    }
+
+    messages = ReActAgent._build_multimodal_tool_result_messages(result)
+
+    assert len(messages) == 1
+    assert messages[0].content == [
+        {"type": "text", "text": "Image loaded from mcp: browser_take_screenshot"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+    ]
+    assert ReActAgent._build_multimodal_tool_result_messages({"content": "no images"}) == []
+
+
+def test_tool_image_message_does_not_start_a_new_user_turn() -> None:
+    # The image message is framework-made: the turn's tool observations survive it.
+    image_message = ReActAgent._build_multimodal_message_from_items([
+        {"type": "image", "source": "mcp", "source_path": "browser_take_screenshot",
+         "data_url": "data:image/png;base64,abc"},
+    ])
+    context = MagicMock()
+    context.get_messages.return_value = [
+        UserMessage(content="Read the code", metadata={OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA: "query"}),
+        AssistantMessage(content="", tool_calls=[
+            ToolCall(id="shot", type="function", name="browser_take_screenshot", arguments="{}")]),
+        ToolMessage(content="Screenshot taken", tool_call_id="shot"),
+        image_message,
+    ]
+
+    observations = ReActAgent._iteration_observations_from_context(context)
+
+    assert [item["name"] for item in observations] == ["browser_take_screenshot"]
 
 
 def test_tool_message_content_uses_mcp_tool_result_content() -> None:

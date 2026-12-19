@@ -9,6 +9,7 @@ import asyncio
 import inspect
 import textwrap
 from contextlib import asynccontextmanager
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -26,6 +27,16 @@ from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.session import get_current_session as get_current_agent_session
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.extensions.observability.span_context import (
+    advance_context_window,
+    begin_trajectory_execution,
+    current_context_window_messages,
+    current_trajectory_execution,
+    finish_trajectory_execution,
+    is_trajectory_execution_active,
+    next_trajectory_subject_position,
+    trajectory_producer,
+)
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.schema.interaction import (
@@ -36,6 +47,7 @@ from openjiuwen.harness.schema.interaction import (
     RoundWorkItem,
     SendInputRequest,
 )
+from openjiuwen.harness.tools.subagent.session_tools import SessionToolkit
 from openjiuwen.harness.tools.worktree import session as worktree_session_state
 from openjiuwen.harness.tools.worktree.models import WorktreeSession
 from openjiuwen.harness.tools.worktree.session import (
@@ -53,7 +65,7 @@ async def test_start_initializes_context_before_scheduler_tasks(
 ) -> None:
     """A scheduler created during start shares the pre-created mutable holder."""
     agent = DeepAgent(AgentCard(name="deep", description="test"))
-    agent._task_completion_rail = object()  # type: ignore[assignment]
+    monkeypatch.setattr(agent, "register_rail", AsyncMock())
 
     scheduler_release = asyncio.Event()
     scheduler_task: asyncio.Task[None] | None = None
@@ -449,11 +461,10 @@ async def test_stop_waits_for_in_progress_start_setup(
     monkeypatch.setattr(agent, "register_rail", register)
     monkeypatch.setattr(agent, "_forward_session_stream", AsyncMock())
     monkeypatch.setattr(agent, "_ensure_supervisor_running", MagicMock())
-    agent._task_completion_rail = None if blocked_stage == "register" else object()  # type: ignore[assignment]
     start_task = asyncio.create_task(
         agent.start(session=None if blocked_stage == "pre_run" else session)
     )
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=5)
 
     stop_task = asyncio.create_task(agent.stop())
     await asyncio.sleep(0)
@@ -1083,7 +1094,9 @@ async def test_cancel_active_round_does_not_block_on_slow_cancel_task() -> None:
 
 
 @pytest.mark.asyncio
-async def test_interaction_timeout_is_visible_and_cancels_real_executor() -> None:
+async def test_interaction_timeout_is_visible_and_cancels_real_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The real task-loop kernel must not leave a timed-out executor running."""
     await Runner.start()
     agent = DeepAgent(AgentCard(name="timeout-integration", description="test"))
@@ -1096,6 +1109,22 @@ async def test_interaction_timeout_is_visible_and_cancels_real_executor() -> Non
     fake = FakeReactAgent(agent.card)
     fake.sleep_seconds = 1.0
     agent.set_react_agent(fake, initialized=True)
+    original_invoke = fake.invoke
+    observed_keys: list[tuple[str, str]] = []
+
+    async def invoke_with_window(inputs: Any, session: Session, **kwargs: Any) -> dict[str, Any]:
+        execution = current_trajectory_execution()
+        assert execution is not None
+        observed_keys.append(execution.key)
+        assert advance_context_window(
+            session_id=execution.session_id,
+            subject_id=execution.subject_id,
+            window_id="timed-out-window",
+            messages=[{"message_id": "user"}],
+        ) is not None
+        return await original_invoke(inputs, session, **kwargs)
+
+    monkeypatch.setattr(fake, "invoke", invoke_with_window)
 
     try:
         await agent.start()
@@ -1118,6 +1147,9 @@ async def test_interaction_timeout_is_visible_and_cancels_real_executor() -> Non
             }
         ]
         assert fake.cancelled_count == 1
+        assert len(observed_keys) == 1
+        session_id, subject_id = observed_keys[0]
+        assert current_context_window_messages(session_id=session_id, subject_id=subject_id) is None
     finally:
         await agent.stop()
         await Runner.stop()
@@ -1213,3 +1245,69 @@ async def test_timed_out_round_closes_observability_spans_before_trace_flush() -
         provider.shutdown()
         span_context.reset_state()
         span_context.set_active_span_tracker(None)
+
+
+def test_interaction_reclaims_a_stale_token_without_taking_another_owners_window() -> None:
+    agent = DeepAgent(AgentCard(name="trajectory-owner", description="test"))
+    session = MagicMock(spec=Session)
+    session.get_session_id.return_value = "trajectory-owner"
+    first = agent._ensure_interaction_trajectory_execution(session)
+    assert first is not None
+    key = {"session_id": first.session_id, "subject_id": first.subject_id}
+    try:
+        with agent._direct_trajectory_execution(session):
+            assert next_trajectory_subject_position(**key) is None
+        assert is_trajectory_execution_active(first)
+
+        other = begin_trajectory_execution(*first.key)
+        try:
+            contender = agent._ensure_interaction_trajectory_execution(session)
+            assert contender is None
+            assert is_trajectory_execution_active(other)
+        finally:
+            finish_trajectory_execution(other)
+
+        refreshed = agent._ensure_interaction_trajectory_execution(session)
+        assert refreshed is not None and refreshed != first
+        assert is_trajectory_execution_active(refreshed)
+    finally:
+        agent._finish_interaction_trajectory_execution(agent._interaction_trajectory_execution)
+
+
+def test_replaced_retained_window_releases_after_its_producer_exits() -> None:
+    agent = DeepAgent(AgentCard(name="retained-window", description="test"))
+    toolkit = SessionToolkit()
+    toolkit.upsert_running("spawn", "child", "Pending spawn")
+    agent.set_session_toolkit(toolkit)
+    old_session = MagicMock(spec=Session)
+    old_session.get_session_id.return_value = "retained-window-old"
+    new_session = MagicMock(spec=Session)
+    new_session.get_session_id.return_value = "retained-window-new"
+
+    old = None
+    new = None
+    try:
+        with agent._direct_trajectory_execution(old_session):
+            old = current_trajectory_execution()
+            assert old is not None
+            old_key = {"session_id": old.session_id, "subject_id": old.subject_id}
+            assert advance_context_window(**old_key, window_id="old", messages=[{"message_id": "old"}])
+        assert agent._retained_trajectory_execution == old
+
+        with trajectory_producer(old):
+            with agent._direct_trajectory_execution(new_session):
+                new = current_trajectory_execution()
+                assert new is not None
+                new_key = {"session_id": new.session_id, "subject_id": new.subject_id}
+                assert advance_context_window(**new_key, window_id="new", messages=[{"message_id": "new"}])
+            assert agent._retained_trajectory_execution == new
+            assert not is_trajectory_execution_active(old)
+            assert current_context_window_messages(**old_key)
+            assert next_trajectory_subject_position(**old_key)
+
+        assert current_context_window_messages(**old_key) is None
+        assert is_trajectory_execution_active(new)
+        assert current_context_window_messages(**new_key)
+    finally:
+        agent._finish_retained_trajectory_execution(old)
+        agent._finish_retained_trajectory_execution(new)

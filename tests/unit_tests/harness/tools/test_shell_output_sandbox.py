@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from openjiuwen.core.sys_operation import anchored_directory as anchored_fs
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
 from openjiuwen.core.sys_operation import cwd
@@ -25,7 +26,7 @@ from openjiuwen.core.sys_operation.result.shell_operation_result import (
     ExecuteCmdStreamResult,
 )
 from openjiuwen.harness.tools.filesystem import ReadFileTool
-from openjiuwen.harness.tools.shell import BashTool, PowerShellTool
+from openjiuwen.harness.tools.shell import BashTool, PowerShellTool, replace_windows_file
 
 
 @pytest.fixture
@@ -314,7 +315,7 @@ def _set_windows_junction_in_place(directory: Path, target: Path) -> None:
     device_io_control.restype = wintypes.BOOL
 
     # Request write access to turn this existing empty directory into a junction.
-    with output_directory._open_windows_file(directory, access=0x40000000, sharing=7, flags=0x02200000) as handle:
+    with anchored_fs.open_windows_file(directory, access=0x40000000, sharing=7, flags=0x02200000) as handle:
         substitute = ("\\??\\" + str(target)).encode("utf-16-le")
         display = str(target).encode("utf-16-le")
         data = struct.pack("<HHHH", 0, len(substitute), len(substitute) + 2, len(display))
@@ -462,7 +463,7 @@ def test_parent_change_during_publication_cannot_write_outside(tool_type, sandbo
     directory = module._output_dir(operation)
     output_directory = importlib.import_module("openjiuwen.harness.tools.shell._output_directory")
     publisher = output_directory if os.name == "nt" else os
-    replace_name = "_replace_windows_output_file" if os.name == "nt" else "replace"
+    replace_name = "replace_windows_file" if os.name == "nt" else "replace"
     original_replace = getattr(publisher, replace_name)
     attempted = []
 
@@ -561,6 +562,21 @@ def test_preexisting_hardlink_does_not_overwrite_outside_file(tool_type, sandbox
     assert Path(saved_path).read_bytes() == content
 
 
+def test_windows_replacement_rejects_a_destination_in_another_directory(tmp_path):
+    source = tmp_path / "temporary.txt"
+    source.write_bytes(b"new")
+    sibling = tmp_path / "report.txt"
+    sibling.write_bytes(b"current")
+    other = tmp_path / "other"
+    other.mkdir()
+
+    with pytest.raises(ValueError, match="same parent"):
+        replace_windows_file(source, other / sibling.name)
+
+    assert sibling.read_bytes() == b"current"
+    assert source.read_bytes() == b"new"
+
+
 @pytest.mark.parametrize("fail_in_context", [False, True], ids=["normal", "exception"])
 def test_posix_directory_descriptor_is_released(fail_in_context, monkeypatch):
     output_directory = importlib.import_module("openjiuwen.harness.tools.shell._output_directory")
@@ -574,7 +590,7 @@ def test_posix_directory_descriptor_is_released(fail_in_context, monkeypatch):
     monkeypatch.setattr(os, "open", open_directory)
     monkeypatch.setattr(os, "close", closed.append)
     try:
-        with output_directory._open_posix_directory("child", os.O_RDONLY, dir_fd=456) as descriptor:
+        with anchored_fs._open_posix_directory("child", os.O_RDONLY, dir_fd=456) as descriptor:
             assert descriptor == 123
             assert closed == []
             if fail_in_context:
@@ -590,13 +606,12 @@ def test_posix_directory_descriptor_is_released(fail_in_context, monkeypatch):
 @pytest.mark.skipif(os.name != "nt", reason="Windows file handle sharing")
 @pytest.mark.parametrize("fail_in_context", [False, True], ids=["normal", "exception"])
 def test_windows_file_handle_is_released(fail_in_context, tmp_path):
-    output_directory = importlib.import_module("openjiuwen.harness.tools.shell._output_directory")
     source = tmp_path / "output.txt"
     destination = tmp_path / "closed.txt"
     source.write_bytes(b"complete output")
 
     try:
-        with output_directory._open_windows_file(
+        with anchored_fs.open_windows_file(
             source, access=0x80000000, sharing=0x00000001, flags=0x00200000,
         ) as handle:
             assert isinstance(handle, int)
@@ -614,10 +629,9 @@ def test_windows_file_handle_is_released(fail_in_context, tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file handle errors")
 def test_windows_file_handle_reports_open_failure(tmp_path):
-    output_directory = importlib.import_module("openjiuwen.harness.tools.shell._output_directory")
 
     with pytest.raises(FileNotFoundError):
-        with output_directory._open_windows_file(
+        with anchored_fs.open_windows_file(
             tmp_path / "missing.txt", access=0x80000000, sharing=0x00000001, flags=0x00200000,
         ):
             pytest.fail("A missing file must fail before entering the context")

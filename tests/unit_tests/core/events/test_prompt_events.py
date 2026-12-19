@@ -180,8 +180,8 @@ async def test_prompt_compose_core_uses_bound_agent_and_triggers_sections_in_ord
 @pytest.mark.parametrize(
     ("mode", "expected_ids"),
     [
-        ("full", ["identity", "safety", "extra"]),
-        ("minimal", ["identity", "safety"]),
+        ("full", ["identity", "privacy_and_authorization", "extra"]),
+        ("minimal", ["identity", "privacy_and_authorization"]),
         ("none", ["identity"]),
     ],
 )
@@ -190,14 +190,18 @@ async def test_prompt_compose_core_preserves_builder_prompt_mode(mode: str, expe
     from openjiuwen.core.single_agent.schema.agent_card import AgentCard
     from openjiuwen.harness.deep_agent import DeepAgent
     from openjiuwen.harness.prompts import PromptMode, PromptSection, SystemPromptBuilder
+    from openjiuwen.harness.prompts.sections.safety import build_safety_section
     from openjiuwen.harness.schema.config import DeepAgentConfig
 
     session = SessionContext(f"prompt-compose-mode-{mode}")
     agent = DeepAgent(AgentCard(id=f"prompt-agent-{mode}", name=f"prompt-agent-{mode}", description="prompt agent"))
     agent.configure(DeepAgentConfig(enable_task_loop=False))
     builder = SystemPromptBuilder(language="en", mode=PromptMode(mode))
-    for name, priority in (("identity", 10), ("safety", 20), ("extra", 30)):
-        builder.add_section(PromptSection(name, {"en": name}, priority=priority))
+    safety = build_safety_section("en")
+    assert safety is not None
+    builder.add_section(PromptSection("identity", {"en": "identity"}, priority=10))
+    builder.add_section(safety)
+    builder.add_section(PromptSection("extra", {"en": "extra"}, priority=30))
     agent.system_prompt_builder = builder
     get_agent_runtime().bind(session.session_id, agent)
     bus = await _build_bus()

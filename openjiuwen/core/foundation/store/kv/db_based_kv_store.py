@@ -1,9 +1,10 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import asyncio
 import base64
 import json
+import math
 import time
 from typing import (
     Dict,
@@ -12,9 +13,11 @@ from typing import (
 )
 
 from sqlalchemy import (
+    BigInteger,
     Column,
     String,
     Text,
+    cast,
     delete,
     select,
 )
@@ -28,6 +31,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.schema import CreateTable
 
 from openjiuwen.core.foundation.store.base_kv_store import (
     BasedKVStorePipeline,
@@ -36,6 +40,27 @@ from openjiuwen.core.foundation.store.base_kv_store import (
 
 EXCLUSIVE_EXPIRY_KEY = "exclusive_expiry"
 EXCLUSIVE_VALUE_KEY = "exclusive_value"
+EXCLUSIVE_VALUE_TYPE_KEY = "exclusive_value_type"
+_EXCLUSIVE_TYPE_BYTES = "bytes"
+_EXCLUSIVE_TYPE_STR = "str"
+
+
+def _blocks_exclusive_takeover(stored_expiry: object, now: float) -> bool:
+    """Whether a stored value blocks an exclusive_set takeover of the key.
+
+    A key last written via plain set() carries no valid envelope, and
+    json.loads also parses the non-standard NaN/Infinity constants into
+    floats: those values mean "refuse takeover" rather than "expired and
+    free". A finite, non-bool expiry still in the future means the
+    exclusive lock is held and the takeover is refused. Huge ints stay on
+    the plain comparison (always in the future, refused) so the conversion
+    cannot overflow.
+    """
+    if isinstance(stored_expiry, bool) or not isinstance(stored_expiry, (int, float)):
+        return True
+    if isinstance(stored_expiry, float) and not math.isfinite(stored_expiry):
+        return True
+    return stored_expiry > now
 
 
 class Base(DeclarativeBase):
@@ -63,14 +88,16 @@ class DbBasedKVStore(BaseKVStore):
         self._table_created = False
         self._lock = asyncio.Lock()
 
-    def _get_upsert_stmt(self, key: str, value: str):
+    def _get_upsert_stmt(self, key: str, value: str, *, update_value=None):
         dialect_name = self.engine.dialect.name
+        if update_value is None:
+            update_value = value
 
         if dialect_name == "mysql":
             stmt = (
                 mysql_insert(KVStoreTable)
                 .values(key=key, value=value)
-                .on_duplicate_key_update(value=value)
+                .on_duplicate_key_update(value=update_value)
             )
         else:
             insert = postgresql_insert if dialect_name == "postgresql" else sqlite_insert
@@ -79,7 +106,7 @@ class DbBasedKVStore(BaseKVStore):
                 .values(key=key, value=value)
                 .on_conflict_do_update(
                     index_elements=["key"],
-                    set_={"value": value}
+                    set_={"value": update_value}
                 )
             )
         return stmt
@@ -105,6 +132,20 @@ class DbBasedKVStore(BaseKVStore):
                 stmt = self._get_upsert_stmt(key, encoded_value)
                 await session.execute(stmt)
 
+    async def increment(self, key: str) -> int:
+        """Increment a decimal counter atomically, starting at one when absent."""
+        await self._create_table_if_not_exist()
+        new_value = cast(cast(KVStoreTable.value, BigInteger) + 1, String(32))
+        stmt = self._get_upsert_stmt(key, "1", update_value=new_value)
+        async with self.async_session.begin() as session:
+            if self.engine.dialect.insert_returning:
+                value = await session.scalar(stmt.returning(KVStoreTable.value))
+            else:
+                # The upsert holds the row lock until this transaction commits.
+                await session.execute(stmt)
+                value = await session.scalar(select(KVStoreTable.value).where(KVStoreTable.key == key))
+            return int(value)
+
     async def exclusive_set(
             self, key: str, value: str | bytes, expiry: Optional[int] = None
     ) -> bool:
@@ -119,17 +160,41 @@ class DbBasedKVStore(BaseKVStore):
                 if row is not None:
                     try:
                         data = json.loads(row.value)
-                        old_expire = data.get(EXCLUSIVE_EXPIRY_KEY)
-                        if old_expire is None or old_expire > now:
-                            return False
                     except json.JSONDecodeError:
+                        return False
+                    if not isinstance(data, dict):
+                        # The key was last written via set() with a plain JSON
+                        # scalar/array: it holds no exclusive-expiry envelope.
+                        return False
+                    old_expire = data.get(EXCLUSIVE_EXPIRY_KEY)
+                    if _blocks_exclusive_takeover(old_expire, now):
+                        # The stored expiry is missing, not a number, or not
+                        # finite (no valid envelope), or the exclusive lock is
+                        # still held: refuse the takeover instead of raising
+                        # on the comparison.
                         return False
                 expire_at = now + expiry if expiry else None
                 encoded_value = self._encode_value(value)
-                val = json.dumps({EXCLUSIVE_VALUE_KEY: encoded_value, EXCLUSIVE_EXPIRY_KEY: expire_at})
+                value_type = _EXCLUSIVE_TYPE_BYTES if isinstance(value, bytes) else _EXCLUSIVE_TYPE_STR
+                val = json.dumps(
+                    {
+                        EXCLUSIVE_VALUE_KEY: encoded_value,
+                        EXCLUSIVE_EXPIRY_KEY: expire_at,
+                        EXCLUSIVE_VALUE_TYPE_KEY: value_type,
+                    }
+                )
                 stmt = self._get_upsert_stmt(key, val)
                 await session.execute(stmt)
                 return True
+
+    def _decode_exclusive_value(self, result_dict: dict) -> str | bytes:
+        raw_value = result_dict.get(EXCLUSIVE_VALUE_KEY, "")
+        if not isinstance(raw_value, str):
+            return raw_value
+        if result_dict.get(EXCLUSIVE_VALUE_TYPE_KEY) == _EXCLUSIVE_TYPE_BYTES:
+            return self._decode_value(raw_value)
+        # Preserve literal strings for explicit str entries and legacy untagged envelopes.
+        return raw_value
 
     async def get(self, key: str) -> str | bytes | None:
         await self._create_table_if_not_exist()
@@ -143,7 +208,7 @@ class DbBasedKVStore(BaseKVStore):
                 if not isinstance(result_dict, dict):
                     return rec.value
                 if EXCLUSIVE_EXPIRY_KEY in result_dict:
-                    return result_dict.get(EXCLUSIVE_VALUE_KEY, "")
+                    return self._decode_exclusive_value(result_dict)
             except json.JSONDecodeError:
                 pass
             return self._decode_value(rec.value)
@@ -270,7 +335,11 @@ class DbBasedKVStore(BaseKVStore):
             if self._table_created:
                 return
             async with self.engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
+                if self.engine.dialect.name == "sqlite":
+                    # Two engines can open the same new file before either has created the table.
+                    await conn.execute(CreateTable(KVStoreTable.__table__, if_not_exists=True))
+                else:
+                    await conn.run_sync(Base.metadata.create_all)
             self._table_created = True
 
     def pipeline(self):

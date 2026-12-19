@@ -84,3 +84,33 @@ def test_exec_restores_signals_ignored_by_python_startup(terminal, monkeypatch):
     monkeypatch.setattr(module.signal, "SIGPIPE", 1234, raising=False)
     module.main()
     module.signal.signal.assert_any_call(1234, module.signal.SIG_DFL)
+
+def test_joins_owned_process_group_before_detach_and_exec(terminal, monkeypatch):
+    arguments = ["/bin/sh", "-c", "echo 'literal $HOME ; text'"]
+    monkeypatch.setattr(
+        module.sys, "argv",
+        ["helper.py", module.JOIN_PROCESS_GROUP_FLAG, "4567", *arguments],
+    )
+    monkeypatch.setattr(module.os, "setpgid", Mock())
+    order = Mock()
+    order.attach_mock(module.os.setpgid, "join")
+    order.attach_mock(terminal, "detach")
+    order.attach_mock(module.os.close, "close")
+    order.attach_mock(module.os.execv, "exec")
+    module.main()
+    assert [item[0] for item in order.mock_calls] == ["join", "detach", "close", "exec"]
+    module.os.setpgid.assert_called_once_with(0, 4567)
+    module.os.execv.assert_called_once_with(arguments[0], arguments)
+
+
+def test_failed_group_join_does_not_execute_the_command(terminal, monkeypatch):
+    monkeypatch.setattr(
+        module.sys, "argv",
+        ["helper.py", module.JOIN_PROCESS_GROUP_FLAG, "4567", "/bin/sh", "-c", "echo hi"],
+    )
+    monkeypatch.setattr(module.os, "setpgid", Mock(side_effect=PermissionError("denied")))
+    with pytest.raises(PermissionError):
+        module.main()
+    terminal.assert_not_called()
+    module.os.execv.assert_not_called()
+

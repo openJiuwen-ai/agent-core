@@ -58,7 +58,7 @@ def test_final_publication_contains_native_package_within_run(tmp_path, existing
     assert payload["published_best_score"] == 1.0
     assert state["publication_status"] == "published"
     plugin = load_plugin_package(find_plugin_manifest(published))
-    assert plugin.prompt_sections[0].content["en"] == "Retained policy"
+    assert plugin.prompt_sections[0].content["cn"] == "Retained policy"
     assert {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()} == before
 
     published_before = {p.relative_to(published): p.read_bytes() for p in published.rglob("*") if p.is_file()}

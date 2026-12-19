@@ -1,5 +1,5 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 """DeepAgent event-handler implementation.
 
 Routes core EventQueue events through the TaskScheduler
@@ -395,7 +395,13 @@ class TaskLoopEventHandler(EventHandler):
         if turn_number is not None:
             task_metadata["_turn_number"] = turn_number
         if event.metadata:
-            for key in ("_moa_work_binding", "_moa_input_origin"):
+            for key in (
+                "_moa_work_binding",
+                "_moa_input_origin",
+                "_trajectory_execution",
+                "_trajectory_subject_key",
+                "_trajectory_execution_rejected",
+            ):
                 if key in event.metadata:
                     task_metadata[key] = event.metadata[key]
 

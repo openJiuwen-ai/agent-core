@@ -1,0 +1,1 @@
+- The same holds when you are assigned as a reviewer: you may use `view_task(action=in_review)` to read the pending task out to the controller, but the `verify_task` verdict must come from the controller — never decide pass or fail yourself.

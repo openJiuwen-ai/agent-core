@@ -16,12 +16,21 @@ need (the framework narrows the payload), which these tests exercise directly.
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session import InteractiveInput
+from openjiuwen.core.session.agent import Session
 from openjiuwen.agent_teams.harness import HarnessState, NativeHarness
+from openjiuwen.extensions.observability.span_context import (
+    TrajectoryExecution,
+    advance_context_window,
+    current_context_window_messages,
+    current_trajectory_execution,
+)
+from openjiuwen.harness.execution_subject import ExecutionSubject, execution_subject_scope
 from tests.unit_tests.agent_teams.harness.fixtures import (
     drain_outputs,
     make_spec,
@@ -102,12 +111,38 @@ async def test_state_callback_receives_session_id_when_declared() -> None:
 
 
 @pytest.mark.asyncio
-async def test_followup_round_emits_second_started_without_returning_to_idle() -> None:
+async def test_followup_round_emits_second_started_without_returning_to_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A follow-up keeps the harness RUNNING: round started fires twice, state stays."""
     await Runner.start()
     try:
         harness = NativeHarness(make_spec())
-        fake = await start_harness(harness, sleep_seconds=0.05)
+        subject = ExecutionSubject(
+            session_id="followup-team-session",
+            subject_id="team-member:followup",
+            display_name="followup",
+            kind="team_member",
+        )
+        with execution_subject_scope(subject):
+            fake = await start_harness(harness, sleep_seconds=0.05)
+        original_invoke = fake.invoke
+        observed: list[tuple[tuple[str, str], str, int, str | None]] = []
+
+        async def invoke_with_window(inputs: dict[str, Any], session: Session, **kwargs: Any) -> dict[str, Any]:
+            execution = current_trajectory_execution()
+            assert execution is not None
+            window = advance_context_window(
+                session_id=execution.session_id,
+                subject_id=execution.subject_id,
+                window_id=inputs["query"],
+                messages=[{"message_id": inputs["query"]}],
+            )
+            assert window is not None
+            observed.append((execution.key, window[0], window[1], window[2]))
+            return await original_invoke(inputs, session, **kwargs)
+
+        monkeypatch.setattr(fake, "invoke", invoke_with_window)
 
         states: list = []
         rounds: list = []
@@ -127,6 +162,11 @@ async def test_followup_round_emits_second_started_without_returning_to_idle() -
             assert await wait_for_state(harness, HarnessState.RUNNING)
             await harness.send("q2", immediate=False)
             assert await wait_for_state(harness, HarnessState.IDLE)
+            assert len(observed) == 2
+            subject_key, epoch, _, _ = observed[0]
+            assert subject_key == (subject.session_id, subject.subject_id)
+            assert observed == [(subject_key, epoch, 1, None), (subject_key, epoch, 2, "q1")]
+            assert current_context_window_messages(session_id=subject_key[0], subject_id=subject_key[1]) is None
         finally:
             await harness.stop()
             await consumer
@@ -273,5 +313,86 @@ async def test_subscribers_cleared_on_stop() -> None:
 
         await harness.stop()
         assert not harness._events.callbacks.get("harness.state")
+    finally:
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["user", "completion", "cancel"])
+async def test_idle_round_keeps_trajectory_until_async_tool_exits(
+    trigger: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await Runner.start()
+    try:
+        harness = NativeHarness(make_spec())
+        subject = ExecutionSubject(
+            session_id="async-team",
+            subject_id="team-member:async-team:team:team-leader",
+            display_name="Leader",
+            kind="team_leader",
+        )
+        with execution_subject_scope(subject):
+            fake = await start_harness(harness)
+        original_invoke = fake.invoke
+        release_background = asyncio.Event()
+        commits: asyncio.Queue[tuple[TrajectoryExecution, str, int]] = asyncio.Queue()
+
+        async def finish_background() -> str:
+            await release_background.wait()
+            return "workflow finished"
+
+        async def invoke(inputs: dict[str, Any], session: Session, **kwargs: Any) -> dict[str, Any]:
+            execution = current_trajectory_execution()
+            assert execution is not None
+            query = inputs["query"]
+            if query == "launch":
+                harness.launch_async_tool("workflow", finish_background, tool_name="swarmflow", description="test")
+            position = advance_context_window(
+                session_id=execution.session_id,
+                subject_id=execution.subject_id,
+                window_id=query,
+                messages=[{"message_id": query}],
+            )
+            assert position is not None
+            commits.put_nowait((execution, position[0], position[1]))
+            return await original_invoke(inputs, session, **kwargs)
+
+        monkeypatch.setattr(fake, "invoke", invoke)
+        consumer = asyncio.create_task(drain_outputs(harness, []))
+        try:
+            await harness.send("launch")
+            execution, epoch, sequence = await asyncio.wait_for(commits.get(), timeout=3)
+            assert execution.key == (subject.session_id, subject.subject_id)
+            assert sequence == 1
+            assert await wait_for_state(harness, HarnessState.IDLE)
+            background = harness.async_tool_runtime._tasks["workflow"]
+            assert not background.done()
+            assert harness._interaction_trajectory_execution == execution
+
+            next_sequence = 2
+            if trigger == "user":
+                await harness.send("continue")
+                assert await asyncio.wait_for(commits.get(), timeout=3) == (execution, epoch, next_sequence)
+                assert await wait_for_state(harness, HarnessState.IDLE)
+                assert not background.done()
+                next_sequence += 1
+
+            if trigger == "cancel":
+                assert await harness.async_tool_runtime.cancel("workflow")
+            else:
+                release_background.set()
+                assert await asyncio.wait_for(commits.get(), timeout=3) == (execution, epoch, next_sequence)
+
+            done, _ = await asyncio.wait((background,), timeout=3)
+            assert done
+            assert await wait_for_state(harness, HarnessState.IDLE)
+            assert commits.empty()
+            assert current_context_window_messages(
+                session_id=subject.session_id, subject_id=subject.subject_id,
+            ) is None
+        finally:
+            await harness.stop()
+            await consumer
     finally:
         await Runner.stop()

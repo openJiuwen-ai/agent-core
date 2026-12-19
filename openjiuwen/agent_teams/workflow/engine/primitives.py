@@ -78,11 +78,23 @@ _current_phase: ContextVar[str | None] = ContextVar("wf_current_phase", default=
 # rather than silently truncating — a bounded fan-out keeps one call from
 # spawning an unbounded agent fleet by accident.
 _MAX_FANOUT = 4096
-# Seconds the cancel path of ``parallel()`` waits for branch tasks to actually
-# terminate before the engine unwinds (see its ``except CancelledError``). A
-# slow-to-finish branch would otherwise hold the teardown hostage for its
-# whole natural run; the cap bounds the drain.
+# Seconds the abort path of ``parallel()`` / ``pipeline()`` waits for branch
+# tasks to actually terminate before the engine unwinds (see ``_ABORT_SIGNALS``
+# below). A slow-to-finish branch would otherwise hold the teardown hostage for
+# its whole natural run; the cap bounds the drain.
 _BRANCH_DRAIN_TIMEOUT = 2.0
+
+# Exceptions that trigger the sibling cancel+drain before unwinding.
+# ``CancelledError`` covers driver cancellation; ``WorkflowAborted`` and
+# ``BudgetExhausted`` are the engine's own abort signals (pause/stop and the
+# token ceiling). Both inherit ``BaseException`` — not ``Exception`` — so a
+# branch's ``except Exception`` guard never maps them to ``None``, and
+# ``asyncio.gather`` propagates a child's non-cancel exception immediately
+# while the other children keep running. Catching them here lets every engine
+# abort path cancel and drain the siblings before teardown closes the backend
+# sessions (runner.py finally: backend.aclose()), mirroring the driver-cancel
+# path.
+_ABORT_SIGNALS = (asyncio.CancelledError, WorkflowAborted, BudgetExhausted)
 
 
 @dataclass
@@ -1982,7 +1994,7 @@ async def parallel(thunks: Sequence[Callable[[], Awaitable]]) -> list:
     ]
     try:
         return await asyncio.gather(*branch_tasks)
-    except asyncio.CancelledError:
+    except _ABORT_SIGNALS:
         for bt in branch_tasks:
             bt.cancel()
         # Drain the branches before unwinding: the engine's teardown closes the
@@ -2021,7 +2033,20 @@ async def pipeline(items: Sequence, *stages: Callable) -> list:
             # still propagates; the first throwing stage drops THIS item only.
             return None
 
-    return await asyncio.gather(*[chain(i, it) for i, it in enumerate(items)])
+    # Same backstop as parallel(): create the chain tasks explicitly so an
+    # abort (driver cancel, WorkflowAborted, BudgetExhausted) unwinding out of
+    # pipeline() can cancel and drain them. The engine's teardown closes the
+    # backend sessions (runner.py finally: backend.aclose()), so a chain still
+    # alive here would hit "unknown session" on its next send_turn and leak its
+    # in-flight LLM call.
+    chain_tasks = [asyncio.create_task(chain(i, it)) for i, it in enumerate(items)]
+    try:
+        return await asyncio.gather(*chain_tasks)
+    except _ABORT_SIGNALS:
+        for ct in chain_tasks:
+            ct.cancel()
+        await asyncio.wait(chain_tasks, timeout=_BRANCH_DRAIN_TIMEOUT)
+        raise
 
 
 # ─────────────────────── ergonomic fan-out ───────────────────────

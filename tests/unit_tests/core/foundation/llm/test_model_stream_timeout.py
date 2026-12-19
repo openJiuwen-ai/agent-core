@@ -12,6 +12,8 @@ from openjiuwen.core.foundation.llm import (
     Model,
     ModelClientConfig,
     ModelRequestConfig,
+    ModelStreamEvent,
+    ModelStreamEventKind,
     ProviderType,
 )
 
@@ -167,6 +169,35 @@ async def test_model_stream_role_only_delta_does_not_satisfy_first_token_timeout
 
 
 @pytest.mark.asyncio
+async def test_update_only_chunks_neither_start_nor_extend_the_stream_clock():
+    updates = AssistantMessageChunk(stream_events=(ModelStreamEvent(kind=ModelStreamEventKind.RESPONSE_STARTED),))
+
+    async def updates_then_stall_stream(**kwargs):
+        for _ in range(3):
+            yield updates
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.2)
+        yield AssistantMessageChunk(content="late-token")
+
+    model = _build_model_with_stream(
+        updates_then_stall_stream,
+        first_timeout=0.1,
+        idle_timeout=1.0,
+    )
+    received = []
+
+    with pytest.raises(BaseError) as exc_info:
+        async for chunk in model.stream(messages=[]):
+            received.append(chunk)
+
+    # The caller gets the updates, but they are no output and no chunk in the timeout's count.
+    message = str(exc_info.value)
+    assert received == [updates] * 3
+    assert "stage=first_token" in message
+    assert re.search(r"\bchunk_count=0\b", message)  # not token_chunk_count
+
+
+@pytest.mark.asyncio
 async def test_model_stream_heartbeat_deltas_do_not_reset_idle_timeout():
     async def heartbeat_stream(**kwargs):
         yield AssistantMessageChunk(content="token")
@@ -228,3 +259,27 @@ async def test_model_stream_consumer_time_does_not_count_against_idle_budget():
         await asyncio.sleep(0.1)
 
     assert received == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_model_stream_does_not_swallow_cancel_on_immediate_chunk():
+    """Python 3.11 asyncio.wait_for swallows task.cancel() when a buffered chunk resolves on the same tick."""
+    async def immediate_then_slow_stream(**kwargs):
+        yield AssistantMessageChunk(content="chunk-1")
+        await asyncio.sleep(5.0)
+        yield AssistantMessageChunk(content="chunk-2")
+
+    model = _build_model_with_stream(
+        immediate_then_slow_stream,
+        first_timeout=30.0,
+        idle_timeout=30.0,
+    )
+
+    async def _consume():
+        return [chunk.content async for chunk in model.stream(messages=[])]
+
+    task = asyncio.create_task(_consume())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)

@@ -1,6 +1,10 @@
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.session.internal.workflow import WorkflowSession, NodeSession
-from openjiuwen.core.session.state.base import ReadableStateLike
+from openjiuwen.core.session.state.base import (
+    ReadableStateLike,
+    InMemoryCommitState,
+    InMemoryStateLike,
+)
 from openjiuwen.core.session import get_by_schema
 from openjiuwen.core.session.utils import update_dict, root_to_index
 from openjiuwen.core.single_agent import AgentCard
@@ -335,5 +339,20 @@ class TestSession:
             "workflow_state": {},
             "workflow_state_updates": {},
             "trace_state": {}}
+
+    @staticmethod
+    def test_set_state_with_empty_dict_clears_stale_state():
+        state = InMemoryStateLike()
+        state.update({"a": 1})
+        # 恢复空快照时必须真正清空旧状态，而不是被当成“没传值”跳过。
+        state.set_state({})
+        assert state.get_state() == {}
+
+    @staticmethod
+    def test_set_updates_with_empty_dict_clears_stale_updates():
+        commit_state = InMemoryCommitState()
+        commit_state.update_by_id("node1", {"a": 1})
+        commit_state.set_updates({})
+        assert commit_state.get_updates() == {}
 
 

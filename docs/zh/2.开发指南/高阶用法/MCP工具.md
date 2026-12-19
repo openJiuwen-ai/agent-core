@@ -18,6 +18,10 @@ MCP（Model Context Protocol）是一种用于在AI智能体与外部工具/服�
 
 ## 2. 环境准备与核心依赖
 
+SSE 和 Streamable HTTP 默认校验远端服务的 HTTPS 证书。若某个 MCP Server 需要例外，
+可在它的 `McpServerConfig` 上设置 `params={"server_tls_verify": False}`。
+此时客户端无法验证该服务的身份。删除该参数或设为 `True` 后，新建连接恢复校验。
+
 ### 安装依赖
 
 ```bash
@@ -132,6 +136,7 @@ McpServerConfig 包含以下核心配置项：
 | `params` | dict | 额外参数（如 StdioServerParameters 的 command/args） |
 | `auth_headers` | dict | HTTP认证Header（仅SSE/StreamableHttp） |
 | `auth_query_params` | dict[str, str] | HTTP认证Query参数 |
+| `allowed_tools` | list[str] \| None | 工具白名单（见 4.7） |
 
 ### 4.1 基于 SSE 的远程服务对接
 
@@ -208,25 +213,55 @@ mcp_config = McpServerConfig(
 
 ### 4.6 工具调用超时配置
 
+`call_timeout` 接受有限正数或 `None`；显式新字段优先于旧 `properties["resilience"]["timeout_s"]`。例如设为 120 秒时，客户端通信为 120 秒，框架外层为 132 秒。
+
 MCP 工具调用有两层超时，理解二者关系可避免"长调用仍被掐断"的困惑（issue #1976）：
 
 | 层级 | 配置方式 | 作用范围 | 默认值 |
 |------|---------|---------|--------|
 | **单次调用超时** | 客户端 `call_tool(..., timeout=秒)` | 单个工具调用，客户端内以 `asyncio.timeout` 包裹 | `NO_TIMEOUT`(-1)：**无单次上限**（与 Streamable HTTP 及 MCP SDK 默认一致）；stdio/playwright 配置了 `params["timeout_s"]` 时按配置值兜底；SSE 固定 60s 兜底 |
-| **卡片级超时** | `ToolCard.properties["resilience"]["timeout_s"]` | `tool.invoke` 的外层调用预算 | `DEFAULT_TOOL_CALL_TIMEOUT`（300s，可用环境变量覆盖）；`timeout_s: null` 表示豁免（仍受 `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT`=3600s 硬上限约束） |
+| **卡片级超时** | `ToolCard.call_timeout` | `tool.invoke` 的外层调用预算 | `DEFAULT_TOOL_CALL_TIMEOUT`（300s，可用环境变量覆盖）；`call_timeout: null` 表示豁免（仍受 `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT`=3600s 硬上限约束） |
 
-**解析顺序**：MCP 工具经 `AbilityManager` 执行时，先解析卡片级预算并转发给客户端的单次调用等待——客户端按确切预算抛出精确的超时错误。外层 `fail_after` 只是硬性兜底：它比转发的预算多一段清理余量（预算的 10%，限制在 5–60s），因此只要客户端超时后的清理在余量内完成，就由客户端的单次等待上报自己的超时；否则外层以通用文本终止调用。对于忽略 `timeout` 参数的客户端，外层仍会终止调用。上报的时长始终是卡片级预算；客户端有自己的消息时（stdio、playwright）追加在后，例如 `Tool 'solve' timed out after 300.0s (stdio call_tool 'solve' did not complete within 300s)`。客户端抛出的 `TimeoutError` 一律按调用预算到期解读；其他客户端失败保留各自的错误文本。豁免工具（`timeout_s: null`）不加余量：`MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT` 是绝对上限。两条执行路径（注册工具与 resource_mgr 回退）行为一致。直接使用客户端时，自行向 `call_tool` 传 `timeout`。
+**解析顺序**：MCP 工具经 `AbilityManager` 执行时，先解析卡片级预算并转发给客户端的单次调用等待——客户端按确切预算抛出精确的超时错误。外层 `fail_after` 只是硬性兜底：它比转发的预算多一段清理余量（预算的 10%，限制在 5–60s），因此只要客户端超时后的清理在余量内完成，就由客户端的单次等待上报自己的超时；否则外层以通用文本终止调用。对于忽略 `timeout` 参数的客户端，外层仍会终止调用。上报的时长始终是卡片级预算；客户端有自己的消息时（stdio、playwright）追加在后，例如 `Tool 'solve' timed out after 300.0s (stdio call_tool 'solve' did not complete within 300s)`。客户端抛出的 `TimeoutError` 一律按调用预算到期解读；其他客户端失败保留各自的错误文本。豁免工具（`call_timeout: null`）不加余量：`MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT` 是绝对上限。两条执行路径（注册工具与 resource_mgr 回退）行为一致。直接使用客户端时，自行向 `call_tool` 传 `timeout`。
 
 ```python
 # 长耗时工具示例：分钟级仿真求解。
 # 1) 推荐：在卡片上声明一次预算（秒）。
-card.properties = {"resilience": {"timeout_s": 300}}
+card.call_timeout = 300
 
 # 2) 或直接调用客户端时传单次超时。
 result = await client.call_tool("solve_flowsheet", {"sim": "Sim 1"}, timeout=300.0)
 ```
 
-**建议**：对合法运行数分钟的工具（仿真求解、批处理、模型推理），将 `resilience.timeout_s` 设为覆盖预期时长——短工具保持默认快速失败，长工具按配置的预算等待，而不是被连接级 HTTP 超时掐断。
+**建议**：对合法运行数分钟的工具（仿真求解、批处理、模型推理），将 `call_timeout` 设为覆盖预期时长——短工具保持默认快速失败，长工具按配置的预算等待，而不是被连接级 HTTP 超时掐断。
+
+### 4.7 工具白名单（allowed_tools）
+
+一个 MCP 服务器可能托管大量工具，全部注入上下文会占用 token 且扩大误调用面。`allowed_tools` 控制**哪些工具进入模型上下文**：
+
+- 填写**服务器上的底层工具名**（不带 `mcp_<server_name>_` 前缀）；
+- `None`（默认）：加载服务器列出的全部工具，行为与历史版本完全一致；
+- `[]`：一个工具都不加载；
+- 白名单外的工具既不会出现在模型可见的工具列表中，被调用时也会被直接拦截报错；
+- 配置了服务器上不存在的工具名会被静默忽略。
+
+```python
+mcp_config = McpServerConfig(
+    server_id="power-grid-server",
+    server_name="power-grid",
+    server_path="http://127.0.0.1:8001/mcp",
+    client_type="streamable-http",
+    allowed_tools=["get_node_voltage"],  # 服务器上有 10 个工具，只暴露这一个
+)
+```
+
+> 注意：`allowed_tools` 是 Agent 级（AbilityManager）过滤，工具仍会注册进全局资源注册表。
+> 注册表存储的配置会剥离该字段（只保留连接身份），因此多个 Agent 共享同一 `server_id`
+> 时可以各自配置不同的白名单、互不继承；仅 `allowed_tools` 不同的重复注册也不会触发
+> 配置一致性校验报错（连接参数不同仍会报错）。对已挂载的同名 server 重复 `add()` 时，
+> 挂载保持首个配置，但入参声明的白名单仍会生效——策略应用到已挂载 server 的
+> `server_id` 上（`server_id` 缺省时会重新生成，故按入参 id 落键将不可见），可用于
+> 收紧，且不会产生孤儿策略条目。
 
 ---
 
@@ -405,4 +440,3 @@ print(f"原始返回: {result}")  # 确认返回内容
 ### @openjiuwen/agent-core
 **源码仓库**：https://gitcode.com/openJiuwen/agent-core/tree/develop/openjiuwen/core/foundation/tool/mcp  
 openjiuwen MCP 相关实现位于 `openjiuwen/core/foundation/tool/mcp/` 目录。
-

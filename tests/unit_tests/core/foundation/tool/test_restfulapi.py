@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import aiohttp
 import pytest
+from pydantic import BaseModel, Field
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, ValidationError
@@ -275,6 +276,40 @@ class TestRestFulApi:
                 assert "headers" in result
                 assert result["headers"]["Content-Type"] == "application/json"
                 assert result["data"] == response_data
+
+    @pytest.mark.parametrize(("key", "aliases"), [
+        ("itemId", {"alias": "itemId"}),
+        ("itemId", {"validation_alias": "itemId"}),
+        ("item_id", {"serialization_alias": "wire_id"}),
+        ("itemId", {"validation_alias": "itemId", "serialization_alias": "wire_id"}),
+    ])
+    async def test_invoke_substitutes_pydantic_path_alias(self, key, aliases):
+        class Params(BaseModel):
+            item_id: int = Field(**aliases, json_schema_extra={"location": "path"})
+            page: int = Field(default=2, json_schema_extra={"location": "query"})
+
+        card = RestfulApiCard(
+            name="get_item", method="GET", url=f"https://example.com/items/{{{key}}}", input_params=Params
+        )
+        session = self._create_mocked_session_context(self._create_json_response({"ok": True}))
+        with patch("aiohttp.ClientSession", return_value=session), self._ssl_mock_context():
+            await RestfulApi(card).invoke({key: 7})
+
+        assert session.request.call_args.args[1] == "https://example.com/items/7?page=2"
+
+    async def test_invoke_keeps_path_and_query_values_when_serialization_aliases_swap(self):
+        class Params(BaseModel):
+            item_id: int = Field(serialization_alias="page", json_schema_extra={"location": "path"})
+            page: int = Field(serialization_alias="item_id", json_schema_extra={"location": "query"})
+
+        card = RestfulApiCard(
+            name="get_item", method="GET", url="https://example.com/items/{item_id}", input_params=Params
+        )
+        session = self._create_mocked_session_context(self._create_json_response({"ok": True}))
+        with patch("aiohttp.ClientSession", return_value=session), self._ssl_mock_context():
+            await RestfulApi(card).invoke({"item_id": 7, "page": 2})
+
+        assert session.request.call_args.args[1] == "https://example.com/items/7?page=2"
 
     @pytest.mark.asyncio
     async def test_invoke_passes_proxy_to_request(self, restful_api):
@@ -1723,6 +1758,39 @@ class TestRestfulApiHttpMethods:
 
 class TestRestfulApiPathParameterValidation:
     """Test path parameter validation"""
+
+    @staticmethod
+    def test_pydantic_path_parameter_matches_url_alias():
+        class Params(BaseModel):
+            item_id: int = Field(alias="itemId", json_schema_extra={"location": "path"})
+
+        card = RestfulApiCard(name="get_item", url="https://example.com/items/{itemId}", input_params=Params)
+
+        assert card.input_params is Params
+        assert RestfulApi.get_parameters_by_location(card)["path"] == [
+            {"name": "itemId", "type": "integer", "description": "", "required": True, "default": None}
+        ]
+
+    @staticmethod
+    def test_pydantic_query_parameters_without_url_placeholders():
+        class Params(BaseModel):
+            page: int = Field(default=2, description="Page number", json_schema_extra={"location": "query"})
+
+        card = RestfulApiCard(name="list_items", url="https://example.com/items", input_params=Params)
+
+        assert RestfulApi.get_parameters_by_location(card)["query"] == [
+            {"name": "page", "type": "integer", "description": "Page number", "required": False, "default": 2}
+        ]
+
+    @staticmethod
+    def test_pydantic_query_field_cannot_satisfy_path_parameter():
+        class Params(BaseModel):
+            item_id: int = Field(json_schema_extra={"location": "query"})
+
+        with pytest.raises(ValidationError) as exc_info:
+            RestfulApiCard(name="get_item", url="https://example.com/items/{item_id}", input_params=Params)
+
+        assert exc_info.value.code == StatusCode.TOOL_RESTFUL_API_CARD_CONFIG_INVALID.code
 
     @staticmethod
     def test_url_with_path_param_but_no_schema_raises_error():

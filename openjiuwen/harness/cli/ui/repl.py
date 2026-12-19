@@ -375,7 +375,7 @@ async def _subcmd_run(
                 api_key=cfg.api_key,
                 api_base=cfg.api_base,
                 timeout=config.model_timeout_secs,
-                verify_ssl=False,
+                ssl_cert=cfg.ssl_cert,
             ),
             model_config=ModelRequestConfig(
                 model=cfg.model,

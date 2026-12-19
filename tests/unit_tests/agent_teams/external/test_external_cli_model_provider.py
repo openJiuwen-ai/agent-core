@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from openjiuwen.agent_teams.schema.team import ExternalCliModelConfig
 from openjiuwen.agent_teams.spawn.external_cli_spawn import (
     _external_cli_provider_name,
     _team_model_config_to_external,
@@ -106,3 +107,37 @@ def test_resolved_provider_name_is_codex_bare_key_safe():
     from openjiuwen.harness_providers.codex.options import _BARE_KEY_RE
 
     assert _BARE_KEY_RE.fullmatch(_external_cli_provider_name(_client_config(), cli_agent="codex"))
+
+
+def _leader_ctx(*, cli_agent: str, client_provider: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        member_name="team_leader",
+        cli_agent=cli_agent,
+        builtin_model=None,
+        member_model=_member_model(_client_config(client_provider=client_provider)),
+        fallback_member_model=None,
+    )
+
+
+@pytest.mark.level0
+@pytest.mark.parametrize(
+    ("cli_agent", "client_provider", "uses_pool"),
+    [
+        ("claude", "OpenAI", False),
+        ("claude", "Anthropic", True),
+        ("codex", "OpenAI", True),
+        ("codex", "Anthropic", False),
+    ],
+)
+def test_pool_model_is_used_only_when_the_cli_speaks_its_protocol(cli_agent, client_provider, uses_pool):
+    """A leader's pool model is drawn without the CLI's provider filter; an incompatible one is dropped."""
+    from openjiuwen.agent_teams.spawn.external_cli_spawn import _resolve_member_models
+
+    static = ExternalCliModelConfig(model="static-model")
+    cli_cfg = SimpleNamespace(external_model_config=static)
+
+    primary, _ = _resolve_member_models(_leader_ctx(cli_agent=cli_agent, client_provider=client_provider), cli_cfg)
+
+    assert (primary.model == "deepseek-v4-flash") is uses_pool
+    if not uses_pool:
+        assert primary is static

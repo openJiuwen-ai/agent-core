@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 # previous behaviour.
 PARENT_SYS_OPERATION_EXTRAS_KEY = "_parent_sys_operation"
 EXTENSION_BUS_EXTRAS_KEY = "openjiuwen.extension_bus"
+SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY = "_system_prompt_sections"
 
 
 def parent_sys_operation(context: Any) -> Any:

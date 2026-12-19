@@ -138,6 +138,32 @@ def test_category_and_trace_routing_are_independent() -> None:
     assert _span_names(trajectory) == ["team.run"]
 
 
+def test_member_routing_isolates_spans_and_conversion_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openjiuwen.agent_evolving.trajectory import processor as processor_module
+
+    processor = TrajectorySpanProcessor(max_pending_spans=1)
+    first = processor.subscribe(include_span_categories={"llm"}, trace_id="1", member_name="first")
+    other = processor.subscribe(include_span_categories={"llm"}, trace_id="1", member_name="other")
+    convert = processor_module._span_to_otlp
+
+    def convert_with_failure(span):
+        if span.name == "chat broken":
+            raise ValueError("conversion failed")
+        return convert(span)
+
+    monkeypatch.setattr(processor_module, "_span_to_otlp", convert_with_failure)
+    processor.on_end(_span("chat other", span_id=2, attributes={semconv.AT_MEMBER_NAME: "other"}))
+    processor.on_end(_span("chat broken", span_id=3, attributes={semconv.AT_MEMBER_NAME: "other"}))
+    processor.on_end(_span("chat first", span_id=4, attributes={semconv.GEN_AI_AGENT_NAME: "first"}))
+
+    trajectory, issues = processor.drain(first)
+    assert _span_names(trajectory) == ["chat first"]
+    assert not issues
+    trajectory, issues = processor.drain(other)
+    assert _span_names(trajectory) == ["chat other"]
+    assert [issue["code"] for issue in issues] == ["span_conversion_error"]
+
+
 def test_contextvar_fanout_does_not_leak_to_child_after_unsubscribe() -> None:
     processor = TrajectorySpanProcessor()
     subscription = processor.subscribe(include_span_categories={"llm"})

@@ -69,9 +69,10 @@ def _write_private(path: Path, content: str) -> None:
 
     ``O_NOFOLLOW`` makes the open fail rather than write through a symlink
     someone else planted, and the explicit mode keeps the umask from widening
-    the result.
+    the result. The flag is POSIX-only: ``os`` exposes no ``O_NOFOLLOW`` on
+    Windows, so fall back to 0 there instead of crashing the adapter.
     """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(content)

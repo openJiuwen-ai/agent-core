@@ -10,10 +10,14 @@ from openjiuwen.harness.prompts.tools.base import ToolMetadataProvider
 
 def _schema_free_search(lang: str) -> Dict[str, Any]:
     desc = {
-        "cn": "搜索查询文本。保留实体及意图（例如股票代码和股价）；需要时添加日期，但日期关键词不能替代来源时间核验。",
+        "cn": (
+            "保留查询的实体及意图。时效查询按本轮可信时间按需加日期，优先遵循用户指定的历史区间。"
+            "日期关键词不能替代来源时间核验。"
+        ),
         "en": (
             "Free search query with the entity and intent (for example a ticker and stock price). "
-            "Add dates when useful; date keywords do not verify source freshness."
+            "For time-sensitive queries, add dates when useful based on a trusted timestamp for this turn. "
+            "Honor a user-specified historical range. Date keywords do not verify source freshness."
         ),
     }[lang]
     max_desc = {"cn": "最大结果数（1-20）。", "en": "Maximum number of results (1-20)."}[lang]
@@ -130,14 +134,16 @@ class PaidSearchMetadataProvider(ToolMetadataProvider):
             "cn": (
                 "配置 API 时这是首选联网搜索工具；对搜索、最新、当前信息任务应先调用 paid_search，再考虑 free_search 兜底。"
                 f"付费搜索，可用 provider={choices}；优先使用 auto，不要指定未列出的供应商。"
-                "当用户询问最新、当前、今年、实时、近期等信息时，query 必须使用系统提示中的当前年份或日期；"
+                "查询最新、当前、今年、实时或近期信息时，在 query 中用本轮可信时间的年份或日期。"
+                "用户指定历史区间时按该区间查询；缺少可信时间时先确认日期。"
             ),
             "en": (
                 f"Paid search with provider={choices}. Prefer auto; do not select unlisted providers. "
                 "When available, this is the preferred web search tool; call it before free_search for search, latest, "
                 "current, or recent-information tasks. "
-                "For latest/current/this-year/recent information, the query must use the current year "
-                "or date from the system prompt. "
+                "For latest/current/this-year/recent information, put the year or date from this turn's "
+                "trusted timestamp in the query. Honor a user-specified historical range. "
+                "Establish the date first if no trusted timestamp is available."
             ),
         }[language]
 
@@ -152,30 +158,17 @@ class FetchWebpageMetadataProvider(ToolMetadataProvider):
     def get_description(self, language: str = "cn") -> str:
         return {
             "cn": (
-                "按需要读取原始来源，返回状态码、标题和正文文本。通常先通过搜索发现相关 URL，"
-                "不要只依赖摘要或猜测文章 URL；证据足够即可停止，不必抓取多个页面。可设置 max_chars=0 关闭截断，也可以调大 "
-                "timeout_seconds 处理慢站点。"
-                "适用场景：文档、博客、新闻、API 参考等普通网页。"
-                "Content status 与 HTTP 状态不同；验证码、WAF、登录限制或动态空壳不是有效证据。"
-                "保留来源链接与表格字段；缺失值不得用相邻数字补全，也不能把过期行情说成实时行情。"
-                "代码仓地址（GitHub/GitLab/Gitee/Gitcode/Bitbucket 等）一般不适合用本工具——"
-                "网页只能看到渲染后的目录页;要读源码、看历史、跨文件搜索，"
-                "更顺手的方式是用 shell 工具(bash 或 powershell)执行 `git clone` 拉到本地。"
+                "抓取已知 URL 的状态码、标题和正文。HTTP 状态与内容状态不同，验证码、登录限制或空壳页面不能作证据。"
+                "读完相关来源，保留链接和字段对应关系。不得补写缺项、用相邻数字代替，或把过期数据当实时数据。"
+                "证据足够即停止，阅读仓库源码优先用 git clone。"
             ),
             "en": (
-                "Fetch webpage text content from a URL and return status, title, and plain text. "
-                "Read relevant sources only as needed, usually after search discovers their URLs. "
-                "Do not reason only from snippets or guess article URLs; stop when evidence is sufficient. "
-                "Set max_chars=0 to disable clipping and "
-                "use a larger timeout_seconds for slow pages. "
-                "Best fit: documentation, blog posts, news, API references, and similar general web content. "
-                "Content status is distinct from HTTP status: challenges, authentication "
-                "and empty shells are not evidence. "
-                "Preserve source links and field associations; never fill missing fields with adjacent numbers "
-                "or present stale observations as live data. "
-                "Git repository URLs (GitHub/GitLab/Gitee/Gitcode/Bitbucket, etc.) are usually a poor fit - "
-                "the webpage only shows a rendered file tree, while reading source, history, or searching across "
-                "files is far easier after a local `git clone` via the shell tool (bash or powershell)."
+                "Fetch a known URL's status/title/text. Content status is distinct from HTTP status: "
+                "challenges, authentication and empty shells are not evidence. "
+                "Read relevant sources fully; preserve links "
+                "and field associations. Never invent missing fields or substitute adjacent numbers "
+                "or present stale data as live. Stop when evidence suffices; prefer git clone for "
+                "repository sources."
             ),
         }[language]
 

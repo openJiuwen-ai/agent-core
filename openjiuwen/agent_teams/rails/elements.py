@@ -43,6 +43,7 @@ from openjiuwen.agent_teams.rails.team_context import (
     get_expert_catalog,
     get_messager,
     get_reliability_components,
+    get_reliability_pending,
     get_swarmflow_budget,
     get_swarmflow_concurrency_governor,
     get_swarmflow_human_base_spec,
@@ -220,7 +221,8 @@ def build_team_policy_rail(params: dict[str, Any], context: Any) -> Any:
         steer_batch_size=inp.steer_batch_size,
         fork_source=inp.fork_source or None,
         # Bind the per-team workspace cache at construction.
-        loader=make_template_loader(backend.workspace_cache if backend is not None else None),
+        loader=make_template_loader(backend.workspace_cache if backend is not None else None,
+            message_delivery_modes=getattr(backend, "enable_message_delivery_modes", False) is True),
         # Same signal the tool factory gates the ``swarmflow`` tool on, so the
         # prompt that describes the mechanism and the tool that runs it appear
         # and disappear together.
@@ -348,7 +350,8 @@ def build_team_plan_mode_rail(params: dict[str, Any], context: Any) -> Any:
         language=inp.language,
         # team_plan_mode / team_plan_agent read evolved workspace values
         # through this loader.
-        loader=make_template_loader(backend.workspace_cache if backend is not None else None),
+        loader=make_template_loader(backend.workspace_cache if backend is not None else None,
+            message_delivery_modes=getattr(backend, "enable_message_delivery_modes", False) is True),
     )
 
 
@@ -409,22 +412,31 @@ def build_team_reliability_rail(params: dict[str, Any], context: Any) -> Any:
     )
 
     # The stateful core (detector windows, remediator, leader sink) is built once
-    # by the configurator and injected; wrap it in a fresh rail each cycle. The
-    # fallback rebuilds from params for contexts without injected components
-    # (e.g. a cross-process member configured outside this build context).
+    # by the configurator and injected; wrap it in a fresh rail each cycle. A
+    # pending plan (host extension bus wired) defers that build to the first
+    # invoke via PendingReliabilityRail — the synchronous factory cannot await
+    # the event chain. The fallback rebuilds from params for contexts with
+    # neither (e.g. a cross-process member configured outside this build
+    # context).
     components = get_reliability_components(context)
-    if components is None:
-        from openjiuwen.agent_teams.reliability.config import ReliabilityConfig
+    if components is not None:
+        return reliability_rail_from_components(components)
+    pending = get_reliability_pending(context)
+    if pending is not None:
+        from openjiuwen.agent_teams.reliability.pending_rail import PendingReliabilityRail
 
-        cfg = ReliabilityConfig.model_validate(inp.reliability_cfg)
-        components = build_reliability_components(
-            cfg,
-            member_name=inp.member_name,
-            messager=get_messager(context),
-            team_name=inp.team_name,
-            sender_id=inp.sender_id,
-            is_leader=inp.is_leader,
-        )
+        return PendingReliabilityRail(pending)
+    from openjiuwen.agent_teams.reliability.config import ReliabilityConfig
+
+    cfg = ReliabilityConfig.model_validate(inp.reliability_cfg)
+    components = build_reliability_components(
+        cfg,
+        member_name=inp.member_name,
+        messager=get_messager(context),
+        team_name=inp.team_name,
+        sender_id=inp.sender_id,
+        is_leader=inp.is_leader,
+    )
     return reliability_rail_from_components(components)
 
 

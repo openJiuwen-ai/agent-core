@@ -24,6 +24,9 @@ from openjiuwen.agent_teams.external.cli_agent.model_compat import (
     _external_cli_provider_name,  # noqa: F401  re-exported for test_external_cli_model_provider
 )
 from openjiuwen.agent_teams.external.cli_agent.model_compat import (
+    provider_filter_for_cli,
+)
+from openjiuwen.agent_teams.external.cli_agent.model_compat import (
     team_model_config_to_external as _team_model_config_to_external,
 )
 from openjiuwen.agent_teams.external.cli_agent.spawn import build_cli_runtime
@@ -95,6 +98,24 @@ def _negotiate_provider_fallback(
     return None
 
 
+def _pool_model_runs_on(member_model: Any, cli_agent: str | None) -> bool:
+    """Return whether a pool-allocated model speaks a protocol the CLI can run.
+
+    Only the built-in Claude / Codex kinds are filtered here; a third-party
+    provider's endpoint is negotiated against its card afterwards.
+    """
+    if not cli_agent:
+        return True
+    backend = backend_for(cli_agent)
+    if backend is not None and backend.kind == "provider":
+        return True
+    provider_filter = provider_filter_for_cli(cli_agent)
+    if provider_filter is None:
+        return True
+    client_config = getattr(member_model, "model_client_config", None)
+    return provider_filter(str(getattr(client_config, "client_provider", "") or ""))
+
+
 def _resolve_member_models(
     ctx: "TeamRuntimeContext",
     cli_cfg: "ExternalCliAgentSpec | None",
@@ -123,6 +144,15 @@ def _resolve_member_models(
             ctx.builtin_model.effort,
         )
         external_model_config = ctx.builtin_model
+    elif ctx.member_model is not None and not _pool_model_runs_on(ctx.member_model, ctx.cli_agent):
+        # A teammate's pool model is drawn with the CLI's provider filter, a
+        # leader's is drawn before its harness is known, so it can name an
+        # endpoint the CLI cannot speak (an OpenAI-protocol model for Claude).
+        team_logger.info(
+            "[external-cli] member {} pool model is incompatible with cli_agent {}; using static config",
+            ctx.member_name,
+            ctx.cli_agent,
+        )
     elif ctx.member_model is not None:
         pool_model_config = _team_model_config_to_external(ctx.member_model, cli_agent=ctx.cli_agent)
         if pool_model_config is not None:
@@ -236,7 +266,9 @@ async def _build_member_system_prompt(
     from openjiuwen.agent_teams.prompts.loader import make_template_loader
 
     language = (ctx.team_spec.language if ctx.team_spec else None) or "cn"
-    loader = make_template_loader(ws_cache)
+    loader = make_template_loader(
+        ws_cache, message_delivery_modes=getattr(spec, "enable_message_delivery_modes", False),
+    )
     sections = None
     extension_bus = None
     if spec.build_context is not None:
@@ -267,6 +299,7 @@ async def _build_member_system_prompt(
                     expose_human_agents_to_teammates=spec.expose_human_agents_to_teammates,
                     member_messaging=getattr(spec, "enable_member_messaging", False) is True,
                     member_subtasks=getattr(spec, "max_subtask_depth", 0) > 0,
+                    task_verification=ctx.task_verification(getattr(spec, "enable_task_verification", False) is True),
                 ),
                 loader=loader,
                 bus=extension_bus,
@@ -289,6 +322,7 @@ async def _build_member_system_prompt(
         mcp_server_name=None if ctx.cli_agent == "codex" else TEAM_MCP_SERVER_NAME,
         loader=loader,
         sections=sections,
+        task_verification=ctx.task_verification(getattr(spec, "enable_task_verification", False) is True),
     )
     if ctx.team_spec and ctx.team_spec.conversation_mode == "group_chat":
         from openjiuwen.agent_teams.group_chat.tools import group_chat_prompt
@@ -664,6 +698,13 @@ async def external_cli_spawn(
     # Resolve the static launch config declared on the spec for this CLI kind.
     cli_cfg = _external_cli_config_for_member(spec, member_name, ctx.cli_agent, ctx.template_external_cli)
 
+    # Host extension wiring: hand the bus to the harness creation chain.
+    creation_bus = None
+    if spec.build_context is not None:
+        from openjiuwen.agent_teams.rails.team_context import get_extension_bus
+
+        creation_bus = get_extension_bus(spec.build_context)
+
     external_model_config, fallback_external_model_config = _resolve_member_models(ctx, cli_cfg)
 
     async def promote_fallback_model() -> bool:
@@ -720,6 +761,7 @@ async def external_cli_spawn(
             ssh_transport=cli_cfg.ssh_transport,
             resume_external_backend=resume_external_backend,
             member_agent_id=card.id,
+            extension_bus=creation_bus,
         )
     else:
         cwd, add_dirs = _resolve_external_paths(
@@ -738,6 +780,7 @@ async def external_cli_spawn(
             system_prompt=system_prompt,
             resume_external_backend=resume_external_backend,
             member_agent_id=card.id,
+            extension_bus=creation_bus,
         )
 
     teammate = _TeamAgent(card)

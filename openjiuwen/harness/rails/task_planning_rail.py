@@ -3,11 +3,14 @@
 """TaskPlanningRail — registers todo tools on DeepAgent."""
 from __future__ import annotations
 
+import json
+import os
 from typing import Dict, Optional, List
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.tool import ToolCard
+from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentKind
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.rail.base import (
@@ -24,8 +27,13 @@ from openjiuwen.harness.schema.task import (
     TodoItem,
     TodoStatus,
 )
-from openjiuwen.harness.tools import TodoTool
+from openjiuwen.harness.tools.todo import TodoStorageLock, TodoWriteTool
 from openjiuwen.harness.workspace.workspace import WorkspaceNode
+
+# Snapshot of the authoritative todo.json taken at each completed ReAct
+# iteration. It rides in the step increment; a resumed run uses it to pull
+# the file back to the last persisted step.
+STEP_TODO_SNAPSHOT_KEY = "__step_todo_snapshot__"
 
 
 class TaskPlanningRail(DeepAgentRail):
@@ -62,6 +70,7 @@ class TaskPlanningRail(DeepAgentRail):
         """
         super().__init__()
         self.tools = None
+        self.todo_storage_lock: TodoStorageLock | None = None
         self.enable_progress_repeat = enable_progress_repeat
         self.list_tool_call_interval = list_tool_call_interval
         self.inject_prompt = inject_prompt
@@ -80,13 +89,6 @@ class TaskPlanningRail(DeepAgentRail):
     def init(self, agent) -> None:
         """Register todo tools on the agent."""
         from openjiuwen.harness.deep_agent import DeepAgent
-        from openjiuwen.harness.tools import (
-            TodoCreateTool,
-            TodoListTool,
-            TodoModifyTool,
-            TodoGetTool,
-        )
-
         if not (
             isinstance(agent, DeepAgent)
             and agent.deep_config
@@ -105,32 +107,21 @@ class TaskPlanningRail(DeepAgentRail):
         agent_id = getattr(getattr(agent, "card", None), "id", None)
         language = self.system_prompt_builder.language if self.system_prompt_builder else "cn"
 
-        tool_configs = [
-            (TodoCreateTool, False),
-            (TodoListTool, False),
-            (TodoGetTool, False),
-            (TodoModifyTool, False),
-        ]
-
-        existing_tools = []
-        for ability in agent.ability_manager.list():
-            if isinstance(ability, ToolCard):
-                tool_instance = Runner.resource_mgr.get_tool(tool_id=ability.id)
-                if tool_instance:
-                    for i, (tool_class, found) in enumerate(tool_configs):
-                        if isinstance(tool_instance, tool_class):
-                            tool_configs[i] = (tool_class, True)
-                            existing_tools.append(tool_instance)
-                            break
-
-        tools = existing_tools.copy()
         try:
-            for tool_class, found in tool_configs:
-                if not found:
-                    new_tool = tool_class(self.sys_operation, workspace_dir, language, agent_id)
-                    agent.ability_manager.add_ability(new_tool.card, new_tool)
-                    tools.append(new_tool)
-            self.tools = tools
+            for ability in agent.ability_manager.list():
+                if isinstance(ability, ToolCard) and ability.name == "todo_write":
+                    tool = Runner.resource_mgr.get_tool(tool_id=ability.id)
+                    if isinstance(tool, TodoWriteTool) and tool.fs is self.sys_operation.fs():
+                        self.tools = [tool]
+                        return
+                    # A tool from another backend must not route this session to host storage.
+                    agent.ability_manager.remove_ability(ability.name)
+            tool = TodoWriteTool(
+                workspace=workspace_dir, language=language, agent_id=agent_id, operation=self.sys_operation,
+                storage_lock=self.todo_storage_lock,
+            )
+            agent.ability_manager.add_ability(tool.card, tool)
+            self.tools = [tool]
         except Exception as exc:
             logger.warning("TaskPlanningRail: failed to add tool, error: %s", exc)
 
@@ -150,7 +141,8 @@ class TaskPlanningRail(DeepAgentRail):
     # -- hook methods --
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
-        """Inject task planning system prompt and switch model if needed."""
+        """Inject task planning context and switch model if needed."""
+        await self._publish_todo_snapshot(ctx)
         if self.system_prompt_builder is None:
             return
 
@@ -186,12 +178,36 @@ class TaskPlanningRail(DeepAgentRail):
                 "TaskPlanningRail: switched to model_id=%s", selected_model_id
             )
 
+    async def _publish_todo_snapshot(self, ctx: AgentCallbackContext) -> None:
+        """Make the current todo state available without a model-facing read tool."""
+        manager = getattr(ctx.agent, "prompt_attachment_manager", None)
+        tool = self._find_todo_tool()
+        if manager is None or ctx.session is None or tool is None:
+            return
+        session_id = ctx.session.get_session_id()
+        try:
+            snapshot = await tool.load_snapshot(session_id)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("TaskPlanningRail: failed to read todo snapshot: %s", exc)
+            return
+        if snapshot is None:
+            await manager.clear_section(session_id=session_id, section="todo_snapshot")
+            return
+        await manager.add_section(
+            session_id=session_id,
+            section="todo_snapshot",
+            kind=PromptAttachmentKind.RUNTIME,
+            content=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
+            priority=60,
+            source="task_planning",
+            content_kind="application/json",
+        )
+
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
         """Add progress reminder prompt after tool call.
 
         Every N tool calls (configurable via tool_call_interval), pushes a
-        steering message prompting the model to review current task progress
-        using todo_list tool.
+        steering message about current task progress.
 
         Also refreshes todos cache when todo tools are called.
 
@@ -205,7 +221,7 @@ class TaskPlanningRail(DeepAgentRail):
         # Refresh todos cache when todo tools are called
         if ctx.session and isinstance(ctx.inputs, ToolCallInputs):
             tool_name = ctx.inputs.tool_name
-            if tool_name and tool_name.startswith("todo_"):
+            if tool_name == "todo_write":
                 session_id = ctx.session.get_session_id()
                 try:
                     todos = await tool.load_todos(session_id)
@@ -281,14 +297,129 @@ class TaskPlanningRail(DeepAgentRail):
         if session_id in self._tool_call_counts:
             del self._tool_call_counts[session_id]
 
-        # Clean up session resources via public interface
-        tool = self._find_todo_tool()
-        if tool:
-            tool.cleanup_session(session_id)
-
     async def after_task_iteration(self, ctx: AgentCallbackContext) -> None:
         """Sync todo list from task_plan after each iteration."""
         await self._sync_todos_from_plan(ctx)
+
+    async def before_invoke(self, ctx: AgentCallbackContext) -> None:
+        """Align todo.json with the last persisted step before a resume."""
+        if ctx.session is None:
+            return
+        await self._rollback_todo_for_step_resume(ctx)
+
+    async def after_react_iteration(self, ctx: AgentCallbackContext) -> None:
+        """Snapshot todo.json so an unpersisted round can be rolled back.
+
+        Runs before the step record is written, so the snapshot lands in the
+        same increment as the iteration that produced it. Only active when the
+        agent persists per-iteration checkpoints.
+        """
+        if ctx.session is None or not self._iteration_checkpoint_enabled(ctx):
+            return
+        tool = self._find_todo_tool()
+        if tool is None:
+            return
+        session_id = ctx.session.get_session_id()
+        path = tool.get_file_path(session_id)
+        try:
+            async with tool.lock_file(path):
+                snapshot = await self._read_todo_file(tool, path)
+        except OSError as exc:
+            logger.warning("TaskPlanningRail: todo snapshot unavailable for session %s: %s", session_id, exc)
+            return
+        if snapshot is None:
+            logger.debug(
+                "TaskPlanningRail: todo file state unknown session_id=%s", session_id
+            )
+            return
+        exists, content = snapshot
+        ctx.session.update_state({
+            STEP_TODO_SNAPSHOT_KEY: {"exists": exists, "content": content}
+        })
+
+    async def _rollback_todo_for_step_resume(self, ctx: AgentCallbackContext) -> None:
+        """Pull todo.json back to the last persisted step before a resume.
+
+        The todo file is rewritten as tools run, so it can be ahead of the last
+        step record that made it to disk.
+        """
+        peek = getattr(ctx.session, "peek_agent_step_resume", None)
+        if not callable(peek) or peek() is None:
+            return
+        snapshot = ctx.session.get_state(STEP_TODO_SNAPSHOT_KEY)
+        if not isinstance(snapshot, dict) or not snapshot.get("exists"):
+            # No file was recorded at that step. There is no delete API on the
+            # fs operation either, so a file created by the unpersisted round
+            # stays; the rerun's todo_write replaces the whole list.
+            logger.info(
+                "TaskPlanningRail: step resume without a todo file snapshot; "
+                "leaving todo.json untouched"
+            )
+            return
+        tool = self._find_todo_tool()
+        if tool is None:
+            return
+        session_id = ctx.session.get_session_id()
+        content = snapshot.get("content") or ""
+
+        try:
+            await tool.restore_file(session_id, content)
+        except Exception:
+            logger.warning(
+                "TaskPlanningRail: failed to roll back todo.json session_id=%s",
+                session_id,
+                exc_info=True,
+            )
+            return
+        self._todos_cache.pop(session_id, None)
+
+    @staticmethod
+    def _iteration_checkpoint_enabled(ctx: AgentCallbackContext) -> bool:
+        """Whether the agent run persists step checkpoints (on by default)."""
+        config = getattr(getattr(ctx, "agent", None), "_config", None)
+        engine_config = getattr(config, "context_engine_config", None)
+        if engine_config is None:
+            return True
+        return bool(getattr(engine_config, "enable_iteration_checkpoint", True))
+
+    @staticmethod
+    async def _read_todo_file(tool, path: str) -> Optional[tuple[bool, str]]:
+        """Return ``(exists, content)``, or None when the backend cannot tell.
+
+        Backends without snapshot support report a missing file as an error or
+        as an empty successful read, so the parent directory is probed before
+        concluding the file is absent.
+        """
+        content = None
+        try:
+            result = await tool.fs.read_file(path, mode="text")
+        except Exception:
+            result = None
+        if result is not None and getattr(result, "code", -1) == 0 and result.data is not None:
+            content = getattr(result.data, "content", "") or ""
+            if content:
+                return True, content
+
+        listed = await TaskPlanningRail._probe_todo_file(tool, path)
+        if listed is True:
+            return True, content or ""
+        if listed is False:
+            return False, ""
+        return None
+
+    @staticmethod
+    async def _probe_todo_file(tool, path: str) -> Optional[bool]:
+        """Whether ``path`` is listed in its parent directory, or None."""
+        try:
+            listing = await tool.fs.list_files(os.path.dirname(path))
+        except Exception:
+            return None
+        if getattr(listing, "code", -1) != 0 or listing.data is None:
+            # A missing parent directory is the normal "no todo list yet" case.
+            return False
+        name = os.path.basename(path)
+        items = getattr(listing.data, "list_items", None) or []
+        return any(getattr(item, "name", None) == name for item in items)
 
     # -- internal helpers --
 
@@ -339,46 +470,16 @@ class TaskPlanningRail(DeepAgentRail):
 
         session_id = ctx.session.get_session_id()
 
+        statuses = {task.id: task.status for task in plan.tasks}
         try:
-            todos = await tool.load_todos(session_id)
-        except Exception:
-            logger.debug("TaskPlanningRail: no todos to sync")
-            return
+            await tool.sync_statuses(session_id, statuses)
+            self._todos_cache.pop(session_id, None)
+        except (OSError, ValueError) as exc:
+            logger.warning("TaskPlanningRail: failed to sync todo statuses: %s", exc)
 
-        if not todos:
-            return
-
-        status_by_task_id = {
-            task.id: task.status
-            for task in plan.tasks
-        }
-        changed = False
-
-        for todo in todos:
-            desired = status_by_task_id.get(todo.id)
-            if desired is None:
-                continue
-            if todo.status != desired:
-                todo.status = desired
-                changed = True
-
-        if not changed:
-            return
-
-        await tool.save_todos(session_id, todos)
-        logger.info(
-            "TaskPlanningRail: synced %d todos from TaskPlan",
-            len(todos),
-        )
-
-    def _find_todo_tool(self) -> Optional[TodoTool]:
-        """Return the first TodoTool in self.tools."""
-        if not self.tools:
-            return None
-        for tool in self.tools:
-            if isinstance(tool, TodoTool):
-                return tool
-        return None
+    def _find_todo_tool(self) -> TodoWriteTool | None:
+        """Return the registered todo writer."""
+        return self.tools[0] if self.tools else None
 
     def _format_task_content(self, todos: List[TodoItem]):
         """Format todos into a readable task content string.

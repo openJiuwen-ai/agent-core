@@ -60,6 +60,36 @@ def test_vision_request_ignores_system_proxy(monkeypatch):
     assert isinstance(captured["openai_options"]["http_client"], FakeHttpClient)
 
 
+def test_visual_tool_optional_async_caller_preserves_tool_flow(monkeypatch):
+    calls = []
+
+    async def caller(path, prompt, config):
+        calls.append((path, prompt, config))
+        return "read through owned client", "test-vision"
+
+    async def unexpected(*_args):
+        raise AssertionError("default client must not run when explicitly injected")
+
+    monkeypatch.setattr("openjiuwen.harness.tools.multimodal.vision._call_vision_model", unexpected)
+    tool = VisualQuestionAnsweringTool(model_caller=caller)
+    result = asyncio.run(tool.invoke({
+        "image_path_or_url": "registered.png", "question": "Read graph", "include_ocr": False,
+    }))
+    assert calls == [("registered.png", "Read graph", None)]
+    assert result.success
+    assert result.data == {"answer": "read through owned client", "ocr_text": None, "model": "test-vision"}
+
+
+def test_visual_tool_injected_cancellation_propagates():
+    async def cancelled(*_args):
+        raise asyncio.CancelledError
+
+    tool = VisualQuestionAnsweringTool(model_caller=cancelled)
+    import pytest
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(tool.invoke({"image_path_or_url": "registered.png", "question": "Read", "include_ocr": False}))
+
+
 def _write_test_png(path: Path) -> None:
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n"

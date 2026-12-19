@@ -7,7 +7,46 @@ import pytest
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.checkpointer import CheckpointerFactory, NoopCheckpointer
 from openjiuwen.core.session.checkpointer.inmemory import InMemoryCheckpointer
+from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.single_agent import AgentCard
+
+
+class StepSpyCheckpointer(NoopCheckpointer):
+    """Records agent-step API calls made through a delegating wrapper."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    async def save_agent_step(self, session, iteration, query="", final=False):
+        self.calls.append(("save", iteration, query, final))
+
+    def begin_agent_steps(self, session):
+        self.calls.append("begin")
+        return StepResume(iteration=2, query="q")
+
+    def peek_agent_step_resume(self, session):
+        self.calls.append("peek")
+        return StepResume(iteration=2, query="q")
+
+    async def end_agent_steps(self, session, interrupted):
+        self.calls.append(("end", interrupted))
+
+    def settle_agent_steps(self, session):
+        self.calls.append("settle")
+
+
+class DelegatingWrapper(NoopCheckpointer):
+    """Wrapper that only exposes the real checkpointer via ``delegate``.
+
+    This mirrors hosts that add context snapshots around the persistence
+    checkpointer and rely on ``__getattr__`` for passthrough. It deliberately
+    does not override the agent-step methods.
+    """
+
+    def __init__(self, delegate):
+        super().__init__()
+        self.delegate = delegate
 
 
 class SpyCheckpointer(NoopCheckpointer):
@@ -111,3 +150,90 @@ async def test_noop_checkpointer_does_no_storage_io():
     assert await first.session_exists("s-noop") is False
     assert first.graph_store() is first.graph_store()
     assert first.graph_store() is not second.graph_store()
+
+
+@pytest.mark.asyncio
+async def test_agent_step_api_follows_a_delegating_wrapper():
+    """A host wrapper must not silently turn step calls into no-ops."""
+    delegate = StepSpyCheckpointer()
+    session = Session(session_id="s-wrapped", checkpointer=DelegatingWrapper(delegate))
+
+    await session.save_agent_step(1, "q", final=True)
+    assert session.begin_agent_steps() == StepResume(iteration=2, query="q")
+    assert session.peek_agent_step_resume() == StepResume(iteration=2, query="q")
+    await session.end_agent_steps(interrupted=True)
+    session.settle_agent_steps()
+
+    assert delegate.calls == [
+        ("save", 1, "q", True),
+        "begin",
+        "peek",
+        ("end", True),
+        "settle",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agent_step_api_follows_nested_delegating_wrappers():
+    """The delegate chain must be followed to its end, not one level only.
+
+    Regression for hosts stacking two wrappers (e.g. metrics around context
+    snapshots): the second layer left the step calls on the outer wrapper's
+    inherited no-ops, silently dropping crash-resume checkpoints again.
+    """
+    delegate = StepSpyCheckpointer()
+    session = Session(
+        session_id="s-wrapped-2",
+        checkpointer=DelegatingWrapper(DelegatingWrapper(delegate)),
+    )
+
+    await session.save_agent_step(1, "q", final=True)
+    assert session.begin_agent_steps() == StepResume(iteration=2, query="q")
+    await session.end_agent_steps(interrupted=False)
+    session.settle_agent_steps()
+
+    assert delegate.calls == [
+        ("save", 1, "q", True),
+        "begin",
+        ("end", False),
+        "settle",
+    ]
+
+
+class DuckTypedStepCheckpointer:
+    """A real step-checkpointer that does NOT subclass Checkpointer."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def save_agent_step(self, session, iteration, query="", final=False):
+        self.calls.append(("save", iteration, query, final))
+
+    def begin_agent_steps(self, session):
+        self.calls.append("begin")
+        return StepResume(iteration=2, query="q")
+
+
+@pytest.mark.asyncio
+async def test_agent_step_api_follows_duck_typed_delegate():
+    """Delegates are followed by attribute, not by isinstance: hosts may
+    plug a duck-typed checkpointer that does not subclass Checkpointer
+    (regression: the isinstance guard stopped the walk and the calls fell
+    back to the outer wrapper's inherited no-ops)."""
+    delegate = DuckTypedStepCheckpointer()
+    session = Session(session_id="s-duck", checkpointer=DelegatingWrapper(delegate))
+
+    await session.save_agent_step(1, "q", final=True)
+    assert session.begin_agent_steps() == StepResume(iteration=2, query="q")
+    assert delegate.calls == [("save", 1, "q", True), "begin"]
+
+
+@pytest.mark.asyncio
+async def test_agent_step_api_survives_self_referencing_delegate():
+    """A delegate cycle must terminate instead of hanging the walk."""
+    wrapper = DelegatingWrapper(None)
+    wrapper.delegate = wrapper
+    session = Session(session_id="s-cycle", checkpointer=wrapper)
+
+    session.begin_agent_steps()
+    session.settle_agent_steps()

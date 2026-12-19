@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from openjiuwen.core.foundation.llm import UserMessage
@@ -82,7 +83,8 @@ async def test_real_recorder_completion_emits_correlated_native_v2_span(
             service_name="context-compression-v2-test",
             sample_rate=1.0,
         ),
-        span_exporter_override=exporter,
+        span_exporter_override=InMemorySpanExporter(),
+        additional_span_processors=(SimpleSpanProcessor(exporter),),
     )
     recorder = ContextProcessorStateRecorder(
         session_id="sub-session-1",

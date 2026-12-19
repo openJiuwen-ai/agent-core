@@ -18,6 +18,11 @@ MCP (Model Context Protocol) is a protocol for communication between AI agents a
 
 ## 2. Environment Setup and Core Dependencies
 
+SSE and Streamable HTTP verify the remote server's HTTPS certificate by default.
+For a server that requires an explicit exception, set `params={"server_tls_verify": False}`
+on its `McpServerConfig`. That connection can no longer authenticate the server.
+Omit the parameter or set it to `True` to restore verification on new connections.
+
 ### Install Dependencies
 
 ```bash
@@ -132,6 +137,7 @@ McpServerConfig contains the following core configuration fields:
 | `params` | dict | Extra parameters (e.g., command/args for StdioServerParameters) |
 | `auth_headers` | dict | HTTP authentication Header (SSE/StreamableHttp only) |
 | `auth_query_params` | dict[str, str] | HTTP authentication Query parameters |
+| `allowed_tools` | list[str] \| None | Tool allowlist (see 4.7) |
 
 ### 4.1 SSE-Based Remote Service Integration
 
@@ -213,20 +219,51 @@ MCP tool calls support two timeout layers. Understanding their relationship avoi
 | Layer | How to configure | Applies to | Default |
 |-------|------------------|------------|---------|
 | **Per-call timeout** | the client's `call_tool(..., timeout=seconds)` | A single tool call, via `asyncio.timeout` in the client | `NO_TIMEOUT` (-1): **no per-call ceiling** (matching Streamable HTTP and the MCP SDK default); stdio/playwright fall back to a configured `params["timeout_s"]` when present; SSE keeps a fixed 60s ceiling |
-| **Card-level timeout** | `ToolCard.properties["resilience"]["timeout_s"]` | The outer invocation budget for `tool.invoke` | `DEFAULT_TOOL_CALL_TIMEOUT` (300s, env-overridable); `timeout_s: null` exempts the tool (still bounded by `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT`, 3600s) |
+| **Card-level timeout** | `ToolCard.call_timeout` | The outer invocation budget for `tool.invoke` | `DEFAULT_TOOL_CALL_TIMEOUT` (300s, env-overridable); `call_timeout: null` exempts the tool (still bounded by `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT`, 3600s) |
 
-**Resolution order**: when an MCP tool runs through `AbilityManager`, the card-level budget is resolved first and forwarded to the client's per-call wait, so the client raises a precise timeout error for the exact budget. The outer `fail_after` is a hard ceiling only: it exceeds the forwarded budget by a cleanup grace (10% of the budget, clamped to 5–60s), so the client-side wait reports its own timeout as long as the client's cleanup after it finishes within the grace; otherwise the outer scope ends the call with the generic text. The outer scope also still ends a client that ignores the `timeout` argument. The reported duration is always the card-level budget; a client with its own message (stdio, playwright) has it appended, e.g. `Tool 'solve' timed out after 300.0s (stdio call_tool 'solve' did not complete within 300s)`. A `TimeoutError` raised by the client is always read as the call budget expiring; other client failures keep their own error text. An exempt tool (`timeout_s: null`) gets no grace: `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT` is absolute. Both execution paths (registered tools and the resource_mgr fallback) behave identically. For direct client usage, pass `timeout` to `call_tool` yourself.
+**Resolution order**: when an MCP tool runs through `AbilityManager`, the card-level budget is resolved first and forwarded to the client's per-call wait, so the client raises a precise timeout error for the exact budget. The outer `fail_after` is a hard ceiling only: it exceeds the forwarded budget by a cleanup grace (10% of the budget, clamped to 5–60s), so the client-side wait reports its own timeout as long as the client's cleanup after it finishes within the grace; otherwise the outer scope ends the call with the generic text. The outer scope also still ends a client that ignores the `timeout` argument. The reported duration is always the card-level budget; a client with its own message (stdio, playwright) has it appended, e.g. `Tool 'solve' timed out after 300.0s (stdio call_tool 'solve' did not complete within 300s)`. A `TimeoutError` raised by the client is always read as the call budget expiring; other client failures keep their own error text. An exempt tool (`call_timeout: null`) gets no grace: `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT` is absolute. Both execution paths (registered tools and the resource_mgr fallback) behave identically. For direct client usage, pass `timeout` to `call_tool` yourself.
 
 ```python
 # Long-running tool example: minute-level simulation solves.
 # 1) Recommended: declare the budget on the card once (seconds).
-card.properties = {"resilience": {"timeout_s": 300}}
+card.call_timeout = 300
 
 # 2) Or pass a per-call timeout when invoking the client directly.
 result = await client.call_tool("solve_flowsheet", {"sim": "Sim 1"}, timeout=300.0)
 ```
 
-**Recommendation**: for tools that legitimately run minutes (simulation solves, batch jobs, model inference), set `resilience.timeout_s` to cover the expected duration — short tools keep the default and fail fast, long tools get the configured budget instead of being cut off by the connect-level HTTP timeout.
+**Recommendation**: for tools that legitimately run minutes (simulation solves, batch jobs, model inference), set `call_timeout` to cover the expected duration — short tools keep the default and fail fast, long tools get the configured budget instead of being cut off by the connect-level HTTP timeout.
+
+### 4.7 Tool Allowlist (`allowed_tools`)
+
+An MCP server may host many tools; injecting them all into the context costs tokens and widens the accidental-call surface. `allowed_tools` controls **which tools enter the model's context**:
+
+- Use the **underlying tool names as the server lists them** (without the `mcp_<server_name>_` prefix);
+- `None` (default): every tool the server lists is loaded — identical to the historical behavior;
+- `[]`: no tools are loaded;
+- Tools outside the allowlist are absent from the model-visible tool list, and calling one is rejected at execution time;
+- Names that do not exist on the server are silently ignored.
+
+```python
+mcp_config = McpServerConfig(
+    server_id="power-grid-server",
+    server_name="power-grid",
+    server_path="http://127.0.0.1:8001/mcp",
+    client_type="streamable-http",
+    allowed_tools=["get_node_voltage"],  # the server hosts 10 tools; expose only this one
+)
+```
+
+> Note: `allowed_tools` is a per-agent (AbilityManager) filter — tools still register
+> in the global resource registry, whose stored config strips the field (connection
+> identity only). Multiple agents sharing one `server_id` may therefore configure
+> different allowlists without inheriting each other's; re-registering with only
+> `allowed_tools` changed does not trip the config-consistency check (a connection
+> parameter difference still does). Re-`add()`ing an already-mounted server keeps the
+> first mount but still applies the incoming allowlist — keyed to the mounted
+> server's `server_id` (a re-declaration without an explicit id gets a fresh uuid, so
+> keying by the incoming id would be unread), usable to tighten, with no orphaned
+> policy entry.
 
 ---
 

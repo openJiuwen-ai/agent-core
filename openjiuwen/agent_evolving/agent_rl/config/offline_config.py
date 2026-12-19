@@ -5,6 +5,8 @@
 Pydantic configuration schemas for RL training.
 """
 
+import os
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
@@ -12,6 +14,7 @@ from pydantic import BaseModel, Field
 
 class PersistenceConfig(BaseModel):
     """Rollout persistence configuration."""
+
     enabled: bool = False
     save_path: str = None
     flush_interval: int = 100
@@ -52,7 +55,10 @@ class TrainingConfig(BaseModel):
     save_freq: int = 20
     test_freq: int = 20
     train_batch_size: int = 32
-    rollout_concurrency: int = 40
+    rollout_concurrency: int = Field(
+        default_factory=lambda: int(os.environ.get("VERL_ROLLOUT_CONCURRENCY", "40")),
+        description="Number of parallel rollout workers (ParallelRuntimeExecutor).",
+    )
 
     # --- hardware ---
     visible_device: str = "0,1,2,3"
@@ -164,9 +170,7 @@ class VerlActorFsdpHydraOverlay(BaseModel):
 
 class VerlActorHydraOverlay(BaseModel):
     ppo_mini_batch_size: int = 16
-    fsdp_config: VerlActorFsdpHydraOverlay = Field(
-        default_factory=VerlActorFsdpHydraOverlay
-    )
+    fsdp_config: VerlActorFsdpHydraOverlay = Field(default_factory=VerlActorFsdpHydraOverlay)
 
 
 class VerlRefFsdpHydraOverlay(BaseModel):
@@ -174,9 +178,7 @@ class VerlRefFsdpHydraOverlay(BaseModel):
 
 
 class VerlRefHydraOverlay(BaseModel):
-    fsdp_config: VerlRefFsdpHydraOverlay = Field(
-        default_factory=VerlRefFsdpHydraOverlay
-    )
+    fsdp_config: VerlRefFsdpHydraOverlay = Field(default_factory=VerlRefFsdpHydraOverlay)
 
 
 class VerlRolloutMultiTurnHydraOverlay(BaseModel):
@@ -190,9 +192,27 @@ class VerlVllmEngineHydraKwargs(BaseModel):
 
 
 class VerlEngineKwargsHydraOverlay(BaseModel):
-    vllm: VerlVllmEngineHydraKwargs = Field(
-        default_factory=VerlVllmEngineHydraKwargs
-    )
+    vllm: VerlVllmEngineHydraKwargs = Field(default_factory=VerlVllmEngineHydraKwargs)
+
+
+def _default_enable_chunked_prefill() -> bool:
+    """Return whether the rollout engine uses chunked prefill.
+
+    On CUDA this is ``True``: it matches the engine's own default and the online
+    PPO overlay, which never pinned the field, and it avoids a verl failure
+    where turning prefill off while ``max_num_batched_tokens`` is below
+    ``max_model_len`` makes the rollout server assign a field its config marks
+    immutable, raising ``FrozenInstanceError``.
+
+    On Ascend the value stays ``False``. That path was not exercised in this
+    change, and the engine-level default has never been validated there, so it
+    keeps the behaviour it had before rather than trading a known failure mode
+    for an untested one. ``VERL_ENABLE_CHUNKED_PREFILL`` overrides both.
+    """
+    override = os.environ.get("VERL_ENABLE_CHUNKED_PREFILL")
+    if override is not None and override.strip():
+        return override.strip().lower() not in ("0", "false", "no", "off")
+    return detect_trainer_device() != "npu"
 
 
 class VerlRolloutHydraOverlay(BaseModel):
@@ -201,13 +221,9 @@ class VerlRolloutHydraOverlay(BaseModel):
     tensor_model_parallel_size: int = 1
     enforce_eager: bool = True
     gpu_memory_utilization: float = 0.7
-    enable_chunked_prefill: bool = False
-    multi_turn: VerlRolloutMultiTurnHydraOverlay = Field(
-        default_factory=VerlRolloutMultiTurnHydraOverlay
-    )
-    engine_kwargs: VerlEngineKwargsHydraOverlay = Field(
-        default_factory=VerlEngineKwargsHydraOverlay
-    )
+    enable_chunked_prefill: bool = Field(default_factory=_default_enable_chunked_prefill)
+    multi_turn: VerlRolloutMultiTurnHydraOverlay = Field(default_factory=VerlRolloutMultiTurnHydraOverlay)
+    engine_kwargs: VerlEngineKwargsHydraOverlay = Field(default_factory=VerlEngineKwargsHydraOverlay)
 
 
 class VerlActorRolloutRefHydraOverlay(BaseModel):
@@ -217,8 +233,50 @@ class VerlActorRolloutRefHydraOverlay(BaseModel):
     rollout: VerlRolloutHydraOverlay = Field(default_factory=VerlRolloutHydraOverlay)
 
 
+@lru_cache(maxsize=1)
+def _detect_accelerator() -> str:
+    """Probe the installed torch for the accelerator this host has.
+
+    Cached: the overlays call this once per config composition, and
+    ``torch.npu.is_available()`` may initialise NPU state. Kept separate from
+    :func:`detect_trainer_device` so ``VERL_DEVICE`` stays a live override
+    instead of being frozen by the cache.
+    """
+    try:
+        import torch
+    except ModuleNotFoundError:
+        # No accelerator can be detected without torch; keep verl's historical
+        # Ascend default rather than guessing a CUDA host.
+        return "npu"
+    if not hasattr(torch, "npu"):
+        # On Ascend, ``torch.npu`` is installed by importing ``torch_npu``.
+        # Without this probe an Ascend host whose entrypoint never imported
+        # torch_npu would be misdetected as CUDA.
+        try:
+            import torch_npu  # noqa: F401
+        except (ImportError, OSError, RuntimeError):
+            pass
+    try:
+        return "npu" if torch.npu.is_available() else "cuda"
+    except AttributeError:  # CUDA-only torch builds have no torch.npu
+        return "cuda"
+
+
+def detect_trainer_device() -> str:
+    """Return verl's ``trainer.device`` for this host.
+
+    verl maps this value to the Ray placement-group resource name and, on 0.7,
+    uses it verbatim: ``"npu"`` becomes an ``NPU`` resource request that a CUDA
+    cluster can never satisfy, leaving the placement group pending forever.
+    Ascend hosts keep ``npu``; everything else gets ``cuda``. ``VERL_DEVICE``
+    overrides the detection when a host must be pinned explicitly.
+    """
+    override = os.environ.get("VERL_DEVICE", "").strip()
+    return override or _detect_accelerator()
+
+
 class VerlTrainerHydraOverlay(BaseModel):
-    device: str = "npu"
+    device: str = Field(default_factory=detect_trainer_device)
     runtime_parallel_num: Optional[int] = None
     rollout_max_round: Optional[int] = None
 
@@ -243,14 +301,8 @@ class VerlHydraOverlay(BaseModel):
     """Structured defaults merged on top of Verl's ``ppo_trainer`` Hydra config."""
 
     data: VerlDataHydraOverlay = Field(default_factory=VerlDataHydraOverlay)
-    algorithm: VerlAlgorithmHydraOverlay = Field(
-        default_factory=VerlAlgorithmHydraOverlay
-    )
-    actor_rollout_ref: VerlActorRolloutRefHydraOverlay = Field(
-        default_factory=VerlActorRolloutRefHydraOverlay
-    )
+    algorithm: VerlAlgorithmHydraOverlay = Field(default_factory=VerlAlgorithmHydraOverlay)
+    actor_rollout_ref: VerlActorRolloutRefHydraOverlay = Field(default_factory=VerlActorRolloutRefHydraOverlay)
     trainer: VerlTrainerHydraOverlay = Field(default_factory=VerlTrainerHydraOverlay)
-    reward_model: VerlRewardModelHydraOverlay = Field(
-        default_factory=VerlRewardModelHydraOverlay
-    )
+    reward_model: VerlRewardModelHydraOverlay = Field(default_factory=VerlRewardModelHydraOverlay)
     JiuwenRL: JiuwenRLHydraOverlay = Field(default_factory=JiuwenRLHydraOverlay)

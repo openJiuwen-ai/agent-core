@@ -142,7 +142,8 @@ async def test_canonical_request_and_v2_event_survive_legacy_attribute_pressure(
             exporter="otlp_grpc",
             max_attributes=40,
         ),
-        span_exporter_override=exporter,
+        span_exporter_override=InMemorySpanExporter(),
+        additional_span_processors=(SimpleSpanProcessor(exporter),),
     )
     framework = Runner.callback_framework
     root = runtime.get_tracer("trajectory-pressure-test").start_span(
@@ -232,7 +233,8 @@ async def test_core_occurrence_ids_and_request_system_slot_survive_provider_norm
     runtime = ObservabilityRuntime()
     runtime.initialize(
         ObservabilityConfig(enabled=True, service_name="trajectory-identity-test", exporter="otlp_grpc"),
-        span_exporter_override=exporter,
+        span_exporter_override=InMemorySpanExporter(),
+        additional_span_processors=(SimpleSpanProcessor(exporter),),
     )
     framework = Runner.callback_framework
     root = runtime.get_tracer("trajectory-identity-test").start_span(
@@ -607,7 +609,7 @@ def test_compaction_commits_its_output_window_and_the_next_request_continues_fro
     ]
 
 
-def test_native_events_share_one_epoch_and_keep_subject_sequences_dense_across_traces() -> None:
+def test_native_events_share_a_subject_epoch_and_keep_sequences_dense_across_traces() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -652,7 +654,9 @@ def test_native_events_share_one_epoch_and_keep_subject_sequences_dense_across_t
         reset_state()
 
     events = [span for span in exporter.get_finished_spans() if span.name == "ask_user.requested"]
-    assert len({_attrs(span)[OJ_TRAJECTORY_SEQUENCE_EPOCH] for span in events}) == 1
+    epochs = [_attrs(span)[OJ_TRAJECTORY_SEQUENCE_EPOCH] for span in events]
+    assert epochs[0] == epochs[1]
+    assert epochs[0] != epochs[2]
     assert [_attrs(span)[OJ_TRAJECTORY_SUBJECT_SEQUENCE] for span in events] == [1, 2, 1]
 
 
@@ -799,10 +803,12 @@ async def test_goal_assessment_is_recorded_without_advancing_its_owner_window() 
         OJ_GOAL_ID, OJ_GOAL_ATTEMPT_NUMBER, OJ_GOAL_ASSESSMENT_ID, OJ_REQUEST_PURPOSE,
     )
     exporter = InMemorySpanExporter()
+    local = InMemorySpanExporter()
     runtime = ObservabilityRuntime()
     runtime.initialize(
         ObservabilityConfig(enabled=True, service_name="goal-assessment-test", exporter="otlp_grpc"),
         span_exporter_override=exporter,
+        additional_span_processors=(SimpleSpanProcessor(local),),
     )
     root = runtime.get_tracer("goal-test").start_span("owner", attributes={
         GEN_AI_CONVERSATION_ID: "assessment-session", OJ_EXECUTION_SUBJECT_ID: "leader",
@@ -830,7 +836,7 @@ async def test_goal_assessment_is_recorded_without_advancing_its_owner_window() 
     assert all(_attrs(assessment)[k] == v for k, v in facts.items())
     assert _attrs(assessment)[OJ_EXECUTION_SUBJECT_ID] == "leader"
     assert "judge" in _attrs(assessment)[GEN_AI_INPUT_MESSAGES]
-    commits = [s for s in exporter.get_finished_spans() if s.name == "context.window.commit"]
+    commits = [s for s in local.get_finished_spans() if s.name == "context.window.commit"]
     assert len(commits) == 1
     assert _payload(commits[0])["base_window_id"] is None
     assert "continue work" in json.dumps(_payload(commits[0]))

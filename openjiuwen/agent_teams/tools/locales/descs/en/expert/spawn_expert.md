@@ -22,6 +22,7 @@ Spawn a teammate from an installed expert template. The new member runs with the
 3. Hand out work with `create_task` / `send_message`.
 
 {{spawn_expert_fork}}
+{{spawn_expert_fork_member_source}}
 
 - A group's `leader` cannot be spawned as a teammate.
 - When this team was assembled from an expert group, naming that group in `group` spawns another instance of a group member from the team's own assembled template — identical to the predefined member of the same name, without re-reading the package on disk.

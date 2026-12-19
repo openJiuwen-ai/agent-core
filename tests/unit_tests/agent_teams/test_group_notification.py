@@ -207,12 +207,42 @@ async def test_notification_foreign_key_failure_is_not_duplicate(group):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("member", ["human", "colleague", "nobody"])
+@pytest.mark.parametrize("member", ["human", "colleague", "leader", "nobody"])
 async def test_members_without_an_agent_runtime_cannot_be_notified(group, member):
     message_id = await post(group, "hello")
     with pytest.raises(ValueError):
         await group.backend.notify_group_member(member, message_id, notification_id="n-x")
-    assert await group.db.message.members_with_unread("group", ["human", "colleague", "alice"]) == set()
+    assert await group.db.message.members_with_unread("group", ["human", "colleague", "leader", "alice"]) == set()
+
+
+@pytest.mark.asyncio
+async def test_build_team_leader_row_cannot_be_notified(tmp_path):
+    home = set_task_openjiuwen_home(tmp_path)
+    token = set_session_id("session-real-leader-notify")
+    db = TeamDatabase(DatabaseConfig(connection_string=":memory:"))
+    await db.initialize()
+    try:
+        backend = TeamBackend("group-real", "team-leader", True, db, SimpleNamespace(publish=AsyncMock()))
+        backend.group_chat_spec = SimpleNamespace(language="cn", workspace=None)
+        backend.conversation_mode = "group_chat"
+        backend.bind_group_session("session-real-leader-notify")
+        await backend.build_team(
+            display_name="Group", desc="Group", leader_display_name="Leader", leader_desc="Leader",
+        )
+
+        leader_name = await backend.resolve_leader_member_name()
+        leader_row = await db.member.get_member(leader_name, "group-real")
+        assert leader_row is not None
+        assert leader_row.role == TeamRole.LEADER.value
+
+        result = await backend.append_group_message("user", "hello", client_message_id="hello-1", mentions=[])
+        with pytest.raises(ValueError, match="Member cannot be notified"):
+            await backend.notify_group_member(leader_name, result.message.message_id, notification_id="n-leader")
+        assert await db.message.get_unread_group_members("group-real") == []
+    finally:
+        reset_session_id(token)
+        await db.close()
+        reset_task_openjiuwen_home(home)
 
 
 @pytest.mark.asyncio

@@ -2,16 +2,30 @@
 """Feed authenticated Team turns and accepted deliveries to the memory provider."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from openjiuwen.core.common.logging import memory_logger as logger
 from openjiuwen.harness.rails.memory.jiuwen_memory_coding_rail import JiuwenMemoryCodingRail
 from openjiuwen.harness.rails.memory.memory_turn import MemorySource
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.schema.events import TaskAcceptedEvent
+
+
+_BACKGROUND_CLOSES: set[asyncio.Task[None]] = set()
+
+
+def _finish_background_close(task: asyncio.Task[None]) -> None:
+    _BACKGROUND_CLOSES.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.warning("[JiuwenTeamMemoryRail] background close failed: %s", type(error).__name__)
 
 
 @dataclass
@@ -34,12 +48,39 @@ class JiuwenTeamMemoryRail(JiuwenMemoryCodingRail):
     def __init__(self, provider: Any, *, content_allowed: Callable[[str], bool] | None = None,
                  **identity: Any) -> None:
         super().__init__(provider, **identity)
+        self._close_task: asyncio.Task[None] | None = None
         self._content_allowed = content_allowed or (lambda _text: True)
         self._accepted_versions: set[tuple[str, str]] = set()
         self._delivery_context: ContextVar[_DeliveryTurn | None] = ContextVar("team_memory_delivery", default=None)
         self._delivery_key = f"_jiuwen_team_delivery.{id(self):x}"
         self._active_deliveries: dict[tuple[str, str], _DeliveryTurn] = {}
         self._delivered_replies: dict[tuple[str, str], str] = {}
+
+    def init(self, agent: Any) -> None:
+        if self._close_task is not None:
+            raise RuntimeError("A retired Team memory Rail cannot be reused")
+        super().init(agent)
+
+    async def _initialize(self) -> bool:
+        return self._close_task is None and await super()._initialize()
+
+    def close_in_background(self) -> None:
+        """Retire this Rail without delaying Team teardown or the next invocation.
+
+        Keep accepted writes and their Provider alive until cleanup finishes.
+        The process-local owner also observes failures after the harness is gone.
+        No cancellable handle is returned; use aclose() to wait for cleanup.
+        """
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(super().aclose(), name="team-memory-close")
+            _BACKGROUND_CLOSES.add(self._close_task)
+            self._close_task.add_done_callback(_finish_background_close)
+
+    async def aclose(self) -> None:
+        """Explicit shutdown can still wait; cancelling a waiter keeps cleanup alive."""
+        self.close_in_background()
+        if self._close_task is not None:
+            await asyncio.shield(self._close_task)
 
     async def before_invoke(self, ctx: Any) -> None:
         await super().before_invoke(ctx)
@@ -88,7 +129,7 @@ class JiuwenTeamMemoryRail(JiuwenMemoryCodingRail):
                 self._delivered_replies[key] = reply[:16_000]
 
     def _submit_sources(self, sources: list[MemorySource]) -> bool:
-        if not sources or not all(
+        if self._close_task is not None or not sources or not all(
             self._content_allowed(text)
             for item in sources for text in (item["text"], *item.get("selection", {}).values())
         ):

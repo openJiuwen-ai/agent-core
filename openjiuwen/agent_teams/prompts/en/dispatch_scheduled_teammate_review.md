@@ -1,0 +1,1 @@
+A task with reviewers then enters review (`in_review`): a fail arrives as a Leader message asking you to rework; a pass does not wake you and is told on your next input. Submitting for review (including a resubmission after rework) is not something to report either

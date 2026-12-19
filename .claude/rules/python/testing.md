@@ -11,6 +11,10 @@ alwaysApply: false
 Extends `rules/testing.md` with Python/pytest-specific conventions.
 See `skills/python-testing` for deep reference.
 
+## Document Governance Tasks
+
+M/D/F/S/B/P governance and related skill maintenance use [scoped document verification](../../skills/verification-loop/SKILL.md#document-governance-and-skill-maintenance). Select relevant existing document checks/tests; product-wide coverage and the generic product-test examples below are not requirements merely because documentation changed. If document validators or tests change, verify their actual behavior within the authorized scope. This exception does not redefine markers, async configuration or coverage requirements for product work. [来源摘录](../../../.agents/agent-docs/history/document-governance/source-c9-document-governance-boundaries.md#python-testing-rule)。
+
 ## Coverage Target
 
 Minimum **80% line coverage** for all modules under `openjiuwen/core/` and

@@ -14,6 +14,13 @@ from openjiuwen.core.common.run_context import RunContext
 from openjiuwen.core.controller.base import Controller
 from openjiuwen.core.controller.schema.event import InputEvent
 from openjiuwen.core.session.agent import Session
+from openjiuwen.core.single_agent.rail.base import SteeringInput
+from openjiuwen.extensions.observability.semconv import DEFAULT_EXECUTION_SUBJECT_ID
+from openjiuwen.extensions.observability.span_context import (
+    current_trajectory_execution,
+    is_trajectory_execution_active,
+    is_trajectory_subject_suppressed,
+)
 from openjiuwen.harness.task_loop.loop_queues import (
     LoopQueues,
 )
@@ -55,6 +62,7 @@ class TaskLoopController(Controller):
         task_id: Optional[str] = None,
         turn_number: Optional[int] = None,
         resume_continuation: bool = False,
+        trajectory_key: tuple[str, str] | None = None,
     ) -> None:
         """Prepare a round, build InputEvent, publish it.
 
@@ -81,6 +89,8 @@ class TaskLoopController(Controller):
                 ``NativeHarness.resume`` to pick a paused round back up in
                 place). The flag rides the event metadata down to the inner
                 ReAct loop.
+            trajectory_key: Trace-owning session and subject for this round.
+                Defaults to the runtime session and its default subject.
         """
         handler = self._event_handler
         round_id = handler.prepare_round()
@@ -94,6 +104,18 @@ class TaskLoopController(Controller):
         if moa_binding is not None:
             event.metadata["_moa_work_binding"] = moa_binding
             event.metadata["_moa_input_origin"] = active_moa_input_origin.get()
+        execution = current_trajectory_execution()
+        target_key = trajectory_key or (session.get_session_id(), DEFAULT_EXECUTION_SUBJECT_ID)
+        suppressed = is_trajectory_subject_suppressed(target_key)
+        if trajectory_key is not None or execution is not None or suppressed:
+            event.metadata["_trajectory_subject_key"] = list(target_key)
+            if suppressed:
+                event.metadata["_trajectory_execution_rejected"] = True
+            elif execution is not None:
+                if execution.key == target_key and is_trajectory_execution_active(execution):
+                    event.metadata["_trajectory_execution"] = [*execution.key, execution.token]
+                else:
+                    event.metadata["_trajectory_execution_rejected"] = True
         if is_follow_up:
             event.metadata["is_follow_up"] = True
         if run_kind is not None:
@@ -143,6 +165,22 @@ class TaskLoopController(Controller):
         queues = self._get_interaction_queues()
         if queues is not None:
             return queues.drain_follow_up()
+        return []
+
+    def drain_steering(self) -> List["str | SteeringInput"]:
+        """Drain steering messages left unconsumed in handler queues.
+
+        A steer that landed after the ReAct loop's final queue check has no
+        next model call to deliver it. The round-settle path rescues those
+        into the follow-up admission so they are not stranded; nothing else
+        should read this queue — the inner loop drains it per model call.
+
+        Returns:
+            Queued steering inputs, oldest first.
+        """
+        queues = self._get_interaction_queues()
+        if queues is not None:
+            return queues.drain_steering()
         return []
 
     def enqueue_follow_up(self, msg: str) -> None:

@@ -29,6 +29,59 @@ _LOG_PAYLOAD_MAX_DEPTH = 6
 # entries, which no per-value length limit catches. Recording the head and the
 # dropped count keeps both the walk and the serialization bounded.
 _LOG_PAYLOAD_MAX_ITEMS = 50
+# File bodies moved by fs operations are secrets as often as not (.env files,
+# key material, tokens), and a verbatim copy in the log is pure noise anyway.
+# Only the payload size is worth recording.
+_LOG_REDACTED_PARAM_KEYS = ("content", "code")
+_LOG_REDACTED_RESULT_KEYS = ("content", "chunk_content", "code_content")
+
+
+def _redact_content_value(value: Any) -> Any:
+    """Replace non-empty text and binary payloads with their respective sizes."""
+    if isinstance(value, (bytes, bytearray)) and value:
+        return f"[REDACTED: {len(value)} bytes]"
+    if isinstance(value, str) and value:
+        return f"[REDACTED: {len(value)} chars]"
+    return value
+
+
+def _redact_param_content(method_params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return *method_params* with content-bearing top-level keys redacted.
+
+    Works on a shallow copy so the caller's dict (reused for the end/error
+    event) keeps its original values.
+    """
+    if not isinstance(method_params, dict):
+        return method_params
+    if not any(key in method_params for key in _LOG_REDACTED_PARAM_KEYS):
+        return method_params
+    method_params = dict(method_params)
+    for key in _LOG_REDACTED_PARAM_KEYS:
+        if key in method_params:
+            method_params[key] = _redact_content_value(method_params[key])
+    return method_params
+
+
+def _redact_result_content(method_result: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return *method_result* with content keys under the top-level ``data`` redacted.
+
+    Both the outer dict and the nested ``data`` dict are shallow-copied, so
+    neither the caller's payload nor the shared result dict is mutated.
+    """
+    if not isinstance(method_result, dict):
+        return method_result
+    data = method_result.get("data")
+    if not isinstance(data, dict):
+        return method_result
+    if not any(key in data for key in _LOG_REDACTED_RESULT_KEYS):
+        return method_result
+    method_result = dict(method_result)
+    data = dict(data)
+    for key in _LOG_REDACTED_RESULT_KEYS:
+        if key in data:
+            data[key] = _redact_content_value(data[key])
+    method_result["data"] = data
+    return method_result
 
 
 def _clip_log_payload(value: Any, depth: int = 0) -> Any:
@@ -164,6 +217,9 @@ class BaseOperation:
             method_params["environment"] = (
                 {key: "[REDACTED]" for key in environment} if environment else environment
             )
+        # Redact before clipping, so the clipped event never carries a file body.
+        method_params = _redact_param_content(method_params)
+        method_result = _redact_result_content(method_result)
         event = create_log_event(
             event_type=event_type,
             operation_name=self.name,

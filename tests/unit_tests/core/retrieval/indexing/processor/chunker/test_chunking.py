@@ -3,6 +3,7 @@
 Text chunker test cases
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,6 +15,22 @@ from openjiuwen.core.common.exception.errors import BaseError
 
 class TestTextChunker:
     """Text chunker tests"""
+
+    @staticmethod
+    @pytest.mark.parametrize("chunk_unit", ["token", "char"])
+    def test_chunk_documents_zero_overlap(chunk_unit):
+        text = "Alpha opens. Bravo builds. Charlie checks. Delta documents. Echo ends. Foxtrot finishes."
+        chunker = TextChunker(
+            chunk_size=10, chunk_overlap=0, chunk_unit=chunk_unit,
+            embed_model=SimpleNamespace(tokenizer=str.split),
+        )
+        chunks = chunker.chunk_documents([Document(id_="doc_zero", text=text, metadata={"source": "example"})])
+
+        assert len(chunks) > 1
+        assert "".join(chunk.text for chunk in chunks) == text
+        assert all(chunk.doc_id == "doc_zero" and chunk.metadata["source"] == "example" for chunk in chunks)
+        assert [chunk.metadata["chunk_index"] for chunk in chunks] == list(range(len(chunks)))
+        assert all(chunk.metadata["total_chunks"] == len(chunks) for chunk in chunks)
 
     @staticmethod
     def test_init_with_char_unit():

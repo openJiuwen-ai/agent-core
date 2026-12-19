@@ -28,6 +28,12 @@ class DistributedLock:
     async def release(self):
         try:
             lock_key = await self.store.get(self.lock_key)
+            # Redis-backed stores hand the stored string back as bytes when
+            # the client has no decode_responses configured: compare on the
+            # decoded form so the owner check cannot permanently fail and
+            # leak the lock until TTL.
+            if isinstance(lock_key, bytes):
+                lock_key = lock_key.decode("utf-8", "ignore")
             if lock_key == self.lock_value:
                 await self.store.delete(self.lock_key)
         except Exception as e:

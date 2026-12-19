@@ -1395,7 +1395,7 @@ async def test_offload_section_injected_when_preset_enabled(tmp_path: Path):
 
     await rail._maybe_inject_offload_section()
 
-    assert mock_builder.has_section("offload")
+    assert mock_builder.has_section("context_compression_and_reload")
     assert len(mock_builder.removed_sections) == 0
 
 
@@ -1415,8 +1415,8 @@ async def test_offload_section_not_injected_when_no_processors(tmp_path: Path):
 
     await rail._maybe_inject_offload_section()
 
-    assert not mock_builder.has_section("offload")
-    assert "offload" in mock_builder.removed_sections
+    assert not mock_builder.has_section("context_compression_and_reload")
+    assert "context_compression_and_reload" in mock_builder.removed_sections
 
 
 @pytest.mark.asyncio
@@ -1435,8 +1435,8 @@ async def test_offload_section_not_injected_when_reload_disabled(tmp_path: Path)
 
     await rail._maybe_inject_offload_section()
 
-    assert not mock_builder.has_section("offload")
-    assert "offload" in mock_builder.removed_sections
+    assert not mock_builder.has_section("context_compression_and_reload")
+    assert "context_compression_and_reload" in mock_builder.removed_sections
 
 
 @pytest.mark.asyncio
@@ -1457,7 +1457,29 @@ async def test_offload_section_injected_when_user_processors_exist(tmp_path: Pat
 
     await rail._maybe_inject_offload_section()
 
-    assert mock_builder.has_section("offload")
+    assert mock_builder.has_section("context_compression_and_reload")
+
+
+@pytest.mark.asyncio
+async def test_context_continuation_stays_in_the_same_section_when_reload_changes():
+    rail = ContextProcessorRail(continuation="Resume the current task from the summary.")
+    builder = _MockSystemPromptBuilder(language="en")
+    rail._system_prompt_builder = builder
+
+    await rail._maybe_inject_offload_section()
+    section = builder.added_sections[-1]
+    assert section.name == "context_compression_and_reload"
+    assert "Resume the current task" in section.render("en")
+    assert "[[OFFLOAD:" not in section.render("en")
+
+    rail._all_processors = [object()]
+    rail._reload_enabled = True
+    await rail._maybe_inject_offload_section()
+    section = builder.added_sections[-1]
+    text = section.render("en")
+    assert text.count("# Context Compression and Reload") == 1
+    assert text.count("Resume the current task") == 1
+    assert "[[OFFLOAD:" in text
 
 
 @pytest.mark.asyncio
@@ -1476,8 +1498,8 @@ async def test_offload_section_uses_correct_language_cn(tmp_path: Path):
 
     await rail._maybe_inject_offload_section()
 
-    assert mock_builder.has_section("offload")
-    offload_section = next(s for s in mock_builder.added_sections if s.name == "offload")
+    assert mock_builder.has_section("context_compression_and_reload")
+    offload_section = next(s for s in mock_builder.added_sections if s.name == "context_compression_and_reload")
     assert "cn" in offload_section.content
     assert "OFFLOAD" in offload_section.content["cn"]
     assert "read_file" in offload_section.content["cn"]
@@ -1499,8 +1521,8 @@ async def test_offload_section_uses_correct_language_en(tmp_path: Path):
 
     await rail._maybe_inject_offload_section()
 
-    assert mock_builder.has_section("offload")
-    offload_section = next(s for s in mock_builder.added_sections if s.name == "offload")
+    assert mock_builder.has_section("context_compression_and_reload")
+    offload_section = next(s for s in mock_builder.added_sections if s.name == "context_compression_and_reload")
     assert "en" in offload_section.content
     assert "Context Compression" in offload_section.content["en"]
 
@@ -1537,8 +1559,8 @@ async def test_offload_section_priority(tmp_path: Path):
 
     await rail._maybe_inject_offload_section()
 
-    assert mock_builder.has_section("offload")
-    offload_section = next(s for s in mock_builder.added_sections if s.name == "offload")
+    assert mock_builder.has_section("context_compression_and_reload")
+    offload_section = next(s for s in mock_builder.added_sections if s.name == "context_compression_and_reload")
     assert offload_section.priority == 90
 
 
@@ -1557,11 +1579,11 @@ async def test_uninit_removes_offload_section(tmp_path: Path):
     rail._system_prompt_builder = mock_builder
 
     await rail._maybe_inject_offload_section()
-    assert mock_builder.has_section("offload")
+    assert mock_builder.has_section("context_compression_and_reload")
 
     rail.uninit(agent)
 
-    assert "offload" in mock_builder.removed_sections
+    assert "context_compression_and_reload" in mock_builder.removed_sections
     assert rail._all_processors == []
 
 
@@ -1591,4 +1613,4 @@ async def test_before_model_call_injects_offload_section(tmp_path: Path):
 
     await rail.before_model_call(ctx)
 
-    assert mock_builder.has_section("offload")
+    assert mock_builder.has_section("context_compression_and_reload")

@@ -27,6 +27,9 @@ from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure
 from openjiuwen.core.foundation.tool.base import render_tool_output
+from openjiuwen.core.foundation.tool.schema import ToolOutput
+from openjiuwen.core.foundation.llm.utils.request_sanitizer import EMPTY_TOOL_RESULT_TEXT
+from openjiuwen.core.foundation.tool.timeout import DEFAULT_TOOL_CALL_TIMEOUT, ToolCallTimeouts
 from openjiuwen.core.foundation.tool.client import (
     ClientTool,
     ClientToolContext,
@@ -39,7 +42,12 @@ from openjiuwen.core.foundation.tool.client import (
     is_client_tool,
 )
 from openjiuwen.core.foundation.tool import McpServerConfig
-from openjiuwen.core.foundation.tool.mcp.base import McpToolCard, mcp_model_tool_name, mcp_model_tool_prefix
+from openjiuwen.core.foundation.tool.mcp.base import (
+    McpToolCard,
+    McpToolResult,
+    mcp_model_tool_name,
+    mcp_model_tool_prefix,
+)
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
@@ -54,7 +62,12 @@ from openjiuwen.core.single_agent.rail.base import (
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.workflow import WorkflowCard
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
-from openjiuwen.core.single_agent.interrupt.response import CLIENT_TOOL_INTERRUPT_OWNER, ClientToolRequest
+from openjiuwen.core.single_agent.interrupt.response import (
+    CLIENT_TOOL_INTERRUPT_OWNER,
+    ClientToolRequest,
+    InterruptKind,
+    InterruptRequest,
+)
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.interrupt.state import (
     INTERRUPT_AUTO_CONFIRM_KEY,
@@ -72,6 +85,7 @@ Ability = Union[ToolCard, WorkflowCard, AgentCard, McpServerConfig]
 # id is also ``card.id``, so a bare owner tag in teardown_tools would sweep
 # shared/cross-cycle MCP tools out of the registry (dev-review CR-001).
 _ABILITY_OWNER_TAG_PREFIX = "ability-owner:"
+_TOOL_CHECK_INTERRUPT_OWNER = "openjiuwen.tool_check"
 
 
 def _ability_owner_tag(owner_id: str) -> str:
@@ -250,12 +264,10 @@ def resolve_tool_result_text(
 
 # 单次 tool.invoke 的默认调用级超时上限(秒)。作为"工具自身无超时"时的
 # 兜底,防止卡死的 tool.invoke 永久阻塞整轮 task_loop。工具可在
-# ``ToolCard.properties["resilience"]["timeout_s"]`` 声明覆盖;声明 ``None``
-# 表示豁免外层超时(完全交给工具内部超时管控)。
-DEFAULT_TOOL_CALL_TIMEOUT: float = float(os.getenv("DEFAULT_TOOL_CALL_TIMEOUT", 300.0))
+# ``ToolCard.call_timeout`` 声明覆盖；声明 ``None`` 时仍受硬上限约束。
 
-#: 全局绝对硬上限(秒)。即使工具被声明为非幂等或显式豁免(timeout_s=None)，
-#: 也不能超过此上限，防止"合法挂起"。
+#: Fallback ceiling for tools explicitly exempted with call_timeout=None.
+#: Explicit positive budgets may exceed it; it is not a cap on configured values.
 MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT: float = float(
     os.getenv("MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT", "3600.0")
 )
@@ -306,9 +318,87 @@ class AbilityManager:
         # directly unless a card explicitly says otherwise.
         self._progressive_tool_enabled = False
         self._direct_tool_names = {"tool_search"}
+        # Per-manager resolved exposure for stateless (process-shared) tool cards.
+        # A stateless card is a singleton shared across agents that may run under
+        # different progressive policies, so its exposure cannot be frozen on the
+        # card itself (the first registrant would permanently decide for every
+        # later agent). Each manager tracks its own resolution and restores it on
+        # ``list()`` so consumers reading ``card.exposure`` see this manager's
+        # value rather than whichever agent last mutated the shared card.
+        self._stateless_tool_exposures: Dict[str, ToolExposure] = {}
         # Owner agent id used to qualify stateful tool ids on registration so
         # each agent owns an exclusive resource-manager entry.
         self._owner_id: Optional[str] = owner_id
+        self._tool_call_timeouts = ToolCallTimeouts()
+        self._tool_timeout_cards: Dict[str, ToolCard] = {}
+
+    def set_tool_call_timeouts(self, config: ToolCallTimeouts | dict | None) -> None:
+        """Update timeout cards without replacing registered cards or their owners."""
+        self._tool_call_timeouts = ToolCallTimeouts.model_validate(config or {})
+        self._tool_timeout_cards = {
+            name: self._apply_tool_call_timeout(card) for name, card in self._tools.items()
+        }
+
+    def get_tool_timeout_card(self, card: ToolCard) -> ToolCard:
+        """Return this agent's timeout policy card, separate from registry ownership.
+
+        A configured override uses a private copy; otherwise the declared card
+        is returned. Callers imposing runtime limits must use this card so
+        their limits apply to execution without replacing the registry card.
+        """
+        if self._tools.get(card.name) is card:
+            return self._tool_timeout_cards.get(card.name, card)
+        return self._apply_tool_call_timeout(card)
+
+    @staticmethod
+    def resolve_call_timeout(card: Optional[ToolCard]) -> Optional[float]:
+        """Read a card's explicit or legacy budget; None requests the fallback ceiling."""
+        return AbilityManager._resolve_call_timeout(card)
+
+    def get_tool_call_timeout(self, tool: Any, inputs: Any) -> float:
+        """Resolve the configured, input-aware budget before transport cleanup slack."""
+        card = self._tools.get(tool.card.name, tool.card)
+        card = self.get_tool_timeout_card(card)
+        timeout = self._resolve_call_timeout(card)
+        budget_is_hard_limit = timeout is None
+        return self._resolve_configured_invocation_timeout(
+            tool, card, inputs,
+            MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT if budget_is_hard_limit else timeout,
+            budget_is_hard_limit=budget_is_hard_limit,
+        )
+
+    def _apply_tool_call_timeout(self, card: ToolCard) -> ToolCard:
+        overrides = self._tool_call_timeouts.tools
+        name = card.name
+        if isinstance(card, McpToolCard):
+            overrides = self._tool_call_timeouts.mcp.get(card.server_name, {})
+            name = name.removeprefix(mcp_model_tool_prefix(card.server_name))
+        if name not in overrides:
+            return card
+        return card.model_copy(update={"call_timeout": overrides[name]})
+
+    def _resolve_forwarded_timeout(self, tool, inputs, timeout, *, tag, session):
+        """Let progressive forwarding outlive the target's complete outer budget."""
+        if not getattr(tool, "accepts_tool_callback_context", False) or tool.card.name != "tool_call":
+            return timeout
+        if not isinstance(inputs, dict) or inputs.get("name") == "tool_call":
+            return timeout
+        card = self._tools.get(inputs.get("name"))
+        if card is None:
+            return timeout
+        card = self.get_tool_timeout_card(card)
+        from openjiuwen.core.runner import Runner
+
+        target = Runner.resource_mgr.get_tool(tool_id=card.id, tag=tag, session=session)
+        if target is None:
+            return timeout
+        budget = self._resolve_call_timeout(card)
+        exempt = budget is None
+        budget = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT if exempt else budget
+        budget = self._resolve_configured_invocation_timeout(
+            target, card, inputs.get("args", {}), budget, budget_is_hard_limit=exempt,
+        )
+        return self._resolve_outer_timeout(target, budget, budget_is_hard_limit=exempt) + 10.0
 
     @property
     def registry_revision(self) -> int:
@@ -325,10 +415,13 @@ class AbilityManager:
     ) -> None:
         """Set the default exposure policy used by subsequent registrations.
 
-        Explicit ``ToolCard(exposure=...)`` values always win.  Existing cards
-        are intentionally not rewritten: exposure is a registration-time
-        decision, so a hot-reconfigure only affects cards registered after the
-        new policy is applied.
+        Explicit ``ToolCard(exposure=...)`` values always win.  Owned
+        (non-stateless) cards keep their registration-time resolution: exposure
+        is a registration-time decision, so a hot-reconfigure only affects cards
+        registered after the new policy is applied. Stateless (process-shared)
+        cards are singletons registered across agents that may run under
+        different progressive policies, so they are re-resolved under the new
+        policy to avoid leaving them pinned to a previous agent's decision.
         """
         self._progressive_tool_enabled = bool(progressive_tool_enabled)
         if direct_tool_names is not None:
@@ -337,30 +430,64 @@ class AbilityManager:
                 for name in direct_tool_names
                 if str(name).strip()
             }
+        # Re-resolve stateless (process-shared) cards under the new policy so a
+        # hot-reconfigure does not leave them pinned to the old decision. Owned
+        # cards keep their registration-time resolution as before.
+        for name, card in list(self._tools.items()):
+            if getattr(card, "stateless", False):
+                self._stateless_tool_exposures[name] = self._resolve_exposure(card)
+                card.exposure = self._stateless_tool_exposures[name]
 
-    def _apply_tool_exposure_policy(self, card: ToolCard) -> ToolExposure:
-        """Resolve and assign the card's exposure at registration time."""
+    def _resolve_exposure(self, card: ToolCard) -> ToolExposure:
+        """Resolve a card's exposure under this manager's current policy.
+
+        Explicitly declared exposure (``ToolCard(exposure=...)``) always wins
+        and is returned as-is; otherwise the name is checked against the direct
+        allowlist, then the progressive toggle decides deferred vs direct.
+        """
         name = str(getattr(card, "name", "") or "")
-        current = getattr(card, "exposure", ToolExposure.DIRECT)
         declared_marker = card.get_exposure_declared()
         if declared_marker is None:
             declared_marker = "exposure" in getattr(card, "model_fields_set", set())
             card.set_exposure_declared(declared_marker)
-        # Identify an explicitly supplied value before this registration policy
-        # mutates the card. The resolved value is stored on ToolCard itself so
-        # every later consumer reads the same registration-time decision.
         if declared_marker:
-            return current
-
+            return getattr(card, "exposure", ToolExposure.DIRECT)
         if name in self._direct_tool_names:
-            resolved = ToolExposure.DIRECT
-        else:
-            resolved = (
-                ToolExposure.DEFERRED
-                if self._progressive_tool_enabled
-                else ToolExposure.DIRECT
-            )
+            return ToolExposure.DIRECT
+        return (
+            ToolExposure.DEFERRED
+            if self._progressive_tool_enabled
+            else ToolExposure.DIRECT
+        )
 
+    def _restore_stateless_exposure(self, name: str, card: ToolCard) -> ToolCard:
+        """Restore this manager's resolved exposure onto a stateless shared card.
+
+        A stateless (process-shared) card is a singleton mutated by every agent
+        that registers it. Consumers reading ``card.exposure`` through this
+        manager (``get``/``list``) must see this manager's own resolution, not
+        whichever agent last wrote the shared field. This is the single restore
+        point called by every read path that returns tool cards.
+        """
+        exposure = self._stateless_tool_exposures.get(name)
+        if exposure is not None:
+            card.exposure = exposure
+        return card
+
+    def _apply_tool_exposure_policy(self, card: ToolCard) -> ToolExposure:
+        """Resolve and assign the card's exposure at registration time."""
+        name = str(getattr(card, "name", "") or "")
+        resolved = self._resolve_exposure(card)
+        if getattr(card, "stateless", False):
+            # Stateless (process-shared) cards are singletons registered across
+            # agents that may run under different progressive policies. Track the
+            # resolution per-manager and write it onto the shared card so
+            # consumers reading ``card.exposure`` see this manager's value. Do
+            # NOT freeze the declared marker: the next manager must be free to
+            # resolve under its own policy instead of inheriting this one's.
+            self._stateless_tool_exposures[name] = resolved
+            card.exposure = resolved
+            return resolved
         card.exposure = resolved
         # Treat the resolved value as fixed for this card. This keeps a shared
         # stateless card stable if another agent registers the same instance.
@@ -398,6 +525,21 @@ class AbilityManager:
         )
         self._mcp_tool_allowlists[server_id] = normalized_names
 
+    def get_mcp_tool_allowlist(self, server_id: str) -> Optional[frozenset]:
+        """Return the allowlist currently in force for one MCP server.
+
+        ``None`` means unrestricted — no policy registered, or one explicitly
+        cleared with ``set_mcp_tool_allowlist(..., None)``. The returned
+        frozenset may be empty, meaning no tools from the server are
+        permitted. Consumers that must preserve a policy across a
+        remove/re-add cycle read it here instead of a config field, so an
+        explicit clear is never mistaken for a stale declaration.
+        """
+        server_id = str(server_id or "").strip()
+        if not server_id:
+            return None
+        return self._mcp_tool_allowlists.get(server_id)
+
     @staticmethod
     def _render_tool_result(tool: Tool, tool_call: ToolCall, result: Any) -> str:
         """Render a tool result through the tool's own ``render_for_llm``.
@@ -407,13 +549,23 @@ class AbilityManager:
         (and a retry). It is logged and the base rendering is used instead.
         """
         try:
-            return tool.render_for_llm(result)
+            text = tool.render_for_llm(result)
         except Exception:
             logger.exception(
                 "Tool '%s' failed to render its result, falling back to the default rendering",
                 tool_call.name,
             )
-            return Tool.render_for_llm(tool, result)
+            text = Tool.render_for_llm(tool, result)
+        if isinstance(text, str) and text.strip():
+            if result is None and text == "None":
+                return EMPTY_TOOL_RESULT_TEXT
+            return text
+        if isinstance(result, (ToolOutput, McpToolResult)):
+            fallback = render_tool_output(result)
+            if isinstance(fallback, str) and fallback.strip():
+                return fallback
+            return "Tool succeeded with empty output." if result.success else "Tool failed without an error message."
+        return EMPTY_TOOL_RESULT_TEXT
 
     def set_context_engine(self, context_engine) -> None:
         self._context_engine = context_engine
@@ -711,10 +863,11 @@ class AbilityManager:
 
         Override order:
 
-        1. ``ToolCard.properties["resilience"]["timeout_s"]`` declared:
+        1. Explicit ``ToolCard.call_timeout`` (including ``None``).
+        2. Legacy ``ToolCard.properties["resilience"]["timeout_s"]`` declared:
            ``None`` or non-positive → ``None`` (exempt, internal timeout governs);
            a positive number → that many seconds.
-        2. absent / no ``resilience`` block → ``DEFAULT_TOOL_CALL_TIMEOUT``.
+        3. Neither declared → ``DEFAULT_TOOL_CALL_TIMEOUT``.
 
         ``ToolCard.idempotent`` is no longer consulted here. Whether a tool
         is retried on failure is owned by ``ToolCallResilienceRail``; the
@@ -724,6 +877,8 @@ class AbilityManager:
         from this fallback and the invocation inputs.
         """
         properties = getattr(tool_card, "properties", None) if tool_card else None
+        if tool_card is not None and "call_timeout" in tool_card.model_fields_set:
+            return tool_card.call_timeout
         if not isinstance(properties, dict):
             return DEFAULT_TOOL_CALL_TIMEOUT
         resilience = properties.get("resilience")
@@ -748,13 +903,35 @@ class AbilityManager:
     ) -> float:
         """Apply the tool's input-aware ``get_call_timeout`` hook to the card budget.
 
-        ``Runner.resource_mgr`` may hand back any object exposing ``invoke``
-        (third-party or duck-typed tools); only ``Tool`` subclasses carry the
-        hook, so everything else keeps the card-level budget unchanged.
+        Resource lookup may return a tracing proxy rather than a ``Tool``
+        instance. Resolve the hook by capability so wrapping does not discard
+        the tool's budget; absent hooks and non-numeric results keep the card budget.
         """
-        if not isinstance(tool, Tool):
+        get_call_timeout = getattr(tool, "get_call_timeout", None)
+        if not callable(get_call_timeout):
             return default_timeout
-        return tool.get_call_timeout(tool_args, default_timeout=default_timeout)
+        timeout = get_call_timeout(tool_args, default_timeout=default_timeout)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            return default_timeout
+        return timeout
+
+    @staticmethod
+    def _resolve_configured_invocation_timeout(
+            tool: Any,
+            card: ToolCard,
+            inputs: Any,
+            default_timeout: float,
+            *,
+            budget_is_hard_limit: bool,
+    ) -> float:
+        timeout = AbilityManager._resolve_invocation_timeout(tool, inputs, default_timeout)
+        if budget_is_hard_limit:
+            return min(timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+        # These two dispatch tools derive their budget from the selected child
+        # or wait request. Ordinary tools cannot expand an explicit card limit.
+        if "call_timeout" in card.model_fields_set and card.name not in {"task_tool", "subagent_wait"}:
+            return min(timeout, card.call_timeout)
+        return timeout
 
     @staticmethod
     def _build_tool_invoke_kwargs(
@@ -849,9 +1026,9 @@ class AbilityManager:
     def _timeout_error_message(
             tool_name: str,
             call_timeout: float,
-            timeout: TimeoutError,
+            timeout: Optional[TimeoutError] = None,
     ) -> str:
-        """Build the model-facing text of a timeout reported by the MCP client.
+        """Build model-facing text identifying timeout as the execution failure.
 
         The generic text always comes first and names the declared budget, so
         callers that parse ``timed out after Ns`` and the retry rail's
@@ -859,11 +1036,11 @@ class AbilityManager:
         has one, is appended as the precise cause; a bare ``TimeoutError``
         (streamable-http, SSE) adds nothing rather than an empty fragment.
         """
-        message = f"Tool '{tool_name}' timed out after {call_timeout}s"
-        client_message = str(timeout).strip()
-        if not client_message:
-            return message
-        return f"{message} ({client_message})"
+        message = f"Tool '{tool_name}' execution failed: timed out after {call_timeout}s"
+        client_message = str(timeout).strip() if timeout is not None else ""
+        if client_message:
+            message = f"{message} ({client_message})"
+        return f"{message}."
 
     @staticmethod
     def _get_stream_writer_manager(session: Session) -> Any:
@@ -906,6 +1083,7 @@ class AbilityManager:
                         added=False,
                         reason="duplicate_tool",
                     )
+                self._tool_timeout_cards[_ability.name] = self._apply_tool_call_timeout(_ability)
                 self._apply_tool_exposure_policy(_ability)
                 existing = self._tools.get(_ability.name)
                 if existing is not None and existing.id == _ability.id:
@@ -990,6 +1168,16 @@ class AbilityManager:
             elif isinstance(_ability, McpServerConfig):
                 existing = self._mcp_servers.get(_ability.server_name)
                 if existing is not None:
+                    # Apply the re-declared allowlist to the MOUNTED server.
+                    # ``server_id`` defaults to a fresh uuid, so a re-declared
+                    # server usually carries a new id: keying the policy by the
+                    # incoming id would write it where no mount reads it —
+                    # silently dropping the user's declaration (fail-open) and
+                    # leaving an orphaned entry. Keying by the mounted id
+                    # honors the tightening on every duplicate path (plugin
+                    # binding, re-configure, explicit re-add).
+                    if _ability.allowed_tools is not None:
+                        self.set_mcp_tool_allowlist(existing, _ability.allowed_tools)
                     logger.warning(
                         f"Duplicate MCP server ability detected: "
                         f"name='{_ability.server_name}', "
@@ -1002,6 +1190,12 @@ class AbilityManager:
                         added=False,
                         reason="duplicate_mcp_server",
                     )
+                # First mount: apply the allowlist before mutating state so an
+                # invalid server_id raises with no half-registered state (a
+                # retry would otherwise hit the duplicate branch above and
+                # skip the allowlist for good).
+                if _ability.allowed_tools is not None:
+                    self.set_mcp_tool_allowlist(_ability, _ability.allowed_tools)
                 self._mcp_servers[_ability.server_name] = _ability
                 self._mark_registry_changed()
                 return AddAbilityResult(
@@ -1164,6 +1358,8 @@ class AbilityManager:
             removed = None
             if name in self._tools:
                 removed = self._tools.pop(name, None)
+                self._tool_timeout_cards.pop(name, None)
+                self._stateless_tool_exposures.pop(name, None)
             if name in self._workflows:
                 removed = self._workflows.pop(name, None)
             if name in self._agents:
@@ -1181,6 +1377,8 @@ class AbilityManager:
                     ]
                     for tool_name in tools_to_remove:
                         self._tools.pop(tool_name, None)
+                        self._tool_timeout_cards.pop(tool_name, None)
+                        self._stateless_tool_exposures.pop(tool_name, None)
                     self._mcp_tool_allowlists.pop(server_id, None)
                 removed = mcp_server
             if removed is not None:
@@ -1192,6 +1390,8 @@ class AbilityManager:
                 removed = None
                 if item in self._tools:
                     removed = self._tools.pop(item, None)
+                    self._tool_timeout_cards.pop(item, None)
+                    self._stateless_tool_exposures.pop(item, None)
                 if item in self._workflows:
                     removed = self._workflows.pop(item, None)
                 if item in self._agents:
@@ -1209,6 +1409,8 @@ class AbilityManager:
                         ]
                         for tool_name in tools_to_remove:
                             self._tools.pop(tool_name, None)
+                            self._tool_timeout_cards.pop(tool_name, None)
+                            self._stateless_tool_exposures.pop(tool_name, None)
                         self._mcp_tool_allowlists.pop(server_id, None)
                     removed = mcp_server
                 result.append(removed)
@@ -1243,7 +1445,7 @@ class AbilityManager:
             Ability Card, or None if not found
         """
         if name in self._tools:
-            return self._tools[name]
+            return self._restore_stateless_exposure(name, self._tools[name])
         if name in self._workflows:
             return self._workflows[name]
         if name in self._agents:
@@ -1259,6 +1461,14 @@ class AbilityManager:
             List of all ability Cards
         """
         abilities: List[Ability] = []
+        # Restore this manager's per-agent resolution onto stateless (process-
+        # shared) cards so consumers reading ``card.exposure`` see the value
+        # resolved under *this* agent's progressive policy rather than whichever
+        # manager last mutated the shared singleton.
+        for name in self._stateless_tool_exposures:
+            card = self._tools.get(name)
+            if card is not None:
+                self._restore_stateless_exposure(name, card)
         abilities.extend(self._tools.values())
         abilities.extend(self._workflows.values())
         abilities.extend(self._agents.values())
@@ -1393,7 +1603,9 @@ class AbilityManager:
                         # through the same registration policy as ordinary
                         # tools so progressive agents mark them deferred and
                         # advance the ordinary registry revision through add().
-                        existing_card = ToolCard(
+                        existing_card = McpToolCard(
+                            server_name=mcp_server_name,
+                            server_id=mcp_server_id,
                             id=mcp_tool_id,
                             name=mcp_tool_name,
                             description=mcp_tool.description,
@@ -1482,7 +1694,7 @@ class AbilityManager:
                     ctx=tool_ctx, tool_call=single_tool_call, session=session, tag=tag
                 )
             else:
-                call_coro = self._railed_execute_single_tool_call(
+                call_coro = self._checked_execute_single_tool_call(
                     ctx=tool_ctx,
                     tool_call=single_tool_call,
                     session=session,
@@ -1696,6 +1908,89 @@ class AbilityManager:
         if message is not None:
             tracker.processed(tool_call, message)
         return result
+
+    async def _checked_execute_single_tool_call(
+            self,
+            ctx: AgentCallbackContext,
+            tool_call: ToolCall,
+            session: Session,
+            tag=None,
+            tracker: Optional[_ToolResultTracker] = None,
+    ) -> Tuple[Any, ToolMessage]:
+        """Run the extension check once before any host tool rails."""
+        denied = await self._check_tool_call(ctx, tool_call)
+        if denied is not None:
+            return denied, ToolMessage(content=denied, tool_call_id=tool_call.id)
+        return await self._railed_execute_single_tool_call(ctx, tool_call, session, tag, tracker)
+
+    @staticmethod
+    async def _check_tool_call(ctx: AgentCallbackContext, tool_call: ToolCall) -> str | None:
+        """Apply extension admission; resumed calls keep their original check."""
+        from openjiuwen.core.events import Event
+        from openjiuwen.core.events.builtins.event_types.tool_check import (
+            TOOL_CHECK,
+            ToolCheckInput,
+            ToolCheckOutput,
+            ToolCheckTriggerContext,
+        )
+        from openjiuwen.core.runner import Runner
+
+        resumed_calls = ctx.extra.get(RESUME_INTERRUPT_ANSWERS_KEY, {})
+        answers = resumed_calls.get(tool_call.id, {})
+        answer = answers.get(_TOOL_CHECK_INTERRUPT_OWNER)
+        if answer is not None:
+            from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
+
+            payload = PermissionInterruptRail.parse_confirm_payload(answer.value)
+            if payload is None:
+                raise ToolInterruptException(request=answer.request, tool_call=tool_call)
+            if payload.approved:
+                return None
+            return f"[PERMISSION_DENIED] {payload.feedback or 'User rejected the request.'}"
+        if tool_call.id in resumed_calls:
+            # This call passed admission before a host rail or client paused it.
+            return None
+
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            return None
+
+        async def invoke_original(_ctx: AgentCallbackContext) -> tuple[None, ToolCheckOutput]:
+            return None, ToolCheckOutput(decision="allow")
+
+        output = await bus.trigger(
+            Event(TOOL_CHECK, ToolCheckInput(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                agent_id=getattr(getattr(ctx.agent, "card", None), "id", None),
+            )),
+            ctx.session,
+            trigger_context=ToolCheckTriggerContext(callback_ctx=ctx, invoke_original=invoke_original),
+        )
+        if output.decision == "deny":
+            return f"[PERMISSION_DENIED] {output.reason or 'Operation not allowed'}"
+        if output.decision == "ask":
+            raise ToolInterruptException(
+                request=InterruptRequest(
+                    message=output.reason or f"Approve tool call: {tool_call.name}?",
+                    payload_schema={
+                        "type": "object",
+                        "properties": {
+                            "approved": {"type": "boolean"},
+                            "feedback": {"type": "string", "default": ""},
+                        },
+                        "required": ["approved"],
+                    },
+                    ui_options=[
+                        {"value": "allow_once", "label": "本次允许"},
+                        {"value": "reject", "label": "拒绝"},
+                    ],
+                    interrupt_owner=_TOOL_CHECK_INTERRUPT_OWNER,
+                    interrupt_kind=InterruptKind.PERMISSION,
+                ),
+                tool_call=tool_call,
+            )
+        return None
 
     @rail(
         before=AgentCallbackEvent.BEFORE_TOOL_CALL,
@@ -1944,6 +2239,7 @@ class AbilityManager:
             callback_context: Optional[AgentCallbackContext] = None,
     ) -> Tuple[Any, ToolMessage]:
         tool_name = tool_call.name
+        from openjiuwen.core.foundation.tool.execution_context import tool_execution_context
 
         mcp_tool_scope = self._resolve_mcp_tool_scope(tool_name)
         if mcp_tool_scope is not None:
@@ -1967,7 +2263,7 @@ class AbilityManager:
         # Check ability type and execute accordingly
         if tool_name in self._tools:
             # Execute Tool - get instance from Runner.resource_mgr
-            tool_card = self._tools[tool_name]
+            tool_card = self.get_tool_timeout_card(self._tools[tool_name])
             tool_id = tool_card.id or tool_card.name
             from openjiuwen.core.runner import Runner
             tool = Runner.resource_mgr.get_tool(tool_id=tool_id, tag=tag, session=session)
@@ -1977,22 +2273,32 @@ class AbilityManager:
                     f"Tool instance not found in resource_mgr: {tool_id}",
                 )
             call_timeout = self._resolve_call_timeout(tool_card)
-            # Global hard limit: even exempt tools (None) get a ceiling so they
-            # cannot hang the round indefinitely.
+            # Exempt tools (None) still get a fallback ceiling so they cannot
+            # hang the round indefinitely. Explicit positive budgets are kept.
             budget_is_hard_limit = call_timeout is None
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
-                call_timeout = self._resolve_invocation_timeout(tool, tool_args, call_timeout)
+                call_timeout = self._resolve_configured_invocation_timeout(
+                    tool, tool_card, tool_args, call_timeout, budget_is_hard_limit=budget_is_hard_limit,
+                )
+                call_timeout = self._resolve_forwarded_timeout(
+                    tool, tool_args, call_timeout, tag=tag, session=session,
+                )
+                if budget_is_hard_limit:
+                    call_timeout = min(call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, session, callback_context
                 )
-                with anyio.fail_after(
-                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                async with tool_execution_context(
+                    tool_name=tool_name, inputs=tool_args, session=session, tool_call_id=tool_call.id,
                 ):
-                    result = await tool.invoke(tool_args, **invoke_kwargs)
+                    with anyio.fail_after(
+                        self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                    ):
+                        result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
-                error_msg = f"Tool '{tool_name}' timed out after {call_timeout}s"
+                error_msg = self._timeout_error_message(tool_name, call_timeout)
                 logger.warning(error_msg)
                 raise self._build_execution_error(
                     tool_call,
@@ -2126,22 +2432,33 @@ class AbilityManager:
                     f"Ability not found in resource_mgr: {tool_name}",
                 )
             # Use the same card policy and input-aware budget as registered tools.
-            call_timeout = self._resolve_call_timeout(tool.card)
-            # Global hard limit: even exempt tools (None) get a ceiling.
+            tool_card = self.get_tool_timeout_card(tool.card)
+            call_timeout = self._resolve_call_timeout(tool_card)
+            # Exempt tools (None) still get the fallback ceiling.
             budget_is_hard_limit = call_timeout is None
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
-                call_timeout = self._resolve_invocation_timeout(tool, tool_args, call_timeout)
+                call_timeout = self._resolve_configured_invocation_timeout(
+                    tool, tool_card, tool_args, call_timeout, budget_is_hard_limit=budget_is_hard_limit,
+                )
+                call_timeout = self._resolve_forwarded_timeout(
+                    tool, tool_args, call_timeout, tag=tag, session=session,
+                )
+                if budget_is_hard_limit:
+                    call_timeout = min(call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, session, callback_context
                 )
-                with anyio.fail_after(
-                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                async with tool_execution_context(
+                    tool_name=tool_name, inputs=tool_args, session=session, tool_call_id=tool_call.id,
                 ):
-                    result = await tool.invoke(tool_args, **invoke_kwargs)
+                    with anyio.fail_after(
+                        self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                    ):
+                        result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
-                error_msg = f"Tool '{tool_name}' timed out after {call_timeout}s"
+                error_msg = self._timeout_error_message(tool_name, call_timeout)
                 logger.warning(error_msg)
                 raise self._build_execution_error(
                     tool_call,

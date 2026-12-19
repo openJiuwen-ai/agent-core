@@ -671,7 +671,7 @@ class QuestionerDirectReplyHandler:
         # the round it came from.
         configured_names = {item.field_name for item in self._config.field_names}
         for k, v in key_fields.items():
-            if v and k in configured_names:
+            if QuestionerUtils.is_valid_value(v) and k in configured_names:
                 self._state.extracted_key_fields.update({k: v})
 
     def _update_param_default_value(self, output: OutputCache):
@@ -680,9 +680,22 @@ class QuestionerDirectReplyHandler:
         for param in self._config.field_names:
             param_name = param.field_name
             default_value = param.default_value
-            if default_value and param_name not in extracted_key_fields:
+            # default_value is author-configured and trusted verbatim. Two
+            # values mean "no default": None and FieldInfo's implicit ""
+            # placeholder. is_valid_value must NOT gate this path — it treats
+            # literal strings like "None"/" null " as model non-extraction
+            # markers, which silently dropped legitimate string defaults
+            # (issue #2776, !4437 follow-up).
+            if default_value not in (None, "") and param_name not in extracted_key_fields:
                 result.update({param_name: default_value})
         output.key_fields.update(result)
+        # Merge defaults into the state directly: the model-output filter in
+        # _update_state_of_key_fields would otherwise strip them again, and a
+        # required field kept out of the state makes the round keep asking
+        # for a value the author already provided.
+        self._state.extracted_key_fields.update(
+            {k: v for k, v in result.items() if k not in self._state.extracted_key_fields}
+        )
 
     def _increment_state_of_response_num(self):
         self._state.response_num += 1
@@ -717,7 +730,7 @@ class QuestionerDirectReplyHandler:
         # message written back to the context, not just out of the state.
         configured_names = {item.field_name for item in self._config.field_names}
         for k, v in extracted_key_fields.items():
-            if v and k in configured_names:
+            if QuestionerUtils.is_valid_value(v) and k in configured_names:
                 output.key_fields.update({k: v})
 
         self._update_state_of_key_fields(extracted_key_fields)

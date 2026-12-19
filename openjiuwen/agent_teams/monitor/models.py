@@ -53,7 +53,7 @@ class MemberInfo(BaseModel):
     status: str = Field(description="MemberStatus value")
     execution_status: str | None = Field(default=None, description="ExecutionStatus value")
     mode: str = Field(description="MemberMode value")
-    role: str = Field(description="TeamRole value (leader/teammate/human_agent/passive_human)")
+    role: str = Field(description="TeamRole value (leader/teammate/human_agent/passive_human/host_managed)")
     cli_agent: str | None = Field(
         default=None,
         description=(
@@ -182,6 +182,8 @@ class MonitorEventType(str, Enum):
     MEMBER_EXECUTION_CHANGED = "member_execution_changed"
     MEMBER_SHUTDOWN = "member_shutdown"
     MEMBER_CANCELED = "member_canceled"
+    MEMBER_PAUSED = "member_paused"
+    MEMBER_RESUMED = "member_resumed"
 
     # Task
     TASK_CREATED = "task_created"

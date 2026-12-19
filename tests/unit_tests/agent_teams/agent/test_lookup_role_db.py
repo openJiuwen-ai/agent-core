@@ -32,6 +32,7 @@ from openjiuwen.agent_teams.agent.coordination.handlers.message import MessageHa
 from openjiuwen.agent_teams.context import reset_session_id, set_session_id
 from openjiuwen.agent_teams.external.cli_agent import backends
 from openjiuwen.agent_teams.messager import Messager
+from openjiuwen.agent_teams.monitor.models import MemberInfo
 from openjiuwen.agent_teams.schema.team import (
     BridgeMailboxInjectMode,
     ExternalCliAgentSpec,
@@ -98,6 +99,25 @@ async def test_is_external_cli_agent_reads_db_when_cache_empty(backend):
     """Cache dropped → the probe still resolves from DB."""
     backend._external_cli_specs.clear()
     assert await backend.is_external_cli_agent("cli-1") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_build_team_persists_leader_row_role(backend):
+    """``build_team`` registers the leader row with role='leader'.
+
+    Regression guard for the missing ``role=`` argument on the leader's
+    ``spawn_member`` call: the row used to fall back to the ``spawn_member``
+    default ('teammate'), so every DB-backed reader — ``MemberInfo`` /
+    ops.team members / monitor views — reported the leader as a plain
+    teammate, while ``MemberInfo.role``'s declared value domain promises
+    'leader'. The DB-backed consumers must see the stored value, and the
+    passthrough ``MemberInfo.from_internal`` must echo it unchanged.
+    """
+    member = await backend.db.member.get_member("leader", _TEAM)
+    assert member is not None
+    assert member.role == TeamRole.LEADER.value
+    assert MemberInfo.from_internal(member).role == "leader"
 
 
 @pytest.mark.asyncio

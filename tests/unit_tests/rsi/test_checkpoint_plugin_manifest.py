@@ -90,7 +90,7 @@ def test_filtered_native_prompt_preserves_h0_and_excludes_rejected_sibling(tmp_p
     plugin = load_plugin_package(find_plugin_manifest(relocated))
 
     assert [section.name for section in plugin.prompt_sections] == ["identity", "soul", "retained"]
-    assert plugin.prompt_sections[-1].content["en"] == "retained instruction"
+    assert plugin.prompt_sections[-1].content["cn"] == "retained instruction"
     assert not (selected / "prompt_sections/files/rejected.md").exists()
     assert len(plugin.skills) == len(plugin.tools) == len(plugin.rails) == 1
     assert Path(plugin.skills[0].dir).is_relative_to(relocated)
@@ -215,7 +215,7 @@ def test_filtered_rail_preserves_registration_and_excludes_rejected_changes(
     assert Path(plugin.rails[-1].params["file_path"]) == relocated / "rails/retained.py"
     assert (relocated / "rails/retained.py").read_bytes() == (candidate / "rails/retained.py").read_bytes()
     assert [section.name for section in plugin.prompt_sections] == ["identity", "soul"]
-    assert [section.content["en"] for section in plugin.prompt_sections] == ["Original identity", "Original policy"]
+    assert [section.content["cn"] for section in plugin.prompt_sections] == ["Original identity", "Original policy"]
     for field in ("skills", "tools", "metadata", "display_name", "id", "version"):
         assert native[field] == original[field]
     assert not (selected / "rails/rejected.py").exists()
@@ -254,4 +254,4 @@ def test_checkpoint_keeps_native_yaml_baseline_compatible(tmp_path):
     plugin = load_plugin_package(find_plugin_manifest(selected))
 
     assert [section.name for section in plugin.prompt_sections] == ["baseline", "new"]
-    assert plugin.prompt_sections[-1].content["en"] == "New instruction"
+    assert plugin.prompt_sections[-1].content["cn"] == "New instruction"

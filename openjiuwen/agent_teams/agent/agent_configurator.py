@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -59,6 +60,8 @@ from openjiuwen.harness.prompts import resolve_language as _resolve_language
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.agent.member_runtime import MemberRuntime
+    from openjiuwen.harness.schema.build_context import BuildContext
+    from openjiuwen.harness.schema.deep_agent_spec import DeepAgentSpec
     from openjiuwen.agent_teams.memory.manager import TeamMemoryManager
     from openjiuwen.agent_teams.models.allocator import Allocation, ModelAllocator
     from openjiuwen.agent_teams.team_workspace.manager import TeamWorkspaceManager
@@ -233,6 +236,13 @@ def _derive_swarmflow_external_cli_agents(spec: TeamAgentSpec) -> tuple[Any, ...
     """The swarmflow third-party allowlist lives on the blueprint spec only —
     the runtime ``TeamSpec`` never carries ``external_cli_agents``."""
     return tuple(spec.external_cli_agents)
+
+
+@dataclass
+class _MemberAssembly:
+    spec: DeepAgentSpec
+    context: BuildContext
+    finish: Callable[[Any], MemberRuntime]
 
 
 class AgentConfigurator:
@@ -545,6 +555,24 @@ class AgentConfigurator:
         *,
         member_runtime: Optional["MemberRuntime"] = None,
     ) -> "MemberRuntime":
+        assembly = self._prepare_agent(spec, ctx, member_runtime=member_runtime)
+        if isinstance(assembly, _MemberAssembly):
+            return assembly.finish(None)
+        return assembly
+
+    async def setup_agent_async(self, spec: TeamAgentSpec, ctx: TeamRuntimeContext) -> MemberRuntime:
+        """Resolve async host providers after deriving the member workspace and model."""
+        assembly = self._prepare_agent(spec, ctx)
+        if isinstance(assembly, _MemberAssembly):
+            parts = await assembly.spec.resolve_parts_async(
+                assembly.context, prepare_rails=TeamHarness.prepare_visibility_rails,
+            )
+            return assembly.finish(parts)
+        return assembly
+
+    def _prepare_agent(
+        self, spec: TeamAgentSpec, ctx: TeamRuntimeContext, *, member_runtime: MemberRuntime | None = None,
+    ) -> MemberRuntime | _MemberAssembly:
         """Phase 2: build the member runtime and set up coordination.
 
         The default path builds a ``TeamHarness`` over DeepAgent. When
@@ -828,38 +856,7 @@ class AgentConfigurator:
 
         reliability_cfg = spec.reliability
         reliability_components = None
-        if reliability_cfg and reliability_cfg.enabled and member_name:
-            role_value = ctx.role.value
-            is_leader = role_value == "leader"
-            # Leader uses a LocalAnomalyReporter (no messager needed); teammates
-            # need one for the cross-process EventAnomalyReporter.
-            if role_value in reliability_cfg.monitor_roles and (is_leader or self.messager):
-                from openjiuwen.agent_teams.reliability.factory import (
-                    build_reliability_components,
-                )
-
-                # Build the stateful core once here (single writer of extras) and
-                # inject it below; each native rebuild wraps it in a fresh rail so
-                # detector windows / the leader sink survive across run cycles.
-                reliability_components = build_reliability_components(
-                    reliability_cfg,
-                    member_name=member_name,
-                    messager=self.messager,
-                    team_name=resolved_team_name,
-                    sender_id=member_name,
-                    is_leader=is_leader,
-                )
-                team_rail_specs.append(
-                    RailSpec(
-                        type=TEAM_RELIABILITY,
-                        params={
-                            "reliability_cfg": reliability_cfg.model_dump(),
-                            "team_name": resolved_team_name,
-                            "sender_id": member_name,
-                            "is_leader": is_leader,
-                        },
-                    ),
-                )
+        reliability_pending = None
 
         # Build the per-member context that carries the team live handles in
         # extras. With a platform-supplied build_context, derive a per-member
@@ -868,8 +865,11 @@ class AgentConfigurator:
         # Workspace root controls where the agent runs; project_dir controls
         # project-scoped providers such as LSP and prompt workspace context.
         # Keep both on the same worktree to avoid a teammate running in the
-        # isolated checkout while project-aware capabilities still point at the
-        # original repository.
+        # isolated checkout while project-aware capabilities still point at
+        # the original repository.
+        # Derived ahead of the rail-spec sections: the deferred reliability
+        # plan below publishes into this member's decoupled extras, so it
+        # must already exist here.
         member_project_dir = ctx.worktree_path if ctx.worktree_path else None
         if spec.build_context is not None:
             context_overrides: dict[str, Any] = {
@@ -894,6 +894,102 @@ class AgentConfigurator:
             )
         if ctx.agent_template_ref:
             member_build_context.extras["team.agent_template_ref"] = dict(ctx.agent_template_ref)
+
+        if reliability_cfg and reliability_cfg.enabled and member_name:
+            role_value = ctx.role.value
+            is_leader = role_value == "leader"
+            # Leader uses a LocalAnomalyReporter (no messager needed); teammates
+            # need one for the cross-process EventAnomalyReporter.
+            if role_value in reliability_cfg.monitor_roles and (is_leader or self.messager):
+                from openjiuwen.agent_teams.reliability.factory import (
+                    build_reliability_components,
+                )
+                from openjiuwen.agent_teams.rails.team_context import (
+                    TeamHandleKey,
+                    get_extension_bus,
+                )
+
+                extension_bus = (
+                    get_extension_bus(spec.build_context)
+                    if spec.build_context is not None
+                    else None
+                )
+                # Build the stateful core once here (single writer of extras) and
+                # inject it below; each native rebuild wraps it in a fresh rail so
+                # detector windows / the leader sink survive across run cycles.
+                # With a host extension bus the build defers: the rail factory
+                # gets a pending plan and completes it on first invoke — the
+                # synchronous build chain cannot await the event chain. The
+                # plan publishes into the member's decoupled extras (derived
+                # above): that is the dict the rail factory reads on rebuild,
+                # and writing the shared spec context would never reach it.
+                if extension_bus is None:
+                    reliability_components = build_reliability_components(
+                        reliability_cfg,
+                        member_name=member_name,
+                        messager=self.messager,
+                        team_name=resolved_team_name,
+                        sender_id=member_name,
+                        is_leader=is_leader,
+                    )
+                else:
+                    from openjiuwen.agent_teams.extensions.models import (
+                        TeamReliabilityBuildInput,
+                        TeamReliabilityContext,
+                    )
+                    from openjiuwen.agent_teams.reliability.pending_rail import (
+                        PendingReliabilityPlan,
+                    )
+
+                    member_extras = member_build_context.extras
+
+                    def _publish_reliability(components: Any) -> None:
+                        """Land the built components in the member's reuse slot.
+
+                        The member extras is decoupled from the shared spec
+                        context: the rail factory reads it on rebuild, while
+                        the shared context never sees a member's components.
+                        Retiring the pending plan in the same write keeps a
+                        later rebuild from re-planning once the components
+                        are in place.
+                        """
+                        member_extras[TeamHandleKey.RELIABILITY_COMPONENTS] = components
+                        member_extras.pop(TeamHandleKey.RELIABILITY_PENDING, None)
+
+                    reliability_pending = PendingReliabilityPlan(
+                        build_input=TeamReliabilityBuildInput(
+                            team_name=resolved_team_name,
+                            role=ctx.role,
+                            member_name=member_name,
+                        ),
+                        context=TeamReliabilityContext(
+                            enabled=reliability_cfg.enabled,
+                            monitor_roles=tuple(reliability_cfg.monitor_roles),
+                            detectors=reliability_cfg.detectors,
+                            policy=reliability_cfg.policy,
+                            restart_intensity=reliability_cfg.restart_intensity,
+                        ),
+                        bus=extension_bus,
+                        factory_kwargs={
+                            "messager": self.messager,
+                            "team_name": resolved_team_name,
+                            "sender_id": member_name,
+                            "is_leader": is_leader,
+                        },
+                        publish=_publish_reliability,
+                    )
+                team_rail_specs.append(
+                    RailSpec(
+                        type=TEAM_RELIABILITY,
+                        params={
+                            "reliability_cfg": reliability_cfg.model_dump(),
+                            "team_name": resolved_team_name,
+                            "sender_id": member_name,
+                            "is_leader": is_leader,
+                        },
+                    ),
+                )
+
         # Swarmflow shared infrastructure (worker-model resolver / worker +
         # human base specs / concurrency governor / budget ledger /
         # external-CLI allowlist / expert table). It is a team-level
@@ -962,6 +1058,7 @@ class AgentConfigurator:
             swarmflow_external_cli_agents=swarmflow_external_cli_agents,
             swarmflow_expert_specs=swarmflow_expert_specs,
             reliability_components=reliability_components,
+            reliability_pending=reliability_pending,
             permissions_override=ctx.permissions_override,
             worktree_manager=self.worktree_manager,
             expert_catalog=expert_catalog,
@@ -1020,57 +1117,61 @@ class AgentConfigurator:
         # see the team's evolved prompt values.
         self._attach_workspace_cache(spec, ctx, resolved_language)
 
-        self.harness = TeamHarness.build(
-            agent_spec=build_spec,
-            role=ctx.role,
-            member_name=member_name,
-            initial_plan_mode=is_team_plan_leader,
-            build_context=member_build_context,
-            task_event_tracker=self._resources.task_event_tracker,
-            goal=to_stop_config(goal_spec) if goal_spec is not None else None,
-            track_completed_turn_fork=(
-                spec.enable_fork and spec.spawn_mode == "inprocess" and ctx.role == TeamRole.TEAMMATE
-            ),
-        )
-
-        # A member's own model calls (decision / tool use / script generation)
-        # bill the session budget — NOT the per-run budget. Every member whose
-        # swarmflow handles are wired carries this rail (the leader that
-        # constructed them, an in-process teammate that received the share):
-        # "whoever holds the ledger bills it", so teammate loops draw down the
-        # same session pool the leader's and the workers' calls do. The
-        # per-run ledger is passed as None so the rail only adds to the
-        # session pool; a member without injected handles mounts no rail
-        # (behaviour unchanged). TinyAgent intent classify gets the same
-        # treatment in avatar_session_backend.
-        if swarmflow_budget is not None:
-            from openjiuwen.agent_teams.workflow.backends.budget_rail import SwarmflowBudgetRail
-
-            self.harness.add_rail(SwarmflowBudgetRail(swarmflow_budget, workflow_budget=None))
-        organization_workspace_manager = getattr(self.team_backend, "organization_workspace_manager", None)
-        if organization_workspace_manager is not None and workspace_root_path:
-            organization_workspace_manager.mount_into_workspace(workspace_root_path)
-            from openjiuwen.agent_teams.organization.workspace_rail import (
-                OrganizationWorkspaceRail,
+        def finish(parts: Any) -> MemberRuntime:
+            self.harness = TeamHarness.build(
+                agent_spec=build_spec,
+                resolved_parts=parts,
+                role=ctx.role,
+                member_name=member_name,
+                initial_plan_mode=is_team_plan_leader,
+                build_context=member_build_context,
+                task_event_tracker=self._resources.task_event_tracker,
+                goal=to_stop_config(goal_spec) if goal_spec is not None else None,
+                track_completed_turn_fork=(
+                    spec.enable_fork and spec.spawn_mode == "inprocess" and ctx.role == TeamRole.TEAMMATE
+                ),
             )
 
-            self.harness.add_rail(
-                OrganizationWorkspaceRail(
-                    organization_workspace_manager,
-                    team_id=resolved_team_name,
-                    member_name=member_name,
-                    summary_team=bool((spec.metadata or {}).get("summary_team")),
+            # A member's own model calls (decision / tool use / script generation)
+            # bill the session budget — NOT the per-run budget. Every member whose
+            # swarmflow handles are wired carries this rail (the leader that
+            # constructed them, an in-process teammate that received the share):
+            # "whoever holds the ledger bills it", so teammate loops draw down the
+            # same session pool the leader's and the workers' calls do. The
+            # per-run ledger is passed as None so the rail only adds to the
+            # session pool; a member without injected handles mounts no rail
+            # (behaviour unchanged). TinyAgent intent classify gets the same
+            # treatment in avatar_session_backend.
+            if swarmflow_budget is not None:
+                from openjiuwen.agent_teams.workflow.backends.budget_rail import SwarmflowBudgetRail
+
+                self.harness.add_rail(SwarmflowBudgetRail(swarmflow_budget, workflow_budget=None))
+            organization_workspace_manager = getattr(self.team_backend, "organization_workspace_manager", None)
+            if organization_workspace_manager is not None and workspace_root_path:
+                organization_workspace_manager.mount_into_workspace(workspace_root_path)
+                from openjiuwen.agent_teams.organization.workspace_rail import (
+                    OrganizationWorkspaceRail,
                 )
-            )
 
-        # Team memory manager (only when explicitly enabled in the spec).
-        self.memory_manager = self._build_memory_manager(spec, ctx, agent_spec, resolved_language, member_name)
+                self.harness.add_rail(
+                    OrganizationWorkspaceRail(
+                        organization_workspace_manager,
+                        team_id=resolved_team_name,
+                        member_name=member_name,
+                        summary_team=bool((spec.metadata or {}).get("summary_team")),
+                    )
+                )
 
-        # Assembly: write the evolvable workspace files (idempotent on every
-        # spawn / session recovery).
-        self._assemble_member_workspace(spec, ctx, resolved_language)
+            # Team memory manager (only when explicitly enabled in the spec).
+            self.memory_manager = self._build_memory_manager(spec, ctx, agent_spec, resolved_language, member_name)
 
-        return self.harness
+            # Assembly: write the evolvable workspace files (idempotent on every
+            # spawn / session recovery).
+            self._assemble_member_workspace(spec, ctx, resolved_language)
+
+            return self.harness
+
+        return _MemberAssembly(build_spec, member_build_context, finish)
 
     def _build_memory_manager(
         self,
@@ -1277,10 +1378,16 @@ class AgentConfigurator:
             enable_hitt=spec.enable_hitt,
             enable_bridge=spec.enable_bridge,
             dispatch_mode=spec.dispatch_mode,
-            enable_task_verification=spec.enable_task_verification,
+            # A member follows the team's settled value (``team_info``); the
+            # leader settles it itself in ``build_team``, from the spec ceiling.
+            enable_task_verification=(
+                spec.enable_task_verification if is_leader else ctx.task_verification(spec.enable_task_verification)
+            ),
+            enable_message_delivery_modes=spec.enable_message_delivery_modes,
             enable_member_messaging=spec.enable_member_messaging,
             max_subtask_depth=spec.max_subtask_depth,
             enable_fork=spec.enable_fork,
+            leader_forkable=spec.leader.cli_agent is None,
             enable_member_goal=spec.member_goal is not None,
             evolution_enabled=spec.evolution_enabled,
             member_workspace_prefix=spec.member_workspace_prefix,
