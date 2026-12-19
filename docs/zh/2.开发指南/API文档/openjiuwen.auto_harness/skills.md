@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.skills
+# openjiuwen.rsi.harness_rsi.auto_harness.skills
 
 Auto Harness 技能（Skill）参考。每个技能是一个 `SKILL.md` 提示词文件，定义了 auto-harness 各阶段 agent 的行为规范和工作流约束。技能文件被 agent 在运行时加载，作为系统提示的一部分注入到 LLM 上下文中。
 

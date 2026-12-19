@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.experience
+# openjiuwen.rsi.harness_rsi.auto_harness.experience
 
 Auto Harness 经验库模块，提供经验记录的持久化存储和活跃上下文合成能力。经验以 JSONL 格式归档，支持关键词搜索和时间衰减排序，合成器将近期经验浓缩为可注入 prompt 的 markdown 片段。
 
@@ -8,7 +8,7 @@ Auto Harness 经验库模块，提供经验记录的持久化存储和活跃上�
 
 ---
 
-## class openjiuwen.auto_harness.experience.experience_store.ExperienceStore
+## class openjiuwen.rsi.harness_rsi.auto_harness.experience.experience_store.ExperienceStore
 
 ```python
 class ExperienceStore:
@@ -83,7 +83,7 @@ async def get(self, experience_id: str) -> Optional[Experience]
 
 ---
 
-## class openjiuwen.auto_harness.experience.synthesizer.ActiveContextSynthesizer
+## class openjiuwen.rsi.harness_rsi.auto_harness.experience.synthesizer.ActiveContextSynthesizer
 
 ```python
 class ActiveContextSynthesizer:

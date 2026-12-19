@@ -1,6 +1,6 @@
-# openjiuwen.auto_harness.rails
+# openjiuwen.rsi.harness_rsi.auto_harness.rails
 
-`openjiuwen.auto_harness.rails` is the **safety guardrail collection** for Auto Harness, responsible for injecting session budget, cancellation, context, edit safety, experience store, failure rollback, and immutable file protection policies into agent lifecycle callbacks. All rails inherit from `DeepAgentRail` (except `AutoHarnessContextRail`, which inherits `ContextProcessorRail`), executing policies through callback hooks such as `before_tool_call` / `after_tool_call` / `before_model_call` / `after_model_call` / `before_task_iteration` / `after_task_iteration` / `init` / `uninit`.
+`openjiuwen.rsi.harness_rsi.auto_harness.rails` is the **safety guardrail collection** for Auto Harness, responsible for injecting session budget, cancellation, context, edit safety, experience store, failure rollback, and immutable file protection policies into agent lifecycle callbacks. All rails inherit from `DeepAgentRail` (except `AutoHarnessContextRail`, which inherits `ContextProcessorRail`), executing policies through callback hooks such as `before_tool_call` / `after_tool_call` / `before_model_call` / `after_model_call` / `before_task_iteration` / `after_task_iteration` / `init` / `uninit`.
 
 Submodules:
 
@@ -14,10 +14,10 @@ Submodules:
 
 ---
 
-## class openjiuwen.auto_harness.rails.budget_rail.BudgetRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.budget_rail.BudgetRail
 
 ```
-class openjiuwen.auto_harness.rails.budget_rail.BudgetRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.budget_rail.BudgetRail(DeepAgentRail)
 
 def __init__(self, budget: SessionBudgetController) -> None
 ```
@@ -63,20 +63,20 @@ Log CI gate boundary at task iteration completion (`"CI gate rail: iteration com
 **Example**:
 
 ```python
->>> from openjiuwen.auto_harness.infra.session_budget import SessionBudgetController
->>> from openjiuwen.auto_harness.rails.budget_rail import BudgetRail
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.infra.session_budget import SessionBudgetController
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.rails.budget_rail import BudgetRail
 >>> budget = SessionBudgetController(wall_clock_secs=3600.0, cost_limit_usd=10.0)
 >>> rail = BudgetRail(budget=budget)
 >>> rail  # After registering to agent's stream_rails, takes effect at each callback node
-<openjiuwen.auto_harness.rails.budget_rail.BudgetRail object at 0x...>
+<openjiuwen.rsi.harness_rsi.auto_harness.rails.budget_rail.BudgetRail object at 0x...>
 ```
 
 ---
 
-## class openjiuwen.auto_harness.rails.cancellation_rail.CancellationRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.cancellation_rail.CancellationRail
 
 ```
-class openjiuwen.auto_harness.rails.cancellation_rail.CancellationRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.cancellation_rail.CancellationRail(DeepAgentRail)
 
 def __init__(self) -> None
 ```
@@ -109,10 +109,10 @@ Check cancellation status after model call; logic is the same as `before_tool_ca
 
 ---
 
-## class openjiuwen.auto_harness.rails.context_rail.AutoHarnessContextRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.context_rail.AutoHarnessContextRail
 
 ```
-class openjiuwen.auto_harness.rails.context_rail.AutoHarnessContextRail(ContextProcessorRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.context_rail.AutoHarnessContextRail(ContextProcessorRail)
 ```
 
 Inherits `ContextProcessorRail`, retains the harness `ContextEngineeringRail` context processor skeleton, but disables prompt section injection that would read workspace local context files and conflict with auto-harness identity.
@@ -135,10 +135,10 @@ Overridden as no-op (direct `return`), does not modify system prompt sections du
 
 ---
 
-## class openjiuwen.auto_harness.rails.edit_safety_rail.EditSafetyRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.edit_safety_rail.EditSafetyRail
 
 ```
-class openjiuwen.auto_harness.rails.edit_safety_rail.EditSafetyRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.edit_safety_rail.EditSafetyRail(DeepAgentRail)
 
 def __init__(self, max_files: int = 3) -> None
 ```
@@ -179,7 +179,7 @@ Return the tracked edited file list in stable (sorted) order.
 
 ---
 
-## func openjiuwen.auto_harness.rails.experience_rail.build_experience_section
+## func openjiuwen.rsi.harness_rsi.auto_harness.rails.experience_rail.build_experience_section
 
 ```
 def build_experience_section(language: str = "cn", experience_dir: str = ".auto_harness/experience") -> PromptSection
@@ -198,10 +198,10 @@ Build the prompt guidance snippet used by the auto-harness experience store, inj
 
 ---
 
-## class openjiuwen.auto_harness.rails.experience_rail.AutoHarnessExperienceRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.experience_rail.AutoHarnessExperienceRail
 
 ```
-class openjiuwen.auto_harness.rails.experience_rail.AutoHarnessExperienceRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.experience_rail.AutoHarnessExperienceRail(DeepAgentRail)
 
 def __init__(self, experience_dir: str, *, language: str = "cn") -> None
 ```
@@ -239,10 +239,10 @@ If `system_prompt_builder` exists, removes then re-adds the experience store sec
 
 ---
 
-## class openjiuwen.auto_harness.rails.revert_on_failure_rail.RevertOnFailureRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.revert_on_failure_rail.RevertOnFailureRail
 
 ```
-class openjiuwen.auto_harness.rails.revert_on_failure_rail.RevertOnFailureRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.revert_on_failure_rail.RevertOnFailureRail(DeepAgentRail)
 
 def __init__(self) -> None
 ```
@@ -287,10 +287,10 @@ Execute `git reset --hard <base_commit>` rollback in the specified workspace. Re
 
 ---
 
-## class openjiuwen.auto_harness.rails.security_rail.SecurityRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.security_rail.SecurityRail
 
 ```
-class openjiuwen.auto_harness.rails.security_rail.SecurityRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.security_rail.SecurityRail(DeepAgentRail)
 
 def __init__(self, immutable_files: List[str] | None = None, high_impact_prefixes: List[str] | None = None) -> None
 ```

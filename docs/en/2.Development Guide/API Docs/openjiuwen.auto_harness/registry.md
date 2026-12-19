@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.registry
+# openjiuwen.rsi.harness_rsi.auto_harness.registry
 
 Registry and built-in registration module, providing unified registration and query mechanisms for Auto Harness metadata (stages and pipelines). Supports extending with custom stage and pipeline registrars through configuration.
 
@@ -8,7 +8,7 @@ Submodules:
 
 ---
 
-## class openjiuwen.auto_harness.registry.base.BaseRegistry
+## class openjiuwen.rsi.harness_rsi.auto_harness.registry.base.BaseRegistry
 
 ```python
 @dataclass
@@ -80,7 +80,7 @@ Query a spec by name, raising `KeyError` if it does not exist.
 
 ---
 
-## class openjiuwen.auto_harness.registry.base.StageRegistry
+## class openjiuwen.rsi.harness_rsi.auto_harness.registry.base.StageRegistry
 
 ```python
 @dataclass
@@ -92,7 +92,7 @@ Stage spec registry, inheriting `BaseRegistry[StageSpec]`, for registering and q
 
 ---
 
-## class openjiuwen.auto_harness.registry.base.PipelineRegistry
+## class openjiuwen.rsi.harness_rsi.auto_harness.registry.base.PipelineRegistry
 
 ```python
 @dataclass
@@ -104,7 +104,7 @@ Pipeline spec registry, inheriting `BaseRegistry[PipelineSpec]`, for registering
 
 ---
 
-## openjiuwen.auto_harness.registry.builtin.register_builtin_stages
+## openjiuwen.rsi.harness_rsi.auto_harness.registry.builtin.register_builtin_stages
 
 ```python
 def register_builtin_stages(registry: StageRegistry) -> StageRegistry
@@ -119,7 +119,7 @@ Register built-in stage metadata into the given stage registry. Registers the fo
 
 ---
 
-## openjiuwen.auto_harness.registry.builtin.build_stage_registry
+## openjiuwen.rsi.harness_rsi.auto_harness.registry.builtin.build_stage_registry
 
 ```python
 def build_stage_registry(config: AutoHarnessConfig) -> StageRegistry
@@ -134,7 +134,7 @@ Build the stage registry. First registers all built-in stages, then iterates thr
 
 ---
 
-## openjiuwen.auto_harness.registry.builtin.build_pipeline_registry
+## openjiuwen.rsi.harness_rsi.auto_harness.registry.builtin.build_pipeline_registry
 
 ```python
 def build_pipeline_registry(config: AutoHarnessConfig, stage_registry: StageRegistry) -> PipelineRegistry

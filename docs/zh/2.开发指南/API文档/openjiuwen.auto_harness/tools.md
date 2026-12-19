@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.tools
+# openjiuwen.rsi.harness_rsi.auto_harness.tools
 
 Auto Harness Agent 工具集模块，提供经验搜索等只读工具。工具通过 `ToolMetadataProvider` 注册元数据，支持中英文描述，供 Agent 在运行时按需调用。
 
@@ -7,7 +7,7 @@ Auto Harness Agent 工具集模块，提供经验搜索等只读工具。工具�
 
 ---
 
-## class openjiuwen.auto_harness.tools.experience_search_tool.ExperienceSearchMetadataProvider
+## class openjiuwen.rsi.harness_rsi.auto_harness.tools.experience_search_tool.ExperienceSearchMetadataProvider
 
 ```python
 class ExperienceSearchMetadataProvider(ToolMetadataProvider):
@@ -58,7 +58,7 @@ def get_input_params(self, language: str = 'cn') -> Dict[str, Any]
 
 ---
 
-## class openjiuwen.auto_harness.tools.experience_search_tool.ExperienceSearchTool
+## class openjiuwen.rsi.harness_rsi.auto_harness.tools.experience_search_tool.ExperienceSearchTool
 
 ```python
 class ExperienceSearchTool(Tool):

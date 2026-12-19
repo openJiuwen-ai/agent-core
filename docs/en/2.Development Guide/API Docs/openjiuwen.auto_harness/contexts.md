@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.contexts
+# openjiuwen.rsi.harness_rsi.auto_harness.contexts
 
 Execution context module, providing the runtime environment for Auto Harness pipelines and stages. Includes task runtime dependency encapsulation, layered execution context base classes, and session-level and task-level context implementations.
 
@@ -7,7 +7,7 @@ Submodules:
 
 ---
 
-## openjiuwen.auto_harness.contexts.execution.task_key
+## openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.task_key
 
 ```python
 def task_key(task: OptimizationTask) -> str
@@ -22,7 +22,7 @@ Return the artifact scope key for a task. Uses the task's `topic` field, falling
 
 ---
 
-## class openjiuwen.auto_harness.contexts.execution.TaskRuntime
+## class openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.TaskRuntime
 
 ```python
 @dataclass
@@ -44,7 +44,7 @@ Pre-prepared task-scoped execution dependency set. Contains related experiences,
 
 ---
 
-## class openjiuwen.auto_harness.contexts.execution.BaseExecutionContext
+## class openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.BaseExecutionContext
 
 ```python
 @dataclass
@@ -158,7 +158,7 @@ Construct a stage result `OutputSchema`.
 
 ---
 
-## class openjiuwen.auto_harness.contexts.execution.SessionContext
+## class openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.SessionContext
 
 ```python
 @dataclass
@@ -170,7 +170,7 @@ Runtime context passed into session-level pipelines and stages. Inherits all cap
 
 ---
 
-## class openjiuwen.auto_harness.contexts.execution.TaskContext
+## class openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.TaskContext
 
 ```python
 @dataclass

@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.infra
+# openjiuwen.rsi.harness_rsi.auto_harness.infra
 
 Auto Harness infrastructure subpackage, providing CI gate execution, Git operations, worktree management, runtime extension manifest parsing and merging, agent output parsing, pipeline selection, PR template fetching, community skill management, and edit scope constraints. These modules provide underlying support for the auto-harness orchestrator and pipelines, without containing business logic themselves.
 
@@ -25,10 +25,10 @@ Submodules:
 
 ## Runtime and Gating
 
-### class openjiuwen.auto_harness.infra.ci_gate_runner.CIGateRunner
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.ci_gate_runner.CIGateRunner
 
 ```
-class openjiuwen.auto_harness.infra.ci_gate_runner.CIGateRunner(workspace: str, config_path: str = '', python_executable: str = '', install_command: str = '')
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.ci_gate_runner.CIGateRunner(workspace: str, config_path: str = '', python_executable: str = '', install_command: str = '')
 ```
 
 Execute CI gate checks and return structured results. Loads gate definitions from YAML configuration files, supporting lint (ruff / codespell / pylint), type-check (mypy), and test (pytest) gate types, with change-line-range filtering for lint and type-check gates to only report violations on actually modified lines.
@@ -57,7 +57,7 @@ Execute CI gate checks. Filters gates to execute based on the `action` parameter
 
 ---
 
-### function openjiuwen.auto_harness.infra.ci_gate_runner.decode_stdout
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.ci_gate_runner.decode_stdout
 
 ```
 decode_stdout(stdout: bytes) -> str
@@ -72,11 +72,11 @@ Decode subprocess stdout using cross-platform encoding handling. On Windows, tri
 
 ---
 
-### class openjiuwen.auto_harness.infra.fix_loop.FixLoopResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.fix_loop.FixLoopResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.fix_loop.FixLoopResult
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.fix_loop.FixLoopResult
 ```
 
 Fix loop execution result.
@@ -89,10 +89,10 @@ Fix loop execution result.
 
 ---
 
-### class openjiuwen.auto_harness.infra.fix_loop.FixLoopController
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.fix_loop.FixLoopController
 
 ```
-class openjiuwen.auto_harness.infra.fix_loop.FixLoopController(phase1_max_retries: int = 10, phase2_max_retries: int = 9, timeout_per_attempt: float = 600.0)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.fix_loop.FixLoopController(phase1_max_retries: int = 10, phase2_max_retries: int = 9, timeout_per_attempt: float = 600.0)
 ```
 
 Two-phase CI fix loop. Phase 1 — Direct fix: run CI -> parse errors -> agent fixes -> retry. Phase 2 — Review fix: evaluator reviews quality, continues fixing if not approved.
@@ -119,10 +119,10 @@ Execute the two-phase fix loop. In Phase 1, repeatedly runs CI and passes errors
 
 ---
 
-### class openjiuwen.auto_harness.infra.session_budget.SessionBudgetController
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.session_budget.SessionBudgetController
 
 ```
-class openjiuwen.auto_harness.infra.session_budget.SessionBudgetController(wall_clock_secs: float = 3600.0, cost_limit_usd: float = 10.0, task_timeout_secs: float = 1200.0)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.session_budget.SessionBudgetController(wall_clock_secs: float = 3600.0, cost_limit_usd: float = 10.0, task_timeout_secs: float = 1200.0)
 ```
 
 Manage clock budget and API cost budget for a single session. Automatically emits warning logs when consumption reaches the 80% threshold.
@@ -187,10 +187,10 @@ Check if there is enough time to start the next task.
 
 ## Git and Worktree
 
-### class openjiuwen.auto_harness.infra.git_operations.GitOperations
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.git_operations.GitOperations
 
 ```
-class openjiuwen.auto_harness.infra.git_operations.GitOperations(workspace: str, remote: str = '', base_branch: str = 'develop', fork_owner: str = '', upstream_owner: str = 'openJiuwen', upstream_repo: str = 'agent-core', gitcode_username: str = '', gitcode_token: str = '', user_name: str = '', user_email: str = '')
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.git_operations.GitOperations(workspace: str, remote: str = '', base_branch: str = 'develop', fork_owner: str = '', upstream_owner: str = 'openJiuwen', upstream_repo: str = 'agent-core', gitcode_username: str = '', gitcode_token: str = '', user_name: str = '', user_email: str = '')
 ```
 
 Git operations (orchestrator infrastructure). Encapsulates branch creation, status collection, file staging, committing, pushing, and PR creation via GitCode API. All git command outputs are automatically sanitized of credentials.
@@ -410,10 +410,10 @@ Asynchronously create a PR via GitCode API.
 
 ---
 
-### class openjiuwen.auto_harness.infra.worktree_manager.WorktreeManager
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.worktree_manager.WorktreeManager
 
 ```
-class openjiuwen.auto_harness.infra.worktree_manager.WorktreeManager(config: 'AutoHarnessConfig')
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.worktree_manager.WorktreeManager(config: 'AutoHarnessConfig')
 ```
 
 Create and clean up git worktrees for each task. Workflow: with `local_repo`, directly fetch + worktree add; without `local_repo`, first ensure clone cache then fetch + worktree add.
@@ -451,7 +451,7 @@ Clean up a worktree. Removes via `git worktree remove --force`.
 
 ---
 
-### function openjiuwen.auto_harness.infra.git_auth.build_git_auth_env
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.git_auth.build_git_auth_env
 
 ```
 build_git_auth_env(*, username: str = '', token: str = '') -> Dict[str, str]
@@ -469,10 +469,10 @@ Build subprocess environment variables for non-interactive GitCode authenticatio
 
 ## Runtime Extensions
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.MetaSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.MetaSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.MetaSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.MetaSchema(BaseModel)
 ```
 
 Governance metadata — for display and permission management.
@@ -484,10 +484,10 @@ Governance metadata — for display and permission management.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.SectionSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.SectionSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.SectionSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.SectionSchema(BaseModel)
 ```
 
 Single prompt section entry.
@@ -500,10 +500,10 @@ Single prompt section entry.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.ToolResourceSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.ToolResourceSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.ToolResourceSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.ToolResourceSchema(BaseModel)
 ```
 
 Tool resource specification.
@@ -520,10 +520,10 @@ Tool resource specification.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.RailResourceSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.RailResourceSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.RailResourceSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.RailResourceSchema(BaseModel)
 ```
 
 Rail resource specification.
@@ -539,10 +539,10 @@ Rail resource specification.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.SkillsSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.SkillsSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.SkillsSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.SkillsSchema(BaseModel)
 ```
 
 Skills configuration.
@@ -553,10 +553,10 @@ Skills configuration.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.McpResourceSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.McpResourceSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.McpResourceSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.McpResourceSchema(BaseModel)
 ```
 
 MCP server specification.
@@ -577,10 +577,10 @@ MCP server specification.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.ResourcesSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.ResourcesSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.ResourcesSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.ResourcesSchema(BaseModel)
 ```
 
 All runtime resources: tools, rails, skills, MCPs.
@@ -593,10 +593,10 @@ All runtime resources: tools, rails, skills, MCPs.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.PromptsSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.PromptsSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.PromptsSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.PromptsSchema(BaseModel)
 ```
 
 Prompt section declarations.
@@ -606,10 +606,10 @@ Prompt section declarations.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.WorkspaceSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.WorkspaceSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.WorkspaceSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.WorkspaceSchema(BaseModel)
 ```
 
 Workspace (file operation root directory).
@@ -619,10 +619,10 @@ Workspace (file operation root directory).
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest(BaseModel)
 ```
 
 Top-level `harness_config.yaml` schema for runtime extensions. Defines the complete configuration structure for runtime extensions, including metadata, workspace, prompts, resources, language, iteration limits, task loop, sub-agents, permissions, and more.
@@ -654,7 +654,7 @@ Top-level `harness_config.yaml` schema for runtime extensions. Defines the compl
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_manifest.load_runtime_manifest
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.load_runtime_manifest
 
 ```
 load_runtime_manifest(path: Union[str, Path]) -> RuntimeHarnessManifest
@@ -673,7 +673,7 @@ Parse and validate a single `harness_config.yaml` file. Only reads the declared 
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_loader.load_runtime_rails
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_loader.load_runtime_rails
 
 ```
 load_runtime_rails(runtime_ext: RuntimeExtensionArtifact, *, session_id: str) -> list[type[Any]]
@@ -689,7 +689,7 @@ Load rail classes declared in the runtime extension manifest. Only processes ent
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_loader.load_runtime_tools
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_loader.load_runtime_tools
 
 ```
 load_runtime_tools(runtime_ext: RuntimeExtensionArtifact, *, session_id: str) -> list[type[Any]]
@@ -705,7 +705,7 @@ Load tool classes declared in the runtime extension manifest. Only processes ent
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_loader.load_runtime_skill_dirs
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_loader.load_runtime_skill_dirs
 
 ```
 load_runtime_skill_dirs(runtime_ext: RuntimeExtensionArtifact) -> list[str]
@@ -720,21 +720,21 @@ Return absolute paths of skill directories declared by the runtime extension. Re
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_extension_merger.MergedExtensionError
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.MergedExtensionError
 
 ```
-class openjiuwen.auto_harness.infra.runtime_extension_merger.MergedExtensionError(Exception)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.MergedExtensionError(Exception)
 ```
 
 Raised when merging runtime extensions encounters a fatal error.
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensionsResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensionsResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensionsResult
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensionsResult
 ```
 
 Output of `merge_runtime_extensions`.
@@ -747,7 +747,7 @@ Output of `merge_runtime_extensions`.
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_merger.merge_runtime_extensions
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.merge_runtime_extensions
 
 ```
 merge_runtime_extensions(artifacts: list['RuntimeExtensionArtifact'], session_root: Path, merged_name: str = 'merged_extensions') -> MergeRuntimeExtensionsResult
@@ -767,11 +767,11 @@ Deterministically merge multiple verified runtime extensions. Conflict detection
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_extension_static_checks.ExtStaticCheckResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_static_checks.ExtStaticCheckResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.runtime_extension_static_checks.ExtStaticCheckResult
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_static_checks.ExtStaticCheckResult
 ```
 
 Static check counts and errors for an extension.
@@ -785,7 +785,7 @@ Static check counts and errors for an extension.
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_static_checks.check_ruff
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_static_checks.check_ruff
 
 ```
 async check_ruff(extension_root: Path) -> list[str]
@@ -800,7 +800,7 @@ Auto-fix formatting then run lint checks on the extension root directory (`ruff 
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_static_checks.run_static_checks_against_runtime
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_static_checks.run_static_checks_against_runtime
 
 ```
 async run_static_checks_against_runtime(*, runtime_ext: RuntimeExtensionArtifact, session_id_prefix: str) -> ExtStaticCheckResult
@@ -818,7 +818,7 @@ Comprehensive static checks: manifest schema validation -> load_runtime_rails/to
 
 ## Parsing and Selection
 
-### function openjiuwen.auto_harness.infra.parsers.parse_tasks
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_tasks
 
 ```
 parse_tasks(raw: str) -> List[OptimizationTask]
@@ -833,7 +833,7 @@ Parse JSON task list from agent output. Supports code fence wrapping and bare JS
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_learnings
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_learnings
 
 ```
 parse_learnings(raw: str) -> List[dict]
@@ -848,7 +848,7 @@ Parse JSON experience list from learnings agent output.
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_pr_draft_with_error
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_pr_draft_with_error
 
 ```
 parse_pr_draft_with_error(raw: str) -> tuple[PullRequestDraft | None, str]
@@ -863,7 +863,7 @@ Parse PR draft JSON response and return detailed error information. Supports Mar
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_pr_draft
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_pr_draft
 
 ```
 parse_pr_draft(raw: str) -> PullRequestDraft | None
@@ -878,7 +878,7 @@ Parse PR draft JSON response.
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_pipeline_selection
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_pipeline_selection
 
 ```
 parse_pipeline_selection(raw: str) -> PipelineSelectionArtifact | None
@@ -893,7 +893,7 @@ Parse the selector agent's JSON response.
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.extract_text
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.extract_text
 
 ```
 extract_text(chunk: Any) -> str
@@ -908,7 +908,7 @@ Extract text content from an OutputSchema chunk. Checks the `content` or `output
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_gaps
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_gaps
 
 ```
 parse_gaps(raw_text: str) -> List[Gap]
@@ -923,7 +923,7 @@ Parse structured text into `Gap` objects. Accepts Markdown tables with columns: 
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_extension_designs
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_extension_designs
 
 ```
 parse_extension_designs(raw: str) -> tuple[str | None, List[ExtensionDesign]]
@@ -938,7 +938,7 @@ Parse ExtensionDesign JSON list from agent output. Supports two formats (backwar
 
 ---
 
-### function openjiuwen.auto_harness.infra.pipeline_selector.detect_pipeline_signal
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.pipeline_selector.detect_pipeline_signal
 
 ```
 detect_pipeline_signal(tasks: Iterable[OptimizationTask] | None, config: AutoHarnessConfig) -> str | None
@@ -954,7 +954,7 @@ Detect whether the session should route to the extended evolve pipeline. Matches
 
 ---
 
-### function openjiuwen.auto_harness.infra.pipeline_selector.choose_session_pipeline
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.pipeline_selector.choose_session_pipeline
 
 ```
 choose_session_pipeline(*, tasks: list[OptimizationTask] | None, config: AutoHarnessConfig, available_pipelines: list[str]) -> PipelineSelectionArtifact
@@ -971,7 +971,7 @@ Select session pipeline based on config preference and signal. Priority: explici
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.normalize_pipeline_name
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.normalize_pipeline_name
 
 ```
 normalize_pipeline_name(name: str) -> str
@@ -988,7 +988,7 @@ Normalize legacy pipeline names to current built-in names. For example, `"pr_pip
 
 ## PR Templates and Community Skills
 
-### function openjiuwen.auto_harness.infra.gitcode_pr_template.load_pr_template_fallback
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.gitcode_pr_template.load_pr_template_fallback
 
 ```
 load_pr_template_fallback() -> str
@@ -1000,7 +1000,7 @@ Return the built-in PR template when the GitCode API is unavailable. Results are
 
 ---
 
-### function openjiuwen.auto_harness.infra.gitcode_pr_template.template_suffix_for_language
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.gitcode_pr_template.template_suffix_for_language
 
 ```
 template_suffix_for_language(language: str) -> str
@@ -1015,7 +1015,7 @@ Map auto-harness language config to GitCode template filename suffix. For exampl
 
 ---
 
-### function openjiuwen.auto_harness.infra.gitcode_pr_template.pick_pr_template_entry
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.gitcode_pr_template.pick_pr_template_entry
 
 ```
 pick_pr_template_entry(templates: Sequence[RepositoryGitCodeTemplate], preferred_suffix: str) -> Optional[RepositoryGitCodeTemplate]
@@ -1031,7 +1031,7 @@ Pick best template metadata object from GitCode list response. Matches by prefer
 
 ---
 
-### function openjiuwen.auto_harness.infra.gitcode_pr_template.fetch_pr_template
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.gitcode_pr_template.fetch_pr_template
 
 ```
 async fetch_pr_template(config: 'AutoHarnessConfig') -> str
@@ -1046,11 +1046,11 @@ Fetch upstream PR template text for the configured repository. Uses `AsyncGitCod
 
 ---
 
-### class openjiuwen.auto_harness.infra.github_cli.GitHubCliStatus
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.github_cli.GitHubCliStatus
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.github_cli.GitHubCliStatus
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.github_cli.GitHubCliStatus
 ```
 
 GitHub CLI pre-check result.
@@ -1063,7 +1063,7 @@ GitHub CLI pre-check result.
 
 ---
 
-### function openjiuwen.auto_harness.infra.github_cli.ensure_github_cli_ready
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.github_cli.ensure_github_cli_ready
 
 ```
 ensure_github_cli_ready(emit: Callable[[str], None]) -> GitHubCliStatus
@@ -1078,11 +1078,11 @@ Ensure `gh` exists and output login guidance if needed. If `gh` is missing, atte
 
 ---
 
-### class openjiuwen.auto_harness.infra.skill_source_manager.SkillMatch
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.SkillMatch
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.skill_source_manager.SkillMatch
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.SkillMatch
 ```
 
 A discovered community skill with metadata.
@@ -1095,7 +1095,7 @@ A discovered community skill with metadata.
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.ensure_skill_sources
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.ensure_skill_sources
 
 ```
 async ensure_skill_sources(config: 'AutoHarnessConfig', *, emit: Any = None) -> List[str]
@@ -1111,7 +1111,7 @@ Download or update community skill source repositories. Uses zip direct download
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.scan_skills
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.scan_skills
 
 ```
 scan_skills(config: 'AutoHarnessConfig') -> Dict[str, SkillMatch]
@@ -1126,7 +1126,7 @@ Scan all cached skill source repositories for available skills. Handles differen
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.copy_skill_to_extension
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.copy_skill_to_extension
 
 ```
 copy_skill_to_extension(skill_name: str, extension_root: Path, config: 'AutoHarnessConfig') -> Optional[Path]
@@ -1143,7 +1143,7 @@ Copy a community skill to the extension's skills/ directory. Includes automatic 
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.community_skill_cache_skill_dirs
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.community_skill_cache_skill_dirs
 
 ```
 community_skill_cache_skill_dirs(config: 'AutoHarnessConfig') -> List[str]
@@ -1158,7 +1158,7 @@ Return skill root directory paths within each cached repository. Handles differe
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.format_community_skill_list
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.format_community_skill_list
 
 ```
 format_community_skill_list(config: 'AutoHarnessConfig') -> str
@@ -1175,7 +1175,7 @@ Format available community skills into a prompt-friendly list. Returns a multi-l
 
 ## Edit Scope
 
-### function openjiuwen.auto_harness.infra.commit_scope.is_documentation_file
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.is_documentation_file
 
 ```
 is_documentation_file(path: str) -> bool
@@ -1190,7 +1190,7 @@ Check if path points to a markdown file under docs/.
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.is_allowed_documentation_file
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.is_allowed_documentation_file
 
 ```
 is_allowed_documentation_file(path: str) -> bool
@@ -1205,7 +1205,7 @@ Check if documentation file is within allowed docs layout.
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.derive_test_files
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.derive_test_files
 
 ```
 derive_test_files(task_files: list[str]) -> list[str]
@@ -1220,7 +1220,7 @@ Derive candidate test files from declared source files. For each non-test Python
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.is_derived_test_file
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.is_derived_test_file
 
 ```
 is_derived_test_file(source_files: list[str], candidate: str) -> bool
@@ -1236,7 +1236,7 @@ Check if candidate matches source-to-test mapping rules.
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.extract_verify_related_files
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.extract_verify_related_files
 
 ```
 extract_verify_related_files(ci_result: dict | None, fix_logs: str | None = None) -> list[str]
@@ -1252,7 +1252,7 @@ Extract explicitly mentioned test file paths from verification output. Scans CI 
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.derive_legacy_related_test_files
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.derive_legacy_related_test_files
 
 ```
 derive_legacy_related_test_files(edited_files: list[str], verify_related_files: list[str]) -> list[str]
@@ -1268,7 +1268,7 @@ Allow only when adapted legacy tests are both edited and directly referenced.
 
 ---
 
-### function openjiuwen.auto_harness.infra.edit_scope.normalize_repo_path
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.edit_scope.normalize_repo_path
 
 ```
 normalize_repo_path(path: str) -> str
@@ -1283,7 +1283,7 @@ Normalize tool paths to repo-relative POSIX paths where possible.
 
 ---
 
-### function openjiuwen.auto_harness.infra.edit_scope.is_allowed_repo_edit_path
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.edit_scope.is_allowed_repo_edit_path
 
 ```
 is_allowed_repo_edit_path(path: str) -> bool
@@ -1298,7 +1298,7 @@ Check if path is within allowed auto-harness edit scope. Allowed prefixes includ
 
 ---
 
-### function openjiuwen.auto_harness.infra.edit_scope.render_edit_scope
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.edit_scope.render_edit_scope
 
 ```
 render_edit_scope(header: str = 'Allowed change scope for this round') -> str
