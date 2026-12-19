@@ -96,3 +96,15 @@ async def test_legacy_single_key_notes_still_read_and_ack() -> None:
 
     await store.ack_notes("s", {"legacy-1"})
     assert await store.pending_notes("s") == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_notes_come_before_new_format_notes() -> None:
+    kv = _FakeKV()
+    kv._data[_notes_key("s")] = json.dumps([{"id": "legacy-1", "text": "old"}], ensure_ascii=False)
+    store = RevertStore(kv)
+
+    await store.add_note("s", "new")
+
+    # Legacy notes are strictly older than anything written after the upgrade.
+    assert [text for _nid, text in await store.pending_notes("s")] == ["old", "new"]

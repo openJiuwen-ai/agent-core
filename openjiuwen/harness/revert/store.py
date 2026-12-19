@@ -135,16 +135,17 @@ class RevertStore:
 
     async def pending_notes(self, session_id: str) -> list[tuple[str, str]]:
         """Notes not yet saved in the session's context, oldest first, as ``(id, text)``. Reading keeps them."""
+        # Layout before per-note keys: one list value per session, where concurrent
+        # writers overwrote each other. Those notes are strictly older than any
+        # per-note key, so they come first to keep the oldest-first contract.
         entries: list[tuple[str, str]] = []
+        legacy = json.loads(_text(await self._kv.get(f"{self._session(session_id)}:notes")) or "[]")
+        entries.extend((entry["id"], entry["text"]) if isinstance(entry, dict) else (_note_id(entry), entry)
+                       for entry in legacy)
         raw_map = await self._kv.get_by_prefix(f"{self._session(session_id)}:note:")
         for _key, value in sorted(raw_map.items()):
             entry = json.loads(_text(value))
             entries.append((entry["id"], entry["text"]))
-        # Layout before per-note keys: one list value per session, where concurrent
-        # writers overwrote each other. Keep reading what older sessions left behind.
-        legacy = json.loads(_text(await self._kv.get(f"{self._session(session_id)}:notes")) or "[]")
-        entries.extend((entry["id"], entry["text"]) if isinstance(entry, dict) else (_note_id(entry), entry)
-                       for entry in legacy)
         return entries
 
     async def ack_notes(self, session_id: str, note_ids: set[str]) -> None:
