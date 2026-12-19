@@ -37,6 +37,7 @@ from openjiuwen.agent_teams.schema.status import (
 )
 from openjiuwen.agent_teams.schema.stream import TeamOutputSchema
 from openjiuwen.core.common.logging import set_member_id, team_logger
+from openjiuwen.core.foundation.llm.utils.provider_error import is_provider_billing_error
 from openjiuwen.core.session.stream.base import OutputSchema
 
 if TYPE_CHECKING:
@@ -50,7 +51,8 @@ if TYPE_CHECKING:
 ChunkObserver = Callable[[OutputSchema], Awaitable[None]]
 
 # Transient DeepAgent round errors surface as a ``task_failed`` chunk carrying a
-# ``[code] ...`` prefix; code 181001 is retryable. The forwarder detects it,
+# ``[code] ...`` prefix; code 181001 is retryable unless a direct provider
+# rejected the request for billing. The forwarder detects retryable failures,
 # swallows the failed round's remaining chunks, and re-drives the round with a
 # retry query. Exhausted / non-retryable failures are forwarded so the consumer
 # sees the error (the supervisor model removed the old raise-based exhaustion).
@@ -418,6 +420,12 @@ class StreamController:
         code, text = detected
         harness = self._resources.harness
         if harness is not None and code in _RETRYABLE_ERROR_CODES and self._retry_attempt < _MAX_RETRY_ATTEMPTS:
+            # Router errors may mention a failed deployment's balance while a
+            # different deployment is still usable. Keep the router's behavior.
+            if is_provider_billing_error(text) and not (
+                self._model_group_label_getter and self._model_group_label_getter()
+            ):
+                return False
             self._retry_attempt += 1
             team_logger.warning(
                 "DeepAgent round transient error (code=%s, attempt=%d/%d): %s",
@@ -748,7 +756,12 @@ class StreamController:
         if harness is not None:
             await harness.pause()
 
-    async def resume_agent(self, *, query: str | None = None) -> None:
+    async def resume_agent(
+        self,
+        *,
+        query: str | None = None,
+        replay_query: bool = False,
+    ) -> None:
         """Continue a paused round in place, from its preserved context.
 
         ``query`` drives a cold resume (the harness was rebuilt and its context
@@ -756,7 +769,10 @@ class StreamController:
         """
         harness = self._resources.harness
         if harness is not None:
-            await harness.resume(query=query)
+            if replay_query:
+                await harness.resume(query=query, replay_query=True)
+            else:
+                await harness.resume(query=query)
 
     async def drain_agent_task(self) -> None:
         """Tear down the in-flight round during lifecycle stop / teardown.

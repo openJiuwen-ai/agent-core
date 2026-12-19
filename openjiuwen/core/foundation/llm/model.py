@@ -270,11 +270,8 @@ class Model:
         first_chunk_timeout = self._resolve_stream_timeout("stream_first_chunk_timeout")
         idle_timeout = self._resolve_stream_timeout("stream_idle_timeout")
 
-        # The scope is opened here, in the frame that drives the stream, and
-        # not further down inside the callback handlers: every ``__anext__``
-        # below runs in its own ``asyncio.wait_for`` task, and such a task
-        # copies the context, so an id bound inside a chunk callback would be
-        # gone by the time the next chunk arrives. See ``call_scope``.
+        # Bind the call ID before starting the stream so every chunk and
+        # callback shares the same request identity. See ``call_scope``.
         with LlmCallScope(unified_completion=True):
             model_config = getattr(self, "model_config", None)
             effective_model_name = model or getattr(model_config, "model_name", None)

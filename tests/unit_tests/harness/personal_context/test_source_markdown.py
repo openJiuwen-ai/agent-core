@@ -78,11 +78,14 @@ def test_web_links_and_code_are_preserved(markdown: str) -> None:
         '[guide](<../space name.md> "title")',
         "![diagram](../image.png)",
         "[**nested [label]**](../a_(b).md)",
+        '[read `code`](../guide.md "try `code`")',
         "[guide][ref]\n\n[ref]: ../README.md\n",
+        '[see][guide]\n\n[guide]: ../guide.md "Use `x`"\n',
         "[guide][]\n\n[guide]: ../README.md\n",
         "[guide]\n\n[guide]: ../README.md\n",
         '<a href="../README.md">guide</a>',
         '<img src="../image.png" alt="diagram">',
+        '<a title="`code`" href="../README.md">guide</a>',
     ],
 )
 def test_other_source_link_forms_are_not_active(markdown: str) -> None:
