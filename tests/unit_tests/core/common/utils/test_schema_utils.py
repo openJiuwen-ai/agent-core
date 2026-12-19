@@ -279,3 +279,19 @@ def test_format_number_schema_preserves_int():
     result = SchemaUtils.format_with_schema({"value": 42}, number_schema)
     assert result["value"] == 42
     assert isinstance(result["value"], int)
+
+
+def test_get_schema_dict_omits_pydantic_undefined_defaults():
+    import json
+
+    class SampleModel(BaseModel):
+        required_id: int
+        items: List[str] = Field(default_factory=list)
+        label: str = "ok"
+
+    schema = SchemaUtils.get_schema_dict(SampleModel)
+    assert "default" not in schema["properties"]["required_id"]
+    assert "default" not in schema["properties"]["items"]
+    assert schema["properties"]["label"]["default"] == "ok"
+    # Must remain JSON-serializable (no PydanticUndefined sentinel leaked)
+    assert json.dumps(schema)
