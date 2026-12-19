@@ -10,6 +10,7 @@ from openjiuwen.core.foundation.llm import AssistantMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.single_agent.interrupt.response import (
     InterruptRequest,
+    ToolCallInterruptRequest,
     interrupt_kind_of,
     new_interrupt_id,
 )
@@ -23,11 +24,17 @@ INTERRUPT_AUTO_CONFIRM_KEY = "__interrupt_auto_confirm__"
 RESUME_START_ITERATION_KEY = "_resume_start_iteration"
 # ctx.extra key holding ``{tool_call_id: {interrupt_owner: InterruptAnswer}}`` during a resume.
 RESUME_INTERRUPT_ANSWERS_KEY = "_resume_interrupt_answers"
+# The child checkpoint and host input, keyed by the parent delegation call.
+SUBAGENT_RESUME_INPUTS_KEY = "_subagent_resume_inputs"
 # ctx.extra key holding tool-result image items whose message waits until every
 # call of the assistant turn has its tool message.
 DEFERRED_TOOL_IMAGES_KEY = "_deferred_tool_images"
 # ctx.extra flag: some calls of the turn stay paused without being replayed.
 TOOL_CALLS_STILL_PAUSED_KEY = "_tool_calls_still_paused"
+
+
+class DelegatedToolInterrupt(dict[str, Any]):
+    """An interrupt envelope returned by a synchronous delegation tool."""
 
 
 class InterruptAnswer(BaseModel):
@@ -65,6 +72,7 @@ class ToolInterruptEntry(RestoreFieldDefaultsOnUnpickle, BaseModel):
     tool_call: ToolCall
     interrupt_requests: Dict[str, InterruptRequest] = Field(default_factory=dict)
     is_sub_agent: bool = False
+    child_session_id: str | None = None
     # inner tool_call_id -> {interrupt_owner: answer} already given for this
     # still-paused call; they stay visible to their rails in later resume rounds.
     carried_answers: Dict[str, Dict[str, InterruptAnswer]] = Field(default_factory=dict)
@@ -128,7 +136,12 @@ def pending_interrupts(state: Optional[ToolInterruptionState]) -> List[PendingIn
     if not isinstance(state, ToolInterruptionState):
         return []
     return [
-        PendingInterrupt(request.interrupt_id, call_id, interrupt_kind_of(request))
+        PendingInterrupt(
+            request.interrupt_id,
+            request.tool_call_id if entry.child_session_id is not None
+            and isinstance(request, ToolCallInterruptRequest) else call_id,
+            interrupt_kind_of(request),
+        )
         for entry in state.interrupted_tools.values()
         for call_id, request in entry.interrupt_requests.items()
     ]
