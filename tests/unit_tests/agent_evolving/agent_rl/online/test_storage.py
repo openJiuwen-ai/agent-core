@@ -269,3 +269,62 @@ class TestLoRARepository:
         assert self.repo.get_latest("user1").version == "v1"
         self.repo.delete_version("user1", v2.version)
         assert self.repo.get_version("user1", v2.version) is None
+
+    def _install_fs_call_recorder(self, monkeypatch, fail_first_replace: bool) -> list:
+        """记录 os.replace / _clear_path 调用顺序；可让首次 replace 抛 OSError。"""
+        import os
+
+        from openjiuwen.agent_evolving.agent_rl.storage import lora_repo
+
+        calls = []
+        real_replace = os.replace
+        real_clear_path = lora_repo._clear_path
+        state = {"fail_next": fail_first_replace}
+
+        def fake_replace(src, dst):
+            calls.append(("replace", str(dst)))
+            if state["fail_next"]:
+                state["fail_next"] = False
+                raise OSError(5, "simulated Windows reparse-point replace failure")
+            return real_replace(src, dst)
+
+        def fake_clear_path(path):
+            calls.append(("clear", str(path)))
+            return real_clear_path(path)
+
+        monkeypatch.setattr(os, "replace", fake_replace)
+        monkeypatch.setattr(lora_repo, "_clear_path", fake_clear_path)
+        return calls
+
+    def _latest_ops(self, calls: list) -> list:
+        """提取针对 latest 指针的操作序列（clear 目标或 replace 的 dst 为 latest）。"""
+        latest_str = str(self.repo.root / "user1" / "latest")
+        return [op for op, path in calls if path == latest_str]
+
+    def test_latest_replace_retries_once_after_clear_on_oserror(self, monkeypatch):
+        """os.replace 失败时才清旧指针并重试一次；重试前旧指针未被删除。"""
+        d1 = self._make_lora_dir()
+        self._publish("user1", d1)
+        calls = self._install_fs_call_recorder(monkeypatch, fail_first_replace=True)
+
+        d2 = self._make_lora_dir()
+        v2 = self._publish("user1", d2)
+
+        assert self._latest_ops(calls) == ["replace", "clear", "replace"]
+        latest = self.repo.get_latest("user1")
+        assert latest is not None
+        assert latest.version == v2.version
+
+    def test_latest_replace_succeeds_without_pre_clearing(self, monkeypatch):
+        """首次 os.replace 成功时不触发任何针对 latest 的 clear。"""
+        d1 = self._make_lora_dir()
+        self._publish("user1", d1)
+        calls = self._install_fs_call_recorder(monkeypatch, fail_first_replace=False)
+
+        d2 = self._make_lora_dir()
+        v2 = self._publish("user1", d2)
+
+        assert self._latest_ops(calls) == ["replace"]
+        latest = self.repo.get_latest("user1")
+        assert latest is not None
+        assert latest.version == v2.version
