@@ -102,7 +102,17 @@ class _InvocationState:
 
 @dataclass
 class ToolBudgetAuditConfig:
-    """Configuration for :class:`ToolBudgetAuditRail`."""
+    """Configuration for :class:`ToolBudgetAuditRail`.
+
+    Custom ``redact_patterns`` contract:
+    - Patterns with 0 or 1 capture group replace the entire match with
+      ``redaction_placeholder`` so secrets captured in a single group are
+      never leaked.
+    - Patterns with 2 or more capture groups preserve ``match.group(1)`` as
+      a non-secret prefix/label and replace the remainder of the match with
+      ``redaction_placeholder`` (for example ``r"(?i)(token\\s*=\\s*)(\\S+)"``
+      becomes ``"token=[REDACTED]"``).
+    """
 
     allowed_tools: Optional[Iterable[str]] = None
     denied_tools: Iterable[str] = field(default_factory=tuple)
@@ -191,7 +201,13 @@ class ToolBudgetAuditRail(AgentRail):
         self._state_var.set(None)
 
     def redact_text(self, text: str) -> str:
-        """Redact configured literals and credential patterns from *text*."""
+        """Redact configured literals and credential patterns from *text*.
+
+        For ``redact_patterns``, regexes with 0 or 1 capture group have their
+        entire match replaced by ``redaction_placeholder``; regexes with 2 or
+        more capture groups preserve ``match.group(1)`` (the non-secret prefix)
+        and replace the rest of the match with ``redaction_placeholder``.
+        """
         if not text:
             return text
         placeholder = self.config.redaction_placeholder
@@ -208,6 +224,55 @@ class ToolBudgetAuditRail(AgentRail):
         for pattern in self._redact_patterns:
             cleaned = pattern.sub(_replace, cleaned)
         return cleaned
+
+    def _redact_message_content(self, content: Any) -> Tuple[Any, bool]:
+        if isinstance(content, str):
+            redacted = self.redact_text(content)
+            return redacted, redacted != content
+        if isinstance(content, list):
+            changed = False
+            updated_items: List[Any] = []
+            for item in content:
+                if isinstance(item, str):
+                    new_item = self.redact_text(item)
+                    changed = changed or new_item != item
+                    updated_items.append(new_item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    new_text = self.redact_text(item["text"])
+                    if new_text != item["text"]:
+                        changed = True
+                        new_dict = dict(item)
+                        new_dict["text"] = new_text
+                        updated_items.append(new_dict)
+                    else:
+                        updated_items.append(item)
+                else:
+                    updated_items.append(item)
+            return (updated_items if changed else content), changed
+        return content, False
+
+    def _redact_tool_message(self, ctx: AgentCallbackContext) -> None:
+        if not isinstance(ctx.inputs, ToolCallInputs):
+            return
+        tool_msg = ctx.inputs.tool_msg
+        if tool_msg is None:
+            return
+        if isinstance(tool_msg, dict):
+            redacted_content, changed = self._redact_message_content(tool_msg.get("content"))
+            if changed:
+                updated_msg = dict(tool_msg)
+                updated_msg["content"] = redacted_content
+                ctx.inputs.tool_msg = updated_msg
+            return
+        raw_content = getattr(tool_msg, "content", None)
+        redacted_content, changed = self._redact_message_content(raw_content)
+        if not changed:
+            return
+        model_copy = getattr(tool_msg, "model_copy", None)
+        if callable(model_copy):
+            ctx.inputs.tool_msg = model_copy(update={"content": redacted_content})
+        else:
+            setattr(tool_msg, "content", redacted_content)
 
     def _summarize(self, value: Any) -> str:
         if value is None:
@@ -368,11 +433,13 @@ class ToolBudgetAuditRail(AgentRail):
             return
         elapsed_ms = round((time.perf_counter() - active["started_at"]) * 1000.0, 2)
         raw_result = getattr(ctx.inputs, "tool_result", None)
-        if self.config.redact_tool_result and isinstance(raw_result, str):
-            redacted = self.redact_text(raw_result)
-            if isinstance(ctx.inputs, ToolCallInputs):
-                ctx.inputs.tool_result = redacted
-            raw_result = redacted
+        if self.config.redact_tool_result:
+            if isinstance(raw_result, str):
+                redacted = self.redact_text(raw_result)
+                if isinstance(ctx.inputs, ToolCallInputs):
+                    ctx.inputs.tool_result = redacted
+                raw_result = redacted
+            self._redact_tool_message(ctx)
         state.entries.append(
             ToolAuditEntry(
                 seq=len(state.entries) + 1,

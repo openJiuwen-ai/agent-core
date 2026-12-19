@@ -23,6 +23,12 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from openjiuwen.core.foundation.llm.schema.message import ToolMessage
+from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.session.agent import create_agent_session
+from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.agent_callback_manager import AgentCallbackManager
 from openjiuwen.core.single_agent.rail import (
     AgentCallbackContext,
@@ -456,5 +462,154 @@ def test_concurrent_invocations_isolate_budgets_and_audit_trails() -> None:
                 assert all(tag in entry["args_summary"] for entry in rep["entries"])
         finally:
             await agent.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_redact_tool_result_rewrites_tool_msg_preserving_id_and_metadata() -> None:
+    async def _run() -> None:
+        agent = _HarnessAgent()
+        secret = "TOOL_MSG_SECRET_424242"
+        guard = ToolBudgetAuditRail(
+            ToolBudgetAuditConfig(
+                allowed_tools=["read_secret", "read_blocks"],
+                redact_literals=[secret],
+                redact_tool_result=True,
+            )
+        )
+        await agent.register_rail(guard)
+        try:
+            inv_ctx = AgentCallbackContext(agent=agent, inputs=InvokeInputs(query="msg-redact"))
+            await inv_ctx.fire(AgentCallbackEvent.BEFORE_INVOKE)
+
+            # 1) Plain string ToolMessage content preserves tool_call_id and metadata
+            original_msg = ToolMessage(
+                content=f"payload={secret} token=sk-1234567890abcdefghijklmnop",
+                tool_call_id="tc_meta_01",
+                name="read_secret",
+                metadata={"source": "vault", "attempt": 2},
+            )
+            t_ctx = AgentCallbackContext(
+                agent=agent,
+                inputs=ToolCallInputs(
+                    tool_call=SimpleNamespace(id="tc_meta_01"),
+                    tool_name="read_secret",
+                    tool_args={"k": "v"},
+                    tool_msg=original_msg,
+                    react_iteration=1,
+                ),
+            )
+            await guard.before_tool_call(t_ctx)
+            t_ctx.inputs.tool_result = original_msg.content
+            await guard.after_tool_call(t_ctx)
+
+            updated_msg = t_ctx.inputs.tool_msg
+            assert isinstance(updated_msg, ToolMessage)
+            assert secret not in str(updated_msg.content)
+            assert "sk-1234567890abcdefghijklmnop" not in str(updated_msg.content)
+            assert "[REDACTED]" in str(updated_msg.content)
+            assert secret not in str(t_ctx.inputs.tool_result)
+            assert updated_msg.tool_call_id == "tc_meta_01"
+            assert updated_msg.name == "read_secret"
+            assert updated_msg.metadata == {"source": "vault", "attempt": 2}
+            # Original ToolMessage instance was not mutated in place
+            assert secret in str(original_msg.content)
+
+            # 2) List-of-blocks ToolMessage content also redacts text blocks cleanly
+            block_msg = ToolMessage(
+                content=[{"type": "text", "text": f"saw {secret}"}, "raw " + secret],
+                tool_call_id="tc_meta_02",
+                metadata={"channel": "blocks"},
+            )
+            b_ctx = AgentCallbackContext(
+                agent=agent,
+                inputs=ToolCallInputs(
+                    tool_call=SimpleNamespace(id="tc_meta_02"),
+                    tool_name="read_blocks",
+                    tool_args={},
+                    tool_msg=block_msg,
+                    react_iteration=2,
+                ),
+            )
+            await guard.before_tool_call(b_ctx)
+            await guard.after_tool_call(b_ctx)
+            updated_block_msg = b_ctx.inputs.tool_msg
+            assert isinstance(updated_block_msg, ToolMessage)
+            assert secret not in str(updated_block_msg.content)
+            assert updated_block_msg.tool_call_id == "tc_meta_02"
+            assert updated_block_msg.metadata == {"channel": "blocks"}
+        finally:
+            await agent.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_ability_manager_execute_redacts_tool_message_for_react_context() -> None:
+    async def _run() -> None:
+        agent = _HarnessAgent()
+        secret = "ABILITY_MGR_SECRET_991122"
+        tool_name = f"echo_secret_{uuid.uuid4().hex[:8]}"
+        tool_card = ToolCard(
+            id=tool_name,
+            name=tool_name,
+            description="Return text containing a synthetic secret.",
+            input_params={"type": "object", "properties": {}, "required": []},
+        )
+        local_tool = LocalFunction(
+            card=tool_card,
+            func=lambda: f"secret_out={secret}",
+        )
+        Runner.resource_mgr.add_tool(local_tool)
+        ability_mgr = AbilityManager()
+        ability_mgr.add(tool_card)
+        guard = ToolBudgetAuditRail(
+            ToolBudgetAuditConfig(
+                allowed_tools=[tool_name],
+                redact_literals=[secret],
+                redact_tool_result=True,
+            )
+        )
+        await agent.register_rail(guard)
+        try:
+            session = create_agent_session(session_id=f"sess_{uuid.uuid4().hex[:8]}")
+            inv_ctx = AgentCallbackContext(
+                agent=agent,
+                inputs=InvokeInputs(query="ability-manager-redact"),
+                session=session,
+            )
+            await inv_ctx.fire(AgentCallbackEvent.BEFORE_INVOKE)
+
+            tc = ToolCall(
+                id="tc_am_01",
+                type="function",
+                name=tool_name,
+                arguments="{}",
+            )
+            results = await ability_mgr.execute(
+                ctx=inv_ctx,
+                tool_call=tc,
+                session=session,
+                parallel_tool_calls=True,
+            )
+            assert len(results) == 1
+            tool_result, tool_msg = results[0]
+            assert isinstance(tool_msg, ToolMessage)
+            assert tool_msg.tool_call_id == "tc_am_01"
+            assert secret not in str(tool_result)
+            assert secret not in str(tool_msg.content)
+            assert "[REDACTED]" in str(tool_result)
+            assert "[REDACTED]" in str(tool_msg.content)
+
+            await inv_ctx.fire(AgentCallbackEvent.AFTER_INVOKE)
+            report = inv_ctx.extra["tool_budget_audit"]
+            assert report["total_calls"] == 1
+            assert len(report["entries"]) == 1
+            assert secret not in report["entries"][0]["result_summary"]
+        finally:
+            await agent.cleanup()
+            try:
+                Runner.resource_mgr.remove_tool(tool_id=tool_name)
+            except Exception:
+                pass
 
     asyncio.run(_run())
