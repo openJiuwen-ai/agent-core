@@ -322,6 +322,131 @@ class TestAPIEmbedding:
             # Dimension should have been retrieved from response
             assert model.dimension == 768
 
+    @pytest.mark.asyncio
+    async def test_max_retries_zero_executes_single_attempt_async_and_sync(self, embedding_config):
+        """max_retries=0 still performs one attempt instead of hitting unreachable error."""
+        mock_response = Mock()
+        mock_response.json.return_value = {"embedding": [0.1] * 4}
+        mock_response.raise_for_status = Mock()
+
+        model = APIEmbedding(config=embedding_config, max_retries=0)
+        with patch("asyncio.to_thread", return_value=mock_response) as mock_to_thread:
+            assert await model.embed_query("hello") == [0.1] * 4
+            assert mock_to_thread.call_count == 1
+
+        with patch("openjiuwen.core.retrieval.embedding.api_embedding.requests.post", return_value=mock_response) as p:
+            assert model.embed_query_sync("hello") == [0.1] * 4
+            assert p.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_permanent_http_4xx_fails_fast_while_429_retries(self, embedding_config, monkeypatch):
+        """HTTP 401 fails fast without retrying; HTTP 429 backs off honoring Retry-After."""
+        import requests
+
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr("openjiuwen.core.retrieval.embedding.api_embedding.asyncio.sleep", fake_sleep)
+
+        resp_401 = Mock(status_code=401, headers={})
+        err_401 = requests.exceptions.HTTPError("401 Unauthorized", response=resp_401)
+        resp_429 = Mock(status_code=429, headers={"Retry-After": "1.5"})
+        err_429 = requests.exceptions.HTTPError("429 Too Many Requests", response=resp_429)
+
+        fail_401 = Mock()
+        fail_401.raise_for_status = Mock(side_effect=err_401)
+        fail_429 = Mock()
+        fail_429.raise_for_status = Mock(side_effect=err_429)
+        ok_resp = Mock()
+        ok_resp.json.return_value = {"embedding": [0.3] * 4}
+        ok_resp.raise_for_status = Mock()
+
+        model = APIEmbedding(config=embedding_config, max_retries=3)
+        with patch("asyncio.to_thread", return_value=fail_401) as mock_to_thread:
+            with pytest.raises(BaseError):
+                await model.embed_query("hello")
+            assert mock_to_thread.call_count == 1
+            assert sleeps == []
+
+        with patch("asyncio.to_thread", side_effect=[fail_429, ok_resp]) as mock_to_thread:
+            assert await model.embed_query("hello") == [0.3] * 4
+            assert mock_to_thread.call_count == 2
+            assert sleeps == [1.5]
+
+    @pytest.mark.asyncio
+    async def test_embed_documents_cancels_sibling_batches_on_failure(self, embedding_config):
+        """When one batch fails, sibling concurrent batch tasks are cancelled."""
+        import asyncio
+
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        model = APIEmbedding(config=embedding_config, max_batch_size=1, max_concurrent=4)
+
+        async def fake_get(batch, **kwargs):
+            if batch == ["a"]:
+                await started.wait()
+                raise RuntimeError("boom")
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return [[0.1]]
+
+        model._get_embeddings = fake_get
+        with pytest.raises(RuntimeError, match="boom"):
+            await model.embed_documents(["a", "b"], batch_size=1)
+        assert cancelled.is_set()
+
+    def test_embed_documents_sync_cancels_pending_futures_on_failure(self, embedding_config):
+        """When a batch fails in embed_documents_sync, queued futures are cancelled."""
+        import threading
+
+        release = threading.Event()
+        executed: list[list[str]] = []
+        model = APIEmbedding(config=embedding_config, max_batch_size=1, max_concurrent=1)
+
+        def fake_get_sync(batch, **kwargs):
+            executed.append(list(batch))
+            if batch == ["a"]:
+                raise RuntimeError("sync boom")
+            release.wait(timeout=2.0)
+            return [[0.1]]
+
+        model._get_embeddings_sync = fake_get_sync
+        try:
+            with pytest.raises(RuntimeError, match="sync boom"):
+                model.embed_documents_sync(["a", "b", "c", "d"], batch_size=1)
+            assert ["c"] not in executed
+            assert ["d"] not in executed
+        finally:
+            release.set()
+            model.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_batch_size", [0, -1, True])
+    async def test_embed_documents_rejects_non_positive_batch_size(self, embedding_config, bad_batch_size):
+        """Non-positive or boolean batch_size raises RETRIEVAL_EMBEDDING_INPUT_INVALID."""
+        model = APIEmbedding(config=embedding_config)
+        with pytest.raises(BaseError, match="batch_size must be a positive integer"):
+            await model.embed_documents(["a", "b"], batch_size=bad_batch_size)
+        with pytest.raises(BaseError, match="batch_size must be a positive integer"):
+            model.embed_documents_sync(["a", "b"], batch_size=bad_batch_size)
+
+    @pytest.mark.asyncio
+    async def test_close_and_aclose_shutdown_executor(self, embedding_config):
+        """close() and aclose() tear down the thread pool executor deterministically."""
+        model = APIEmbedding(config=embedding_config, max_concurrent=2)
+        _ = model.executor
+        assert model._executor is not None
+        await model.aclose()
+        assert model._executor is None
+        model.close()
+
 
 class _RecordingAgentHandler(TraceExtAgentHandler):
     """Minimal tracer agent handler recording on_embedding_* events.
