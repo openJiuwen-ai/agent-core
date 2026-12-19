@@ -28,6 +28,19 @@
 ```bash
 pip install -U openjiuwen
 ```
+### 模型配置
+
+示例中的 `MODEL_PROVIDER`、`MODEL_NAME`、`API_BASE` 需要替换为实际值。
+`MODEL_PROVIDER` 取 SDK 支持的服务商名称，区分大小写，例如：
+
+| 变量 | 示例值 | 说明 |
+|---|---|---|
+| `MODEL_PROVIDER` | `DeepSeek` | 服务商名称 |
+| `MODEL_NAME` | `deepseek-chat` | 具体模型 |
+| `API_BASE` | `https://api.deepseek.com` | 接口地址 |
+| `API_KEY` | `sk-...` | 密钥，注意不要带首尾空格 |
+
+其他可选服务商包括 `OpenAI`、`DashScope`、`Moonshot`、`SiliconFlow` 等。
 
 ### 样例
 
