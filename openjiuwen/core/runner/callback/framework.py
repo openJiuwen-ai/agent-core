@@ -1183,6 +1183,7 @@ class AsyncCallbackFramework:
             callback = callback_info.callback
 
             try:
+                start_time = time.time()
                 # Apply filters
                 filter_result = await self._apply_filters(
                     event, callback, args, kwargs
@@ -1694,6 +1695,7 @@ class AsyncCallbackFramework:
                 callback = callback_info.callback
 
                 try:
+                    start_time = time.time()
                     # Apply filters
                     filter_result = await self._apply_filters(
                         event, callback, args, kwargs
