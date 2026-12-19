@@ -78,11 +78,11 @@ class SentenceSplitter(Splitter):
                 char_arr = np.frombuffer(text[start:end].encode("utf-32-le"), dtype="<u4")
                 chinese_count += int(np.sum((char_arr >= 0x4E00) & (char_arr <= 0x9FFF)))
                 # Early decision: already met threshold
-                if chinese_count >= threshold_val:
+                if chinese_count > 0 and chinese_count >= threshold_val:
                     return "zh"
 
         # Fallback: use punctuation types as heuristics
-        is_chinese = int(chinese_count) >= threshold_val
+        is_chinese = chinese_count > 0 and int(chinese_count) >= threshold_val
         if is_chinese is False:
             using_chinese_puncs = text.count("？") > text.count("?") and text.count("！") > text.count("!")
             # using_chinese_puncs |= text.count("，") > text.count(",") or text.count("。") > text.count(".")

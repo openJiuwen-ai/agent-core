@@ -358,3 +358,10 @@ class TestDetectChinese:
     def test_custom_threshold_parameter():
         assert SentenceSplitter._detect_chinese("ab中", threshold=0.5) == "zh"
         assert SentenceSplitter._detect_chinese("ab中", threshold=0.99) == "en"
+
+    @staticmethod
+    def test_short_english_text_not_misclassified_as_zh():
+        """Regression test: short ASCII/English strings (len < 10) with zero CJK chars must stay 'en'."""
+        for text in ("OK", "Hello.", "Hi there", "123456789"):
+            assert SentenceSplitter._detect_chinese(text) == "en"
+        assert SentenceSplitter._detect_chinese("你好") == "zh"
