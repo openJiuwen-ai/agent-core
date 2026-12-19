@@ -536,6 +536,47 @@ class TestElasticsearchVectorStoreSearch:
         assert "filter" in body["knn"]
 
     @pytest.mark.asyncio
+    async def test_search_with_output_fields_limits_source(self):
+        """Test that output_fields restricts the returned _source fields.
+
+        Matches the base contract ("Fields to return in results") and the
+        Milvus implementation, which passes output_fields to the query.
+        """
+        mock_es = AsyncMock()
+        mock_es.get = AsyncMock(
+            return_value={
+                "found": True,
+                "_source": {"_meta": {}},
+            }
+        )
+        mock_es.search = AsyncMock(
+            return_value={
+                "hits": {
+                    "hits": [
+                        {
+                            "_id": "doc1",
+                            "_score": 0.9,
+                            "_source": {"text": "Text 1"},
+                        }
+                    ]
+                }
+            }
+        )
+        store = ElasticsearchVectorStore(es=mock_es)
+
+        results = await store.search(
+            "test_collection",
+            [0.1, 0.2, 0.3],
+            "embedding",
+            top_k=5,
+            output_fields=["text", "source"],
+        )
+
+        assert len(results) == 1
+        body = mock_es.search.call_args[1]["body"]
+        assert body["_source"] == {"includes": ["text", "source"], "excludes": ["_meta"]}
+
+    @pytest.mark.asyncio
     async def test_search_with_list_filters(self):
         """Test search with list filter values."""
         mock_es = AsyncMock()

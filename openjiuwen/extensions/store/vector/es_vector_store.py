@@ -419,7 +419,7 @@ class ElasticsearchVectorStore(BaseVectorStore):
 
         body: Dict[str, Any] = {"knn": knn_clause, "size": top_k}
         if output_fields:
-            body["_source"] = {"excludes": ["_meta"]}
+            body["_source"] = {"includes": list(output_fields), "excludes": ["_meta"]}
 
         try:
             resp = await self._es.search(index=index_name, body=body)
