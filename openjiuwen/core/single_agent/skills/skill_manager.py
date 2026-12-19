@@ -1,10 +1,39 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import asyncio
-from typing import Dict, Optional, Union, List
+from typing import Any, Dict, Optional, Union, List
 
 from pathlib import Path
 import yaml
 from pydantic import BaseModel
+
+
+def parse_include_tools(yaml_data: Optional[dict]) -> List[str]:
+    """Parse ``metadata.include_tools`` from a SKILL.md front matter mapping.
+
+    The single shared parser for every Skill production path (SkillManager
+    and SkillUseRail alike), so both construct Skills with the same
+    include_tools contract. Accepts a space or comma separated string or a
+    list of names; unknown shapes yield an empty list — a skill without the
+    field declares no gated tools.
+    """
+    if not isinstance(yaml_data, dict):
+        return []
+    metadata = yaml_data.get("metadata")
+    if not isinstance(metadata, dict):
+        return []
+    raw = metadata.get("include_tools")
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = raw.replace(",", " ").replace(";", " ").split()
+    elif isinstance(raw, (list, tuple)):
+        parts = []
+        for item in raw:
+            if isinstance(item, str):
+                parts.extend(item.replace(",", " ").replace(";", " ").split())
+    else:
+        return []
+    return [part for part in (str(p).strip() for p in parts) if part]
 
 
 
@@ -114,13 +143,33 @@ class SkillManager:
             session_id: The session ID for file operations.
 
         Returns:
-            A Skill object if the description is successfully loaded, None otherwise.
+            A Skill object if the description is successfully loaded;
+            ``None`` when the front matter carries ``description:`` with an
+            empty/null value — the skill is skipped, matching the legacy
+            ``_load_description`` + ``is not None`` semantics.
+
+        Raises:
+            KeyError: If the front matter has no description key (same
+                contract as ``_load_description``).
         """
-        description = await self._load_description(path, session_id)
-        if description is not None:
-            skill_dir = path.parent
-            return Skill(name=skill_dir.name, description=description, directory=skill_dir)
-        return None
+        self.description = ""
+        yaml_data, _ = await self._load_yaml(path, session_id)
+        if yaml_data is None or "description" not in yaml_data:
+            raise KeyError("Skill.md file does not contain a description field")
+        description = yaml_data["description"]
+        if description is None:
+            # ``description:`` present but empty: skip the skill rather than
+            # feeding None into the str-typed field (ValidationError).
+            return None
+        skill_dir = path.parent
+        # include_tools uses the shared parser so this production path
+        # agrees with SkillUseRail's on what a Skill carries.
+        return Skill(
+            name=skill_dir.name,
+            description=description,
+            directory=skill_dir,
+            include_tools=parse_include_tools(yaml_data),
+        )
 
     @staticmethod
     def _find_skill_md(file_items) -> tuple[bool, Optional[str]]:

@@ -959,6 +959,279 @@ async def test_resolver_receives_the_session(tmp_path: Path):
 
 @pytest.mark.level1
 @pytest.mark.asyncio
+async def test_sessionless_disclosure_does_not_leak_across_invokes(tmp_path: Path):
+    """The sessionless fallback is invoke-scoped.
+
+    A disclosure made during one sessionless invoke (no session, or a session
+    without get_state) must not carry into the next invoke on the same rail:
+    the second invoke hides the tools again until the skill is re-activated.
+    Within one invoke the disclosure still survives between model calls.
+    """
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[_fake_mcp_config()],
+    )
+    skill_dir = _write_skill_with_include_tools(tmp_path, "alpha", "tool_a")
+    skill = await rail._load_skill(skill_dir, 0.0)
+    rail.skills = [skill]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+
+    # Invoke 1 (sessionless): activation discloses into the fallback...
+    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, None))
+    assert rail._get_disclosed_tool_names(None) == {"mcp_srv_tool_a"}
+
+    # ...and the disclosure survives between the invoke's model calls.
+    ctx = _tools_ctx(["skill_tool", "mcp_srv_tool_a"], None)
+    await rail.before_model_call(ctx)
+    assert [t.name for t in ctx.inputs.tools] == ["skill_tool", "mcp_srv_tool_a"]
+
+    # The invoke ends: attribution and the fallback are both dropped.
+    await rail.after_invoke(SimpleNamespace(session=None))
+    assert rail._get_disclosed_tool_names(None) == set()
+
+    # Invoke 2 (sessionless): tools are hidden again until re-activation —
+    # the previous invoke's visibility must not leak.
+    ctx2 = _tools_ctx(["skill_tool", "mcp_srv_tool_a"], None)
+    await rail.before_model_call(ctx2)
+    assert [t.name for t in ctx2.inputs.tools] == ["skill_tool"]
+
+    # Re-activation in invoke 2 discloses afresh.
+    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, None))
+    ctx3 = _tools_ctx(["skill_tool", "mcp_srv_tool_a"], None)
+    await rail.before_model_call(ctx3)
+    assert [t.name for t in ctx3.inputs.tools] == ["skill_tool", "mcp_srv_tool_a"]
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_after_invoke_boundary_clears_only_the_sessionless_fallback(tmp_path: Path):
+    """The after_invoke boundary contract in one place.
+
+    The boundary drops the skill attribution and the sessionless fallback
+    (cross-invocation leak guard), while a session-backed disclosure
+    SURVIVES it — the boundary is not a revoke; revocation is
+    skill_complete's job. Without the survival half, every cross-invoke
+    revoke test could pass vacuously on an over-clearing boundary.
+    """
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[_fake_mcp_config()],
+    )
+    skill_dir = _write_skill_with_include_tools(tmp_path, "alpha", "tool_a")
+    skill = await rail._load_skill(skill_dir, 0.0)
+    rail.skills = [skill]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+
+    session = _SessionState("s1")
+    # One sessionless disclosure (into the fallback) and one session-backed
+    # disclosure (into session state).
+    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, None))
+    await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
+    assert rail._disclosed_without_session != {}
+    set_current_skill_name("alpha", session=session)
+
+    await rail.after_invoke(SimpleNamespace(session=session))
+
+    # Attribution dropped, sessionless fallback dropped...
+    assert get_current_skill_name(session) is None
+    assert rail._disclosed_without_session == {}
+    # ...session-backed disclosure intact.
+    assert _disclosed(session) == {"mcp_srv_tool_a"}
+    # And it still governs visibility after the boundary.
+    ctx = _tools_ctx(["skill_tool", "mcp_srv_tool_a"], session)
+    await rail.before_model_call(ctx)
+    assert [t.name for t in ctx.inputs.tools] == ["skill_tool", "mcp_srv_tool_a"]
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_skill_manager_path_fills_include_tools(monkeypatch, tmp_path: Path):
+    """SkillManager (the other Skill production path) fills include_tools
+    with the same shared parser SkillUseRail uses, so both paths agree on
+    what a Skill carries."""
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.core.single_agent.skills import skill_manager as sm_mod
+
+    skill_dir = tmp_path / "alpha"
+    skill_dir.mkdir()
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text(
+        "---\ndescription: alpha skill\nmetadata:\n  include_tools: tool_a tool_b\n---\nbody",
+        encoding="utf-8",
+    )
+
+    class _FakeFs:
+        async def read_file(self, path, **kwargs):
+            return SimpleNamespace(
+                code=0, message="ok", data=SimpleNamespace(content=skill_md.read_text(encoding="utf-8"))
+            )
+
+    class _FakeOp:
+        def fs(self):
+            return _FakeFs()
+
+    monkeypatch.setattr(
+        Runner, "resource_mgr", SimpleNamespace(get_sys_operation=lambda oid: _FakeOp())
+    )
+
+    manager = sm_mod.SkillManager(sys_operation_id="test-op")
+    skill = await manager._create_skill_from_path(skill_md, "sess-1")
+    assert skill.name == "alpha"
+    assert skill.description == "alpha skill"
+    assert skill.include_tools == ["tool_a", "tool_b"]
+    # The two production paths share the parser: identical front matter
+    # yields identical include_tools on both.
+    rail = SkillUseRail(skills_dir=str(tmp_path), skill_mode="all", mcp_servers=[_fake_mcp_config()])
+    rail_skill = await rail._load_skill(skill_dir, 0.0)
+    assert rail_skill.include_tools == skill.include_tools
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_skill_manager_null_description_skips_skill(monkeypatch, tmp_path: Path):
+    """A present-but-empty ``description:`` skips the skill (legacy
+    semantics), instead of feeding None into the str-typed field; a missing
+    description key keeps raising KeyError."""
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.core.single_agent.skills import skill_manager as sm_mod
+
+    skill_dir = tmp_path / "alpha"
+    skill_dir.mkdir()
+    null_md = skill_dir / "SKILL.md"
+    null_md.write_text("---\ndescription:\nmetadata:\n  include_tools: tool_a\n---\nbody", encoding="utf-8")
+
+    class _FakeFs:
+        def __init__(self, text):
+            self._text = text
+
+        async def read_file(self, path, **kwargs):
+            return SimpleNamespace(code=0, message="ok", data=SimpleNamespace(content=self._text))
+
+    class _FakeOp:
+        def __init__(self, text):
+            self._fs = _FakeFs(text)
+
+        def fs(self):
+            return self._fs
+
+    monkeypatch.setattr(
+        Runner, "resource_mgr", SimpleNamespace(get_sys_operation=lambda oid: _FakeOp(null_md.read_text(encoding="utf-8")))
+    )
+    manager = sm_mod.SkillManager(sys_operation_id="test-op")
+    # description: null → skill skipped, no ValidationError.
+    assert await manager._create_skill_from_path(null_md, "sess-1") is None
+
+    # Missing description key → KeyError (legacy _load_description contract).
+    missing_md = skill_dir / "SKILL2.md"
+    missing_md.write_text("---\nname: x\n---\nbody", encoding="utf-8")
+    monkeypatch.setattr(
+        Runner, "resource_mgr", SimpleNamespace(get_sys_operation=lambda oid: _FakeOp(missing_md.read_text(encoding="utf-8")))
+    )
+    with pytest.raises(KeyError):
+        await manager._create_skill_from_path(missing_md, "sess-1")
+
+
+@pytest.mark.level1
+def test_id_keyed_slot_rebinds_on_identity_mismatch():
+    """A stale entry under a reused id can never leak into a live invoke:
+    the slot store keeps a strong reference and verifies identity."""
+    rail = SkillUseRail(skills_dir="./nowhere", skill_mode="all")
+
+    class _Ctx:
+        pass
+
+    live = _Ctx()
+    other = _Ctx()
+    # Simulate a stale entry that happens to sit at live's id.
+    rail._disclosed_by_context[id(live)] = (other, {"alpha": ["mcp_srv_tool_a"]})
+    slot = rail._sessionless_disclosed_slot(live)
+    assert slot == {}  # rebound to the live context, stale content dropped
+    assert rail._disclosed_by_context[id(live)][0] is live
+    # The strong reference pins the context: a second access returns the
+    # same slot object.
+    assert rail._sessionless_disclosed_slot(live) is slot
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_concurrent_sessionless_invokes_are_isolated_by_context(tmp_path: Path):
+    """Concurrent sessionless invokes each get their own disclosure slot.
+
+    The slot is keyed by the invoke's ModelContext — the one object shared
+    by that invoke's model calls and tool calls — so invoke A's disclosure
+    is invisible to a concurrently running invoke B until B activates the
+    skill itself, and B's boundary cleanup does not erase A's state.
+    """
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[_fake_mcp_config()],
+    )
+    skill_dir = _write_skill_with_include_tools(tmp_path, "alpha", "tool_a")
+    skill = await rail._load_skill(skill_dir, 0.0)
+    rail.skills = [skill]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+
+    class _ModelContext:
+        pass
+
+    context_a = _ModelContext()  # invoke A
+    context_b = _ModelContext()  # invoke B (concurrent, never activates)
+
+    # Invoke A activates and discloses.
+    await rail.after_tool_call(
+        AgentCallbackContext(agent=None, inputs=ToolCallInputs(
+            tool_name="skill_tool",
+            tool_args={"skill_name": "alpha"},
+            tool_result=SimpleNamespace(success=True),
+        ), session=None, context=context_a)
+    )
+
+    # Invoke B's model call: the tool stays hidden (no leak from A).
+    ctx_b = AgentCallbackContext(
+        agent=None, inputs=ModelCallInputs(
+            tools=[SimpleNamespace(name="skill_tool"), SimpleNamespace(name="mcp_srv_tool_a")]
+        ), session=None, context=context_b,
+    )
+    await rail.before_model_call(ctx_b)
+    assert [t.name for t in ctx_b.inputs.tools] == ["skill_tool"]
+
+    # Invoke A's model call: its own disclosure reveals the tool.
+    ctx_a = AgentCallbackContext(
+        agent=None, inputs=ModelCallInputs(
+            tools=[SimpleNamespace(name="skill_tool"), SimpleNamespace(name="mcp_srv_tool_a")]
+        ), session=None, context=context_a,
+    )
+    await rail.before_model_call(ctx_a)
+    assert [t.name for t in ctx_a.inputs.tools] == ["skill_tool", "mcp_srv_tool_a"]
+
+    # Invoke B ends (empty, no activation): its boundary cleanup must not
+    # erase invoke A's still-live disclosure.
+    await rail.after_invoke(
+        AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None, context=context_b)
+    )
+    ctx_a2 = AgentCallbackContext(
+        agent=None, inputs=ModelCallInputs(
+            tools=[SimpleNamespace(name="skill_tool"), SimpleNamespace(name="mcp_srv_tool_a")]
+        ), session=None, context=context_a,
+    )
+    await rail.before_model_call(ctx_a2)
+    assert [t.name for t in ctx_a2.inputs.tools] == ["skill_tool", "mcp_srv_tool_a"]
+
+    # Invoke A ends: its own slot is dropped.
+    await rail.after_invoke(
+        AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None, context=context_a)
+    )
+    assert rail._disclosed_by_context == {}
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
 async def test_disclosure_falls_back_to_tool_msg_when_result_missing(tmp_path: Path):
     """Success follows the framework convention: tool_result missing but the
     tool message content does not look like an error still discloses."""
@@ -1361,6 +1634,9 @@ async def test_cross_invoke_skill_complete_revokes_without_reactivation(tmp_path
     assert _disclosed(session) == {"mcp_srv_tool_a"}
     await rail.after_invoke(SimpleNamespace(session=session))
     assert get_current_skill_name(session) is None
+    # Session-backed disclosure SURVIVES the invoke boundary — the revoke
+    # below must be doing the revoking, not the boundary.
+    assert _disclosed(session) == {"mcp_srv_tool_a"}
 
     # Invoke 2: skill_complete names the skill (no re-activation) — the
     # disclosure is still revoked despite the cleared attribution.
@@ -1395,6 +1671,8 @@ async def test_empty_args_skill_complete_revokes_all_disclosures(tmp_path: Path)
     session = _SessionState("s1")
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
     await rail.after_invoke(SimpleNamespace(session=session))  # attribution cleared
+    # Disclosure survives the boundary; the revoke below is not vacuous.
+    assert _disclosed(session) == {"mcp_srv_tool_a"}
 
     # Single disclosed skill: revoked.
     await rail.after_tool_call(_tool_call_ctx({}, session, tool_name="skill_complete"))
@@ -1404,6 +1682,8 @@ async def test_empty_args_skill_complete_revokes_all_disclosures(tmp_path: Path)
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "beta"}, session))
     await rail.after_invoke(SimpleNamespace(session=session))
+    # Both survive the boundary before the empty-args complete.
+    assert _disclosed(session) == {"mcp_srv_tool_a", "mcp_srv_tool_b"}
     await rail.after_tool_call(_tool_call_ctx({}, session, tool_name="skill_complete"))
     assert _disclosed(session) == set()
 
@@ -1434,6 +1714,8 @@ async def test_skill_complete_reads_skill_name_from_tool_msg_metadata(tmp_path: 
     session = _SessionState("s1")
     await rail.after_tool_call(_tool_call_ctx({"skill_name": "alpha"}, session))
     await rail.after_invoke(SimpleNamespace(session=session))
+    # Disclosure survives the boundary; the revoke below is not vacuous.
+    assert _disclosed(session) == {"mcp_srv_tool_a"}
 
     inputs = ToolCallInputs(
         tool_name="skill_complete",

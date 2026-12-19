@@ -28,7 +28,7 @@ from openjiuwen.core.foundation.tool.mcp.base import (
 )
 from openjiuwen.core.runner.callback import AbortError
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
-from openjiuwen.core.single_agent.skills.skill_manager import Skill
+from openjiuwen.core.single_agent.skills.skill_manager import Skill, parse_include_tools
 from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.prompts.sections.skills import (
@@ -77,32 +77,10 @@ _SKILL_TOOL_NAME = "skill_tool"
 # contain dots from being split into nested paths by session state.
 _DISCLOSED_SKILL_TOOLS_KEY = "skill_disclosed_tools"
 
-
-def _parse_include_tools(yaml_data: Optional[dict]) -> List[str]:
-    """Parse ``metadata.include_tools`` from SKILL.md front matter.
-
-    Accepts a space or comma separated string, or a list of names. Unknown
-    shapes are ignored (empty list), which keeps disclosure opt-in: a skill
-    without the field discloses nothing.
-    """
-    if not isinstance(yaml_data, dict):
-        return []
-    metadata = yaml_data.get("metadata")
-    if not isinstance(metadata, dict):
-        return []
-    raw = metadata.get("include_tools")
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        parts = raw.replace(",", " ").replace(";", " ").split()
-    elif isinstance(raw, (list, tuple)):
-        parts = []
-        for item in raw:
-            if isinstance(item, str):
-                parts.extend(item.replace(",", " ").replace(";", " ").split())
-    else:
-        return []
-    return [part for part in (str(p).strip() for p in parts) if part]
+# Shared with SkillManager (the other Skill production path) so both fill
+# ``Skill.include_tools`` with the same contract; the private alias keeps
+# this module's historical import surface.
+_parse_include_tools = parse_include_tools
 
 
 def _extract_ability_names(tools: Any) -> List[str]:
@@ -435,6 +413,12 @@ class SkillUseRail(DeepAgentRail):
         # Sessionless fallback store for the disclosed-tools map, used when
         # the run has no session state to persist into.
         self._disclosed_without_session: Dict[str, List[str]] = {}
+        # Per-invocation sessionless disclosure slots, keyed by the invoke's
+        # ModelContext id with a strong reference kept alongside the slot
+        # (a live entry can never be hit by id reuse). Popped at the invoke
+        # boundaries; an invoke that skips both boundaries leaves a bounded
+        # leak until the rail is dropped.
+        self._disclosed_by_context: Dict[int, Tuple[Any, Dict[str, List[str]]]] = {}
 
         # Cache loaded skills across invokes.
         self._skill_cache: Dict[str, Skill] = {}
@@ -689,6 +673,9 @@ class SkillUseRail(DeepAgentRail):
         refresh: bool = False,
     ) -> None:
         """Validate a required skill against discovery, visibility and session state."""
+        # The check's recursive directory walk is off-loaded so a slow or
+        # mounted skill library cannot block the event loop; the synchronous
+        # ``check_skill_source`` stays available as the public one-shot API.
         await asyncio.to_thread(self.check_skill_source, name, directory)
         if refresh:
             await self.reload_skills()
@@ -738,7 +725,11 @@ class SkillUseRail(DeepAgentRail):
             prev_disabled = set(self.disabled_skills)
             self._override_discovery_signature = discovery_sig
             try:
-                full_sig = self._build_skills_snapshot_signature()
+                # The walk (resolve/iterdir/stat) is off-loaded so a slow or
+                # large skill library cannot block the event loop; the
+                # override bracket stays sound because the await completes
+                # before the finally clears it.
+                full_sig = await asyncio.to_thread(self._build_skills_snapshot_signature)
             finally:
                 self._override_discovery_signature = None
             if self.enabled_skills != prev_enabled or self.disabled_skills != prev_disabled:
@@ -764,14 +755,17 @@ class SkillUseRail(DeepAgentRail):
             otherwise, with the cache, its order and the discovery snapshot
             that produced it committed together.
         """
-        roots, discovered, discovered_snapshot = await asyncio.to_thread(self._discover_with_signature)
-        if not self._scan_still_current(scan):
-            return False
+        roots = self._normalize_skill_dirs(self.skills_dir)
         if not roots:
             raise ValueError("skills_dir is empty")
+
+        # Off-load the recursive directory walk (iterdir/is_file/stat) so a
+        # slow or large skill library cannot block the event loop.
+        discovered = await asyncio.to_thread(self._discover_skill_dirs, roots)
         # The exact snapshot the loads below are based on. The disk can move
         # while a read is awaited, and a signature walked later would then
         # describe files this scan never loaded.
+        discovered_snapshot = self._snapshot_signature(discovered)
         # One consistent view of the cache for the whole scan: what a newer
         # scan commits meanwhile is not this scan's to reuse.
         reuse_cache = self.enable_cache and self._cached_read_scope == scan.read_scope
@@ -785,7 +779,8 @@ class SkillUseRail(DeepAgentRail):
         staged_skills: Dict[str, Skill] = {}
         staged_update_at: Dict[str, float] = {}
 
-        for (item, update_at), (key, _) in zip(discovered, discovered_snapshot):
+        for item, update_at in discovered:
+            key = str(item.resolve())
             ordered_keys.append(key)
 
             skill = cache_snapshot.get(key)
@@ -1224,6 +1219,15 @@ class SkillUseRail(DeepAgentRail):
         run on a cache hit; only the filesystem scan is skipped.
         """
         self._invalidate_if_language_changed()
+        # Belt-and-braces reset of the sessionless disclosed-tools fallback:
+        # after_invoke clears it too, but a task-loop iteration that reaches
+        # here without a previous after_invoke (or an aborted invoke) must
+        # not inherit the previous invoke's disclosures. Disclosure happens
+        # in tool calls after this point, so nothing of this invoke is lost.
+        # Only this invoke's context-keyed slot and the legacy table drop —
+        # a concurrent invoke's slot is not touched.
+        self._disclosed_without_session = {}
+        self._drop_sessionless_disclosed_slot(getattr(ctx, "context", None))
         await self._ensure_skill_mcp_servers(ctx)
         if not self._skill_refresh_within_ttl():
             # A refresh that lost its cache or was superseded by a newer scan
@@ -1304,6 +1308,7 @@ class SkillUseRail(DeepAgentRail):
         tool_name = str(getattr(inputs, "tool_name", "") or "")
         if is_skill_complete_call(tool_name):
             session = getattr(ctx, "session", None)
+            context = getattr(ctx, "context", None)
             # Prefer the skill_name the model passed to skill_complete (in the
             # call arguments or the tool message metadata, the framework's
             # lifecycle-event conventions): the attribution key is cleared at
@@ -1312,7 +1317,7 @@ class SkillUseRail(DeepAgentRail):
             # skill to revoke.
             completed_skill = self._completed_skill_name(inputs) or get_current_skill_name(session)
             if completed_skill:
-                self._revoke_disclosed_skill_tools(session, skill_name=completed_skill)
+                self._revoke_disclosed_skill_tools(session, skill_name=completed_skill, context=context)
             else:
                 # An unresolvable skill_complete (empty arguments, metadata
                 # without skill_name, attribution already cleared) with live
@@ -1322,7 +1327,7 @@ class SkillUseRail(DeepAgentRail):
                 # cheap to recover from (re-activating a skill re-discloses
                 # its tools); leaving gated tools visible after completion is
                 # a leak.
-                disclosed_map = self._load_disclosed_map(session)
+                disclosed_map = self._load_disclosed_map(session, context)
                 if disclosed_map:
                     logger.warning(
                         "[SkillUseRail] skill_complete without a resolvable skill_name "
@@ -1330,7 +1335,7 @@ class SkillUseRail(DeepAgentRail):
                         "re-disclose its tools",
                         sorted(disclosed_map),
                     )
-                    self._save_disclosed_map(session, {})
+                    self._save_disclosed_map(session, {}, context)
             clear_current_skill_name(session=session)
             return
         if tool_name == _SKILL_TOOL_NAME:
@@ -1707,6 +1712,7 @@ class SkillUseRail(DeepAgentRail):
             return
 
         session = getattr(ctx, "session", None)
+        context = getattr(ctx, "context", None)
         skill = self._find_skill_for_disclosure(skill_name, session)
         include_names = list(getattr(skill, "include_tools", None) or []) if skill is not None else []
         if not include_names:
@@ -1715,10 +1721,10 @@ class SkillUseRail(DeepAgentRail):
         names = await self._resolve_disclosure_names(include_names, session)
         if not names:
             return
-        disclosed = self._load_disclosed_map(session)
+        disclosed = self._load_disclosed_map(session, context)
         merged = sorted(set(disclosed.get(skill_name, [])) | set(names))
         disclosed[skill_name] = merged
-        self._save_disclosed_map(session, disclosed)
+        self._save_disclosed_map(session, disclosed, context)
         logger.info(
             "[SkillUseRail] skill '%s' disclosed tools for this session: %s",
             skill_name,
@@ -1826,9 +1832,14 @@ class SkillUseRail(DeepAgentRail):
                 mcp_servers=[mcp_server],
                 skill_tools=lambda tool_name, session: [
                     t for t in await rail.get_skill_mcp_tools(session)
-                    if t.card.name == f"mcp_{server_name}_{tool_name}"
+                    if t.card.name == tool_name
                 ],
             )
+
+        Tools in the pool carry the **underlying** (unprefixed)
+        ``card.name`` — compare it directly against the include_tools list
+        entries; the ``mcp_<server_name>_<tool>`` prefix exists only in the
+        model-facing names the ability manager lists.
         """
         if not self._mcp_servers:
             return []
@@ -1853,7 +1864,9 @@ class SkillUseRail(DeepAgentRail):
                 tools.append(found)
         return tools
 
-    def _revoke_disclosed_skill_tools(self, session: Any, skill_name: Optional[str] = None) -> None:
+    def _revoke_disclosed_skill_tools(
+        self, session: Any, skill_name: Optional[str] = None, context: Any = None
+    ) -> None:
         """Drop the completed skill's disclosed tools (skill_complete).
 
         Args:
@@ -1861,31 +1874,65 @@ class SkillUseRail(DeepAgentRail):
             skill_name: The completed skill, taken from the skill_complete
                 call's ``skill_name`` argument when available; falls back to
                 the current attribution (``current_skill_name``).
+            context: The invoke's ModelContext — keys the sessionless slot.
         """
         if not skill_name:
             skill_name = get_current_skill_name(session)
         if not skill_name:
             return
-        disclosed = self._load_disclosed_map(session)
+        disclosed = self._load_disclosed_map(session, context)
         if skill_name in disclosed:
             removed = disclosed.pop(skill_name)
-            self._save_disclosed_map(session, disclosed)
+            self._save_disclosed_map(session, disclosed, context)
             logger.info(
                 "[SkillUseRail] skill '%s' complete; revoked disclosed tools: %s",
                 skill_name,
                 removed,
             )
 
-    def _load_disclosed_map(self, session: Any) -> Dict[str, List[str]]:
+    def _sessionless_disclosed_slot(self, context: Any) -> Optional[Dict[str, List[str]]]:
+        """The sessionless disclosed-tools store for one invocation.
+
+        ``context`` is the callback context's ModelContext — the one object
+        shared by every model call and tool call of a single invoke. When it
+        is available the disclosure map is keyed by ``id(context)`` **with a
+        strong reference to the context kept alongside**, so a live entry
+        can never be hit by id reuse (the referenced object owns its id
+        while the entry exists). Slots whose invoke skipped both boundary
+        hooks (aborted invoke) linger until the rail is dropped — a bounded
+        leak. ``None`` (no context reachable) falls back to the legacy
+        instance-level table, which is serial-invokes-only.
+        """
+        if context is None:
+            return None
+        key = id(context)
+        entry = self._disclosed_by_context.get(key)
+        if entry is None or entry[0] is not context:
+            # No entry, or a stale one left behind after a (theoretical)
+            # id-reuse race: (re)bind to the live context.
+            slot: Dict[str, List[str]] = {}
+            self._disclosed_by_context[key] = (context, slot)
+            return slot
+        return entry[1]
+
+    def _drop_sessionless_disclosed_slot(self, context: Any) -> None:
+        """Drop this invocation's sessionless disclosure slot (boundary)."""
+        if context is not None:
+            self._disclosed_by_context.pop(id(context), None)
+
+    def _load_disclosed_map(self, session: Any, context: Any = None) -> Dict[str, List[str]]:
         """Read ``{skill_name: [model-facing tool names]}`` for this session.
 
         A session that provides ``get_state`` is authoritative: an absent or
         unparsable value means nothing has been disclosed *for that session*,
-        and the in-process fallback table is deliberately not consulted —
+        and the in-process fallback is deliberately not consulted —
         otherwise a fresh session on the same rail would inherit the tools an
         earlier session disclosed (a cross-session visibility leak). The
         fallback serves only sessionless runs (``session is None`` or no
-        ``get_state``), where there is no other place to keep the map.
+        ``get_state``): keyed by the invoke's ModelContext when available
+        (isolating concurrent invokes), else the legacy instance-level table
+        — and either way invoke-scoped, so one invoke's model calls share a
+        disclosure while the next sessionless invoke starts clean.
         """
         if session is not None and callable(getattr(session, "get_state", None)):
             try:
@@ -1905,9 +1952,12 @@ class SkillUseRail(DeepAgentRail):
                     if isinstance(value, list)
                 }
             return {}
-        return {k: list(v) for k, v in self._disclosed_without_session.items()}
+        slot = self._sessionless_disclosed_slot(context)
+        if slot is None:
+            return {k: list(v) for k, v in self._disclosed_without_session.items()}
+        return {k: list(v) for k, v in slot.items()}
 
-    def _save_disclosed_map(self, session: Any, disclosed: Dict[str, List[str]]) -> None:
+    def _save_disclosed_map(self, session: Any, disclosed: Dict[str, List[str]], context: Any = None) -> None:
         """Persist the disclosed-tools map for this session.
 
         Mirrors the authority rule of :meth:`_load_disclosed_map`: a session
@@ -1915,9 +1965,11 @@ class SkillUseRail(DeepAgentRail):
         persisted through ``update_state`` and is **never** mirrored into the
         in-process fallback — otherwise a later sessionless run on the same
         rail would read the session's disclosures back (a cross-run
-        visibility leak). The fallback table is written only for sessionless
-        runs (``session is None`` or no ``get_state``), where it is the only
-        store the matching load path consults.
+        visibility leak). The sessionless fallback is keyed by the invoke's
+        ModelContext when available — concurrent sessionless invokes each
+        get their own slot — and otherwise uses the instance-level table,
+        which ``before_invoke`` / ``after_invoke`` clear so the next
+        sessionless invoke starts clean.
         """
         if session is not None and callable(getattr(session, "get_state", None)):
             if callable(getattr(session, "update_state", None)):
@@ -1928,9 +1980,14 @@ class SkillUseRail(DeepAgentRail):
                 except Exception:
                     logger.debug("[SkillUseRail] persist disclosed tools failed", exc_info=True)
             return
-        self._disclosed_without_session = {k: list(v) for k, v in disclosed.items()}
+        slot = self._sessionless_disclosed_slot(context)
+        if slot is None:
+            self._disclosed_without_session = {k: list(v) for k, v in disclosed.items()}
+        else:
+            slot.clear()
+            slot.update({k: list(v) for k, v in disclosed.items()})
 
-    def _get_disclosed_tool_names(self, session: Any) -> Set[str]:
+    def _get_disclosed_tool_names(self, session: Any, context: Any = None) -> Set[str]:
         """Union of every skill's disclosed names, pruned to the current view.
 
         A disclosure records what an activation revealed *at that moment*.
@@ -1950,7 +2007,7 @@ class SkillUseRail(DeepAgentRail):
         is still capped by the allowlist.)
         """
         disclosed: Set[str] = set()
-        for names in self._load_disclosed_map(session).values():
+        for names in self._load_disclosed_map(session, context).values():
             disclosed.update(names)
         if not disclosed:
             return set()
@@ -2014,7 +2071,9 @@ class SkillUseRail(DeepAgentRail):
         tools = getattr(inputs, "tools", None)
         if not isinstance(tools, list) or not tools:
             return
-        disclosed = self._get_disclosed_tool_names(getattr(ctx, "session", None))
+        disclosed = self._get_disclosed_tool_names(
+            getattr(ctx, "session", None), getattr(ctx, "context", None)
+        )
         filtered = []
         for tool in tools:
             name = str(getattr(tool, "name", "") or "")
@@ -2034,8 +2093,19 @@ class SkillUseRail(DeepAgentRail):
         inputs.tools = filtered
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
-        """Drop skill activation at the end of an invoke to avoid cross-turn bleed."""
+        """Drop skill activation at the end of an invoke to avoid cross-turn bleed.
+
+        Also clears the sessionless disclosed-tools fallback: it exists only
+        so one invoke's model calls can share a disclosure (call 1 discloses,
+        call 2 reveals). Without the clear, the same rail reused for the next
+        sessionless invoke would treat the previous invoke's disclosures as
+        still live — a cross-invocation visibility leak. Only this invoke's
+        context-keyed slot and the legacy table drop; concurrent invokes'
+        slots are untouched.
+        """
         clear_current_skill_name(session=getattr(ctx, "session", None))
+        self._disclosed_without_session = {}
+        self._drop_sessionless_disclosed_slot(getattr(ctx, "context", None))
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         """Update system_prompt_builder with current skills before model call.
@@ -2250,20 +2320,11 @@ class SkillUseRail(DeepAgentRail):
         self._invalidate_if_language_changed()
         if self._skill_refresh_within_ttl():
             return True
-        token = (self._cache_generation, self._scan_seq)
-        language = self._current_description_language()
-        scope = self._skill_read_scope()
-        _, _, signature = await asyncio.to_thread(self._discover_with_signature)
-        if token != (self._cache_generation, self._scan_seq):
-            return False
-        if language != self._current_description_language() or scope != self._skill_read_scope():
-            return False
-        # Keep subclass visibility decisions on the loop, using only the off-loop disk snapshot.
-        self._override_discovery_signature = signature
-        try:
-            current_signature = self._build_skills_snapshot_signature()
-        finally:
-            self._override_discovery_signature = None
+        # Off-load the signature walk: with the default TTL of 0 this runs
+        # before every model call, and a slow or mounted skill library would
+        # otherwise block the event loop (and every concurrent session on
+        # it) for each call.
+        current_signature = await asyncio.to_thread(self._build_skills_snapshot_signature)
         if self._has_current_skill_view() and current_signature == self._skills_snapshot_signature:
             return True
 
@@ -2272,11 +2333,6 @@ class SkillUseRail(DeepAgentRail):
         if not self._visibility_conflict:
             self._last_full_refresh_ts = time.monotonic()
         return True
-
-    def _discover_with_signature(self):
-        roots = self._normalize_skill_dirs(self.skills_dir)
-        discovered = self._discover_skill_dirs(roots)
-        return roots, discovered, self._snapshot_signature(discovered)
 
     def _build_skills_snapshot_signature(self) -> Tuple[Tuple[str, float], ...]:
         """Build the same incremental-refresh signature used by _prepare_skills."""
@@ -3048,7 +3104,7 @@ class SkillUseRail(DeepAgentRail):
         skills_dir: Union[str, List[str]],
     ) -> List[Skill]:
         """Load skills from one or more skills directories."""
-        roots = await asyncio.to_thread(cls._normalize_skill_dirs, skills_dir)
+        roots = cls._normalize_skill_dirs(skills_dir)
         if not roots:
             raise ValueError("skills_dir is empty")
 

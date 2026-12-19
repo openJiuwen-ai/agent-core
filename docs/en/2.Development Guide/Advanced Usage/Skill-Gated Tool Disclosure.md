@@ -38,9 +38,7 @@ skill_rail = SkillUseRail(
 )
 ```
 
-Without `skill_tools` there is no additional candidate cap: after the skill is activated, every `metadata.include_tools` entry that matches an underlying tool name of the owned servers is disclosed (mapped to its `mcp_<server_name>_<tool>` model-facing name). In the example above, activating `weather-search` makes `get_weather` visible to the model.
-
-The ability layer (allowlist) is capped at: the union of all skills' `include_tools` ∩ the server's tool names.
+After the skill is activated, the tools in its `metadata.include_tools` list become visible (the skill's `metadata.include_tools` ∩ mcp_servers). In the example above, activating `weather-search` makes `get_weather` visible to the model.
 
 ### Form 1: Tool instances
 
