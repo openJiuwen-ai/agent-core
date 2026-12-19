@@ -339,29 +339,34 @@ def _render_identity_prompt(prompt_builder: SystemPromptBuilder, language: str) 
     return identity_section.render(language)
 
 
-def _expert_role_load_content(role_name: str, language: str = "cn") -> str:
+def _expert_role_load_content(
+    role_name: str,
+    language: str = "cn",
+    *,
+    replaces_previous: bool = False,
+) -> str:
     """Build the model-visible load notice for one expert role."""
     if language == "en":
-        return (
-            f"The user selected the {role_name} expert. You are {role_name}. "
-            "Previous expert roles are cancelled; do not use their persona or related capabilities."
-        )
-    return (
-        f"用户选择了{role_name}专家，你是{role_name}。"
-        "此前专家角色已取消，不再使用其角色设定和相关能力。"
-    )
+        notice = f"Your current expert role is {role_name}."
+        if replaces_previous:
+            notice += " Previous expert roles are cancelled. Stop using their persona and capabilities."
+        return notice
+    notice = f"你当前的专家角色是{role_name}。"
+    if replaces_previous:
+        notice += "此前专家角色已取消，不再使用其角色设定和相关能力。"
+    return notice
 
 
 def _expert_role_unload_content(role_name: str, language: str = "cn") -> str:
     """Build the model-visible unload notice for one expert role."""
     if language == "en":
         return (
-            f"The user cancelled the {role_name} expert selection. Immediately stop using that "
+            f"The {role_name} expert role was unloaded. Immediately stop using that "
             "expert's role, workflows, and exclusive capabilities, and fall back to your default "
             "role and capabilities."
         )
     return (
-        f"用户取消了{role_name}专家选择，立即停止使用之前该专家的角色、工作流和独有能力，"
+        f"{role_name}专家角色已卸载，立即停止使用该专家的角色、工作流和独有能力，"
         "回退到你的默认角色和能力。"
     )
 
@@ -395,6 +400,7 @@ class DeepAgent(BaseAgent):
         self._bound_session_id: Optional[str] = None
         self._load_records: dict[str, LoadRecord] = {}
         self._active_agent_template: tuple[str, str] | None = None
+        self._silent_template_load_id: str | None = None
         # Keep the actual template configs by load ID, even while a package
         # supplies the effective config with the same name.
         self._expert_subagents: dict[str, tuple[SubAgentConfig, ...]] = {}
@@ -3008,19 +3014,25 @@ class DeepAgent(BaseAgent):
         path: str,
         *,
         context: BuildContext | None = None,
+        announce_role: bool = True,
     ) -> LoadRecord:
         """Hot-load a file-backed AgentTemplate package (root ``manifest.json``).
 
         Keeps this agent's ``agent_card`` / model unchanged, overlays the root
         template's persona/capabilities, and materializes its direct
         ``subagents`` as runtime ``SubAgentConfig``.
+
+        Set ``announce_role=False`` to suppress role notices for this template
+        load. Each session updates its own notice on its next invocation.
         """
         try:
             manifest_path = find_agent_template_manifest(path)
             spec = load_agent_template_package(manifest_path)
             ctx = self._new_extension_context(context)
             ctx.extras["source_root"] = str(manifest_path.parent)
-            return await self._apply_agent_template(spec, ctx, source_uri=str(manifest_path))
+            return await self._apply_agent_template(
+                spec, ctx, source_uri=str(manifest_path), announce_role=announce_role,
+            )
         except Exception as exc:
             raise build_error(
                 StatusCode.DEEPAGENT_LOAD_AGENT_TEMPLATE_ERROR,
@@ -3033,6 +3045,7 @@ class DeepAgent(BaseAgent):
         spec: AgentTemplateSpec,
         *,
         context: BuildContext | None = None,
+        announce_role: bool = True,
     ) -> LoadRecord:
         """Hot-load an in-memory ``AgentTemplateSpec``.
 
@@ -3040,10 +3053,13 @@ class DeepAgent(BaseAgent):
         every path-bearing field on ``spec`` must already be absolute.  This is
         the in-memory counterpart to :meth:`load_plugin_spec` and is suitable
         for a serialized spec carried across a team-member build boundary.
+
+        Set ``announce_role=False`` to suppress role notices for this template
+        load. Each session updates its own notice on its next invocation.
         """
         try:
             ctx = self._new_extension_context(context)
-            return await self._apply_agent_template(spec, ctx, source_uri=None)
+            return await self._apply_agent_template(spec, ctx, source_uri=None, announce_role=announce_role)
         except Exception as exc:
             raise build_error(
                 StatusCode.DEEPAGENT_LOAD_AGENT_TEMPLATE_ERROR,
@@ -3052,7 +3068,7 @@ class DeepAgent(BaseAgent):
             ) from exc
 
     async def _apply_agent_template(
-        self, spec: AgentTemplateSpec, ctx: BuildContext, *, source_uri: str | None,
+        self, spec: AgentTemplateSpec, ctx: BuildContext, *, source_uri: str | None, announce_role: bool,
     ) -> LoadRecord:
         ctx.extras["_parent_model"] = self.deep_config.model
         parts = resolve_agent_template_parts(spec, ctx)
@@ -3060,6 +3076,7 @@ class DeepAgent(BaseAgent):
         if parts.subagents:
             self._expert_subagents[record.load_id] = tuple(parts.subagents)
         self._active_agent_template = (record.load_id, spec.agent_card.name)
+        self._silent_template_load_id = None if announce_role else record.load_id
         return record
 
     async def load_plugin_ability(
@@ -3134,6 +3151,7 @@ class DeepAgent(BaseAgent):
                 and self._active_agent_template[0] == record.load_id
             ):
                 self._active_agent_template = None
+                self._silent_template_load_id = None
             return labels
         except Exception as exc:
             raise build_error(
@@ -4212,38 +4230,41 @@ class DeepAgent(BaseAgent):
                 return
 
             manager = self.prompt_attachment_manager
+            attachments = await manager.list_by_filter(
+                session_id=session_id,
+                section=_EXPERT_ROLE_SECTION,
+                source=_EXPERT_ROLE_SOURCE,
+            )
+            previous = attachments[0].metadata if attachments else {}
+            previous_role_name = previous.get("role_name")
+            previous_role = previous_role_name if previous.get("active", True) else None
             language = resolve_language(
                 self._deep_config.language if self._deep_config is not None else None
             )
             if self._active_agent_template is not None:
-                role_name = self._active_agent_template[1]
-                await manager.add_section(
-                    session_id=session_id,
-                    section=_EXPERT_ROLE_SECTION,
-                    content=_expert_role_load_content(role_name, language),
-                    kind=PromptAttachmentKind.RUNTIME,
-                    source=_EXPERT_ROLE_SOURCE,
-                    metadata={"role_name": role_name},
+                load_id, role_name = self._active_agent_template
+                if load_id == self._silent_template_load_id:
+                    if attachments:
+                        await manager.clear_section(session_id=session_id, section=_EXPERT_ROLE_SECTION)
+                    return
+                # Repeat the same notice on later turns so its history hash is stable.
+                replaces_previous = previous_role is not None and (
+                    previous_role != role_name or previous.get("replaces_previous", False)
                 )
-                return
-
-            attachments = await manager.collect_for_session(session_id)
-            current = next(
-                (item for item in attachments if item.section == _EXPERT_ROLE_SECTION),
-                None,
-            )
-            if current is None:
-                return
-            role_name = current.metadata.get("role_name")
-            if not role_name:
+                content = _expert_role_load_content(role_name, language, replaces_previous=replaces_previous)
+                metadata = {"role_name": role_name, "active": True, "replaces_previous": replaces_previous}
+            elif previous_role_name:
+                content = _expert_role_unload_content(previous_role_name, language)
+                metadata = {"role_name": previous_role_name, "active": False}
+            else:
                 return
             await manager.add_section(
                 session_id=session_id,
                 section=_EXPERT_ROLE_SECTION,
-                content=_expert_role_unload_content(role_name, language),
+                content=content,
                 kind=PromptAttachmentKind.RUNTIME,
                 source=_EXPERT_ROLE_SOURCE,
-                metadata={"role_name": role_name},
+                metadata=metadata,
             )
         except Exception as exc:  # noqa: BLE001 - role notices must not block the model
             logger.warning(
