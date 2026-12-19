@@ -64,9 +64,9 @@ async def choose_delivery(state, *, group=False):
     if not any(os.environ.get(key) for key in ("JEV_BASE_URL", "JEV_MODEL", "JEV_API_KEY")):
         return fallback
     try:
-        client = JevClient(timeout=3)
+        client = JevClient(timeout=5)
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(10):
                 modes = ("steer", "follow_up") if group else ("steer", "follow_up", "drop")
                 instructions = load_template("broadcast_delivery", state.get("language", "en")).content
                 instructions = instructions.split("<!-- group-delivery -->")[int(group)].strip()
