@@ -62,5 +62,5 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 
 ## 11. 参考与交接
 
-- 实施记录 [Browser model usage at task completion](../../../features/harness/F_14_browser-model-usage-summary.md)。
+- 实施记录 [Browser model usage at task completion](../../../feature-impl/F_20260925_browser-model-usage-summary.md)。
 - 关联设计 [浏览器执行与恢复](../D_20261109_1247_browser-execution-and-recovery/design.md)。

@@ -39,8 +39,8 @@ the suggested missing-node-guard KeyError is not reachable for the reported inpu
 
 ## Contract and decisions
 
-This corrects the existing [F_26 fact-retention](../../features/harness/F_26_browser-fact-handoff-and-stream-diagnostics.md)
-and [F_29 explicit-output-budget](../../features/harness/F_29_browser-shared-state-and-source-delivery.md) decisions;
+This corrects the existing [F_26 fact-retention](../../feature-impl/F_20261014_browser-fact-handoff-and-stream-diagnostics.md)
+and [F_29 explicit-output-budget](../../feature-impl/F_20261021_browser-shared-state-and-source-delivery.md) decisions;
 it does not replace their deadline, resume or observation policies. Current contracts
 are maintained in [S_05_tools-contract](../../specs/harness/S_05_tools-contract.md) and
 [S_18_subagents-and-lifecycle](../../specs/harness/S_18_subagents-and-lifecycle.md).

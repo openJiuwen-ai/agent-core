@@ -8,7 +8,7 @@
 | 编号 / slug | S_05 / confirmation-and-continuation |
 | 关联模块 | [request.py](../../schema/request.py)、[entries.py](../../execution/entries.py)、[control.py](../../execution/control.py)、[确认接入协议](../../execution/seams.py) |
 | 最近一次修订日期 | 2026-10-28 |
-| 关联 feature | [F_05](../features/F_05_execution-entries.md)、[F_15](../features/F_15_tool-intent-before-side-effect.md)、[F_19](../features/F_19_execution-log-record.md)、[F_20](../features/F_20_continuation.md)、[F_24](../features/F_24_permission-confirmation.md)；接入与验证见[开发计划](../designs/persistent-agent-development-plan.md) PA-09、PA-17、PA-18 |
+| 关联 feature | [F_05](../../../../../.agents/agent-docs/feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md)、[F_15](../../../../../.agents/agent-docs/feature-impl/F_20261010_persistent-agent-workspace-and-tool-effects_tool-intent-before-side-effect.md)、[F_19](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_execution-log-record.md)、[F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md)、[F_24](../../../../../.agents/agent-docs/feature-impl/F_20261024_persistent-agent-execution-and-confirmation_permission-confirmation.md)；接入与验证见[开发计划](../designs/persistent-agent-development-plan.md) PA-09、PA-17、PA-18 |
 | 设计依据 | [架构设计：确认](../designs/persistent-agent-architecture.md#521-确认卡片等待与原生恢复)、[控制](../designs/persistent-agent-architecture.md#523-停止取消与补充消息)、[统一续做](../designs/persistent-agent-architecture.md#524-崩溃续做与非确认暂停后继续的统一流程)、[恢复边界](../designs/persistent-agent-architecture.md#83-根据什么恢复什么时候可以继续) |
 
 本规约维护 ConfirmReply、确认恢复、停止 / 取消、控制截止及原 Request 的继续方式。原 Checkpoint 文档改名后，状态保存转由 S_03 唯一负责。
@@ -55,7 +55,7 @@ answered 至少有一个回答；timed_out 不得携带回答。直接构造非�
 
 跨群分享使用稳定 owner `persistent_agent.group_share`、native kind `confirm` 与业务 metadata.kind
 `group_share`；批准只允许宿主重新鉴权读取，拒绝按调用跳过，不读取候选。普通工具批准不能充当
-分享批准，Session auto_confirm 不授予业务同意。多阶段答复按 S_03 保存，见 [F_25](../features/F_25_group-sharing-confirmation.md)。
+分享批准，Session auto_confirm 不授予业务同意。多阶段答复按 S_03 保存，见 [F_25](../../../../../.agents/agent-docs/feature-impl/F_20261028_persistent-agent-group-search-and-share_group-sharing-confirmation.md)。
 
 | 条件 | 对外结果 / 状态与副作用 |
 | --- | --- |
@@ -93,7 +93,7 @@ false；Agent/Session 身份或同 Request 的 Spec 不匹配、现场损坏抛�
 | 续做尚未开放：PA-12 按 execution_id 查询归档未接入 | DEEPAGENT_CONFIG_PARAM_ERROR，在任何事件之前，不按新任务重跑 |
 | 开放后宿主没有提供 commit.read_execution_link（S_02 第 4.3.1 节），或 Spec 未配置 continuation_chain_limit | DEEPAGENT_CONFIG_PARAM_ERROR，在任何事件之前 |
 
-续做的组装顺序、执行链追溯与登记范围见 [F_20](../features/F_20_continuation.md)；放行条件不替代 M2c 原有的确认恢复、生命周期、记账和宿主验收要求。
+续做的组装顺序、执行链追溯与登记范围见 [F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md)；放行条件不替代 M2c 原有的确认恢复、生命周期、记账和宿主验收要求。
 
 ### 4.5 NativeReplyAdapter.to_native(response, request) -> Any
 
@@ -130,7 +130,7 @@ false；Agent/Session 身份或同 Request 的 Spec 不匹配、现场损坏抛�
 
 补结果仅修复上下文，不能伪造 tool.completed 或表示副作用成功 / 失败。原生恢复可能在模型循环前执行被拦截工具，因此必须在续做进入原生调用前处理过期中断；正常确认恢复不能执行上述清理步骤。
 
-日志由 PA-17 读取（[F_19](../features/F_19_execution-log-record.md)）：每次执行只读一次、逐条校验后形成快照，不合格的项跳过并在记录说明中写明，其余事件原样保留，不合并意图与结果、不翻译、不加结论。续做自动注入各次执行的预览：记录说明后按 local_seq 逐行列出事件 JSON，model.completed 与 reply.delta 只计数，超过 2000 字的字段截断并列出 JSON 路径；完整记录由 read_execution_record 按事件分页读取同一快照，只限本次已核验的执行链；归档暂以日志中的 window.switched 为准，未按 execution_id 查询（待 PA-12）。快照不可用、有缺口或跳过项时如实说明，不能据此推断未执行。续做规则写明怎样按 operation_id 与 tool_call_id 核对写操作：没有对应结果、结果不明或失败、ID 复用或调用身份不一致的写操作先查证，不能直接重做；查不清时可复用 AskUserRail 询问发起人；是否询问由模型判断，不设记录缺失即必须先询问的门禁。已成功步骤不重做，不确定只读步骤可重读。
+日志由 PA-17 读取（[F_19](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_execution-log-record.md)）：每次执行只读一次、逐条校验后形成快照，不合格的项跳过并在记录说明中写明，其余事件原样保留，不合并意图与结果、不翻译、不加结论。续做自动注入各次执行的预览：记录说明后按 local_seq 逐行列出事件 JSON，model.completed 与 reply.delta 只计数，超过 2000 字的字段截断并列出 JSON 路径；完整记录由 read_execution_record 按事件分页读取同一快照，只限本次已核验的执行链；归档暂以日志中的 window.switched 为准，未按 execution_id 查询（待 PA-12）。快照不可用、有缺口或跳过项时如实说明，不能据此推断未执行。续做规则写明怎样按 operation_id 与 tool_call_id 核对写操作：没有对应结果、结果不明或失败、ID 复用或调用身份不一致的写操作先查证，不能直接重做；查不清时可复用 AskUserRail 询问发起人；是否询问由模型判断，不设记录缺失即必须先询问的门禁。已成功步骤不重做，不确定只读步骤可重读。
 
 ### 5.4 异常后的宿主核对
 

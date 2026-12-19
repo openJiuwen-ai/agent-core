@@ -127,5 +127,5 @@ HTTP 自动重定向可能先访问域外主机，随后因响应最终地址超
 
 ## 11. 参考与交接
 
-- 直接实施 [Harness F_01 任务级 Web 检索](../../../features/harness/F_01_task-scoped-web-research.md)。
-- 直接实施 [Harness F_02 付费搜索 provider 配置](../../../features/harness/F_02_configured-paid-search.md)。
+- 直接实施 [Harness F_01 任务级 Web 检索](../../../feature-impl/F_20260908_task-scoped-web-research.md)。
+- 直接实施 [Harness F_02 付费搜索 provider 配置](../../../feature-impl/F_20260909_configured-paid-search.md)。

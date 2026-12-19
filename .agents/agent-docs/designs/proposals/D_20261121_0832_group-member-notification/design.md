@@ -307,3 +307,7 @@ flowchart TD
 - 关联 spec：`.agents/agent-docs/specs/agent_teams/S_28_group-conversation-and-delegation.md`。
 - 开发交接：方案确认后交 `jw-dev`；前提 A-01 至 A-03 已读码核实，未运行验证。交付后需发布 core，宿主更新固定版本。
 - 关联实施归档：尚无。
+
+## 关联导航（文档迁移补充）
+
+- [F_20261121_0906_group-member-notification](../../../feature-impl/F_20261121_0906_group-member-notification.md)

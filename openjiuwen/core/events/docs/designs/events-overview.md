@@ -148,7 +148,7 @@ Build Handler 只组装能力定义；共享服务、连接池及其关闭顺序
 
 进入每个实际执行的 Handler 前，EventBus 使用已保存的 Builder 调用 `build(package_metadata, session_context)`，得到独立 Ops。被匹配但因短路或跳层未进入的 Handler 不构建 Ops。EventNext 可替换 `event_input`，但必须保持 `event_type` 不变；同一条链不会因输入变化重新匹配。
 
-EventBus 校验核心控制契约（事件存在、matcher 返回 bool、EventNext 任务与层级合法性）。EventType 还可通过 `register_event_type(..., input_validator=..., output_validator=...)` 声明可选业务输入/输出 Validator；顺序为初始输入 → matcher → Handler → EventNext 新输入 → 下游 → Handler/CORE 输出。未配置 Validator 时行为与现网一致。USER / BUILTIN 在自身故障时固定 skip 并写一条 error 日志；下游、CORE、Validator 自身故障及 `asyncio.CancelledError` 仍传播。详见 [S_01 规约](../specs/S_01_events-contract.md) 与 [F_05](../features/F_05_ev05-handler-fault-tolerance.md)。
+EventBus 校验核心控制契约（事件存在、matcher 返回 bool、EventNext 任务与层级合法性）。EventType 还可通过 `register_event_type(..., input_validator=..., output_validator=...)` 声明可选业务输入/输出 Validator；顺序为初始输入 → matcher → Handler → EventNext 新输入 → 下游 → Handler/CORE 输出。未配置 Validator 时行为与现网一致。USER / BUILTIN 在自身故障时固定 skip 并写一条 error 日志；下游、CORE、Validator 自身故障及 `asyncio.CancelledError` 仍传播。详见 [S_01 规约](../specs/S_01_events-contract.md) 与 [F_05](../../../../../.agents/agent-docs/feature-impl/F_events_ev05-handler-fault-tolerance.md)。
 
 ```mermaid
 sequenceDiagram
@@ -289,7 +289,7 @@ USER Handler 可以跳过 BUILTIN 或短路，因此 BUILTIN 层级本身不能�
 
 `builtins/event_types/`、`builtins/handler_ops/`、`builtins/event_handlers/` 已具备自动发现路径。
 预置能力包括 `ops.build`、`fs.*`、`mcp.*`、包管理事件、package 信息和
-[store 持久化事件与 Ops](../features/F_14_ops-store.md)。store 使用宿主提供的目录，不绑定应用配置；
+[store 持久化事件与 Ops](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ops-store.md)。store 使用宿主提供的目录，不绑定应用配置；
 定义和登记的验证不代表应用业务已接入。TEMPORARY 标记的 manual_probe_* 不构成公开产品能力。
 
 Core 已有[当前单智能体 Session](../../../session/agent.py)，EventBus 会投影其 session ID；宿主也可以直接提供 SessionContext。已有 [Tool 抽象](../../../foundation/tool/base.py)提供 `invoke()` 和 `stream()`，但尚未通过 Events 接入真实 `tool.call`，已有流式接口也不代表 Events 已有流式协议。
@@ -316,11 +316,11 @@ Core 已有[当前单智能体 Session](../../../session/agent.py)，EventBus �
 | [Core 公共规范](../../../AGENTS.md) | 查看公共接口、模块边界和开发文档维护要求 |
 | [公共契约 S-01](../specs/S_01_events-contract.md) | 事件、Handler、Build、Ops、SessionContext、错误和生命周期的精确公共契约 |
 | [详细架构](events-architecture.md) | 机制细节、跨模块关系和历史方案；当前仍需同步一次性 Build 与共享 Builder 生命周期 |
-| [EV-01 公共契约](../features/F_01_ev01-public-contract.md) | 公共模型、Protocol、错误码和导出的实现取舍与证据 |
+| [EV-01 公共契约](../../../../../.agents/agent-docs/feature-impl/F_20261019_events_ev01-public-contract.md) | 公共模型、Protocol、错误码和导出的实现取舍与证据 |
 | [EV-06 AgentRuntime 与业务事件](../features/F_06_ev06-agent-runtime-business-events.md) | CORE 通过 `AgentRuntime` 执行真实 Agent 业务、Ops 嵌套触发及业务 EventType 示例 |
-| [EV-02 EventBus 引擎](../features/F_02_ev02-event-bus-engine.md) | 注册、匹配、三层链、EventNext 和快照语义 |
-| [EV-03 Builder/Ops](../features/F_03_ev03-builder-ops.md) | Builder、独立 Ops、动态能力和上下文隔离 |
-| [EV-04 Build 与业务调用集成](../features/F_04_ev04-event-bus-integration.md) | builtin 自动注册、显式 Build、逐 Handler Ops 和集成验证 |
-| [EV-12 FS 事件与 `ops.fs`](../features/F_12_fs-ops-events.md) | 会话文件能力事件、后端解析与路径边界 |
-| [EV-13 MCP 事件与 `ops.mcp`](../features/F_13_mcp-ops-events.md) | 动态登记、包内 MCP 声明、连接发布与工具调用 |
+| [EV-02 EventBus 引擎](../../../../../.agents/agent-docs/feature-impl/F_events_ev02-event-bus-engine.md) | 注册、匹配、三层链、EventNext 和快照语义 |
+| [EV-03 Builder/Ops](../../../../../.agents/agent-docs/feature-impl/F_20261020_events_ev03-builder-ops.md) | Builder、独立 Ops、动态能力和上下文隔离 |
+| [EV-04 Build 与业务调用集成](../../../../../.agents/agent-docs/feature-impl/F_events_ev04-event-bus-integration.md) | builtin 自动注册、显式 Build、逐 Handler Ops 和集成验证 |
+| [EV-12 FS 事件与 `ops.fs`](../../../../../.agents/agent-docs/feature-impl/F_events_fs-ops-events.md) | 会话文件能力事件、后端解析与路径边界 |
+| [EV-13 MCP 事件与 `ops.mcp`](../../../../../.agents/agent-docs/feature-impl/F_events_mcp-ops-events.md) | 动态登记、包内 MCP 声明、连接发布与工具调用 |
 | [Events 特性开发计划](events-development-plan.md) | EV-01～EV-04、M-01、M-02 的状态、依赖、负责人和验证记录 |

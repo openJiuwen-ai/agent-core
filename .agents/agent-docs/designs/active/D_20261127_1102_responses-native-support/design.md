@@ -956,3 +956,9 @@ The issue asks for a DeepSeek, GLM and Kimi matrix, proof that Chat is unchanged
   - Acceptance checks: V-01 to V-15 (section 8.4).
   - Starting order: PRs 1, 2, 3, 5 and 10 first, then PR 4 (section 6.1).
 - **Implementation records:** none yet.
+
+## 关联导航（文档迁移补充）
+
+- [F_20261215_1306_responses-separate-connector](../../../feature-impl/F_20261215_1306_responses-native-support_responses-separate-connector.md)
+
+- [F_20261217_0952_responses-shared-building-blocks](../../../feature-impl/F_20261217_0952_responses-native-support_responses-shared-building-blocks.md)
