@@ -3,9 +3,11 @@
 
 from openjiuwen.core.foundation.llm.output_parsers.json_output_parser import JsonOutputParser
 from openjiuwen.core.foundation.llm.output_parsers.markdown_output_parser import MarkdownOutputParser
+from openjiuwen.core.foundation.llm.output_parsers.pydantic_output_parser import PydanticOutputParser
 
 __all__ = [
     "JsonOutputParser",
     "MarkdownOutputParser",
+    "PydanticOutputParser",
 ]
 
