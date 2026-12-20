@@ -569,3 +569,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1133_pregel-node-cancellation](workflow/B_20261218_1133_pregel-node-cancellation.md) | B | Pregel节点取消后并行任务继续运行且无法恢复 | yangchunwanwusheng | 无独立 D：沿用图执行器的失败收尾与检查点恢复机制，区分节点取消和调用方取消整张图。 |
+| [B_20261220_1053_pregel-node-exit](workflow/B_20261220_1053_pregel-node-exit.md) | B | Pregel节点异常退出后同批任务未完成清理 | yangchunwanwusheng | 无独立 D：补齐任务池已有的失败收尾路径，沿用当前引擎的检查点策略。 |
