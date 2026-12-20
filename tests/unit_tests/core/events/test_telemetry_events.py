@@ -501,3 +501,25 @@ async def test_failing_sink_is_isolated_from_the_business_call() -> None:
     bus, _sink = await _bus_with_sink(_RaisingSink())
     result = await emit_telemetry_log(bus, "isolated_failure")
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_gate_exceptions_are_isolated_from_the_business_call() -> None:
+    """A host gate that raises is treated as closed, never surfaced."""
+    bus, sink = await _bus_with_sink()
+    bind_telemetry_backend(
+        bus,
+        sink,
+        gate=_raising_gate,
+    )
+
+    async def invoke(ops: EventHandlerOps) -> None:
+        result = await ops.telemetry.log("isolated_gate_failure")
+        assert result is None
+
+    await _invoke_via_ops(bus, invoke)
+    assert sink.records == []
+
+
+def _raising_gate() -> bool:
+    raise RuntimeError("gate backend is not ready")
