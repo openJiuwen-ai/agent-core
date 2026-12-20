@@ -52,6 +52,7 @@ from openjiuwen.extensions.observability.span_context import (
     get_active_span_tracker,
     set_active_span_tracker,
 )
+from openjiuwen.extensions.observability.telemetry_logs import TelemetryLogsBackend
 
 
 class SafeSpanProcessor(SpanProcessor):
@@ -149,13 +150,19 @@ class _ExportGate(SpanProcessor):
 
 
 class ObservabilityRuntime:
-    """Own one configured ``TracerProvider`` and its processor lifecycle."""
+    """Own one configured ``TracerProvider`` and its processor lifecycle.
+
+    Also owns the telemetry Logs backend (an independent OTel
+    ``LoggerProvider``) when the config enables the logs signal; see
+    :mod:`openjiuwen.extensions.observability.telemetry_logs`.
+    """
 
     def __init__(self) -> None:
         self._provider: TracerProvider | None = None
         self._config: ObservabilityConfig | None = None
         self._additional_processors: list[SpanProcessor] = []
         self._tracker: ActiveSpanTracker | None = None
+        self._telemetry_logs: TelemetryLogsBackend | None = None
         self._callback_handler: OtelCallbackHandler | None = None
         self._context_compression_handler: ContextCompressionObservabilityBridge | None = None
         self._registered_callbacks: list[tuple[str, Any]] = []
@@ -192,6 +199,14 @@ class ObservabilityRuntime:
                         )
                     )
                 self.add_span_processors(additional_span_processors)
+                if config.telemetry_logs.enabled and self._telemetry_logs is None:
+                    # The logs backend owns its own LoggerProvider, so a later
+                    # tier can still open the logs signal even though the trace
+                    # provider keeps the first initializer's exporter.
+                    self._telemetry_logs = TelemetryLogsBackend(
+                        config.telemetry_logs,
+                        service_name=config.service_name,
+                    )
                 return
             if self._initializing:
                 raise RuntimeError("observability initialization is already in progress")
@@ -199,6 +214,7 @@ class ObservabilityRuntime:
             self._initializing = True
             provider: TracerProvider | None = None
             additional_processors: list[SpanProcessor] = []
+            telemetry_logs: TelemetryLogsBackend | None = None
             try:
                 tracker = ActiveSpanTracker()
                 provider = TracerProvider(
@@ -243,6 +259,11 @@ class ObservabilityRuntime:
                 self._tracker = tracker
                 set_active_span_tracker(tracker)
                 self._additional_processors.extend(additional_processors)
+                if config.telemetry_logs.enabled:
+                    telemetry_logs = TelemetryLogsBackend(
+                        config.telemetry_logs,
+                        service_name=config.service_name,
+                    )
 
                 callback_handler = OtelCallbackHandler(
                     config,
@@ -266,8 +287,12 @@ class ObservabilityRuntime:
                 # tracer to the process-global provider at instrument() time.
                 if resolve_global_instrument_flag(config.global_instrument_enable):
                     ensure_global_http_instrumentation()
+                self._telemetry_logs = telemetry_logs
             except Exception:
                 self._unregister_callbacks()
+                if telemetry_logs is not None:
+                    with suppress(Exception):
+                        telemetry_logs.shutdown()
                 if provider is not None:
                     try:
                         provider.shutdown()
@@ -276,6 +301,7 @@ class ObservabilityRuntime:
                 self._provider = None
                 self._config = None
                 self._tracker = None
+                self._telemetry_logs = None
                 self._callback_handler = None
                 self._context_compression_handler = None
                 set_active_span_tracker(None)
@@ -303,6 +329,11 @@ class ObservabilityRuntime:
         with self._lock:
             return self._config
 
+    def get_telemetry_logs_backend(self) -> TelemetryLogsBackend | None:
+        """Return the telemetry logs backend, if the logs signal is enabled."""
+        with self._lock:
+            return self._telemetry_logs
+
     def is_initialized(self) -> bool:
         """Return whether this runtime owns an active provider."""
         with self._lock:
@@ -317,12 +348,15 @@ class ObservabilityRuntime:
                 self._provider.force_flush(timeout_millis=timeout_millis)
             except Exception as exc:
                 logger.warning("otel: force_flush failed - {}", exc)
+            if self._telemetry_logs is not None:
+                self._telemetry_logs.force_flush(timeout_millis)
 
     def shutdown(self, timeout_millis: int = 5000) -> None:
         """Flush and shut down the provider, then clear runtime state."""
         with self._lock:
             provider = self._provider
             tracker = self._tracker
+            telemetry_logs = self._telemetry_logs
             try:
                 self._unregister_callbacks()
                 if tracker is not None:
@@ -339,10 +373,13 @@ class ObservabilityRuntime:
                         provider.shutdown()
                     except Exception as exc:
                         logger.warning("otel: provider shutdown failed - {}", exc)
+                if telemetry_logs is not None:
+                    telemetry_logs.shutdown()
             finally:
                 self._provider = None
                 self._config = None
                 self._tracker = None
+                self._telemetry_logs = None
                 self._callback_handler = None
                 self._context_compression_handler = None
                 if get_active_span_tracker() is tracker:
