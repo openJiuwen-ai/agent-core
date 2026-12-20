@@ -990,7 +990,9 @@ class SkillUseRail(DeepAgentRail):
         self, ctx: AgentCallbackContext, *, wait_for_view: bool = False
     ) -> None:
         """Refresh the stable skill section and the change-only attachment."""
-        if not await self._refresh_skill_prompt_if_changed(ctx):
+        # before_invoke already attempted a refresh. Only a model boundary should
+        # retry an unchanged but unreadable entry during this sync.
+        if not await self._refresh_skill_prompt_if_changed(ctx, retry_failed_reads=wait_for_view):
             await self._clear_stale_runtime_skill_attachment(ctx)
             if not wait_for_view:
                 return
@@ -1109,7 +1111,9 @@ class SkillUseRail(DeepAgentRail):
             return False
         return (time.monotonic() - self._last_full_refresh_ts) < ttl
 
-    async def _refresh_skill_prompt_if_changed(self, ctx: AgentCallbackContext) -> bool:
+    async def _refresh_skill_prompt_if_changed(
+        self, ctx: AgentCallbackContext, *, retry_failed_reads: bool = True
+    ) -> bool:
         """Refresh skills when visible skill directories or SKILL.md mtimes changed.
 
         Inside an opted-in TTL window the signature walk is the same directory
@@ -1136,7 +1140,10 @@ class SkillUseRail(DeepAgentRail):
             current_signature = self._build_skills_snapshot_signature()
         finally:
             self._override_discovery_signature = None
-        if self._has_current_skill_view() and current_signature == self._skills_snapshot_signature:
+        # Timestamps are a subset of cache keys: a failed read has a fallback
+        # skill but no timestamp, even when the discovery signature is unchanged.
+        pending_read = retry_failed_reads and len(self._skill_update_at) < len(self._skill_cache)
+        if not pending_read and self._has_current_skill_view() and current_signature == self._skills_snapshot_signature:
             return True
 
         if not await self._run_refresh_prompt(ctx):

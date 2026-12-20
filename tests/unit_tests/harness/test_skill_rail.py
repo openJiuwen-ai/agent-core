@@ -1745,6 +1745,48 @@ async def test_retry_skill_read_respects_refresh_ttl(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("ttl", "start_at_invoke"), [(0, False), (30, False), (0, True)])
+async def test_model_call_retries_unreadable_skill_with_unchanged_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ttl: int, start_at_invoke: bool
+):
+    """Task loops can reach the model boundary without another before_invoke."""
+    monkeypatch.setenv("SKILL_REFRESH_TTL_SECONDS", str(ttl))
+    invoice = _write_skill(tmp_path, "invoice", "Parse invoices")
+    rail = SkillUseRail(skills_dir=str(tmp_path), skill_mode="all", include_tools=False)
+    rail.system_prompt_builder = SystemPromptBuilder(language="en")
+    ctx = AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None)
+
+    attempts = 0
+
+    async def unavailable(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError("temporarily unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rail, "_read_local_skill_text", unavailable)
+        if start_at_invoke:
+            await rail.before_invoke(ctx)
+        else:
+            await rail.before_model_call(ctx)
+    assert attempts == 1
+    assert rail.skills[0].description == f"Skill located in {invoice}"
+    if ttl:
+        await rail.before_model_call(ctx)
+        assert rail.skills[0].description == f"Skill located in {invoice}"
+        rail._last_full_refresh_ts = time.monotonic() - ttl - 1
+
+    await rail.before_model_call(ctx)
+    assert rail.skills[0].description == "Parse invoices"
+    assert "Parse invoices" in rail.system_prompt_builder.build()
+    # The successful read restores the unchanged-signature fast path.
+    revision = rail._scan_seq
+    rail._last_full_refresh_ts = None
+    await rail.before_model_call(ctx)
+    assert rail._scan_seq == revision
+
+
+@pytest.mark.asyncio
 async def test_unmounted_reload_skills_reads_description_and_set_sys_operation_invalidates_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
