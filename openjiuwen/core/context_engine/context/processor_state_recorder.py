@@ -3,7 +3,7 @@
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from openjiuwen.core.common.logging import logger
@@ -394,7 +394,7 @@ class ContextProcessorStateRecorder:
     def _format_time(timestamp: Optional[float]) -> Optional[str]:
         if timestamp is None:
             return None
-        return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="milliseconds")
+        return datetime.fromtimestamp(timestamp, timezone.utc).astimezone().isoformat(timespec="milliseconds")
 
     def _build_summary(
             self,

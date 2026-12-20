@@ -3,6 +3,8 @@
 """Compression states name the messages a processor rewrote and where their originals went."""
 
 import json
+from dataclasses import replace
+from datetime import datetime
 
 import pytest
 
@@ -47,6 +49,19 @@ def _recorder() -> ContextProcessorStateRecorder:
         context_id="context-a",
         get_session_ref=lambda: None,
     )
+
+
+@pytest.mark.parametrize("started_at", [0.0, 1.125])
+def test_state_preserves_timestamps_near_the_unix_epoch(started_at):
+    state_input = replace(_state_input([], []), started_at=started_at)
+
+    state = _recorder().build_state(state_input)
+
+    assert state.before.time is not None
+    before = datetime.fromisoformat(state.before.time)
+    assert before.utcoffset() is not None
+    assert before.timestamp() == started_at
+    assert state.before.time == before.isoformat(timespec="milliseconds")
 
 
 def test_offloaded_message_reports_its_id_and_offload_handle():
