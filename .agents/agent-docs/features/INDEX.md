@@ -49,7 +49,6 @@ generated: true
 | [harness/subagents](#module-harness-subagents) |
 | [harness/tools/browser_move](#module-harness-tools-browser_move) |
 | [harness/tools/browser_move/playwright_runtime](#module-harness-tools-browser_move-playwright_runtime) |
-| [harness/tools/shell/bash](#module-harness-tools-shell-bash) |
 | [harness_providers](#module-harness_providers) |
 | [jiuwenswarm/agents/harness](#module-jiuwenswarm-agents-harness) |
 | [jiuwenswarm/extensions_v2/management](#module-jiuwenswarm-extensions_v2-management) |
@@ -149,6 +148,10 @@ generated: true
 | [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D_20261125_1725_team-prompt-event-identity/design.md) |
 | [F_20261125_1927_team-create-harness-event](F_20261125_1927_team-create-harness-event.md) | F | Team 成员 Harness 创建事件 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) |
 | [F_20261203_2023_external-leader-native-fork](F_20261203_2023_external-leader-native-fork.md) | F | 外部 Leader 下从原生队友 fork | alan_cheng | [D-20261110-1839-leader-external-harness](../designs/active/D_20261110_1839_leader-external-harness/design.md) |
+| [F_20261125_1727_team-build-reliability-event](F_20261125_1727_team-build-reliability-event.md) | F | Team 可靠性检测器构建事件 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) |
+| [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
+| [F_20261125_1927_team-create-harness-event](F_20261125_1927_team-create-harness-event.md) | F | Team 成员 Harness 创建事件 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) |
+| [F_20261203_2023_external-leader-native-fork](F_20261203_2023_external-leader-native-fork.md) | F | 外部 Leader 下从原生队友 fork | alan_cheng | [D-20261110-1839-leader-external-harness](../designs/active/D-20261110-1839-leader-external-harness/design.md) |
 | [F_20261205_1806_spawn-cli-agent-enum](F_20261205_1806_spawn-cli-agent-enum.md) | F | spawn_teammate 与内联成员的 cli_agent 枚举 | zhanglongmin | 无独立 D：设计在本特性对话内定稿（enum vs 动态描述行 vs STRINGS 插值的取舍见拒绝方案），动机源于 F_20261125_1927 的插件供给场景，无独立设计文档。 |
 | [F_20_human-agent-mailbox-unread-flip](agent_teams/F_20_human-agent-mailbox-unread-flip.md) | F | Human-Agent Mailbox: Flip Auto-Read Off | alan_cheng | 待核实 |
 | [F_21_external-agent-access](agent_teams/F_21_external-agent-access.md) | F | External Agent Access: skill+cli / mcp Wrappers | alan_cheng | 待核实 |
@@ -317,6 +320,8 @@ generated: true
 |---|---|---|---|---|
 | [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D_20261125_1725_team-prompt-event-identity/design.md) |
 | [F_20261209_1010_subagent-compose-extension](F_20261209_1010_subagent-compose-extension.md) | F | 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 | 聪 | [D-20261204-1106-subagent-catalog-extension](../designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
+| [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
+| [F_20261212_1818_telemetry-extension-events](F_20261212_1818_telemetry-extension-events.md) | F | 遥测 Event 与 Ops 扩展实施 | zhanglongmin | [D-20261210-1020-telemetry-extension-events](../designs/active/D-20261210-1020-telemetry-extension-events/design.md) |
 
 <a id="module-core-foundation-llm"></a>
 
@@ -370,6 +375,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D_20261125_1725_team-prompt-event-identity/design.md) |
+| [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
 | [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
 | [F_20261215_1306_responses-separate-connector](F_20261215_1306_responses-separate-connector.md) | F | Responses phase 1: a separate ResponsesModelClient | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
 | [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
@@ -418,6 +424,7 @@ generated: true
 | [F_20261123_1139_trajectory-sequence-store](F_20261123_1139_trajectory-sequence-store.md) | F | 演进轨迹消息序列共享 | zhangzhongteng | 无独立 D：依据用户在本次任务中提供并要求执行的方案，无独立 D 文件。 |
 | [F_20261123_1804_observability-export-gate](F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
 | [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+| [F_20261212_1818_telemetry-extension-events](F_20261212_1818_telemetry-extension-events.md) | F | 遥测 Event 与 Ops 扩展实施 | zhanglongmin | [D-20261210-1020-telemetry-extension-events](../designs/active/D-20261210-1020-telemetry-extension-events/design.md) |
 
 <a id="module-extensions-tracer_otel"></a>
 
@@ -476,6 +483,11 @@ generated: true
 | [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
 | [F_20261209_1010_subagent-compose-extension](F_20261209_1010_subagent-compose-extension.md) | F | 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 | 聪 | [D-20261204-1106-subagent-catalog-extension](../designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
 | [F_20261209_1900_browser-query-deadlines](F_20261209_1900_browser-query-deadlines.md) | F | 浏览器 Query 的分档与共享截止时间 | ShowHsiang | 无独立 D：两仓按已确认方案直接实施，无独立设计文档。 |
+| [F_20261110_1922_team-goal-mode](F_20261110_1922_team-goal-mode.md) | F | Team Leader 与成员 Goal 模式实施与决策归档 | alan_cheng | [D-20261110-1903-team-goal-mode](../designs/active/D-20261110-1903-team-goal-mode/design.md) |
+| [F_20261112_1120_goal-assessment-isolation](F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](../designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+| [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
+| [F_20261126_1111_minimal-read-file](F_20261126_1111_minimal-read-file.md) | F | Minimal 复用 read_file 的分页与图片修复 | MengHan18 | 无独立 D：依据跨仓 docs_design/F-极简模式开发/02_方案/01_JiuwenSwarm极简模式方案.md v2，未另分配仓内 D 编号。 |
+| [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
 | [F_20_react-iteration-limit](harness/F_20_react-iteration-limit.md) | F | F_20 ReAct 迭代耗尽后的结构化结果 | openJiuwen-bot | 待核实 |
 | [F_21_browser-decision-observation-handoff](harness/F_21_browser-decision-observation-handoff.md) | F | Browser decision observation and local handoff | 待确认 | 待核实 |
 | [F_21_cua-desktop-subagent](harness/F_21_cua-desktop-subagent.md) | F | cua_agent desktop subagent | kwangyyinc | 待核实 |
@@ -583,14 +595,6 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261208_1357_browser-tool-ownership](F_20261208_1357_browser-tool-ownership.md) | F | 并发浏览器子代理工具所有权隔离 | ShowHsiang | 无独立 D：按用户确认的 jiuwenswarm issue 14233 现场分析修复现有所有权与任务清理契约，无独立设计。 |
-
-<a id="module-harness-tools-shell-bash"></a>
-
-## harness/tools/shell/bash
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261204_0218_permission-rail-shield-cutover](F_20261204_0218_permission-rail-shield-cutover.md) | F | core 权限判定面切换 agent_shield manager（P2 第二批） | GYHHelloworld | 无独立 D：无独立 D：方案与裁决以外部文档《shield整合-任务规划.md》第 6/8 章硬约束与《P1-shield整合设计.md》§0/§4.2（P1-4 小设计，2026-12-03 评审通过）为依据，属 P2 阶段既定方案实施。 |
 
 <a id="module-harness_providers"></a>
 

@@ -65,7 +65,15 @@ The relationship between the two packages is fixed:
   `is_export_enabled()` before forwarding ended spans to the config-built
   exporter. Capture consumers (trajectory processor, record processor) and
   `span_exporter_override` are never gated.
-- `config.py`: `ObservabilityConfig` (exporter, endpoint, sampling, redaction).
+- `config.py`: `ObservabilityConfig` (exporter, endpoint, sampling, redaction,
+  telemetry logs sub-config).
+- `telemetry_logs.py`: telemetry record backend for the `telemetry.log` /
+  `telemetry.mark` extension events — one OTel Logs pipeline
+  (`LoggerProvider` + `BatchLogRecordProcessor`) behind the bus CORE sink,
+  bound per extension bus via `setup.attach_telemetry_to_bus` before
+  `ops.build`; the `file` exporter appends per-day JSONL lines whose keys are
+  the OTel attribute names (`event_name` / `feature` / `props.*` /
+  `source.*` / `session.id`).
 - `semconv.py`: the project's attribute facade — standard GenAI keys
   re-exported from `gen_ai_semconv.py`, plus `openjiuwen.*` / `agentteam.*` /
   `deepagent.*` extensions. A project key exists only where the standard
