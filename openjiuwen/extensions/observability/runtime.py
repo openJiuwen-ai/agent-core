@@ -199,6 +199,12 @@ class ObservabilityRuntime:
                         )
                     )
                 self.add_span_processors(additional_span_processors)
+                # The trace provider keeps the first initializer's exporter, but
+                # the stored config must reflect the latest caller's switches:
+                # the telemetry logs gate reads it on every submission, so a
+                # first-init without logs must not pin ``telemetry_logs`` off
+                # when a later tier opens the signal.
+                self._config = config
                 if config.telemetry_logs.enabled and self._telemetry_logs is None:
                     # The logs backend owns its own LoggerProvider, so a later
                     # tier can still open the logs signal even though the trace

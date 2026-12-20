@@ -327,8 +327,58 @@ async def test_second_tier_can_open_logs_after_first_init_without_logs(tmp_path:
         )
         init_observability(second)
         assert get_observability_runtime().get_telemetry_logs_backend() is not None
+
+        # The stored config must follow the latest caller, otherwise the
+        # telemetry logs gate keeps reading the first initializer's
+        # ``telemetry_logs.enabled=False`` and never lets a record through.
+        assert get_observability_runtime().get_config() is second
+        bus = ExtensionEventBus()
+        attach_telemetry_to_bus(bus)
+        await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+        await emit_telemetry_mark(bus, "report_check", kind="ok")
+        get_observability_runtime().get_telemetry_logs_backend().force_flush()
+        lines = _read_lines(tmp_path / "logs")
+        assert [line.get("feature") for line in lines] == ["report_check"]
     finally:
         shutdown_observability()
+
+
+def test_file_exporter_prunes_expired_log_files(tmp_path: Path) -> None:
+    """Retention cleanup: only files older than the cutoff are pruned."""
+    import os
+
+    from openjiuwen.extensions.observability.telemetry_logs import TelemetryLogFileExporter
+
+    exporter = TelemetryLogFileExporter(root_dir=str(tmp_path), retention_days=7)
+    stale = tmp_path / "telemetry-2026-01-01.jsonl"
+    fresh = tmp_path / "telemetry-2026-12-20.jsonl"
+    stale.write_text("{}\n", encoding="utf-8")
+    fresh.write_text("{}\n", encoding="utf-8")
+    day_old = 8 * 86400
+    os.utime(stale, (time.time() - day_old, time.time() - day_old))
+    os.utime(fresh, (time.time(), time.time()))
+
+    exporter._cleanup_old_files()
+
+    assert not stale.exists()
+    assert fresh.exists()
+
+
+def test_file_exporter_keeps_all_files_when_retention_disabled(tmp_path: Path) -> None:
+    """``retention_days <= 0`` disables pruning entirely."""
+    import os
+
+    from openjiuwen.extensions.observability.telemetry_logs import TelemetryLogFileExporter
+
+    exporter = TelemetryLogFileExporter(root_dir=str(tmp_path), retention_days=0)
+    stale = tmp_path / "telemetry-2026-01-01.jsonl"
+    stale.write_text("{}\n", encoding="utf-8")
+    day_old = 8 * 86400
+    os.utime(stale, (time.time() - day_old, time.time() - day_old))
+
+    exporter._cleanup_old_files()
+
+    assert stale.exists()
 
 
 @pytest.mark.asyncio

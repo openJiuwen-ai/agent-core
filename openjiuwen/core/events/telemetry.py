@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import raise_error
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.events.types import Event, PackageMetadata, SessionContext
 
 if TYPE_CHECKING:
@@ -268,7 +269,16 @@ def _telemetry_gate_open(bus: object) -> bool:
     binding = resolve_telemetry_binding(bus)
     if binding is None:
         return False
-    return binding.gate is None or binding.gate()
+    if binding.gate is None:
+        return True
+    try:
+        return bool(binding.gate())
+    except Exception as error:
+        # A host gate that raises must not fail the business call through
+        # ops.telemetry.log / mark: treat a failing gate as closed, the same
+        # failure-isolation contract the CORE applies to sink errors.
+        logger.warning("telemetry: gate evaluation failed - {}", error)
+        return False
 
 
 async def emit_telemetry_log(
