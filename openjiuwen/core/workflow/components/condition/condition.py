@@ -41,7 +41,7 @@ class FuncCondition(Condition):
         return self._func()
 
     def trace_info(self, session: BaseSession = None):
-        return self._func.__name__
+        return getattr(self._func, "__name__", type(self._func).__name__)
 
 
 class AlwaysTrue(Condition):
