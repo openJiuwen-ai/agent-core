@@ -366,6 +366,32 @@ def record_pending_candidates(
     return updated
 
 
+def forget_candidate_resources(
+    cursor: dict[str, object], resource_lane: str, stable_ids: set[str],
+) -> dict[str, object]:
+    """Let absent resources be collected again even if restored with the same revision."""
+    updated = deepcopy(cursor)
+    selection = _selection_copy(updated)
+    keys = {(resource_lane, stable_id) for stable_id in stable_ids}
+    prefixes = {
+        _failure_resource_prefix({"resource_lane": resource_lane, "stable_id": stable_id})
+        for stable_id in stable_ids
+    }
+    selection["completed"] = [
+        receipt for receipt in cast(list[dict[str, str]], selection["completed"])
+        if _resource_key(receipt) not in keys
+    ]
+    failed = cast(dict[str, object], selection["failed"])
+    failed["tokens"] = [token for token in cast(list[str], failed["tokens"]) if token[:16] not in prefixes]
+    failed["examples"] = [
+        example for example in cast(list[dict[str, object]], failed["examples"])
+        if str(example["token"])[:16] not in prefixes
+    ]
+    selection["pending"] = sorted(set(selection.get("pending", [])) | prefixes)
+    updated[_SELECTION_KEY] = selection
+    return updated
+
+
 def record_failed_candidates(
     cursor: dict[str, object] | None,
     failures: tuple[dict[str, object], ...],

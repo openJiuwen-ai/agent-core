@@ -128,6 +128,8 @@ def _load_usage(home: Path) -> dict:
                 raise ValueError("invalid Context usage record")
             if not isinstance(record.get("fingerprint"), str) or not isinstance(record.get("present"), bool):
                 raise ValueError("invalid Context usage record")
+            if "published_fingerprint" in record and not isinstance(record["published_fingerprint"], str):
+                raise ValueError("invalid Context publication fingerprint")
             for key in ("created_at", "updated_at", "last_read_at"):
                 stamp = record.get(key)
                 if stamp is None and key == "last_read_at":
@@ -225,10 +227,20 @@ def _pages(root: Path, relocations: Mapping[str, str] | None = None) -> dict[str
 
 
 def _new_record(fingerprint: str, stamp: float, *, approximate: bool) -> dict:
-    return {
+    record = {
         "fingerprint": fingerprint, "created_at": stamp, "updated_at": stamp,
         "last_read_at": None, "mtime_baseline": approximate, "present": True,
     }
+    if not approximate:
+        record["published_fingerprint"] = fingerprint
+    return record
+
+
+def _observe_record(record: dict, fingerprint: str, mtime: float) -> None:
+    if not record["mtime_baseline"]:
+        record.setdefault("published_fingerprint", record["fingerprint"])
+    if record["fingerprint"] != fingerprint:
+        record.update(fingerprint=fingerprint, updated_at=mtime)
 
 
 def _reconcile(value: dict, pages: Mapping[str, tuple[str, float]]) -> None:
@@ -238,8 +250,8 @@ def _reconcile(value: dict, pages: Mapping[str, tuple[str, float]]) -> None:
         record = records.get(relative)
         if record is None or not record["present"]:
             records[relative] = _new_record(fingerprint, mtime, approximate=True)
-        elif record["fingerprint"] != fingerprint:
-            record.update(fingerprint=fingerprint, updated_at=mtime)
+        else:
+            _observe_record(record, fingerprint, mtime)
     for relative, record in records.items():
         if relative not in pages:
             record["present"] = False
@@ -248,8 +260,9 @@ def _reconcile(value: dict, pages: Mapping[str, tuple[str, float]]) -> None:
 def publish_with_usage(
     home: Path, candidate: Path, relocations: Mapping[str, str], *,
     snapshots: tuple[dict, dict] | None = None,
+    usage_lock_held: bool = False,
 ) -> None:
-    """Publish independently of best-effort accounting; caller fences writers."""
+    """Publish with best-effort accounting, or require it under a caller-owned lock."""
     from openjiuwen.harness.personal_context.context_pipeline import _commit_context_tree
 
     root = home / "workspace" / "context"
@@ -267,18 +280,20 @@ def publish_with_usage(
             after = {path: (item[0], item[2]) for path, item in current.items()}
         prepared = before, mapped_before, after
     except Exception as exc:
+        if usage_lock_held:
+            raise
         logger.warning("PersonalContext publication usage scan failed (%s)", type(exc).__name__)
 
     # Failure to acquire the optional ledger lock never vetoes publication.
     lock = None
-    if prepared is not None:
+    if prepared is not None and not usage_lock_held:
         try:
             lock = usage_lock(home)
             lock.acquire(timeout=0)
         except Exception as exc:
             lock = None
             logger.warning("PersonalContext publication usage lock unavailable (%s)", type(exc).__name__)
-    if lock is None:
+    if lock is None and not usage_lock_held:
         _commit_context_tree(candidate, root)
         return
     try:
@@ -301,6 +316,8 @@ def publish_with_usage(
                 record = dict(old_records[old])
                 if mapped_before[old][0] != after[target][0]:
                     record["updated_at"] = stamp
+                    if record.get("published_fingerprint") == before[old][0]:
+                        record["published_fingerprint"] = after[target][0]
                 record.update(fingerprint=after[target][0], present=True)
                 value["pages"][target] = record
                 pending.remove(target)
@@ -314,6 +331,8 @@ def publish_with_usage(
                     record = {**old_records[matched], "fingerprint": after[target][0], "present": True}
                 value["pages"][target] = record
         except Exception as exc:
+            if usage_lock_held:
+                raise
             value = None
             logger.warning("PersonalContext publication usage accounting failed (%s)", type(exc).__name__)
         # Readers never wait for this lock. While paths change they can still
@@ -323,12 +342,15 @@ def publish_with_usage(
             try:
                 _save_usage(home, value)
             except Exception as exc:
+                if usage_lock_held:
+                    raise
                 logger.warning("PersonalContext publication usage save failed (%s)", type(exc).__name__)
     finally:
-        try:
-            lock.release()
-        except Exception as exc:
-            logger.warning("PersonalContext publication usage release failed (%s)", type(exc).__name__)
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception as exc:
+                logger.warning("PersonalContext publication usage release failed (%s)", type(exc).__name__)
 
 
 def read_with_usage(home: Path, path: str, *, allowed: Callable[[], bool]) -> dict[str, object]:
@@ -360,8 +382,8 @@ def read_with_usage(home: Path, path: str, *, allowed: Callable[[], bool]) -> di
                 record = value["pages"].get(path)
                 if record is None or not record["present"]:
                     record = _new_record(fingerprint, mtime, approximate=True)
-                elif record["fingerprint"] != fingerprint:
-                    record.update(fingerprint=fingerprint, updated_at=mtime)
+                else:
+                    _observe_record(record, fingerprint, mtime)
                 record["last_read_at"] = time.time()
                 value["pages"][path] = record
                 _save_usage(home, value)
