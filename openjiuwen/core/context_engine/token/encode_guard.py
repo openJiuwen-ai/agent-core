@@ -111,7 +111,8 @@ def longest_piece_length(text: str) -> int:
 
 def is_pathological(text: str) -> bool:
     """Return whether encoding ``text`` is refused for cost reasons."""
-    return longest_piece_length(text) >= MAX_PIECE_CHARS
+    # A piece cannot be longer than its enclosing message or serialized tool.
+    return bool(text) and len(text) >= MAX_PIECE_CHARS and longest_piece_length(text) >= MAX_PIECE_CHARS
 
 
 def estimate_tokens(text: str) -> int:

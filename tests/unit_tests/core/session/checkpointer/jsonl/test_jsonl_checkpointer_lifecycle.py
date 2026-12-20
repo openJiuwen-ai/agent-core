@@ -4,6 +4,7 @@
 """Lifecycle, registration, rotation/snapshot equivalence, LRU pool, locking and E2E tests for JsonlCheckpointer."""
 
 import asyncio
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -82,6 +83,96 @@ async def restore_default_checkpointer():
     original = CheckpointerFactory._default_checkpointer
     yield
     CheckpointerFactory.set_default_checkpointer(original)
+
+
+async def test_preload_joins_normal_restore_and_preserves_history(make_cp, kit, monkeypatch):
+    writer = make_cp()
+    original = kit.agent_session()
+    kit.set_msgs(original, ["prior"])
+    await writer.post_agent_execute(original)
+    await writer.close()
+    cp = make_cp()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    read = SingleSessionJsonlEngine.read_and_recover
+    reads = []
+
+    async def slow_read(engine):
+        reads.append(engine)
+        started.set()
+        await release.wait()
+        return await read(engine)
+
+    monkeypatch.setattr(SingleSessionJsonlEngine, "read_and_recover", slow_read)
+    warm = asyncio.create_task(cp.preload_session("s1"))
+    await asyncio.wait_for(started.wait(), 5)
+    restored = kit.agent_session()
+    foreground = asyncio.create_task(cp.pre_agent_execute(restored, None))
+    await asyncio.sleep(0)
+    assert not foreground.done()
+    release.set()
+    await asyncio.gather(warm, foreground)
+    assert len(reads) == 1
+    assert kit.contents(restored) == ["prior"]
+    with pytest.raises(ValueError):
+        await cp.preload_session("../escape")
+
+
+async def test_preload_shares_path_resolution_with_concurrent_readers(make_cp, monkeypatch):
+    cp = make_cp()
+    create = cp._new_engine
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    created = []
+
+    def slow_create(sid):
+        created.append(sid)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return create(sid)
+
+    monkeypatch.setattr(cp, "_new_engine", slow_create)
+    tasks = [asyncio.create_task(cp.preload_session("s1")) for _ in range(8)]
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert cp._pool["s1"].users == len(tasks)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert created == ["s1"]
+
+
+async def test_preload_retries_after_construction_failure(make_cp, monkeypatch):
+    cp = make_cp()
+    with monkeypatch.context() as patcher:
+        def fail(sid):
+            raise PermissionError(sid)
+
+        patcher.setattr(cp, "_new_engine", fail)
+        with pytest.raises(PermissionError):
+            await cp.preload_session("s1")
+    assert "s1" not in cp._pool
+    await cp.preload_session("s1")
+    assert cp._pool["s1"].loaded
+
+
+async def test_cancel_preload_releases_writer_lock(make_cp, monkeypatch):
+    cp = make_cp()
+    started = asyncio.Event()
+
+    async def block(_engine):
+        started.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(SingleSessionJsonlEngine, "read_and_recover", block)
+        task = asyncio.create_task(cp.preload_session("s1"))
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await make_cp().preload_session("s1")
 
 
 class TestOptionsAndRegistration:

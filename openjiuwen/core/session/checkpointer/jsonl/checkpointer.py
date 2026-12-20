@@ -26,6 +26,7 @@ implies is the state that comes back.
 """
 
 import asyncio
+import stat
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -132,7 +133,11 @@ class JsonlCheckpointerOptions:
         if not isinstance(root, (str, Path)) and not hasattr(root, "__fspath__"):
             raise ValueError(f"jsonl checkpointer conf['root'] must be a path, got {type(root).__name__}")
         root_path = Path(root)
-        if root_path.exists() and not root_path.is_dir():
+        try:
+            root_mode = root_path.stat().st_mode
+        except FileNotFoundError:
+            root_mode = None
+        if root_mode is not None and not stat.S_ISDIR(root_mode):
             raise ValueError(f"jsonl checkpointer root {root_path} exists and is not a directory")
         fsync = conf.get("fsync", DEFAULT_FSYNC)
         if not isinstance(fsync, bool):
@@ -180,15 +185,25 @@ class _Entity:
 class _SessionHandle:
     """Per-session engine + replayed entity table, guarded by one ``asyncio.Lock``."""
 
-    def __init__(self, session_id: str, engine: SingleSessionJsonlEngine, now: float) -> None:
+    def __init__(self, session_id: str, now: float) -> None:
         self.session_id = session_id
-        self.engine = engine
+        self._engine: SingleSessionJsonlEngine | None = None
         self.lock = asyncio.Lock()
         self.entities: dict[tuple[str, str], _Entity] = {}
         self.loaded = False
         self.retired = False
         self.users = 0
         self.last_used = now
+
+    @property
+    def engine(self) -> SingleSessionJsonlEngine:
+        if self._engine is None:
+            raise RuntimeError("session engine not initialized")
+        return self._engine
+
+    async def close(self) -> None:
+        if self._engine is not None:
+            await self._engine.close()
 
     def has_live_entity(self) -> bool:
         return any(entity.snapshot is not None for entity in self.entities.values())
@@ -467,14 +482,12 @@ class JsonlCheckpointer(Checkpointer):
 
     async def _get_handle(self, session_id: str) -> _SessionHandle:
         """Fetch/create the pool handle and count one user. No await after the counter is bumped."""
-        while True:
-            pending = self._closing.get(session_id)
-            if pending is None:
-                break
-            await asyncio.shield(pending)  # an evicted engine of this session is still releasing its lock
+        while (pending := self._closing.get(session_id)) is not None:
+            await asyncio.shield(pending)
         handle = self._pool.get(session_id)
         if handle is None:
-            handle = _SessionHandle(session_id, self._new_engine(session_id), self._monotonic())
+            # Publish the lock before yielding so preload and pre_run share path validation too.
+            handle = _SessionHandle(session_id, self._monotonic())
             self._pool[session_id] = handle
         self._pool.move_to_end(session_id)
         handle.users += 1
@@ -501,7 +514,7 @@ class JsonlCheckpointer(Checkpointer):
         handle.entities.clear()
         handle.loaded = False
         try:
-            await handle.engine.close()
+            await handle.close()
         except Exception:  # noqa: BLE001 - closing must not mask the original error
             session_logger.exception("[jsonl-checkpointer] failed to close engine: session=%s", handle.session_id)
 
@@ -509,6 +522,7 @@ class JsonlCheckpointer(Checkpointer):
         if handle.loaded:
             return
         try:
+            handle._engine = await asyncio.to_thread(self._new_engine, handle.session_id)
             await handle.engine.open()
             result = await handle.engine.read_and_recover()
             handle.entities = _replay(result.records)
@@ -554,6 +568,11 @@ class JsonlCheckpointer(Checkpointer):
         finally:
             await self._evict()
 
+    async def preload_session(self, session_id: str) -> None:
+        """Warm the normal handle without changing session state or committing a turn."""
+        async with self._session(session_id):
+            pass
+
     async def _evict(self) -> None:
         """Close the least recently used idle handles beyond capacity or idle timeout. Files are kept."""
         try:
@@ -580,7 +599,7 @@ class JsonlCheckpointer(Checkpointer):
 
     async def _close_evicted(self, handle: _SessionHandle) -> None:
         try:
-            await handle.engine.close()
+            await handle.close()
         except Exception:  # noqa: BLE001
             session_logger.exception(
                 "[jsonl-checkpointer] failed to close evicted engine: session=%s", handle.session_id
@@ -1211,4 +1230,4 @@ class JsonlCheckpointerProvider(CheckpointerProvider):
     """
 
     async def create(self, conf: dict) -> Checkpointer:
-        return JsonlCheckpointer(JsonlCheckpointerOptions.from_conf(conf))
+        return JsonlCheckpointer(await asyncio.to_thread(JsonlCheckpointerOptions.from_conf, conf))

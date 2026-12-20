@@ -35,6 +35,17 @@ def _pathological_blob() -> str:
     return "[{'url': 'https://example.test/vue.js', 'content': '" + inner + "'}]"
 
 
+def test_short_tool_schema_does_not_require_piece_scan(monkeypatch):
+    from openjiuwen.core.context_engine.token import encode_guard
+
+    def unexpected_scan(_):
+        raise AssertionError("short strings cannot exceed the piece limit")
+
+    monkeypatch.setattr(encode_guard, "longest_piece_length", unexpected_scan)
+    assert not is_pathological('{"parameters":{"type":"object"}}')
+    assert not is_pathological("字" * (MAX_PIECE_CHARS - 1))
+
+
 def test_long_separator_free_run_is_pathological():
     assert is_pathological("x" * MAX_PIECE_CHARS)
     assert not is_pathological("x" * (MAX_PIECE_CHARS - 1))

@@ -18,6 +18,7 @@ Because the whitelist forbids ``.`` inside ``session_id`` the suffix after the
 first ``.`` is unambiguous, so archives can be matched with an exact regex.
 """
 
+import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -71,18 +72,21 @@ class SessionFilePaths:
         """Return existing archive segments sorted oldest -> newest by ``(timestamp, suffix_index)``."""
         pattern = re.compile(rf"^{re.escape(self.session_id)}\.(\d{{8}}_\d{{6}})(?:_(\d+))?\.jsonl$")
         found: list[tuple[str, int, Path]] = []
-        if not self.root.is_dir():
+        try:
+            entries = os.scandir(self.root)
+        except (FileNotFoundError, NotADirectoryError):
             return []
-        for entry in self.root.iterdir():
-            match = pattern.match(entry.name)
-            if match is None or not entry.is_file():
-                continue
-            try:
-                _checked(self.root, entry)
-            except ValueError:
-                # Symlinked archive pointing outside root: never read or trust it.
-                continue
-            found.append((match.group(1), int(match.group(2) or 0), entry))
+        with entries:
+            for entry in entries:
+                match = pattern.match(entry.name)
+                if match is None or not entry.is_file():
+                    continue
+                try:
+                    path = _checked(self.root, Path(entry.path))
+                except ValueError:
+                    # Symlinked archive pointing outside root: never read or trust it.
+                    continue
+                found.append((match.group(1), int(match.group(2) or 0), path))
         found.sort(key=lambda item: (item[0], item[1]))
         return [item[2] for item in found]
 

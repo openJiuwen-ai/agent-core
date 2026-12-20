@@ -286,8 +286,11 @@ class SingleSessionJsonlEngine:
         await self._run_blocking(self._open_sync)
 
     def _open_sync(self) -> None:
-        self._paths.root.mkdir(parents=True, exist_ok=True)
-        self._file_lock.acquire()
+        try:
+            self._file_lock.acquire()
+        except FileNotFoundError:
+            self._paths.root.mkdir(parents=True, exist_ok=True)
+            self._file_lock.acquire()
 
     def _drop_fd_sync(self) -> None:
         fd, self._fd = self._fd, None
@@ -369,11 +372,9 @@ class SingleSessionJsonlEngine:
                 session_logger.exception("[jsonl-engine] cannot remove leftover snapshot tmp: %s", paths.snapshot_tmp)
                 raise
 
-        active_scan: _ScanResult | None = None
-        if paths.active.exists():
-            active_scan = self._scan(paths.active, truncate=True)
+        active_scan = self._scan(paths.active, truncate=True)
 
-        if active_scan is not None and active_scan.records:
+        if active_scan.records:
             result = RecoverResult(
                 records=active_scan.records,
                 truncated=active_scan.truncated,
@@ -385,7 +386,7 @@ class SingleSessionJsonlEngine:
             self._adopt(active_scan, needs_snapshot=False)
             return result
 
-        truncated = bool(active_scan and active_scan.truncated)
+        truncated = active_scan.truncated
         # Active missing / empty after truncation: fall back to the newest valid archive.
         for archive in reversed(paths.list_archives()):
             scan = self._scan(archive, truncate=False)
@@ -433,8 +434,14 @@ class SingleSessionJsonlEngine:
         events_since_snapshot = 0
         last_seq = -1
         corrupt = False
-        file_size = path.stat().st_size
-        with open(path, "rb") as handle:
+        try:
+            handle = open(path, "rb")
+        except FileNotFoundError:
+            if not truncate:
+                raise
+            return _ScanResult([], 0, 0, False, 0, 0, -1)
+        with handle:
+            file_size = os.fstat(handle.fileno()).st_size
             while True:
                 raw = handle.readline()
                 if not raw:

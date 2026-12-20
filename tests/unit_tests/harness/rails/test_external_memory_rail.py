@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
@@ -557,6 +559,77 @@ def _wired_rail(provider):
     rail.system_prompt_builder = MockPromptBuilder()
     rail.attachment_manager = agent.prompt_attachment_manager
     return rail, agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rid,raw", [("r1", "hello"), ("r1", "changed"), ("r2", "hello")])
+async def test_cold_recall_matches_request_and_query(rid, raw):
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    rail._initialized = False
+    rail.prepare_recall("r1", "hello")
+    _, prepared, init = rail._prepared
+    await init
+    await prepared.task
+    assert provider.prefetch_calls[0]["query"] == "hello"
+    ctx = _invoke_ctx(agent, "wrapped", raw)
+    ctx.inputs.run_context.extra["request_id"] = rid
+    await rail.before_invoke(ctx)
+    for _ in range(2):
+        assert await rail._get_prefetched_context(_model_ctx(agent, "wrapped", raw)) == f"Memory context for: {raw}"
+    assert len(provider.prefetch_calls) == (1 if (rid, raw) == ("r1", "hello") else 2)
+    assert rail._prepared is None
+    rail._finish_prefetch(ctx)
+    assert not rail._active_recalls
+
+
+@pytest.mark.asyncio
+async def test_separate_model_task_shares_only_the_matching_recall():
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    ready = asyncio.Event()
+
+    async def model(rid):
+        await ready.wait()
+        ctx = _model_ctx(agent, "wrapped", "same")
+        ctx.extra["run_context"].extra["request_id"] = rid
+        result = await rail._get_prefetched_context(ctx)
+        assert await rail._get_prefetched_context(ctx) == result
+        return result
+
+    tasks = [asyncio.create_task(model(rid)) for rid in ("current", "other")]
+    ctx = _invoke_ctx(agent, "wrapped", "same")
+    ctx.inputs.run_context.extra["request_id"] = "current"
+    await rail.before_invoke(ctx)
+    ready.set()
+    assert await asyncio.gather(*tasks) == ["Memory context for: same"] * 2
+    assert len(provider.prefetch_calls) == 2
+    rail._finish_prefetch(ctx)
+    assert not rail._active_recalls
+
+
+@pytest.mark.asyncio
+async def test_cancel_unused_cold_recall_and_skip_approval():
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    started = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    provider.prefetch = block
+    rail.prepare_recall("r1", "hello")
+    await asyncio.wait_for(started.wait(), 5)
+    await rail.discard_prepared_recall("r1")
+    assert rail._prepared is None and not rail._pending_prefetch_tasks
+    ctx = _invoke_ctx(agent, InteractiveInput(), "approval")
+    await rail.before_invoke(ctx)
+    assert rail._prefetch_state.get().task is None
+    rail._finish_prefetch(ctx)
 
 
 _WRAPPED = '你收到一条消息：\n{"timestamp": "2026-12-02 15:57:07", "content": "what did we decide?"}'
