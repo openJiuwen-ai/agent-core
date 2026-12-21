@@ -60,7 +60,7 @@ author_email: chengshuo5@huawei.com
     handler（verify 闸三事件与 `TASK_REVIEW_VOTE` 一律路由到 resume_polls-only 的
     `on_task_board_event`——交接是调度器的 leader 身份邮箱消息，事件自反应会双投递；poll tick
     只扫自己的 stale 活跃任务作漏投递兜底，无 leader stale-pending 自催——排队
-    `PENDING(assignee)` 是常态）；自主模式类保持原实现。装配规则：`EventDispatcher` 构造期
+    `PENDING(assignee)` 是常态）。首启邮箱巡视之后，两个模式都检查成员自己名下的 `IN_PROGRESS` 和 `PLANNING`。仅唤醒仍空闲且无待确认中断的成员，待审批的计划继续等待。计划调度的待开工任务继续走邮箱。装配规则：`EventDispatcher` 构造期
     按静态 spec 模式查字面量类表装配（未知值 KeyError），每个角色相同、运行期不变。
     **handler 方法内禁止出现 dispatch_mode 分支。**
 15. **调度模式的 stale 计时仍读 `task.updated_at`**（F_65 范围外）：自主模式已改用运行时
@@ -92,10 +92,9 @@ author_email: chengshuo5@huawei.com
     三条件即再次休眠，没有"醒了就常驻"的特例。
 
 18. **交接补发扫描：活跃任务的当前 owner 必须持有开工交接**（B_06）。开工扫描（不变量 7）只在
-    任务离开 `PENDING` 的那一刻发交接；leader `update_task(assignee=...)` 改派一个 `PLANNING` /
-    `IN_PROGRESS` 任务时状态原地保留（`TASK_REASSIGNABLE_STATUSES`），不再经过那一刻——新 owner
-    只收到瞬时 `TASK_CLAIMED`，runtime 未起（`UNSTARTED` / `DORMANT`）则无人接收，且不变量 14 的
-    调度类 handler 没有首启板巡视可以补课。`_reconcile_handoffs` 与开工并列：对每个
+    任务离开 `PENDING` 的那一刻发交接。改派执行中的任务会原子转成归新 owner 所有的 `PENDING`，
+    由开工扫描交接。旧数据或已开工但尚未投递的任务可能直接处于活跃态，仍由调度器核对补发开工交接。
+    成员首启按不变量 14 恢复自己可继续处理的在手任务。`_reconcile_handoffs` 与开工并列：对每个
     `PLANNING` / `IN_PROGRESS` 且有 assignee 的任务，查 owner 邮箱里是否已有 leader 身份、
     `meta.template ∈ {scheduler_task_start, scheduler_task_start_plan, scheduler_task_resume}` 且 `refs.task == task_id` 的行
     （`render.is_task_start_meta`；已读未读皆算——读过即已投递，未读则下次 sweep 必投），没有就
@@ -214,7 +213,7 @@ kernel 侧：
 
 | 场景 | 收件人 | template key |
 |---|---|---|
-| 开工（build / plan 闸）；改派活跃任务后给新 owner 的补发交接是同一条（不变量 18） | assignee | `scheduler_task_start` / `scheduler_task_start_plan` |
+| 开工（build / plan 闸）；活跃任务补发使用同一条开工交接（不变量 18） | assignee | `scheduler_task_start` / `scheduler_task_start_plan` |
 | 恢复（父任务的子任务全部终态后再次开工，F_128；开工扫描按候选行开工前的 `resume_pending` 选择，交接补发扫描一律用开工模板，上游简述即子任务结果） | 挂起它的那个 assignee | `scheduler_task_resume` |
 | 修改推送（执行中任务被修改、执行者没看到，F_129；修改说明 + 最新完整内容 + 长内容的差异） | 当前 assignee | `scheduler_task_revised` |
 | 子任务复核（挂起中的父任务被修改，F_129；修改说明 + 最新内容 + 子任务列表，过期标出） | 父任务当前 assignee | `scheduler_subtask_review` |

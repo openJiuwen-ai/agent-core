@@ -17,6 +17,7 @@ Scheduled dispatch is excluded from the widening: the scheduled handler keeps
 announcing ``pending`` assignments only.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -32,7 +33,7 @@ from openjiuwen.agent_teams.agent.infra import TeamInfra
 from openjiuwen.agent_teams.context import reset_session_id, set_session_id
 from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.schema.events import EventMessage, TaskClaimedEvent
-from openjiuwen.agent_teams.schema.status import MemberMode
+from openjiuwen.agent_teams.schema.status import MemberMode, TaskStatus
 from openjiuwen.agent_teams.schema.task import TaskGraphSpec
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.agent_teams.tools.database import DatabaseConfig, DatabaseType, TeamDatabase
@@ -56,6 +57,7 @@ async def db():
             (LEADER, MemberMode.BUILD_MODE),
             ("dev-1", MemberMode.BUILD_MODE),
             ("dev-2", MemberMode.BUILD_MODE),
+            ("planner", MemberMode.PLAN_MODE),
         ):
             await database.member.create_member(
                 member_name=name,
@@ -219,6 +221,130 @@ async def test_reassigned_task_is_discovered_by_replacement_startup(db, bus):
     assert len(host.delivered) == 1
     assert "t1" in host.delivered[0]
     assert host.steers == [False]
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+@pytest.mark.parametrize("handler_type", [TaskBoardHandler, ScheduledTaskBoardHandler])
+async def test_member_startup_continues_owned_in_progress_task(db, bus, handler_type):
+    """The startup survey restores work without interrupting a running round."""
+    leader_infra = _infra(db, bus, LEADER)
+    assert (
+        await leader_infra.task_manager.add_graph(
+            [
+                TaskGraphSpec(title="resume detail", content="c", task_id="t1", assignee="dev-1"),
+                TaskGraphSpec(title="dependent", content="c", task_id="t2", assignee="dev-1", depends_on=("t1",)),
+            ]
+        )
+    ).ok
+    assert (await leader_infra.task_manager.start_task("t1")).ok
+    host, handler = _handler(handler_type, db, bus, "dev-1")
+    event = InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK)
+    await handler.on_initial_task_poll(event)
+
+    assert len(host.delivered) == 1
+    assert "t1" in host.delivered[0]
+    assert "t2" not in host.delivered[0]
+    assert host.steers == [False]
+
+    host.has_in_flight_round = lambda: True
+    await handler.on_initial_task_poll(event)
+    assert len(host.delivered) == 1
+
+    host.has_in_flight_round = lambda: False
+    host.has_pending_interrupt = lambda: True
+    await handler.on_initial_task_poll(event)
+    assert len(host.delivered) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+@pytest.mark.parametrize(
+    ("handler_type", "dispatch_mode"),
+    [(TaskBoardHandler, "autonomous"), (ScheduledTaskBoardHandler, "scheduled")],
+)
+@pytest.mark.parametrize("plan_state", ["draft", "pending", "rejected"])
+async def test_member_startup_only_resumes_actionable_planning(
+    db: TeamDatabase,
+    bus: AsyncMock,
+    tmp_path: Path,
+    handler_type: type[TaskBoardHandler],
+    dispatch_mode: str,
+    plan_state: str,
+) -> None:
+    """Resume drafting or revision, and let submitted plans await approval."""
+    member_name = "planner"
+    plans_dir = tmp_path / "plans"
+    leader = TeamTaskManager(TEAM, LEADER, db, bus, plans_dir=plans_dir, dispatch_mode=dispatch_mode)
+    created = await leader.add_graph(
+        [TaskGraphSpec(task_id="plan-task", title="plan work", content="c", assignee=member_name)]
+    )
+    assert created.ok
+    assert (await leader.start_task("plan-task")).ok
+
+    if plan_state != "draft":
+        submitter = TeamTaskManager(TEAM, member_name, db, bus, plans_dir=plans_dir, dispatch_mode=dispatch_mode)
+        plans_dir.mkdir()
+        plan_path = plans_dir / "draft.md"
+        plan_path.write_text("1. Inspect the task.\n2. Implement the solution.\n", encoding="utf-8")
+        submission = await submitter.submit_plan("plan-task", plan_path=str(plan_path))
+        assert submission["success"], submission
+        if plan_state == "rejected":
+            assert (await leader.approve_plan(submission["plan_id"], approved=False, feedback="Add tests")).ok
+
+    host = FakeHost()
+    infra = _infra(db, bus, member_name)
+    infra.task_manager = TeamTaskManager(TEAM, member_name, db, bus, plans_dir=plans_dir, dispatch_mode=dispatch_mode)
+    handler = handler_type(host, _blueprint(member_name, dispatch_mode), infra, FakePoll())
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+
+    task = await leader.get("plan-task")
+    assert task.status == TaskStatus.PLANNING.value
+    assert task.assignee == member_name
+    if plan_state == "pending":
+        assert host.delivered == []
+    else:
+        assert len(host.delivered) == 1
+        assert 'kind="task-resume"' in host.delivered[0]
+        assert "plan-task" in host.delivered[0]
+        assert "submit_plan" in host.delivered[0]
+        assert host.steers == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+@pytest.mark.parametrize("in_flight", [False, True])
+async def test_autonomous_startup_keeps_pending_survey_alongside_owned_work(
+    db: TeamDatabase,
+    bus: AsyncMock,
+    in_flight: bool,
+) -> None:
+    """Resume owned work first and preserve the non-steering pending survey."""
+    leader_infra = _infra(db, bus, LEADER)
+    task_manager = leader_infra.task_manager
+    assert (
+        await task_manager.add_graph(
+            [
+                TaskGraphSpec(title="owned work", content="c", task_id="owned", assignee="dev-1"),
+                TaskGraphSpec(title="reserved work", content="c", task_id="assigned", assignee="dev-1"),
+                TaskGraphSpec(title="unassigned work", content="c", task_id="unassigned"),
+            ]
+        )
+    ).ok
+    assert (await task_manager.start_task("owned")).ok
+    host, handler = _handler(TaskBoardHandler, db, bus, "dev-1")
+    host.has_in_flight_round = lambda: in_flight
+
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+
+    expected = ['kind="task-board"'] if in_flight else ['kind="task-resume"', 'kind="task-board"']
+    assert len(host.delivered) == len(expected)
+    for delivery, kind in zip(host.delivered, expected, strict=True):
+        assert kind in delivery
+    assert "reserved work" in host.delivered[-1]
+    assert "unassigned work" in host.delivered[-1]
+    assert "owned work" not in host.delivered[-1]
+    assert not any(host.steers)
+
 
 @pytest.mark.asyncio
 @pytest.mark.level1

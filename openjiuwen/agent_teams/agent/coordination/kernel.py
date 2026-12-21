@@ -875,7 +875,8 @@ class CoordinationKernel:
 
         The counterpart of ``enqueue_initial_mailbox_poll``: the mailbox
         sweep picks up messages sent while the member was down, this one
-        picks up *work* assigned while it was down. A task assigned at
+        picks up work assigned while it was down and work left active by the
+        previous runtime. A task assigned at
         creation time is announced only by a transient ``TASK_CLAIMED``
         event, which a member that has not started yet — ``spawn_member``
         leaves it ``UNSTARTED`` — can never receive.
