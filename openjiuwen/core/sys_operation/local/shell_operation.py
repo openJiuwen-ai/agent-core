@@ -31,6 +31,7 @@ from openjiuwen.core.sys_operation.result import (
 )
 from openjiuwen.core.sys_operation.shell_process_registry import (
     SHELL_PROCESS_REGISTRY,
+    ProcessHandle,
     adopt_shell_process,
     finish_shell_spawn,
     register_shell_process,
@@ -445,8 +446,19 @@ class ShellOperation(BaseShellOperation):
         try:
             from openjiuwen.core.sys_operation.local.process_launcher import get_process_launcher
 
-            launcher = get_process_launcher()
-            if launcher is not None and os.name == "nt":
+            launcher = get_process_launcher() if os.name == "nt" else None
+            if launcher is None or managed is not None:
+                owner = create_process_owner()
+            if managed is not None and owner is None:
+                raise RuntimeError("Background execution requires local process-tree ownership")
+
+            def register_process(child: ProcessHandle) -> None:
+                if owner is not None:
+                    owner.attach(child.pid)
+                if ticket is not None:
+                    adopt_shell_process(ticket, child, owner)
+
+            if launcher is not None:
                 async def spawn_before_resume(*_argv, **options):
                     nonlocal creation, process
                     if use_shell:
@@ -455,18 +467,18 @@ class ShellOperation(BaseShellOperation):
                         spawn = asyncio.create_subprocess_exec(*args, **options)
                     creation = asyncio.create_task(spawn)
                     process = await asyncio.shield(creation)
-                    # The launcher owns the Job and resumes the suspended child.
-                    # Register it before returning control to the launcher.
-                    adopt_shell_process(ticket, process, None)
+                    # Attach while suspended. Only the host may resume the child after its checks.
+                    register_process(process)
                     return process
 
                 argv = ("cmd.exe", "/c", args) if use_shell else args
-                return await launcher(
+                launched = await launcher(
                     spawn_before_resume, *argv, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr,
                 )
-            owner = create_process_owner()
-            if managed is not None and owner is None:
-                raise RuntimeError("Background execution requires local process-tree ownership")
+                if managed is not None:
+                    managed.owner = owner
+                return launched
+
             subprocess_kw = owner.spawn_options() if owner is not None else {}
             if use_shell:
                 args = self._wrap_command_with_buffering(args) if (stream and not background) else args
@@ -500,11 +512,8 @@ class ShellOperation(BaseShellOperation):
                 # Close the uvloop-only race: do not treat the spawn as owned
                 # until group membership is established or confirmed.
                 await await_posix_process_group(process.pid, pending_process_group)
-            if owner is not None:
-                owner.attach(process.pid)
-            if ticket is not None:
-                adopt_shell_process(ticket, process, owner)
-            else:
+            register_process(process)
+            if managed is not None:
                 owner.start()
                 managed.owner = owner
             return process

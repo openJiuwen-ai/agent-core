@@ -233,12 +233,12 @@ POWERSHELL_PARAMS: Dict[str, Dict[str, str]] = {
     "run_in_background": {
         "cn": (
             "无需立即获取结果时设为 true。设为 false 或省略时先在前台运行。"
-            "启用自动转后台时，前台等待达到阈值（默认 120 秒）后，未结束的命令可转入后台。原超时仍然有效。"
+            "启用自动转后台时，前台等待达到阈值（默认 60 秒）后，未结束的命令可转入后台。原超时仍然有效。"
         ),
         "en": (
             "Set true if you do not need the result immediately. Set false or omit to start in the foreground. "
             "If enabled, automatic handoff can move a running command to the background after "
-            "the foreground wait (default 120 seconds). The original timeout still applies."
+            "the foreground wait (default 60 seconds). The original timeout still applies."
         ),
     },
     "max_output_chars": {
