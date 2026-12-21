@@ -211,6 +211,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261204-1106-subagent-catalog-extension](active/D-20261204-1106-subagent-catalog-extension/design.md) | 扩展包增删 SubAgent 的事件扩展方案 | in-development | 聪 | harness | 2026-12-15 |
+| [D-20261210-1020-telemetry-extension-events](active/D-20261210-1020-telemetry-extension-events/design.md) | 遥测 Event 与 Ops 扩展设计 | in-development | zhanglongmin | observability | 2026-12-21 |
 | [D-20261125-1725-team-prompt-event-identity](active/D_20261125_1725_team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
 
 <a id="module-core-extension"></a>
@@ -271,6 +272,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
+| [D-20261210-1020-telemetry-extension-events](active/D-20261210-1020-telemetry-extension-events/design.md) | 遥测 Event 与 Ops 扩展设计 | in-development | zhanglongmin | observability | 2026-12-21 |
 | [D-20261112-1120-goal-assessment-isolation](active/D_20261112_1120_goal-assessment-isolation/design.md) | Goal 独立评估的轨迹与执行上下文隔离 | in-development | alan_cheng | observability | 2026-11-12 |
 
 <a id="module-external-harness"></a>
