@@ -42,7 +42,11 @@ class ProcessOwner(Protocol):
 def _posix_members(group: int) -> set[int]:
     """Return live group members; inability to inspect must not mean empty."""
     members = set()
-    if sys.platform.startswith("linux"):
+    # OHOS runs a Linux kernel with standard procfs, but its HNP Python port
+    # reports sys.platform "ohos"; the BSD ps fallback fails there (toybox
+    # rejects -axo), so the reaper's inspection would fail forever and every
+    # guardian would leak.
+    if sys.platform.startswith(("linux", "ohos")):
         with os.scandir("/proc") as entries:
             for entry in entries:
                 if not entry.name.isdigit():
