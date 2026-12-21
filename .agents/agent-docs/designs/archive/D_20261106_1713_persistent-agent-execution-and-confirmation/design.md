@@ -64,8 +64,8 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 实施单元 | 当前代码输入 | 适用边界 |
 | --- | --- | --- |
-| [F_05](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md) | 正式入口包括 execute_persistent_request、resume_persistent_request 和 abort_persistent_request；确认恢复已有 native_reply_adapter。 | 入口仍要求 NoopCheckpointer、单轮模式并拒绝子代理；continuation_support 仍显式拒绝正式续做。 |
-| [F_24](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md) | native_reply_adapter 将 PermissionResponse 或 AnswerResponse 转成原生 ConfirmPayload 或 AskUserPayload，并由确认恢复入口消费。 | Core 适配不代替宿主的审批身份、路由、持久化和重启验收，也不能提升原请求权限。 |
+| [F_05](../../../feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md) | 正式入口包括 execute_persistent_request、resume_persistent_request 和 abort_persistent_request；确认恢复已有 native_reply_adapter。 | 入口仍要求 NoopCheckpointer、单轮模式并拒绝子代理；continuation_support 仍显式拒绝正式续做。 |
+| [F_24](../../../feature-impl/F_20261024_persistent-agent-execution-and-confirmation_permission-confirmation.md) | native_reply_adapter 将 PermissionResponse 或 AnswerResponse 转成原生 ConfirmPayload 或 AskUserPayload，并由确认恢复入口消费。 | Core 适配不代替宿主的审批身份、路由、持久化和重启验收，也不能提升原请求权限。 |
 
 ## 4. 总体方案与设计取舍
 
@@ -94,7 +94,7 @@ execute_persistent_request 先验证单轮模式、NoopCheckpointer、请求及�
 
 RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 AnswerResponse 的答案映射为原生 Payload；ExecutionControl 的 fatal、abort_reason 与 outcome_locked 是运行时信号，不能当成宿主持久化事实。
 
-通用 `Session` 和 `create_agent_session` 支持可选 checkpointer 注入。显式注入时，`pre_run` 和 `commit` 使用注入的实现。默认路径中，`pre_run` 在执行时取得全局实现，`commit` 使用构造时取得的实现。Persistent 宿主为每次 Execution 创建新的运行时 Session 并注入 `NoopCheckpointer`，Core 在执行和确认恢复入口校验该配置。Session 生命周期照常运行，空实现仅跳过 checkpointer 的状态恢复与写入，当前 Session 状态仍可读写。跨 Execution 的窗口状态由 `WindowStore` 管理。 [通用 Session](../../../../../openjiuwen/core/session/agent.py) · [Persistent 执行入口](../../../../../openjiuwen/harness/persistent_agent/execution/entries.py) · [F_07 Session 级 checkpointer 注入](../../../features/harness/F_07_session-checkpointer-injection.md#背景与决策)
+通用 `Session` 和 `create_agent_session` 支持可选 checkpointer 注入。显式注入时，`pre_run` 和 `commit` 使用注入的实现。默认路径中，`pre_run` 在执行时取得全局实现，`commit` 使用构造时取得的实现。Persistent 宿主为每次 Execution 创建新的运行时 Session 并注入 `NoopCheckpointer`，Core 在执行和确认恢复入口校验该配置。Session 生命周期照常运行，空实现仅跳过 checkpointer 的状态恢复与写入，当前 Session 状态仍可读写。跨 Execution 的窗口状态由 `WindowStore` 管理。 [通用 Session](../../../../../openjiuwen/core/session/agent.py) · [Persistent 执行入口](../../../../../openjiuwen/harness/persistent_agent/execution/entries.py) · [F_07 Session 级 checkpointer 注入](../../../feature-impl/F_20261007_persistent-agent-execution-and-confirmation_harness-session-checkpointer-injection.md#背景与决策)
 
 ### 5.2 错误、失败与副作用
 
@@ -124,8 +124,8 @@ RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 
 
 | 实施单元 | 实施记录与独立边界 | 现有回归入口 |
 | --- | --- | --- |
-| F_05 | [F_05 Persistent Agent 执行、确认恢复与控制入口：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md) | [test_entries.py](../../../../../tests/unit_tests/harness/persistent_agent/test_entries.py)、[test_request.py](../../../../../tests/unit_tests/harness/persistent_agent/test_request.py) |
-| F_24 | [F_24 Persistent Agent 员工权限与确认恢复：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md) | [test_request.py](../../../../../tests/unit_tests/harness/persistent_agent/test_request.py)、[test_entries.py](../../../../../tests/unit_tests/harness/persistent_agent/test_entries.py) |
+| F_05 | [F_05 Persistent Agent 执行、确认恢复与控制入口：实施与决策记录](../../../feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md) | [test_entries.py](../../../../../tests/unit_tests/harness/persistent_agent/test_entries.py)、[test_request.py](../../../../../tests/unit_tests/harness/persistent_agent/test_request.py) |
+| F_24 | [F_24 Persistent Agent 员工权限与确认恢复：实施与决策记录](../../../feature-impl/F_20261024_persistent-agent-execution-and-confirmation_permission-confirmation.md) | [test_request.py](../../../../../tests/unit_tests/harness/persistent_agent/test_request.py)、[test_entries.py](../../../../../tests/unit_tests/harness/persistent_agent/test_entries.py) |
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
@@ -167,7 +167,7 @@ RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-05、PA-09 及 [F_05_execution-entries](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md)、[F_24_permission-confirmation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md)，仅校准已有专题的管理阶段。PA-05 已有完成记录，F_24 对应的 PA-09 仍在进行中；员工权限与确认恢复的真实宿主身份、投递及重启验收尚未关闭，不能把已完成的入口子范围替代整份 D 的交付确认。
+依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-05、PA-09 及 [F_05_execution-entries](../../../feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md)、[F_24_permission-confirmation](../../../feature-impl/F_20261024_persistent-agent-execution-and-confirmation_permission-confirmation.md)，仅校准已有专题的管理阶段。PA-05 已有完成记录，F_24 对应的 PA-09 仍在进行中；员工权限与确认恢复的真实宿主身份、投递及重启验收尚未关闭，不能把已完成的入口子范围替代整份 D 的交付确认。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 
@@ -181,8 +181,8 @@ RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_05_execution-entries | [F_05_execution-entries.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_05 Persistent Agent 执行、确认恢复与控制入口：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md) |
-| F_24_permission-confirmation | [F_24_permission-confirmation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_24 Persistent Agent 员工权限与确认恢复：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md) |
+| F_05_execution-entries | [F_05_execution-entries.md](../../../feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_05 Persistent Agent 执行、确认恢复与控制入口：实施与决策记录](../../../feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md) |
+| F_24_permission-confirmation | [F_24_permission-confirmation.md](../../../feature-impl/F_20261024_persistent-agent-execution-and-confirmation_permission-confirmation.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_24 Persistent Agent 员工权限与确认恢复：实施与决策记录](../../../feature-impl/F_20261024_persistent-agent-execution-and-confirmation_permission-confirmation.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 

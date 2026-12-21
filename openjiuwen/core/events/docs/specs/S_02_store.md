@@ -1,6 +1,6 @@
 # store 持久化规约
 
-最近修订：2026-11-02。设计与验证入口：[F_14](../features/F_14_ops-store.md)。
+最近修订：2026-11-02。设计与验证入口：[F_14](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ops-store.md)。
 
 ## 1. 作用域与不变量
 

@@ -71,10 +71,10 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 实施单元 | 当前代码输入 | 适用边界 |
 | --- | --- | --- |
-| [F_01](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md) | 构造入口 create_persistent_agent 复用原生 DeepAgent；Spec 经 JSON 快照校验后绑定本次调用。 | 构造成功不等于正式执行、真实模型或宿主闭环验收通过。 |
-| [F_02](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md) | AgentEvent、PersistentPorts 和类型化端口结果定义执行侧事件与宿主交接契约。 | 协议模型与组件测试不证明宿主持久化、投递或真实渠道已贯通。 |
-| [F_03](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md) | InvocationState、invocation_scope 与 NativeStreamTaskLifecycle 承担调用绑定、隔离及原生流收尾。 | 单轮调用隔离不能推广为 task-loop、子代理或外部进程的全链路收敛。 |
-| [F_04](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md) | 当前执行归属和端口契约由 ExecutionContext、PersistentPorts 与 AgentEvent 定义。 | 历史事件或端口方案须以这些类型及后续实施修订为准，不能恢复已移除的契约。 |
+| [F_01](../../../feature-impl/F_20261012_persistent-agent-construction-and-isolation_spec-and-deep-agent-construction.md) | 构造入口 create_persistent_agent 复用原生 DeepAgent；Spec 经 JSON 快照校验后绑定本次调用。 | 构造成功不等于正式执行、真实模型或宿主闭环验收通过。 |
+| [F_02](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_execution-protocol.md) | AgentEvent、PersistentPorts 和类型化端口结果定义执行侧事件与宿主交接契约。 | 协议模型与组件测试不证明宿主持久化、投递或真实渠道已贯通。 |
+| [F_03](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_invocation-binding-and-isolation.md) | InvocationState、invocation_scope 与 NativeStreamTaskLifecycle 承担调用绑定、隔离及原生流收尾。 | 单轮调用隔离不能推广为 task-loop、子代理或外部进程的全链路收敛。 |
+| [F_04](../../../feature-impl/F_20261007_persistent-agent-construction-and-isolation_contract-convergence.md) | 当前执行归属和端口契约由 ExecutionContext、PersistentPorts 与 AgentEvent 定义。 | 历史事件或端口方案须以这些类型及后续实施修订为准，不能恢复已移除的契约。 |
 
 ## 4. 总体方案与设计取舍
 
@@ -111,7 +111,7 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 
 同一绑定不允许并发重入；不同实例的工具 owner 和流管理器隔离。取消不得在 Session commit 已进入 finalization 后再次破坏其收尾；外部进程是否退出不由这个接缝保证。
 
-通用 DeepAgent 的 `stream_task_lifecycle` 默认是 `None`。Persistent 构造时注入实例级管理器，DeepAgent 在单轮流中把它传给 ReAct，由 ReAct 登记本轮原生模型生产者。流关闭或取消会等待这些生产者退出，已进入收尾的生产者只等待完成。`abort` 请求停止并等待已登记的生产者，调用占用由 `stream_bound` 退出时释放。关联范围限于本绑定的单轮流及其原生收尾。 [DeepAgent 单轮流](../../../../../openjiuwen/harness/deep_agent.py) · [Persistent 调用绑定](../../../../../openjiuwen/harness/persistent_agent/execution/binding.py) · [Harness F_06 可选流式后台任务生命周期](../../../features/harness/F_06_opt-in-stream-task-lifecycle.md#背景与决策)
+通用 DeepAgent 的 `stream_task_lifecycle` 默认是 `None`。Persistent 构造时注入实例级管理器，DeepAgent 在单轮流中把它传给 ReAct，由 ReAct 登记本轮原生模型生产者。流关闭或取消会等待这些生产者退出，已进入收尾的生产者只等待完成。`abort` 请求停止并等待已登记的生产者，调用占用由 `stream_bound` 退出时释放。关联范围限于本绑定的单轮流及其原生收尾。 [DeepAgent 单轮流](../../../../../openjiuwen/harness/deep_agent.py) · [Persistent 调用绑定](../../../../../openjiuwen/harness/persistent_agent/execution/binding.py) · [Harness F_06 可选流式后台任务生命周期](../../../feature-impl/F_20260928_persistent-agent-construction-and-isolation_opt-in-stream-task-lifecycle.md#背景与决策)
 
 ### 5.4 代码职责与接口定位
 
@@ -138,10 +138,10 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 
 | 实施单元 | 实施记录与独立边界 | 现有回归入口 |
 | --- | --- | --- |
-| F_01 | [F_01 Persistent Agent Spec 与 DeepAgent 装配接入：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md) | [test_construction.py](../../../../../tests/unit_tests/harness/persistent_agent/test_construction.py) |
-| F_02 | [F_02 Persistent Agent 执行事件与宿主端口结果协议：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md) | [test_protocol.py](../../../../../tests/unit_tests/harness/persistent_agent/test_protocol.py)、[test_emitter.py](../../../../../tests/unit_tests/harness/persistent_agent/test_emitter.py) |
-| F_03 | [F_03 Persistent Agent 执行绑定与调用隔离：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md) | [test_binding.py](../../../../../tests/unit_tests/harness/persistent_agent/test_binding.py) |
-| F_04 | [F_04 Persistent Agent 契约收敛：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md) | [test_protocol.py](../../../../../tests/unit_tests/harness/persistent_agent/test_protocol.py)、[test_construction.py](../../../../../tests/unit_tests/harness/persistent_agent/test_construction.py) |
+| F_01 | [F_01 Persistent Agent Spec 与 DeepAgent 装配接入：实施与决策记录](../../../feature-impl/F_20261012_persistent-agent-construction-and-isolation_spec-and-deep-agent-construction.md) | [test_construction.py](../../../../../tests/unit_tests/harness/persistent_agent/test_construction.py) |
+| F_02 | [F_02 Persistent Agent 执行事件与宿主端口结果协议：实施与决策记录](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_execution-protocol.md) | [test_protocol.py](../../../../../tests/unit_tests/harness/persistent_agent/test_protocol.py)、[test_emitter.py](../../../../../tests/unit_tests/harness/persistent_agent/test_emitter.py) |
+| F_03 | [F_03 Persistent Agent 执行绑定与调用隔离：实施与决策记录](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_invocation-binding-and-isolation.md) | [test_binding.py](../../../../../tests/unit_tests/harness/persistent_agent/test_binding.py) |
+| F_04 | [F_04 Persistent Agent 契约收敛：实施与决策记录](../../../feature-impl/F_20261007_persistent-agent-construction-and-isolation_contract-convergence.md) | [test_protocol.py](../../../../../tests/unit_tests/harness/persistent_agent/test_protocol.py)、[test_construction.py](../../../../../tests/unit_tests/harness/persistent_agent/test_construction.py) |
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
@@ -183,7 +183,7 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-01～PA-04 及 [F_01_spec-and-deep-agent-construction](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md)、[F_02_execution-protocol](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md)、[F_03_invocation-binding-and-isolation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md)、[F_04_contract-convergence](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md)，仅校准已有专题的管理阶段。开发计划已将 PA-01～PA-04 记为已完成；F_01～F_04 的独立验收覆盖构造、协议、绑定隔离与原生单轮流收尾。本专题不承担 M1 宿主集成或扩展执行模式，相关未验收项不扩大为本专题的交付条件。
+依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-01～PA-04 及 [F_01_spec-and-deep-agent-construction](../../../feature-impl/F_20261012_persistent-agent-construction-and-isolation_spec-and-deep-agent-construction.md)、[F_02_execution-protocol](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_execution-protocol.md)、[F_03_invocation-binding-and-isolation](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_invocation-binding-and-isolation.md)、[F_04_contract-convergence](../../../feature-impl/F_20261007_persistent-agent-construction-and-isolation_contract-convergence.md)，仅校准已有专题的管理阶段。开发计划已将 PA-01～PA-04 记为已完成；F_01～F_04 的独立验收覆盖构造、协议、绑定隔离与原生单轮流收尾。本专题不承担 M1 宿主集成或扩展执行模式，相关未验收项不扩大为本专题的交付条件。
 
 按上述独立交付边界迁入 archive，status 为 shipped；archived-date 仅记录本次设计资产归档管理日期，不充当原始交付或验收日期。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 
@@ -191,10 +191,10 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_01_spec-and-deep-agent-construction | [F_01_spec-and-deep-agent-construction.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_01 Persistent Agent Spec 与 DeepAgent 装配接入：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md) |
-| F_02_execution-protocol | [F_02_execution-protocol.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_02 Persistent Agent 执行事件与宿主端口结果协议：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md) |
-| F_03_invocation-binding-and-isolation | [F_03_invocation-binding-and-isolation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1) | [F_03 Persistent Agent 执行绑定与调用隔离：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md) |
-| F_04_contract-convergence | [F_04_contract-convergence.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1) | [F_04 Persistent Agent 契约收敛：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md) |
+| F_01_spec-and-deep-agent-construction | [F_01_spec-and-deep-agent-construction.md](../../../feature-impl/F_20261012_persistent-agent-construction-and-isolation_spec-and-deep-agent-construction.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_01 Persistent Agent Spec 与 DeepAgent 装配接入：实施与决策记录](../../../feature-impl/F_20261012_persistent-agent-construction-and-isolation_spec-and-deep-agent-construction.md) |
+| F_02_execution-protocol | [F_02_execution-protocol.md](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_execution-protocol.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_02 Persistent Agent 执行事件与宿主端口结果协议：实施与决策记录](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_execution-protocol.md) |
+| F_03_invocation-binding-and-isolation | [F_03_invocation-binding-and-isolation.md](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_invocation-binding-and-isolation.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1) | [F_03 Persistent Agent 执行绑定与调用隔离：实施与决策记录](../../../feature-impl/F_20260929_persistent-agent-construction-and-isolation_invocation-binding-and-isolation.md) |
+| F_04_contract-convergence | [F_04_contract-convergence.md](../../../feature-impl/F_20261007_persistent-agent-construction-and-isolation_contract-convergence.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1) | [F_04 Persistent Agent 契约收敛：实施与决策记录](../../../feature-impl/F_20261007_persistent-agent-construction-and-isolation_contract-convergence.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 

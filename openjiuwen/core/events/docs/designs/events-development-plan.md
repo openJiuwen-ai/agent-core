@@ -108,7 +108,7 @@
   - CORE、下游 Handler、Validator 自身故障及 `asyncio.CancelledError`：原样传播，不适用 skip。
   - matcher、Ops 构建等框架错误：原样传播。
 - **不交付：** Handler 超时、`.catch()`、策略枚举、自动重试、熔断、自动禁用、Worker/进程隔离、副作用回滚。Handler 超时与 `.catch()` 作为二期独立特性评估。
-- **开工硬前置：** EV-04 完整调用链；[F_05](../features/F_05_ev05-handler-fault-tolerance.md) 已建档；S_01、概览、架构与本节 EV-05 范围已对齐。
+- **开工硬前置：** EV-04 完整调用链；[F_05](../../../../../.agents/agent-docs/feature-impl/F_events_ev05-handler-fault-tolerance.md) 已建档；S_01、概览、架构与本节 EV-05 范围已对齐。
 - **验收标准：** 见 F_05 第 8.1 节 EV-05-V-01～V-14（注册兼容、USER/BUILTIN 前置与后置故障、禁止重放、初始/转发输入、Validator/CORE/取消传播、`ops.build` 通用链路、error 日志与回归）。
 - **联合交付：** EV-05 验收通过后进入 M-01 EventBus MVP 联合场景验证（仍可用 Fake 业务 CORE）；真实 Agent 业务路径在 EV-06 验收后纳入 M-01/M-02 扩展场景。
 
@@ -118,13 +118,13 @@
 - **目标与范围：** 提供 `ops.package.root()` 和 `ops.package.name()`；读取当前 Handler 登记时绑定的包信息，没有包信息时允许返回 `None`。
 - **交付范围：** 预置 Build Handler、方法契约、使用示例，以及实际 Bus 构建和 Registry 安装加载验证。
 - **前置：** EV-03 Builder/Ops、EV-04 Build 与普通事件调用；扩展加载验证使用已有 Extension Registry 与 Runtime。
-- **验收标准与证明方式：** 见 [F_06 第 7.1 节](../features/F_06_ops-package.md#71-验证设计) EV-06-V-01～V-06。
+- **验收标准与证明方式：** 见 [F_06 第 7.1 节](../../../../../.agents/agent-docs/feature-impl/F_20261030_events_ops-package.md#71-验证设计) EV-06-V-01～V-06。
 - **业务接入：** 方法供 Handler 显式调用，本项不增加业务触发入口，也不改变 M-01、M-02 的原验收范围。
 
 ### EV-07 业务 EventType 与 AgentRuntime 集成
 
 - **优先级：** P1；在通用 Bus 已可用前提下，把静态 CORE Handler 接到进程内真实 `BaseAgent` 实例，并落地可复制的业务 EventType/Ops 模式。
-- **目标与范围：** CORE Handler 执行时经 `SessionContext.session_id` 与 `get_agent_runtime()` 查询当前 Agent，调用**不再触发同名事件**的内部业务方法；Ops 动词能力继续触发完整嵌套链且 `session_id` 不变。方案细节见 [F_07](../features/F_07_ev07-agent-runtime-business-events.md)。
+- **目标与范围：** CORE Handler 执行时经 `SessionContext.session_id` 与 `get_agent_runtime()` 查询当前 Agent，调用**不再触发同名事件**的内部业务方法；Ops 动词能力继续触发完整嵌套链且 `session_id` 不变。方案细节见 [F_07](../../../../../.agents/agent-docs/feature-impl/F_events_ev07-agent-runtime-business-events.md)。
 - **交付范围：**
   1. 在 `events/builtins`（或经 bootstrap 登记的等价入口）增加至少一组示例业务 EventType（建议 `tool.call`，可选 `tool.register`）：EventType 登记、CORE Handler、Build 链上的 Ops 动词能力、示例 BUILTIN/USER 扩展点说明。
   2. CORE Handler 统一通过 `get_agent_runtime().get(session_id)` 取得 `BaseAgent`；未绑定或实例已释放时按事件语义失败（明确 StatusCode 或约定返回值，在 F_07 实施时写入 spec/feature，不静默成功）。
@@ -132,7 +132,7 @@
   4. 文档与测试说明 CORE 不得调用会再次 `trigger` 同名 EventType 的公开路径（防递归）。
 - **不交付：** `AgentRuntime` 本身及 DeepAgent bind/unbind（属 `single_agent` / `harness`，可并行）；TeamAgent 全量场景；JiuwenSwarm 插件装卸与 UI 事件；完整业务 EventType 目录。
 - **模块边界：** Events 登记 Handler 与 Ops 能力；对 `BaseAgent` 的内部调用由 harness 或业务模块提供稳定 internal API。Events 不依赖 JiuwenSwarm；允许依赖 `openjiuwen.core.single_agent.agent_runtime` 与已公开的 Agent 能力入口。
-- **开工硬前置：** EV-04、EV-05；[F_07](../features/F_07_ev07-agent-runtime-business-events.md) 已建档；harness 侧 Session bind/unbind 可用于联调（非 Events 模块验收阻塞项）。
+- **开工硬前置：** EV-04、EV-05；[F_07](../../../../../.agents/agent-docs/feature-impl/F_events_ev07-agent-runtime-business-events.md) 已建档；harness 侧 Session bind/unbind 可用于联调（非 Events 模块验收阻塞项）。
 - **验收标准：**
   1. EV-07-V-01：给定已 bind 的 stub `BaseAgent`，示例 EventType 的 CORE Handler 能经 Runtime 调用约定 internal 方法并返回结果。
   2. EV-07-V-02：未 bind 或 unbind 后，CORE 行为符合 F_07 约定（失败语义一致且有单测）。
@@ -144,7 +144,7 @@
 ### EV-08 宿主按 Handler ID 限定派发（已撤回）
 
 - **历史目标与范围：** 曾拟为 trigger 增加仅关键字 handler_ids；2026-11-03 决定撤回，当前公开接口不包含该参数。
-- **负责人及状态：** 见第 4 节；关联 [F_09](../features/F_09_handler-selection.md) 与 [S_01](../specs/S_01_events-contract.md)。
+- **负责人及状态：** 见第 4 节；关联 [F_09](../../../../../.agents/agent-docs/feature-impl/F_events_handler-selection.md) 与 [S_01](../specs/S_01_events-contract.md)。
 - **必要前置：** 历史方案依赖 EV-04/05；JiuwenSwarm `session.start` 改为宿主注册时绑定包目标，由事件 matcher 派发。
 - **验收：** 回退后的 Protocol/Bus 签名与普通匹配回归；跨仓包定向行为由 JiuwenSwarm 验证。
 - **边界：** 无业务事件或 Ops，非授权；不改变原 M-01 的 EV-01～05 MVP 里程碑范围。
@@ -158,8 +158,8 @@
   2. 通过 `AgentRuntime` 解析当前会话的 Agent，使用其 `deep_config.sys_operation` 执行；未绑定时返回 `denied`。
   3. 统一工作目录播种与恢复、重入保护、超时预算和失败结果模型。
 - **不交付：** 流式读写、上传下载、`fs.disconnect`、`tool.call` 接入；不修改 `core/sys_operation/`。
-- **开工硬前置：** EV-04、EV-05、EV-07；[F_12](../features/F_12_fs-ops-events.md) 已建档。
-- **验收标准：** 见 [F_12 第 6 节](../features/F_12_fs-ops-events.md#6-验证) 的 FS 专项与 Events 回归结果。
+- **开工硬前置：** EV-04、EV-05、EV-07；[F_12](../../../../../.agents/agent-docs/feature-impl/F_events_fs-ops-events.md) 已建档。
+- **验收标准：** 见 [F_12 第 6 节](../../../../../.agents/agent-docs/feature-impl/F_events_fs-ops-events.md#6-验证) 的 FS 专项与 Events 回归结果。
 - **联合交付：** `fs.*` 可作为宿主内置能力独立验收，不改变 M-01 的既有范围；JiuwenSwarm 插件接入由对端计划维护。
 
 ### EV-13 MCP 事件与 `ops.mcp` 能力
@@ -171,14 +171,14 @@
   2. `mcp.json` 解析、进程级声明表，以及安装、reload、uninstall 与声明和连接的一致性。
   3. 通过 `AgentRuntime` 解析调用方 Agent，`ResourceMgr` 由 `mcp.runtime` 惰性解析 `Runner.resource_mgr`；连接与列工具受事件超时预算约束。
 - **不交付：** `mcp.disconnect`、资源读取与提示词方法、`tool.call` 接入；不新增 `ResourceMgr`。
-- **开工硬前置：** EV-04、EV-05、EV-07；[F_13](../features/F_13_mcp-ops-events.md) 已建档。
-- **验收标准：** 见 [F_13 第 6 节](../features/F_13_mcp-ops-events.md#6-验证) 的 MCP 专项与 Events 回归结果。
+- **开工硬前置：** EV-04、EV-05、EV-07；[F_13](../../../../../.agents/agent-docs/feature-impl/F_events_mcp-ops-events.md) 已建档。
+- **验收标准：** 见 [F_13 第 6 节](../../../../../.agents/agent-docs/feature-impl/F_events_mcp-ops-events.md#6-验证) 的 MCP 专项与 Events 回归结果。
 - **联合交付：** `mcp.*` 与 `fs.*` 同为宿主内置能力；JiuwenSwarm 插件接入由对端计划维护。
 
 ### EV-14 store 持久化与卸载清理
 
 - **目标与范围：** 四个 store 事件与 Ops、宿主目录注入、JSON 文件持久化及 Core 卸载清理。
-- **方案与契约：** [F_14](../features/F_14_ops-store.md)、[S_02 store](../specs/S_02_store.md)，
+- **方案与契约：** [F_14](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ops-store.md)、[S_02 store](../specs/S_02_store.md)，
   卸载协作引用 [Extension S_02](../../../extension/docs/specs/S_02_registry-and-bus.md)。
 - **硬前置：** EV-04、EV-06 包信息及既有 Extension 发布与管理事件。
 - **验收：** F_14 第 4 节数据、文件、失败、事件、Ops、生命周期六组可独立运行，记录真实命令和结果。
@@ -191,7 +191,7 @@
 - **目标与范围：** state.get/set、Session/Application 作用域、CAS、文件持久化、
   自动构建依赖、纯后端状态使用及旧代资源回收；不修改 Bus/Ops 公共调用参数，不实现内置业务 Handler。
 - **契约与记录：** [State 规约](../specs/S_03_state.md)、
-  [F_15 State](../features/F_15_ops-state.md)。
+  [F_15 State](../../../../../.agents/agent-docs/feature-impl/F_20261103_events_ops-state.md)。
 - **状态：** 已开发；自动收集修订专项 47 passed，修复 store 后扩大回归 810 passed、2 skipped、0 failed。
   嵌套能力无需透传，普通业务使用 state 不建立面板依赖；结果见 F_15 第 5 节。
   已完成组件、公开入口和下游正式装配验证；真实应用展示和部署路由不作为 SDK 组件验收。
@@ -199,7 +199,7 @@
 ### EV-16 `prompt.section` 事件
 
 - **目标与范围：** 为一次最终 system prompt 组合中的单个 section 提供值型输入、文本改写/省略和 pass-through CORE；由 `prompt.compose` CORE 串行触发，不提供同名 Ops。
-- **契约与记录：** [`F_17 prompt.section`](../features/F_17_prompt-section-event.md)。
+- **契约与记录：** [`F_17 prompt.section`](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-section-event.md)。
 - **前置：** EV-04/05 EventBus 与 Builder/Ops、EV-07 AgentRuntime 链路；复用 Harness 的 DeepAgent builder 和 ReActAgent 最终模型边界。
 - **状态：** 已实现；事件定义、section 子链、PromptMode 兼容和最终 provider request 接入已完成。
 - **不交付：** JiuwenSwarm 业务触发入口、prompt cache、ContextEngine 内部触发和独立 `ops.prompt.section`。
@@ -207,7 +207,7 @@
 ### EV-17 `prompt.compose` 事件与 Ops
 
 - **目标与范围：** 在 before-model-call rails 完成后触发一次完整 prompt section 组合；CORE 经显式 SessionContext 查找 DeepAgent，生成 section output 并串行触发 EV-16；提供同名 `ops.prompt.compose` 的显式新链能力。
-- **契约与记录：** [`F_18 prompt.compose`](../features/F_18_prompt-compose-event.md)。
+- **契约与记录：** [`F_18 prompt.compose`](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-compose-event.md)。
 - **前置：** EV-16、EV-07 AgentRuntime；最终 renderer、ContextWindow 和 usage report 复用同一 request-local compose snapshot。
 - **状态：** 已实现；事件/输出 Validator、CORE、Ops Build、Agent Loop 最终渲染和定向回归已完成。
 - **不交付：** 通过 Handler Ops 反向触发 agent-loop 自身、隐式当前 Agent/ContextVar、跨请求缓存和 JiuwenSwarm 生产业务接线。
@@ -297,16 +297,16 @@ M-02 外部开发可以基于 EV-01 和消费方自有 Fake 并行，但 Mock �
 | EV-03 Builder/Ops                | 完成  | 张瑶        | EV-01 | EV-03-V-01～04 通过 | 公开具体类、上下文隔离和动态调用已实现；EV-03 专项 25 项、Events 回归 64 项通过（冻结契约已于 2026-10-21 删除，现专项 21 项） |
 | EV-04 完整调用链集成                    | 完成  | 张瑶        | EV-02、EV-03 | EV-04-V-01～08 通过 | builtin 自动注册、外部 Build（只校验结果类型）、状态门禁、Session 规范化、逐 Handler Ops 和 `ExtensionEventBus` 导出已实现；EV-04 集成 5 项、Events 回归 67 项通过；V-02 的异常/取消与 V-06 的跳过不构建、V-08 的异常传播复用 EV-02/EV-03 覆盖，未新增专项用例 |
 | EV-05 扩展 Handler 故障隔离            | 已完成 | 张瑶        | EV-04 | EV-05-V-01～14 已覆盖；Events + callback 468 passed | 外部取消 `trigger()` 未单独覆盖；二期超时/`.catch` 不在范围 |
-| EV-06 Handler 包信息能力              | 已完成 | 李志远 | EV-03、EV-04；Extension 已有加载流程 | 专项 19 passed；两个仓库相关回归各 573 passed、1 skipped；静态检查与文档示例通过，见 [F_06 第 7 节](../features/F_06_ops-package.md#7-验证设计记录与结论) | 不新增业务触发入口；既有符号链接测试因环境权限跳过 |
-| EV-07 AgentRuntime 与业务 EventType | 已完成 | 张瑶        | EV-04、EV-05；F_07 已建档 | EV-06-V-01～05 未执行 | 方案见 [F_07](../features/F_07_ev07-agent-runtime-business-events.md)；harness `AgentRuntime` bind/unbind 已部分落地，Events builtins 与示例 CORE/Ops 待实现 |
-| EV-08 宿主限定派发 | 已撤回 | 刘瑜 | EV-04/05 | 旧版验证仅作历史记录，见 [F_09](../features/F_09_handler-selection.md#6-验收与未决问题) | 当前 Protocol/Bus 无 handler_ids；宿主按包匹配由 JiuwenSwarm 实现和验证 |
-| EV-12 FS 事件与 `ops.fs` 能力 | 已完成 | 李雷 | EV-04、EV-05、EV-07 | FS 专项 23 passed；Events 回归 138 passed | 六个 CORE 事件与 `ops.fs` 已实现；方案见 [F_12](../features/F_12_fs-ops-events.md) |
-| EV-13 MCP 事件与 `ops.mcp` 能力 | 已完成 | 李雷 | EV-04、EV-05、EV-07 | MCP 专项与 Events 回归见 [F_13 第 6 节](../features/F_13_mcp-ops-events.md#6-验证) | 三个 CORE 事件与 `ops.mcp` 已实现；动态登记、包声明建连与直调工具共用 MCP 资源面 |
+| EV-06 Handler 包信息能力              | 已完成 | 李志远 | EV-03、EV-04；Extension 已有加载流程 | 专项 19 passed；两个仓库相关回归各 573 passed、1 skipped；静态检查与文档示例通过，见 [F_06 第 7 节](../../../../../.agents/agent-docs/feature-impl/F_20261030_events_ops-package.md#7-验证设计记录与结论) | 不新增业务触发入口；既有符号链接测试因环境权限跳过 |
+| EV-07 AgentRuntime 与业务 EventType | 已完成 | 张瑶        | EV-04、EV-05；F_07 已建档 | EV-06-V-01～05 未执行 | 方案见 [F_07](../../../../../.agents/agent-docs/feature-impl/F_events_ev07-agent-runtime-business-events.md)；harness `AgentRuntime` bind/unbind 已部分落地，Events builtins 与示例 CORE/Ops 待实现 |
+| EV-08 宿主限定派发 | 已撤回 | 刘瑜 | EV-04/05 | 旧版验证仅作历史记录，见 [F_09](../../../../../.agents/agent-docs/feature-impl/F_events_handler-selection.md#6-验收与未决问题) | 当前 Protocol/Bus 无 handler_ids；宿主按包匹配由 JiuwenSwarm 实现和验证 |
+| EV-12 FS 事件与 `ops.fs` 能力 | 已完成 | 李雷 | EV-04、EV-05、EV-07 | FS 专项 23 passed；Events 回归 138 passed | 六个 CORE 事件与 `ops.fs` 已实现；方案见 [F_12](../../../../../.agents/agent-docs/feature-impl/F_events_fs-ops-events.md) |
+| EV-13 MCP 事件与 `ops.mcp` 能力 | 已完成 | 李雷 | EV-04、EV-05、EV-07 | MCP 专项与 Events 回归见 [F_13 第 6 节](../../../../../.agents/agent-docs/feature-impl/F_events_mcp-ops-events.md#6-验证) | 三个 CORE 事件与 `ops.mcp` 已实现；动态登记、包声明建连与直调工具共用 MCP 资源面 |
 | M-01 EventBus MVP                | 待开始 | 张瑶        | EV-01～EV-05 | 联合场景未执行 | 使用真实 Bus 和 Fake 业务能力；真实 Agent 业务可等待 EV-06 |
-| EV-14 store 持久化与卸载清理 | 已完成 | 未登记 | EV-04、EV-06、Extension | Windows 修复后 810 passed、2 skipped | 定义、登记与文件回归见 [F_14](../features/F_14_ops-store.md)；应用装配由消费方维护 |
-| EV-15 State 持久化与构建依赖 | 已开发 | 李志远 | EV-04、EV-06、EV-14、Extension | 810 passed、2 skipped、0 failed | [F_15 State](../features/F_15_ops-state.md)；宿主展示和路由由消费方验收 |
-| EV-16 `prompt.section` 事件 | 已完成 | 未登记 | EV-04、EV-05、EV-07 | 定向组合回归 12 passed、2 warnings | [F_17](../features/F_17_prompt-section-event.md)；单 section 文本改写/省略、顺序和 PromptMode 已覆盖；无独立 Ops |
-| EV-17 `prompt.compose` 事件与 Ops | 已完成 | 未登记 | EV-16、EV-07 | 定向组合回归 12 passed、2 warnings | [F_18](../features/F_18_prompt-compose-event.md)；CORE、显式新链 Ops、最终 renderer 和 usage snapshot 接入已覆盖 |
+| EV-14 store 持久化与卸载清理 | 已完成 | 未登记 | EV-04、EV-06、Extension | Windows 修复后 810 passed、2 skipped | 定义、登记与文件回归见 [F_14](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ops-store.md)；应用装配由消费方维护 |
+| EV-15 State 持久化与构建依赖 | 已开发 | 李志远 | EV-04、EV-06、EV-14、Extension | 810 passed、2 skipped、0 failed | [F_15 State](../../../../../.agents/agent-docs/feature-impl/F_20261103_events_ops-state.md)；宿主展示和路由由消费方验收 |
+| EV-16 `prompt.section` 事件 | 已完成 | 未登记 | EV-04、EV-05、EV-07 | 定向组合回归 12 passed、2 warnings | [F_17](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-section-event.md)；单 section 文本改写/省略、顺序和 PromptMode 已覆盖；无独立 Ops |
+| EV-17 `prompt.compose` 事件与 Ops | 已完成 | 未登记 | EV-16、EV-07 | 定向组合回归 12 passed、2 warnings | [F_18](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-compose-event.md)；CORE、显式新链 Ops、最终 renderer 和 usage snapshot 接入已覆盖 |
 | M-02 Swarm 联合验收                  | 待开始 | 张瑶、李雷、李志远 | M-01、五个外部工作包 | 联合场景未执行 | 对端实现进度由 Swarm 计划维护 |
 
 工作项逐项记录进度，交付节点单独记录联合验收结果。
@@ -334,12 +334,12 @@ git diff --check
 | 2026-10-23 | 1.3 | EV-05 范围对齐 F_05：USER/BUILTIN 统一 skip、input/output Validator、禁止下游重放；同步 S_01、概览、架构与本计划            | 代码与 EV-05-V-01～14 测试尚未执行                                                                     |
 | 2026-10-23 | 1.4 | EV-05 实现并验收：Validator、USER/BUILTIN skip 与禁止重放、`ops.build` 通用 Validator                          | 见 F_05 第 8.2 节；M-01 联合场景待执行                                                                  |
 | 2026-10-30 | 1.5 | 新增 EV-06 包信息读取能力，按 F_06 补齐契约、登记与加载验证，并完成目标仓迁移复核                                                 | 不改变既有联合验收范围；验证边界见 F_06                                                                       |
-| 2026-10-31 | 1.5 | 新增 P1 工作项 EV-07：CORE 经 AgentRuntime 执行业务、示例 EventType/Ops 嵌套模式；与 M-01/M-02 的关系见 §2 EV-07 与 §3.3 | EV-07 代码与 EV-07-V-01～05 待执行；见 [F_07](../features/F_07_ev07-agent-runtime-business-events.md) |
+| 2026-10-31 | 1.5 | 新增 P1 工作项 EV-07：CORE 经 AgentRuntime 执行业务、示例 EventType/Ops 嵌套模式；与 M-01/M-02 的关系见 §2 EV-07 与 §3.3 | EV-07 代码与 EV-07-V-01～05 待执行；见 [F_07](../../../../../.agents/agent-docs/feature-impl/F_events_ev07-agent-runtime-business-events.md) |
 
 | 2026-11-02 | 1.6 | Core !110 集成当前目标分支，保留 AgentRuntime 与 Team 工作项；限定派发顺延为 EV-08 / F_09，修复本计划中 AgentRuntime feature 的旧文件名引用 | 公开 handler_ids 契约保持；本轮验证和 Server !99 消费证据见 F_09 第 6 节 |
-| 2026-11-02 | 1.7 | 新增 EV-12 FS 事件与 `ops.fs` 能力，补齐六事件、会话后端解析、路径与超时边界 | 见 [F_12](../features/F_12_fs-ops-events.md) 第 7 节 |
-| 2026-11-02 | 1.8 | 新增 EV-13 MCP 事件与 `ops.mcp` 能力，补齐包内声明、连接发布、调用与清理 | 见 [F_13](../features/F_13_mcp-ops-events.md) 第 7 节 |
+| 2026-11-02 | 1.7 | 新增 EV-12 FS 事件与 `ops.fs` 能力，补齐六事件、会话后端解析、路径与超时边界 | 见 [F_12](../../../../../.agents/agent-docs/feature-impl/F_events_fs-ops-events.md) 第 7 节 |
+| 2026-11-02 | 1.8 | 新增 EV-13 MCP 事件与 `ops.mcp` 能力，补齐包内声明、连接发布、调用与清理 | 见 [F_13](../../../../../.agents/agent-docs/feature-impl/F_events_mcp-ops-events.md) 第 7 节 |
 | 2026-11-03 | 1.9 | `mcp.register` 并入 `ops.mcp` 事件族，统一模型、服务与 Ops 装配 | 动态登记不随插件 uninstall 自动清理，见 F_13 第 7 节 |
 | 2026-11-03 | 2.0 | 撤回 EV-08 的调用级 handler_ids 接口；session.start 定向选择转到 JiuwenSwarm 宿主的注册与匹配阶段 | 当前契约见 S_01；旧版验证保留在 F_09，不用于证明撤回后的行为 |
-| 2026-11-03 | 2.1 | 新增 EV-15 State 持久化、版本与构建依赖；构树期间的 state.get 记录面板依赖 | 宿主真实展示和部署路由不作为 SDK 验收，见 [F_15](../features/F_15_ops-state.md) |
-| 2026-11-07 | 2.2 | 新增 EV-16/EV-17：`prompt.section` 单 section 事件、`prompt.compose` 完整组合事件及同名 Ops；接入 rails 后 ReActAgent 最终 system prompt renderer | Core/Harness 定向验证完成；JiuwenSwarm 生产业务触发和跨仓联调仍由消费方维护，见 [F_17](../features/F_17_prompt-section-event.md)、[F_18](../features/F_18_prompt-compose-event.md) |
+| 2026-11-03 | 2.1 | 新增 EV-15 State 持久化、版本与构建依赖；构树期间的 state.get 记录面板依赖 | 宿主真实展示和部署路由不作为 SDK 验收，见 [F_15](../../../../../.agents/agent-docs/feature-impl/F_20261103_events_ops-state.md) |
+| 2026-11-07 | 2.2 | 新增 EV-16/EV-17：`prompt.section` 单 section 事件、`prompt.compose` 完整组合事件及同名 Ops；接入 rails 后 ReActAgent 最终 system prompt renderer | Core/Harness 定向验证完成；JiuwenSwarm 生产业务触发和跨仓联调仍由消费方维护，见 [F_17](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-section-event.md)、[F_18](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-compose-event.md) |

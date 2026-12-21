@@ -1192,10 +1192,10 @@ Events 当前复用 AsyncCallbackFramework 组织洋葱链；该衔接已落地�
 | [Events 维护规范](../../AGENTS.md) | 查看模块边界、后续 spec / feature 归属及交付要求 |
 | [Core 公共规范](../../../AGENTS.md) | 查看公共 API、代码与文档同步、验证范围和模板要求 |
 | [S-01 Events 公共契约](../specs/S_01_events-contract.md) | 查看当前公共模型、签名、不变量和错误语义 |
-| [F-01 公共契约](../features/F_01_ev01-public-contract.md) | 查看公共导出、Protocol 和错误码实现证据 |
-| [F-02 EventBus 引擎](../features/F_02_ev02-event-bus-engine.md) | 查看注册、匹配、callback 链和 EventNext 实现方案 |
-| [F-03 Builder/Ops](../features/F_03_ev03-builder-ops.md) | 查看能力目录、动态访问和上下文隔离实现方案 |
-| [F-04 Build 集成](../features/F_04_ev04-event-bus-integration.md) | 查看 builtin、显式 Build、逐 Handler Ops 和集成验证 |
+| [F-01 公共契约](../../../../../.agents/agent-docs/feature-impl/F_20261019_events_ev01-public-contract.md) | 查看公共导出、Protocol 和错误码实现证据 |
+| [F-02 EventBus 引擎](../../../../../.agents/agent-docs/feature-impl/F_events_ev02-event-bus-engine.md) | 查看注册、匹配、callback 链和 EventNext 实现方案 |
+| [F-03 Builder/Ops](../../../../../.agents/agent-docs/feature-impl/F_20261020_events_ev03-builder-ops.md) | 查看能力目录、动态访问和上下文隔离实现方案 |
+| [F-04 Build 集成](../../../../../.agents/agent-docs/feature-impl/F_events_ev04-event-bus-integration.md) | 查看 builtin、显式 Build、逐 Handler Ops 和集成验证 |
 | [Events 开发计划](events-development-plan.md) | 查看 EV-01～EV-04、M-01、M-02 的状态、负责人和验证记录 |
 
 Core 架构事实以当前代码、S-01 和 F-04 为准；M-01 / M-02 与真实平台状态以开发计划及对端计划为准。

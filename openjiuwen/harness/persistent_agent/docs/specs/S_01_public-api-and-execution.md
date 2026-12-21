@@ -8,7 +8,7 @@
 | 编号 / slug | S_01 / public-api-and-execution |
 | 关联模块 | [entries.py](../../execution/entries.py)、[participation.py](../../execution/participation.py)、[model_rail.py](../../execution/model_rail.py)、[RequestInput](../../schema/request.py)、[预算结果](../../schema/port_results.py) |
 | 最近一次修订日期 | 2026-10-24 |
-| 关联 feature | [F_05](../features/F_05_execution-entries.md)、[F_07](../features/F_07_group-participation.md)、[F_15](../features/F_15_tool-intent-before-side-effect.md)、[F_18](../features/F_18_output-handoff.md)、[F_24](../features/F_24_permission-confirmation.md)；[F_20](../features/F_20_continuation.md)（PA-18 联动修订） |
+| 关联 feature | [F_05](../../../../../.agents/agent-docs/feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md)、[F_07](../../../../../.agents/agent-docs/feature-impl/F_20261009_persistent-agent-group-participation_group-participation.md)、[F_15](../../../../../.agents/agent-docs/feature-impl/F_20261010_persistent-agent-workspace-and-tool-effects_tool-intent-before-side-effect.md)、[F_18](../../../../../.agents/agent-docs/feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md)、[F_24](../../../../../.agents/agent-docs/feature-impl/F_20261024_persistent-agent-execution-and-confirmation_permission-confirmation.md)；[F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md)（PA-18 联动修订） |
 | 设计依据 | [架构设计：执行入口](../designs/persistent-agent-architecture.md#42-执行入口与原生推理循环)、[主流程](../designs/persistent-agent-architecture.md#51-主流程)、[故障与结局](../designs/persistent-agent-architecture.md#81-故障影响错误分类与结局) |
 
 本规约维护正式执行入口、群消息参与判断、模型预算及结局判定，不维护底层构造、事件 Schema 或窗口存储格式。
@@ -104,11 +104,11 @@ GroupChatPort 的授权、消息与完整性规则由 [S_09](S_09_group-chat-and
 
 两种响应均先重新校验，再匹配完整调用归属和 model_call_id。ModelUsage 的 known 必须含两个非负 token 计数；unknown 必须无计数且有原因。report 响应中的 rejected 由宿主回报，当前 Rail 不把它转换为执行暂停；不得凭 report 返回或 model.completed 日志推导结算完成。
 
-原生模型预算由 PersistentModelCallRail 完成，优先级 10；它在正式 emitter 存在时工作，并在模型及工具调用前检查停止 / fatal。before_invoke 为本实例注入 core 的最终请求检查：系统提示、窗口消息、附件和工具定义全部装配后，依次执行换窗处理（启用 window_management 时，PA-11）、预算准入、模型调用。before_model_call 只保留停止 / fatal 检查，不再执行预算准入。每次实际重试都重新检查并申请新的 model_call_id；接缝返回的暂停结果不经模型异常重试。PA-18 不检查模型容量（2026-10-19 移除，见 [F_20](../features/F_20_continuation.md) D-09）。
+原生模型预算由 PersistentModelCallRail 完成，优先级 10；它在正式 emitter 存在时工作，并在模型及工具调用前检查停止 / fatal。before_invoke 为本实例注入 core 的最终请求检查：系统提示、窗口消息、附件和工具定义全部装配后，依次执行换窗处理（启用 window_management 时，PA-11）、预算准入、模型调用。before_model_call 只保留停止 / fatal 检查，不再执行预算准入。每次实际重试都重新检查并申请新的 model_call_id；接缝返回的暂停结果不经模型异常重试。PA-18 不检查模型容量（2026-10-19 移除，见 [F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md) D-09）。
 
 参与判断独立执行预算协议，不通过上述原生最终请求接缝。正式 execute / resume（新任务、正常确认恢复与续做）不要求容量配置；模型容量只在启用 window_management 时由 PA-11 使用，见 S_03、S_07。低层构造及通用 ReActAgent 的默认行为不变。
 
-停止、取消或致命错误后，控制 Rail 拒绝尚未调用的工具时，该调用的工具消息为“本次执行正在结束，该工具未调用。”；内部强制结束载荷只用于入口判断，不作为工具结果写入窗口。此说明不改变结局或承诺撤销已开始的外部操作，设计与独立验证见 [F_05](../features/F_05_execution-entries.md)。
+停止、取消或致命错误后，控制 Rail 拒绝尚未调用的工具时，该调用的工具消息为“本次执行正在结束，该工具未调用。”；内部强制结束载荷只用于入口判断，不作为工具结果写入窗口。此说明不改变结局或承诺撤销已开始的外部操作，设计与独立验证见 [F_05](../../../../../.agents/agent-docs/feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md)。
 
 ## 5. 跨接口执行流程与结局
 

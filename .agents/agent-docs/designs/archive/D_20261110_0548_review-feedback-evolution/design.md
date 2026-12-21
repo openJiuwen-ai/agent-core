@@ -97,7 +97,7 @@ flowchart LR
 
 协调器持有团队汇总锁，按游标取得尚未汇总的观察。仅将库中仍存在的目标 Skill 纳入已有 Skill 分组。每组通过挂载的团队演进 Rail 调用 `evolve_from_external_signals()`。该入口校验目标唯一、可用且符合 Skill 类型约束，复用同一并发闸、优化器、经验处理与持久化流程。自动保存开启时按原策略处理，否则发出标准审批请求。某一 Skill 组的演进异常会记录日志，其余组仍可处理。汇总正常走完时，两类观察的游标都推进到本批快照末尾，已捕获的单组失败也随本批消费。若已有 Skill 观察待处理但团队演进 Rail 缺失，协调器提前返回并保留游标。
 
-单个任务的反馈不会触发成员私有目录写入，也不会为该成员临时创建演进 Rail。该职责边界同时见 [F_79 的 D7](../../../features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md#d7演进-rail-不再落在成员私有目录)。[团队汇总](../../../../../openjiuwen/agent_teams/agent/scheduling/review_feedback_evolution.py) · [标准信号入口](../../../../../openjiuwen/harness/rails/evolution/skill_evolution_rail.py)
+单个任务的反馈不会触发成员私有目录写入，也不会为该成员临时创建演进 Rail。该职责边界同时见 [F_79 的 D7](../../../feature-impl/F_20260812_team-scoped-skill-library-and-visibility.md#d7演进-rail-不再落在成员私有目录)。[团队汇总](../../../../../openjiuwen/agent_teams/agent/scheduling/review_feedback_evolution.py) · [标准信号入口](../../../../../openjiuwen/harness/rails/evolution/skill_evolution_rail.py)
 
 ### 5.4 新 Skill 提案与审批
 
@@ -136,6 +136,6 @@ flowchart LR
 
 ## 11. 参考与交接
 
-- 直接实施和历史验证见 [F_73 Reviewer Feedback 驱动的 Skill 演进（F_20261107_1732_agent-teams-reviewer-feedback-skill-evolution-boundaries）](../../../features/agent_teams/F_73_reviewer-feedback-skill-evolution-boundaries.md)。
+- 直接实施和历史验证见 [F_73 Reviewer Feedback 驱动的 Skill 演进（F_20261107_1732_agent-teams-reviewer-feedback-skill-evolution-boundaries）](../../../feature-impl/F_20260806_reviewer-feedback-skill-evolution-boundaries.md)。
 - [Team Skill 单库与可见性](../D_20261110_0548_skill-visibility/design.md)维护库、授权和运行时视图。[任务图调度 D](../../proposals/D_20260820_agent-team-scheduled-dispatch/design.md)维护任务状态、验证和反馈出口。
 - 后续调整轨迹证据、归因或审批时，按第 6 节的职责和第 8 节的通过条件核对。实施经过和验证结果留在对应 F。

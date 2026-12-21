@@ -154,7 +154,7 @@ documents:
     references:
       openjiuwen/core: {disposition: mapped, targets: [logging], reason: 新增 logging，父级 agent-foundation；日志滚动备份复制失败仍截断活动文件文档关联 logging，保留原声明及代码路径。}
   bugfix/core_runtime/B_20261127_1737_traced-tool-timeout.md:
-    source_sha256: 19d649c2272ffc73f476ccb66c83ae0b6ba2ce7d4a35e8d054d5713c771a5f67
+    source_sha256: 7f4f8edd98aee9c8e5d799cadf99cd825bd00d9bd0be50a914f703786ef73145
     references:
       openjiuwen/core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
   bugfix/core_runtime/B_20261203_0012_windows-test-env-platform-gating.md:
@@ -199,11 +199,11 @@ documents:
     references:
       openjiuwen/symphony: {disposition: mapped, targets: *id001, reason: 新增 symphony，作为 Core 顶层逻辑模块，负责能力检索、能力编排与经验沉淀；两篇文档的 Symphony 及 shared/fingerprint 声明关联到该模块。}
   designs/active/D_20261110_1839_leader-external-harness/design.md:
-    source_sha256: 4965199947548bce69570bee757ef927a5017c78212cbb369d09e18a0b38e0a7
+    source_sha256: c08360739c7ec1c31c3a2a60112aca8f601b09c5e46eb9c5a7af7f1216f110e7
     references:
       harness_providers: {disposition: mapped, targets: [harness, external-harness], reason: 原登记已把共享 factory/io_adapter/telemetry 等文件归 harness，具体 Claude/Codex/DSH 归 external-harness。可按本文正文与 files 做文档级拆分，不能把整个根目录做成单一全局别名。}
   designs/active/D_20261125_1725_team-prompt-event-identity/design.md:
-    source_sha256: 1a5a16307cd8ca1039c3a9e4d458b6eea9790b34ac8d467988c3911fc5939353
+    source_sha256: 5ecb6166e526c1c2d6c726b5154fb10b8b01fe7430624c514251dfa1bfbf1a1c
     references:
       core/events: {disposition: mapped, targets: [events], reason: 新增 events，父级 agent-foundation，负责公共事件定义、发布与分发；ControllerAgent 专属事件处理仍归 controller。}
       core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
@@ -215,41 +215,41 @@ documents:
     source_sha256: e04ad6942ee7b8584818ec163cbab81d4c038edb408683eb335bce7f05f293bc
     references:
       <未声明>: {disposition: not-applicable, targets: [], reason: '目录说明、历史台账、迁移说明或脚手架样例，不是业务模块方案；应显示不适用/治理资料，保留原文，不因 modules: [] 补造业务归属。'}
-  features/F_20261104_1638_drop-llm-span-cost-attrs.md:
-    source_sha256: 0c693ae8c5f5c90d1ef23cc0a52f589fdbcabc84105659427fd5531176e29dd6
+  feature-impl/F_20261104_1638_drop-llm-span-cost-attrs.md:
+    source_sha256: 22c60fbc28a64aad73ca958abadc1c83fbca5aa329bb29bcccf7db647c276273
     references:
       openjiuwen/extensions/tracer_otel: {disposition: mapped, targets: *id002, reason: legacy-tracing 作为 observability 的逻辑子模块。observability 表达观测能力分类；父子关系不表示两套观测栈实现合并或共用 provider。}
       openjiuwen/harness_providers: {disposition: mapped, targets: [harness], reason: 原登记已把共享 factory/io_adapter/telemetry 等文件归 harness，具体 Claude/Codex/DSH 归 external-harness。可按本文正文与 files 做文档级拆分，不能把整个根目录做成单一全局别名。}
-  features/F_20261104_1720_tool-execution-environment.md:
-    source_sha256: 4529f26cff01b60804ddc4f4884ee70545090b2e923ed85cee7ba9522c443dfa
+  feature-impl/F_20261104_1720_tool-execution-environment.md:
+    source_sha256: 88b647dbd3e175d2480dd48a4ca948b15b1f4298f4a2a453aee63cf8a151a8d3
     references:
       core/sys_operation: {disposition: mapped, targets: [system-operations], reason: 新增 system-operations，父级 agent-foundation；负责统一文件、命令和代码执行接口及本地、沙箱执行环境适配。local/ 与 sandbox/ 作为实现范围，不另设逻辑子模块。}
-  features/F_20261104_2034_converge-tpot-attr-key.md:
-    source_sha256: 5ad97f0f278b420dd4aacd8148b70f3c07d5f141856794c879c2040b8c1e4c2d
+  feature-impl/F_20261104_2034_converge-tpot-attr-key.md:
+    source_sha256: 8d975928b4e44e7f386172f46db3aa1b0a3bf2139bf1fde321bcda3e04eb71e8
     references:
       openjiuwen/extensions/tracer_otel: {disposition: mapped, targets: *id002, reason: legacy-tracing 作为 observability 的逻辑子模块。observability 表达观测能力分类；父子关系不表示两套观测栈实现合并或共用 provider。}
-  features/F_20261105_1405_otel-decorator-llm-telemetry.md:
-    source_sha256: 6cb765d358f369674e445d8700c46fd2ffb2f9a68aa25c88af74bdbbde7b36bc
+  feature-impl/F_20261105_1405_otel-decorator-llm-telemetry.md:
+    source_sha256: 9cc38151802eb831da518ebf27a3785f67aa8c4ec5fdc783f404cc37b8f01588
     references:
       core.session.tracer: {disposition: mapped, targets: [session], reason: 正文与 files 明确是 openjiuwen/core/session/tracer/decorator.py；可先归一化 Python 命名空间，再复用原 session 目录登记。仅作为历史关联，不合并两套 OTel 栈。}
       core.runner.resources_manager: {disposition: mapped, targets: [resource-management], reason: 新增 resource-management，父级 agent-foundation，承接 Runner 公共运行资源的注册、获取、移除与标签管理；相关遥测文档中的资源管理声明关联此模块。}
       extensions.tracer_otel: {disposition: mapped, targets: *id002, reason: legacy-tracing 作为 observability 的逻辑子模块。observability 表达观测能力分类；父子关系不表示两套观测栈实现合并或共用 provider。}
-  features/F_20261124_1707_checkpoint-step-resume-develop.md:
-    source_sha256: 5aa9bd1a5f32589c7edea0eb782af35d4249b01eb274b437f5d610dc7ab44b31
+  feature-impl/F_20261124_1707_checkpoint-step-resume-develop.md:
+    source_sha256: 8f4fb3377e531e335909b7a94468f93ad2608065cb242d4bfbc0fe27fd69c65c
     references:
       openjiuwen/core/single_agent/agents: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
-  features/F_20261125_1828_team-prompt-event-identity.md:
-    source_sha256: 3af2c410bdd02d9b3669363f84fc8fb78569eb69dd966fee83f13e27a4680f48
+  feature-impl/F_20261125_1828_team-prompt-event-identity.md:
+    source_sha256: 570d1c329f85298d383e1e0db0eb0f1751d9ce10b20f23db24e90ad6c3a1c270
     references:
       core/events: {disposition: mapped, targets: [events], reason: 新增 events，父级 agent-foundation，负责公共事件定义、发布与分发；ControllerAgent 专属事件处理仍归 controller。}
       core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
-  features/F_20261204_1150_tool-call-timeout.md:
-    source_sha256: e0a65411476218ad1962e7ffdff7fa7edd0010371b45a2fe07f00de2517a327f
+  feature-impl/F_20261204_1150_tool-call-timeout.md:
+    source_sha256: dc676b11159260bd85fbd84b33ef44bcd34d039c35120a0c558522e5211dc4ba
     references:
       openjiuwen/core/foundation/tool: {disposition: mapped, targets: [tooling], reason: 新增 tooling，父级 agent-foundation，负责公共工具定义、调用与执行契约；MCP 的逻辑归属单独确认。}
       openjiuwen/core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
-  features/F_20261204_1654_mcp-server-tls.md:
-    source_sha256: c5cf68b6826c49378adc795e5de43e723ec5d1c14bb332502b90209afdbff387
+  feature-impl/F_20261204_1654_mcp-server-tls.md:
+    source_sha256: 608a1432156b8cbf528a66ac85249da157dad027b65fb04c5afda7fba50d146b
     references:
       openjiuwen/core/foundation/tool/mcp: {disposition: mapped, targets: [mcp], reason: 新增 mcp，父级 tooling，负责 MCP 工具服务的连接、协议适配与传输安全。}
   specs/core_runtime/S_02_session-step-checkpoints.md:

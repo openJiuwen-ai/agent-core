@@ -184,7 +184,7 @@ result = await bus.trigger(
 
 平台预置 Handler 放在 `builtins/event_handlers/`，由 Bootstrap 自动调用 `register(bus)`。个人扩展不写入预置目录，由扩展运行时调用公共注册接口。
 
-Handler 需要读取所属包信息时，参见 [F_06 的使用说明](../features/F_06_ops-package.md#5-使用方式与实现)。
+Handler 需要读取所属包信息时，参见 [F_06 的使用说明](../../../../../.agents/agent-docs/feature-impl/F_20261030_events_ops-package.md#5-使用方式与实现)。
 
 ### 4.2 注意事项
 
@@ -515,7 +515,7 @@ def create_call_tool(bus: ExtensionEventBus) -> OpsMethod:
 
 Handler 可使用预置的 `ops.package` 能力读取所属包的根目录和包 ID。
 方法说明、调用前提、Handler 示例及登记流程见
-[F_06 包信息读取能力](../features/F_06_ops-package.md#5-使用方式与实现)。
+[F_06 包信息读取能力](../../../../../.agents/agent-docs/feature-impl/F_20261030_events_ops-package.md#5-使用方式与实现)。
 
 <a id="55-内置-store-能力"></a>
 
@@ -523,7 +523,7 @@ Handler 可使用预置的 `ops.package` 能力读取所属包的根目录和包
 
 `ops.store.get/set/delete/keys` 通过同名事件访问宿主配置的包持久化存储。
 输入、输出、匹配与失败规则见 [S_02](../specs/S_02_store.md)，
-实现与验证见 [F_14](../features/F_14_ops-store.md)。宿主通过 `Registry.init(store=JsonStore(directory))`
+实现与验证见 [F_14](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ops-store.md)。宿主通过 `Registry.init(store=JsonStore(directory))`
 注入明确目录，插件不需要传目录或包 ID。监听 store 事件时调用 next 获取下游结果，避免同名 Ops 递归。
 
 <a id="56-内置-agent-能力"></a>
@@ -551,7 +551,7 @@ registered = await ops.agent.register(config)
 ```
 
 上例展示最小类型声明；实际任务需要的工具、工作区及系统操作等资源由注册方配置。
-完整配置责任、重复登记和拒绝规则见 [F_10 agent.register](../features/F_10_ev10-agent-register-ops.md)。
+完整配置责任、重复登记和拒绝规则见 [F_10 agent.register](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ev10-agent-register-ops.md)。
 
 #### 6.3.2 `ops.agent.spawn(request)`：创建实例并提交任务
 
