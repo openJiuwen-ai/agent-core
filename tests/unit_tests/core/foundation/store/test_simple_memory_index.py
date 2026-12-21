@@ -486,6 +486,73 @@ class TestSimpleMemoryIndexWriteOperations:
         assert all_hits[0][0].type == "episodic"
 
 
+class _YieldingKV(InMemoryKVStore):
+    """KV store that yields to the event loop around reads/writes.
+
+    Exposes the read-append-write interleaving that a concurrent caller sees
+    without depending on SQLite/database timing.
+    """
+
+    async def get(self, key: str):
+        value = await super().get(key)
+        await asyncio.sleep(0)
+        return value
+
+    async def set(self, key: str, value):
+        await asyncio.sleep(0)
+        await super().set(key, value)
+
+
+class TestSimpleMemoryIndexConcurrentTracking:
+    """Concurrent tracking-key mutations must not lose updates."""
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_concurrent_add_memories_keeps_all_tracking_ids(vec, emb):
+        kv = _YieldingKV()
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        docs = [
+            MemoryDoc(id=_make_id(i), text=f"m{i}", type="semantic", timestamp=ts)
+            for i in range(1, 6)
+        ]
+
+        await asyncio.gather(*(idx.add_memories("u", "s", [d]) for d in docs))
+
+        listed = await idx.list_memories("u", "s", 0, 100)
+        global_ids = await kv.get("UMD/u/s/ids")
+        type_ids = await kv.get("UMD/u/s/semantic/ids")
+
+        assert sorted(doc.id for doc in listed) == sorted(d.id for d in docs)
+        assert sorted(SimpleMemoryIndex._parse_all_ids(global_ids.decode())) == sorted(d.id for d in docs)
+        assert sorted(SimpleMemoryIndex._parse_all_ids(type_ids.decode())) == sorted(d.id for d in docs)
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_concurrent_add_and_delete_keeps_tracking_consistent(vec, emb):
+        kv = _YieldingKV()
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        docs = [
+            MemoryDoc(id=_make_id(i), text=f"m{i}", type="semantic", timestamp=ts)
+            for i in range(1, 7)
+        ]
+        await idx.add_memories("u", "s", docs[:2])
+
+        await asyncio.gather(
+            idx.add_memories("u", "s", docs[2:4]),
+            idx.add_memories("u", "s", docs[4:6]),
+            idx.delete_memories("u", "s", [docs[0].id]),
+        )
+
+        listed = await idx.list_memories("u", "s", 0, 100)
+        listed_ids = sorted(doc.id for doc in listed)
+        assert listed_ids == sorted(d.id for d in docs[1:])
+        losing = await kv.get("UMD/u/s/ids")
+        assert losing is not None
+        assert sorted(SimpleMemoryIndex._parse_all_ids(losing.decode())) == listed_ids
+
+
 # ===========================================================================
 #  Phase 3: SimpleMemoryIndex with AesStorageCodec
 # ===========================================================================

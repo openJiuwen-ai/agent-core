@@ -16,6 +16,7 @@ Legacy data layout
 - Vector schema:   ``id`` (VARCHAR) + ``embedding`` (FLOAT_VECTOR)
 """
 
+import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
@@ -66,6 +67,7 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         self._schema_version = 0
         self._backups: dict[str, dict[str, Any]] = {}
         self._codec: StorageCodec | None = None
+        self._tracking_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     def set_embedding_model(self, embedding_model: Any) -> None:
         self._embedding_model = embedding_model
@@ -154,37 +156,53 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                 return raw[:s] + raw[e:]
         return raw
 
+    def _tracking_lock(self, user_id: str, scope_id: str) -> asyncio.Lock:
+        """Per-scope lock serializing tracking-index read-modify-write updates.
+
+        Tracking keys hold a flat list of memory IDs; an unlocked read-append-set
+        loses concurrent appends (or resurrects deleted IDs), so every mutation
+        of the ``{user}/{scope}`` tracking keys runs under this lock.
+        """
+        key = (user_id, scope_id)
+        lock = self._tracking_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._tracking_locks[key] = lock
+        return lock
+
     async def _add_id_to_tracking(
         self, user_id: str, scope_id: str, mem_id: str, mem_type: str,
     ) -> None:
-        # Global IDs
-        key = self._kv_ids_key(user_id, scope_id)
-        val = await self._read_tracking_value(key, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR) or ""
-        if mem_id not in self._parse_all_ids(val):
-            await self._kv_store.set(key, self._write_kv_value(self._append_id(val, mem_id)))
-        # Type-specific IDs
-        tkey = self._kv_ids_key(user_id, scope_id, mem_type)
-        tval = await self._read_tracking_value(tkey, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR) or ""
-        if mem_id not in self._parse_all_ids(tval):
-            await self._kv_store.set(tkey, self._write_kv_value(self._append_id(tval, mem_id)))
+        async with self._tracking_lock(user_id, scope_id):
+            # Global IDs
+            key = self._kv_ids_key(user_id, scope_id)
+            val = await self._read_tracking_value(key, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR) or ""
+            if mem_id not in self._parse_all_ids(val):
+                await self._kv_store.set(key, self._write_kv_value(self._append_id(val, mem_id)))
+            # Type-specific IDs
+            tkey = self._kv_ids_key(user_id, scope_id, mem_type)
+            tval = await self._read_tracking_value(tkey, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR) or ""
+            if mem_id not in self._parse_all_ids(tval):
+                await self._kv_store.set(tkey, self._write_kv_value(self._append_id(tval, mem_id)))
 
     async def _remove_id_from_tracking(
         self, user_id: str, scope_id: str, mem_id: str, mem_type: str | None,
     ) -> None:
-        await self._remove_id_from_global_tracking(user_id, scope_id, mem_id)
-        if mem_type:
-            await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, mem_type)
-            return
-        # The record's type is unrecoverable (corrupt payload or a missing
-        # mem_type field): clean the id from every per-type index of the scope
-        # so no dangling entry is left behind.
-        prefix = (f"{self._KV_PREFIX}{self._KV_SEP}{user_id}{self._KV_SEP}"
-                  f"{scope_id}{self._KV_SEP}")
-        all_kv = await self._kv_store.get_by_prefix(prefix)
-        for key in all_kv:
-            parts = key.split(self._KV_SEP)
-            if len(parts) == 5 and parts[4] == self._IDS_SUFFIX:
-                await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, parts[3])
+        async with self._tracking_lock(user_id, scope_id):
+            await self._remove_id_from_global_tracking(user_id, scope_id, mem_id)
+            if mem_type:
+                await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, mem_type)
+                return
+            # The record's type is unrecoverable (corrupt payload or a missing
+            # mem_type field): clean the id from every per-type index of the scope
+            # so no dangling entry is left behind.
+            prefix = (f"{self._KV_PREFIX}{self._KV_SEP}{user_id}{self._KV_SEP}"
+                      f"{scope_id}{self._KV_SEP}")
+            all_kv = await self._kv_store.get_by_prefix(prefix)
+            for key in all_kv:
+                parts = key.split(self._KV_SEP)
+                if len(parts) == 5 and parts[4] == self._IDS_SUFFIX:
+                    await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, parts[3])
 
     async def _remove_id_from_global_tracking(self, user_id: str, scope_id: str, mem_id: str) -> None:
         key = self._kv_ids_key(user_id, scope_id)
@@ -463,7 +481,8 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                 await self._add_id_to_tracking(user_id, scope_id, doc.id, mem_type)
 
         for mem_id, old_type in old_types_by_id.items():
-            await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, old_type)
+            async with self._tracking_lock(user_id, scope_id):
+                await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, old_type)
             old_col = self._get_collection_name(user_id, scope_id, old_type)
             if await self._vector_store.collection_exists(old_col):
                 await self._vector_store.delete_docs_by_ids(old_col, [mem_id])
@@ -553,7 +572,8 @@ class SimpleMemoryIndex(BaseMemoryIndex):
             kv_key = self._kv_mem_key(user_id, scope_id, mid)
             stored = await self._kv_store.get(kv_key)
             if stored is None:
-                await self._remove_id_from_global_tracking(user_id, scope_id, mid)
+                async with self._tracking_lock(user_id, scope_id):
+                    await self._remove_id_from_global_tracking(user_id, scope_id, mid)
                 continue
             raw = self._read_kv_value(stored)
 
