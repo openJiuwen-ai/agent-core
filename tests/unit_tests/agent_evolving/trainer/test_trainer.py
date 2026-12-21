@@ -121,6 +121,26 @@ class TestTrainerApplyUpdates:
     """Test apply_updates static method (public API)."""
 
     @staticmethod
+    def test_train_with_corrupt_checkpoint_starts_fresh(tmp_path):
+        """An unreadable resume checkpoint logs and trains from scratch, not crash."""
+        updater = create_mock_updater()
+        evaluator = create_mock_evaluator()
+        checkpoint_dir = tmp_path / "ckpt"
+        checkpoint_dir.mkdir()
+        (checkpoint_dir / "latest.json").write_text('{"version": "v1", "run_i', encoding="utf-8")
+        trainer = Trainer(
+            updater=updater,
+            evaluator=evaluator,
+            checkpoint_dir=str(checkpoint_dir),
+            resume_from=str(checkpoint_dir / "latest.json"),
+        )
+        agent = create_mock_agent()
+        case_loader = create_case_loader()
+        result = trainer.train(agent=agent, train_cases=case_loader, num_iterations=1)
+        assert result is agent
+        updater.bind.assert_called()
+
+    @staticmethod
     def test_empty_updates():
         """Empty updates does nothing."""
         op = MagicMock()
@@ -159,6 +179,56 @@ class TestTrainerApplyUpdates:
         op = MagicMock()
         Trainer.apply_updates({"op1": op}, updates)
         op.set_parameter.assert_not_called()
+
+
+class _RecordingOperator:
+    """Minimal operator double tracking parameter state transitions."""
+
+    def __init__(self, operator_id: str, base: dict):
+        self.operator_id = operator_id
+        self.state = dict(base)
+
+    def get_state(self):
+        return dict(self.state)
+
+    def load_state(self, state):
+        self.state = dict(state)
+
+    def set_parameter(self, name, value):
+        self.state = {**self.state, name: value}
+
+
+class TestSelectBestCandidateOnVal:
+    """Candidate evaluation must leave operator state consistent on failure."""
+
+    @staticmethod
+    def test_failed_candidate_evaluation_restores_base_state():
+        """A candidate whose evaluation crashes must not leave its mutations applied."""
+        trainer = Trainer(updater=create_mock_updater(), evaluator=create_mock_evaluator())
+        op = _RecordingOperator("llm_op", {"system_prompt": "base"})
+        operators = {"llm_op": op}
+        base_state = trainer._snapshot_operators_state(operators)
+
+        calls = {"n": 0}
+
+        def flaky_evaluate(agent, cases):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise RuntimeError("judge crashed")
+            return 0.5, []
+
+        trainer.evaluate = flaky_evaluate
+        candidates = [
+            {("llm_op", "system_prompt"): "cand-1"},
+            {("llm_op", "system_prompt"): "cand-2"},
+        ]
+
+        with pytest.raises(RuntimeError, match="judge crashed"):
+            trainer._select_best_candidate_on_val(
+                agent=object(), operators=operators, candidates=candidates, val_cases=None,
+            )
+
+        assert op.state == base_state["llm_op"]
 
 
 class TestTrainerPredict:

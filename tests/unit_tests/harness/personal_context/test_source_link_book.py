@@ -46,6 +46,29 @@ def test_known_target_rewrites_after_page_moves_and_unknown_target_is_text(tmp_p
     assert f"../../../sources/{sid}.md" in result
     assert "Missing（原文链接：../other.md）" in result
     assert "pcs-source-link:" not in result
+    token, book = api.register_source_links("[preview](../README.md)", "C:/docs/zh/a.md")
+    for content, expected in (
+        (f"[!{token}][link]\n\n[link]: https://example.test", "[![preview]"),
+        (f"![图中 [封面] {token}](cover.png)", "![图中 [封面] [preview]"),
+    ):
+        page.write_text(content, encoding="utf-8")
+        api.resolve_source_links(context, final_context_root=context, source_root=source, book=book)
+        text = page.read_text(encoding="utf-8")
+        assert text.startswith(expected) and f"../../../sources/{sid}.md" in text
+        assert "pcs-source-link:" not in text
+
+    original = (
+        "<!-- 注释 `\n```\n[not-a-definition]: ignore.md\n-->\n\n"
+        "[note]: see [read `]`](https://example.org/notes(v2).md)\n\n"
+        '[see][guide]\n\n[guide]: https://example.org/guide.md "Use `x`"\n'
+    )
+    tokenized, records = api.register_source_links(original, "https://example.org/base.md")
+    page.write_text(tokenized, encoding="utf-8")
+    api.resolve_source_links(context, final_context_root=context, source_root=source, book=records)
+    text = page.read_text(encoding="utf-8")
+    assert len(records) == 2 and text.startswith(original.split("\n\n", 1)[0])
+    assert "[note]: see [read &#96;&#93;&#96;](<https://example.org/notes%28v2%29.md>)" in text
+    assert "[see](<https://example.org/guide.md>)" in text and "pcs-source-link:" not in text
 
 
 def test_unknown_book_token_is_rejected(tmp_path: Path):
@@ -77,12 +100,22 @@ def test_raw_program_like_link_cannot_impersonate_a_registered_target(tmp_path: 
     assert "原文链接" in page.read_text(encoding="utf-8")
 
 
-def test_link_tokens_in_code_examples_are_not_active(tmp_path: Path):
-    literal = "`[example](pcs-source-link:" + "a" * 32 + ")`"
+def test_link_tokens_in_text_examples_are_not_active(tmp_path: Path):
+    api = module()
+    target = "pcs-source-link:" + "a" * 32
+    text = (
+        f"Use pcs-source-link: in prose.\n\n"
+        f"<!-- <a href={target}>draft</a> -->\n\n"
+        f"`[example]({target})\ncontinue code`\n\n"
+        f"```text\n[example]({target})\n```\n\n"
+        f"<span title='[x]({target})' data-href='{target}'>x</span>\n\n"
+        f'[read](guide.md "say \\"good )\\" [x]({target})")\n\n'
+        f'[name]: notes.md "say \\"good )\\" [x]({target})"\n'
+    )
     page = tmp_path / "a.md"
-    page.write_text(literal, encoding="utf-8")
-    module().resolve_source_links(tmp_path, final_context_root=tmp_path, source_root=tmp_path / "sources", book={})
-    assert page.read_text(encoding="utf-8") == literal
+    page.write_text(text, encoding="utf-8")
+    api.resolve_source_links(tmp_path, final_context_root=tmp_path, source_root=tmp_path / "sources", book={})
+    assert page.read_text(encoding="utf-8") == text
 
 
 def test_record_tampering_is_rejected_before_filesystem_stage():
@@ -90,3 +123,25 @@ def test_record_tampering_is_rejected_before_filesystem_stage():
     next(iter(book.values()))["resolved_target"] = "C:/other.md"
     with pytest.raises(Exception, match="source link record identity is invalid"):
         module().collect_source_link_book([{"source_links": book}])
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "[x](pcs-source-link:)",
+        "[x](pcs-source-link:abc",
+        "![alt [doc](<pcs-source-link:abc>)](cover.png)",
+        "[x]: pcs-source-link:abc trailing",
+        "[x]:\n  pcs-source-link:abc",
+        "<pcs-source-link:abc>",
+        "<a href=pcs-source-link:abc>x</a>",
+        '[x](safe "draft" pcs-source-link:abc)',
+        "[x](note(v2)/pcs-source-link:abc)",
+    ],
+)
+def test_malformed_token_inside_a_link_target_is_rejected(tmp_path: Path, target: str):
+    page = tmp_path / "a.md"
+    page.write_text(target, encoding="utf-8")
+    with pytest.raises(Exception, match="malformed or unregistered source link"):
+        module().resolve_source_links(tmp_path, final_context_root=tmp_path, source_root=tmp_path / "sources", book={})
+    assert page.read_text(encoding="utf-8") == target

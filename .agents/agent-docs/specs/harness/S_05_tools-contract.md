@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -120,6 +120,12 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
    - worktree：`WorktreeManager` / `WorktreeConfig` / `WorktreeLifecyclePolicy` +
      `EnterWorktreeTool` / `ExitWorktreeTool`（`tools/worktree/`）。
    - shell：`BashTool` / `PowerShellTool` / `CodeTool`（`tools/shell/` + `code.py`）。
+     本地 Windows 前台 Bash（auto / powershell）及 PowerShell 对可识别的单条字面量
+     `Start-Process -Verb RunAs` 即使省略 `-Wait` 也等待子进程退出，不在启动时返回。
+     超时不代表提权进程已停止。原命令先经权限、白名单、沙箱检查；
+     invoke 与 stream 末态使用同一 `data.windows_elevation`，启动错误码与子进程退出码分离。
+     仅启动阶段的 Win32 1223 表示取消，5 表示访问被拒；无有效状态或等待超时为 unknown。
+     不从普通失败自动提权，不重试，不处理密码。见 [修复记录](../../bugfix/harness/B_20261218_1144_windows-uac-result.md)。
      Bash / PowerShell 前台命令的执行期限取输入 `timeout`，经校验后默认 300 秒，
      上限分别由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` / `POWER_SHELL_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
      流式执行均直接使用调用方传入的期限，不再读取 `JW_EXECUTE_CMD_MAX_TIMEOUT` 截断。
@@ -177,7 +183,8 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
     `ToolMessage` 时对工具实例调用 `render_for_llm(result)`；结构化结果原样留在
     `ToolCallInputs.tool_result` 给 rail / 事件 / 日志。默认实现（`render_tool_output`）：成功取
     `data["content"]`（`data` 为字符串直接用，无 `content` 的其它载荷序列化为 JSON），失败取
-    `error`（为空回落载荷），空结果给占位文本；非 `ToolOutput` 结果为 `str(output)`。
+    `error`（为空回落载荷），空结果给占位文本；非 `ToolOutput` 结果为 `str(output)`，
+    带 `multimodal` 列表的裸 dict 除外：去掉 `multimodal` 后按上面的载荷规则渲染，base64 不进文本。
     - `data` 没有 `content` 的工具**必须覆写** `render_for_llm` 给出纯文本，JSON 兜底只是最后防线；
       浏览器 runtime 工具例外——`BrowserRuntimeRail` 按 JSON 解析其消息，保持默认 JSON。
     - 返回裸 dict 的工具（todo / goal）不改返回形态（CLI todo 视图解析其 `str()`），只覆写渲染。
@@ -204,8 +211,12 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
       不进 `model_dump` / `str()`，只由 `ToolCallTool.render_for_llm` 读取。目标结果带
       `data["multimodal"]` 时，包装器把这份图片列表移到自身 `data["multimodal"]`（嵌套的
       `result` 不再带它），图片照常送达模型，且只序列化一次。
-    - 工具图片走 `data["multimodal"]`（`type="image"`、`data_url`）：代理在该批工具消息之后追加
-      一条用户消息交给模型。图片项带 `"keep_in_context": False` 时，只在模型对它作出回答之前出现
+    - 工具图片走 `data["multimodal"]`（`type="image"`、`data:image/` 开头的 `data_url`，判定由
+      `tool_result_image_items` 统一给出）：代理在该批工具消息之后追加
+      一条用户消息交给模型。该消息带元数据 origin `harness_internal`、source kind `tool_result_images`
+      （`OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES`），不是用户请求：找用户请求或新一轮时
+      按元数据识别，不匹配说明文字。结果本身是裸 dict 时读其顶层 `multimodal`（`BrowserRuntimeRail` 把
+      结果解包为 dict；它写工具消息文本、回执和证据时先取出图片，结束后再放回）。图片项带 `"keep_in_context": False` 时，只在模型对它作出回答之前出现
       在发给模型的窗口里；之后窗口中该图片替换为一句说明文字。存储的上下文不改，失败重试、暂停
       恢复时图片仍在。不带该键的图片每次都发送。
     - 外部协议出口（team MCP server / Claude SDK MCP / skill CLI / 被动成员执行器）同样调用
@@ -329,6 +340,14 @@ class WorktreeLifecyclePolicy(str, Enum): ...
   依次识别 `main/master/develop`、最后才是当前分支）→ 缺失时 fetch → fetch 成功也须再次
   解析 `origin/<branch>`，失败回退本地 HEAD，不用不受控的 `FETCH_HEAD`。两种解析都以已
   解析的固定 SHA 创建工作树，展示元数据保留基线引用名，不切换或修改用户分支。
+
+### EditFileTool 后端条件写
+
+普通编辑仅在文件系统明确声明 `supports_conditional_write=True` 时传入
+`expected_content_sha256`；未声明支持的后端使用普通写入，保留读前检查、文件变更检查及原有编辑锁。
+普通写入的检查与写入之间仍有竞争窗口，不承诺跨进程原子比较更新。
+显式配置 `enable_conditional_writes=True` 的调用仍要求后端支持条件写，否则失败且不执行写入。
+支持条件写的后端继续使用 SHA 校验，版本冲突不得覆盖其他写入者的内容。
 
 ## 数据结构
 

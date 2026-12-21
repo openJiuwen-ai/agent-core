@@ -223,6 +223,107 @@ def test_assistant_add_renumbers_appended_stream_tool_calls():
     assert [tool_call.index for tool_call in result.tool_calls] == [0, 1]
 
 
+def test_assistant_add_disables_index_match_after_provider_reuses_index():
+    """A provider that reports index 0 for every call must not merge into call 0."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_1", type="function", name="read_file", arguments="", index=0)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_2", type="function", name="write_file", arguments="", index=0)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"file_path":"a.txt"}', index=0)],
+    )
+
+    result = chunk1 + chunk2 + chunk3
+
+    assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
+    assert result.tool_calls[0].arguments == ""
+    assert result.tool_calls[1].arguments == '{"file_path":"a.txt"}'
+
+
+def test_assistant_add_uses_late_provider_index_for_call_without_index():
+    """A call established without an index can be found by a later fragment's index."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_1", type="function", name="read_file", arguments="")],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"a":1}', index=0)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_2", type="function", name="write_file", arguments="", index=1)],
+    )
+    chunk4 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"b":2}', index=1)],
+    )
+
+    result = chunk1 + chunk2 + chunk3 + chunk4
+
+    assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
+    assert result.tool_calls[0].arguments == '{"a":1}'
+    assert result.tool_calls[1].arguments == '{"b":2}'
+
+
+def test_assistant_add_matches_local_index_for_calls_established_without_index():
+    """Calls created together without indexes still accept indexed fragments."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(id="call_1", type="function", name="read_file", arguments=""),
+            ToolCall(id="call_2", type="function", name="write_file", arguments=""),
+        ],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"b":2}', index=1)],
+    )
+
+    result = chunk1 + chunk2
+
+    assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
+    assert result.tool_calls[0].arguments == ""
+    assert result.tool_calls[1].arguments == '{"b":2}'
+
+
+def test_assistant_add_matches_indexed_fragment_when_calls_have_no_index():
+    """Indexed fragments must not fall through to the last call when positions are known."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(id="call_1", type="function", name="read_file", arguments=""),
+            ToolCall(id="call_2", type="function", name="write_file", arguments=""),
+        ],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"a":1}', index=0)],
+    )
+
+    result = chunk1 + chunk2
+
+    assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
+    assert result.tool_calls[0].arguments == '{"a":1}'
+    assert result.tool_calls[1].arguments == ""
+
+
 def test_assistant_add_merges_tool_calls_without_id():
     """Test that __add__ merges tool calls without ID."""
     tc1 = ToolCall(id=None, type="function", name="func", arguments="{", index=0)
@@ -244,6 +345,166 @@ def test_assistant_add_merges_tool_calls_without_id():
     assert result.tool_calls[0].name == "func"
     assert result.tool_calls[0].arguments == '{"x": 1}'
     assert result.tool_calls[0].index == 0
+
+
+def test_assistant_add_merges_interleaved_parallel_tool_calls():
+    """Fragments must follow their index, not the last tool call in the list."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(id="call_1", type="function", name="read_file", arguments="", index=0),
+            ToolCall(id="call_2", type="function", name="write_file", arguments="", index=1),
+        ],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"file_path":"a.txt"}', index=0)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(
+                id="",
+                type="function",
+                name="",
+                arguments='{"file_path":"b.txt","content":"x"}',
+                index=1,
+            )
+        ],
+    )
+
+    result = chunk1 + chunk2 + chunk3
+
+    assert [(tc.id, tc.name, tc.arguments, tc.index) for tc in result.tool_calls] == [
+        ("call_1", "read_file", '{"file_path":"a.txt"}', 0),
+        ("call_2", "write_file", '{"file_path":"b.txt","content":"x"}', 1),
+    ]
+
+
+def test_assistant_add_merges_fragment_for_earlier_parallel_call():
+    """A late fragment for call 0 must not be appended to call 1."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_1", type="function", name="read_file", arguments="", index=0)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_2", type="function", name="write_file", arguments="", index=1)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"file_path":"a.txt"}', index=0)],
+    )
+    chunk4 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(
+                id="",
+                type="function",
+                name="",
+                arguments='{"file_path":"b.txt","content":"x"}',
+                index=1,
+            )
+        ],
+    )
+
+    result = chunk1 + chunk2 + chunk3 + chunk4
+
+    assert [(tc.id, tc.arguments, tc.index) for tc in result.tool_calls] == [
+        ("call_1", '{"file_path":"a.txt"}', 0),
+        ("call_2", '{"file_path":"b.txt","content":"x"}', 1),
+    ]
+
+
+def test_assistant_add_preserves_unique_provider_index_for_out_of_order_calls():
+    """Calls established out of order keep the provider index used by later fragments."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_1", type="function", name="read_file", arguments="", index=1)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_0", type="function", name="write_file", arguments="", index=0)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"file_path":"b.txt"}', index=1)],
+    )
+    chunk4 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(
+                id="",
+                type="function",
+                name="",
+                arguments='{"file_path":"a.txt","content":"x"}',
+                index=0,
+            )
+        ],
+    )
+
+    result = chunk1 + chunk2 + chunk3 + chunk4
+
+    assert [(tc.id, tc.arguments, tc.index) for tc in result.tool_calls] == [
+        ("call_1", '{"file_path":"b.txt"}', 1),
+        ("call_0", '{"file_path":"a.txt","content":"x"}', 0),
+    ]
+
+
+def test_assistant_add_merges_by_id_when_fragment_arrives_out_of_order():
+    """Providers that repeat the call id must still merge into the right call."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_1", type="function", name="read_file", arguments="{", index=0)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_2", type="function", name="write_file", arguments="{}", index=1)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_1", type="function", name="", arguments='"q":1}', index=0)],
+    )
+
+    result = chunk1 + chunk2 + chunk3
+
+    assert [(tc.id, tc.arguments, tc.index) for tc in result.tool_calls] == [
+        ("call_1", '{"q":1}', 0),
+        ("call_2", "{}", 1),
+    ]
+
+
+def test_assistant_add_merges_legacy_fragments_without_id_or_index():
+    """Old streams without id/index still concatenate into the last call."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id=None, type="function", name="func", arguments="{", index=None)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id=None, type="function", name="", arguments='"x":1}', index=None)],
+    )
+
+    result = chunk1 + chunk2
+
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].arguments == '{"x":1}'
 
 
 def test_assistant_add_copies_tool_call_with_index():
@@ -321,6 +582,15 @@ def test_assistant_add_keeps_latest_non_empty_metadata():
     result = chunk1 + chunk2 + chunk3
 
     assert result.metadata == chunk2.metadata
+
+
+def test_assistant_add_keeps_the_metadata_keys_of_both_chunks():
+    blocks = {"anthropic_content_blocks": [{"type": "thinking", "thinking": "a"}]}
+    items = {"responses_items": {"version": 1, "items": []}}
+
+    result = AssistantMessageChunk(content="", metadata=blocks) + AssistantMessageChunk(content="", metadata=items)
+
+    assert result.metadata == {**blocks, **items}
 
 
 @pytest.mark.parametrize(

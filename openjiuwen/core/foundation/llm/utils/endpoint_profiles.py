@@ -4,16 +4,36 @@
 from copy import deepcopy
 from typing import Any, Callable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.foundation.llm.reasoning import provider_key
 from openjiuwen.core.foundation.llm.schema.config import (
     LLMAuthMode,
     LLMApiMode,
     ModelClientConfig,
     ProviderType,
 )
+from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host
+
+
+class ResponsesEndpointRules(BaseModel):
+    """One row of the Responses rules table: what one kind of Responses endpoint accepts.
+
+    Each endpoint profile carries its row, and :func:`resolve_responses_rules` picks the row
+    for a model config. A field arrives with the feature that reads it; the ``default`` row
+    keeps today's requests.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str = "default"
+
+
+DEFAULT_RESPONSES_RULES = ResponsesEndpointRules()
+# The ChatGPT-login backend has no endpoint profile of its own.
+CHATGPT_RESPONSES_RULES = ResponsesEndpointRules(name="chatgpt")
 
 
 class EndpointProfile(BaseModel):
@@ -28,6 +48,7 @@ class EndpointProfile(BaseModel):
     response_transforms: list[str] = Field(default_factory=list)
     stream_transforms: list[str] = Field(default_factory=list)
     extensions: dict[str, Any] = Field(default_factory=dict)
+    responses_rules: ResponsesEndpointRules = DEFAULT_RESPONSES_RULES
 
 
 def model_requires_reasoning_content(model: Any) -> bool:
@@ -47,23 +68,23 @@ MESSAGE_TRANSFORMS: dict[str, Callable[[list[dict]], list[dict]]] = {
 
 
 ENDPOINT_PROFILES: dict[str, EndpointProfile] = {
-    "openai": EndpointProfile(name="openai"),
+    "openai": EndpointProfile(name="openai", responses_rules=ResponsesEndpointRules(name="openai")),
     "openai_compatible": EndpointProfile(name="openai_compatible"),
-    "deepseek": EndpointProfile(name="deepseek"),
-    "openrouter": EndpointProfile(name="openrouter"),
+    "deepseek": EndpointProfile(name="deepseek", responses_rules=ResponsesEndpointRules(name="deepseek")),
+    "openrouter": EndpointProfile(name="openrouter", responses_rules=ResponsesEndpointRules(name="openrouter")),
     "siliconflow": EndpointProfile(name="siliconflow"),
-    "dashscope": EndpointProfile(name="dashscope"),
-    "moonshot": EndpointProfile(name="moonshot"),
+    "dashscope": EndpointProfile(name="dashscope", responses_rules=ResponsesEndpointRules(name="dashscope")),
+    "moonshot": EndpointProfile(name="moonshot", responses_rules=ResponsesEndpointRules(name="moonshot")),
     "minimax": EndpointProfile(name="minimax"),
     "modelarts": EndpointProfile(name="modelarts"),
     "qianfan": EndpointProfile(name="qianfan"),
     "volcengine": EndpointProfile(name="volcengine"),
-    "zhipu": EndpointProfile(name="zhipu"),
+    "zhipu": EndpointProfile(name="zhipu", responses_rules=ResponsesEndpointRules(name="zhipu")),
     "mimo": EndpointProfile(name="mimo"),
     # Self-hosted vLLM/SGLang-style OpenAI-compatible gateways. These honor
     # enable_thinking / chat_template_kwargs instead of the official vendor
     # thinking controls, regardless of which model family they serve.
-    "vllm": EndpointProfile(name="vllm"),
+    "vllm": EndpointProfile(name="vllm", responses_rules=ResponsesEndpointRules(name="vllm")),
     "ollama": EndpointProfile(
         name="ollama",
         default_api_base="http://localhost:11434/v1",
@@ -72,7 +93,7 @@ ENDPOINT_PROFILES: dict[str, EndpointProfile] = {
         name="lmstudio",
         default_api_base="http://localhost:1234/v1",
     ),
-    "sglang": EndpointProfile(name="sglang"),
+    "sglang": EndpointProfile(name="sglang", responses_rules=ResponsesEndpointRules(name="sglang")),
 }
 
 
@@ -243,6 +264,24 @@ def resolve_endpoint_profile(config: ModelClientConfig) -> EndpointProfile:
             StatusCode.MODEL_SERVICE_CONFIG_ERROR,
             error_msg=f"unknown endpoint_profile: {profile_name}"
         ) from exc
+
+
+def resolve_responses_rules(config: ModelClientConfig) -> ResponsesEndpointRules:
+    """The rules-table row for a Responses model config.
+
+    The ChatGPT login gets the ``chatgpt`` row. Any other config gets the row of the endpoint
+    profile its provider key names (see :func:`provider_key`), which also knows a provider by
+    its host when ``endpoint_profile`` is unset. The ``openai`` row needs OpenAI's own API
+    host, since a config with ``client_provider="OpenAI"`` may point at any compatible
+    server. Anything else gets the ``default`` row.
+    """
+    key = provider_key(config)
+    if _alias_field_value(config.auth_mode) == LLMAuthMode.OpenAIAccountOAuth.value or key == "openaiaccount":
+        return CHATGPT_RESPONSES_RULES
+    profile = ENDPOINT_PROFILES.get(key.replace("-", "_"))
+    if profile is None or (profile.name == "openai" and not is_openai_api_host(config.api_base)):
+        return DEFAULT_RESPONSES_RULES
+    return profile.responses_rules
 
 
 def apply_message_transforms(config: ModelClientConfig, messages: list[dict]) -> list[dict]:

@@ -6,9 +6,11 @@ import asyncio
 import hashlib
 import json
 import stat
+import threading
 import unicodedata
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -153,6 +155,17 @@ class DirectoryInventory:
         self.storage = storage
         self.kind = kind
         self.last_scan: ScanResult | None = None
+        self._local = threading.local()
+
+    @contextmanager
+    def skill_scan_scope(self) -> Iterator[None]:
+        """Keep unfiltered scans local to one synchronous initialization, never a live search."""
+        previous = getattr(self._local, "scans", None)
+        self._local.scans = {}
+        try:
+            yield
+        finally:
+            self._local.scans = previous
 
     def sources(self, kind: str | None = None) -> tuple[CapabilitySourceConfig, ...]:
         return tuple(source for source in _directory_sources(self.config) if kind is None or source.type == kind)
@@ -232,7 +245,7 @@ class DirectoryInventory:
 
     async def inventory_snapshot(self):
         result = await asyncio.to_thread(self.scan)
-        self.storage.check(write=True)
+        await run_artifact_io(self.storage.check, write=True)
         filename = f"{self.kind}.json" if self.storage.scoped and self.kind else "current.json"
         await run_artifact_io(atomic_write_json, self.storage.root / "inventory" / filename, result.to_dict())
         return result.source_snapshot, result.capabilities
@@ -252,7 +265,14 @@ class DirectoryInventory:
             CapabilitySourceConfig(type="skill", root=str(root))
             for root in dict.fromkeys(Path(directory).expanduser().resolve() for directory in directories)
         )
-        result = self._collect(skill_sources, allow_partial=allow_partial, with_roots=True)
+        scans = getattr(self._local, "scans", None)
+        key = (tuple(source.root for source in skill_sources), allow_partial)
+        result = scans.get(key) if scans is not None else None
+        if result is None:
+            result = self._collect(skill_sources, allow_partial=allow_partial, with_roots=True)
+            if scans is not None:
+                scans[key] = result
+        # Disabled IDs and provenance belong to this view, never to the scan.
         records = []
         for item in result.capabilities:
             if item.capability_id in disabled_ids or not item.available:

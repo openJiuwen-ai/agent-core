@@ -71,6 +71,20 @@ class TestParseIso:
         assert parse_iso("2025-06-01T12:00:00Z") == (expected_ts, 0)
         assert parse_iso("2025-06-01T12:00:00z") == (expected_ts, 0)
 
+    @staticmethod
+    def test_fractional_seconds_preserve_timezone_offset():
+        """Fractional seconds (.123456) must not cause trailing Z or +/-HH:MM offsets to be dropped."""
+        from datetime import datetime, timezone
+
+        expected_plus8 = int(datetime(2025, 6, 1, 4, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2025-06-01T12:00:00.123456+08:00") == (expected_plus8, 32)
+
+        expected_minus5 = int(datetime(2026, 1, 1, 17, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2026-01-01T12:00:00.500-05:00") == (expected_minus5, -20)
+
+        expected_utc = int(datetime(2025, 6, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2025-06-01T12:00:00.500Z") == (expected_utc, 0)
+
 
 class TestDict2relation:
     """Tests for dict2relation"""
@@ -386,14 +400,73 @@ class TestParseRelationMerging:
         response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": [1]}
         to_remove = parse_relation_merging(response, rel, existing)
         assert rel.content == "merged"
-        assert "r1" in to_remove
+        assert to_remove == [existing[0]]
 
     @staticmethod
     def test_no_merge_returns_empty():
-        """need_merging False returns empty set"""
+        """need_merging False returns an empty list"""
         rel = Relation(name="R", content="c", lhs="e1", rhs="e2", obj_type="Relation", valid_since=0, valid_until=-1)
         to_remove = parse_relation_merging({"need_merging": False}, rel, [])
-        assert to_remove == set()
+        assert to_remove == []
+
+    @staticmethod
+    def _relation():
+        return Relation(name="R", content="c", lhs="e1", rhs="e2", obj_type="Relation", valid_since=0, valid_until=-1)
+
+    @staticmethod
+    def test_string_duplicate_ids_are_normalized():
+        """String indices from the LLM no longer raise TypeError"""
+        existing = [{"uuid": "r1"}, {"uuid": "r2"}]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["2"]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == [existing[1]]
+
+    @staticmethod
+    def test_relation_objects_and_dicts_both_matched():
+        """Production passes Relation objects (lookup_table.get_relation
+        returns Relation(**input_obj)), tests pass plain dicts: the matched
+        entries must be returned for both shapes, otherwise the AttributeError
+        silently discards the whole merge result upstream."""
+        relation_obj = Relation(
+            name="R1",
+            content="c1",
+            lhs="e1",
+            rhs="e2",
+            obj_type="Relation",
+            valid_since=0,
+            valid_until=-1,
+            uuid="rel-1",
+        )
+        existing = [relation_obj, {"uuid": "rel-2"}]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["1", 2]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == [relation_obj, existing[1]]
+
+    @staticmethod
+    def test_non_decimal_numeric_entries_are_skipped_individually():
+        """Entries that str.isnumeric() accepts but int() rejects (e.g. "²")
+        are skipped per item: the valid sibling index must survive."""
+        existing = [{"uuid": "r1"}, {"uuid": "r2"}]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["1", "²"]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == [existing[0]]
+
+    @staticmethod
+    def test_non_numeric_duplicate_ids_are_skipped():
+        """Non-numeric entries are skipped instead of crashing"""
+        existing = [{"uuid": "r1"}, {"uuid": "r2"}]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["x", "0", "-1", 3.5]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == []
+
+    @staticmethod
+    def test_underscore_digit_entries_are_skipped():
+        """int() would parse "1_0" as 10 and remove a wrong relation; the shared
+        number contract skips it while a valid sibling index still matches."""
+        existing = [{"uuid": f"r{i}"} for i in range(12)]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["1_0", 2]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == [existing[1]]
 
     @staticmethod
     def test_parse_relation_merging_updates_valid_since_until():
@@ -421,3 +494,149 @@ class TestParseRelationMerging:
         assert rel.content == "merged"
         assert rel.valid_since >= 0
         assert rel.valid_until >= 0
+
+
+class TestResolveEntitiesMalformed:
+    """Malformed duplication payloads must skip, never crash the extraction round."""
+
+    @staticmethod
+    def _existing(*names):
+        out = []
+        for i, n in enumerate(names):
+            e = Entity(name=n, content="", obj_type="Entity")
+            e.uuid = f"u{i}"
+            out.append(e)
+        return out
+
+    @staticmethod
+    def test_non_dict_duplication_entry_is_skipped():
+        resolved, merging_args, to_remove = resolve_entities(
+            [EntityDeclaration(name="E1", entity_type_id=0)], [], ["Alice and Bob duplicate"])
+        assert len(resolved) == 1
+        assert len(merging_args) == 0
+        assert len(to_remove) == 0
+
+    @staticmethod
+    def test_duplicate_ids_bare_int_is_skipped():
+        existing = TestResolveEntitiesMalformed._existing("E0")
+        duplication = [{"id": 1, "duplicate_ids": 3}]
+        resolved, merging_args, to_remove = resolve_entities([], existing, duplication)
+        assert len(merging_args) == 0
+        assert len(to_remove) == 0
+
+    @staticmethod
+    def test_duplicate_ids_bool_entry_is_skipped():
+        existing = TestResolveEntitiesMalformed._existing("E0")
+        duplication = [{"id": 1, "duplicate_ids": [True]}]
+        resolved, merging_args, to_remove = resolve_entities([], existing, duplication)
+        assert len(merging_args) == 0
+        assert len(to_remove) == 0
+
+    @staticmethod
+    def test_duplicate_ids_string_index_merges_correctly():
+        e0, e1 = TestResolveEntitiesMalformed._existing("E0", "E1")
+        duplication = [{"id": 1, "duplicate_ids": ["2"]}]
+        resolved, merging_args, to_remove = resolve_entities([], [e0, e1], duplication)
+        assert "u1" in to_remove
+        assert "u0" not in to_remove
+
+    @staticmethod
+    def test_duplicate_ids_non_numeric_string_is_skipped():
+        existing = TestResolveEntitiesMalformed._existing("E0")
+        duplication = [{"id": 1, "duplicate_ids": ["Alice"]}]
+        resolved, merging_args, to_remove = resolve_entities([], existing, duplication)
+        assert len(merging_args) == 0
+        assert len(to_remove) == 0
+
+    @staticmethod
+    def test_duplicate_ids_superscript_digits_are_skipped():
+        existing = TestResolveEntitiesMalformed._existing("E0")
+        duplication = [{"id": 1, "duplicate_ids": ["²"]}]
+        resolved, merging_args, to_remove = resolve_entities([], existing, duplication)
+        assert len(merging_args) == 0
+        assert len(to_remove) == 0
+
+    @staticmethod
+    def test_id_bool_falls_back_to_name_lookup():
+        """{"id": true} passed isinstance(True, int) and silently merged into
+        existing[0]; a malformed id must fall back to the name lookup instead."""
+        e0, e1 = TestResolveEntitiesMalformed._existing("Alpha", "Beta")
+        candidates = []
+        duplication = [{"id": True, "name": "Beta", "duplicate_ids": [1]}]
+        resolved, merging_args, to_remove = resolve_entities(candidates, [e0, e1], duplication)
+        assert len(merging_args) == 1
+        # Target is the name-matched Beta (u1), never the mis-indexed Alpha (u0)
+        assert merging_args[0][0].uuid == "u1"
+        assert "u0" in to_remove
+
+    @staticmethod
+    def test_id_superscript_string_falls_back_to_name_lookup():
+        """{"id": "²"} passed str.isnumeric() but int() raised ValueError and
+        crashed the whole extraction round; it must fall back to the name."""
+        e0, e1 = TestResolveEntitiesMalformed._existing("Alpha", "Beta")
+        candidates = []
+        duplication = [{"id": "²", "name": "Beta", "duplicate_ids": [1]}]
+        resolved, merging_args, to_remove = resolve_entities(candidates, [e0, e1], duplication)
+        assert len(merging_args) == 1
+        assert merging_args[0][0].uuid == "u1"
+        assert "u0" in to_remove
+
+    @staticmethod
+    def test_id_zero_and_negative_are_skipped():
+        """A non-positive id wrapped around via negative indexing ({"id": 0}
+        selected existing[-1]) or raised IndexError; it must be skipped."""
+        e0, e1 = TestResolveEntitiesMalformed._existing("Alpha", "Beta")
+        candidates = []
+        duplication = [{"id": 0, "duplicate_ids": [2]}, {"id": -1, "duplicate_ids": [2]}]
+        resolved, merging_args, to_remove = resolve_entities(candidates, [e0, e1], duplication)
+        assert len(merging_args) == 0
+        assert to_remove == set()
+
+    @staticmethod
+    def test_unhashable_name_is_skipped_and_valid_sibling_merges():
+        """A non-string name (e.g. a list) must never be used as a dict key — it
+        would raise TypeError and kill the whole extraction round. Entries whose
+        id and name both fail the contract are skipped; valid siblings merge."""
+        e0, e1 = TestResolveEntitiesMalformed._existing("Alpha", "Beta")
+        duplication = [
+            {"id": True, "name": ["Beta"], "duplicate_ids": [1]},
+            {"id": True, "name": "Beta", "duplicate_ids": [1]},
+        ]
+        resolved, merging_args, to_remove = resolve_entities([], [e0, e1], duplication)
+        assert len(merging_args) == 1
+        assert merging_args[0][0].uuid == "u1"
+        assert "u0" in to_remove
+
+    @staticmethod
+    def test_id_underscore_digits_fall_back_to_name_not_wrong_entity():
+        """int() parses "1_0" as 10 and would silently target existing[9]; the
+        shared number contract rejects it so the entry falls back to the name."""
+        names = ["Alpha", "Beta"] + [f"N{i}" for i in range(10)]
+        existing = TestResolveEntitiesMalformed._existing(*names)
+        duplication = [{"id": "1_0", "name": "Beta", "duplicate_ids": [1]}]
+        resolved, merging_args, to_remove = resolve_entities([], existing, duplication)
+        assert len(merging_args) == 1
+        assert merging_args[0][0].uuid == "u1"
+
+    @staticmethod
+    def test_id_underscore_digits_without_name_are_skipped():
+        """With no name to fall back on, contract-violating ids ("1_0", "+5")
+        skip the entry instead of merging a wrong entity."""
+        names = ["Alpha", "Beta"] + [f"N{i}" for i in range(10)]
+        existing = TestResolveEntitiesMalformed._existing(*names)
+        duplication = [{"id": "1_0", "duplicate_ids": [1]}, {"id": "+5", "duplicate_ids": [1]}]
+        resolved, merging_args, to_remove = resolve_entities([], existing, duplication)
+        assert len(merging_args) == 0
+        assert to_remove == set()
+
+    @staticmethod
+    def test_source_underscore_digits_are_skipped_and_valid_sibling_survives():
+        """duplicate_ids entries like "1_0" pass int() but violate the digit
+        contract shared with the target-id side; they are skipped while valid
+        siblings still merge."""
+        e0, e1 = TestResolveEntitiesMalformed._existing("Alpha", "Beta")
+        duplication = [{"id": 1, "duplicate_ids": ["1_0", 2]}]
+        resolved, merging_args, to_remove = resolve_entities([], [e0, e1], duplication)
+        assert len(merging_args) == 1
+        assert "u1" in to_remove
+        assert "u0" not in to_remove

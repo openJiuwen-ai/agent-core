@@ -57,9 +57,9 @@ class BaseRedisStorage(Storage, ABC):
         self._serde: Serializer = create_serializer("pickle")
         self._ttl_seconds = None
         self._refresh_on_read = False
-        if ttl and _DEFAULT_TTL in ttl:
-            self._ttl_seconds = int(ttl.get(_DEFAULT_TTL) * _SECONDS_PER_MINUTE)
-        if ttl and _REFRESH_ON_READ in ttl:
+        if ttl and ttl.get(_DEFAULT_TTL) is not None:
+            self._ttl_seconds = int(ttl[_DEFAULT_TTL] * _SECONDS_PER_MINUTE)
+        if ttl and ttl.get(_REFRESH_ON_READ):
             self._refresh_on_read = True
 
     def _serialize_state(self, state: Any) -> Optional[Tuple[str, bytes]]:
@@ -479,9 +479,9 @@ class GraphStore(Store):
         self._serde: Serializer = create_serializer("pickle")
         self._ttl_seconds = None
         self._refresh_on_read = False
-        if ttl and _DEFAULT_TTL in ttl:
-            self._ttl_seconds = int(ttl.get(_DEFAULT_TTL) * _SECONDS_PER_MINUTE)
-        if ttl and _REFRESH_ON_READ in ttl:
+        if ttl and ttl.get(_DEFAULT_TTL) is not None:
+            self._ttl_seconds = int(ttl[_DEFAULT_TTL] * _SECONDS_PER_MINUTE)
+        if ttl and ttl.get(_REFRESH_ON_READ):
             self._refresh_on_read = True
 
     async def get(self, session_id: str, ns: str) -> Optional[GraphState]:

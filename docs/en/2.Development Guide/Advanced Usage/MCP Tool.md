@@ -137,6 +137,7 @@ McpServerConfig contains the following core configuration fields:
 | `params` | dict | Extra parameters (e.g., command/args for StdioServerParameters) |
 | `auth_headers` | dict | HTTP authentication Header (SSE/StreamableHttp only) |
 | `auth_query_params` | dict[str, str] | HTTP authentication Query parameters |
+| `allowed_tools` | list[str] \| None | Tool allowlist (see 4.7) |
 
 ### 4.1 SSE-Based Remote Service Integration
 
@@ -232,6 +233,37 @@ result = await client.call_tool("solve_flowsheet", {"sim": "Sim 1"}, timeout=300
 ```
 
 **Recommendation**: for tools that legitimately run minutes (simulation solves, batch jobs, model inference), set `call_timeout` to cover the expected duration — short tools keep the default and fail fast, long tools get the configured budget instead of being cut off by the connect-level HTTP timeout.
+
+### 4.7 Tool Allowlist (`allowed_tools`)
+
+An MCP server may host many tools; injecting them all into the context costs tokens and widens the accidental-call surface. `allowed_tools` controls **which tools enter the model's context**:
+
+- Use the **underlying tool names as the server lists them** (without the `mcp_<server_name>_` prefix);
+- `None` (default): every tool the server lists is loaded — identical to the historical behavior;
+- `[]`: no tools are loaded;
+- Tools outside the allowlist are absent from the model-visible tool list, and calling one is rejected at execution time;
+- Names that do not exist on the server are silently ignored.
+
+```python
+mcp_config = McpServerConfig(
+    server_id="power-grid-server",
+    server_name="power-grid",
+    server_path="http://127.0.0.1:8001/mcp",
+    client_type="streamable-http",
+    allowed_tools=["get_node_voltage"],  # the server hosts 10 tools; expose only this one
+)
+```
+
+> Note: `allowed_tools` is a per-agent (AbilityManager) filter — tools still register
+> in the global resource registry, whose stored config strips the field (connection
+> identity only). Multiple agents sharing one `server_id` may therefore configure
+> different allowlists without inheriting each other's; re-registering with only
+> `allowed_tools` changed does not trip the config-consistency check (a connection
+> parameter difference still does). Re-`add()`ing an already-mounted server keeps the
+> first mount but still applies the incoming allowlist — keyed to the mounted
+> server's `server_id` (a re-declaration without an explicit id gets a fresh uuid, so
+> keying by the incoming id would be unread), usable to tighten, with no orphaned
+> policy entry.
 
 ---
 

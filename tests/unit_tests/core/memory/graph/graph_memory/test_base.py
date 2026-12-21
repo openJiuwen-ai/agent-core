@@ -28,6 +28,7 @@ from openjiuwen.core.foundation.store.vector_fields.milvus_fields import MilvusA
 from openjiuwen.core.memory.config.graph import AddMemStrategy, EpisodeType, SearchConfig
 from openjiuwen.core.memory.graph.extraction.extraction_models import EntityDeclaration
 from openjiuwen.core.memory.graph.graph_memory.base import GraphMemory
+from openjiuwen.core.memory.graph.graph_memory.postprocess_graph_objects import parse_relation_uuids_to_remove
 from openjiuwen.core.memory.graph.graph_memory.states import EntityMerge, GraphMemState, GraphMemUpdate
 
 
@@ -743,6 +744,47 @@ class TestParseRelationFilteringResult:
         assert state.merge_infos["e1"].new_relations == [rel_keep]
         assert rel_drop.uuid in state.mem_update.removed_relation
         assert rel_drop in state.to_remove
+
+    @pytest.mark.asyncio
+    @patch.object(GraphStoreFactory, "from_config")
+    async def test_relation_merge_uuids_route_to_removal_collections_and_prune_entity(self, mock_from_config):
+        """Model response → old relation deletion + endpoint reference cleanup:
+        matched relation uuids go to mem_update.removed_relation (DB delete
+        set) and the matched Relation objects go to state.to_remove, so the
+        endpoint reference cleanup prunes entity.relations instead of reading
+        .lhs/.rhs off UUID strings."""
+        mock_from_config.return_value = _make_mock_backend()
+        mem = GraphMemory(db_config=_make_mock_config(), llm_client=_make_mock_llm_client())
+        state = GraphMemState(strategy=AddMemStrategy(), entity_types=[])
+        old_relation = Relation(
+            name="R1", content="c1", lhs="e1", rhs="e2", obj_type="Relation", valid_since=0, valid_until=-1
+        )
+        old_relation.uuid = "old"
+        new_relation = Relation(
+            name="R", content="c", lhs="e1", rhs="e2", obj_type="Relation", valid_since=0, valid_until=-1
+        )
+
+        async def done():
+            return MagicMock(content='{"need_merging": true, "combined_content": "merged", "duplicate_ids": ["1"]}')
+
+        fut = asyncio.ensure_future(done())
+        with patch(
+            "openjiuwen.core.memory.graph.graph_memory.postprocess_graph_objects.parse_json",
+            return_value={"need_merging": True, "combined_content": "merged", "duplicate_ids": ["1"]},
+        ):
+            await parse_relation_uuids_to_remove([(new_relation, [old_relation], fut)], state)
+
+        assert state.mem_update.removed_relation == {"old"}
+        assert state.to_remove == [old_relation]
+
+        entity_dict = {"uuid": "e1", "name": "E1", "content": "", "obj_type": "Entity", "relations": ["old"]}
+        mem.db_backend.query = AsyncMock(return_value=[entity_dict])
+        await mem._update_entities_for_relation_removal(state, update_needs_embed=[])
+
+        updated = state.mem_update_skip_embed.updated_entity
+        assert len(updated) == 1
+        assert updated[0].uuid == "e1"
+        assert updated[0].relations == []
 
     @pytest.mark.asyncio
     @patch.object(GraphStoreFactory, "from_config")

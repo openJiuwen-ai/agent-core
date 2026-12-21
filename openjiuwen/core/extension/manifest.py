@@ -111,11 +111,14 @@ def parse_manifest_mapping(
     version = _required_version(package.get("version"), "package.version")
     display = raw.get("display")
     display = display if isinstance(display, Mapping) else {}
-    display_name = _localized_text(display.get("name"))
+    name_source = display.get("name")
+    display_name = _localized_text(name_source)
     if display_name is None:
         display_name = _optional_text(package.get("displayName"), "package.displayName")
     if display_name is None:
-        display_name = _localized_text(raw.get("display_name"))
+        name_source = raw.get("display_name")
+        display_name = _localized_text(name_source)
+    english_name = name_source.get("en") if isinstance(name_source, Mapping) else None
     description = _localized_text(display.get("description"))
     if description is None:
         description = _optional_text(package.get("description"), "package.description")
@@ -140,6 +143,7 @@ def parse_manifest_mapping(
         package_id=package_id,
         version=version,
         display_name=display_name,
+        display_name_en=english_name.strip() or None if isinstance(english_name, str) else None,
         description=description,
         requires_host=requires_host,
         requires_packages=requires_packages,

@@ -8,12 +8,7 @@
         },
         {
           "content": null,
-          "metadata": {
-            "responses_items": {
-              "items": [],
-              "version": 1
-            }
-          },
+          "metadata": {},
           "role": "assistant",
           "tool_calls": [
             {

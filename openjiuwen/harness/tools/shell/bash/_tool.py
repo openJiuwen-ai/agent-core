@@ -27,6 +27,7 @@ from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.core.sys_operation.managed_shell import managed_shell_scope, supports_managed_shell
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.shell._windows_elevation import observe_elevation
 from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.tools.shell.bash._output import (
     CommandOutput,
@@ -51,7 +52,7 @@ from openjiuwen.harness.tools.filesystem import (
 )
 
 if TYPE_CHECKING:
-    from openjiuwen.harness.security.permission_engine.fileguard.shell_paths import ShellPathAnalysis
+    from agent_shield.tool_permission.fileguard.shell_paths import ShellPathAnalysis
 
 
 # Matches sudo not already followed by -n / -En / --non-interactive
@@ -190,7 +191,7 @@ class BashTool(Tool):
     def _analyze_posix_context(
         command: str, workdir: str, shell_type: str, cwd: Path, env: Mapping[str, str],
     ) -> ShellPathAnalysis:
-        from openjiuwen.harness.security.permission_engine.fileguard.shell_paths import (
+        from agent_shield.tool_permission.fileguard.shell_paths import (
             ShellPathAnalysis,
             analyze_posix_shell_paths,
         )
@@ -268,6 +269,13 @@ class BashTool(Tool):
 
         if p.workdir and not os.path.isdir(resolved_cwd):
             return ToolOutput(success=False, error=f"workdir does not exist: {resolved_cwd}")
+
+        observation = await observe_elevation(
+            self._operation, p.command, cwd=resolved_cwd, timeout=p.timeout,
+            background=p.run_in_background, shell_type=p.shell_type,
+        )
+        if observation is not None:
+            return observation
 
         warning = get_destructive_warning(p.command)
 
@@ -386,6 +394,14 @@ class BashTool(Tool):
             if guard is not None:
                 yield guard
                 return
+
+        observation = await observe_elevation(
+            self._operation, p.command, cwd=resolved_cwd, timeout=p.timeout,
+            background=p.run_in_background, shell_type=p.shell_type,
+        )
+        if observation is not None:
+            yield observation
+            return
 
         warning = get_destructive_warning(p.command)
 

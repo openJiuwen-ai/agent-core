@@ -81,7 +81,8 @@ config = CheckpointerConfig(
         "db_type": "sqlite",
         "db_path": "checkpointer.db",
         "db_timeout": 30,        # SQLite lock wait timeout in seconds, default 30
-        "db_enable_wal": True    # Enable WAL mode to improve write performance, default True
+        "db_enable_wal": True,   # Enable WAL mode to improve write performance, default True
+        "serializer": "pickle"   # Serializer: "pickle" (default) or "json" (plain readable JSON)
     }
 )
 checkpointer = await CheckpointerFactory.create(config)
@@ -94,6 +95,11 @@ checkpointer = await CheckpointerFactory.create(config)
 - `db_timeout`: SQLite database lock wait timeout in seconds, default: `30`
 - `db_enable_wal`: Whether to enable SQLite WAL (Write-Ahead Logging) mode, default: `True`. WAL mode improves write
   performance
+- `serializer`: Serialization format, options: `"pickle"` (default), `"json"`, or a custom `Serializer` instance. With
+  `"json"`, checkpoints are stored as plain inspectable UTF-8 JSON while reads remain backward-compatible with legacy
+  `"pickle"` rows via `dump_type` dispatch. Note that `"json"` mode requires JSON-serializable state and graph
+  `channel_values`/`Message.payload` (restoring `PendingNode.exception` as `RuntimeError` with original type/message),
+  and rolling back to an older pre-JSON codebase version cannot read JSON step records
 
 # Using Shelve storage
 config = CheckpointerConfig(

@@ -227,6 +227,7 @@ async def scene_unified_routing():
         id="unified_agent", version="0.1.0", description="Unified routing agent",
     ))
     agent.add_workflows([flow])
+    await main_streaming(agent, model_config)
 
     print(f"\n[执行]")
     try:
@@ -451,8 +452,8 @@ def _print_router_stats(agent):
 # ==================== Main ====================
 
 
-async def main_streaming():
-    """Streaming counterpart of main(): consume chunks via Runner.run_agent_streaming."""
+async def main_streaming(workflow_agent: WorkflowAgent, model_config: ModelRequestConfig):
+    """Stream a query using the unified routing agent."""
     print("\n" + "=" * 60)
     print("Hello Agent with IntelliRouter Demo (Streaming)")
     print("=" * 60)
@@ -481,7 +482,6 @@ async def main_streaming():
 
 
 async def async_main():
-    await main_streaming()
     await scene_unified_routing()
     await scene_specific_model()
     await scene_multi_agent()

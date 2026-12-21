@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/subagents/`（9 文件）、`openjiuwen/harness/tools/cua/`、`openjiuwen/harness/subagent_lifecycle.py`、`openjiuwen/harness/manifest/harness_elements.py`（subagent 构建器） |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联 feature | F_05_browser-task-integrity、F_07_browser-jev-policy、F_08_browser-jev-handover、F_09_browser-runtime-phase-contract、F_10_browser-runtime-simplification、F_11_browser-p0-closure、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_14_browser-model-usage-summary、F_20_react-iteration-limit、F_21_cua-desktop-subagent |
 
 ## 范围 / 边界
@@ -52,6 +52,30 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
 - 子代理工具面（`SubagentSpawnTool` 等）—— `S_05`。
 - manifest catalog 注册（`S_12`）与 rail 挂载（`S_04`）。
 
+## 构建前的扩展事件
+
+宿主在创建或重载时调用 `openjiuwen.harness.subagent_compose.compose_subagent_specs`，按下表顺序触发两个独立事件。每次均从当前预制声明重新计算名单。两个事件仅匹配空模式，CORE 默认返回空变更。
+
+| 事件 | 输入 | 输出与约束 |
+|---|---|---|
+| `subagent.dispose` | `SubagentDisposeInput(language, names)`，仅列出可移除的预制名 | `SubagentDisposeOutput.names` 为各处理器请求移除的名称并集（`frozenset[str]`）。宿主只移除原名单中的预制项。 |
+| `subagent.register` | `SubagentRegisterInput(language, names)`，列出删除后保留的名称与宿主预留的名称 | `SubagentRegisterOutput.specs` 只包含新增声明（`tuple[SubAgentSpec, ...]`）。 |
+
+1. 扩展通过 `subagent_dispose_handler(["plan_agent"])` 和 `subagent_register_handler(["override_plan_agent/agent"])` 分别注册。两者也支持原有的关键字参数 `remove=` 和 `add=`。两个处理器先调用 `next_handler`，再追加各自的请求。注册顺序不改变事件先后，同名替换须先移除可删除的预置项。宿主通过 `reserved_names` 预留稍后注入的名称，只在注册阶段校验占用。Swarm 只在当前模式允许且配置启用时预留 `general-purpose`，该名称不进入可删除名单。
+2. `add` 接受 `SubAgentSpec` 或包内声明目录，路径加载见 [S_13](S_13_resources-packages.md)。标准处理器按包标记新增项来源。加载或名称校验失败时，仅丢弃当前处理器的这一批新增声明。已完成的删除和其他处理器的注册结果继续生效，包括同一包中的其他处理器。
+3. 总线跳过异常或输出非法的单个处理器。若整个事件触发失败或返回错误类型，宿主只跳过该事件。删除失败时，注册事件收到原名单的占用名。注册失败时，宿主沿用删除后的名单，同名替换失败会使该名称空缺。异步取消继续向上传播。无总线时直接沿用输入。
+4. 仅最终名单进入构建。预制构建错误继续抛出，扩展项构建失败时丢弃该项。
+5. 热重载以最新声明为准。声明保持一致时保留已绑定的实例，移除或替换时同时清理对应能力、加载记录和待登记项。比较时忽略自动生成的卡片 ID，保留显式 ID、工具和 Rail 声明参数，以及 Provider 从上下文解析的实际配置。对声明直接引用的工具和 Rail 的 Python 文件，使用实际编译的源码摘要判断内容变化。路径与类名相同但内容发生变化时，后续派发使用新实现。补充来源时保留 Provider 原对象。新增和替换项在初始化时通过 `agent.register` 登记。已派发的任务继续运行。回归依据见[子智能体热重载修复记录](../../bugfix/harness/B_20261214_1722_subagent-hot-reload.md)。
+6. 常驻模式的 `subagent_list` 在实例与容量信息之外返回 `available_types`。其中 `subagent_spawn` 和 `task_tool` 分别列出当前可派发的类型名，空分组保留为空数组。模型可见文本使用同次查询的结果。停用类型后，仍存活或已关闭的实例继续按原规则展示。
+7. 扩展注册的子智能体优先使用显式配置的 `sys_operation`。未指定操作环境和工作区时，沿用父级当前的操作环境，各次派发的技能和产物仍存放在独立的 `sub_agents/<subsession_id>` 目录。单独指定工作区时，使用受宿主权限约束的独立操作环境。预置和专家子代理沿用各自原有的派发规则。
+
+### 已加载专家与同名扩展
+
+1. 专家模板的子代理随模板加载和卸载。`subagent.dispose` 只接收宿主可移除的预置名，不能删除专家配置。
+2. 专家生效后，扩展在热重载时可以提供同名实现。每个名称只派发到一份配置。撤销覆盖后，仍在使用的专家恢复原配置。若先卸载专家，保留有效的扩展实现，后续撤销扩展时不再恢复该专家。
+3. 加载专家时仍按 [S_13](S_13_resources-packages.md) 执行重名检查与整批失败回滚。只有成功加载的模板可以参与后续恢复。
+4. 同名扩展的 `agent.register` 被拒绝或抛出异常时，仍在使用的专家子代理继续可派发。此规则只保护已绑定的专家，不恢复已被 `subagent.dispose` 移除的预置项。
+
 ## 不变量
 
 1. **六类预设 + 辅助 preset**：预设 agent 共 6 类——browser / code / research /
@@ -82,6 +106,21 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
    当前任务完成 policy/MCP 清理后才交出执行权。等待取消和已过期的清理只影响各自的任务。
    本实例有任务正在执行或仍在等待时，固定工具保留在 Runner 中。最后一个使用者退出后，只移除仍指向原对象的注册。
    再次 prepare 只恢复 AbilityManager 已持有且全局已释放的原工具，遵守事件注册顺序和宿主显式移除的能力。
+   Playwright MCP 配置开启 `include_image_content`，截图以图片送达视觉模型；`create_browser_agent`
+   在调用方未传入时注入 `MultimodalContextSummarizerRail(tool_images_only=True)`（默认保留最近 3 张
+   工具截图，不归档用户发送的图片）。
+   `BrowserRuntimeRail` 在 `before_invoke` 对浏览器 DeepAgent 判定一次本轮的图像支持，模型与工具回调
+   （只拿到内层 ReActAgent）复用该结果，使系统提示、Batch 截图检查与工具白名单一致；
+   `browser_batch_interact` 的 schema 不提供 `screenshot` 操作，传入的 `op=screenshot` 对所有模型都拒绝
+   （Batch 步骤不把截图交给模型）。系统提示与 Batch 拒绝信息只在本轮工具白名单含 `browser_take_screenshot`
+   时点名该工具。浏览器任务取最新用户消息时跳过 source kind 为 `tool_result_images` 的工具图片消息。
+   worker 提示要求需要看图时不传 `filename`（带 filename 时 Playwright MCP 只保存文件、不返回图片）。
+   图像支持结果同时写入 `BrowserService.image_input_supported`：
+   服务运行 worker（`browser_task` 启动、没有 rail 的 ReActAgent）时据此设置 `image_input_allowed`，
+   不支持图像的模型只得到文本占位，不会收到截图。
+   浏览器 MCP 客户端在进程内替换所有 stdio / streamable-HTTP 服务器的核心客户端，因此必须经
+   `extract_browser_mcp_tool_result` 与核心客户端同样转换结果，只多两条浏览器规则：非图片二进制块
+   写为 `[binary content: <mime>]`，resource link 写为其 URI。
 7. **同步创建路径**：`create_*_agent(config, ...)` 是同步（复用 `create_deep_agent` 的
    同步构造，`S_01` 不变量 3）；`enable_subagent_runtime` 时才进 `S_10` 的异步控制面。
 8. **manifest 侧预设与 `subagents/` 预设同源**：`S_12` 的 `build_*_subagent` 是
@@ -129,8 +168,13 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
     未执行的 DSML 工具意图不能认证完成，同 run 至多纠正一次。定向恢复保留原始约束和修复指令，
     不重置共享期限，也不因推断字段适配不完整而强迫普通信息任务重复读取。
     “地点不限”“评分若有”等局部否定/可选条件不生成硬性字段；星级与住客评分分开。
-    replan_required 是执行指导，收尾时不能单独制造网页 blocker。原生读取、Card 和 evaluate
-    的带来源观察采用同一完成判断，保留 typed evidence 与未结构化观察的区别，不虚构字段覆盖。
+    replan_required 是执行指导，收尾时不能单独制造网页 blocker。原生读取、Card、evaluate
+    的带来源观察，以及浏览器自身截图工具成功拍下、回执确认已执行、且至少一张图片实际交给模型的截图
+    （`screenshot_observation`）。截图结果不带页面，来源取截图后一次 `browser_tabs` 查询到的当前标签页
+    URL，不沿用上一页面；查询失败则不记证据。失败截图的诊断图、未执行的截图、其他工具的图片、
+    没有有效图片的结果和只存成文件的截图都不算证据，
+    其中的有效图片照常交给模型。以上观察
+    采用同一完成判断，保留 typed evidence 与未结构化观察的区别，不虚构字段覆盖。
     默认不输出 `unverified_fields` 检查表。确有未完成用户目标时，可在收尾一次使用
     现有 browser_progress 文本标注 partial/next_action，不要求逐轮进度或另一个验证模型。
     支付/登录/验证码等页面情况由来源观察和模型判断传递，不靠通用正则推断生成全局阻断。
@@ -224,7 +268,7 @@ async def cleanup_subagent_task_resources(subagent: Any) -> None
 
 | preset | 构建 | 创建 | 关键装配 |
 |---|---|---|---|
-| browser | `build_browser_agent_config` | `create_browser_agent` | 浏览器 runtime settings、模型温度 |
+| browser | `build_browser_agent_config` | `create_browser_agent` | 浏览器 runtime settings、模型温度、截图窗口 |
 | code | `build_code_agent_config` | `create_code_agent` | 内置 plan agent 注入、必带 rails、coding memory 目录 |
 | research | `build_research_agent_config` | `create_research_agent` | 研究工具组 |
 | verification | `build_verification_agent_config` | `create_verification_agent` | 验证 rail / 工具 |
@@ -408,7 +452,7 @@ are unchanged. Swarm explicitly configures action=0.50 and target=0.60.
 LLM recovery can prepare a short local objective and observed bindings through the existing
 optional phase mechanism; no runtime-generated business plan or compulsory phase step.
 Observation handoff and local candidate continuity follow S_05 and
-[F_21](../features/F_21_browser-decision-observation-handoff.md).
+[F_21](../../features/harness/F_21_browser-decision-observation-handoff.md).
 
 
 ### Normal local intent handoff (2026-10-09)

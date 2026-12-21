@@ -1,7 +1,15 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
-from typing import Dict, Any
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict
+
+import pytest
 from pydantic import BaseModel, Field
+
 from openjiuwen.core.foundation.tool.service_api.api_param_mapper import APIParamLocation, APIParamMapper
 
 
@@ -412,3 +420,33 @@ class TestAPIParamMapperFormParams:
             result = mapper.map({"field": "value"})
 
             assert result[APIParamLocation.BODY] == {"field": "value"}
+
+
+@pytest.mark.parametrize(
+    "import_stmt",
+    [
+        "from openjiuwen.core.foundation.tool.service_api.api_param_mapper import APIParamMapper",
+        "from openjiuwen.core.foundation.tool.function.function import LocalFunction",
+        "from openjiuwen.core.foundation.tool import ToolCard",
+    ],
+)
+def test_tool_imports_do_not_eagerly_import_openai(import_stmt: str):
+    repo_root = str(Path(__file__).resolve().parents[5])
+    env = os.environ.copy()
+    existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env["PYTHONPATH"] = os.pathsep.join([repo_root, *existing])
+    probe = (
+        "import json, sys\n"
+        f"{import_stmt}\n"
+        "sys.stdout.write(json.dumps({'openai': 'openai' in sys.modules}) + '\\n')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload == {"openai": False}

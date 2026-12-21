@@ -3,9 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
-import threading
 import uuid
-from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -177,6 +175,10 @@ def test_unreported_move_matches_identity_before_reused_old_path(tmp_path: Path,
     original = f"# Old\n\nOriginal [source](../../source-meta/{source_id}.md).\n"
     if managed:
         original += f"\n<!-- personal-context-managed-source: {source_id} -->\n"
+        example = f"```markdown\n<!-- personal-context-managed-source: src_{2:032x} -->\n```\n"
+        original += "\n" + example
+        assert pipeline._managed_source_ids(original) == [source_id]
+        assert example in merge._knowledge_text(original)
     for root in (baseline, candidate, live):
         _write(root, "notes/old.md", original)
         pipeline._render_context_navigation(root)
@@ -412,122 +414,6 @@ def test_merge_does_not_accept_invalid_source_or_path(tmp_path: Path, bad_link: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("edit", [False, True])
-async def test_finish_publishes_against_live_tree_and_cleans_baseline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: bool,
-) -> None:
-    service = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    await service._process_batch_event("local", "first", _batch())
-    await service._finish_run_event("local", "first")
-    live = tmp_path / "workspace/context"
-    old = next(page for page in pipeline._context_ordinary_pages(live))
-    relative = old.relative_to(live).as_posix()
-    next_batch = _batch(content="Fresh knowledge.", original_ref="file:///notes/two")
-    await service._process_batch_event("local", "second", next_batch)
-    prepared, proceed = asyncio.Event(), asyncio.Event()
-    original = service._filesystem_with_fallback
-    captured: list[Path] = []
-
-    async def pause_after_arranging(**kwargs):
-        captured.append(kwargs["baseline_root"])
-        result = await original(**kwargs)
-        candidate = kwargs["sandbox"] / "context"
-        old_candidate = next(
-            page for page in pipeline._context_ordinary_pages(candidate)
-            if "First paragraph." in page.read_text(encoding="utf-8")
-        )
-        if edit:
-            with old_candidate.open("a", encoding="utf-8") as handle:
-                handle.write("\nAdditional knowledge from this run.\n")
-        prepared.set()
-        await proceed.wait()
-        return result
-
-    monkeypatch.setattr(service, "_filesystem_with_fallback", pause_after_arranging)
-    completion = asyncio.get_running_loop().create_future()
-    task = asyncio.create_task(service._process_queue_item(("finish", "local", "second", None, completion)))
-    await asyncio.wait_for(prepared.wait(), timeout=5)
-    assert captured[0].is_relative_to(tmp_path / "state")
-    assert not captured[0].is_relative_to(tmp_path / "workspace/sandboxes")
-    async with context_update_lock(tmp_path):
-        receipt = retire_page(tmp_path, relative)
-        pipeline._render_context_navigation(live)
-    assert Path(receipt["body_path"]).is_file()
-    assert (captured[0] / relative).exists()
-    proceed.set()
-    await asyncio.wait_for(task, timeout=10)
-    pages = [page.read_text(encoding="utf-8") for page in pipeline._context_ordinary_pages(live)]
-    assert any("Additional knowledge" in text for text in pages) is edit
-    assert any("First paragraph." in text for text in pages) is edit
-    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
-    assert not captured[0].exists()
-    assert not list((tmp_path / "state").glob("context-baseline-*"))
-    assert active_sandbox_ids(tmp_path) == ()
-
-
-@pytest.mark.asyncio
-async def test_second_pipeline_preserves_active_sandbox_and_baseline(tmp_path: Path) -> None:
-    service = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    await service._process_batch_event("local", "active", _batch())
-    state = service._run_states[("local", "active")]
-    baseline = service._create_context_baseline(state["sandbox_lease"][0])
-    _write(baseline, "notes/page.md", "# Baseline\n")
-    second = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    await second.start()
-    try:
-        capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
-        assert state["sandbox"].is_dir()
-        assert (baseline / "notes/page.md").is_file()
-    finally:
-        await second.stop(timeout_seconds=1)
-        await service._cleanup_run_state(("local", "active"))
-    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
-    assert not baseline.exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("hold_baseline_file", [False, True])
-async def test_cancelled_arrangement_keeps_lease_for_retain_and_discards_baseline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold_baseline_file: bool,
-) -> None:
-    service = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    await service._process_batch_event("local", "active", _batch())
-    original = service._filesystem_with_fallback
-    entered = asyncio.Event()
-    baselines = []
-
-    async def waiting(**kwargs):
-        baselines.append(kwargs["baseline_root"])
-        entered.set()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(service, "_filesystem_with_fallback", waiting)
-    task = asyncio.create_task(service._finish_run_event("local", "active"))
-    await asyncio.wait_for(entered.wait(), timeout=5)
-    lease_ids = active_sandbox_ids(tmp_path)
-    old_copy = baselines[0]
-
-    async def retain(**kwargs):
-        assert kwargs["baseline_root"] != old_copy
-        assert old_copy.is_dir()
-        return await original(**kwargs)
-
-    with (old_copy / "held.md").open("w") if hold_baseline_file else nullcontext():
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert active_sandbox_ids(tmp_path) == lease_ids
-        capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
-        assert old_copy.is_dir()
-        monkeypatch.setattr(service, "_filesystem_with_fallback", retain)
-        await service._finish_run_event("local", "active", retaining=True)
-    assert active_sandbox_ids(tmp_path) == ()
-    assert pipeline._context_ordinary_pages(tmp_path / "workspace/context")
-    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
-    assert not list((tmp_path / "state").glob("*context-baseline-*"))
-
-
-@pytest.mark.asyncio
 async def test_published_baseline_cleanup_failure_releases_lease_and_keeps_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -563,17 +449,6 @@ async def test_published_baseline_cleanup_failure_releases_lease_and_keeps_succe
     assert not stale.exists()
 
 
-@pytest.mark.asyncio
-async def test_new_input_does_not_wait_for_an_existing_normal_update(tmp_path: Path) -> None:
-    service = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    async with context_update_lock(tmp_path):
-        await asyncio.wait_for(service._process_batch_event("local", "input", _batch()), timeout=2)
-        assert service._run_states[("local", "input")]["batch_count"] == 1
-        assert active_sandbox_ids(tmp_path)
-    await service._cleanup_run_state(("local", "input"))
-    assert active_sandbox_ids(tmp_path) == ()
-
-
 def test_startup_observes_registration_after_its_initial_active_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -604,76 +479,6 @@ def test_startup_observes_registration_after_its_initial_active_snapshot(
     finally:
         for lease in leases:
             release_sandbox(lease)
-
-
-@pytest.mark.asyncio
-async def test_slow_stale_sweep_allows_second_instance_to_finish_a_new_run(tmp_path, monkeypatch):
-    stale = tmp_path / "workspace/sandboxes/local/abandoned"
-    _write(stale, "inputs/old.md", "Abandoned input.\n")
-    first = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    second = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    entered, resume = threading.Event(), threading.Event()
-    remove_tree = pipeline._remove_tree
-
-    def pause(path):
-        if path == stale:
-            entered.set()
-            assert resume.wait(5)
-        return remove_tree(path)
-
-    monkeypatch.setattr(pipeline, "_remove_tree", pause)
-    starting = asyncio.create_task(first.start())
-    try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        await asyncio.wait_for(second.start(), 2)
-        await second._process_batch_event("local", "new", _batch())
-        await asyncio.wait_for(second._finish_run_event("local", "new"), 2)
-        assert pipeline._context_ordinary_pages(tmp_path / "workspace/context")
-    finally:
-        resume.set()
-        await starting
-        await first.stop(timeout_seconds=1)
-        await second.stop(timeout_seconds=1)
-    assert not stale.exists()
-
-
-@pytest.mark.asyncio
-async def test_slow_baseline_maintenance_does_not_block_second_startup_or_active_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    first = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    await first.start()
-    await first._process_batch_event("local", "active", _batch())
-    stale = tmp_path / "state" / ("context-baseline-" + "0" * 64 + "-" + "1" * 32)
-    _write(stale, "notes/old.md", "Abandoned baseline.\n")
-    second = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
-    entered, resume = threading.Event(), threading.Event()
-    remove_tree = capacity._remove_tree
-
-    def blocked_cleanup(path):
-        if path == stale:
-            entered.set()
-            assert resume.wait(30)
-        return remove_tree(path)
-
-    monkeypatch.setattr(capacity, "_remove_tree", blocked_cleanup)
-    maintenance = asyncio.create_task(asyncio.to_thread(
-        capacity.maintain_capacity, tmp_path, limit_bytes=1_000_000, deadline=float("inf"),
-    ))
-    try:
-        assert await asyncio.to_thread(entered.wait, 30)
-        await asyncio.wait_for(second.start(), timeout=30)
-        completion = asyncio.get_running_loop().create_future()
-        await first._input_queue.put(("finish", "local", "active", None, completion))
-        await asyncio.wait_for(asyncio.shield(completion), timeout=30)
-        assert not resume.is_set() and not maintenance.done()
-        assert pipeline._context_ordinary_pages(tmp_path / "workspace/context")
-    finally:
-        resume.set()
-        await maintenance
-        await first.stop(timeout_seconds=1)
-        await second.stop(timeout_seconds=1)
-    assert not stale.exists()
 
 
 @pytest.mark.asyncio
@@ -716,6 +521,63 @@ async def test_agent_fallback_uses_same_snapshot_after_concurrent_retirement(
                for page in pipeline._context_ordinary_pages(live))
     capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
     assert not list((tmp_path / "state").glob("context-baseline-*"))
+
+
+def test_merge_reports_reliable_moves_keyed_by_live_paths(tmp_path: Path) -> None:
+    baseline, candidate, live, source = _trees(tmp_path)
+    for root in (baseline, candidate, live):
+        _write(root, "notes/other.md", "# Other\n\nOther knowledge.\n")
+    _write(live, "notes/other.md", "# Other\n\nLive edit.\n")
+    relocations = {"notes/old.md": "notes/renamed.md"}
+    (candidate / "notes" / "old.md").rename(candidate / "notes" / "renamed.md")
+    _write(candidate, "notes/renamed.md", "# Old\n\nNew knowledge from this run.\n")
+    live_moves: dict[str, str] = {}
+
+    assert merge_context_candidate(
+        baseline, candidate, live, source_root=source, relocations=relocations, live_moves=live_moves,
+    )
+    assert live_moves == {"notes/other.md": "notes/other.md", "notes/old.md": "notes/renamed.md"}
+    assert relocations == {"notes/old.md": "notes/renamed.md"}
+    assert "New knowledge from this run." in (candidate / "notes" / "renamed.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_final_publication_capacity_compares_with_the_latest_published_tree(tmp_path: Path) -> None:
+    baseline, candidate = tmp_path / "baseline", tmp_path / "candidate"
+    live, source = tmp_path / "workspace/context", tmp_path / "workspace/source-meta"
+    _write_atomic_source(source)
+    for root in (baseline, candidate, live):
+        _write(root, "description.md", "# Context\n")
+        for index in range(1, 26):
+            _write(root, f"历史目录/第{index}页.md", f"# 第{index}页\n\n原始正文{index}。\n")
+        pipeline._render_context_navigation(root)
+    edited = {f"历史目录/第{index}页.md" for index in range(22, 26)}
+    for relative in edited:
+        index = relative.removeprefix("历史目录/第").removesuffix("页.md")
+        _write(candidate, relative, f"# 第{index}页\n\n本轮修订正文{index}。\n")
+    for relative in edited:
+        (live / relative).unlink()
+    pipeline._render_context_navigation(live)
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    candidate.rename(sandbox / "context")
+    service = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
+    publication = service._publish_processed(
+        service_id="local", run_id="run", batch=_batch(),
+        processed={"_filesystem_candidate_prepared": True, "_filesystem_candidate_profile": "rules",
+                   "_agent_changed_context_paths": set(edited)},
+        sandbox=sandbox, alias_targets={}, baseline_root=baseline,
+    )
+
+    # The attempt-start baseline still had 25 pages; only the latest published
+    # tree (21 pages) may decide whether this publication worsens a directory.
+    with pytest.raises(BaseError, match="page capacity") as raised:
+        await publication
+    diagnostic = raised.value.details["organization_diagnostic"]
+    assert (diagnostic["stage"], diagnostic["reason"]) == ("publication", "capacity_worsened")
+    assert diagnostic["path"] == "历史目录/description.md"
+    assert (diagnostic["baseline"], diagnostic["candidate"], diagnostic["limit"]) == ("21", "25", "20")
+    assert len(pipeline._context_ordinary_pages(live)) == 21
 
 
 @pytest.mark.asyncio

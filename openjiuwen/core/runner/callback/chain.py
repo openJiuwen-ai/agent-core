@@ -131,7 +131,18 @@ class CallbackChain:
                                 context=context
                             )
                         elif result.action == ChainAction.RETRY:
-                            continue
+                            if attempt < callback_info.max_retries:
+                                if callback_info.retry_delay:
+                                    await asyncio.sleep(callback_info.retry_delay)
+                                continue
+                            await self._rollback(executed_callbacks, context)
+                            return ChainResult(
+                                ChainAction.ROLLBACK,
+                                context=context,
+                                error=result.error or RuntimeError(
+                                    f"Callback {callback.__name__} exhausted retries"
+                                ),
+                            )
                         elif result.action == ChainAction.ROLLBACK:
                             await self._rollback(executed_callbacks, context)
                             return ChainResult(

@@ -46,6 +46,7 @@ from openjiuwen.extensions.observability.instrumentation import (
     ensure_global_http_instrumentation,
     resolve_global_instrument_flag,
 )
+from openjiuwen.extensions.observability.semconv import OJ_TRAJECTORY_EVENT_KIND
 from openjiuwen.extensions.observability.span_context import (
     ActiveSpanTracker,
     get_active_span_tracker,
@@ -106,7 +107,7 @@ class SafeSpanProcessor(SpanProcessor):
 
 
 class _ExportGate(SpanProcessor):
-    """Forward spans to the config-built exporter only while export is wanted.
+    """Keep local window commits out of exporters and honor configured demand.
 
     A provider keeps the exporter it was created with (OTel allows no
     processor removal), so a runtime that needs the provider only for span
@@ -117,15 +118,18 @@ class _ExportGate(SpanProcessor):
     gate.
     """
 
-    def __init__(self, inner: SpanProcessor) -> None:
+    def __init__(self, inner: SpanProcessor, *, check_demand: bool = True) -> None:
         self._inner = inner
+        self._check_demand = check_demand
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
         self._inner.on_start(span, parent_context=parent_context)
 
     def on_end(self, span: Any) -> None:
+        if (span.attributes or {}).get(OJ_TRAJECTORY_EVENT_KIND) == "context.window.commit":
+            return
         try:
-            if is_export_enabled():
+            if not self._check_demand or is_export_enabled():
                 self._inner.on_end(span)
         except Exception as exc:
             # Fail open: a runtime that explicitly enabled observability must
@@ -180,8 +184,11 @@ class ObservabilityRuntime:
                 # resolve references for it exactly as the first-init path does.
                 if span_exporter_override is not None:
                     self._provider.add_span_processor(
-                        SimpleSpanProcessor(
-                            TransformingSpanExporter(span_exporter_override, materialize_span_references)
+                        _ExportGate(
+                            SimpleSpanProcessor(
+                                TransformingSpanExporter(span_exporter_override, materialize_span_references)
+                            ),
+                            check_demand=False,
                         )
                     )
                 self.add_span_processors(additional_span_processors)
@@ -211,9 +218,9 @@ class ObservabilityRuntime:
                     # fit, including off-process, so references are resolved for
                     # it the same way the built-in exporters are (see
                     # build_span_exporter); it is an explicit intent to export
-                    # and is never gated.
+                    # and is independent of the configured export demand.
                     exporter = TransformingSpanExporter(exporter, materialize_span_references)
-                    provider.add_span_processor(SimpleSpanProcessor(exporter))
+                    provider.add_span_processor(_ExportGate(SimpleSpanProcessor(exporter), check_demand=False))
                 else:
                     # The config-built exporter goes through the export gate so
                     # capture-only consumers (for example a trajectory store)

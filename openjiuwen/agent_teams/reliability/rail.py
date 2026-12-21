@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from typing import Any, Awaitable, Callable
 
-from openjiuwen.agent_teams.reliability.anomaly import Anomaly
+from openjiuwen.agent_teams.reliability.anomaly import Anomaly, AnomalyKind
 from openjiuwen.agent_teams.reliability.monitor import ReliabilityMonitor
 from openjiuwen.agent_teams.reliability.remediation.local import LocalAutoRemediator
 from openjiuwen.agent_teams.reliability.reporter import LocalAnomalyReporter
@@ -145,6 +145,9 @@ class ReliabilityRail(DeepAgentRail):
         if self._auto is None:
             return
         for anomaly in anomalies:
+            # A leader cannot correct its own model outage by prompting the same model.
+            if self._local_reporter is not None and anomaly.kind == AnomalyKind.MODEL_ERROR:
+                continue
             message = self._auto.steer_message(anomaly)
             if message:
                 ctx.push_steering(message)
@@ -220,6 +223,10 @@ class ReliabilityRail(DeepAgentRail):
 
     async def after_model_call(self, ctx: AgentCallbackContext) -> None:
         """Capture output text / thinking lengths from the response."""
+        # The hook also runs in finally on failed attempts. Only success resets
+        # the model-error streak and its last reported severity.
+        if ctx.exception is not None:
+            return
         text_len, thinking_len = _measure_response(getattr(ctx.inputs, "response", None))
         await self._emit(
             Signal(

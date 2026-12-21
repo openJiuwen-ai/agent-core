@@ -1080,8 +1080,9 @@ class AnthropicModelClient(BaseModelClient):
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
-            if timeout is not None:
-                params["timeout"] = timeout
+            effective_timeout = timeout if timeout is not None else self.model_client_config.timeout
+            if effective_timeout is not None:
+                params["timeout"] = effective_timeout
 
             if reference_contract is None:
                 response = await self._request_fallback.call(
@@ -1226,8 +1227,9 @@ class AnthropicModelClient(BaseModelClient):
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
-            if timeout is not None:
-                params["timeout"] = timeout
+            effective_timeout = timeout if timeout is not None else self.model_client_config.timeout
+            if effective_timeout is not None:
+                params["timeout"] = effective_timeout
 
             # Accumulator state across the stream
             current_text = ""

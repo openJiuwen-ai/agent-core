@@ -868,6 +868,50 @@ class TestIntelliRouterModelClientStream:
         assert len(chunks) == 1
         assert chunks[0].content == ""
 
+    @pytest.mark.asyncio
+    async def test_stream_stopped_early_closes_router_stream(self, client):
+        """A reader that stops early closes the router's stream at once, not at garbage collection."""
+        closed = []
+
+        async def fake_stream():
+            try:
+                yield MagicMock(content="Hello ", finish_reason="null", tool_calls=None, reasoning_content=None, spec=[])
+                yield MagicMock(content="world", finish_reason="stop", tool_calls=None, reasoning_content=None, spec=[])
+            finally:
+                closed.append(True)
+
+        # The mock keeps the router stream alive, so only an explicit close can end it.
+        client._router.stream = MagicMock(return_value=fake_stream())
+
+        async with contextlib.aclosing(client.stream([UserMessage(content="Hi")])) as chunks:
+            async for _ in chunks:
+                break
+
+        assert closed == [True]
+
+    @pytest.mark.asyncio
+    async def test_stream_from_iterator_without_aclose_reads_to_the_end(self, client):
+        """A custom router's stream object without aclose() still works."""
+        class _IteratorStream:
+            def __init__(self):
+                self._chunks = [
+                    MagicMock(content="Hello", finish_reason="stop", tool_calls=None, reasoning_content=None, spec=[])
+                ]
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._chunks:
+                    raise StopAsyncIteration
+                return self._chunks.pop(0)
+
+        client._router.stream = MagicMock(return_value=_IteratorStream())
+
+        contents = [chunk.content async for chunk in client.stream([UserMessage(content="Hi")])]
+
+        assert contents == ["Hello"]
+
 
 # ---------------------------------------------------------------------------
 # TestIntelliRouterModelClientMultimodal

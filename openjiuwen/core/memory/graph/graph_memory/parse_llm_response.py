@@ -18,6 +18,7 @@ from openjiuwen.core.memory.graph.extraction.extraction_models import EntityDecl
 
 MATCH_ISO_DATETIME = re.compile(
     r"([0-9]{1,4})-([0-9]{1,2})-([0-9]{1,2})T([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})"
+    r"(?:[.,][0-9]+)?"
     r"(?:(Z|z)|([-+])([0-9]{1,2}):([0-9]{1,2}))?"
 )
 
@@ -140,6 +141,25 @@ def declare_entities(
     ]
 
 
+def _parse_merge_index(value: object) -> int | None:
+    """Parse an LLM-emitted merging index under a shared number contract.
+
+    Returns the 1-based index, or None when the value violates the contract:
+    bools (valid JSON but not indices), non int/str entries, digit strings
+    int() cannot parse ("²"), and underscore/padded numbers int() would
+    misread ("1_0", "+5"). Both the target-id side and the duplicate_ids side
+    must share this rule, otherwise one side accepts what the other rejects.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    if isinstance(value, str) and not value.isdigit():
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
 def resolve_entities(
     candidates: list[EntityDeclaration], existing: list[Entity], duplication: list[dict]
 ) -> tuple[list[Union[EntityDeclaration, Entity]], list[tuple[Entity, list[Entity]]], set[str]]:
@@ -158,14 +178,26 @@ def resolve_entities(
     merge_map: dict[str, set[str]] = dict()
     is_target: dict[str, str] = dict()
     for dup in duplication:
+        if not isinstance(dup, dict):
+            # A malformed entry (e.g. a plain string) cannot carry an id; skip
+            # it instead of crashing the whole extraction round.
+            continue
         dup_id = dup.get("id", "")
         tgt_entity = None
-        if isinstance(dup_id, int) or (isinstance(dup_id, str) and dup_id.isnumeric()):
-            dup_id = int(dup_id) - 1
-            if dup_id < num_existing:
-                tgt_entity = existing[dup_id]
-        else:
-            tgt_entity = name_lookup.get(dup.get("name"))
+        # Guards mirror _parse_entity_merging below: LLM may emit bools (valid
+        # JSON), junk like "²" that digit checks accept but int() rejects, or
+        # underscore-padded numbers like "1_0" that int() parses but the index
+        # contract forbids. A malformed id falls back to the name lookup, and
+        # only contract-conforming strings may be used as lookup keys (an
+        # unhashable name would raise TypeError and kill the whole round); an
+        # out-of-range numeric id refers to a nonexistent entity, so skip the
+        # entry instead of guessing by name.
+        idx = _parse_merge_index(dup_id)
+        if idx is None:
+            name = dup.get("name")
+            tgt_entity = name_lookup.get(name) if isinstance(name, str) else None
+        elif 0 < idx <= num_existing:
+            tgt_entity = existing[idx - 1]
         if tgt_entity is not None:
             _parse_entity_merging(
                 dup,
@@ -189,9 +221,11 @@ def resolve_entities(
     )
 
 
-def parse_relation_merging(response: dict, relation: Relation, existing_relations: list[dict]) -> set[str]:
-    """Parse LLM response for relation merging, return list of uuids to remove from database"""
-    to_remove = set()
+def parse_relation_merging(
+    response: dict, relation: Relation, existing_relations: list[dict | Relation]
+) -> list[dict | Relation]:
+    """Update the merged relation and return the matched existing entries (Relation objects or dicts) to remove."""
+    to_remove: list[dict | Relation] = []
     num_existing = len(existing_relations)
     need_merge = response.get("need_merging")
     content = str(response.get("combined_content", "")).strip()
@@ -207,8 +241,14 @@ def parse_relation_merging(response: dict, relation: Relation, existing_relation
             relation.valid_until, relation.offset_until = valid_until, offset_until
         if isinstance(dup_ids, list):
             for i in dup_ids:
-                if 0 < i <= num_existing:
-                    to_remove.add(existing_relations[i - 1].get("uuid", "ERROR"))
+                # Same shared index contract as the entity side: convert each
+                # entry individually and skip the invalid ones instead of
+                # discarding the whole merge result.
+                idx = _parse_merge_index(i)
+                if idx is None:
+                    continue
+                if 0 < idx <= num_existing:
+                    to_remove.append(existing_relations[idx - 1])
     return to_remove
 
 
@@ -258,30 +298,41 @@ def _parse_entity_merging(
     num_existing: int,
 ):
     """Parse one entity merging request"""
-    for dup_id in dup.get("duplicate_ids", []):
-        if isinstance(dup_id, int) or (isinstance(dup_id, str) and dup_id.isnumeric()):
-            dup_id = int(dup_id) - 1
-            if num_existing <= dup_id < num_entities:
-                # Existing entity should replace new candidate
-                result[dup_id - num_existing] = tgt_entity
-            elif 0 <= dup_id < num_existing:
-                # Existing entity should replace another existing entity
-                src_entity = existing[dup_id]
-                if tgt_entity.uuid == src_entity.uuid:
-                    continue
-                if tgt_entity.uuid in merge_map:
-                    is_target[src_entity.uuid] = tgt_entity.uuid
-                    merge_map[tgt_entity.uuid].add(src_entity.uuid)
-                elif src_entity.uuid in merge_map:
-                    is_target[tgt_entity.uuid] = src_entity.uuid
-                    merge_map[src_entity.uuid].add(tgt_entity.uuid)
+    dup_ids = dup.get("duplicate_ids", [])
+    if not isinstance(dup_ids, list):
+        # A malformed payload (e.g. a bare int or a string) means the LLM did
+        # not follow the schema; skip the whole merge request instead of
+        # crashing the extraction round.
+        return
+    for dup_id in dup_ids:
+        # Shared index contract with resolve_entities: skip malformed entries
+        # (bools, non int/str, non-digit strings, "²"-style digits) instead of
+        # crashing or mis-indexing the extraction round.
+        idx = _parse_merge_index(dup_id)
+        if idx is None:
+            continue
+        dup_id = idx - 1
+        if num_existing <= dup_id < num_entities:
+            # Existing entity should replace new candidate
+            result[dup_id - num_existing] = tgt_entity
+        elif 0 <= dup_id < num_existing:
+            # Existing entity should replace another existing entity
+            src_entity = existing[dup_id]
+            if tgt_entity.uuid == src_entity.uuid:
+                continue
+            if tgt_entity.uuid in merge_map:
+                is_target[src_entity.uuid] = tgt_entity.uuid
+                merge_map[tgt_entity.uuid].add(src_entity.uuid)
+            elif src_entity.uuid in merge_map:
+                is_target[tgt_entity.uuid] = src_entity.uuid
+                merge_map[src_entity.uuid].add(tgt_entity.uuid)
+            else:
+                tgt_of_tgt_uuid = is_target.get(tgt_entity.uuid, tgt_entity.uuid)
+                is_target[src_entity.uuid] = tgt_of_tgt_uuid
+                if tgt_of_tgt_uuid not in merge_map:
+                    merge_map[tgt_of_tgt_uuid] = {src_entity.uuid}
                 else:
-                    tgt_of_tgt_uuid = is_target.get(tgt_entity.uuid, tgt_entity.uuid)
-                    is_target[src_entity.uuid] = tgt_of_tgt_uuid
-                    if tgt_of_tgt_uuid not in merge_map:
-                        merge_map[tgt_of_tgt_uuid] = {src_entity.uuid}
-                    else:
-                        merge_map[tgt_of_tgt_uuid].add(src_entity.uuid)
+                    merge_map[tgt_of_tgt_uuid].add(src_entity.uuid)
 
 
 def _find_to_remove(merge_dict: dict[str, list[Entity]]) -> set[str]:

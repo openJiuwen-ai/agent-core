@@ -160,6 +160,7 @@ class HarnessIOAdapter:
         self._stop_on_unsupported_force_abort = stop_on_unsupported_force_abort
         self._output_queue: asyncio.Queue[Any] = asyncio.Queue()
         self._event_task: asyncio.Task[None] | None = None
+        self._provider_stopped = True
         self._stopped = True
         self._output_index = 0
         # Output ids are only unique within a turn (Claude numbers messages
@@ -184,6 +185,17 @@ class HarnessIOAdapter:
     @property
     def harness(self) -> HarnessProtocol:
         return self._harness
+
+    @property
+    def stopped(self) -> bool:
+        """Report whether the adapter has finished closing its output stream."""
+        return self._stopped
+
+    @property
+    def producers_stopped(self) -> bool:
+        """Report whether provider Stop succeeded and the event pump has exited."""
+        task = self._event_task
+        return self._provider_stopped and (task is None or task.done())
 
     @property
     def state(self) -> HarnessState:
@@ -257,6 +269,7 @@ class HarnessIOAdapter:
             except BaseException:
                 await self._safe_stop_harness()
                 raise
+            self._provider_stopped = False
             self._stopped = False
             self._event_task = asyncio.create_task(
                 self._pump_events(cursor),
@@ -271,14 +284,16 @@ class HarnessIOAdapter:
             if self._stopped:
                 return
             self._fail_pending(InteractionCancelReason.HARNESS_STOPPED)
-            await self._harness.stop()
+            if not self._provider_stopped:
+                await self._harness.stop()
+                self._provider_stopped = True
             task = self._event_task
-            self._event_task = None
-            if task is not None:
+            if task is not None and not task.cancelled():
                 try:
                     await task
                 except Exception:
                     logger.exception("harness IO adapter event pump failed during stop")
+            self._event_task = None
             self._output_queue.put_nowait(_END)
             self._stopped = True
 

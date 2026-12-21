@@ -75,7 +75,7 @@ class URLEmailRemover(TextPreprocessor):
         Args:
             remove_urls: If True, removes URLs from text
             remove_emails: If True, removes email addresses from text
-            replacement: String to replace URLs/emails with (default: empty string)
+            replacement: Literal text to replace URLs/emails with (default: empty string)
         """
         self.remove_urls = remove_urls
         self.remove_emails = remove_emails
@@ -94,12 +94,16 @@ class URLEmailRemover(TextPreprocessor):
         if not text:
             return text
 
+        # A callable keeps re.sub from interpreting backslashes as escapes or group references.
+        def replace_match(_: re.Match) -> str:
+            return self.replacement
+
         if self.remove_urls:
-            text = self.URL_PATTERN.sub(self.replacement, text)
-            text = self.COM_PATTERN.sub(self.replacement, text)
+            text = self.URL_PATTERN.sub(replace_match, text)
+            text = self.COM_PATTERN.sub(replace_match, text)
 
         if self.remove_emails:
-            text = self.EMAIL_PATTERN.sub(self.replacement, text)
+            text = self.EMAIL_PATTERN.sub(replace_match, text)
 
         return text
 

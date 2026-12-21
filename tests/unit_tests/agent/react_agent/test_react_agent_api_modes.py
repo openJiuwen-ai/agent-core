@@ -8,10 +8,11 @@ fake server, on the plain call path and on the streaming path. Both modes must
 make the same tool call, show the model the same conversation, give the same
 answer, and never send the other protocol's keys.
 
-The last two tests record known gaps as they are today: a browser screenshot
-reaches a Chat model only as a text placeholder, and an MCP tool's audio and
-file content reaches it as text with the base64 data inside. Both stub the MCP
-session through the client's private ``_session``, so no MCP server runs.
+The last two tests cover MCP content. A browser screenshot reaches a Chat
+model as an image. The last test records a known gap as it is today: an MCP
+tool's audio and file content reaches the model as text with the base64 data
+inside. Both stub the MCP session through the client's private ``_session``,
+so no MCP server runs.
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ import pytest
 import pytest_asyncio
 from mcp.types import AudioContent, BlobResourceContents, CallToolResult, EmbeddedResource, ImageContent
 
-from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.context_engine.context_engine import ContextEngine
+from openjiuwen.core.foundation.llm import AssistantMessage, Model, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.tool import LocalFunction, McpServerConfig, McpToolCard, StdioClient, ToolCard
 from openjiuwen.core.foundation.tool.mcp.base import MCPTool
 from openjiuwen.core.runner import Runner
@@ -33,6 +35,7 @@ from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAge
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.browser_move.clients.stdio_client import BrowserMoveStdioClient
+from openjiuwen.harness.tools.browser_move.playwright_runtime.config import build_playwright_mcp_config
 from tests.unit_tests.fixtures.fake_llm_servers import (  # noqa: F401  (fake_model_server is a fixture)
     FakeToolCall,
     fake_model_server,
@@ -160,7 +163,7 @@ def _keys_and_types(value: Any, keys: set[str], types: set[str]) -> None:
             _keys_and_types(item, keys, types)
 
 
-async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, streaming: bool):
+async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, streaming: bool, tag: str = ""):
     pictures: list[str] = []
 
     def take_picture(label: str) -> ToolOutput:
@@ -173,7 +176,7 @@ async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, stream
             },
         )
 
-    suffix = f"{api_mode or 'chat'}_{'stream' if streaming else 'invoke'}"
+    suffix = f"{api_mode or 'chat'}_{'stream' if streaming else 'invoke'}{tag}"
     card = ToolCard(
         id=f"take_picture_{suffix}",
         name="take_picture",
@@ -242,37 +245,71 @@ async def test_camera_task_sends_no_key_of_the_other_protocol(
 
 
 @pytest.mark.asyncio
-async def test_browser_screenshot_reaches_chat_as_text_today(fake_model_server, runner):
-    # Known gap, recorded as it is: the browser client turns the screenshot
-    # into a text placeholder, so the next Chat request carries no image. A
-    # later change makes screenshots reach vision models and updates this test.
-    client = BrowserMoveStdioClient(
-        McpServerConfig(
-            server_id="browser", server_name="browser", server_path="stdio://playwright", client_type="stdio",
-        )
-    )
+@pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
+@pytest.mark.parametrize(
+    ("api_mode", "response_id", "provider_metadata", "saved_items"),
+    [
+        pytest.param(None, "chatcmpl-fake-{}", {}, [None, None], id="chat"),
+        pytest.param("responses", "resp_fake_{}", {"status": "completed"}, [
+            [{"type": "function_call", "call_id": "call_1", "name": "take_picture", "status": "completed"}],
+            [{"type": "message", "role": "assistant", "status": "completed"}],
+        ], id="responses"),
+    ],
+)
+async def test_stored_replies_keep_what_the_model_returned(
+    fake_model_server, runner, monkeypatch, streaming, api_mode, response_id, provider_metadata, saved_items,
+):
+    contexts = []
+    create_context = ContextEngine.create_context
+
+    async def keep_context(engine, *args, **kwargs):
+        contexts.append(await create_context(engine, *args, **kwargs))
+        return contexts[-1]
+
+    monkeypatch.setattr(ContextEngine, "create_context", keep_context)
+    # Its own agent: the history of an agent the other tests ran is still kept.
+    await _run_camera_task(fake_model_server, api_mode, streaming=streaming, tag="_stored")
+
+    replies = [message for message in contexts[-1].get_messages() if isinstance(message, AssistantMessage)]
+    assert [(reply.response_id, reply.response_model) for reply in replies] == [
+        (response_id.format(1), "gpt-test"), (response_id.format(2), "gpt-test"),
+    ]
+    assert [reply.provider_metadata for reply in replies] == [provider_metadata] * 2
+    assert [reply.metadata.get("responses_items", {}).get("items") for reply in replies] == saved_items
+
+
+@pytest.mark.asyncio
+async def test_browser_screenshot_reaches_chat_as_an_image(fake_model_server, runner):
+    # The browser agent's Playwright config asks for image content, so the
+    # browser client keeps the screenshot: the tool result says an image is
+    # attached, and the image follows it in the next Chat request.
+    config = build_playwright_mcp_config()
+    client = BrowserMoveStdioClient(config)
     screenshot = CallToolResult(content=[ImageContent(type="image", data="iVBORw0KGgo=", mimeType="image/png")])
     client._session = SimpleNamespace(call_tool=AsyncMock(return_value=screenshot))
     card = McpToolCard(
-        id="browser_take_screenshot_gap",
+        id="browser_take_screenshot_image",
         name="browser_take_screenshot",
-        server_name="browser",
+        server_name=config.server_name,
         description="Take a screenshot of the page.",
         input_params={"type": "object", "properties": {}},
     )
-    agent = _agent("browser_screenshot_gap_agent", None)
+    agent = _agent("browser_screenshot_agent", None)
     Runner.resource_mgr.add_tool(MCPTool(client, card), tag=agent.card.id)
     agent.ability_manager.add(card)
     fake_model_server.add_reply(tool_calls=[FakeToolCall(name="browser_take_screenshot")])
-    fake_model_server.add_reply(text="I cannot see the image.")
+    fake_model_server.add_reply(text="The page shows a cat.")
     try:
-        await _answer(agent, "What does the page show?", streaming=False, conversation_id="browser_gap")
+        await _answer(agent, "What does the page show?", streaming=False, conversation_id="browser_screenshot")
     finally:
         Runner.resource_mgr.remove_tool(card.id)
 
     last_request = fake_model_server.requests[-1].body
-    assert _conversation(last_request)[-1] == ("tool result", "call_1", "[binary content: image/png]")
-    assert not [item for item in _conversation(last_request) if item[1:2] == ("image",)]
+    assert _conversation(last_request)[-3:] == [
+        ("tool result", "call_1", "1 image(s) attached as multimodal input."),
+        ("user", "Image loaded from mcp: browser_take_screenshot"),
+        ("user", "image", _IMAGE_URL),
+    ]
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -47,7 +48,7 @@ from openjiuwen.harness.personal_context.context_graph import (
     read_context_graph_page,
     search_context_graph,
 )
-from openjiuwen.harness.personal_context.context_pipeline import ContextPipelineService
+from openjiuwen.harness.personal_context.context_pipeline import ContextPipelineService, _atomic_write
 from openjiuwen.harness.personal_context.fetch.base import ContextFetchService
 from openjiuwen.harness.personal_context.fetch.browser_bookmarks import BrowserBookmarksFetchService
 from openjiuwen.harness.personal_context.fetch.cursor_selection import (
@@ -55,7 +56,6 @@ from openjiuwen.harness.personal_context.fetch.cursor_selection import (
     pending_candidate_resources,
     record_pending_candidates,
     compact_cursor,
-    quarantined_candidate_diagnostics,
     record_completed_candidates,
     record_failed_candidates,
 )
@@ -90,6 +90,8 @@ _CAPACITY_MAX_SECONDS = 3.0
 _CONTROL_LOCK_TIMEOUT_SECONDS = 0.5
 _CURSOR_SCHEMA_VERSION = 1
 _MAX_CURSOR_BYTES = 512 * 1024
+_COLLECTION_VIEW_MARKER = "_current_collection_view"
+_MAX_ITEM_DIAGNOSTICS = 20
 _AUTHORIZATION_FAILED = "Feishu authorization failed"
 _AUTHORIZATION_STATUS_UNAVAILABLE = "Feishu authorization status is unavailable"
 _CONFIG_INIT_STEP = "config_init"
@@ -199,6 +201,34 @@ def _merge_visual_results(previous: object, current: dict[str, object]) -> dict[
         field: int(old_usage.get(field, 0)) + int(new_usage.get(field, 0))
         for field in ("input_tokens", "output_tokens", "unknown_calls")
     }
+    return result
+
+
+def _collection_run_view(record: Mapping[str, object], *, current: bool = False) -> dict[str, object]:
+    """Project the collection card without changing maintenance, history, or retry state."""
+    result = deepcopy(dict(record))
+    result.pop("capacity_maintenance", None)
+    verified = result.pop(_COLLECTION_VIEW_MARKER, False)
+    if current or verified:
+        return result
+
+    # Old histories interleaved previous quarantine entries with real round failures.
+    # Use the recorded round boundaries, not the position or number of historical examples.
+    result.pop("vision_processing", None)
+    errors = []
+    failed = cast(int, result["failed_items"])
+    started_at = record.get("started_at")
+    finished_at = record.get("finished_at")
+    if failed and isinstance(started_at, str) and isinstance(finished_at, str):
+        start = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        finish = datetime.fromisoformat(finished_at.replace("Z", "+00:00"))
+        for error in cast(list[dict[str, object]], result["item_errors"]):
+            failed_at = cast(str, error["failed_at"])
+            if start <= datetime.fromisoformat(failed_at.replace("Z", "+00:00")) <= finish:
+                errors.append(error)
+    result["quarantined_items"] = 0
+    result["item_errors"] = errors
+    result["omitted_item_errors"] = max(0, failed - len(errors))
     return result
 
 
@@ -563,10 +593,8 @@ class PersonalContext:
             service.service_id: await self._run_query(self._read_run_history, service.service_id)
             for service in config.fetch_services
         }
-        cursors = {
-            service.service_id: await self._run_query(self._read_cursor_for_config, service)
-            for service in config.fetch_services
-        }
+        for service in config.fetch_services:
+            await self._run_query(self._read_cursor_for_config, service)
         async with _control_lock(self._state_lock):
             if self._config is not previous_config or self._state in {"STARTING", "RUNNING", "STOPPING", "FAILED"}:
                 raise _state_error("PersonalContext configuration changed while loading")
@@ -576,16 +604,10 @@ class PersonalContext:
             self._config = config
             self._fetch_states = {service.service_id: "STOPPED" for service in config.fetch_services}
             self._fetch_errors = {}
-            self._fetch_run_progress = {}
-            for service in config.fetch_services:
-                quarantined_items, item_errors = quarantined_candidate_diagnostics(cursors[service.service_id])
-                self._fetch_run_progress[service.service_id] = _fetch_run_status(
-                    service.service_id,
-                    run_state="idle",
-                    quarantined_items=quarantined_items,
-                    item_errors=item_errors,
-                    omitted_item_errors=quarantined_items - len(item_errors),
-                )
+            self._fetch_run_progress = {
+                service.service_id: _fetch_run_status(service.service_id, run_state="idle")
+                for service in config.fetch_services
+            }
             self._fetch_providers = {}
             self._fetch_tasks = {}
             self._fetch_stop_events = {}
@@ -1210,8 +1232,7 @@ class PersonalContext:
             raise _state_error("service must be PersonalContextFetchServiceConfig")
         safe_id = _safe_service_id(service.service_id)
         history = await self._run_query(self._read_run_history, safe_id)
-        cursor = await self._run_query(self._read_cursor_for_config, service)
-        quarantined_items, item_errors = quarantined_candidate_diagnostics(cursor)
+        await self._run_query(self._read_cursor_for_config, service)
         async with _control_lock(self._state_lock):
             config = self._config
             if config is None:
@@ -1224,13 +1245,7 @@ class PersonalContext:
             self._config = updated
             self._fetch_states[safe_id] = "STOPPED"
             self._fetch_errors.pop(safe_id, None)
-            self._fetch_run_progress[safe_id] = _fetch_run_status(
-                safe_id,
-                run_state="idle",
-                quarantined_items=quarantined_items,
-                item_errors=item_errors,
-                omitted_item_errors=quarantined_items - len(item_errors),
-            )
+            self._fetch_run_progress[safe_id] = _fetch_run_status(safe_id, run_state="idle")
             self._fetch_run_history[safe_id] = history
             pipeline = self._pipeline_service
             if pipeline is not None:
@@ -1709,7 +1724,8 @@ class PersonalContext:
             fetch_service_states=dict(self._fetch_states),
             fetch_service_errors=dict(self._fetch_errors),
             fetch_run_progress={
-                service_id: dict(progress) for service_id, progress in self._fetch_run_progress.items()
+                service_id: _collection_run_view(progress, current=True)
+                for service_id, progress in self._fetch_run_progress.items()
             },
             context_root=str(context_root),
             context_ready=context_ready,
@@ -1948,14 +1964,7 @@ class PersonalContext:
         stop_event = asyncio.Event()
         run_id = uuid4().hex
         self._fetch_run_identity[service_id] = {"run_id": run_id, "started_at": _utc_now(), "finished_at": None}
-        previous_progress = self._fetch_run_progress.get(service_id, {})
-        self._fetch_run_progress[service_id] = _fetch_run_status(
-            service_id,
-            run_state="running",
-            quarantined_items=cast(int, previous_progress.get("quarantined_items", 0)),
-            item_errors=cast(list[dict[str, object]], previous_progress.get("item_errors", [])),
-            omitted_item_errors=cast(int, previous_progress.get("omitted_item_errors", 0)),
-        )
+        self._fetch_run_progress[service_id] = _fetch_run_status(service_id, run_state="running")
         task = asyncio.create_task(
             self._run_fetch_once(
                 service_id,
@@ -2080,10 +2089,10 @@ class PersonalContext:
                 ids = [service_id]
             groups: list[dict[str, object]] = []
             for item in ids:
-                records = deepcopy(self._fetch_run_history.get(item, []))
+                records = [_collection_run_view(record) for record in self._fetch_run_history.get(item, [])]
                 identity = self._fetch_run_identity.get(item)
-                if identity is not None:
-                    current = {**self._fetch_run_progress[item], **identity}
+                if identity is not None and self._fetch_run_progress[item]["run_state"] != "idle":
+                    current = _collection_run_view({**self._fetch_run_progress[item], **identity}, current=True)
                     records = [current] + [entry for entry in records if entry["run_id"] != identity["run_id"]]
                 groups.append({"service_id": item, "runs": records})
                 if run_id is not None:
@@ -2097,6 +2106,10 @@ class PersonalContext:
         path = self._home / "state" / "run-history" / f"{service_storage_segment(_safe_service_id(service_id))}.json"
         _assert_no_symlink_chain(path)
         return path
+
+    @staticmethod
+    def _collection_view_path(history: Path) -> Path:
+        return history.with_suffix(".collection-view-v1")
 
     def _read_run_history(self, service_id: str) -> list[dict[str, object]]:
         path = self._run_history_path(service_id)
@@ -2163,6 +2176,15 @@ class PersonalContext:
                     timestamp = datetime.fromisoformat(record[field])
                     if timestamp.tzinfo is None:
                         raise ValueError("history timestamp must include timezone")
+            if records:
+                # A separate receipt keeps the original history schema readable by older Core versions.
+                with contextlib.suppress(OSError, BaseError):
+                    view_path = self._collection_view_path(path)
+                    _assert_no_symlink_chain(view_path)
+                    with view_path.open("rb") as handle:
+                        stored_id = handle.read(33)
+                    if stored_id == records[0]["run_id"].encode("ascii"):
+                        records[0][_COLLECTION_VIEW_MARKER] = True
             return records
         except Exception as exc:
             raise _file_error("fetch run history is invalid", cause=exc) from exc
@@ -2172,7 +2194,10 @@ class PersonalContext:
         temporary: Path | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            history = [{key: value for key, value in record.items() if key != "token_usage"} for record in records]
+            history = [
+                {key: value for key, value in record.items() if key not in {"token_usage", _COLLECTION_VIEW_MARKER}}
+                for record in records
+            ]
             schema = 5 if any("collection_coverage" in record for record in history) else 4
             encoded = json.dumps({"schema_version": schema, "runs": history}, ensure_ascii=False).encode("utf-8")
             if len(encoded) > 128 * 1024:
@@ -2190,6 +2215,15 @@ class PersonalContext:
                 with contextlib.suppress(FileNotFoundError):
                     temporary.unlink()
 
+        if records and records[0].get(_COLLECTION_VIEW_MARKER):
+            try:
+                view_path = self._collection_view_path(path)
+                _assert_no_symlink_chain(view_path)
+                _atomic_write(view_path, cast(str, records[0]["run_id"]).encode("ascii"))
+            except (OSError, BaseError) as exc:
+                # The completed round and its raw result stay valid if this optional receipt fails.
+                logger.warning("PersonalContext collection view receipt deferred (%s)", type(exc).__name__)
+
     def remove_fetch_run_history(self, service_id: str) -> list[dict[str, object]]:
         """Remove one service's terminal records, returning a rollback snapshot."""
         records = self._read_run_history(service_id)
@@ -2200,7 +2234,12 @@ class PersonalContext:
         for record in records:
             if record["run_id"] in summaries:
                 record["token_usage"] = summaries[record["run_id"]]
-        self._run_history_path(service_id).unlink(missing_ok=True)
+        history_path = self._run_history_path(service_id)
+        history_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError, BaseError):
+            view_path = self._collection_view_path(history_path)
+            _assert_no_symlink_chain(view_path)
+            view_path.unlink(missing_ok=True)
         self._fetch_run_history.pop(service_id, None)
         self._fetch_run_identity.pop(service_id, None)
         return records
@@ -2254,19 +2293,12 @@ class PersonalContext:
         if identity is None or identity["run_id"] != run_id:
             identity = {"run_id": run_id, "started_at": _utc_now(), "finished_at": None}
             self._fetch_run_identity[service_id] = identity
-        previous_progress = self._fetch_run_progress.get(service_id, {})
         self._fetch_run_results[service_id] = {
             "created_node_count": 0,
             "updated_node_count": 0,
             "no_new_content": True,
         }
-        self._fetch_run_progress[service_id] = _fetch_run_status(
-            service_id,
-            run_state="running",
-            quarantined_items=cast(int, previous_progress.get("quarantined_items", 0)),
-            item_errors=cast(list[dict[str, object]], previous_progress.get("item_errors", [])),
-            omitted_item_errors=cast(int, previous_progress.get("omitted_item_errors", 0)),
-        )
+        self._fetch_run_progress[service_id] = _fetch_run_status(service_id, run_state="running")
         usage: RunUsage = {}
         self._fetch_run_usage[(service_id, run_id)] = usage
         try:
@@ -2354,7 +2386,7 @@ class PersonalContext:
         with contextlib.suppress(Exception):
             usage_snapshot = summarize_run_usage(usage)
             progress["token_usage"] = usage_snapshot[0]
-        record = {**progress, **identity}
+        record = {**progress, **identity, _COLLECTION_VIEW_MARKER: True}
         actual_profile = self._fetch_run_profile.pop(service_id, None)
         if actual_profile is not None:
             record["actual_profile"] = actual_profile
@@ -2408,6 +2440,14 @@ class PersonalContext:
         # Model selection is immutable for this run, including partial retention.
         visual_config = self._config
         from .context_usage import context_update_lock
+        from .visual_input import resolve_visual_config
+
+        async def resolve_run_visual_config() -> PersonalContextConfig:
+            nonlocal visual_config
+            if visual_config is None:
+                raise _fetch_error("visual input pipeline is unavailable")
+            visual_config = await resolve_visual_config(visual_config, model_factory=self._model_factory)
+            return visual_config
 
         try:
             journal = self._home / "state" / "context-publication"
@@ -2429,6 +2469,7 @@ class PersonalContext:
         completed_items = 0
         failed_items = 0
         total_items = 0
+        material_pending_resources: frozenset[str] | None = None
         prepared_candidates: tuple[dict[str, object], ...] = ()
         completed_batches: list[FetchBatch] = []
         completed_candidates: list[dict[str, object]] = []
@@ -2442,14 +2483,22 @@ class PersonalContext:
         failed_candidates: list[dict[str, object]] = []
         failed_at = _utc_now()
         commit_completed = False
-        quarantined_items, item_errors = quarantined_candidate_diagnostics(old_cursor)
-        self._fetch_run_progress[service_id] = _fetch_run_status(
-            service_id,
-            run_state="running",
-            quarantined_items=quarantined_items,
-            item_errors=item_errors,
-            omitted_item_errors=quarantined_items - len(item_errors),
-        )
+        self._fetch_run_progress[service_id] = _fetch_run_status(service_id, run_state="running")
+
+        def round_diagnostics() -> dict[str, object]:
+            provider_count = len(failed_candidates)
+            examples = list(organization_errors[:_MAX_ITEM_DIAGNOSTICS])
+            for failure in failed_candidates[:_MAX_ITEM_DIAGNOSTICS - len(examples)]:
+                examples.append({
+                    "item_ref": failure["item_ref"], "code": failure["code"],
+                    "message": failure["message"], "failed_at": failed_at,
+                    **({"detail": failure["detail"]} if "detail" in failure else {}),
+                })
+            return {
+                "quarantined_items": provider_count,
+                "item_errors": examples,
+                "omitted_item_errors": provider_count + len(organization_errors) - len(examples),
+            }
 
         def ensure_run_active() -> None:
             if (service_id, run_id) in self._invalidated_fetch_runs:
@@ -2469,6 +2518,18 @@ class PersonalContext:
             outcome = self._publication_plans.get((service_id, run_id), {}).get("outcome")
             if isinstance(outcome, dict):
                 accept_organization_outcome(outcome)
+
+        def bilibili_pending_resources(
+            cursor: dict[str, object] | None, material_resources: frozenset[str] | None,
+        ) -> set[str]:
+            resources = pending_candidate_resources(cursor)
+            if material_resources is not None:
+                resources.update(material_resources)
+            else:
+                state = (cursor or {}).get("_bilibili", {})
+                resources.update(_failure_resource_prefix(value["candidate"])
+                                 for value in state.get("pending", {}).values() if not value.get("organization_only"))
+            return resources
 
         def build_committed_cursor(
             cursor: dict[str, object] | None,
@@ -2559,7 +2620,8 @@ class PersonalContext:
             commit_completed = True
             if config.provider == "bilibili":
                 state = committed_cursor.get("_bilibili", {})
-                coverage = {"pending_items": state.get("pending_count", len(state.get("pending", {}))),
+                coverage = {"pending_items": len(bilibili_pending_resources(committed_cursor,
+                                                                           material_pending_resources)),
                             "incomplete_lanes": list(dict.fromkeys(state.get("warnings", [])))[:24],
                             "speech_configuration_required": bool(state.get("speech_configuration_required"))}
                 result = self._fetch_run_results.setdefault(service_id, {})
@@ -2577,6 +2639,25 @@ class PersonalContext:
 
             if maintenance_cancelled():
                 return committed_cursor
+            if not pipeline_work_enqueued.is_set():
+                from .context_guidance import try_refresh_guidance
+
+                guidance_stopped = threading.Event()
+                try:
+                    await asyncio.to_thread(
+                        try_refresh_guidance, self._home / "workspace" / "context", home=self._home,
+                        source_root=self._home / "workspace" / "source-meta", unchanged=True, published=True,
+                        max_subdirectories=self._config.max_subdirectories_per_directory,
+                        cancelled=lambda: guidance_stopped.is_set() or maintenance_cancelled(),
+                    )
+                except asyncio.CancelledError:
+                    # The source checkpoint is already durable. Presentation
+                    # cannot turn this round into an abort or repeated commit.
+                    return committed_cursor
+                except Exception as exc:
+                    logger.warning("PersonalContext root guidance deferred (%s)", type(exc).__name__)
+                finally:
+                    guidance_stopped.set()
             try:
                 from openjiuwen.harness.personal_context.context_capacity import run_capacity_maintenance
 
@@ -2638,9 +2719,7 @@ class PersonalContext:
                 service_id,
                 run_state="running",
                 total_items=total_items,
-                quarantined_items=quarantined_items,
-                item_errors=item_errors,
-                omitted_item_errors=quarantined_items - len(item_errors),
+                **round_diagnostics(),
             )
             batches = provider.fetch(
                 run_id=run_id,
@@ -2655,18 +2734,17 @@ class PersonalContext:
                     pipeline = self._pipeline_service
                     if pipeline is None or visual_config is None:
                         raise _fetch_error("visual input pipeline is unavailable")
-                    from openjiuwen.harness.personal_context.visual_input import resolve_visual_config
-
-                    visual_config = await resolve_visual_config(visual_config, model_factory=self._model_factory)
                     batch, visual_result = await pipeline.prepare_visual_batch(
                         batch, config=visual_config, service_id=service_id, run_id=run_id,
+                        resolve_config=resolve_run_visual_config,
                     )
                     ensure_run_active()
                     for logical_id in visual_result.pop("_text_image_failed_ids", ()):
                         text_image_failures[logical_id] = text_image_failures.get(logical_id, 0) + 1
-                    result = self._fetch_run_results.setdefault(service_id, {})
-                    previous_visual = result.get("vision_processing", {})
-                    result["vision_processing"] = _merge_visual_results(previous_visual, visual_result)
+                    if visual_result["images_total"]:
+                        result = self._fetch_run_results.setdefault(service_id, {})
+                        previous_visual = result.get("vision_processing", {})
+                        result["vision_processing"] = _merge_visual_results(previous_visual, visual_result)
                 saw_batch = True
                 batch_start = attempted_items
                 batch_end = batch_start + batch.attempted_count
@@ -2678,8 +2756,12 @@ class PersonalContext:
                 if len(batch_candidates) != batch.attempted_count:
                     raise _fetch_error("provider batch does not match its prepared candidates")
                 batch_completed_candidates = [batch_candidates[offset] for offset in batch.skipped_offsets]
+                batch_material_resources = (
+                    provider.pending_material_resources if isinstance(provider, BilibiliReaderFetchService) else None
+                )
+                deferred_resources: set[str] = set()
                 if config.provider == "bilibili":
-                    deferred_resources = pending_candidate_resources(batch.next_cursor)
+                    deferred_resources = bilibili_pending_resources(batch.next_cursor, batch_material_resources)
                     batch_completed_candidates = [candidate for candidate in batch_completed_candidates
                                                   if _failure_resource_prefix(candidate) not in deferred_resources]
                 batch_failed_candidates: list[dict[str, object]] = []
@@ -2691,6 +2773,7 @@ class PersonalContext:
                             "item_ref": failure["item_ref"],
                             "code": failure["code"],
                             "message": failure["message"],
+                            **({"detail": failure["detail"]} if "detail" in failure else {}),
                         }
                     )
                 # Providers emit an empty batch to advance a no-change cursor.
@@ -2707,9 +2790,22 @@ class PersonalContext:
                         force_logical_ids.add(raw_item.logical_id)
                 completed_candidates.extend(batch_completed_candidates)
                 failed_candidates.extend(batch_failed_candidates)
-                completed_items += len(batch.skipped_offsets)
-                failed_items += len(batch.failures)
+                completed_items += len(batch_completed_candidates)
+                deferred_count = len(batch.skipped_offsets) - len(batch_completed_candidates)
+                failed_items += len(batch.failures) + deferred_count
+                if deferred_count:
+                    organization_errors.extend(
+                        {"item_ref": f"item-{batch_start + offset + 1}",
+                         "code": StatusCode.CONTEXT_PROACTIVE_FETCH_EXECUTION_ERROR.code,
+                         "message": "Bilibili source material is pending; automatic retry is retained",
+                         "failed_at": failed_at}
+                        for offset in batch.skipped_offsets
+                        if _failure_resource_prefix(batch_candidates[offset]) in deferred_resources
+                    )
                 last_cursor = dict(batch.next_cursor) if batch.next_cursor is not None else None
+                # Advance coverage only with the cursor accepted by Core. A later
+                # batch cancelled during submit must not change retained results.
+                material_pending_resources = batch_material_resources
                 completed_batches.append(batch)
                 self._fetch_run_progress[service_id] = _fetch_run_status(
                     service_id,
@@ -2718,9 +2814,7 @@ class PersonalContext:
                     total_items=total_items,
                     completed_items=completed_items,
                     failed_items=failed_items,
-                    quarantined_items=quarantined_items,
-                    item_errors=item_errors,
-                    omitted_item_errors=quarantined_items - len(item_errors),
+                    **round_diagnostics(),
                 )
             if not saw_batch and total_items > 0:
                 raise _fetch_error("provider produced no batch")
@@ -2735,9 +2829,7 @@ class PersonalContext:
                     total_items=total_items,
                     completed_items=completed_items,
                     failed_items=failed_items,
-                    quarantined_items=quarantined_items,
-                    item_errors=item_errors,
-                    omitted_item_errors=quarantined_items - len(item_errors),
+                    **round_diagnostics(),
                     phase="organizing",
                 )
                 outcome = await self._finish_pipeline_run(service_id, run_id)
@@ -2752,18 +2844,13 @@ class PersonalContext:
                 total_items=total_items,
                 completed_items=completed_items,
                 failed_items=failed_items,
-                quarantined_items=quarantined_items,
-                item_errors=item_errors,
-                omitted_item_errors=quarantined_items - len(item_errors),
+                **round_diagnostics(),
                 phase="committing",
             )
             cancelled_at_commit, committed_cursor = await wait_for_commit_point(committed_cursor)
             commit_completed = True
             if (service_id, run_id) in self._invalidated_fetch_runs:
                 return
-            quarantined_items, item_errors = quarantined_candidate_diagnostics(committed_cursor)
-            diagnostic_count = quarantined_items + len(organization_errors)
-            item_errors = tuple((organization_errors + list(item_errors))[:20])
             if cancelled_at_commit:
                 self._fetch_run_progress[service_id] = _terminal_fetch_run_status(
                     service_id,
@@ -2772,9 +2859,7 @@ class PersonalContext:
                     total_items=total_items,
                     completed_items=completed_items,
                     failed_items=failed_items,
-                    quarantined_items=quarantined_items,
-                    item_errors=item_errors,
-                    omitted_item_errors=diagnostic_count - len(item_errors),
+                    **round_diagnostics(),
                 )
                 if stop_event is not None and stop_event.is_set():
                     return
@@ -2791,9 +2876,7 @@ class PersonalContext:
                 total_items=total_items,
                 completed_items=completed_items,
                 failed_items=failed_items,
-                quarantined_items=quarantined_items,
-                item_errors=item_errors,
-                omitted_item_errors=diagnostic_count - len(item_errors),
+                **round_diagnostics(),
                 last_error=auxiliary_error if terminal_state != "failed" else None,
             )
             if coverage:
@@ -2837,7 +2920,6 @@ class PersonalContext:
                     )
                     self._fetch_stop_phases[service_id] = "commit_cursor"
                     _cancelled_during_commit, committed_cursor = await wait_for_commit_point(committed_cursor)
-                    quarantined_items, item_errors = quarantined_candidate_diagnostics(committed_cursor)
                 if (service_id, run_id) in self._invalidated_fetch_runs:
                     return
                 self._fetch_run_progress[service_id] = _terminal_fetch_run_status(
@@ -2847,9 +2929,7 @@ class PersonalContext:
                     total_items=total_items,
                     completed_items=completed_items,
                     failed_items=failed_items,
-                    quarantined_items=quarantined_items,
-                    item_errors=item_errors,
-                    omitted_item_errors=quarantined_items - len(item_errors),
+                    **round_diagnostics(),
                 )
                 return
             except asyncio.CancelledError:

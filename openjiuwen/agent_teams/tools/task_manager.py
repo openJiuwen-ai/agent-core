@@ -192,6 +192,7 @@ class TeamTaskManager:
         self._dispatch_mode = dispatch_mode
         self._acceptance_listener: Callable[[TaskAcceptedEvent], Awaitable[None]] | None = None
         self._delivery_listener: Callable[[str, str], None] | None = None
+        self._self_unblocked_listener: Callable[[List[TeamTaskBase]], Awaitable[None]] | None = None
 
     def set_task_acceptance_listener(
         self, listener: Callable[[TaskAcceptedEvent], Awaitable[None]],
@@ -199,6 +200,18 @@ class TeamTaskManager:
     ) -> None:
         self._acceptance_listener = listener
         self._delivery_listener = on_delivery
+
+    def set_self_unblocked_listener(self, listener: Callable[[List[TeamTaskBase]], Awaitable[None]]) -> None:
+        """Register the direct-notice callback for self-assigned unblocked tasks.
+
+        Fired by ``_handle_unblocked_tasks`` for tasks that just flipped to
+        PENDING with this manager's member as their assignee: the member's
+        own ``TASK_UNBLOCKED`` events are dropped by the kernel self-filter
+        (B_20261203_1742), so a mailbox-free direct delivery is the only
+        channel guaranteed to reach the completer itself. Best-effort —
+        listener failures are logged, never raised.
+        """
+        self._self_unblocked_listener = listener
 
     @staticmethod
     def _acceptance_version(task: TeamTaskBase) -> str:
@@ -699,10 +712,23 @@ class TeamTaskManager:
                 "leader approval moves the task from planning to in_progress"
             )
 
-        # Idempotent re-claim: if the caller already owns this task, succeed silently.
-        if task.assignee == member_name and task.status == TaskStatus.IN_PROGRESS.value:
-            team_logger.debug(f"Task {task_id} already claimed by {member_name}; no-op")
-            return TaskOpResult.success()
+        # Idempotent re-claim: a task the caller already owns succeeds
+        # silently whatever its current state. Late "go claim" instructions
+        # (self-unblocked notice, stale sweep, board nudge) can reach the
+        # member after it has already claimed — or finished — the task; a
+        # success result lets the model continue instead of burning a round
+        # reacting to a state-transition error. ``already`` carries the
+        # task's real status so the tool layer renders what is true instead
+        # of a pending→in_progress transition that never happened.
+        if task.assignee == member_name and task.status in (
+            TaskStatus.IN_PROGRESS.value,
+            TaskStatus.COMPLETED.value,
+            TaskStatus.IN_REVIEW.value,
+        ):
+            team_logger.debug(f"Task {task_id} already claimed by {member_name} (status {task.status}); no-op")
+            return TaskOpResult.success(
+                data={"already": True, "assignee": task.assignee, "status": task.status}
+            )
         if task.assignee == member_name and task.status == TaskStatus.PENDING.value:
             started = await self.db.task.start_task(task_id, member_name, to_status=TaskStatus.IN_PROGRESS)
             if not started:
@@ -1419,6 +1445,7 @@ class TeamTaskManager:
             return await message_manager.send_message(
                 content=self._render_plan_review_message(plan_record),
                 to_member_name=leader_member_name,
+                meta={"delivery_source": "system"},
             )
         except Exception as exc:
             team_logger.warning(
@@ -1823,10 +1850,61 @@ class TeamTaskManager:
         return True
 
     async def _handle_unblocked_tasks(self, unblocked_tasks: List[TeamTaskBase]) -> None:
-        """Handle tasks whose dependencies were just satisfied."""
+        """Handle tasks whose dependencies were just satisfied.
+
+        A task that stays PENDING with this member as its assignee also gets
+        a direct listener notice: the member's own ``TASK_UNBLOCKED`` events
+        are dropped by the kernel self-filter, and the unblocked-facts text
+        in the tool result proved not to drive every model (B_20261215).
+        """
         for task in unblocked_tasks:
             await self._start_human_assigned_task_if_ready(task)
         await self._publish_unblocked_events(unblocked_tasks)
+        await self._notify_self_unblocked_tasks(unblocked_tasks)
+
+    async def _notify_self_unblocked_tasks(self, unblocked_tasks: List[TeamTaskBase]) -> None:
+        """Directly notify this member about unblocked tasks assigned to it.
+
+        The listener is injected by the hosting TeamAgent (autonomous
+        teammate only); when absent this is a no-op. A task that was just
+        auto-started for a live human assignee is skipped by the PENDING
+        filter — its owner is notified through the HITT channel instead.
+
+        Rows are re-fetched before rendering: the snapshot list was taken
+        inside the same tool call that fired the listener, so the only way a
+        task moved on since is a concurrent writer (leader reassign / cancel
+        racing the completion); a task no longer PENDING-and-mine is not the
+        member's to start, and delivering a stale "go claim" notice would
+        cost a wasted confirmation round.
+        """
+        if self._self_unblocked_listener is None:
+            return
+        # The whole notice — re-fetch included — is best-effort: it runs on the
+        # committed side of complete()/verify_task(), so a failing read must
+        # degrade to "no notice" (the TASK_UNBLOCKED events are already out)
+        # rather than surface as a tool error over an operation that succeeded.
+        try:
+            still_pending: List[TeamTaskBase] = []
+            for task in unblocked_tasks:
+                if task.assignee != self.member_name or task.status != TaskStatus.PENDING.value:
+                    continue
+                current = await self.get(task.task_id)
+                if (
+                    current is not None
+                    and current.status == TaskStatus.PENDING.value
+                    and current.assignee == self.member_name
+                ):
+                    still_pending.append(current)
+            if not still_pending:
+                return
+            await self._self_unblocked_listener(still_pending)
+        except Exception as exc:
+            team_logger.warning(
+                "Self-unblocked notice for member {} ({} task(s)) failed: {}",
+                self.member_name,
+                len(unblocked_tasks),
+                exc,
+            )
 
     async def _publish_unblocked_events(self, unblocked_tasks: List[TeamTaskBase]) -> None:
         """Notify the team about tasks that just transitioned to PENDING."""

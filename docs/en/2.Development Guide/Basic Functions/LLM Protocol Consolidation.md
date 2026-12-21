@@ -1,11 +1,12 @@
 # LLM Protocol Consolidation
 
-Protocol implementations are reduced to two:
+Protocol implementations are reduced to one client per protocol:
 
-- OpenAI-compatible (`OpenAIModelClient`)
+- OpenAI-compatible Chat Completions (`OpenAIModelClient`)
+- OpenAI-compatible Responses API (`ResponsesModelClient`), chosen with `api_mode="responses"`
 - Anthropic (`AnthropicModelClient`)
 
-`OpenAIAccount` remains a separate OAuth client. `IntelliRouter` remains a routing wrapper. Neither is a third vendor protocol.
+`OpenAIAccount` remains a separate OAuth client, built on `ResponsesModelClient`. `IntelliRouter` remains a routing wrapper. Neither is another vendor protocol.
 
 ## How legacy `client_provider` values work
 
@@ -39,4 +40,4 @@ These classes and modules are gone. Use `Model` plus a string `client_provider` 
 - `InferenceAffinityModelClient`
 - `AscendAffinityModelClient`
 
-Image / speech / video generation is served by `OpenAIModelClient` when `client_provider="DashScope"` (or `endpoint_profile="dashscope"`).
+Image / speech / video generation is served by `OpenAIModelClient`, or by `ResponsesModelClient` with `api_mode="responses"`, when `client_provider="DashScope"` (or `endpoint_profile="dashscope"`).

@@ -2,10 +2,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 import uuid
-from typing import List, Dict, Tuple
+from typing import Dict, List, Tuple
 
-from openjiuwen.core.controller import Intent, IntentType, TaskStatus
-from openjiuwen.core.controller.modules.task_manager import TaskFilter
+from openjiuwen.core.controller import Intent, IntentType
 
 
 class IntentToolkits:
@@ -19,7 +18,8 @@ class IntentToolkits:
                 "function": {
                     "name": "create_task",
                     "description": "Create a new task. Use this method when the user "
-                                   "wants to start a new task or activity.",
+                                   "wants to start a new task or activity. To express "
+                                   "task dependencies, use create_dependent_task instead.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -32,11 +32,6 @@ class IntentToolkits:
                                 "type": "string",
                                 "description": "Detailed description of the task, specifying what the "
                                                "user wants to accomplish"
-                            },
-                            "dependent_task_id": {
-                                "type": "string",
-                                "description": "Optional parameter specifying the ID of the predecessor "
-                                               "task on which this task depends, used for task dependencies"
                             }
                         },
                         "required": ["confidence", "task_description"],
@@ -247,7 +242,7 @@ class IntentToolkits:
             clarification_prompt="Sorry, I couldn't understand your meaning. "
                                  "Please clarify whether you want to create a new "
                                  "task or modify an existing one.",
-        ), f"Automatically converted to unknown_task due to low confidence"
+        ), "Automatically converted to unknown_task due to low confidence"
 
     async def create_task(self, confidence: float, task_description: str) -> Tuple[Intent, str]:
         if confidence < self.confidence_threshold:
@@ -324,7 +319,7 @@ class IntentToolkits:
             modification_details=None,
             confidence=confidence,
             clarification_prompt=question_for_user,
-        ), f"Request sent, waiting for user response."
+        ), "Request sent, waiting for user response."
 
     async def create_dependent_task(
             self,
@@ -377,7 +372,7 @@ class IntentToolkits:
             modification_details=None,
             confidence=confidence,
             clarification_prompt=None,
-        ), f"Task supplementary information submitted."
+        ), "Task supplementary information submitted."
 
     def get_openai_tool_schemas(self, choices: List[str] = None) -> List[Dict]:
         """
@@ -388,4 +383,4 @@ class IntentToolkits:
         """
         if not choices:
             return list(self._tool_schema_choices.values())
-        return [self._tool_schema_choices[k] for k in self._tool_schema_choices.keys()]
+        return [self._tool_schema_choices[k] for k in dict.fromkeys(choices) if k in self._tool_schema_choices]

@@ -912,6 +912,19 @@ class TeamAgentSpec(BaseModel):
 
     def build(self, *, conversation_mode: Literal["team", "group_chat"] = "team") -> "TeamAgent":
         """Materialize a configured TeamAgent from this spec."""
+        agent, context = self._leader_inputs(conversation_mode)
+        agent.configure(self, context)
+        return agent
+
+    async def build_async(self, *, conversation_mode: Literal["team", "group_chat"] = "team") -> TeamAgent:
+        """Materialize the leader after asynchronous host provider preparation."""
+        agent, context = self._leader_inputs(conversation_mode)
+        await agent.configure_async(self, context)
+        return agent
+
+    def _leader_inputs(
+        self, conversation_mode: Literal["team", "group_chat"],
+    ) -> tuple[TeamAgent, TeamRuntimeContext]:
         from openjiuwen.agent_teams.agent.team_agent import TeamAgent as _TeamAgent
         from openjiuwen.harness.prompts import resolve_language
 
@@ -1017,8 +1030,7 @@ class TeamAgentSpec(BaseModel):
         # instead of spawning a fresh instance, and so the leader's DB
         # ref matches what was actually allocated at build time.
         agent.attach_model_allocator(model_allocator, leader_allocation=leader_allocation)
-        agent.configure(self, context)
-        return agent
+        return agent, context
 
     def _validate_leader_model_resolved(
         self,

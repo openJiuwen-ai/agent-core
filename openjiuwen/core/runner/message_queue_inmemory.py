@@ -75,9 +75,9 @@ class SubscriptionInMemory(SubscriptionBase):
 
         if isinstance(message, StreamQueueMessage):
             if not response:
-                raise response("response is empty")
+                raise ValueError("response is empty")
             if not isinstance(response, AsyncIterator):
-                raise response("StreamQueueMessage need AsyncIterator response")
+                raise ValueError("StreamQueueMessage need AsyncIterator response")
             message.response.set_result(response)
 
     async def _consume_message(self):

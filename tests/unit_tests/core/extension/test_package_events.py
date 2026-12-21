@@ -324,6 +324,32 @@ async def test_disabled_package_is_stored_then_can_be_enabled_and_disabled(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_disabled_install_skips_dependencies_and_reenable_checks_host(tmp_path: Path) -> None:
+    source = _source(tmp_path, "source", "demo")
+    manifest_path = source / "manifest.json"
+    document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    document["enable"] = False
+    document["requires"] = {
+        "host": ">=99.0.0",
+        "packages": [{"id": "missing", "version": ">=1.0.0"}],
+    }
+    manifest_path.write_text(json.dumps(document), encoding="utf-8")
+    store = tmp_path / "store"
+    legacy, _ = await build_registry(tmp_path / "legacy", host_version="1.0.0")
+    assert (await legacy.install(source))[0].error.status == StatusCode.EXTENSION_HOST_VERSION_TOO_LOW
+    registry, _ = await build_registry(store, host_version="1.0.0", conflict_detection=True)
+
+    report = (await registry.install(source))[0]
+
+    assert report.status == "SUCCESS"
+    assert registry.runtime.get_active("demo") is None
+    enabled = await registry.set_enabled("demo", True)
+    assert enabled.status == "FAILED"
+    assert enabled.error.status == StatusCode.EXTENSION_HOST_VERSION_TOO_LOW
+    assert json.loads((store / "demo" / "1.0.0" / "manifest.json").read_text(encoding="utf-8"))["enable"] is False
+
+
+@pytest.mark.asyncio
 async def test_installing_a_dependent_fails_immediately_when_its_dependency_is_disabled(tmp_path: Path) -> None:
     base = _source(tmp_path, "base", "base")
     base_manifest = base / "manifest.json"
@@ -408,6 +434,65 @@ async def test_startup_does_not_import_a_disabled_installed_package(tmp_path: Pa
     assert reports == ()
     assert registry.runtime.get_active("demo") is None
     assert await call_business_event(bus) == ("core", {"tool": "Bash"})
+
+
+@pytest.mark.asyncio
+async def test_startup_disabled_newest_version_does_not_fall_back(tmp_path: Path) -> None:
+    older = _source(tmp_path, "older", "demo", version="1.0.0")
+    newer = _source(tmp_path, "newer", "demo", version="2.0.0", body=_BROKEN_BODY)
+    document = json.loads((newer / "manifest.json").read_text(encoding="utf-8"))
+    document["enable"] = False
+    document["requires"] = {"host": ">=99.0.0"}
+    (newer / "manifest.json").write_text(json.dumps(document), encoding="utf-8")
+    store = tmp_path / "store"
+    for source in (older, newer):
+        PackageManager(store).copy_into_store(source, load_manifest(source))
+    registry, bus = await build_registry(store, conflict_detection=True)
+
+    assert await registry.load_installed() == ()
+    assert registry.runtime.get_active("demo") is None
+    assert await call_business_event(bus) == ("core", {"tool": "Bash"})
+    await registry.close()
+
+    legacy, legacy_bus = await build_registry(store)
+    assert (await legacy.load_installed())[0].status == "SUCCESS"
+    assert legacy.runtime.get_active("demo").version == "1.0.0"
+    assert await call_business_event(legacy_bus) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["disable", "uninstall"])
+async def test_unloaded_self_dependency_can_be_resolved(tmp_path: Path, action: str) -> None:
+    source = _source(tmp_path, "source", "demo", requires=(PackageDependency("demo", ""),))
+    store = tmp_path / "store"
+    target = PackageManager(store).copy_into_store(source, load_manifest(source))
+    registry, _ = await build_registry(store, conflict_detection=True)
+    try:
+        if action == "disable":
+            assert (await registry.set_enabled("demo", False)).status == "SUCCESS"
+            assert not load_manifest(target).enable
+        else:
+            assert (await registry.uninstall("demo")).status == "SUCCESS"
+            assert not target.exists()
+        assert registry.runtime.get_active("demo") is None
+    finally:
+        await registry.close()
+
+
+@pytest.mark.asyncio
+async def test_disable_stops_the_active_copy_when_a_disabled_upgrade_exists(tmp_path: Path) -> None:
+    registry, _ = await build_registry(tmp_path / "store", conflict_detection=True)
+    source = _source(tmp_path, "source", "demo")
+    assert (await registry.install(source))[0].status == "SUCCESS"
+    newer = _source(tmp_path / "store" / "demo", "2.0.0", "demo", version="2.0.0")
+    document = json.loads((newer / "manifest.json").read_text(encoding="utf-8"))
+    document["enable"] = False
+    (newer / "manifest.json").write_text(json.dumps(document), encoding="utf-8")
+    assert (await registry.set_enabled("demo", False)).status == "SUCCESS"
+    assert not load_manifest(tmp_path / "store" / "demo" / "1.0.0").enable
+    assert not load_manifest(newer).enable
+    assert registry.runtime.get_active("demo") is None
+    await registry.close()
 
 
 @pytest.mark.asyncio

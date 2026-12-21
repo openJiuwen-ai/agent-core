@@ -65,6 +65,26 @@ async def apply_extension_hot(
     return refs
 
 
+def template_unload_refs(
+    agent: DeepAgent,
+    refs: list[ResourceRef],
+    children: tuple[SubAgentConfig, ...],
+) -> list[ResourceRef]:
+    """Unload only the template's own children and preserve a shared dispatch rail."""
+    current = _require_deep_config(agent).subagents or []
+    owned_ids = {id(child) for child in children}
+    owned_names = {_subagent_key(item) for item in current if id(item) in owned_ids}
+    keep_dispatch_rail = any(id(item) not in owned_ids for item in current)
+    result = []
+    for ref in refs:
+        if ref.kind == ResourceKind.SUBAGENT and ref.identity not in owned_names:
+            continue
+        if keep_dispatch_rail and ref.kind == ResourceKind.RAIL and ref.identity == SubagentRail.__name__:
+            continue
+        result.append(ref)
+    return result
+
+
 async def unapply_extension_hot(
     agent: DeepAgent,
     refs: list[ResourceRef],
@@ -300,8 +320,12 @@ def _subagent_key(subagent: SubAgentConfig) -> str:
 def _bind_subagent(agent: DeepAgent, subagent: SubAgentConfig) -> ResourceRef:
     identity = _subagent_key(subagent)
     config = _require_deep_config(agent)
-    if any(_subagent_key(item) == identity for item in config.subagents or []):
-        raise ValueError(f"Subagent already bound: {identity}")
+    for item in config.subagents or []:
+        if _subagent_key(item) != identity:
+            continue
+        bound_origin = getattr(item, "origin", None)
+        suffix = f" (origin: {bound_origin})" if bound_origin else ""
+        raise ValueError(f"Subagent already bound: {identity}{suffix}")
     name = subagent.agent_card.name
     if name and agent.ability_manager.get(name) is not None:
         raise ValueError(f"Subagent ability already bound: {identity}")

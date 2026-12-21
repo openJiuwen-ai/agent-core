@@ -3,6 +3,7 @@
 
 """Unit tests for AgentTeam module"""
 
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -753,6 +754,7 @@ class TestCancelTask:
         assert len(messages) == 1
         message = messages[0]
         assert "cancelled" in message.content.lower()
+        assert json.loads(message.meta)["delivery_source"] == "system"
         assert "Test Task" in message.content
         assert message.from_member_name == "leader1"
         assert message.to_member_name == "member1"
@@ -899,6 +901,38 @@ async def _seed_member(db: TeamDatabase, member_name: str, status: str) -> None:
         status=status,
         mode=MemberMode.BUILD_MODE.value,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("role", [TeamRole.LEADER, TeamRole.TEAMMATE])
+async def test_member_round_control_rejects_leader(agent_team, db, message_bus, role):
+    """The team leader is not a valid target, even with a legacy teammate row."""
+    await db.member.create_member(
+        member_name="leader1", team_name=agent_team.team_name, display_name="Leader",
+        agent_card=AgentCard().model_dump_json(), status=MemberStatus.BUSY.value,
+        mode=MemberMode.BUILD_MODE.value, role=role.value,
+    )
+    results = [
+        await agent_team.pause_member("leader1"),
+        await agent_team.resume_member("leader1"),
+        await agent_team.resume_member("leader1", query="continue"),
+    ]
+    for result in results:
+        assert not result.ok
+        assert "unsupported_runtime" in result.reason
+    message_bus.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_leader_can_control_teammate_round(agent_team, db, message_bus):
+    """Check the target role independently of the caller's role."""
+    await _seed_member(db, "member1", MemberStatus.BUSY.value)
+    assert (await agent_team.pause_member("member1")).ok
+    assert (await agent_team.resume_member("member1", query="continue")).ok
+    events = [call.kwargs["message"].event_type for call in message_bus.publish.await_args_list]
+    assert events == [TeamEvent.MEMBER_PAUSED, TeamEvent.MEMBER_RESUMED]
 
 
 async def _drain_one_task(agent_team: TeamBackend) -> None:
@@ -2293,3 +2327,27 @@ async def test_delete_unstarted_member_releases_workspace(db, message_bus, monke
     assert calls == [("release", "tmp-1"), ("delete", "tmp-1")]
     assert primed == [("tmp-1", "desc", None), ("tmp-1", "prompt", None)]
     assert not await backend.member_exists("tmp-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("source", [MemberStatus.UNSTARTED, MemberStatus.DORMANT])
+async def test_cancelled_preparation_releases_member_for_retry(db, message_bus, source):
+    import asyncio
+
+    from openjiuwen.agent_teams._member_io import MemberPreparationCancelled
+
+    team = "preparation-cancel"
+    await db.team.create_team(team_name=team, display_name=team, leader_member_name="leader")
+    attempt = AsyncMock(side_effect=[MemberPreparationCancelled(), True])
+    backend = TeamBackend(
+        team_name=team, member_name="leader", db=db, messager=message_bus, is_leader=True,
+        on_member_started=attempt, on_member_restarted=attempt,
+    )
+    card = AgentCard(name="Dev", description="developer", version="1.0.0")
+    await backend.spawn_member(member_name="dev", display_name="Dev", agent_card=card, status=source)
+    with pytest.raises(asyncio.CancelledError):
+        await backend.wake_member("dev")
+    assert await backend.get_member_status("dev") == source.value
+    assert await backend.wake_member("dev")
+    assert attempt.await_count == 2

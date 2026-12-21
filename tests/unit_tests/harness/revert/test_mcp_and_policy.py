@@ -62,7 +62,7 @@ async def test_a_revert_command_the_permission_policy_denies_is_not_run(tmp_path
 @pytest.mark.parametrize("snapshot_fails", [False, True])
 async def test_confirmed_revert_rechecks_the_current_session_policy(tmp_path, runner, snapshot_fails):
     from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
-    from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
+    from openjiuwen.harness.security.host import ToolPermissionHost
 
     ws, cache = tmp_path / "ws", tmp_path / "outside" / "cache"
     ws.mkdir()

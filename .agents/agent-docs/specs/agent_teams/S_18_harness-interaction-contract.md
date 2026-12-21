@@ -148,7 +148,7 @@ StreamController 经 `subscribe(on_state=_map_state, on_round=_map_round)` 一�
   （消费 `runtime.outputs()`→`_tag_chunk`→stream_queue+observers）+ 经
   `subscribe(on_state=, on_round=)` 注册 phase/round 回调；不再驱动 round / 排 pending /
   自重启。transient
-  retry（181001 可重试）在 `_forward_outputs` 的 `_handle_retry`：swallow 失败轮
+  retry（181001 默认可重试，直连模型欠费除外）在 `_forward_outputs` 的 `_handle_retry`：swallow 失败轮
   + `send(_RETRY_QUERY)` 重驱；exhausted/non-retryable 转发 task_failed 给 consumer
   （不再 raise）。
 

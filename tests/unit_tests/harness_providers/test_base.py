@@ -56,6 +56,7 @@ from openjiuwen.harness_providers.base import (
     TurnTiming,
     merge_model_selection,
 )
+from openjiuwen.harness_providers.stream import BoundedEventBuffer
 from tests.test_logger import logger
 
 
@@ -642,3 +643,20 @@ async def test_a_breaking_fallback_hook_still_ends_the_turn() -> None:
     assert _terminal(events).kind is TurnEventKind.FAILED
     assert harness.state is HarnessState.IDLE
     await harness.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cursor_releases_the_consumer_lease() -> None:
+    """Cancelling the task blocked on a cursor must free the single-consumer lease."""
+    buffer = BoundedEventBuffer(capacity=4)
+    cursor = buffer.cursor()
+
+    pending = asyncio.create_task(cursor.__anext__())
+    await asyncio.sleep(0)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+    # A fresh consumer can attach; the abandoned cursor no longer owns the stream.
+    replacement = buffer.cursor()
+    await replacement.aclose()

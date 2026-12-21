@@ -36,6 +36,33 @@ from tests.unit_tests.core.workflow.mock_nodes import MockStartNode, MockEndNode
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.mark.parametrize("invalid_id", ["", 42])
+async def test_invalid_edge_reports_source_index_and_endpoints(invalid_id):
+    sources = ["start", invalid_id]
+    with pytest.raises(BaseError) as exc:
+        Workflow().add_connection(sources, "end")
+
+    message = str(exc.value)
+    assert "index 1" in message
+    assert f"source='{sources}'" in message
+    assert "target='end'" in message
+
+
+async def test_invalid_stream_edge_reports_endpoints():
+    with pytest.raises(BaseError) as exc:
+        Workflow().add_stream_connection(42, "end")
+
+    assert "source='42'" in str(exc.value)
+    assert "target='end'" in str(exc.value)
+
+
+async def test_invalid_conditional_edge_reports_source():
+    with pytest.raises(BaseError) as exc:
+        Workflow().add_conditional_connection("start", None)
+
+    assert "source='start'" in str(exc.value)
+
+
 async def test_workflow_with_loop_number_condition():
     flow = await create_workflow()
 

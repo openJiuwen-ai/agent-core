@@ -16,8 +16,9 @@ _DESCRIPTIONS = {
         ),
         "todos": "完整有序列表，替换当前待办。带上要保留的条目及其原 ID。省略已有 ID 即删除，[] 仅用于清空。",
         "revision": (
-            "每次更新必填，仅首次写入时省略。使用最新 todo_snapshot 或写入结果中的版本。"
-            "遇到 conflict=true，将变更合入返回列表，用返回的版本重试。"
+            '首次创建只传 todos，省略 revision，不要传 "" 或 null。'
+            "更新时原样传入最新 todo_snapshot 或写入结果中的 revision。"
+            "遇到 conflict=true，将变更合入返回列表，用返回的版本重试。若返回的 revision 为 null，重试时省略该字段。"
         ),
         "id": "会话内唯一的简短语义 ID。",
         "content": "可验证的阶段成果，用简短行动语句描述。",
@@ -40,9 +41,10 @@ _DESCRIPTIONS = {
             "Omitting an existing ID deletes it. Use [] only to clear the list."
         ),
         "revision": (
-            "Required for every update. Omit only on the first write. "
-            "Use the revision from the latest todo_snapshot or write result. "
-            "On conflict=true, merge changes into the returned list and retry with its revision."
+            'On the first write, send only todos. Omit revision. Do not send "" or null. '
+            "For updates, copy the revision exactly from the latest todo_snapshot or write result. "
+            "On conflict=true, merge changes into the returned list and retry with its revision. "
+            "If the returned revision is null, omit it on retry."
         ),
         "id": "Short, meaningful, session-unique ID.",
         "content": "Brief action phrase describing a verifiable milestone outcome.",

@@ -141,13 +141,12 @@ class GroupMessageHandler(MessageHandler):
         if not msg.broadcast or member_name not in group_metadata(msg).get("mentions", ()):
             return None
         if not self._round.has_in_flight_round():
-            # The runtime starts immediately when idle, even for follow_up.
-            return "follow_up"
+            return "direct"
         snapshot = self._round.active_input_snapshot()
         manager = self._infra.task_manager
         tasks = await manager.get_tasks_by_assignee(member_name) if manager is not None else []
         if not self._round.has_in_flight_round():
-            return "follow_up"
+            return "direct"
         active = [task for task in tasks if task.status in ACTIVE_TASKS]
         mode = await choose_delivery({
             "recipient": member_name,
@@ -158,7 +157,7 @@ class GroupMessageHandler(MessageHandler):
             "active_tasks": [{"title": task.title[:200], "summary": task.content[:300]} for task in active[:4]],
         }, group=True)
         if not self._round.has_in_flight_round():
-            return "follow_up"
+            return "direct"
         if snapshot is not None:
             current = self._round.active_input_snapshot()
             if current is None or current[0] is not snapshot[0]:

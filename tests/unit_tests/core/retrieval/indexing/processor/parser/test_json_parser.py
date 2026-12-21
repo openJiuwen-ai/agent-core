@@ -49,6 +49,19 @@ class TestJSONParser:
             os.unlink(temp_path)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    async def test_parse_json_with_optional_utf8_bom(self, tmp_path, encoding):
+        """Format UTF-8 JSON identically with and without a leading BOM."""
+        path = tmp_path / "data.json"
+        data = {"name": "测试"}
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding=encoding)
+
+        documents = await JSONParser().parse(str(path), doc_id="doc_1")
+
+        assert len(documents) == 1
+        assert documents[0].text == json.dumps(data, indent=2, ensure_ascii=False)
+
+    @pytest.mark.asyncio
     async def test_parse_json_empty_object(self):
         """Test parsing empty JSON object"""
         parser = JSONParser()

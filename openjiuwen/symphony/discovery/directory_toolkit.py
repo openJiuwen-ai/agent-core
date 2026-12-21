@@ -318,6 +318,12 @@ class _CapabilityDirectory:
     def _read_page(
         self, page: _PageRequest, catalogs: dict[str, Sequence[CapabilityCandidate]],
     ) -> tuple[SkillDCICommandResult | dict[str, Any], _PageRequest | None]:
+        with self._environment.read_view():
+            return self._read_consistent_page(page, catalogs)
+
+    def _read_consistent_page(
+        self, page: _PageRequest, catalogs: dict[str, Sequence[CapabilityCandidate]],
+    ) -> tuple[SkillDCICommandResult | dict[str, Any], _PageRequest | None]:
         groups = []
         fingerprints = []
         total = 0

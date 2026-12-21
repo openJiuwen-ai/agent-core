@@ -16,6 +16,14 @@ from openjiuwen.core.foundation.llm import (
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
 
 
+class _EmptyOpenAIStream:
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
 def _build_mock_response(content: str = "ok") -> MagicMock:
     response = MagicMock()
     response.choices = [MagicMock()]
@@ -32,15 +40,20 @@ def _build_mock_response(content: str = "ok") -> MagicMock:
     return response
 
 
-def _make_model(use_shared: bool = True) -> Model:
+def _make_model(use_shared: bool = True, timeout: float = None, extensions: dict = None) -> Model:
+    config_kwargs = {
+        "client_provider": ProviderType.OpenAI,
+        "api_key": "sk-test",
+        "api_base": "https://api.openai.com/v1",
+        "verify_ssl": False,
+        "use_shared_llm_http_client": use_shared,
+    }
+    if timeout is not None:
+        config_kwargs["timeout"] = timeout
+    if extensions is not None:
+        config_kwargs["extensions"] = extensions
     return Model(
-        model_client_config=ModelClientConfig(
-            client_provider=ProviderType.OpenAI,
-            api_key="sk-test",
-            api_base="https://api.openai.com/v1",
-            verify_ssl=False,
-            use_shared_llm_http_client=use_shared,
-        ),
+        model_client_config=ModelClientConfig(**config_kwargs),
         model_config=ModelRequestConfig(model="gpt-4o-mini"),
     )
 
@@ -110,6 +123,70 @@ class TestSharedClientPooling:
         assert build_mock.call_count == 1
         sent_kwargs = mock_async_client.chat.completions.create.call_args.kwargs
         assert sent_kwargs["timeout"] == 12.5
+
+    @pytest.mark.asyncio
+    async def test_shared_client_uses_each_config_timeout_for_invoke_and_stream(self):
+        first = _make_model(timeout=25.0)
+        second = _make_model(timeout=1800.0)
+        client = first._client
+        mock_async_client = _mock_async_client()
+        mock_async_client.chat.completions.create = AsyncMock(
+            side_effect=[_build_mock_response(), _build_mock_response(), _EmptyOpenAIStream()]
+        )
+
+        with patch.object(client, "_build_async_openai_client", return_value=mock_async_client) as build_mock:
+            await first.invoke(messages=[UserMessage(content="probe")])
+            await second.invoke(messages=[UserMessage(content="long request")])
+            [chunk async for chunk in second.stream(messages=[UserMessage(content="long stream")])]
+
+        assert build_mock.call_count == 1
+        assert first._client._client_cache[first._client._client_cache_key()] is mock_async_client
+        assert second._client._create_async_openai_client() is mock_async_client
+        sent_timeouts = [call.kwargs["timeout"] for call in mock_async_client.chat.completions.create.call_args_list]
+        assert sent_timeouts == [25.0, 1800.0, 1800.0]
+
+    @pytest.mark.asyncio
+    async def test_explicit_timeout_overrides_config_timeout_for_invoke_and_stream(self):
+        first = _make_model(timeout=25.0)
+        second = _make_model(timeout=1800.0)
+        client = first._client
+        mock_async_client = _mock_async_client()
+        mock_async_client.chat.completions.create = AsyncMock(
+            side_effect=[_build_mock_response(), _build_mock_response(), _EmptyOpenAIStream()]
+        )
+
+        with patch.object(client, "_build_async_openai_client", return_value=mock_async_client) as build_mock:
+            await first.invoke(messages=[UserMessage(content="probe")])
+            await second.invoke(messages=[UserMessage(content="override")], timeout=12.0)
+            [chunk async for chunk in second.stream(messages=[UserMessage(content="override stream")], timeout=12.0)]
+
+        assert build_mock.call_count == 1
+        sent_timeouts = [call.kwargs["timeout"] for call in mock_async_client.chat.completions.create.call_args_list]
+        assert sent_timeouts == [25.0, 12.0, 12.0]
+
+    @pytest.mark.asyncio
+    async def test_kv_cache_management_uses_config_timeout_on_shared_client(self):
+        first = _make_model(
+            timeout=25.0,
+            extensions={"kv_cache": {"mode": "affinity"}},
+        )
+        second = _make_model(
+            timeout=1800.0,
+            extensions={"kv_cache": {"mode": "affinity"}},
+        )
+        client = first._client
+        mock_async_client = _mock_async_client()
+        mock_async_client.chat.completions.create = AsyncMock(
+            side_effect=[MagicMock(), MagicMock()]
+        )
+
+        with patch.object(client, "_build_async_openai_client", return_value=mock_async_client) as build_mock:
+            assert await first.evict_kvc(session_id="sess", parent_session_id="parent") is True
+            assert await second.evict_kvc(session_id="sess", parent_session_id="parent") is True
+
+        assert build_mock.call_count == 1
+        sent_timeouts = [call.kwargs["timeout"] for call in mock_async_client.chat.completions.create.call_args_list]
+        assert sent_timeouts == [25.0, 1800.0]
 
     @pytest.mark.asyncio
     async def test_aclose_closes_cached_clients_and_clears_cache(self):
