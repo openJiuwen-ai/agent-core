@@ -463,3 +463,91 @@ def test_task_failure_records_backoff_state() -> None:
     manager._on_task_done("s1", _FailedTask())  # type: ignore[arg-type]
     assert manager._failure_state["s1"].attempts == 1
     assert manager._failure_state["s1"].kind == "server_unstable"
+
+
+def test_shutdown_clears_failure_state() -> None:
+    """The manager outlives sessions; shutdown must not leak per-session state."""
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    manager._record_failure("s1", RuntimeError("Error code: 504"))
+    manager._record_failure("s2", RuntimeError("Error code: 503"))
+    assert set(manager._failure_state) == {"s1", "s2"}
+
+    manager.shutdown()
+
+    assert manager._failure_state == {}
+
+
+def _fake_update_ctx(session_id: str = "s1") -> SimpleNamespace:
+    state: dict = {}
+    session = SimpleNamespace(
+        get_session_id=lambda: session_id,
+        get_state=lambda key: state.get(key),
+        update_state=lambda payload: state.update(payload),
+    )
+    context = SimpleNamespace(get_messages=lambda: [])
+    return SimpleNamespace(
+        session=session,
+        context=context,
+        inputs=SimpleNamespace(messages=[], tools=[]),
+        _state=state,
+    )
+
+
+@pytest.mark.asyncio
+async def test_maybe_schedule_update_skips_while_backoff_active(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wiring: an active backoff must stop the update before any side effect."""
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    ctx = _fake_update_ctx()
+    workspace = SimpleNamespace(root_path=str(tmp_path))
+
+    manager._record_failure("s1", RuntimeError("InternalServerError: Error code: 504"))
+
+    scheduled: list[int] = []
+    monkeypatch.setattr(
+        "openjiuwen.core.context_engine.context.session_memory_manager."
+        "SessionMemoryManager.should_update",
+        lambda *args, **kwargs: scheduled.append(1) or True,
+    )
+
+    await manager.maybe_schedule_update(ctx, workspace=workspace)
+
+    # Gated out before scheduling: no task, and no runtime written for the session.
+    assert manager._tasks == {}
+    assert "s1" not in manager._tasks
+    assert scheduled == []
+    assert "__session_memory__" not in ctx._state
+
+
+@pytest.mark.asyncio
+async def test_maybe_schedule_update_proceeds_after_backoff(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once the delay elapses the gate opens and the runtime is prepared again."""
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    ctx = _fake_update_ctx()
+    workspace = SimpleNamespace(root_path=str(tmp_path))
+
+    manager._record_failure("s1", RuntimeError("Error code: 504"))
+    retry_at = manager._failure_state["s1"].retry_at
+    monkeypatch.setattr(
+        "openjiuwen.core.context_engine.context.session_memory_manager.time.monotonic",
+        lambda: retry_at + 1.0,
+    )
+
+    scheduled: list[int] = []
+    monkeypatch.setattr(
+        "openjiuwen.core.context_engine.context.session_memory_manager."
+        "SessionMemoryManager.should_update",
+        lambda *args, **kwargs: scheduled.append(1) or False,
+    )
+
+    await manager.maybe_schedule_update(ctx, workspace=workspace)
+
+    # Past the gate: should_update is consulted and the runtime carries the notes path.
+    assert scheduled == [1]
+    runtime = ctx._state["__session_memory__"]
+    assert runtime["memory_path"].endswith("session_context.md")
+    assert runtime["session_id"] == "s1"
+    assert manager._tasks == {}
