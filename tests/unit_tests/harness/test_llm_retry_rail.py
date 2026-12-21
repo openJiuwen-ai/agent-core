@@ -91,6 +91,7 @@ async def test_repeated_stream_output_raises_model_error():
     assert "LLM repeated stream output detected" in message
     assert "field=reasoning_content" in message
     assert f"repeat_count={_DEFAULT_ABC_REPEAT_COUNT}" in message
+    assert exc_info.value.details["code"] == "model_repeated_output"
 
 
 @pytest.mark.asyncio

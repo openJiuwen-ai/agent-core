@@ -193,7 +193,12 @@ async def emit_user_notice(ctx: AgentCallbackContext, message: str) -> None:
         logger.warning("emit_user_notice failed", exc_info=True)
 
 
-async def emit_stream_error(ctx: AgentCallbackContext, message: str) -> None:
+async def emit_stream_error(
+    ctx: AgentCallbackContext,
+    message: str,
+    *,
+    code: str | None = None,
+) -> None:
     """Write an error-typed stream event (critical terminate path)."""
     session = getattr(ctx, "session", None)
     if session is None:
@@ -201,11 +206,14 @@ async def emit_stream_error(ctx: AgentCallbackContext, message: str) -> None:
     try:
         from openjiuwen.core.session.stream import OutputSchema
 
+        payload: dict[str, Any] = {"error": message, "message": message}
+        if code:
+            payload["code"] = code
         await session.write_stream(
             OutputSchema(
                 type="error",
                 index=0,
-                payload={"error": message, "message": message},
+                payload=payload,
             )
         )
     except Exception:
@@ -217,12 +225,16 @@ async def terminate(
     message: str,
     *,
     write_error_stream: bool,
+    code: str | None = None,
 ) -> None:
     """Force-finish the invoke; optionally emit an error stream event first."""
     if write_error_stream:
-        await emit_stream_error(ctx, message)
+        await emit_stream_error(ctx, message, code=code)
+    result: dict[str, Any] = {"output": message, "result_type": "error"}
+    if code:
+        result["code"] = code
     try:
-        ctx.request_force_finish({"output": message, "result_type": "error"})
+        ctx.request_force_finish(result)
     except Exception:
         logger.error("terminate failed", exc_info=True)
 
