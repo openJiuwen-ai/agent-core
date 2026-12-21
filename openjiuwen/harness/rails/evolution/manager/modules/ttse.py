@@ -201,6 +201,7 @@ class TTSEEvolutionModule(EvolutionModule):
         success_detector: SuccessDetector | None = None,
         review_interval: int = 5,
         async_evolution: bool = True,
+        consult_direct_exposure: bool = True,
         language: str = "cn",
     ) -> None:
         if review_interval < 1:
@@ -229,6 +230,7 @@ class TTSEEvolutionModule(EvolutionModule):
         self._review_counts: OrderedDict[str, int] = OrderedDict()
         self._skip_review_by_session: OrderedDict[str, bool] = OrderedDict()
         self._async_evolution = bool(async_evolution)
+        self._consult_direct_exposure = bool(consult_direct_exposure)
         self._language = str(language or "cn")
         self._dream_non_followup_count: int = 0
         self._dream_in_flight: bool = False
@@ -401,7 +403,7 @@ class TTSEEvolutionModule(EvolutionModule):
                 registrations.append(
                     ToolRegistration(
                         tool=tool,
-                        direct_exposure=True,
+                        direct_exposure=self._consult_direct_exposure,
                         internal_silent=False,
                     )
                 )
@@ -581,6 +583,8 @@ class TTSEEvolutionModule(EvolutionModule):
                 self._manager.mark_silent_dispatched(session_id, self.module_id)
             return
         await self._safe_run_induction(frozen_traj, snapshot)
+        if self._manager is not None and session_id:
+            self._manager.mark_silent_dispatched(session_id, self.module_id)
 
     async def _export_trajectory_for_bench(self, summary: TurnSignalSummary) -> None:
         """Export invoke-local trajectory JSON when ``trajectory_export_enabled`` is True."""
@@ -723,6 +727,7 @@ class TTSEEvolutionModule(EvolutionModule):
             bool(cfg.inject_enabled),
             bool(cfg.evolve_enabled),
             self._trigger_mode,
+            self._consult_direct_exposure,
             old_path,
             int(getattr(cfg, "consult_max_chars", 8000) or 8000),
             int(getattr(cfg, "consult_max_rules", 40) or 40),
@@ -737,6 +742,8 @@ class TTSEEvolutionModule(EvolutionModule):
             cfg.evolve_enabled = bool(config["evolve_enabled"])
         if "inject_enabled" in config:
             cfg.inject_enabled = bool(config["inject_enabled"])
+        if "consult_direct_exposure" in config:
+            self._consult_direct_exposure = bool(config["consult_direct_exposure"])
         if "trigger_mode" in config and config["trigger_mode"] is not None:
             self._trigger_mode = normalize_ttse_trigger_mode(str(config["trigger_mode"]))
             cfg.trigger_mode = self._trigger_mode
@@ -775,6 +782,7 @@ class TTSEEvolutionModule(EvolutionModule):
             bool(cfg.inject_enabled),
             bool(cfg.evolve_enabled),
             self._trigger_mode,
+            self._consult_direct_exposure,
             new_path,
             int(getattr(cfg, "consult_max_chars", 8000) or 8000),
             int(getattr(cfg, "consult_max_rules", 40) or 40),

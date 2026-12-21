@@ -31,7 +31,7 @@ class SilentTaskRunner:
         trajectory_span_processor: TrajectorySpanProcessor | None = None,
         global_max_concurrent: int = 2,
         default_timeout: float = 300.0,
-        max_pending_per_module: int = 32,
+        max_pending_per_module: int = 64,
     ) -> None:
         if global_max_concurrent < 1:
             raise ValueError("global_max_concurrent must be >= 1")

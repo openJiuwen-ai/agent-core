@@ -860,6 +860,16 @@ async def test_ttse_invoke_trigger_mode_and_trajectory_export_for_bench(
     assert ttse_mod.trigger_mode == "review"
     assert ttse_mod.get_routing_profile("cn") is not None
     assert TTSE_COMMIT_TOOL_NAME in agent.ability_manager.items
+
+    # 5) Sync invoke mode marks silent_dispatched and consult_direct_exposure=False is respected.
+    manager.update_module_config(
+        TTSE_MODULE_ID,
+        {"trigger_mode": "invoke", "consult_direct_exposure": False},
+    )
+    tool_regs = ttse_mod.get_tools(SimpleNamespace(agent=agent, manager=manager, language="cn", agent_id=None))
+    assert any(reg.tool_name == "ttse_consult" and reg.direct_exposure is False for reg in tool_regs)
+    await ttse_mod.on_turn_completed(summary)
+    assert TTSE_MODULE_ID in manager.trajectory_hub.get_invoke_silent_dispatched("sess-inv")
     await manager.aclose()
 
 

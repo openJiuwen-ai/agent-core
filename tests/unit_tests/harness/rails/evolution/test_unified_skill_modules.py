@@ -678,12 +678,50 @@ async def test_skill_evolution_maintenance_ctx_session_signal_trigger_default_an
     skill_md = (
         "# Skill\n"
         "Body mentions evolution/tips.md#ev_99999999 as an example.\n"
-        "## Evolution Index\n"
+        "<!-- evolution-index-start -->\n"
+        "## Evolution Experiences\n"
         "- [rule](evolution/tips.md#ev_11111111): real index rule\n"
+        "<!-- evolution-index-end -->\n"
         "## Notes\n"
         "- [other](evolution/tips.md#ev_22222222): not in index\n"
     )
     assert SkillEvolutionModule._extract_index_record_ids(skill_md) == ["ev_11111111"]
+
+    skill_md_heading_only = (
+        "# Skill\n"
+        "Intro example evolution/tips.md#ev_99999999.\n"
+        "## Evolution Experiences\n"
+        "- [rule](evolution/tips.md#ev_33333333): heading fallback\n"
+    )
+    assert SkillEvolutionModule._extract_index_record_ids(skill_md_heading_only) == ["ev_33333333"]
+
+    # 5) Missing skill returns None from _active_review_subject and empty prompt from request_user_evolution.
+    assert skill_evo._active_review_subject("does-not-exist") is None
+    missing_res = await skill_evo.request_user_evolution("does-not-exist", "update")
+    assert missing_res.followup_prompt is None
+
+    # 6) on_after_tool_call resolves session_id via conversation_id when session lacks get_session_id.
+    await skill_evo.on_after_tool_call(
+        AgentCallbackContext(
+            agent=None,
+            session=SimpleNamespace(),
+            inputs=ToolCallInputs(tool_name="prepare_skill_evolution", tool_args={"skill_name": "deploy-helper"}),
+        ),
+        tool_name="prepare_skill_evolution",
+        tool_args={"skill_name": "deploy-helper"},
+        tool_result={"ok": True},
+    )
+    await skill_evo.on_after_tool_call(
+        AgentCallbackContext(
+            agent=None,
+            session=SimpleNamespace(session_id="sess-attr-id"),
+            inputs=ToolCallInputs(tool_name="prepare_skill_evolution", tool_args={"skill_name": "deploy-helper"}),
+        ),
+        tool_name="prepare_skill_evolution",
+        tool_args={"skill_name": "deploy-helper"},
+        tool_result={"ok": True},
+    )
+    assert skill_evo._active_evolution_by_session.get("sess-attr-id") is True
 
 
 

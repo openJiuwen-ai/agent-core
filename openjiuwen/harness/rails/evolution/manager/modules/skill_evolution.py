@@ -642,9 +642,7 @@ class SkillEvolutionModule(EvolutionModule):
         if not isinstance(inputs, ToolCallInputs):
             return
         session = getattr(ctx, "session", None)
-        session_id = ""
-        if session is not None and hasattr(session, "get_session_id"):
-            session_id = str(session.get_session_id() or "")
+        session_id = self._resolve_session_id(ctx)
         if session_id and session is not None:
             self._store_session_ref(session_id, session)
         resolved_tool = str(tool_name or getattr(inputs, "tool_name", "") or "").strip()
@@ -917,8 +915,10 @@ class SkillEvolutionModule(EvolutionModule):
         )
 
     def _active_review_subject(self, skill_name: str) -> dict[str, Any] | None:
-        """Resolve subject payload and exclude non-regular (team/swarm) skills."""
+        """Resolve subject payload and exclude missing or non-regular (team/swarm) skills."""
         subject = self._subject_payload(skill_name)
+        if subject is None:
+            return None
         kind = str(subject.get("kind") or "skill").strip().lower()
         if kind in _NON_REGULAR_SKILL_KINDS:
             return None
@@ -973,15 +973,18 @@ class SkillEvolutionModule(EvolutionModule):
             trajectory=trajectory,
         )
 
-    def _subject_payload(self, skill_name: str) -> dict[str, Any]:
+    def _subject_payload(self, skill_name: str) -> dict[str, Any] | None:
         resolver = getattr(self._evolution_store, "resolve_subject_payload", None)
         if callable(resolver):
             try:
                 payload = resolver(skill_name)
-                if isinstance(payload, dict):
-                    return payload
             except Exception:  # noqa: BLE001
                 logger.debug("[SkillEvolutionModule] could not resolve subject payload for '%s'", skill_name)
+                return None
+            if payload is None:
+                return None
+            if isinstance(payload, dict):
+                return payload
         return {"kind": "skill", "name": skill_name}
 
     def _detect_experience_detail_read(self, inputs: ToolCallInputs) -> str | None:
@@ -1065,14 +1068,15 @@ class SkillEvolutionModule(EvolutionModule):
     def _extract_index_record_ids(content: str) -> list[str]:
         if not content:
             return []
-        # Prefer scanning strictly inside the ``## Evolution Index`` section when present.
-        match = re.search(r"(?im)^##\s+Evolution\s+Index\b.*$", content)
-        if match is not None:
-            rest = content[match.end():]
-            next_heading = re.search(r"(?m)^##\s+", rest)
-            section = rest[: next_heading.start()] if next_heading is not None else rest
-            return list(dict.fromkeys(_EXPERIENCE_INDEX_ID_RE.findall(section)))
-        return list(dict.fromkeys(_EXPERIENCE_INDEX_ID_RE.findall(content)))
+        section = content
+        start = content.find("<!-- evolution-index-start -->")
+        end = content.find("<!-- evolution-index-end -->")
+        if start != -1 and end != -1 and end > start:
+            section = content[start:end]
+        elif "Evolution Experiences" in content:
+            section_start = content.find("Evolution Experiences")
+            section = content[section_start:]
+        return list(dict.fromkeys(_EXPERIENCE_INDEX_ID_RE.findall(section)))
 
     @classmethod
     def _find_skill_load_anchor(cls, messages: list[dict[str, Any]], skill_name: str) -> int:

@@ -319,6 +319,11 @@ class SharedTrajectoryHub:
             self._touch_session_locked(session_id)
             self._invoke_silent_dispatched.setdefault(session_id, set()).add(module_id)
 
+    def get_invoke_silent_dispatched(self, session_id: str) -> frozenset[str]:
+        """Return the set of module IDs silently dispatched during the active invoke."""
+        with self._lock:
+            return frozenset(self._invoke_silent_dispatched.get(session_id, ()))
+
     def mark_check_completed(self, session_id: str, *, turn_index: int | None = None) -> None:
         """Advance the session's unified-check watermark to the current turn."""
         with self._lock:
@@ -405,6 +410,8 @@ class SharedTrajectoryHub:
                     span_failure = True
 
         with self._lock:
+            if session_id:
+                self._touch_session_locked(session_id, scope_key=scope_key)
             if is_user_turn:
                 turn_index = self._session_turn_counts.get(session_id, 0) + 1
                 self._session_turn_counts[session_id] = turn_index

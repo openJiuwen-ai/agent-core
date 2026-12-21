@@ -173,6 +173,11 @@ class EvolutionManager:
 
     def register_module(self, module: EvolutionModule) -> None:
         """Register or replace an EvolutionModule with immediate runtime sync."""
+        existing = self._registry.get(module.module_id)
+        if existing is not None and existing is not module:
+            begin_close = getattr(existing, "begin_close", None)
+            if callable(begin_close):
+                begin_close()
         self._runner.configure_module_limit(module.module_id, module.max_concurrent_tasks)
         self._runner.reopen_module(module.module_id)
         module.on_language_update(self._language)
@@ -188,16 +193,22 @@ class EvolutionManager:
         drain_timeout: float = 30.0,
         grace_timeout: float = 5.0,
     ) -> bool:
-        """Hot-unregister one module, draining only its own background tasks."""
-        await self._registry.clear_module_history_attachments(module_id, self._agent)
-        module = self._registry.unregister(module_id, manager=self, agent=self._agent)
+        """Hot-unregister one module, draining only its own background tasks safely."""
+        module = self._registry.get(module_id)
         if module is None:
             return False
+        begin_close = getattr(module, "begin_close", None)
+        if callable(begin_close):
+            begin_close()
+        # Drain before detaching/removing from registry so a TimeoutError retains
+        # the module registration for retry or manager.aclose() instead of orphaning it.
         await self._runner.aclose_module(
             module_id,
             timeout=drain_timeout,
             grace_timeout=grace_timeout,
         )
+        await self._registry.clear_module_history_attachments(module_id, self._agent)
+        self._registry.unregister(module_id, manager=self, agent=self._agent)
         await module.aclose(timeout=drain_timeout, grace_timeout=grace_timeout)
         if not self._registry.list_modules(enabled_only=True) and self._agent is not None:
             prompt_builder = getattr(self._agent, "system_prompt_builder", None)

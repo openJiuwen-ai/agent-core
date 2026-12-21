@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import replace
 import json
 import re
 from typing import Any
@@ -497,17 +498,28 @@ class UnifiedEvolutionRail(EvolutionRail):
                     exc_info=True,
                 )
 
+        # Refresh silent_dispatched_modules in case on_turn_completed (e.g. TTSE
+        # trigger_mode='invoke') dispatched silent work during turn completion.
+        refreshed_dispatched = self._manager.trajectory_hub.get_invoke_silent_dispatched(session_id)
+        if refreshed_dispatched != summary.silent_dispatched_modules:
+            summary = replace(summary, silent_dispatched_modules=refreshed_dispatched)
+
         decision = self._manager.trigger_gate.evaluate(summary, enabled_modules)
         if decision.should_trigger and not self._fallback_enqueued_by_session.get(
             session_id or "__default__",
             False,
         ):
-            self._enqueue_unified_fallback_follow_up(ctx, session_id=session_id, reasons=decision.reasons)
-            self._manager.notify_check_completed(
-                session_id,
-                turn_index=summary.turn_index,
-                triggered_fallback=True,
+            enqueued = self._enqueue_unified_fallback_follow_up(
+                ctx,
+                session_id=session_id,
+                reasons=decision.reasons,
             )
+            if enqueued:
+                self._manager.notify_check_completed(
+                    session_id,
+                    turn_index=summary.turn_index,
+                    triggered_fallback=True,
+                )
         elif decision.handled_module_ids:
             self._manager.notify_check_completed(
                 session_id,

@@ -271,6 +271,10 @@ class EvolutionRegistry:
             self._register_runtime_tools(agent, registrations)
             self._bound_tools[module_id] = registrations
 
+        previous_subagents = self._bound_subagent_names.pop(module_id, [])
+        if previous_subagents:
+            self._remove_subagents(agent, set(previous_subagents))
+
         subagents = list(module.get_subagents(context))
         if subagents:
             self._merge_subagents(agent, subagents)

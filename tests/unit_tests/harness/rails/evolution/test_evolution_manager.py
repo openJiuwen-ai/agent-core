@@ -1400,6 +1400,78 @@ async def test_manager_aclose_preserves_state_on_timeout_and_bounds_queue_and_ev
     assert manager.get_module("ask_guard") is None
 
 
+@pytest.mark.asyncio
+async def test_unregister_timeout_retains_module_subagent_rebind_and_enqueue_guard():
+    """Verify runner default queue >= 50, non-destructive unregister timeout, subagent rebind cleanup, and enqueue guard."""
+    from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+
+    processor = TrajectorySpanProcessor()
+    agent = _FakeAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    # Default queue limit >= 50 so diagnosis MAX_SIGNALS=50 never drops signals.
+    assert manager._runner._max_pending_per_module >= 50
+
+    class _DynamicSubagentMod(_FakeAskModule):
+        def __init__(self) -> None:
+            super().__init__("dyn_sub", should_signal=True)
+            self.include_subagent = True
+            self.resets: list[bool] = []
+
+        def get_subagents(self, context):
+            del context
+            if not self.include_subagent:
+                return ()
+            return (
+                SubAgentConfig(
+                    agent_card=AgentCard(name="dyn_reviewer", description="temp"),
+                    system_prompt="review",
+                ),
+            )
+
+        def on_check_completed(self, session_id: str, *, triggered_fallback: bool = False) -> None:
+            del session_id
+            self.resets.append(triggered_fallback)
+
+    mod = _DynamicSubagentMod()
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+    assert [s.agent_card.name for s in agent.deep_config.subagents] == ["dyn_reviewer"]
+
+    # 1) Rebinding after subagent removal cleans up stale subagent from agent.deep_config.subagents.
+    mod.include_subagent = False
+    manager.registry.bind_module_to_agent(mod, manager=manager, agent=agent)
+    assert agent.deep_config.subagents == []
+
+    # 2) Failed fallback enqueue (no _loop_controller) must NOT reset module check counters.
+    agent._loop_controller = None
+    session = SimpleNamespace(get_session_id=lambda: "sess-no-ctrl", get_agent_id=lambda: "agent-1")
+    await unified_rail._on_after_task_iteration(
+        AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace(result={"output": "Done."})),
+        trajectory=None,
+    )
+    assert mod.resets == []
+    # extract_turn_summary registered sess-no-ctrl into _session_lru.
+    assert "sess-no-ctrl" in manager.trajectory_hub._session_lru
+
+    # 3) unregister_module retains module if aclose_module raises TimeoutError, allowing clean retry.
+    orig_aclose_mod = manager._runner.aclose_module
+
+    async def _fail_once(module_id: str, *, timeout=30.0, grace_timeout=5.0):
+        del module_id, timeout, grace_timeout
+        raise TimeoutError("still draining")
+
+    manager._runner.aclose_module = _fail_once  # type: ignore[method-assign]
+    with pytest.raises(TimeoutError, match="still draining"):
+        await manager.unregister_module("dyn_sub")
+    assert manager.get_module("dyn_sub") is mod
+
+    manager._runner.aclose_module = orig_aclose_mod  # type: ignore[method-assign]
+    assert await manager.unregister_module("dyn_sub") is True
+    assert manager.get_module("dyn_sub") is None
+    await manager.aclose()
+
+
+
 
 
 

@@ -165,7 +165,12 @@ class DispatchReceipt:
     accepted: bool
     task_id: str
     module_id: str
-    status: Literal["accepted", "rejected_closing", "rejected_disabled"] = "accepted"
+    status: Literal[
+        "accepted",
+        "rejected_closing",
+        "rejected_disabled",
+        "rejected_queue_full",
+    ] = "accepted"
     reason: str = ""
 
 
