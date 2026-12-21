@@ -228,10 +228,9 @@ class ExternalMemoryRail(DeepAgentRail):
 
     def prepare_recall(self, request_id: str, query: str) -> None:
         """Start one opt-in, session-local cold search before the interaction starts."""
-        if (
-            not request_id or not query.strip() or self._prepared is not None
-            or getattr(self._provider, "prefetch_on_invoke", False) is not True
-        ):
+        if not request_id or not query.strip() or self._prepared is not None:
+            return
+        if getattr(self._provider, "prefetch_on_invoke", False) is not True:
             return
         state = _PrefetchState(early_query=query.strip())
 
@@ -260,10 +259,8 @@ class ExternalMemoryRail(DeepAgentRail):
         extra = getattr(run, "extra", None)
         extra = extra if isinstance(extra, dict) else {}
         raw = extra.get("raw_query")
-        if (
-            turn is not None or isinstance(getattr(ctx.inputs, "query", None), InteractiveInput)
-            or not isinstance(raw, str) or self._is_background_run(ctx)
-        ):
+        resuming = turn is not None or isinstance(getattr(ctx.inputs, "query", None), InteractiveInput)
+        if resuming or not isinstance(raw, str) or self._is_background_run(ctx):
             raw = ""
         if self._prepared:
             rid, prepared, init = self._prepared
@@ -284,12 +281,11 @@ class ExternalMemoryRail(DeepAgentRail):
         if cleanup is not None:
             cleanup.callback(self._finish_prefetch, ctx)
         await self._initialize(ctx)
-        if (
-            self._initialized and state.task is None and raw.strip()
-            and getattr(self._provider, "prefetch_on_invoke", False) is True
-        ):
-            state.early_query = raw.strip()
-            self._start_prefetch(ctx, state, state.early_query)
+        if self._initialized and state.task is None:
+            query = raw.strip()
+            if query and getattr(self._provider, "prefetch_on_invoke", False) is True:
+                state.early_query = query
+                self._start_prefetch(ctx, state, query)
         rid = extra.get("request_id")
         if state.early_query and isinstance(rid, str) and rid:
             state.recall_key = (rid, self._session_key(ctx), state.early_query)
@@ -344,7 +340,8 @@ class ExternalMemoryRail(DeepAgentRail):
         extra = getattr(run, "extra", None)
         rid = extra.get("request_id") if isinstance(extra, dict) else None
         key = None
-        if isinstance(rid, str) and rid and (state is None or state.recall_key is not None):
+        match_by_request = state is None or state.recall_key is not None
+        if isinstance(rid, str) and rid and match_by_request:
             key = (rid, self._session_key(ctx), self._resolve_user_text_for_memory(ctx))
             if state is None or state.recall_key != key:
                 # The local invocation wins. A separate task may borrow only

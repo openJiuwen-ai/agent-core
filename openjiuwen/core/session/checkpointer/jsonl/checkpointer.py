@@ -56,7 +56,6 @@ from openjiuwen.core.session.checkpointer.jsonl.engine import (
     DEFAULT_FSYNC,
     DEFAULT_MAX_SEGMENT_BYTES,
     DEFAULT_MAX_SEGMENT_EVENTS,
-    RecoverResult,
     SessionEngineBrokenError,
     SingleSessionJsonlEngine,
     SnapshotRequiredError,
@@ -201,6 +200,11 @@ class _SessionHandle:
     def engine(self) -> SingleSessionJsonlEngine:
         if self._engine is None:
             raise RuntimeError("session engine not initialized")
+        return self._engine
+
+    def create_engine(self, factory: Callable[[str], SingleSessionJsonlEngine]) -> SingleSessionJsonlEngine:
+        # Retain the engine before recovery so retiring a failed load releases its writer lock.
+        self._engine = factory(self.session_id)
         return self._engine
 
     async def close(self) -> None:
@@ -484,7 +488,10 @@ class JsonlCheckpointer(Checkpointer):
 
     async def _get_handle(self, session_id: str) -> _SessionHandle:
         """Fetch/create the pool handle and count one user. No await after the counter is bumped."""
-        while (pending := self._closing.get(session_id)) is not None:
+        while True:
+            pending = self._closing.get(session_id)
+            if pending is None:
+                break
             await asyncio.shield(pending)
         handle = self._pool.get(session_id)
         if handle is None:
@@ -522,16 +529,6 @@ class JsonlCheckpointer(Checkpointer):
             if self._pool.get(handle.session_id) is handle:
                 del self._pool[handle.session_id]
 
-    def _load_engine_sync(self, handle: _SessionHandle) -> RecoverResult:
-        # The caller owns the handle lock. Publish the engine for _retire before
-        # opening it so even a failed recovery releases the writer lock.
-        emit_timing("jsonl_worker_start", session_id=handle.session_id)
-        handle._engine = self._new_engine(handle.session_id)
-        emit_timing("jsonl_paths_ready", session_id=handle.session_id)
-        result = handle.engine._open_and_recover_sync()
-        emit_timing("jsonl_worker_end", session_id=handle.session_id, from_archive=result.from_archive)
-        return result
-
     async def _ensure_loaded(self, handle: _SessionHandle) -> None:
         if handle.loaded:
             return
@@ -539,7 +536,9 @@ class JsonlCheckpointer(Checkpointer):
             # Resolve mounted paths, acquire the lock and scan without an event
             # loop round trip between filesystem operations.
             emit_timing("jsonl_load_start", session_id=handle.session_id)
-            result = await SingleSessionJsonlEngine._run_blocking(self._load_engine_sync, handle)
+            result = await SingleSessionJsonlEngine.recover_new(
+                handle.session_id, lambda: handle.create_engine(self._new_engine)
+            )
             emit_timing("jsonl_replay_start", session_id=handle.session_id)
             handle.entities = _replay(result.records)
             emit_timing("jsonl_replay_end", session_id=handle.session_id)

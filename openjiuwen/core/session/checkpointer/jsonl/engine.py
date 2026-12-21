@@ -244,6 +244,19 @@ class SingleSessionJsonlEngine:
         async with self._async_lock:
             return await self._run_blocking(self._open_and_recover_sync)
 
+    @classmethod
+    async def recover_new(cls, session_id: str, factory: Callable[[], Self]) -> RecoverResult:
+        """Build and recover a new, exclusively owned engine in one worker dispatch."""
+        def recover() -> RecoverResult:
+            emit_timing("jsonl_worker_start", session_id=session_id)
+            engine = factory()
+            emit_timing("jsonl_paths_ready", session_id=session_id)
+            result = cls._open_and_recover_sync(engine)
+            emit_timing("jsonl_worker_end", session_id=session_id, from_archive=result.from_archive)
+            return result
+
+        return await cls._run_blocking(recover)
+
     def _open_and_recover_sync(self) -> RecoverResult:
         """Acquire the writer lock and read the first segment in one worker dispatch."""
         if not self._file_lock.held:
@@ -451,31 +464,32 @@ class SingleSessionJsonlEngine:
         events_since_snapshot = 0
         last_seq = -1
         corrupt = False
+        handle = None
         try:
-            handle = open(path, "rb")
+            with open(path, "rb") as handle:
+                file_size = os.fstat(handle.fileno()).st_size
+                while True:
+                    raw = handle.readline()
+                    if not raw:
+                        break
+                    envelope = decode_line(raw)
+                    if envelope is None or envelope.seq <= last_seq:
+                        corrupt = True
+                        break
+                    records.append(envelope)
+                    valid_end += len(raw)
+                    last_seq = envelope.seq
+                    if envelope.op == SNAPSHOT_OP:
+                        bytes_since_snapshot = 0
+                        events_since_snapshot = 0
+                    else:
+                        bytes_since_snapshot += len(raw)
+                        events_since_snapshot += 1
         except FileNotFoundError:
-            if not truncate:
+            # Only an absent active file at open time represents a new session.
+            if not truncate or handle is not None:
                 raise
             return _ScanResult([], 0, 0, False, 0, 0, -1)
-        with handle:
-            file_size = os.fstat(handle.fileno()).st_size
-            while True:
-                raw = handle.readline()
-                if not raw:
-                    break
-                envelope = decode_line(raw)
-                if envelope is None or envelope.seq <= last_seq:
-                    corrupt = True
-                    break
-                records.append(envelope)
-                valid_end += len(raw)
-                last_seq = envelope.seq
-                if envelope.op == SNAPSHOT_OP:
-                    bytes_since_snapshot = 0
-                    events_since_snapshot = 0
-                else:
-                    bytes_since_snapshot += len(raw)
-                    events_since_snapshot += 1
 
         truncated = corrupt and valid_end < file_size
         if truncated:

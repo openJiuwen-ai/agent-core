@@ -296,6 +296,8 @@ def _reset_vocab_state(monkeypatch) -> None:
 
     import openjiuwen.core.context_engine.token.tiktoken_counter as mod
 
+    # A warmed default bypasses the load lock these cold-start tests exercise.
+    monkeypatch.setattr(mod, "_warmed_default", None)
     monkeypatch.setattr(mod, "_vocab_unavailable_until", 0.0)
     monkeypatch.setattr(mod, "_ENCODING_LOAD_TIMEOUT_S", 1.0)
     assert mod._vocab_unavailable_until <= _time.monotonic()
@@ -321,8 +323,6 @@ def test_cooldown_makes_subsequent_inits_instant(monkeypatch) -> None:
     """After a failure the negative cache must skip the lock and the download
     entirely: every new session must not re-pay the timeout."""
     import time
-
-    import openjiuwen.core.context_engine.token.tiktoken_counter as mod
 
     _reset_vocab_state(monkeypatch)
     with _StuckLockGuard():
