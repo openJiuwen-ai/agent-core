@@ -236,6 +236,14 @@ class SessionMemoryUpdateAgent:
         self._inherited_system_prompt: str = ""
         self._tool_namespace = f"session_memory_update_{uuid.uuid4().hex}"
         self._workspace_root: str | None = None
+        # Whether each binding is a session default this class filled in.
+        # A value the user set explicitly is not ours, so ``rebind_model``
+        # must never overwrite it: an explicit ``memory.model`` is a user
+        # choice (cost / latency / context budget) that has to survive model
+        # switches. Fields left unset start as ours so the first rebind can
+        # adopt the session model.
+        self._model_follows_session = config.model is None
+        self._client_follows_session = config.model_client is None
 
     def bind_model_defaults(
         self,
@@ -244,8 +252,10 @@ class SessionMemoryUpdateAgent:
     ) -> None:
         if self._config.model is None:
             self._config.model = model_config
+            self._model_follows_session = True
         if self._config.model_client is None:
             self._config.model_client = model_client_config
+            self._client_follows_session = True
 
     def rebind_model(
         self,
@@ -260,15 +270,21 @@ class SessionMemoryUpdateAgent:
         """
         previous_model = self._config.model
         previous_client = self._config.model_client
+        # Only follow the bindings this class filled in. An explicit
+        # ``memory.model`` / ``memory.model_client`` is a user choice and stays
+        # put, even though the config object is shared with the manager and the
+        # caller may hand in the session model unconditionally.
+        next_model = model_config if self._model_follows_session else previous_model
+        next_client = model_client_config if self._client_follows_session else previous_client
         # Assign first so the comparison below sees the new binding, then
         # rebuild the caches only when something actually changed. Manager and
         # update agent share this config object, so reading the "previous"
         # value after the manager already updated it would hide every change.
-        self._config.model = model_config
-        self._config.model_client = model_client_config
+        self._config.model = next_model
+        self._config.model_client = next_client
         if (
-            previous_model == model_config
-            and self._same_client_binding(previous_client, model_client_config)
+            previous_model == next_model
+            and self._same_client_binding(previous_client, next_client)
         ):
             return
         # Both caches were built from the previous binding, so drop them and let
