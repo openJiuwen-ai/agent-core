@@ -133,11 +133,6 @@ generated: true
 | [D-20261125-1414-team-stopped-approval-recovery](active/D_20261125_1414_team-stopped-approval-recovery/design.md) | 恢复阻塞持久化团队完成的审批邮箱 | in-development | MaxMadMax | protocol | 2026-11-27 |
 | [D-20261125-1725-team-prompt-event-identity](active/D_20261125_1725_team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
 | [D-20261126-1704-team-lifecycle-boundaries](active/D_20261126_1704_team-lifecycle-boundaries/design.md) | 收敛通知关闭与审批恢复接管边界 | in-development | MaxMadMax | protocol | 2026-11-26 |
-| [D-20261110-1839-leader-external-harness](active/D-20261110-1839-leader-external-harness/design.md) | Leader 三方 Harness 插拔设计方案 | in-development | alan_cheng | harness | 2026-11-10 |
-| [D-20261110-1903-team-goal-mode](active/D-20261110-1903-team-goal-mode/design.md) | Team Leader 与成员 Goal 模式设计方案 | in-development | alan_cheng | harness | 2026-11-10 |
-| [D-20261125-1414-team-stopped-approval-recovery](active/D-20261125-1414-team-stopped-approval-recovery/design.md) | 恢复阻塞持久化团队完成的审批邮箱 | in-development | MaxMadMax | protocol | 2026-11-27 |
-| [D-20261125-1725-team-prompt-event-identity](active/D-20261125-1725-team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
-| [D-20261126-1704-team-lifecycle-boundaries](active/D-20261126-1704-team-lifecycle-boundaries/design.md) | 收敛通知关闭与审批恢复接管边界 | in-development | MaxMadMax | protocol | 2026-11-26 |
 
 ### 开发后 (archive)
 
@@ -216,6 +211,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261204-1106-subagent-catalog-extension](active/D-20261204-1106-subagent-catalog-extension/design.md) | 扩展包增删 SubAgent 的事件扩展方案 | in-development | 聪 | harness | 2026-12-15 |
+| [D-20261210-1020-telemetry-extension-events](active/D-20261210-1020-telemetry-extension-events/design.md) | 遥测 Event 与 Ops 扩展设计 | in-development | zhanglongmin | observability | 2026-12-21 |
 | [D-20261125-1725-team-prompt-event-identity](active/D_20261125_1725_team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
 
 <a id="module-core-extension"></a>
@@ -227,8 +223,6 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261204-1106-subagent-catalog-extension](active/D-20261204-1106-subagent-catalog-extension/design.md) | 扩展包增删 SubAgent 的事件扩展方案 | in-development | 聪 | harness | 2026-12-15 |
-| [D-20261125-1725-team-prompt-event-identity](active/D-20261125-1725-team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
-| [D-20261210-1020-telemetry-extension-events](active/D-20261210-1020-telemetry-extension-events/design.md) | 遥测 Event 与 Ops 扩展设计 | in-development | zhanglongmin | observability | 2026-12-12 |
 
 <a id="module-core-foundation-llm"></a>
 
@@ -273,13 +267,12 @@ generated: true
 |---|---|---|---|---|---|
 | [SDD-0023](proposals/D_20260915_trajectory-export-langfuse-otel/design.md) | 轨迹导出：Langfuse 适配与 OTel 兼容平台上报（含文件 WAL 与离线导入） | draft | @alan_cheng | observability | 2026-09-15 |
 | [SDD-0022](proposals/D_20260915_trajectory-observability-framework/design.md) | 轨迹观测框架：基于 OTel GenAI 语义约定的 Harness 与 Team 轨迹采集和处理 | draft | @alan_cheng | observability | 2026-09-15 |
-| [SDD-0022](proposals/SDD-0022-trajectory-observability-framework/design.md) | 轨迹观测框架：基于 OTel GenAI 语义约定的 Harness 与 Team 轨迹采集和处理 | draft | @alan_cheng | observability | 2026-09-15 |
-| [SDD-0023](proposals/SDD-0023-trajectory-export-langfuse-otel/design.md) | 轨迹导出：Langfuse 适配与 OTel 兼容平台上报（含文件 WAL 与离线导入） | draft | @alan_cheng | observability | 2026-09-15 |
 
 ### 开发中 (active)
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
+| [D-20261210-1020-telemetry-extension-events](active/D-20261210-1020-telemetry-extension-events/design.md) | 遥测 Event 与 Ops 扩展设计 | in-development | zhanglongmin | observability | 2026-12-21 |
 | [D-20261112-1120-goal-assessment-isolation](active/D_20261112_1120_goal-assessment-isolation/design.md) | Goal 独立评估的轨迹与执行上下文隔离 | in-development | alan_cheng | observability | 2026-11-12 |
 
 <a id="module-external-harness"></a>
@@ -291,8 +284,6 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261109-1431-protocol-and-providers](archive/D_20261109_1431_harness-protocol-and-providers/design.md) | Harness 协议与 Provider 扩展 | shipped | henry hu | protocol | 2026-11-10 |
-| [D-20261112-1120-goal-assessment-isolation](active/D-20261112-1120-goal-assessment-isolation/design.md) | Goal 独立评估的轨迹与执行上下文隔离 | in-development | alan_cheng | observability | 2026-11-12 |
-| [D-20261210-1020-telemetry-extension-events](active/D-20261210-1020-telemetry-extension-events/design.md) | 遥测 Event 与 Ops 扩展设计 | in-development | zhanglongmin | observability | 2026-12-12 |
 
 <a id="module-harness"></a>
 

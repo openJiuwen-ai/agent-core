@@ -7,9 +7,9 @@ status: in-development
 stage: active
 author: zhanglongmin
 author_email: zhanglongmin@huawei.com
-reviewers: []
+reviewers: [alan_cheng]
 created: 2026-12-10
-updated: 2026-12-12
+updated: 2026-12-21
 domain: observability
 modules: [core/events, extensions/observability]
 files: []
@@ -195,3 +195,13 @@ observability:
 | [Core Events](../../../../../openjiuwen/core/events) | 新增两个内置 Event、Ops 装配和提交接口 |
 | [共享观测实现](../../../../../openjiuwen/extensions/observability) | 提供结构化记录后端、配置和按总线绑定的接线入口 |
 | [现有 Ops 装配参考](../../../../../openjiuwen/core/events/builtins/handler_ops/prompt_compose.py) | 参考 Ops 触发对应事件以及通过 `ops.build` 注入的方法 |
+
+## 评审记录
+
+### 2026-12-20 PR #4635 检视（alan_cheng）
+
+- 主题：公开契约（事件类型、payload 限制、来源与宿主绑定）与实现核对。
+- 结论：三点意见——两点代码缺陷（二次初始化覆盖 Trace 脱敏策略、保留期清理误删同目录无关文件）确认成立并已修复；一点为评审材料补齐（本节即该项的落实）。历史机器人意见中 gate 异常隔离、后续开启 Logs、保留期用例均已落实，`observed_timestamp` 经核实由 OTel 1.45.2 构造器默认填充，不作为问题。
+- 接口取舍的确认记录：装配机制采用方案 B（事件随 builtins 自动注册、宿主经 `attach_telemetry_to_bus` 绑定 sink/gate），导出器集合从 `otlp_grpc`+`file` 扩至 `otlp_grpc`/`otlp_http`/`file`/`console`，均经 zhanglongmin 逐项确认后修订（2026-12-12 至 2026-12-20，会话内裁决）；宿主接线（jiuwenswarm 侧）按设计第 6 节由平台另行交付。
+- 关联：issue #2163（AgentTeams 扩展性）承载本特性需求；实施证据见 [F_20261212_1818](../../../features/F_20261212_1818_telemetry-extension-events.md)。
+- 遗留：交付确认后状态流转（in-development → shipped 并迁 archive）；宿主接线随 jiuwenswarm 提交节奏跟进。
