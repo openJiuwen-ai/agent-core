@@ -27,6 +27,7 @@ from openjiuwen.agent_teams.tools.member_options import (
     MemberBuiltinModel,
     MemberWorktreeOptions,
     append_member_served_model,
+    clear_member_model_ref_for_model,
     promote_member_fallback_model,
     set_member_builtin_model,
     set_member_worktree_options,
@@ -874,6 +875,34 @@ class MemberDao:
             member.updated_at = now
             await session.commit()
             return True
+
+    async def clear_member_model_refs_for_model(
+        self,
+        team_name: str,
+        model_name: str,
+    ) -> list[str]:
+        """Make members assigned ``model_name`` follow the team's default model again.
+
+        Members assigned any other model are not touched. The whole team is
+        updated in one transaction.
+
+        Returns:
+            Names of the members whose model reference was dropped.
+        """
+        changed: list[str] = []
+        async with self._sessions.write() as session:
+            result = await session.execute(
+                select(TeamMember).where(TeamMember.team_name == team_name)
+            )
+            for member in result.scalars():
+                is_changed, options = clear_member_model_ref_for_model(member.options, model_name)
+                if not is_changed:
+                    continue
+                member.options = options
+                changed.append(member.member_name)
+            if changed:
+                await session.commit()
+        return changed
 
     async def promote_member_fallback_model(
         self,

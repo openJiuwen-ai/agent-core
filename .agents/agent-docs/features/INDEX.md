@@ -29,6 +29,7 @@ generated: true
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/tool](#module-core-foundation-tool) |
 | [core/foundation/tool/mcp](#module-core-foundation-tool-mcp) |
+| [core/runner](#module-core-runner) |
 | [core/session](#module-core-session) |
 | [core/session/checkpointer](#module-core-session-checkpointer) |
 | [core/single_agent](#module-core-single_agent) |
@@ -151,6 +152,7 @@ generated: true
 | [F_20261125_1927_team-create-harness-event](F_20261125_1927_team-create-harness-event.md) | F | Team 成员 Harness 创建事件 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) |
 | [F_20261203_2023_external-leader-native-fork](F_20261203_2023_external-leader-native-fork.md) | F | 外部 Leader 下从原生队友 fork | alan_cheng | [D-20261110-1839-leader-external-harness](../designs/active/D_20261110_1839_leader-external-harness/design.md) |
 | [F_20261205_1806_spawn-cli-agent-enum](F_20261205_1806_spawn-cli-agent-enum.md) | F | spawn_teammate 与内联成员的 cli_agent 枚举 | zhanglongmin | 无独立 D：设计在本特性对话内定稿（enum vs 动态描述行 vs STRINGS 插值的取舍见拒绝方案），动机源于 F_20261125_1927 的插件供给场景，无独立设计文档。 |
+| [F_20261221_1706_team-session-model-switch](F_20261221_1706_team-session-model-switch.md) | F | 团队跟随本次请求的会话模型：重建时换模型、原地替换、失败告警不再循环 | hh0205 | 无独立 D：方案已在工作区外的设计文档中由需求方逐项确认（集群模式切换模型 设计方案，2026-12-14），未在本仓库登记独立设计；本记录归档 agent-core 侧的实际实施与决策。 |
 | [F_20_human-agent-mailbox-unread-flip](agent_teams/F_20_human-agent-mailbox-unread-flip.md) | F | Human-Agent Mailbox: Flip Auto-Read Off | alan_cheng | 待核实 |
 | [F_21_external-agent-access](agent_teams/F_21_external-agent-access.md) | F | External Agent Access: skill+cli / mcp Wrappers | alan_cheng | 待核实 |
 | [F_21_team-completion-auto-pause](agent_teams/F_21_team-completion-auto-pause.md) | F | Team Completion Auto-Pause | alan_cheng | 待核实 |
@@ -347,6 +349,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1654_mcp-server-tls](F_20261204_1654_mcp-server-tls.md) | F | MCP 传输按服务校验证书 | hemxzp | 无独立 D：按公仓 issue 7795 确认的范围直接实施。 |
+
+<a id="module-core-runner"></a>
+
+## core/runner
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261221_1706_team-session-model-switch](F_20261221_1706_team-session-model-switch.md) | F | 团队跟随本次请求的会话模型：重建时换模型、原地替换、失败告警不再循环 | hh0205 | 无独立 D：方案已在工作区外的设计文档中由需求方逐项确认（集群模式切换模型 设计方案，2026-12-14），未在本仓库登记独立设计；本记录归档 agent-core 侧的实际实施与决策。 |
 
 <a id="module-core-session"></a>
 

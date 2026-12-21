@@ -12,7 +12,7 @@ author_email: chengshuo5@huawei.com
 
 # S_18 Harness 交互契约（HarnessProtocol / MemberRuntime）
 
-最近一次修订日期：2026-12-01
+最近一次修订日期：2026-12-18
 
 本 spec 定义 agent_teams harness 层的对外交互契约。阶段 1（NativeHarness 接管 task
 loop）的实现细节见 [[F_27_native-harness-task-loop]]；阶段 B（NativeHarness 收编
@@ -277,6 +277,27 @@ replace 使用 expected_version 做 CAS。平台应在成员执行前初始化�
 
 冷恢复接入当前 runtime_spec.build_context 时，build_context_seed 同步深拷贝当前值（包括 None），
 避免 leader 使用新策略而进程派生成员从 checkpoint 的旧 seed 重建。见 `B_20261104_2054_recovered-context-seed-and-execution-environment`。
+
+## 替换模型（原地切换会话模型）
+
+团队原地切换会话模型时（入口见 S_06 不变量 17）使用下面两个成员运行时接口。它们都不是
+暂停：会话和已注册的 rail 都保留。
+
+- **`TeamHarness.replace_model(model, kv_cache_affinity_config=None, client=None)`**：先更新 `agent_spec`
+  （`agent_spec.model`，之后重建的 native 由此使用新模型；它也是 `team_agent.agent_model` 读取的
+  “正在使用的模型”），当前 native 存在时再调用 `NativeHarness.replace_model`。调用方保证没有轮次在执行。
+  `client` 是已经从 `model` 构建好的模型客户端，不传时由 `NativeHarness.replace_model` 构建。
+- **`NativeHarness.replace_model(model, kv_cache_affinity_config=None, client=None)`**：更新 `deep_config`
+  后调用 `_hot_reload_model`（内层 ReActAgent 配置、上下文引擎与上下文处理器的模型绑定随之更新），
+  再 `react_agent.set_llm(client)` 换掉模型客户端。**不走 `DeepAgent.configure`**：它会把
+  配置驱动的 rail（如 `ProgressiveToolRail`）再次排入待注册列表，下次初始化时重复注册；
+  而 `_hot_reload_model` 在只改模型名（服务地址、密钥、供应商不变）时会沿用旧客户端，
+  因此客户端必须显式替换。rail 列表和会话保持不变，不需要重新初始化。
+
+事件轮询由 `CoordinationKernel.pause_polls()` / `resume_polls()` 控制：`pause_polls()`
+在轮询已在暂停状态时返回 `False` 且不做任何事，只有返回 `True` 的一次才应由调用方配对
+`resume_polls()`，以免恢复由其他原因（如 STANDBY）暂停的轮询。原地切换在等待正在执行的轮次结束以及替换期间暂停轮询。主事件循环继续接收
+传输层事件，成员之间的消息和任务变更仍会叫醒 agent。
 
 ## Team 文档记忆生命周期
 

@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
@@ -115,6 +116,7 @@ if TYPE_CHECKING:
     from openjiuwen.agent_teams.schema.build_context import BuildContext
     from openjiuwen.agent_teams.schema.deep_agent_spec import DeepAgentSpec
     from openjiuwen.core.single_agent.rail.base import AgentRail
+    from openjiuwen.harness.schema.deep_agent_spec import TeamModelConfig
 
 _COMPLETED_TURN_FORK_KEY = "team_completed_turn_fork"
 
@@ -306,6 +308,37 @@ class NativeHarness(DeepAgent):
         if self._react_agent is not None:
             return self._react_agent.config.model_name
         return None
+
+    def replace_model(
+        self, model: "TeamModelConfig", *, kv_cache_affinity_config: Any = None, client: Any = None
+    ) -> None:
+        """Run this harness on ``model`` from its next round on.
+
+        The session and every rail stay as they are. ``configure`` is not
+        used for this: it queues the config-driven rails again, and the next
+        initialisation would register a second copy of each.
+
+        Must be called while no round is running. ``client`` is a model
+        client already built from ``model``; one is built here when none is
+        given.
+        """
+        # The runtime config carries a built client, not the serialisable spec.
+        if client is None:
+            client = model.build()
+        updates: dict[str, Any] = {"model": client}
+        if kv_cache_affinity_config is not None:
+            updates["kv_cache_affinity_config"] = kv_cache_affinity_config
+        config = replace(self._deep_config, **updates)
+        # The running agent takes the new config first, so that a reload
+        # that fails leaves the harness as it was.
+        self._hot_reload_model(config)
+        self._deep_config = config
+        # The reload keeps the client when only the model name changed, so
+        # two models on one endpoint would go on sharing the first client.
+        # A harness that is not initialised yet has no agent to give the
+        # client to; its first initialisation builds one from the config.
+        if self._react_agent is not None:
+            self._react_agent.set_llm(client)
 
     @property
     def build_context(self) -> "BuildContext | None":
