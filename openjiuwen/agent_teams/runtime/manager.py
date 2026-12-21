@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Awaitable, Callable
 from typing import (
     TYPE_CHECKING,
@@ -190,6 +190,58 @@ def _wait_for_sibling_interrupt(leader: "TeamAgent", result: DeliverResult) -> b
     if result.reason != "interrupt_resume_unavailable":
         return False
     return _in_flight_teammate_may_own_answer(leader)
+
+
+def _advance_stream_activity_epoch(agent: object) -> tuple[tuple[str, int] | None, bool]:
+    """Advance the leader stream's activity epoch before admitting work.
+
+    Returns ``(epoch_token, cancelled_pending_idle)``, where
+    ``cancelled_pending_idle`` is ``True`` only when this call cancelled an
+    already-armed ``team.idle`` debounce timer.
+    """
+    controller = getattr(agent, "stream_controller", None)
+    advance = getattr(controller, "advance_activity_epoch", None)
+    if not callable(advance):
+        return None, False
+    had_pending_idle = bool(getattr(controller, "has_pending_team_idle", False))
+    token = advance()
+    if not isinstance(token, tuple) or len(token) != 2:
+        return None, False
+    stream_id, epoch = token
+    if isinstance(stream_id, str) and isinstance(epoch, int):
+        return (stream_id, epoch), had_pending_idle
+    return None, False
+
+
+def _reschedule_stream_idle_if_idle(agent: object) -> None:
+    """Re-arm the leader's idle debounce when an armed timer was cancelled."""
+    controller = getattr(agent, "stream_controller", None)
+    reschedule = getattr(controller, "reschedule_team_idle_if_idle", None)
+    if callable(reschedule):
+        reschedule()
+
+
+def _attach_activity_epoch(
+    result: DeliverResult,
+    epoch_token: tuple[str, int] | None,
+) -> DeliverResult:
+    """Stamp ``(stream_id, activity_epoch)`` onto a successful ``DeliverResult``."""
+    if not result.ok or epoch_token is None:
+        return result
+    return replace(result, stream_id=epoch_token[0], activity_epoch=epoch_token[1])
+
+
+def _payloads_wake_team_activity(payloads: list[InteractPayload]) -> bool:
+    """Return whether dispatching ``payloads`` can wake asynchronous team work."""
+    for item in payloads:
+        if isinstance(
+            item,
+            (GodViewMessage, OperatorMessage, HumanAgentMessage, HumanAgentToolCall),
+        ):
+            return True
+        if isinstance(item, GroupChatMessage) and bool(item.mentions):
+            return True
+    return False
 
 
 async def _admit_interactive_input(
@@ -865,9 +917,15 @@ class TeamRuntimeManager:
                 ticket = await entry.interact_gate.admit()
                 if ticket is None:
                     return DeliverResult.failure("gate_closed")
+                epoch_token, cancelled_pending_idle = _advance_stream_activity_epoch(entry.agent)
                 try:
-                    return await _resume_interactive_input(entry.agent, payload, run_context=run_context)
+                    result = await _resume_interactive_input(entry.agent, payload, run_context=run_context)
+                    if result.ok:
+                        return _attach_activity_epoch(result, epoch_token)
+                    return result
                 finally:
+                    if cancelled_pending_idle:
+                        _reschedule_stream_idle_if_idle(entry.agent)
                     await entry.interact_gate.consume_done(ticket)
 
             return await _resume_interactive_input_when_ready(entry.agent, _attempt_interactive_input)
@@ -875,19 +933,29 @@ class TeamRuntimeManager:
         ticket = await entry.interact_gate.admit()
         if ticket is None:
             return DeliverResult.failure("gate_closed")
+        epoch_token, cancelled_pending_idle = (
+            _advance_stream_activity_epoch(entry.agent)
+            if _payloads_wake_team_activity(payloads)
+            else (None, False)
+        )
         try:
             # Strict-match ``@<member>`` recipients against the live
             # roster once we hold the ticket. Unknown mentions are not
             # routing directives — they fold back into a no-mention
             # message for the leader / avatar instead of silently
             # writing a bus message to a non-existent member.
-            return await self.dispatch_payloads(
+            result = await self.dispatch_payloads(
                 entry.agent,
                 payloads,
                 entry=entry,
                 run_context=run_context,
             )
+            if result.ok:
+                return _attach_activity_epoch(result, epoch_token)
+            return result
         finally:
+            if cancelled_pending_idle:
+                _reschedule_stream_idle_if_idle(entry.agent)
             await entry.interact_gate.consume_done(ticket)
 
     async def deliver_organization_prompt(

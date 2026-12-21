@@ -222,6 +222,8 @@ class DeliverResult:
     reason: Optional[str] = None
     output: Optional[str] = None
     data: Optional[dict[str, Any]] = None
+    stream_id: Optional[str] = None
+    activity_epoch: Optional[int] = None
 
     @classmethod
     def success(cls, message_id: Optional[str] = None) -> "DeliverResult":
