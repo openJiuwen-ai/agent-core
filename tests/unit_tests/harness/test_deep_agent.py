@@ -1832,6 +1832,45 @@ def test_create_subagent_forks_stateful_observability_rail_per_instance(tmp_path
     assert first_rail is not second_rail
 
 
+def test_create_subagent_forks_inherited_skill_use_rail(tmp_path) -> None:
+    """GP sub-agents must not share the parent SkillUseRail scan and prompt state."""
+    from openjiuwen.harness.rails.skills.skill_use_rail import SkillUseRail
+
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    template_rail = SkillUseRail(skills_dir=str(skills_dir), include_tools=False)
+    parent = create_deep_agent(
+        model=_create_dummy_model(),
+        card=AgentCard(name="parent", description="parent"),
+        workspace=Workspace(root_path=str(tmp_path / "parent_workspace")),
+        rails=[template_rail],
+        add_general_purpose_agent=True,
+    )
+
+    first = parent.create_subagent("general-purpose", "sub_session_1")
+    second = parent.create_subagent("general-purpose", "sub_session_2")
+    first_rail = next(
+        rail for rail in first.configured_rails()
+        if isinstance(rail, SkillUseRail)
+    )
+    second_rail = next(
+        rail for rail in second.configured_rails()
+        if isinstance(rail, SkillUseRail)
+    )
+    parent_rail = next(
+        rail for rail in parent.configured_rails()
+        if isinstance(rail, SkillUseRail)
+    )
+
+    assert parent_rail is template_rail
+    assert first_rail is not template_rail
+    assert second_rail is not template_rail
+    assert first_rail is not second_rail
+    assert type(first_rail) is SkillUseRail
+    assert first_rail.skills_dir == template_rail.skills_dir
+    assert first_rail.include_tools is False
+
+
 def test_create_subagent_can_override_parent_image_multimodal_setting(tmp_path) -> None:
     subagent_config = SubAgentConfig(
         agent_card=AgentCard(name="vision-reviewer", description="reviewer"),
