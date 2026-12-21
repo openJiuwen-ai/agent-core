@@ -137,11 +137,14 @@ async def test_no_background_or_permission_bypass(operation, monkeypatch, tool_c
 @pytest.mark.asyncio
 async def test_ordinary_failure_does_not_request_elevation(operation):
     shell = operation.shell()
-    shell.execute_cmd = AsyncMock(return_value=_output("", "Access denied", 5))
+    shell.execute_cmd_with_background_fallback = AsyncMock(
+        return_value=_output("", "Access denied", 5)
+    )
     result = await PowerShellTool(operation).invoke({"command": "Get-Service"})
     assert not result.success
-    shell.execute_cmd.assert_awaited_once()
-    assert not shell.execute_cmd.await_args.kwargs.get("options")
+    shell.execute_cmd_with_background_fallback.assert_awaited_once()
+    shell.execute_cmd.assert_not_awaited()
+    assert not shell.execute_cmd_with_background_fallback.await_args.kwargs.get("options")
 
 
 @pytest.mark.parametrize(("response", "expected"), [

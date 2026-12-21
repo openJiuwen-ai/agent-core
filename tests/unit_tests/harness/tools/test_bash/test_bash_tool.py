@@ -65,6 +65,19 @@ async def test_echo(sys_op) -> None:
     assert res.error is None
 
 
+def test_default_timeout_is_five_minutes() -> None:
+    parsed = BashTool._parse_inputs({"command": "echo hello"})
+
+    assert parsed.timeout == 300
+
+
+def test_timeout_is_clamped_to_one_hour(monkeypatch) -> None:
+    monkeypatch.delenv("BASH_TOOL_MAX_TIMEOUT_SECONDS", raising=False)
+
+    assert BashTool._resolve_timeout(None) == 300
+    assert BashTool._resolve_timeout(9999) == 3600
+
+
 @pytest.mark.asyncio
 async def test_exit_1_is_error(sys_op) -> None:
     tool = BashTool(sys_op)
@@ -287,21 +300,74 @@ async def test_elevated_launch_checks_original_command_and_observes_child(sys_op
 
 
 @pytest.mark.asyncio
-async def test_timeout_returns_collected_output(sys_op) -> None:
+async def test_timeout_detaches_and_returns_partial_output(sys_op) -> None:
     tool = BashTool(sys_op)
-    if os.name == "nt":
-        # Neither cmdlet triggers automatic PowerShell detection.
-        inputs = {
-            "command": "Write-Output partial; Start-Sleep -Seconds 5",
-            "shell_type": "powershell",
-            "timeout": 2,
+    # echo runs first, then sleep exceeds the 1s deadline: the command must
+    # continue in the background instead of being killed, and partial output
+    # collected before the timeout must be returned.
+    res = await tool.invoke(
+        {"command": "echo partial; sleep 5", "timeout": 1, "shell_type": "bash"}
+    )
+    assert res.success is True
+    assert res.data["timed_out"] is True
+    assert res.data["detach_reason"] == "timeout"
+    assert res.data["status"] == "running"
+    assert "partial" in res.data["partial_stdout"]
+    assert res.data["task_id"]
+    assert res.data["pid"] > 0
+
+    # Best-effort teardown of the detached process tree. psutil is a declared
+    # dependency now, so the group-identity and taskkill fallback tricks from
+    # earlier revisions are unnecessary: children(recursive=True) + kill
+    # works on both POSIX and Windows and never touches pytest's own group.
+    try:
+        import psutil
+
+        proc_obj = psutil.Process(res.data["pid"])
+        for child in reversed(proc_obj.children(recursive=True)):
+            child.kill()
+        proc_obj.kill()
+    except psutil.Error:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_self_backgrounding_command_is_reported_as_detached(sys_op) -> None:
+    """`daemon &` exits the shell while the daemon keeps running: the
+    fallback must report detached (pid + output files kept) instead of a
+    completed success that orphans the daemon and deletes its output."""
+    tool = BashTool(sys_op)
+    res = await tool.invoke(
+        {
+            "command": 'python -c "import time; time.sleep(30)" & sleep 1; echo spawned',
+            "timeout": 10,
+            "shell_type": "bash",
         }
-    else:
-        inputs = {"command": "echo partial; sleep 5", "timeout": 1}
-    res = await tool.invoke(inputs)
-    assert res.success is False
-    assert "execution timeout" in res.error
-    assert "Stdout: partial" in res.data["content"]
+    )
+    try:
+        assert res.success is True
+        data = res.data
+        # the fallback reports the shell-exited-but-descendants-alive case
+        # with the same detached contract as a timeout: pid points at a live
+        # descendant, output files are kept for later reading
+        assert data.get("status") == "running"
+        assert data.get("timed_out") is False
+        assert data.get("detached") is True
+        assert data.get("detach_reason") == "shell_exited"
+        assert data.get("shell_exit_code") == 0
+        assert data.get("pid") > 0
+        assert data.get("stdout_path")
+        assert "spawned" in (data.get("partial_stdout") or "")
+    finally:
+        try:
+            import psutil
+
+            proc_obj = psutil.Process(res.data["pid"])
+            for child in reversed(proc_obj.children(recursive=True)):
+                child.kill()
+            proc_obj.kill()
+        except psutil.Error:
+            pass
 
 
 # ── empty command ─────────────────────────────────────────────

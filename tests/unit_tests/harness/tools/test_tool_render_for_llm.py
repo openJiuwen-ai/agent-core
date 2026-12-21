@@ -131,6 +131,28 @@ def test_code_and_bash_render_terminal_text() -> None:
     )
     assert bash.render_for_llm(ToolOutput(success=True, data={"content": "Exit Code: 0"})) == "Exit Code: 0"
 
+    detached = ToolOutput(
+        success=True,
+        data={
+            "status": "running",
+            "timed_out": True,
+            "detach_reason": "timeout",
+            "pid": 7,
+            "task_id": "cmd_abc",
+            "partial_stdout": "partial-out\n",
+            "partial_stderr": "partial-err\n",
+            "stdout_path": "/tmp/out.log",
+            "stderr_path": "/tmp/err.log",
+        },
+    )
+    rendered = bash.render_for_llm(detached)
+    assert "timed out" in rendered
+    assert "cmd_abc" in rendered
+    assert "partial-out" in rendered
+    assert "partial-err" in rendered
+    assert "/tmp/out.log" in rendered
+    assert "/tmp/err.log" in rendered
+
 
 @pytest.mark.level1
 def test_memory_tools_render_text() -> None:
