@@ -31,12 +31,16 @@ class SilentTaskRunner:
         trajectory_span_processor: TrajectorySpanProcessor | None = None,
         global_max_concurrent: int = 2,
         default_timeout: float = 300.0,
+        max_pending_per_module: int = 32,
     ) -> None:
         if global_max_concurrent < 1:
             raise ValueError("global_max_concurrent must be >= 1")
+        if max_pending_per_module < 1:
+            raise ValueError("max_pending_per_module must be >= 1")
         self._trajectory_span_processor = trajectory_span_processor
         self._global_max_concurrent = global_max_concurrent
         self._default_timeout = default_timeout
+        self._max_pending_per_module = int(max_pending_per_module)
         self._global_sem: asyncio.Semaphore | None = None
         self._global_sem_loop: asyncio.AbstractEventLoop | None = None
         self._module_limits: dict[str, int] = {}
@@ -46,10 +50,12 @@ class SilentTaskRunner:
         self._closed_all: bool = False
 
     def configure_module_limit(self, module_id: str, max_concurrent: int) -> None:
-        """Set or update the per-module concurrency limit."""
+        """Set or update the per-module concurrency limit without breaking in-flight semaphores."""
         limit = max(1, int(max_concurrent))
+        previous = self._module_limits.get(module_id)
         self._module_limits[module_id] = limit
-        self._module_sems.pop(module_id, None)
+        if previous != limit and self.active_task_count(module_id) == 0:
+            self._module_sems.pop(module_id, None)
 
     def reopen_module(self, module_id: str) -> None:
         """Allow submissions for a module that is being (re-)registered."""
@@ -89,6 +95,19 @@ class SilentTaskRunner:
                 module_id=module_id,
                 status="rejected_closing",
                 reason="module or evolution manager is closing",
+            )
+        if self.active_task_count(module_id) >= self._max_pending_per_module:
+            logger.warning(
+                "[SilentTaskRunner] rejecting task for module=%s: pending queue limit (%d) reached",
+                module_id,
+                self._max_pending_per_module,
+            )
+            return DispatchReceipt(
+                accepted=False,
+                task_id=task_id,
+                module_id=module_id,
+                status="rejected_queue_full",
+                reason=f"pending queue limit ({self._max_pending_per_module}) reached",
             )
 
         effective_timeout = self._default_timeout if timeout is None else timeout

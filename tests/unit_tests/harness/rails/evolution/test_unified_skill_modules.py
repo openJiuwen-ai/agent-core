@@ -599,5 +599,93 @@ async def test_skill_create_preserves_skill_tool_seen_on_interrupt_resume(tmp_pa
     assert create_mod._skill_tool_seen_by_session["sess-sc-resume"] is False
 
 
+@pytest.mark.asyncio
+async def test_skill_evolution_maintenance_ctx_session_signal_trigger_default_and_path_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P1/P2 regressions: MaintenanceContext.session, signal_trigger default False, deferred counter/watermark, path guards."""
+    from openjiuwen.harness.rails.evolution.manager.types import MaintenanceContext, TurnSignalSummary
+
+    skills_dir = _create_skill_dir(tmp_path / "skills", "deploy-helper")
+    skill_evo = SkillEvolutionModule(
+        str(skills_dir),
+        llm=MagicMock(),
+        model="mock-model",
+        review_interval=5,
+    )
+
+    # 1) Default signal_trigger=False does NOT fire on active skill + execution failure before review_interval.
+    fail_summary = TurnSignalSummary(
+        session_id="sess-sig",
+        scope_key=("agent", "sess-sig", ""),
+        turn_index=1,
+        turns_since_last_check=1,
+        is_follow_up=False,
+        run_kind="",
+        invoke_tool_calls=2,
+        has_execution_failure=True,
+        skill_tools_used=("deploy-helper",),
+    )
+    assert skill_evo.evaluate_trigger_signal(fail_summary).should_trigger is False
+    assert skill_evo._review_turns_by_session["sess-sig"] == 1
+
+    # Opt-in signal_trigger=True DOES trigger immediately on skill execution failure.
+    skill_evo_opt = SkillEvolutionModule(
+        str(skills_dir),
+        llm=MagicMock(),
+        model="mock-model",
+        review_interval=5,
+        signal_trigger=True,
+    )
+    sig_opt = skill_evo_opt.evaluate_trigger_signal(fail_summary)
+    assert sig_opt.should_trigger is True
+    assert sig_opt.reason == "skill_execution_failure"
+
+    # 2) Counter is NOT prematurely reset during evaluate_trigger_signal; resets only on on_check_completed.
+    for _ in range(4):
+        sig = skill_evo.evaluate_trigger_signal(fail_summary)
+    assert sig.should_trigger is True
+    assert skill_evo._review_turns_by_session["sess-sig"] == 5
+    skill_evo.on_check_completed("sess-sig", triggered_fallback=True)
+    assert skill_evo._review_turns_by_session["sess-sig"] == 0
+
+    # 3) MaintenanceContext.session works even when _last_session_ref is empty (no prior tool call).
+    consumed_sessions: list[Any] = []
+    monkeypatch.setattr(
+        skill_evo._experience_tracker,
+        "consume_eval_state",
+        lambda sess: (consumed_sessions.append(sess), [])[1],
+    )
+    live_session = SimpleNamespace(get_session_id=lambda: "sess-no-tool")
+    await skill_evo.on_maintenance_tick(
+        MaintenanceContext(
+            session_id="sess-no-tool",
+            scope_key=("agent", "sess-no-tool", ""),
+            turn_index=1,
+            summary=fail_summary,
+            session=live_session,
+        )
+    )
+    assert consumed_sessions == [live_session]
+
+    # 4) Path traversal / scripts exclusion and ## Evolution Index scoping.
+    assert SkillEvolutionModule._is_experience_detail_relative_path("evolution/tips.md") is True
+    assert SkillEvolutionModule._is_experience_detail_relative_path("evolution/scripts/run.md") is False
+    assert SkillEvolutionModule._is_experience_detail_relative_path("../evolution/tips.md") is False
+    assert SkillEvolutionModule._is_experience_detail_relative_path("evolution/../SKILL.md") is False
+
+    skill_md = (
+        "# Skill\n"
+        "Body mentions evolution/tips.md#ev_99999999 as an example.\n"
+        "## Evolution Index\n"
+        "- [rule](evolution/tips.md#ev_11111111): real index rule\n"
+        "## Notes\n"
+        "- [other](evolution/tips.md#ev_22222222): not in index\n"
+    )
+    assert SkillEvolutionModule._extract_index_record_ids(skill_md) == ["ev_11111111"]
+
+
+
 
 

@@ -597,16 +597,19 @@ class TTSEEvolutionModule(EvolutionModule):
                 export_path,
             )
             return
-        trajectory = summary.invoke_trajectory or summary.session_trajectory
-        messages = (
-            trajectory_to_messages(
-                trajectory,
+        messages: list[dict[str, Any]] = []
+        if summary.invoke_trajectory is not None:
+            messages = trajectory_to_messages(
+                summary.invoke_trajectory,
                 fields=DEFAULT_EVOLUTION_MESSAGE_FIELDS,
                 invoke_local=True,
             )
-            if trajectory is not None
-            else []
-        )
+        if not messages and summary.session_trajectory is not None:
+            messages = trajectory_to_messages(
+                summary.session_trajectory,
+                fields=DEFAULT_EVOLUTION_MESSAGE_FIELDS,
+                invoke_local=True,
+            )
         if not messages:
             logger.debug("[TTSEEvolutionModule] traj export skipped: no messages")
             return
@@ -688,6 +691,12 @@ class TTSEEvolutionModule(EvolutionModule):
         self._ttse_config = new_cfg
         self._ttse_store = shared_store(self._ttse_config, embedding=self._ttse_config.embedding)
         self._evolution_lock = self._ttse_store.evolution_lock
+        detector = self._success_detector
+        if detector is not None and hasattr(detector, "_config"):
+            try:
+                setattr(detector, "_config", new_cfg)
+            except (AttributeError, TypeError):
+                pass
 
     def apply_runtime_config(
         self,

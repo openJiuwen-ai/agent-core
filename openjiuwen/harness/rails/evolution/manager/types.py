@@ -178,6 +178,7 @@ class MaintenanceContext:
     turn_index: int
     summary: TurnSignalSummary
     manager: Any = None
+    session: Any = None
 
 
 @dataclass(frozen=True)

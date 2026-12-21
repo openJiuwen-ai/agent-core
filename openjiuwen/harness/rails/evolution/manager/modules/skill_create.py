@@ -94,6 +94,7 @@ class SkillCreateModule(EvolutionModule):
         self._skill_tool_seen_by_session: OrderedDict[str, bool] = OrderedDict()
         self._last_followed_tool_call_counts: OrderedDict[str, int] = OrderedDict()
         self._last_prompted_tool_totals: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        self._pending_prompted_metrics: OrderedDict[str, SkillCreationWindowMetrics] = OrderedDict()
 
     @staticmethod
     def _resolve_session_id(ctx: AgentCallbackContext | None) -> str:
@@ -227,6 +228,7 @@ class SkillCreateModule(EvolutionModule):
         self._skill_tool_seen_by_session.pop(session_id, None)
         self._last_followed_tool_call_counts.pop(session_id, None)
         self._last_prompted_tool_totals.pop(session_id, None)
+        self._pending_prompted_metrics.pop(session_id, None)
 
     async def aclose(
         self,
@@ -238,6 +240,7 @@ class SkillCreateModule(EvolutionModule):
         self._skill_tool_seen_by_session.clear()
         self._last_followed_tool_call_counts.clear()
         self._last_prompted_tool_totals.clear()
+        self._pending_prompted_metrics.clear()
 
     def on_blocked_turn(self, summary: TurnSignalSummary) -> None:
         """Advance raw tool-call watermark on blocked runs (follow-up/cron/heartbeat)."""
@@ -310,14 +313,27 @@ class SkillCreateModule(EvolutionModule):
                 self._record_prompted_totals(session_id, prompt_signal.metrics)
                 self._refresh_watermark(session_id, prompt_signal.metrics)
                 return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
-            self._record_prompted_totals(session_id, prompt_signal.metrics)
+            # Defer committing prompted totals until on_check_completed confirms the
+            # fallback follow-up actually fired (avoids consuming watermark if gated out).
+            self._set_bounded(self._pending_prompted_metrics, session_id, prompt_signal.metrics)
             return ModuleTriggerSignal(
                 module_id=self.module_id,
                 should_trigger=True,
                 reason=str(prompt_signal.reason or "skill_creation_threshold"),
                 high_priority=True,
             )
+        self._pending_prompted_metrics.pop(session_id, None)
         return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
+
+    def on_check_completed(
+        self,
+        session_id: str,
+        *,
+        triggered_fallback: bool = False,
+    ) -> None:
+        pending = self._pending_prompted_metrics.pop(session_id, None)
+        if triggered_fallback and pending is not None:
+            self._record_prompted_totals(session_id, pending)
 
     def has_proposed_in_reply(self, assistant_output: str) -> bool:
         if not assistant_output:

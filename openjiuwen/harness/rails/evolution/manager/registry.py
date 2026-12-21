@@ -39,7 +39,8 @@ class EvolutionRegistry:
         self._bound_tools: dict[str, list[ToolRegistration]] = {}
         self._bound_subagent_names: dict[str, list[str]] = {}
         self._prompt_sections_by_module: dict[str, set[str]] = {}
-        self._history_attachments_by_module: dict[str, set[tuple[str, str]]] = {}
+        self._max_tracked_attachments_per_module: int = 512
+        self._history_attachments_by_module: dict[str, OrderedDict[tuple[str, str], None]] = {}
 
     @property
     def language(self) -> str:
@@ -149,21 +150,28 @@ class EvolutionRegistry:
                 self._prompt_sections_by_module.pop(module_id, None)
 
     def record_module_history_attachment(self, module_id: str, session_id: str, section: str) -> None:
-        """Track history attachment sections injected by a module for deterministic cleanup."""
-        self._history_attachments_by_module.setdefault(module_id, set()).add((session_id, section))
+        """Track history attachment sections injected by a module with bounded LRU retention."""
+        bucket = self._history_attachments_by_module.setdefault(module_id, OrderedDict())
+        key = (session_id, section)
+        bucket[key] = None
+        bucket.move_to_end(key)
+        while len(bucket) > self._max_tracked_attachments_per_module:
+            bucket.popitem(last=False)
 
     def get_module_history_attachments(self, module_id: str, session_id: str | None = None) -> set[tuple[str, str]]:
         """Return tracked ``(session_id, section)`` pairs for a module."""
-        entries = self._history_attachments_by_module.get(module_id, set())
+        entries = self._history_attachments_by_module.get(module_id)
+        if not entries:
+            return set()
         if session_id is None:
-            return set(entries)
-        return {(sid, sec) for sid, sec in entries if sid == session_id}
+            return set(entries.keys())
+        return {(sid, sec) for sid, sec in entries.keys() if sid == session_id}
 
     def forget_module_history_attachment(self, module_id: str, session_id: str, section: str) -> None:
         """Stop tracking a cleared history attachment section."""
         entries = self._history_attachments_by_module.get(module_id)
         if entries is not None:
-            entries.discard((session_id, section))
+            entries.pop((session_id, section), None)
             if not entries:
                 self._history_attachments_by_module.pop(module_id, None)
 
@@ -204,10 +212,9 @@ class EvolutionRegistry:
             entries = self._history_attachments_by_module.get(module_id)
             if not entries:
                 continue
-            remaining = {(sid, sec) for sid, sec in entries if sid != session_id}
-            if remaining:
-                self._history_attachments_by_module[module_id] = remaining
-            else:
+            for key in [k for k in entries.keys() if k[0] == session_id]:
+                entries.pop(key, None)
+            if not entries:
                 self._history_attachments_by_module.pop(module_id, None)
 
     def clear_all_registrations(self) -> None:

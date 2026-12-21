@@ -103,7 +103,10 @@ class EvolutionManager:
             interrupt_rail=self._interrupt_rail,
             language=self._language,
         )
-        self._trajectory_hub = SharedTrajectoryHub(max_trajectory_spans=max_trajectory_spans)
+        self._trajectory_hub = SharedTrajectoryHub(
+            max_trajectory_spans=max_trajectory_spans,
+            on_evict=self._on_hub_session_evicted,
+        )
         self._trigger_gate = UnifiedTriggerGate(strategy=trigger_strategy)
         self._runner = SilentTaskRunner(
             trajectory_span_processor=trajectory_span_processor,
@@ -232,6 +235,19 @@ class EvolutionManager:
                 self._last_agent_ref = None
             self._agent = None
 
+    def _on_hub_session_evicted(self, session_id: str) -> None:
+        """Cascade SharedTrajectoryHub LRU eviction to registry, rail, and modules."""
+        if not session_id:
+            return
+        self._registry.evict_session(session_id)
+        rail_evict = getattr(self._rail, "evict_session", None)
+        if callable(rail_evict):
+            rail_evict(session_id)
+        for module in self._registry.list_modules():
+            evict_fn = getattr(module, "evict_session", None)
+            if callable(evict_fn):
+                evict_fn(session_id)
+
     def evict_session(self, session_id: str) -> None:
         """Release all per-session state across hub, rail, registry, and registered modules."""
         if not session_id:
@@ -262,13 +278,16 @@ class EvolutionManager:
             module.on_model_update(llm, model)
 
     def update_language(self, language: str) -> None:
-        """Propagate language updates to registry, interrupt rail, and all modules."""
+        """Propagate language updates to registry, interrupt rail, modules, and runtime bindings."""
         resolved = str(language or "cn")
+        changed = resolved != self._language
         self._language = resolved
         self._registry.language = resolved
         self._interrupt_rail.language = resolved
         for module in self._registry.list_modules():
             module.on_language_update(resolved)
+        if changed and self._agent is not None:
+            self._registry.sync_after_reload(manager=self, agent=self._agent)
 
     def set_auto_save(
         self,
@@ -421,7 +440,12 @@ class EvolutionManager:
 
     # ---- Maintenance & explicit trigger ----
 
-    async def notify_maintenance_tick(self, summary: TurnSignalSummary) -> None:
+    async def notify_maintenance_tick(
+        self,
+        summary: TurnSignalSummary,
+        *,
+        session: Any = None,
+    ) -> None:
         """Notify all enabled modules of a completed user turn for periodic maintenance."""
         maint_ctx = MaintenanceContext(
             session_id=summary.session_id,
@@ -429,6 +453,7 @@ class EvolutionManager:
             turn_index=summary.turn_index,
             summary=summary,
             manager=self,
+            session=session,
         )
         for module in self._registry.list_modules(enabled_only=True):
             try:
@@ -488,6 +513,11 @@ class EvolutionManager:
         except TimeoutError as exc:
             drain_error = exc
 
+        if drain_error is not None:
+            # Retain handles, modules, and dependencies so the host can retry
+            # draining safely without racing against still-running writers.
+            raise drain_error
+
         try:
             for module in modules:
                 await self._registry.clear_module_history_attachments(module.module_id, cleanup_agent)
@@ -507,9 +537,6 @@ class EvolutionManager:
             self._agent = None
             self._last_agent_ref = None
             self._sys_operation = None
-
-        if drain_error is not None:
-            raise drain_error
 
 
 __all__ = ["EvolutionManager"]

@@ -24,6 +24,9 @@ from openjiuwen.harness.rails.evolution.evolution_rail import (
     _InvokeCapture,
 )
 from openjiuwen.harness.rails.evolution.manager.manager import EvolutionManager
+from openjiuwen.harness.rails.evolution.manager.prompt_builder import (
+    UNIFIED_EVOLUTION_FOLLOW_UP_TAG,
+)
 from openjiuwen.harness.rails.evolution.manager.types import TrajectoryViewKind
 from openjiuwen.harness.task_loop.loop_queues import (
     FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
@@ -196,6 +199,14 @@ class UnifiedEvolutionRail(EvolutionRail):
         )
         return session_traj
 
+    def _project_window(self, capture: _InvokeCapture) -> Trajectory | None:
+        """Read the current clean SESSION_WINDOW directly from SharedTrajectoryHub."""
+        return self._manager.trajectory_hub.get_view(
+            capture.scope_key,
+            TrajectoryViewKind.SESSION_WINDOW,
+            metadata=self._scope_metadata(capture),
+        )
+
     def get_trajectory(
         self,
         *,
@@ -223,8 +234,14 @@ class UnifiedEvolutionRail(EvolutionRail):
             return
 
         language = self._resolve_runtime_language(ctx, builder)
-        profiles = self._manager.registry.get_routing_profiles(language)
-        section = self._manager.prompt_builder.build_routing_section(profiles, language=language)
+        cn_profiles = self._manager.registry.get_routing_profiles("cn")
+        en_profiles = self._manager.registry.get_routing_profiles("en")
+        section = self._manager.prompt_builder.build_routing_section(
+            en_profiles if str(language).lower().startswith("en") else cn_profiles,
+            language=language,
+            cn_profiles=cn_profiles,
+            en_profiles=en_profiles,
+        )
         if section is not None:
             builder.add_section(section)
         else:
@@ -354,6 +371,16 @@ class UnifiedEvolutionRail(EvolutionRail):
             )
         return False
 
+    @staticmethod
+    def _is_internal_evolution_followup_ctx(ctx: AgentCallbackContext) -> bool:
+        inputs = getattr(ctx, "inputs", None)
+        if bool(getattr(inputs, "is_follow_up", False)):
+            return True
+        raw_query = getattr(inputs, "query", None)
+        if isinstance(raw_query, str) and UNIFIED_EVOLUTION_FOLLOW_UP_TAG in raw_query:
+            return True
+        return False
+
     async def _on_before_invoke(self, ctx: AgentCallbackContext) -> None:
         capture = self._resolve_capture(ctx=ctx)
         session_id = capture.session_id if capture is not None else self._resolve_session_id(ctx)
@@ -362,9 +389,14 @@ class UnifiedEvolutionRail(EvolutionRail):
         is_interrupt_resume = self._is_interrupt_resume_query(
             getattr(getattr(ctx, "inputs", None), "query", None),
         )
+        is_evolution_followup = self._is_internal_evolution_followup_ctx(ctx)
         if capture is not None:
             capture.background = self._is_background_run(ctx)
-            if not is_interrupt_resume:
+            # Preserve the preceding user turn's INVOKE_LOCAL window across HITL
+            # interrupt resumes AND internal evolution self-check follow-up rounds
+            # so silent modules (e.g. TTSE commit_ttse_induction) inspect the full
+            # user task trace instead of an empty follow-up window.
+            if not is_interrupt_resume and not is_evolution_followup:
                 self._manager.trajectory_hub.on_before_invoke(
                     capture.scope_key,
                     session_id=capture.session_id,
@@ -491,7 +523,10 @@ class UnifiedEvolutionRail(EvolutionRail):
             )
 
         if not summary.is_follow_up and summary.run_kind not in {"background", "heartbeat", "cron"}:
-            await self._manager.notify_maintenance_tick(summary)
+            await self._manager.notify_maintenance_tick(
+                summary,
+                session=getattr(ctx, "session", None),
+            )
 
     async def _on_after_invoke(
         self,
@@ -537,7 +572,10 @@ class UnifiedEvolutionRail(EvolutionRail):
             for module in enabled_modules:
                 module.on_blocked_turn(summary)
             return
-        await self._manager.notify_maintenance_tick(summary)
+        await self._manager.notify_maintenance_tick(
+            summary,
+            session=getattr(ctx, "session", None),
+        )
 
     @staticmethod
     def _is_background_run(ctx: AgentCallbackContext) -> bool:

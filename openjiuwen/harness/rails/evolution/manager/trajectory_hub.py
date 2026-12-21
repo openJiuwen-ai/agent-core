@@ -8,6 +8,7 @@ import json
 import threading
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -175,9 +176,11 @@ class SharedTrajectoryHub:
         *,
         max_trajectory_spans: int | None = 200,
         max_sessions: int = 256,
+        on_evict: Callable[[str], None] | None = None,
     ) -> None:
         self._max_trajectory_spans = max_trajectory_spans
         self._max_sessions = max(1, int(max_sessions))
+        self._on_evict = on_evict
         self._lock = threading.RLock()
         self._session_lru: OrderedDict[str, None] = OrderedDict()
         self._scopes_by_session: dict[str, set[tuple[str, ...]]] = {}
@@ -217,6 +220,11 @@ class SharedTrajectoryHub:
             while len(self._session_lru) > self._max_sessions:
                 oldest_sid, _ = self._session_lru.popitem(last=False)
                 self._evict_session_locked(oldest_sid)
+                if self._on_evict is not None:
+                    try:
+                        self._on_evict(oldest_sid)
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def _evict_session_locked(self, session_id: str) -> None:
         self._session_lru.pop(session_id, None)

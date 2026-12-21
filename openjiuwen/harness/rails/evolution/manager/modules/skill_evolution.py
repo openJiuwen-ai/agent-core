@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
+import posixpath
 import re
 from typing import Any, Mapping, Sequence, Union
 import weakref
@@ -195,6 +196,7 @@ class SkillEvolutionModule(EvolutionModule):
         disabled_skills: Union[str, list[str], None] = None,
         eval_interval: int = 5,
         review_interval: int = 5,
+        signal_trigger: bool = False,
         review_agent_max_iterations: int = 25,
         evaluate_llm_policy: LLMInvokePolicy = EVALUATE_LLM_POLICY,
         simplify_llm_policy: LLMInvokePolicy = SIMPLIFY_LLM_POLICY,
@@ -216,6 +218,7 @@ class SkillEvolutionModule(EvolutionModule):
         self._disabled_skills = _normalize_disabled_skills(disabled_skills)
         self._eval_interval = eval_interval
         self._review_interval = review_interval
+        self._signal_trigger = bool(signal_trigger)
         self._review_agent_max_iterations = review_agent_max_iterations
         self._interaction_mode = interaction_mode
         self._enabled = bool(enabled)
@@ -526,27 +529,25 @@ class SkillEvolutionModule(EvolutionModule):
 
     def evaluate_trigger_signal(self, summary: TurnSignalSummary) -> ModuleTriggerSignal:
         if self.has_acted_in_turn(summary):
-            self._set_review_turns(summary.session_id, 0)
             return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
-        active_skills = [s for s in summary.skill_tools_used if s not in self._disabled_skills]
-        if active_skills and summary.has_execution_failure:
-            self._set_review_turns(summary.session_id, 0)
-            return ModuleTriggerSignal(
-                module_id=self.module_id,
-                should_trigger=True,
-                reason="skill_execution_failure",
-                high_priority=True,
-            )
+        if self._signal_trigger:
+            active_skills = [s for s in summary.skill_tools_used if s not in self._disabled_skills]
+            if active_skills and summary.has_execution_failure:
+                return ModuleTriggerSignal(
+                    module_id=self.module_id,
+                    should_trigger=True,
+                    reason="skill_execution_failure",
+                    high_priority=True,
+                )
         session_id = summary.session_id
         count = self._review_turns_by_session.get(session_id, 0) + 1
+        self._set_review_turns(session_id, count)
         if count >= self._review_interval:
-            self._set_review_turns(session_id, 0)
             return ModuleTriggerSignal(
                 module_id=self.module_id,
                 should_trigger=True,
                 reason=f"review_interval:{self._review_interval}",
             )
-        self._set_review_turns(session_id, count)
         return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
 
     def on_check_completed(
@@ -593,10 +594,13 @@ class SkillEvolutionModule(EvolutionModule):
         self._active_evolution_by_session.clear()
 
     async def on_before_invoke(self, ctx: AgentCallbackContext) -> None:
+        session = getattr(ctx, "session", None)
+        session_id = self._resolve_session_id(ctx)
+        if session_id and session is not None:
+            self._store_session_ref(session_id, session)
         raw_query = getattr(getattr(ctx, "inputs", None), "query", None)
         if _is_interactive_input_resume(raw_query):
             return
-        session_id = self._resolve_session_id(ctx)
         self._set_active_evolution(session_id, False)
 
     def evict_session(self, session_id: str) -> None:
@@ -617,6 +621,9 @@ class SkillEvolutionModule(EvolutionModule):
         self._last_session_ref.clear()
         self._review_turns_by_session.clear()
         self._active_evolution_by_session.clear()
+        self._skill_ops.clear()
+        self._pending_approval_snapshots.clear()
+        self._pending_governance.clear()
         self._agent = None
         self._manager = None
 
@@ -673,7 +680,7 @@ class SkillEvolutionModule(EvolutionModule):
 
     async def on_maintenance_tick(self, maint_ctx: MaintenanceContext) -> None:
         """Run periodic experience effectiveness scoring when presented entries reach eval_interval."""
-        session = self._get_session_ref(maint_ctx.session_id)
+        session = maint_ctx.session if maint_ctx.session is not None else self._get_session_ref(maint_ctx.session_id)
         if session is None:
             return
         presented_entries = self._experience_tracker.consume_eval_state(session)
@@ -1034,8 +1041,13 @@ class SkillEvolutionModule(EvolutionModule):
 
     @staticmethod
     def _is_experience_detail_relative_path(relative_path: str) -> bool:
-        normalized = relative_path.replace("\\", "/").removeprefix("./").lower()
-        return normalized.startswith("evolution/") and normalized.endswith(".md")
+        normalized = posixpath.normpath(relative_path.replace("\\", "/")).lstrip("/")
+        lowered = normalized.lower()
+        if not lowered or lowered == "." or lowered.startswith("../") or "/../" in lowered:
+            return False
+        if lowered.startswith("evolution/scripts/"):
+            return False
+        return lowered.startswith("evolution/") and lowered.endswith(".md")
 
     @staticmethod
     def _is_skill_md_path(relative_path: str) -> bool:
@@ -1053,6 +1065,13 @@ class SkillEvolutionModule(EvolutionModule):
     def _extract_index_record_ids(content: str) -> list[str]:
         if not content:
             return []
+        # Prefer scanning strictly inside the ``## Evolution Index`` section when present.
+        match = re.search(r"(?im)^##\s+Evolution\s+Index\b.*$", content)
+        if match is not None:
+            rest = content[match.end():]
+            next_heading = re.search(r"(?m)^##\s+", rest)
+            section = rest[: next_heading.start()] if next_heading is not None else rest
+            return list(dict.fromkeys(_EXPERIENCE_INDEX_ID_RE.findall(section)))
         return list(dict.fromkeys(_EXPERIENCE_INDEX_ID_RE.findall(content)))
 
     @classmethod

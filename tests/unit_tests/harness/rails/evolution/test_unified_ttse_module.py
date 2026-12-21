@@ -863,3 +863,70 @@ async def test_ttse_invoke_trigger_mode_and_trajectory_export_for_bench(
     await manager.aclose()
 
 
+@pytest.mark.asyncio
+async def test_followup_before_invoke_preserves_invoke_local_and_trims_internal_tag(tmp_path: Path):
+    """P0-1 regression: evolution self-check follow-up round keeps prior user INVOKE_LOCAL & trims internal tags."""
+    from openjiuwen.agent_evolving.trajectory.messages import _trim_prompt_to_last_user
+    from openjiuwen.harness.rails.evolution import TrajectoryViewKind, UNIFIED_EVOLUTION_FOLLOW_UP_TAG
+
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=str(tmp_path / "bank_p0.json"), evolve_enabled=True, inject_enabled=True),
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+    session = _DummySession("sess-p0")
+
+    # 1) User round populates INVOKE_LOCAL window.
+    user_ctx = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(conversation_id="sess-p0", query="debug nginx 502"),
+    )
+    await unified_rail.before_invoke(user_ctx)
+    capture = manager.get_active_capture(session_id="sess-p0")
+    assert capture is not None
+    _emit_llm_span(
+        processor,
+        session_id="sess-p0",
+        user_text="debug nginx 502",
+        assistant_text="fixed nginx upstream port",
+    )
+    unified_rail._drain_for_hook(user_ctx)
+    assert manager.trajectory_hub.get_view(capture.scope_key, TrajectoryViewKind.INVOKE_LOCAL) is not None
+
+    # 2) Follow-up self-check round enters before_invoke (interaction loop) -> MUST preserve INVOKE_LOCAL!
+    followup_ctx = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(
+            conversation_id="sess-p0",
+            query=f"<{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>\ncheck\n</{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>",
+        ),
+    )
+    await unified_rail.before_invoke(followup_ctx)
+    preserved = manager.trajectory_hub.get_view(capture.scope_key, TrajectoryViewKind.INVOKE_LOCAL)
+    assert preserved is not None
+
+    # 3) _trim_prompt_to_last_user skips internal evolution self-check user messages.
+    prompt = [
+        {"role": "user", "content": "older turn"},
+        {"role": "assistant", "content": "older answer"},
+        {"role": "user", "content": "debug nginx 502"},
+        {"role": "assistant", "content": "fixed nginx upstream port"},
+        {"role": "user", "content": f"<{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>\ncheck\n</{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>"},
+    ]
+    trimmed = _trim_prompt_to_last_user(prompt)
+    assert trimmed[0]["content"] == "debug nginx 502"
+    assert len(trimmed) == 3
+
+    await unified_rail.after_invoke(followup_ctx)
+    await unified_rail.after_invoke(user_ctx)
+    await manager.aclose()
+
+
+

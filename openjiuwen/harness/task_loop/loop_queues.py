@@ -13,13 +13,15 @@ async-safe queues:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Deque, List, Optional, Tuple
 
 from openjiuwen.core.single_agent.rail.base import SteeringInput
 
 FOLLOW_UP_ROUND_BOUNDARY_EVENT = "follow_up_round_boundary"
 FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK = "evolution_self_check"
+_MAX_FOLLOW_UP_SOURCES = 64
 
 
 @dataclass
@@ -39,8 +41,8 @@ class LoopQueues:
     follow_up: asyncio.Queue = field(
         default_factory=asyncio.Queue
     )
-    _follow_up_sources: Dict[str, List[str]] = field(
-        default_factory=dict
+    _follow_up_sources: Deque[Tuple[str, Optional[str]]] = field(
+        default_factory=lambda: deque(maxlen=_MAX_FOLLOW_UP_SOURCES)
     )
 
     def push_steer(self, msg: str | SteeringInput) -> None:
@@ -59,19 +61,20 @@ class LoopQueues:
             source: Optional producer tag (e.g. ``evolution_self_check``)
                 used by DeepAgent to emit in-band round boundary markers.
         """
-        if source:
-            self._follow_up_sources.setdefault(msg, []).append(source)
+        self._follow_up_sources.append((msg, source))
         self.follow_up.put_nowait(msg)
 
     def consume_follow_up_source(self, msg: str) -> Optional[str]:
         """Pop the FIFO source tag associated with ``msg``, if any."""
-        sources = self._follow_up_sources.get(msg)
-        if not sources:
-            return None
-        source = sources.pop(0)
-        if not sources:
-            self._follow_up_sources.pop(msg, None)
-        return source
+        for idx, (queued_msg, source) in enumerate(self._follow_up_sources):
+            if queued_msg == msg:
+                del self._follow_up_sources[idx]
+                return source
+        return None
+
+    def clear_follow_up_sources(self) -> None:
+        """Discard any pending follow-up source tags (e.g. on loop reset)."""
+        self._follow_up_sources.clear()
 
     def has_follow_up(self) -> bool:
         """Return whether follow-up messages are pending."""

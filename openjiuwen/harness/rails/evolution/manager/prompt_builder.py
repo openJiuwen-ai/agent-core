@@ -40,13 +40,22 @@ class EvolutionPromptBuilder:
         *,
         language: str = "cn",
         priority: int = 95,
+        cn_profiles: Sequence[ModuleRoutingProfile] | None = None,
+        en_profiles: Sequence[ModuleRoutingProfile] | None = None,
     ) -> PromptSection | None:
         """Build the unified standing routing PromptSection for active modules."""
-        if not profiles:
+        if not profiles and not cn_profiles and not en_profiles:
             return None
-        ordered = sorted(profiles, key=lambda item: (item.priority, item.module_id))
-        cn_text = self._render_standing_prompt(ordered, language="cn")
-        en_text = self._render_standing_prompt(ordered, language="en")
+        ordered_cn = sorted(
+            cn_profiles if cn_profiles is not None else profiles,
+            key=lambda item: (item.priority, item.module_id),
+        )
+        ordered_en = sorted(
+            en_profiles if en_profiles is not None else profiles,
+            key=lambda item: (item.priority, item.module_id),
+        )
+        cn_text = self._render_standing_prompt(ordered_cn, language="cn")
+        en_text = self._render_standing_prompt(ordered_en, language="en")
         return PromptSection(
             name=SectionName.UNIFIED_EVOLUTION_ROUTING,
             content={"cn": cn_text, "en": en_text},

@@ -1327,6 +1327,80 @@ async def test_follow_up_round_boundary_source_queue_and_deep_agent_emission():
     await manager.aclose()
 
 
+@pytest.mark.asyncio
+async def test_manager_aclose_preserves_state_on_timeout_and_bounds_queue_and_eviction():
+    """P0/P1/P2 regressions: non-destructive aclose on timeout, queue limit, LRU cascade, _project_window, lang sync."""
+    processor = TrajectorySpanProcessor()
+    agent = _FakeAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    # Shrink runner queue limit to 2 for deterministic queue_full check.
+    manager._runner._max_pending_per_module = 2
+    ask_mod = _FakeAskModule("ask_guard", should_signal=False)
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ask_mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+
+    # 1) _project_window reads directly from SharedTrajectoryHub.
+    scope_key = ("agent", "sess-pw", "")
+    capture = SimpleNamespace(scope_key=scope_key, session_id="sess-pw", member_id=None, team_id=None)
+    unified_rail._merge_clean_increment(capture, _make_trajectory("0" * 15 + "a"))
+    assert unified_rail._project_window(capture) is not None
+
+    # 2) update_language("en") updates registry language and rebinds agent bindings.
+    sync_calls: list[str] = []
+    orig_sync = manager.registry.sync_after_reload
+
+    def _track_sync(*, manager, agent):
+        sync_calls.append(manager.language)
+        return orig_sync(manager=manager, agent=agent)
+
+    manager.registry.sync_after_reload = _track_sync  # type: ignore[method-assign]
+    manager.update_language("en")
+    assert sync_calls == ["en"]
+    assert manager.language == "en"
+
+    # 3) SharedTrajectoryHub LRU eviction cascades into registry history attachments.
+    manager.trajectory_hub._max_sessions = 2
+    manager.registry.record_module_history_attachment("ask_guard", "sess-1", "sec-1")
+    manager.trajectory_hub.on_before_invoke(("agent", "sess-1", ""), session_id="sess-1")
+    manager.trajectory_hub.on_before_invoke(("agent", "sess-2", ""), session_id="sess-2")
+    manager.trajectory_hub.on_before_invoke(("agent", "sess-3", ""), session_id="sess-3")
+    assert manager.registry.get_module_history_attachments("ask_guard", session_id="sess-1") == set()
+
+    # 4) SilentTaskRunner enforces max_pending_per_module and rejects overflow cleanly.
+    gate_ev = asyncio.Event()
+
+    async def _blocking_job() -> None:
+        await gate_ev.wait()
+
+    r1 = manager.dispatch_silent("ask_guard", _blocking_job, task_label="j1")
+    r2 = manager.dispatch_silent("ask_guard", _blocking_job, task_label="j2")
+    r3 = manager.dispatch_silent("ask_guard", _blocking_job, task_label="j3")
+    assert r1.accepted is True
+    assert r2.accepted is True
+    assert r3.accepted is False
+    assert r3.status == "rejected_queue_full"
+
+    # 5) EvolutionManager.aclose() does NOT wipe registry/modules when aclose_all raises TimeoutError.
+    orig_aclose_all = manager._runner.aclose_all
+
+    async def _raise_timeout(*, timeout=30.0, grace_timeout=5.0):
+        del timeout, grace_timeout
+        raise TimeoutError("stubborn writer still running")
+
+    manager._runner.aclose_all = _raise_timeout  # type: ignore[method-assign]
+    with pytest.raises(TimeoutError, match="stubborn writer"):
+        await manager.aclose(timeout=0.05, grace_timeout=0.05)
+    assert manager.get_module("ask_guard") is ask_mod
+    assert manager.attached_agent is agent
+
+    # Restore runner and finish cleanly.
+    manager._runner.aclose_all = orig_aclose_all  # type: ignore[method-assign]
+    gate_ev.set()
+    await manager.aclose(timeout=2.0, grace_timeout=1.0)
+    assert manager.get_module("ask_guard") is None
+
+
+
 
 
 
