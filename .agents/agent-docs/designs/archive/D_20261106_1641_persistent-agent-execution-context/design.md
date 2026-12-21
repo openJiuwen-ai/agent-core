@@ -72,10 +72,10 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 实施单元 | 当前代码输入 | 适用边界 |
 | --- | --- | --- |
-| [F_06](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md) | seams.window_assembler 返回 ExecutionWindowAssembler，窗口组装已接入正式执行链。 | knowledge 端口非空时仍拒绝 PA-13 知识导航；不能把组装组件或群端口存在当作全部知识与续做能力开放。 |
-| [F_11](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md) | ACTIVE_WINDOW_SWITCH_ENABLED 当前为 False：入口主动判断及 new_context 工具注册关闭；启用 window_management 时仍安装 WindowSwitchManager。 | 框架容量兜底与主动换窗必须区分；历史主动换窗方案保留为设计依据，不描述成当前默认开放行为。 |
-| [F_12](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md) | PersistentSessionHistorySearchTool 已在 Spec 装配，并通过 WindowStore.search 搜索绑定 Agent 与 Session 的归档。 | 历史检索组件存在不代表 PA-18 正式续做入口放行；真实存储适配仍须按部署验证。 |
-| [F_17](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md) | seams.session_state_store 返回 WindowStore 支撑的 ExecutionStateStore；SessionStateRecord 定义保存结构。 | 会话快照、窗口轮转与精确崩溃恢复是不同语义；不能以快照存在宣称正式续做已放行。 |
+| [F_06](../../../feature-impl/F_20261009_persistent-agent-execution-context_window-assembly.md) | seams.window_assembler 返回 ExecutionWindowAssembler，窗口组装已接入正式执行链。 | knowledge 端口非空时仍拒绝 PA-13 知识导航；不能把组装组件或群端口存在当作全部知识与续做能力开放。 |
+| [F_11](../../../feature-impl/F_20261013_persistent-agent-execution-context_window-management.md) | ACTIVE_WINDOW_SWITCH_ENABLED 当前为 False：入口主动判断及 new_context 工具注册关闭；启用 window_management 时仍安装 WindowSwitchManager。 | 框架容量兜底与主动换窗必须区分；历史主动换窗方案保留为设计依据，不描述成当前默认开放行为。 |
+| [F_12](../../../feature-impl/F_20261018_persistent-agent-execution-context_session-history-search.md) | PersistentSessionHistorySearchTool 已在 Spec 装配，并通过 WindowStore.search 搜索绑定 Agent 与 Session 的归档。 | 历史检索组件存在不代表 PA-18 正式续做入口放行；真实存储适配仍须按部署验证。 |
+| [F_17](../../../feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md) | seams.session_state_store 返回 WindowStore 支撑的 ExecutionStateStore；SessionStateRecord 定义保存结构。 | 会话快照、窗口轮转与精确崩溃恢复是不同语义；不能以快照存在宣称正式续做已放行。 |
 
 ## 4. 总体方案与设计取舍
 
@@ -157,10 +157,10 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 | 实施单元 | 实施记录与独立边界 | 现有回归入口 |
 | --- | --- | --- |
-| F_06 | [F_06 Persistent Agent 按 Execution 组装窗口：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md) | [test_window_assembly.py](../../../../../tests/unit_tests/harness/persistent_agent/test_window_assembly.py) |
-| F_11 | [F_11 Persistent Agent 上下文窗口管理：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md) | [test_window_management.py](../../../../../tests/unit_tests/harness/persistent_agent/test_window_management.py)、[test_window_decision.py](../../../../../tests/unit_tests/harness/persistent_agent/test_window_decision.py) |
-| F_12 | [F_12 Persistent Agent Session 历史窗口检索：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md) | [test_session_history.py](../../../../../tests/unit_tests/harness/persistent_agent/test_session_history.py) |
-| F_17 | [F_17 Persistent Agent 会话状态记录的加载与保存：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md) | [test_session_state.py](../../../../../tests/unit_tests/harness/persistent_agent/test_session_state.py) |
+| F_06 | [F_06 Persistent Agent 按 Execution 组装窗口：实施与决策记录](../../../feature-impl/F_20261009_persistent-agent-execution-context_window-assembly.md) | [test_window_assembly.py](../../../../../tests/unit_tests/harness/persistent_agent/test_window_assembly.py) |
+| F_11 | [F_11 Persistent Agent 上下文窗口管理：实施与决策记录](../../../feature-impl/F_20261013_persistent-agent-execution-context_window-management.md) | [test_window_management.py](../../../../../tests/unit_tests/harness/persistent_agent/test_window_management.py)、[test_window_decision.py](../../../../../tests/unit_tests/harness/persistent_agent/test_window_decision.py) |
+| F_12 | [F_12 Persistent Agent Session 历史窗口检索：实施与决策记录](../../../feature-impl/F_20261018_persistent-agent-execution-context_session-history-search.md) | [test_session_history.py](../../../../../tests/unit_tests/harness/persistent_agent/test_session_history.py) |
+| F_17 | [F_17 Persistent Agent 会话状态记录的加载与保存：实施与决策记录](../../../feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md) | [test_session_state.py](../../../../../tests/unit_tests/harness/persistent_agent/test_session_state.py) |
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
@@ -213,7 +213,7 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-06、PA-10～PA-12 及 [F_06_window-assembly](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md)、[F_11_window-management](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md)、[F_12_session-history-search](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md)、[F_17_session-state-record](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md)，仅校准已有专题的管理阶段。窗口组装、会话状态、归档轮转及历史检索均已有实现与组件证据；PA-06 容量验收、PA-10～PA-12 的真实后端、重启和隔离联调仍未关闭。知识导航属于范围外能力，不用其未开放状态替代上述范围内的待验收依据。
+依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-06、PA-10～PA-12 及 [F_06_window-assembly](../../../feature-impl/F_20261009_persistent-agent-execution-context_window-assembly.md)、[F_11_window-management](../../../feature-impl/F_20261013_persistent-agent-execution-context_window-management.md)、[F_12_session-history-search](../../../feature-impl/F_20261018_persistent-agent-execution-context_session-history-search.md)、[F_17_session-state-record](../../../feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md)，仅校准已有专题的管理阶段。窗口组装、会话状态、归档轮转及历史检索均已有实现与组件证据；PA-06 容量验收、PA-10～PA-12 的真实后端、重启和隔离联调仍未关闭。知识导航属于范围外能力，不用其未开放状态替代上述范围内的待验收依据。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 
@@ -227,10 +227,10 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_06_window-assembly | [F_06_window-assembly.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md#%E8%83%8C%E6%99%AF) | [F_06 Persistent Agent 按 Execution 组装窗口：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md) |
-| F_11_window-management | [F_11_window-management.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_11 Persistent Agent 上下文窗口管理：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md) |
-| F_12_session-history-search | [F_12_session-history-search.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_12 Persistent Agent Session 历史窗口检索：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md) |
-| F_17_session-state-record | [F_17_session-state-record.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_17 Persistent Agent 会话状态记录的加载与保存：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md) |
+| F_06_window-assembly | [F_06_window-assembly.md](../../../feature-impl/F_20261009_persistent-agent-execution-context_window-assembly.md#%E8%83%8C%E6%99%AF) | [F_06 Persistent Agent 按 Execution 组装窗口：实施与决策记录](../../../feature-impl/F_20261009_persistent-agent-execution-context_window-assembly.md) |
+| F_11_window-management | [F_11_window-management.md](../../../feature-impl/F_20261013_persistent-agent-execution-context_window-management.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_11 Persistent Agent 上下文窗口管理：实施与决策记录](../../../feature-impl/F_20261013_persistent-agent-execution-context_window-management.md) |
+| F_12_session-history-search | [F_12_session-history-search.md](../../../feature-impl/F_20261018_persistent-agent-execution-context_session-history-search.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_12 Persistent Agent Session 历史窗口检索：实施与决策记录](../../../feature-impl/F_20261018_persistent-agent-execution-context_session-history-search.md) |
+| F_17_session-state-record | [F_17_session-state-record.md](../../../feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_17 Persistent Agent 会话状态记录的加载与保存：实施与决策记录](../../../feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 

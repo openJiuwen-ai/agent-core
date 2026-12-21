@@ -1,5 +1,7 @@
 # Harness 文档入口已迁移
 
+> F 统一归档：所有正式特性记录统一放在仓库根 `.agents/agent-docs/feature-impl/`；本模块旧 F 已迁出，原路径通过固定 Git 来源和迁移表追溯。新 F 使用 `F_YYYYMMDD_HHMM_<design-topic>[_<implementation-topic>].md`，唯一关联本仓 D。下文 F_NN、旧目录和局部取号说明只保留为历史语境，不再用于新建 F；其他类型规则不变。
+
 本目录维护 Harness 的公共设计规约、特性记录和文档模板。本文规定文档组织与维护方式，
 也供模块文档目录显式引用；模块设计写入对应文档，代码行为以实现和测试为准。
 
@@ -15,7 +17,7 @@
 | 目录 | 用途 | 创建或更新时机 |
 | --- | --- | --- |
 | `specs/` | 当前已确认的接口、状态、边界和不变量 | 新契约形成或已有契约变化时同步维护 |
-| `features/` | 一项完整特性或重构的设计记录，解释背景、决策、取舍和验证 | 实现前建立方案，开发中补充决策与证据，落地后保留历史记录 |
+| `.agents/agent-docs/feature-impl/` | 一项完整特性或重构的设计记录，解释背景、决策、取舍和验证 | 实现前建立方案，开发中补充决策与证据，落地后保留历史记录 |
 | `templates/` | 公共文档模板及填写、维护规范 | 通用写作要求变化时更新，本目录统一维护 |
 | `designs/`（模块按需设置） | 概览、架构方案、开发计划、备选设计及待验证问题 | 需要整体说明、方案讨论或交付计划时创建，并标明确认与实现状态 |
 
@@ -27,7 +29,7 @@
 
 ```text
 specs/S_NN_<slug>.md
-features/F_NN_<slug>.md
+.agents/agent-docs/feature-impl/F_YYYYMMDD_HHMM_<design-topic>[_<implementation-topic>].md
 designs/<slug>.md
 ```
 

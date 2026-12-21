@@ -88,7 +88,7 @@ user turn）。
 
 该 rail 用 **harness back-ref**（公共只读属性 `harness.active_round`）定位活跃 round —— inner loop 跑在
 TaskScheduler 的 exec task 里，ContextVar 读不到。详见 [`S_18`](../../../.agents/agent-docs/specs/agent_teams/S_18_harness-interaction-contract.md)
-与 [`F_60`](../../../.agents/agent-docs/features/agent_teams/F_60_native-harness-pause-abort-resume.md)。
+与 [`F_60`](../../../.agents/agent-docs/feature-impl/F_20260709_native-harness-pause-abort-resume.md)。
 
 ## 轨迹 turn（`turn.py`）
 
@@ -112,7 +112,7 @@ v2 event 再从 span 父链继承。外部 CLI 成员（`external/member_runtime
 ## 异步工具框架（`async_tools.py`）
 
 照搬 Claude Code 两段式范式的通用异步后台工具框架，**限定在 NativeHarness 范围、零
-TeamAgent 依赖**。详见 `.agents/agent-docs/features/agent_teams/F_35`（起步版）、`F_41`（统一 ID + 管控工具 + 磁盘溢写）
+TeamAgent 依赖**。详见 `.agents/agent-docs/feature-impl/F_20260626_native-harness-async-tool-framework.md`（起步版）、`F_41`（统一 ID + 管控工具 + 磁盘溢写）
 与 `.agents/agent-docs/specs/agent_teams/S_20`。
 
 **两段式（强约束下的唯一可行解）**：openjiuwen 工具循环与 Anthropic API 一样强配对——
@@ -185,7 +185,7 @@ pause/resume。`checkpoint.py` 使用 JSON 信封和现有 VCS context codec 保
 恢复后 start 保持 IDLE、resume 延续原 Turn 和 queued receipt；不序列化活跃后台执行。
 统一工厂 `provider="native_v2"` 惰性加载本目录的 `NativeV2HarnessProvider`，复用同一 manifest
 装配逻辑，card/checkpoint provider 均为 native_v2。`provider="native"` 仍对应 DeepAgent。
-见 [F_97](../../../.agents/agent-docs/features/agent_teams/F_97_native-harness-protocol-adapter.md)。
+见 [F_97](../../../.agents/agent-docs/feature-impl/F_20260910_native-harness-protocol-adapter.md)。
 
 ## 成员工具环境
 

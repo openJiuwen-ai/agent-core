@@ -74,8 +74,8 @@ CLI 依据 `JIUWEN_MEMORY_ENABLED` 显式真值构造依赖包 provider 与 `Jiu
 
 ## 11. 参考与交接
 
-- 实施记录 [DeepAgent 装配体系归一到纯声明式 manifest](../../../features/agent_teams/F_32_declarative-harness-assembly.md)。
-- 实施记录 [F_22 AgentTemplate 卡片与异步加载器](../../../features/harness/F_22_agent-template-card-and-async-loader.md#决策)。
-- 实施记录 [F_22 CLI 挂载 JiuwenMemoryRail 与启用开关](../../../features/harness/F_22_cli-jiuwen-memory-rail-mount-and-switch.md)。
+- 实施记录 [DeepAgent 装配体系归一到纯声明式 manifest](../../../feature-impl/F_20260604_declarative-harness-assembly.md)。
+- 实施记录 [F_22 AgentTemplate 卡片与异步加载器](../../../feature-impl/F_20261020_agent-template-card-and-async-loader.md#决策)。
+- 实施记录 [F_22 CLI 挂载 JiuwenMemoryRail 与启用开关](../../../feature-impl/F_20261015_cli-jiuwen-memory-rail-mount-and-switch.md)。
 - 关联设计 [NativeHarness 执行与恢复](../D_20261109_1431_native-harness-runtime/design.md)。
 - 关联设计 [Harness 协议与 Provider 扩展](../D_20261109_1431_harness-protocol-and-providers/design.md)。

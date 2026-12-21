@@ -8,7 +8,7 @@
 | 编号 / slug | `S_02 / registry-and-bus` |
 | 关联模块 | `openjiuwen/core/extension/`；九类事件登记模块在 `openjiuwen/core/events/builtins/` |
 | 最近一次修订日期 | 2026-12-16 |
-| 关联 feature | [F_03](../features/F_03_registry.md)、[F_04](../features/F_04_bus-wiring.md)、[F_06](../features/F_06_package-enable.md) |
+| 关联 feature | [F_03](../../../../../.agents/agent-docs/feature-impl/F_20261021_extension_registry.md)、[F_04](../../../../../.agents/agent-docs/feature-impl/F_20261021_extension_bus-wiring.md)、[F_06](../../../../../.agents/agent-docs/feature-impl/F_20261108_extension_package-enable.md) |
 | 设计依据 | [开发计划](../designs/extension-development-plan.md)、[架构](../designs/extension-architecture.md) |
 
 本规约维护 Registry 入口、candidate 发布到 EventBus、以及九类包管理事件的输入输出与完成依据。控制面不变量仍以 [S_01](S_01_package-loading.md) 为准。
@@ -90,7 +90,7 @@ async def close(self) -> None: ...
 默认沿用原来的依赖等待策略。设置 `conflict_detection=True` 后，只有进入启动计划的操作才会轮询等待依赖。比如 Gateway 已启动，AgentServer 的依赖包在共享计划中但尚未开始加载，Gateway 默认每 0.5 秒查询一次，最多等待 300 秒。依赖不在计划中且未生效、已明确失败或版本不符时，直接返回失败。运行中的安装、重新开启和重载只检查当前状态，依赖仍在等待或加载时立即返回未满足。关闭和卸载仍检查其他包对目标的依赖。启用条件与组合包注册规则见 [S_01](S_01_package-loading.md)。
 `domain=None` 保留全量加载；不能和按域实例混用同一报告。每个执行范围只允许一个存活执行者。
 宿主停机先 begin_shutdown 拒绝新操作并结束在途管理任务，撤销本地 Handler 和资源后 close 释放运行锁。
-报告读写、依赖占用及重启规则见 [F_05](../features/F_05_domain-install-report.md)。
+报告读写、依赖占用及重启规则见 [F_05](../../../../../.agents/agent-docs/feature-impl/F_extension_domain-install-report.md)。
 
 `open_install_dir` 不触发 `ops.build`。`init` 在宿主回调返回后触发一次。调用方不再单独触发。
 
@@ -155,7 +155,7 @@ MCP 清理失败保留声明和 store，不继续执行宿主回调或数据删�
 重载不调用 uninstall，不删除 store。宿主可在旧代调用结束后，调用相同清理接口并传
 `reason="reload"`，停机传 `reason="shutdown"`；Core store 对这两种原因保留文件。
 WebUI 仍由宿主清理回调负责；Registry.begin_shutdown/close 负责管理任务和报告运行锁，不代替宿主撤销资源。
-store 细节及本次验证见 [Events F_14](../../../events/docs/features/F_14_ops-store.md)。
+store 细节及本次验证见 [Events F_14](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ops-store.md)。
 
 ## 5. 验证索引
 

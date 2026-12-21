@@ -25,7 +25,7 @@
 - **不交付：** Plan、代码加载、Registry、Bus 发布。
 - **开工硬前置：** 无。
 - **验收标准：** EX-01-V-01～05。
-- **特性文档：** [F_01](../features/F_01_package-source.md)
+- **特性文档：** [F_01](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_package-source.md)
 
 ### EX-02 单包 Plan、candidate 与生效记录
 
@@ -34,7 +34,7 @@
 - **不交付：** 写入 EventBus；Registry。
 - **开工硬前置：** EX-01。
 - **验收标准：** EX-02-V-01～04。
-- **特性文档：** [F_02](../features/F_02_plan-runtime.md)
+- **特性文档：** [F_02](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_plan-runtime.md)
 
 ### EX-03 Registry 管理入口
 
@@ -46,7 +46,7 @@
 - **不交付：** Bus 注册表实现；宿主配置解析。
 - **开工硬前置：** EX-01、EX-02；Events EventBus 可 `trigger`（含 `ops.build` 门禁）。
 - **验收标准：** EX-03-V-01～03。
-- **特性文档：** [F_03](../features/F_03_registry.md)
+- **特性文档：** [F_03](../../../../../.agents/agent-docs/feature-impl/F_20261021_extension_registry.md)
 
 ### EX-04 candidate 发布与 Runtime–Bus 接线
 
@@ -55,7 +55,7 @@
 - **不交付：** 通用匹配与执行引擎。
 - **开工硬前置：** EX-02；Events 登记接口含 `package_metadata`。
 - **验收标准：** EX-04-V-01～04。
-- **特性文档：** [F_04](../features/F_04_bus-wiring.md)
+- **特性文档：** [F_04](../../../../../.agents/agent-docs/feature-impl/F_20261021_extension_bus-wiring.md)
 
 ## 3. 依赖关系与开发顺序
 
@@ -74,10 +74,10 @@ EX-01～EX-04 均已完成。安装从 `Registry.init` 开始，随后由调用�
 
 | ID / 名称 | 状态 | 负责人 | 硬前置 | 验收状态 | 进展说明 |
 | --- | --- | --- | --- | --- | --- |
-| EX-01 包声明、安装目录与依赖定序 | 完成 | 李志远 | 无 | EX-01-V-01～05 通过 | [F_01](../features/F_01_package-source.md)；`test_package_source.py` |
-| EX-02 Plan、candidate 与生效记录 | 完成 | 李志远 | EX-01 | EX-02-V-01～04 通过 | [F_02](../features/F_02_plan-runtime.md)；`test_plan_runtime.py` |
-| EX-03 Registry 管理入口 | 完成 | 李志远 | EX-01、EX-02；EventBus | EX-03-V-01～03 通过 | [F_03](../features/F_03_registry.md)；`test_registry.py`、`test_package_events.py` |
-| EX-04 candidate 发布与 Bus 接线 | 完成 | 李志远 | EX-02；登记接口 | EX-04-V-01～04 通过 | [F_04](../features/F_04_bus-wiring.md)；`test_bus_wiring.py` |
+| EX-01 包声明、安装目录与依赖定序 | 完成 | 李志远 | 无 | EX-01-V-01～05 通过 | [F_01](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_package-source.md)；`test_package_source.py` |
+| EX-02 Plan、candidate 与生效记录 | 完成 | 李志远 | EX-01 | EX-02-V-01～04 通过 | [F_02](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_plan-runtime.md)；`test_plan_runtime.py` |
+| EX-03 Registry 管理入口 | 完成 | 李志远 | EX-01、EX-02；EventBus | EX-03-V-01～03 通过 | [F_03](../../../../../.agents/agent-docs/feature-impl/F_20261021_extension_registry.md)；`test_registry.py`、`test_package_events.py` |
+| EX-04 candidate 发布与 Bus 接线 | 完成 | 李志远 | EX-02；登记接口 | EX-04-V-01～04 通过 | [F_04](../../../../../.agents/agent-docs/feature-impl/F_20261021_extension_bus-wiring.md)；`test_bus_wiring.py` |
 
 ## 附录 A. 验证命令基线
 
@@ -99,10 +99,10 @@ git diff --check
 
 负责人：李志远。状态：完成（Core 模块范围）。最近更新：2026-11-05。
 
-范围与验收：[F_05](../features/F_05_domain-install-report.md)。包含根目录启动、通用域、YAML、并发保护与真实子进程验证。2026-11-05 扩展与事件回归 458 passed、2 skipped，扩展覆盖率 85%，报告模块 84%；命令及场景见 F_05；Gateway 产品接线不在本仓验收范围。
+范围与验收：[F_05](../../../../../.agents/agent-docs/feature-impl/F_extension_domain-install-report.md)。包含根目录启动、通用域、YAML、并发保护与真实子进程验证。2026-11-05 扩展与事件回归 458 passed、2 skipped，扩展覆盖率 85%，报告模块 84%；命令及场景见 F_05；Gateway 产品接线不在本仓验收范围。
 
 ## EX-06 扩展包启用状态
 
 负责人：李志远。状态：完成。最近更新：2026-11-08。
 
-范围与验收：[F_06](../features/F_06_package-enable.md)。包含可选 `enable` 字段、旧受管安装副本默认值补写、启用/禁用编排和单元测试。已执行包加载与包事件测试 60 通过、1 跳过，以及变更文件的 Ruff。产品交互、恢复历史和跨进程恢复入口由宿主仓维护。
+范围与验收：[F_06](../../../../../.agents/agent-docs/feature-impl/F_20261108_extension_package-enable.md)。包含可选 `enable` 字段、旧受管安装副本默认值补写、启用/禁用编排和单元测试。已执行包加载与包事件测试 60 通过、1 跳过，以及变更文件的 Ruff。产品交互、恢复历史和跨进程恢复入口由宿主仓维护。

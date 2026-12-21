@@ -19,7 +19,7 @@
 
 **Core Handler** 指 Events 中 CORE 层级的默认处理器，每个事件有且只有一个。Extension 模块为这些处理器提供包管理、计划和运行时能力，一个处理器可以使用多个模块。下文将 **Extension Orchestrator** 和 **Extension Runtime** 简称为 Orchestrator 和 Runtime。
 
-第 1 节介绍目标与范围，第 2 节解释核心对象和职责，第 3 节说明工作流程及完成条件，第 4 节说明状态、资源和安全约束，第 5 节介绍现状与后续实现条件。具体机制见详细架构。工作项与进度见 [开发计划](extension-development-plan.md)。已实现能力见 [S_01](../specs/S_01_package-loading.md)、[S_02](../specs/S_02_registry-and-bus.md)、[F_01](../features/F_01_package-source.md)～[F_04](../features/F_04_bus-wiring.md)。
+第 1 节介绍目标与范围，第 2 节解释核心对象和职责，第 3 节说明工作流程及完成条件，第 4 节说明状态、资源和安全约束，第 5 节介绍现状与后续实现条件。具体机制见详细架构。工作项与进度见 [开发计划](extension-development-plan.md)。已实现能力见 [S_01](../specs/S_01_package-loading.md)、[S_02](../specs/S_02_registry-and-bus.md)、[F_01](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_package-source.md)～[F_04](../../../../../.agents/agent-docs/feature-impl/F_20261021_extension_bus-wiring.md)。
 
 ## 1. 目标与范围
 
@@ -239,7 +239,7 @@ Core 已有[工具抽象](../../../foundation/tool/base.py)，可作为工具事
 
 store 数据的宿主注入、在途计数及卸载失败重试已纳入 Core 管理链；契约见
 [Registry S_02](../specs/S_02_registry-and-bus.md#41-store-卸载清理)，设计与验证见
-[Events F_14](../../../events/docs/features/F_14_ops-store.md)。保存目录由宿主提供，重载和停机保留数据。
+[Events F_14](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ops-store.md)。保存目录由宿主提供，重载和停机保留数据。
 
 ### 5.2 能力开放条件
 
@@ -262,8 +262,8 @@ store 数据的宿主注入、在途计数及卸载失败重试已纳入 Core �
 | [Events 详细架构](../../../events/docs/designs/events-architecture.md) | 公共事件模型、执行控制、Ops 构建、注册快照和调用退出规则 |
 | [Core 公共规范](../../../AGENTS.md) | 模块依赖、文档分工，以及后续规约和验证要求 |
 
-包加载控制面的契约与方案见 [S_01](../specs/S_01_package-loading.md)、[F_01](../features/F_01_package-source.md)、[F_02](../features/F_02_plan-runtime.md)。9 类管理事件的登记与 Core Handler 在 Events 目录开发；Registry 与 Bus 发布见 [开发计划](extension-development-plan.md) EX-03、EX-04。概览保留整体设计说明。
+包加载控制面的契约与方案见 [S_01](../specs/S_01_package-loading.md)、[F_01](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_package-source.md)、[F_02](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_plan-runtime.md)。9 类管理事件的登记与 Core Handler 在 Events 目录开发；Registry 与 Bus 发布见 [开发计划](extension-development-plan.md) EX-03、EX-04。概览保留整体设计说明。
 
 ## 按域启动与共享报告
 
-[按域加载与共享安装报告](../features/F_05_domain-install-report.md)实现与验证见开发计划 EX-05。宿主传根目录与必传报告路径，Core 完整排序后筛域。
+[按域加载与共享安装报告](../../../../../.agents/agent-docs/feature-impl/F_extension_domain-install-report.md)实现与验证见开发计划 EX-05。宿主传根目录与必传报告路径，Core 完整排序后筛域。

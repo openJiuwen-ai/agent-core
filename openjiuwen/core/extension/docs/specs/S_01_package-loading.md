@@ -8,7 +8,7 @@
 | 编号 / slug | `S_01 / package-loading` |
 | 关联模块 | `openjiuwen/core/extension/`；消费方包括管理事件 Core Handler 与宿主启动逻辑 |
 | 最近一次修订日期 | 2026-12-16 |
-| 关联 feature | [F_01](../features/F_01_package-source.md)、[F_02](../features/F_02_plan-runtime.md)、[F_06](../features/F_06_package-enable.md) |
+| 关联 feature | [F_01](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_package-source.md)、[F_02](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_plan-runtime.md)、[F_06](../../../../../.agents/agent-docs/feature-impl/F_20261108_extension_package-enable.md) |
 | 设计依据 | [设计概览](../designs/extension-overview.md)、[详细架构](../designs/extension-architecture.md)、[开发计划](../designs/extension-development-plan.md) |
 
 本规约是扩展包**加载控制面**的唯一契约维护位置：声明与安装目录、依赖与排序、Plan 与 candidate、生效记录与卸载判断、错误码。对应 EX-01、EX-02。Registry、九类管理事件与 Bus 发布见 [S_02](S_02_registry-and-bus.md)。
@@ -267,7 +267,7 @@ generation：进程内首次成功从 `1` 起；之后每次成功替换加 `1`�
 
 - 每个 Registry 只把自己的包发布到自己的 Bus。共享报告用于同主机、同一安装空间的依赖和管理保护。
 - 共享文件系统必须支持进程锁和原子替换；不提供远程拉包、同一 ID 多版本同时生效或前端 Runtime。
-- 报告格式、运行锁和重启判断见 [F_05](../features/F_05_domain-install-report.md)。
+- 报告格式、运行锁和重启判断见 [F_05](../../../../../.agents/agent-docs/feature-impl/F_extension_domain-install-report.md)。
 - 受管版本按目录独立校验；合法的其它域版本可参与全局判断，无法验证身份的旧目录只跳过。损坏目录只有在报告或 Runtime 已知其版本时才允许进入清理流程。
 - 公共名称、错误码或不变量变更时，必须同步本规约与 `tests/unit_tests/core/extension/`。
 - 本次 bundle/managed root 变更为新增能力：不注册 managed root、不声明 `is_bundle` 的旧宿主和旧包保持原行为；bundle 能力要求宿主注册根并在加载前完成配置。`is_bundle` 为保留字段，普通包不得使用。

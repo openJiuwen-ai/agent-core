@@ -117,20 +117,20 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 
 直接实施记录和历史验证证据
 
-- [F_49 公开描述与私有提示词](../../../features/agent_teams/F_49_member-desc-prompt-split-and-spec-unification.md)
-- [F_68 成员身份移出共享前缀](../../../features/agent_teams/F_68_member-identity-out-of-prompt-prefix.md)
-- [F_70 团队上下文与会话基线](../../../features/agent_teams/F_70_team-context-into-history.md)
+- [F_49 公开描述与私有提示词](../../../feature-impl/F_20260703_member-desc-prompt-split-and-spec-unification.md)
+- [F_68 成员身份移出共享前缀](../../../feature-impl/F_20260728_member-identity-out-of-prompt-prefix.md)
+- [F_70 团队上下文与会话基线](../../../feature-impl/F_20260729_team-context-into-history.md)
 
 章节背景
 
-- F_46 拆分：机制 A 动态上下文附件（原入口待配套交付） 说明早期多个动态 section 分别挂附件的沿革。
-- [F_52「D1」](../../../features/agent_teams/F_52_unify-member-roster-and-static-sections.md#d1统一名册--human-标记删-team_hitt_roster)说明统一名册的来源。人类角色边界见 HITT D。
+- [F_46 机制 A 动态上下文附件](../../../feature-impl/F_20260625_info-layering-attachment-and-inbound-xml.md#机制-a动态-3-section--attachment) 说明早期多个动态 section 分别挂附件的沿革。
+- [F_52「D1」](../../../feature-impl/F_20260706_unify-member-roster-and-static-sections.md#d1统一名册--human-标记删-team_hitt_roster)说明统一名册的来源。人类角色边界见 HITT D。
 
 后续调整字段、投递或基线时，按第 6 节的责任与第 8 节的通过条件验证，实际实施和验证记录归关联 F。
 
 ### 实施归属补充
 
-- Team 动态上下文附件（原入口待配套交付）。实现源自 F_46 机制 A。现行 `TeamPolicyRail` 投递 `team.context`。
+- [Team 动态上下文附件](../../../feature-impl/F_20260625_info-layering-attachment-and-inbound-xml.md#机制-a动态-3-section--attachment)。实现源自 F_46 机制 A。现行 `TeamPolicyRail` 投递 `team.context`。
 
 当前实现入口 [team_policy_rail.py](../../../../../openjiuwen/agent_teams/rails/team_policy_rail.py) · [team_context.py](../../../../../openjiuwen/agent_teams/team_context.py)。
 
@@ -139,5 +139,5 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 
 下列原入口涉及后续类型或配套专题，当前保留原定位及边界，交付后补可用链接。
 
-- `../../../implementation-records/F_20260625_member-context_context-attachment.md#机制-a动态-3-section--attachment`
-- `../../../implementation-records/F_20260625_member-context_context-attachment.md`
+- `../../../feature-impl/F_20260625_member-context_context-attachment.md#机制-a动态-3-section--attachment`
+- `../../../feature-impl/F_20260625_member-context_context-attachment.md`

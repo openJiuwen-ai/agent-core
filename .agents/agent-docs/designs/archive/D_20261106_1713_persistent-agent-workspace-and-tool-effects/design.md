@@ -63,9 +63,9 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 实施单元 | 当前代码输入 | 适用边界 |
 | --- | --- | --- |
-| [F_14](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md) | 读取工具通过 WorkspaceReadScope 和 resolve_read_path 校验授权根、路径及 Session 私有边界。 | host_wide 为可信宿主提供的独立分支；不能把应用提示词或路径校验描述成 OS 沙箱。 |
-| [F_15](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md) | PersistentToolIntentRail 在派发有副作用的工具前等待 TOOL_INTENT 记账；只读分类统一调用 is_read_only_tool_name。 | 稳定 operation_id 和回调内重试状态不等于外部副作用具备跨进程持久去重。 |
-| [F_16](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md) | WorkspaceWriteScope、resolve_write_path 和 PersistentWorkspaceWriteRail 已存在，Spec 的 workspace_write 分支负责装配。 | 读写能力开关、宿主授权与写前意图仍分别生效；存在写工具不表示任意 Bash 命令受到系统级隔离。 |
+| [F_14](../../../feature-impl/F_20261009_persistent-agent-workspace-and-tool-effects_workspace-file-read.md) | 读取工具通过 WorkspaceReadScope 和 resolve_read_path 校验授权根、路径及 Session 私有边界。 | host_wide 为可信宿主提供的独立分支；不能把应用提示词或路径校验描述成 OS 沙箱。 |
+| [F_15](../../../feature-impl/F_20261010_persistent-agent-workspace-and-tool-effects_tool-intent-before-side-effect.md) | PersistentToolIntentRail 在派发有副作用的工具前等待 TOOL_INTENT 记账；只读分类统一调用 is_read_only_tool_name。 | 稳定 operation_id 和回调内重试状态不等于外部副作用具备跨进程持久去重。 |
+| [F_16](../../../feature-impl/F_20261012_persistent-agent-workspace-and-tool-effects_workspace-file-write.md) | WorkspaceWriteScope、resolve_write_path 和 PersistentWorkspaceWriteRail 已存在，Spec 的 workspace_write 分支负责装配。 | 读写能力开关、宿主授权与写前意图仍分别生效；存在写工具不表示任意 Bash 命令受到系统级隔离。 |
 
 ## 4. 总体方案与设计取舍
 
@@ -129,9 +129,9 @@ WorkspaceReadScope/WorkspaceWriteScope 由宿主按 Execution 提供。路径策
 
 | 实施单元 | 实施记录与独立边界 | 现有回归入口 |
 | --- | --- | --- |
-| F_14 | [F_14 Persistent Agent 按调用授权读取办公空间文件：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md) | [test_workspace_access.py](../../../../../tests/unit_tests/harness/persistent_agent/test_workspace_access.py)、[test_workspace_path_policy.py](../../../../../tests/unit_tests/harness/persistent_agent/test_workspace_path_policy.py) |
-| F_15 | [F_15 Persistent Agent 写操作执行前同步记账意图：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md) | [test_tool_intent_rail.py](../../../../../tests/unit_tests/harness/persistent_agent/test_tool_intent_rail.py)、[test_effect_policy.py](../../../../../tests/unit_tests/harness/persistent_agent/test_effect_policy.py) |
-| F_16 | [F_16 Persistent Agent 按调用授权修改办公空间文件：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md) | [test_workspace_write_integration.py](../../../../../tests/unit_tests/harness/persistent_agent/test_workspace_write_integration.py)、[test_workspace_write_path_policy.py](../../../../../tests/unit_tests/harness/persistent_agent/test_workspace_write_path_policy.py) |
+| F_14 | [F_14 Persistent Agent 按调用授权读取办公空间文件：实施与决策记录](../../../feature-impl/F_20261009_persistent-agent-workspace-and-tool-effects_workspace-file-read.md) | [test_workspace_access.py](../../../../../tests/unit_tests/harness/persistent_agent/test_workspace_access.py)、[test_workspace_path_policy.py](../../../../../tests/unit_tests/harness/persistent_agent/test_workspace_path_policy.py) |
+| F_15 | [F_15 Persistent Agent 写操作执行前同步记账意图：实施与决策记录](../../../feature-impl/F_20261010_persistent-agent-workspace-and-tool-effects_tool-intent-before-side-effect.md) | [test_tool_intent_rail.py](../../../../../tests/unit_tests/harness/persistent_agent/test_tool_intent_rail.py)、[test_effect_policy.py](../../../../../tests/unit_tests/harness/persistent_agent/test_effect_policy.py) |
+| F_16 | [F_16 Persistent Agent 按调用授权修改办公空间文件：实施与决策记录](../../../feature-impl/F_20261012_persistent-agent-workspace-and-tool-effects_workspace-file-write.md) | [test_workspace_write_integration.py](../../../../../tests/unit_tests/harness/persistent_agent/test_workspace_write_integration.py)、[test_workspace_write_path_policy.py](../../../../../tests/unit_tests/harness/persistent_agent/test_workspace_write_path_policy.py) |
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
@@ -173,7 +173,7 @@ WorkspaceReadScope/WorkspaceWriteScope 由宿主按 Execution 提供。路径策
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-14～PA-16 及 [F_14_workspace-file-read](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md)、[F_15_tool-intent-before-side-effect](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md)、[F_16_workspace-file-write](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md)，仅校准已有专题的管理阶段。读写 Scope、路径策略和写前意图已有实现与组件证据；原 F 仍保留真实写工具的意图屏障、重启后读回及宿主联合验收缺口，未找到本专题整体交付确认。OS 沙箱和独立来源失效扩展不作为本专题必须补齐的范围。
+依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-14～PA-16 及 [F_14_workspace-file-read](../../../feature-impl/F_20261009_persistent-agent-workspace-and-tool-effects_workspace-file-read.md)、[F_15_tool-intent-before-side-effect](../../../feature-impl/F_20261010_persistent-agent-workspace-and-tool-effects_tool-intent-before-side-effect.md)、[F_16_workspace-file-write](../../../feature-impl/F_20261012_persistent-agent-workspace-and-tool-effects_workspace-file-write.md)，仅校准已有专题的管理阶段。读写 Scope、路径策略和写前意图已有实现与组件证据；原 F 仍保留真实写工具的意图屏障、重启后读回及宿主联合验收缺口，未找到本专题整体交付确认。OS 沙箱和独立来源失效扩展不作为本专题必须补齐的范围。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 
@@ -187,9 +187,9 @@ WorkspaceReadScope/WorkspaceWriteScope 由宿主按 Execution 提供。路径策
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_14_workspace-file-read | [F_14_workspace-file-read.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_14 Persistent Agent 按调用授权读取办公空间文件：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md) |
-| F_15_tool-intent-before-side-effect | [F_15_tool-intent-before-side-effect.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md#2-%E7%89%B9%E6%80%A7%E6%96%B9%E6%A1%88%E4%B8%8E%E9%AA%8C%E6%94%B6%E8%A6%81%E6%B1%82) | [F_15 Persistent Agent 写操作执行前同步记账意图：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md) |
-| F_16_workspace-file-write | [F_16_workspace-file-write.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md#%E8%83%8C%E6%99%AF%E4%B8%8E%E7%9B%AE%E6%A0%87) | [F_16 Persistent Agent 按调用授权修改办公空间文件：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md) |
+| F_14_workspace-file-read | [F_14_workspace-file-read.md](../../../feature-impl/F_20261009_persistent-agent-workspace-and-tool-effects_workspace-file-read.md#2-%E8%83%8C%E6%99%AF%E7%9B%AE%E6%A0%87%E4%B8%8E%E8%8C%83%E5%9B%B4) | [F_14 Persistent Agent 按调用授权读取办公空间文件：实施与决策记录](../../../feature-impl/F_20261009_persistent-agent-workspace-and-tool-effects_workspace-file-read.md) |
+| F_15_tool-intent-before-side-effect | [F_15_tool-intent-before-side-effect.md](../../../feature-impl/F_20261010_persistent-agent-workspace-and-tool-effects_tool-intent-before-side-effect.md#2-%E7%89%B9%E6%80%A7%E6%96%B9%E6%A1%88%E4%B8%8E%E9%AA%8C%E6%94%B6%E8%A6%81%E6%B1%82) | [F_15 Persistent Agent 写操作执行前同步记账意图：实施与决策记录](../../../feature-impl/F_20261010_persistent-agent-workspace-and-tool-effects_tool-intent-before-side-effect.md) |
+| F_16_workspace-file-write | [F_16_workspace-file-write.md](../../../feature-impl/F_20261012_persistent-agent-workspace-and-tool-effects_workspace-file-write.md#%E8%83%8C%E6%99%AF%E4%B8%8E%E7%9B%AE%E6%A0%87) | [F_16 Persistent Agent 按调用授权修改办公空间文件：实施与决策记录](../../../feature-impl/F_20261012_persistent-agent-workspace-and-tool-effects_workspace-file-write.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 

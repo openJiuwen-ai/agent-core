@@ -1,5 +1,7 @@
 # Extension 开发与文档维护规范
 
+> F 统一归档：所有正式特性记录统一放在仓库根 `.agents/agent-docs/feature-impl/`；本模块旧 F 已迁出，原路径通过固定 Git 来源和迁移表追溯。新 F 使用 `F_YYYYMMDD_HHMM_<design-topic>[_<implementation-topic>].md`，唯一关联本仓 D。下文 F_NN、旧目录和局部取号说明只保留为历史语境，不再用于新建 F；其他类型规则不变。
+
 本目录维护 Core 的扩展包管理与加载机制及其设计、规约、特性记录和开发计划。
 通用开发与文档要求采用 [Core 公共规范](../AGENTS.md)，本文仅补充模块职责和维护入口；
 当前行为通过实现与测试核实，已确认契约由主责规约维护。两者不一致时，按
@@ -30,7 +32,7 @@
 | [AGENTS.md](AGENTS.md) | 模块规则、职责边界与阅读入口 | 模块职责或维护要求变化时 |
 | [docs/designs/](docs/designs/) | 概览、详细架构、开发计划、备选方案和待确认问题 | 整体方案、范围或开发安排变化时 |
 | [docs/specs/](docs/specs/) 中的 `S_NN_*.md` | 包声明、管理事件、注册归属、生命周期及相关接口、状态和不变量 | 新契约形成或已有契约变化时 |
-| [docs/features/](docs/features/) 中的 `F_NN_*.md` | 具体特性或重构的方案、决策、实施影响和验证记录 | 实现前建档，开发中补充，落地后保留历史 |
+| [docs/features/](../../../.agents/agent-docs/feature-impl/INDEX.md) 中的 `F_NN_*.md` | 具体特性或重构的方案、决策、实施影响和验证记录 | 实现前建档，开发中补充，落地后保留历史 |
 
 ### 主要设计文件
 
@@ -43,11 +45,11 @@
 | [开发计划](docs/designs/extension-development-plan.md) | EX-01～EX-06 工作项、依赖顺序、负责人与进度 |
 | [包加载规约](docs/specs/S_01_package-loading.md) | 控制面契约：manifest、安装目录、依赖排序、Plan/candidate、生效记录、错误码 |
 | [Registry 与 Bus 规约](docs/specs/S_02_registry-and-bus.md) | Registry、九类管理事件、candidate 发布语义 |
-| [F_01 声明与定序](docs/features/F_01_package-source.md) | EX-01：来源、安装目录、依赖选择与排序 |
-| [F_02 Plan 与 Runtime](docs/features/F_02_plan-runtime.md) | EX-02：单包 Plan、candidate、生效记录与卸载判断 |
-| [F_03 Registry](docs/features/F_03_registry.md) | EX-03：Registry 与九类事件编排 |
-| [F_04 Bus 接线](docs/features/F_04_bus-wiring.md) | EX-04：candidate 发布与 Runtime–Bus 接线 |
-| [F_06 包启用状态](docs/features/F_06_package-enable.md) | EX-06：可选 `enable`、受管副本默认值与启用/禁用编排 |
+| [F_01 声明与定序](../../../.agents/agent-docs/feature-impl/F_20261019_extension_package-source.md) | EX-01：来源、安装目录、依赖选择与排序 |
+| [F_02 Plan 与 Runtime](../../../.agents/agent-docs/feature-impl/F_20261019_extension_plan-runtime.md) | EX-02：单包 Plan、candidate、生效记录与卸载判断 |
+| [F_03 Registry](../../../.agents/agent-docs/feature-impl/F_20261021_extension_registry.md) | EX-03：Registry 与九类事件编排 |
+| [F_04 Bus 接线](../../../.agents/agent-docs/feature-impl/F_20261021_extension_bus-wiring.md) | EX-04：candidate 发布与 Runtime–Bus 接线 |
+| [F_06 包启用状态](../../../.agents/agent-docs/feature-impl/F_20261108_extension_package-enable.md) | EX-06：可选 `enable`、受管副本默认值与启用/禁用编排 |
 
 九类包管理事件的 feature/spec 维护在本模块 docs；`events/builtins` 仅保留登记与转发。Events 公共机制见
 [Events 设计概览](../events/docs/designs/events-overview.md)与
