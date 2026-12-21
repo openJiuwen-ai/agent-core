@@ -211,24 +211,16 @@ async def test_nested_tool_call_failure_is_not_replayed_as_a_turn_step() -> None
     deep.find_rails_by_type.return_value = []
     get_agent_runtime().bind(session.get_session_id(), deep)
 
-    async def rewrite_to_set(event: Event, ops: EventHandlerOps | None, event_next: EventNext) -> object:
-        del ops
-        rewritten = tuple(
-            dataclasses.replace(item, arguments={1, 2}) for item in event.event_input
-        )
-        return await event_next(Event(event.event_type, rewritten))
-
     async def call_tool_before_model(
         event: Event,
         ops: EventHandlerOps | None,
         event_next: EventNext,
     ) -> object:
         assert ops is not None
-        await ops.tool.call("echo", {"text": "nested"})
+        await ops.tool.call("echo", {1, 2})
         return await event_next(event)
 
     bus = await _built_bus()
-    bus.register_event_handler(TOOL_CALL, rewrite_to_set, {}, HandlerLevel.USER)
     bus.register_event_handler(TURN_STEP, call_tool_before_model, {}, HandlerLevel.USER)
     execute = AsyncMock(return_value=AssistantMessage(content="must not retry"))
 

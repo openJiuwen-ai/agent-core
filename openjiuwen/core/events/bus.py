@@ -60,6 +60,18 @@ _ACTIVE_HANDLER_IDS: ContextVar[frozenset[HandlerId]] = ContextVar(
 _NESTED_TRIGGER_FAILURE = "_openjiuwen_nested_trigger_failure"
 
 
+def _mark_nested_trigger_failure(failure: BaseException) -> None:
+    """Mark a failure raised while an outer event handler is active."""
+    if not _ACTIVE_HANDLER_IDS.get():
+        return
+    try:
+        setattr(failure, _NESTED_TRIGGER_FAILURE, True)
+    except (AttributeError, TypeError):
+        # Built-in exceptions normally expose an instance dict, but propagation
+        # must remain correct for exceptions that do not.
+        pass
+
+
 EventDispatcher: TypeAlias = Callable[..., Awaitable[EventOutput | None]]
 
 
@@ -539,6 +551,20 @@ class ExtensionEventBus:
         Returns:
             The event-chain result.
         """
+        try:
+            return await self._trigger(event, session, trigger_context=trigger_context)
+        except BaseException as failure:
+            _mark_nested_trigger_failure(failure)
+            raise
+
+    async def _trigger(
+        self,
+        event: Event,
+        session: Session | SessionContext | None = None,
+        *,
+        trigger_context: object | None = None,
+    ) -> EventOutput | None:
+        """Execute a validated event chain; ``trigger`` owns failure marking."""
         if (
             not isinstance(event, Event)
             or not isinstance(event.event_type, str)
@@ -561,23 +587,13 @@ class ExtensionEventBus:
         # trigger cannot re-enter them; the rest of the chain and CORE still run.
         session_context = _normalize_session(session)
         matched_handler_ids = self._match_handlers(event, registration) - _ACTIVE_HANDLER_IDS.get()
-        try:
-            return await registration.dispatch(
-                event,
-                matched_handler_ids=matched_handler_ids,
-                target_level=None,
-                session_context=session_context,
-                trigger_context=trigger_context,
-            )
-        except BaseException as failure:
-            if _ACTIVE_HANDLER_IDS.get():
-                try:
-                    setattr(failure, _NESTED_TRIGGER_FAILURE, True)
-                except (AttributeError, TypeError):
-                    # Built-in exceptions normally expose an instance dict, but
-                    # propagation must remain correct for exceptions that do not.
-                    pass
-            raise
+        return await registration.dispatch(
+            event,
+            matched_handler_ids=matched_handler_ids,
+            target_level=None,
+            session_context=session_context,
+            trigger_context=trigger_context,
+        )
 
     async def _build(self, event: Event, registration: _EventRegistration) -> EventHandlerOpsBuilder:
         if self._builder is not None:
