@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/rails/` |
-| 最近一次修订日期 | 2026-12-04 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md`、`F_20261124_1707_checkpoint-step-resume-develop.md` |
 
 ## 范围 / 边界
@@ -200,6 +200,27 @@ author_email: yangzequ1@huawei.com
     `TeamMemberSkillEvolutionRail` 按 trace ID 和成员名订阅，同一匹配条件限制 span 和转换错误。
     处理器优先读取 `agentteam.member.name`，缺失时读取 `gen_ai.agent.name`。
     独立 Agent 订阅和 Team 全轨迹订阅仍按各自的原有路由工作。
+20. **rail 可中途停止流式回答；回答重新开始前，调用方先收到通知**（`ReActAgent` 流式路径；
+    用户文档见“构建 ReActAgent”）：
+    - rail 在模型调用的回调上下文上调用 `ctx.request_model_stream_stop(reason)`，流在下一个块处关闭
+      （只带流式更新的块也算）。已输出的文本不带工具调用写入对话，空白文本不写入；该回答的工具调用
+      全部丢弃、不执行，参数仍在写入的调用也一样。随后本轮接收等待中的引导指令，或执行 rail 的
+      强制结束，否则以 `AgentTerminationReason.STREAM_STOPPED`（`"stream_stopped"`）结束，`output`
+      为已输出的文本。没有回答在流式输出时请求的停止，在下一次模型调用开始时丢弃；非流式 `invoke`
+      不能停止。rail 没有公开的逐块钩子：按内容停止回答的 rail 从自己的任务中调用该方法。
+    - `interrupt_stream_on_steer=True`（`ReActAgentConfig` / `DeepAgentConfig`，默认关闭）时，
+      引导指令出队（drain）之后到达的指令以同样方式停止该次模型调用的回答，包括在
+      `before_model_call` rail 运行期间或重试退避期间到达的；rail 在 `before_steering_drain`
+      中留给后续模型调用的指令不停止回答。
+    - 模型调用在流已显示内容后重新发起时（无论哪个 rail 请求重试、因何失败，上下文恢复后的重试也算），
+      每个流式调用方先收到 `llm_stream_restart` 帧，payload 为
+      `{"reason": ..., "retry": n, "result_type": "answer"}`，`retry` 从 1 起按该次模型调用计数。
+      调用方应丢弃已显示的回答；部分回答不写入对话。失败的尝试什么都没显示时不发送该帧。
+    - `ModelAnomalyDetectionRail` 对中断的 Responses 流（`ResponsesStreamInterruptedError`）无论已显示
+      什么都重试，每个会话的每次模型调用最多 `stream_interrupt_max_retries` 次（默认 2），与其他失败的
+      重试预算分开计数；被取消的流、上下文长度错误和带“不重试”标记的失败仍不重试。
+      `ModelBackupRail`（core）在流被有意取消时，或另一个 rail 已在同一模型上重试中断的流时，
+      不切换模型；重试用尽后照常切换到备用模型。
 
 ## 接口契约
 
@@ -293,8 +314,9 @@ class BaseSecurityRail(AgentRail):
   接 `subagent_runtime` —— `S_10`；`PermissionInterruptRail` 接 `security/` —— `S_08`；
   `LspRail` 接 `lsp/` —— `S_14`。
 - core 事件枚举 / `AgentRail` / `ctx` 控制面（`push_steering` / `drain_steering` /
-  `request_retry` / `request_force_finish`）在 `openjiuwen/core/single_agent/rail/base.py`，
-  属 core 规约管辖，不在本 spec 展开。
+  `request_retry` / `request_force_finish` / `request_model_stream_stop`）在
+  `openjiuwen/core/single_agent/rail/base.py`，属 core 规约管辖，不在本 spec 展开；
+  停止流式回答对 rail 的约束见不变量 20。
 - 子模块本地扩展（每一个坑的展开、加 rail 清单）见 `openjiuwen/harness/rails/AGENTS.md`。
 
 

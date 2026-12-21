@@ -31,6 +31,7 @@ from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.schema.build_context import BuildContext
 from openjiuwen.harness.schema.extension_spec import AgentTemplateSpec
 from openjiuwen.harness.schema.interaction import InputDispatchMode, SendInputRequest
+from openjiuwen.harness.stream_restart import AnswerStart
 from openjiuwen.harness_protocol import (
     PROTOCOL_VERSION,
     AbortMode,
@@ -146,6 +147,8 @@ class _TurnState:
         self.turn_id = turn_id
         self.answer_parts: list[str] = []
         self.reasoning_parts: list[str] = []
+        # Drops the text of a model answer that restarts from the two lists above.
+        self.answer_start = AnswerStart()
         self.final_output: str | None = None
         self.result_type: str | None = None
         self.error: TurnError | None = None
@@ -372,6 +375,8 @@ class DeepAgentHarness(SerializedTurnHarness):
         if isinstance(chunk, Mapping):
             chunk_type = chunk.get("type", chunk_type)
             payload = chunk.get("payload", payload)
+        # The restart frame itself still reaches the host below, as a provider event.
+        state.answer_start.see(chunk_type, state.answer_parts, state.reasoning_parts)
         if chunk_type == "llm_output":
             text = _payload_text(payload)
             if text:

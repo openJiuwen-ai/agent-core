@@ -478,6 +478,7 @@ class AgentTerminationReason(StrEnum):
     MODEL_ERROR = "model_error"  # model call failed / no usable answer
     ERROR = "error"  # any other exception finished the run
     CANCELLED = "cancelled"  # the caller cancelled this run
+    STREAM_STOPPED = "stream_stopped"  # a model answer was stopped partway and nothing followed
 
 
 #: Request-scoped carrier. ``AgentCallbackContext`` is a
@@ -733,6 +734,7 @@ class AgentCallbackContext:
         default=False, init=False, repr=False
     )
     _context_rebuild_requested: bool = field(default=False, init=False, repr=False)
+    _model_stream_stop_reason: Optional[str] = field(default=None, init=False, repr=False)
     _termination_snapshot: Optional[AgentTerminationReason] = field(
         default=None, init=False, repr=False
     )
@@ -883,6 +885,38 @@ class AgentCallbackContext:
     def has_context_rebuild_request(self) -> bool:
         """Check whether a callback requested rebuilding the current final model request."""
         return self._context_rebuild_requested
+
+    def request_model_stream_stop(self, reason: str = "") -> None:
+        """Stop the model answer that is streaming now, partway.
+
+        The stream is closed at the next chunk. The answer's text so far is kept,
+        its tool calls are dropped unrun, and the turn then takes a waiting user
+        instruction, honours a force-finish, or ends with ``stream_stopped``. Only
+        a streamed answer can be stopped: a request made while no answer streams
+        is dropped when the next model call starts.
+
+        Args:
+            reason: Why the answer is stopped; passed on to callers that asked for
+                typed stream updates.
+        """
+        if self._model_stream_stop_reason is None:
+            self._model_stream_stop_reason = reason or "stopped"
+
+    def consume_model_stream_stop(self) -> Optional[str]:
+        """Read and clear a pending stop request; returns its reason, or None."""
+        reason = self._model_stream_stop_reason
+        self._model_stream_stop_reason = None
+        return reason
+
+    @property
+    def has_model_stream_stop_request(self) -> bool:
+        """Whether a stop of the streaming model answer is pending."""
+        return self._model_stream_stop_reason is not None
+
+    @property
+    def has_retry_request(self) -> bool:
+        """Whether an exception hook already asked to retry the failed call."""
+        return self._retry_request is not None
 
     @property
     def is_paused(self) -> bool:

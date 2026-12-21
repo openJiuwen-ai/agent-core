@@ -24,6 +24,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.session.checkpointer import NoopCheckpointer
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY, ToolInterruptionState
+from openjiuwen.harness.stream_restart import LLM_STREAM_RESTART, restart_notice
 
 from ..factory import create_persistent_agent
 from ..schema.build_context import PersistentBuildContext
@@ -265,6 +266,9 @@ async def _run_native(agent, context: PersistentBuildContext, native_input) -> _
                     text = payload.get("content")
                     if isinstance(text, str):
                         await emitter.emit_text(EventType.REPLY_DELTA, text)
+                elif chunk_type == LLM_STREAM_RESTART:
+                    # Recorded reply deltas can't be taken back: a progress notice says the reply restarts.
+                    await emitter.emit(EventType.PROGRESS_UPDATED, {"text": restart_notice(payload)})
                 elif chunk_type == INTERACTION:
                     intercepted.append(_intercepted_call(payload))
                 elif chunk_type == "answer" and isinstance(payload, dict):
