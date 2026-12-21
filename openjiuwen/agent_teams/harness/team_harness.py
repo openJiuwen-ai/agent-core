@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import DeepAgent
     from openjiuwen.harness.goal.schema import GoalStopConfig
     from openjiuwen.harness.schema.config import DeepAgentConfig
+    from openjiuwen.harness.schema.deep_agent_spec import TeamModelConfig
 
 
 @dataclass
@@ -517,6 +518,30 @@ class TeamHarness:
             immediate=immediate,
             run_context=run_context,
         )
+
+    @property
+    def agent_spec(self) -> "DeepAgentSpec":
+        """The spec the current native was built from, and the next one will be."""
+        return self._agent_spec
+
+    def replace_model(
+        self,
+        model: "TeamModelConfig",
+        *,
+        kv_cache_affinity_config: Any = None,
+        client: Any = None,
+    ) -> None:
+        """Run this member on ``model`` from its next round on.
+
+        The spec is updated first, so a native rebuilt later follows the new
+        model as well. No round may be running. ``client`` is a model client
+        already built from ``model``.
+        """
+        self._agent_spec = self._agent_spec.model_copy(update={"model": model})
+        if self._native is not None:
+            self._native.replace_model(
+                model, kv_cache_affinity_config=kv_cache_affinity_config, client=client
+            )
 
     def leader_stop(self) -> dict | None:
         return self._native.leader_stop() if self._native is not None else None

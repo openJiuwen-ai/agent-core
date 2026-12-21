@@ -90,6 +90,9 @@ if TYPE_CHECKING:
         RunActionKind,
         TeamRuntimeManager,
     )
+    from collections.abc import Awaitable, Callable
+
+    from openjiuwen.agent_teams.runtime.manager import ModelSwitchResult
     from openjiuwen.agent_teams.schema.blueprint import TeamAgentSpec
 
 
@@ -657,6 +660,22 @@ class _TeamRunnerMixin:
         """Pause the active TeamAgent runtime for ``(team_name, session_id)``."""
         return await self._get_team_runtime_manager().pause(team_name=team_name, session_id=session_id)
 
+    async def switch_agent_team_model(
+        self,
+        *,
+        team_name: str,
+        session_id: str,
+        agent_team: "TeamAgentSpec",
+        on_model_replaced: "Callable[[Any], Awaitable[None]] | None" = None,
+    ) -> "ModelSwitchResult":
+        """Switch the session model of a running pooled team without restarting it."""
+        return await self._get_team_runtime_manager().switch_model(
+            team_name,
+            session_id,
+            agent_team,
+            on_model_replaced=on_model_replaced,
+        )
+
     async def stop_agent_team(
         self,
         *,
@@ -1223,6 +1242,32 @@ class _TeamRunnerClassMixin:
     ) -> bool:
         """Pause the active TeamAgent runtime for ``(team_name, session_id)``."""
         return await _global_runner().pause_agent_team(team_name=team_name, session_id=session_id)
+
+    @classmethod
+    async def switch_agent_team_model(
+        cls,
+        *,
+        team_name: str,
+        session_id: str,
+        agent_team: "TeamAgentSpec",
+        on_model_replaced: "Callable[[Any], Awaitable[None]] | None" = None,
+    ) -> "ModelSwitchResult":
+        """Switch the session model of a running pooled team without restarting it.
+
+        Every agent of the team that runs on its current session model moves to
+        the model ``agent_team`` selects for the leader. The team must be idle.
+        The result tells whether it was switched, was still executing
+        (``busy``), or cannot be switched in place (``failed``), in which case
+        the team changes models only through a rebuild after a pause.
+        ``on_model_replaced`` runs for each replaced agent, so the host can
+        move parts of its own that depend on the model.
+        """
+        return await _global_runner().switch_agent_team_model(
+            team_name=team_name,
+            session_id=session_id,
+            agent_team=agent_team,
+            on_model_replaced=on_model_replaced,
+        )
 
     @classmethod
     def set_team_extension_bus(cls, bus: object) -> None:

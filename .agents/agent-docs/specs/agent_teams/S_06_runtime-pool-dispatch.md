@@ -18,7 +18,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/runtime/`、`openjiuwen/core/runner/team_runner.py`（`_resolve_team_agent_spec` 入参归一化） |
-| 最近一次修订日期 | 2026-10-13 |
+| 最近一次修订日期 | 2026-12-21 |
 | 关联 feature | `F_05_lifecycle-finalize-relocation.md`、`F_06_name-old-session-recover.md` |
 
 ## 范围 / 边界
@@ -65,6 +65,8 @@ Organization 的进程内绑定、owner 与关联释放约定见 [S_29](S_29_tea
 13. **finalize_member 决策权归 manager，且它是 graceful 退场落终态的那个人**：teammate / human-agent run cycle 的 pause vs stop 由 `TeamRuntimeManager.finalize_member` 拥有。**成员自己退场过**（`shutdown_self` 把终态记在 `TeamAgentState.retired_status`，经 `agent.retired_status` 暴露）时**不读行**、只 `stop_coordination`——唤醒可能已把行 CAS 成 `RESTARTING`，读行会把一个必须拆掉的旧 runtime 误判成"该 pause + 重标 READY"（F_118）。否则 `team_member` 持久化状态属于 `_MEMBER_FINALIZED_STATUSES`（`STOPPED` / `PAUSED` / `SHUTDOWN` / `DORMANT` / `ERROR` —— **不含 `SHUTDOWN_REQUESTED`**）时跳过写状态，只 tear down kernel，避免覆盖 leader 的 `_mark_live_teammates` 标记、`shutdown_self` 写下的 `SHUTDOWN` / `DORMANT` 或 runtime failure reporter 写下的 `ERROR`。否则按**当前状态**（不是 lifecycle）分流：`SHUTDOWN_REQUESTED` → `stop_coordination` + 写 `agent.resolve_retire_target()`（`SHUTDOWN`，或成员行 `options.lifetime == "dormant"` 时 `DORMANT`，F_118）；其余 → `pause_coordination` + 写 `READY`。`SHUTDOWN_REQUESTED` **必须**留在 finalized 集之外——它一旦被当成"外部已写好终态"，跑完末轮的成员就永远停在 `SHUTDOWN_REQUESTED`，`clean_team` 的全员 SHUTDOWN 前置条件再也不成立。
 14. **db_config 单一来源**：`release_session` / `delete_team` 走 `resolve_team_session_release_info` 从 session checkpoint 的任一 team bucket 解析出 `db_config`；不依赖外部传入，避免调用方传错 DB。
 15. **lazy import**：`Runner._get_team_runtime_manager` 通过函数内 import 拉取 `TeamRuntimeManager`，避免子进程 bootstrap（`spawn` 路径）拉链 agent_teams 模块树。
+16. **会话模型变了就不沿用旧运行时**：会话模型是请求的 leader 规格所选的模型（`requested_session_model(spec)`，模型组 `*` 视为没有单一模型）。`activate` 对 `PAUSED` 的 pool entry 除比较模型池外，还比较 live leader 正在使用的模型（`team_agent.agent_model`：leader 的 harness 最后拿到的模型；harness 没有记录时取已分配的 `runtime_context.member_model`，再没有时是 leader 角色规格的模型）与本次请求的会话模型（`session_model_identity`：模型名 + 服务地址）。两者不同时 `stop_team` 后按无 pool entry 派发，团队从当前选择重建；相同则照旧 `RESUME_FROM_PAUSE`。
+17. **原地替换在两轮之间进行：先构建新模型的客户端，再改保存的记录，最后换运行中的 agent**：`switch_model` 只处理在本进程运行中（`RUNNING`）且有单一会话模型的团队。同一个团队的切换依次进行，后一次在前一次完成后才读取团队的当前状态。它先暂停 leader 和每个在跑成员的事件轮询，等待期间和替换期间都不会有新的轮次被轮询叫醒。有 agent 在等待用户的回答或批准（`has_pending_interrupt`）时返回 `busy`，不做任何修改：这种轮次不会自己结束。有 agent 正在执行一轮时，等这一轮结束，它在 agent 当前的模型上照常跑完；之后团队里没有 agent 在执行时继续。等待没有时间上限；团队在等待期间停止运行（例如用户点了停止）时返回 `failed`。然后依次：为每个要替换的 agent 构建新模型的客户端 → 写 `pending_model_remap` 标记 → `leader.apply_session_model`（角色规格、`ctx.member_model`，请求带模型池时一并替换模型池，请求没有模型池时保留团队原有的模型池，并保存检查点）→ 清除成员行里指向旧模型的 `model_ref` → 清除标记并再次保存 → 对 leader 与跟随旧模型的成员 `apply_member_model`（传入已构建的客户端，这一步只有赋值）。因此替换过程中出错时，要么什么都没有改动，要么运行中的 agent 都还在旧模型上，重新调用即可完成切换。成员按各自正在使用的模型（`team_agent.agent_model`，含义见不变量 16）的**模型名**判断是否跟随；单独指定了其他模型的成员不动。前提不满足，或有 agent 无法原地替换（成员在另一进程运行；leader 或任一成员运行在三方运行时上，例如外部 CLI 成员、使用外部 harness 的 leader）时，返回 `failed` 并在 `detail` 说明原因，同样不做任何修改。不能原地替换的团队只能通过重建更换模型。暂停轮询只停掉定时器，不拦截传输层事件；替换期间不暂存输入。
 
 ## 接口契约
 
@@ -267,6 +269,15 @@ class TeamRuntimeManager:
 
     async def stop_team(self, *, team_name: str, session_id: str) -> bool: ...
 
+    async def switch_model(
+        self,
+        team_name: str,
+        session_id: str,
+        spec: TeamAgentSpec,
+        *,
+        on_model_replaced: Callable[[TeamAgent], Awaitable[None]] | None = None,
+    ) -> ModelSwitchResult: ...
+
     async def get_monitor(
         self, *, team_name: str, session_id: str,
     ) -> TeamMonitor | None: ...
@@ -299,6 +310,7 @@ class TeamRuntimeManager:
 - `interact` 在 gate closed 时返回 `DeliverResult.failure("gate_closed")`。
 - `delete_team(force=False)` / `release_session(force=False)` 在 pool 仍有相关 entry 时 `raise_error(StatusCode.AGENT_TEAM_BUSY_INVALID, ...)`；`force=True` 在内部调 `stop_team` 后续做。
 - `resolve_team_session_release_info` 找不到任何 team bucket 时返回 `None`；找到 bucket 但 `db_config` 解析全部失败时 `raise RuntimeError`（这种状态属于 checkpoint 损坏，不是业务错）。
+- `switch_model` 返回 `ModelSwitchResult(kind, detail)`。预期内的三种结果不抛异常：`switched`（已替换，或请求的模型就是当前模型）、`busy`（有 agent 在等待用户的回答或批准，未做修改）、`failed`（团队不在本进程的运行时池里、状态不是 `RUNNING`（包括等待正在执行的轮次结束时停止运行）、没有单一会话模型，或有 agent 无法原地替换；未做修改，`detail` 说明原因）。不能原地切换的运行中团队由宿主报告失败，不停团队；没有在运行的团队不由这里处理，下一次 `activate` 按请求的模型重建（不变量 16）。正在执行的轮次由这里等待，宿主不需要拒绝消息。替换过程中的意外错误向调用方抛出。`on_model_replaced` 对每个被替换的 agent 调用一次（leader 在前），供宿主迁移自己依赖模型的部件；之后对被替换的成员投递一次启动期的任务看板巡视，名下有未完成任务的成员由此继续执行。SDK 入口为 `Runner.switch_agent_team_model(team_name=, session_id=, agent_team=, on_model_replaced=)`。
 
 ### `finalize` / `finalize_member` 行为表
 
@@ -365,8 +377,8 @@ def remove_team_namespace(session, team_name: str) -> bool: ...
 
 行为契约（实现细节归 S_04）：
 
-- 以 `state["teams"][team_name]` 为命名空间分桶，bucket 内部字段：`spec` / `context` / `model_allocator_state` / `lifecycle`。
-- `session.update_state` 是顶层浅 merge，所以本模块的写入语义统一是"读全 teams 字典 → 改 → 整张写回"，避免漏掉同 session 其他 team 的 bucket。
+- 以 `state["teams"][team_name]` 为命名空间分桶，bucket 内部字段：`spec` / `context` / `model_allocator_state` / `lifecycle`，以及可选的 `pending_model_remap`（旧会话模型的名称，见不变量 17 与 S_04）。
+- `session.update_state` 是顶层浅 merge，所以本模块的写入语义统一是"读全 teams 字典 → 改 → 整张写回"，避免漏掉同 session 其他 team 的 bucket。注意 session state 对嵌套 map 是合并而非替换：bucket 里已有的键无法通过"写一份不含该键的 bucket"删除，需要清除的标记以 `None` 覆盖（`clear_pending_model_remap` 即如此）。
 - `read_team_namespace` 是 dispatch 决策表中 `team_in_session` 维度的唯一来源——dispatch 不直接读 `state` dict。
 
 ## 数据结构
