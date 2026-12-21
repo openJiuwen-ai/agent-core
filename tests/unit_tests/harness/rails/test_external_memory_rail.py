@@ -580,9 +580,64 @@ async def test_cold_recall_matches_request_and_query(rid, raw):
     for _ in range(2):
         assert await rail._get_prefetched_context(_model_ctx(agent, "wrapped", raw)) == f"Memory context for: {raw}"
     assert len(provider.prefetch_calls) == (1 if (rid, raw) == ("r1", "hello") else 2)
+    if (rid, raw) != ("r1", "hello"):
+        # Only the original request's scope may discard its unused search.
+        assert rail._prepared[1] is prepared
+        await rail.discard_prepared_recall("r1")
     assert rail._prepared is None
     rail._finish_prefetch(ctx)
     assert not rail._active_recalls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["owner", "other"])
+@pytest.mark.parametrize("cancel", [None, "owner", "other"])
+async def test_cold_recall_is_owned_during_concurrent_initialization(first, cancel):
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    rail._initialized = False
+    started, release = asyncio.Event(), asyncio.Event()
+    entered = {rid: asyncio.Event() for rid in ("owner", "other")}
+    initializations = []
+
+    async def initialize(**kwargs):
+        initializations.append(kwargs)
+        started.set()
+        await asyncio.wait_for(release.wait(), 5)
+
+    async def invoke(rid):
+        ctx = _invoke_ctx(agent, "wrapped", rid)
+        ctx.inputs.run_context.extra["request_id"] = rid
+        entered[rid].set()
+        await rail.before_invoke(ctx)
+        try:
+            model = _model_ctx(agent, "wrapped", rid)
+            model.extra["run_context"] = ctx.inputs.run_context
+            return await rail._get_prefetched_context(model)
+        finally:
+            rail._finish_prefetch(ctx)
+
+    provider.initialize = initialize
+    rail.prepare_recall("owner", "owner")
+    await asyncio.wait_for(started.wait(), 5)
+    tasks = {}
+    for rid in (first, "other" if first == "owner" else "owner"):
+        tasks[rid] = asyncio.create_task(invoke(rid))
+        await asyncio.wait_for(entered[rid].wait(), 5)
+    if cancel:
+        tasks[cancel].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[cancel]
+    release.set()
+    for rid, task in tasks.items():
+        if rid != cancel:
+            assert await task == f"Memory context for: {rid}"
+    # Only cancellation of the owning task requires a fresh initialization.
+    assert len(initializations) == (2 if cancel == "owner" else 1)
+    queries = sorted(call["query"] for call in provider.prefetch_calls)
+    assert queries == sorted(set(tasks) - {cancel})
+    assert rail._prepared is None and not rail._active_recalls and not rail._pending_prefetch_tasks
 
 
 @pytest.mark.asyncio

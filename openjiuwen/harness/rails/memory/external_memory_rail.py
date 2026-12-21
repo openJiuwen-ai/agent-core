@@ -102,6 +102,7 @@ class ExternalMemoryRail(DeepAgentRail):
         # pc-threads/{thread_id}/messages 用它。云端 provider 不消费。
         self._thread_id = thread_id
         self._initialized = False
+        self._init_lock = asyncio.Lock()
         # Abilities this rail actually registered, mapped from tool name to the
         # exact card that was stored. The name is the ability-manager key, while
         # the card identity tells uninit whether this rail is still the owner or
@@ -205,7 +206,11 @@ class ExternalMemoryRail(DeepAgentRail):
         self._initialized = False
 
     async def _initialize(self, ctx=None, request_id=None) -> None:
-        if not self._initialized:
+        if self._initialized:
+            return
+        async with self._init_lock:
+            if self._initialized:
+                return
             try:
                 emit_timing("memory_init_start", ctx=ctx, request_id=request_id, session_id=self._session_id)
                 await self._provider.initialize(
@@ -263,12 +268,17 @@ class ExternalMemoryRail(DeepAgentRail):
         if self._prepared:
             rid, prepared, init = self._prepared
             if raw and rid == extra.get("request_id") and prepared.early_query == raw.strip():
-                await init
+                # Claim before yielding. Other invokes share provider initialization,
+                # never this request's search or its cancellation.
                 self._prepared = None
-                if self._initialized:
+                try:
+                    await init
+                except asyncio.CancelledError:
+                    if prepared.task is not None:
+                        prepared.task.cancel()
+                    raise
+                if prepared.task is not None:
                     state = prepared
-            else:
-                await self.discard_prepared_recall(rid)
         tokens[self] = (self._prefetch_state.set(state), state)
         cleanup = getattr(ctx, "_invoke_cleanup", None)
         if cleanup is not None:
