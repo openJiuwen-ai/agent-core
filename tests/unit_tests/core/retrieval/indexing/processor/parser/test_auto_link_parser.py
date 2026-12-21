@@ -58,9 +58,10 @@ class TestAutoLinkParser:
             (HTTP_URL_PATTERN, AsyncMock(return_value=[])),
         ]
         parser = AutoLinkParser(routes=routes)
-        result = await parser.parse("https://wechat.com/article", doc_id="id1")
+        client = object()
+        result = await parser.parse("https://wechat.com/article", doc_id="id1", llm_client=client)
         assert result == [doc]
-        mock_parser.parse.assert_awaited_once_with("https://wechat.com/article", doc_id="id1")
+        mock_parser.parse.assert_awaited_once_with("https://wechat.com/article", doc_id="id1", llm_client=client)
 
     @pytest.mark.asyncio
     async def test_parse_second_route_when_first_no_match(self):
