@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Dict, Literal, Optional
 from openjiuwen.core.session.stream import OutputSchema
 
 if TYPE_CHECKING:
+    from openjiuwen.extensions.observability.request_context import RequestSnapshot
     from openjiuwen.harness.deep_agent import DeepAgent
 
 _OUTPUT_END = object()
@@ -65,6 +66,8 @@ class RoundWorkItem:
     inputs: Dict[str, object]
     context: Dict[str, object] = field(default_factory=dict)
     is_follow_up: bool = False
+    # In-process only. Neither inputs nor run_context carries tracing state.
+    request_snapshot: RequestSnapshot | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def user(
@@ -74,6 +77,7 @@ class RoundWorkItem:
         inputs: Dict[str, object],
         is_follow_up: bool = False,
         reset_loop: bool = True,
+        request_snapshot: RequestSnapshot | None = None,
     ) -> "RoundWorkItem":
         """Build an isolated user work item from host supplied inputs."""
         return cls(
@@ -82,6 +86,7 @@ class RoundWorkItem:
             inputs=copy.deepcopy(inputs),
             context={"reset_loop": reset_loop},
             is_follow_up=is_follow_up,
+            request_snapshot=request_snapshot,
         )
 
     @classmethod

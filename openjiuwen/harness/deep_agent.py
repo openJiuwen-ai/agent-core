@@ -63,6 +63,7 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.extensions.observability.request_context import current_request, use_request
 from openjiuwen.harness.image_modality_probe import (
     get_cached_image_support,
     get_declared_image_support,
@@ -3220,6 +3221,7 @@ class DeepAgent(BaseAgent):
             inputs["query"] = query
             return RoundWorkItem.user(
                 request_id=work.request_id,
+                request_snapshot=work.request_snapshot,
                 inputs=inputs,
                 is_follow_up=True,
                 reset_loop=False,
@@ -3227,6 +3229,7 @@ class DeepAgent(BaseAgent):
         if self._has_remaining_tasks(session):
             return RoundWorkItem.user(
                 request_id=work.request_id,
+                request_snapshot=work.request_snapshot,
                 inputs=work.inputs,
                 reset_loop=False,
             )
@@ -3620,6 +3623,7 @@ class DeepAgent(BaseAgent):
                 self._event_manager.push_user(
                     RoundWorkItem.user(
                         request_id=request.request_id,
+                        request_snapshot=current_request(),
                         inputs=inputs,
                         reset_loop=False,
                     )
@@ -3651,6 +3655,7 @@ class DeepAgent(BaseAgent):
                 self._event_manager.push_user(
                     RoundWorkItem.user(
                         request_id=request.request_id,
+                        request_snapshot=current_request(),
                         inputs=inputs,
                         is_follow_up=True,
                         reset_loop=False,
@@ -3665,7 +3670,7 @@ class DeepAgent(BaseAgent):
             context_factory = self._fresh_input_context_factory
             if context_factory is None:
                 self._event_manager.push_user(
-                    RoundWorkItem.user(request_id=request.request_id, inputs=inputs)
+                    RoundWorkItem.user(request_id=request.request_id, inputs=inputs, request_snapshot=current_request())
                 )
                 self._interaction_lease_hold = False
                 self._notify_work()
@@ -3689,7 +3694,7 @@ class DeepAgent(BaseAgent):
         try:
             self._ensure_interaction_running()
             self._event_manager.push_user(
-                RoundWorkItem.user(request_id=request_id, inputs=inputs)
+                RoundWorkItem.user(request_id=request_id, inputs=inputs, request_snapshot=current_request())
             )
             self._interaction_lease_hold = False
             self._notify_work()
@@ -3888,7 +3893,10 @@ class DeepAgent(BaseAgent):
                     await self._interaction_wakeup.wait()
                     continue
 
-                self._interaction_round_task = asyncio.create_task(self._execute_round(work))
+                # The supervisor outlives requests. Spawn each round under its
+                # submitter's binding, including an explicitly empty one.
+                with use_request(work.request_snapshot):
+                    self._interaction_round_task = asyncio.create_task(self._execute_round(work))
                 await asyncio.wait({self._interaction_round_task})
                 if self._interaction_round_forwarded is not None:
                     with suppress(asyncio.TimeoutError):

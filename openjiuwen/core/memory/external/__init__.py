@@ -10,6 +10,10 @@ from openjiuwen.core.memory.external.office_ace_memory_pc_provider import Office
 from openjiuwen.core.memory.external.openjiuwen_memory_provider import OpenJiuwenMemoryProvider
 from openjiuwen.core.memory.external.openviking_memory_provider import OpenVikingMemoryProvider
 from openjiuwen.core.memory.external.provider import MemoryProvider
+from openjiuwen.core.memory.external.recorder import NoopRecorder
+from openjiuwen.core.memory.external.recorder import NoopSpanHandle
+from openjiuwen.core.memory.external.recorder import Recorder
+from openjiuwen.core.memory.external.recorder import SpanHandle
 
 try:
     from openjiuwen.core.memory.external.jiuwen_memory_provider import JiuwenMemoryProvider
@@ -20,6 +24,10 @@ except ModuleNotFoundError as exc:
 
 __all__ = [
     "MemoryProvider",
+    "Recorder",
+    "SpanHandle",
+    "NoopRecorder",
+    "NoopSpanHandle",
     "AgentArtsMemoryProvider",
     "OfficeAceMemoryCloudProvider",
     "OfficeAceMemoryPcProvider",

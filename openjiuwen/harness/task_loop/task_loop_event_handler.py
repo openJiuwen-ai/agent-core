@@ -38,6 +38,7 @@ from openjiuwen.harness.task_loop.task_loop_event_executor import (
 from openjiuwen.harness.tools import SESSION_SPAWN_TASK_TYPE
 
 if TYPE_CHECKING:
+    from openjiuwen.extensions.observability.request_context import RequestSnapshot
     from openjiuwen.harness.deep_agent import (
         DeepAgent,
     )
@@ -91,6 +92,7 @@ class TaskLoopEventHandler(EventHandler):
             asyncio.Future
         ] = None
         self._round_id: int = 0
+        self._round_request: RequestSnapshot | None = None
         self._round_task_ids: Dict[int, str] = {}
         self._interaction_queues: Optional[
             LoopQueues
@@ -132,6 +134,8 @@ class TaskLoopEventHandler(EventHandler):
         Returns:
             The round_id for correlation.
         """
+        from openjiuwen.extensions.observability.request_context import current_request
+
         if (
             self._current_future is not None
             and not self._current_future.done()
@@ -139,7 +143,16 @@ class TaskLoopEventHandler(EventHandler):
             self._current_future.cancel()
         self._round_id += 1
         self._current_future = asyncio.Future()
+        # Keep the snapshot local to the one active round. Only its existing
+        # round ID crosses the event queue and task storage.
+        self._round_request = current_request()
         return self._round_id
+
+    def request_for_round(self, round_id: int | None) -> RequestSnapshot | None:
+        """Never lend a new request to a late task from a cancelled round."""
+        if round_id != self._round_id or self._current_future is None or self._current_future.done():
+            return None
+        return self._round_request
 
     async def wait_completion(
         self,
@@ -182,6 +195,8 @@ class TaskLoopEventHandler(EventHandler):
             raise
         finally:
             self._round_task_ids.pop(round_id, None)
+            if round_id == self._round_id:
+                self._round_request = None
         if not result:
             result = {"status": "completed"}
         self._last_result = result
@@ -701,10 +716,12 @@ class TaskLoopEventHandler(EventHandler):
         else:
             # Path 2: No active invoke - schedule auto-invoke
             if not agent.is_auto_invoke_scheduled:
+                from openjiuwen.extensions.observability.request_context import use_request
+
                 agent.set_auto_invoke_scheduled(True)
-                asyncio.create_task(
-                    agent.schedule_auto_invoke_on_spawn_done(steer_text)
-                )
+                # An internal wakeup has no submitting user request.
+                with use_request(None):
+                    asyncio.create_task(agent.schedule_auto_invoke_on_spawn_done(steer_text))
             logger.info(
                 f"[SessionSpawn] task_id={task_id} completed, "
                 "auto-invoke scheduled"

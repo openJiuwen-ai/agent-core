@@ -26,6 +26,10 @@ from openjiuwen.extensions.observability.semconv import (
 )
 
 
+# The rail and plugin own their async spans until the task actually exits.
+MEMORY_TRACER_NAME = "openjiuwen.harness.observability.rail.memory"
+
+
 def _is_root_span(span: Span, root_span: Span | None) -> bool:
     """Report whether *span* is the trace's root span, which a flush must spare.
 
@@ -347,7 +351,17 @@ class ActiveSpanTracker(SpanProcessor):
         root_span = _resolve_root_span() if exclude_root_span else None
 
         with self._lock:
-            spans_to_close = list(self._spans_by_trace.pop(trace_id, {}).values())
+            # A run may finish before its memory task. Leave those spans in the
+            # tracker for on_end (or the final provider-wide shutdown flush).
+            active = self._spans_by_trace.get(trace_id, {})
+            spans_to_close = [
+                span for span in active.values()
+                if getattr(getattr(span, "instrumentation_scope", None), "name", None) != MEMORY_TRACER_NAME
+            ]
+            for span in spans_to_close:
+                active.pop(span.context.span_id, None)
+            if not active:
+                self._spans_by_trace.pop(trace_id, None)
 
         for span in spans_to_close:
             try:

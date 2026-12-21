@@ -9,12 +9,14 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Dict, Optional
+from weakref import WeakSet
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
+from openjiuwen.core.memory.external.recorder import NoopRecorder, Recorder
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
@@ -25,6 +27,7 @@ from openjiuwen.harness.prompts.sections.external_memory import (
     build_external_memory_section,
 )
 from openjiuwen.harness.rails.base import DeepAgentRail
+from openjiuwen.harness.rails.memory.observability import MemoryOperation, activate, tool_span
 
 EXTERNAL_MEMORY_PREFETCH_SECTION = "external_memory_prefetch"
 _PREFETCH_TOKENS_KEY = "_external_memory_prefetch_tokens"
@@ -63,6 +66,29 @@ def _finished_prefetch_result(task: Optional[asyncio.Task]) -> Optional[str]:
     return task.result()
 
 
+class _MemoryTool(LocalFunction):
+    async def invoke(self, inputs, **kwargs):
+        # The Tool metaclass has already fired TOOL_CALL_STARTED here. The
+        # SDK call id is deliberately not forwarded to the plugin as input.
+        with activate(tool_span(self.card.name, kwargs.get("tool_call_id"))):
+            return await super().invoke(inputs, **kwargs)
+
+
+_active_rails: WeakSet = WeakSet()
+_closing_tasks: set[asyncio.Task] = set()
+
+
+async def drain_external_memory(timeout: float = 5.0) -> None:
+    """Called after accepting stops and before the shared exporter is flushed."""
+    loop = asyncio.get_running_loop()
+    tasks = {task for task in _closing_tasks if task.get_loop() is loop}
+    for rail in list(_active_rails):
+        if rail._loop is loop:
+            tasks.add(rail._start_shutdown(timeout))
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class ExternalMemoryRail(DeepAgentRail):
     """External memory adapter with bounded, best-effort prefetch.
 
@@ -90,9 +116,15 @@ class ExternalMemoryRail(DeepAgentRail):
         scope_id: str = "__default__",
         session_id: str = "__default__",
         thread_id: Optional[str] = None,
+        recorder: Recorder | None = None,
     ):
         super().__init__()
         self._provider = provider
+        self._recorder = recorder if recorder is not None else NoopRecorder()
+        self._loop = None
+        self._shutdown_task: asyncio.Task | None = None
+        self._init_lock = asyncio.Lock()
+        self._pending_sync_tasks: set[asyncio.Task] = set()
         self._user_id = user_id
         self._scope_id = scope_id
         self._session_id = session_id
@@ -168,45 +200,75 @@ class ExternalMemoryRail(DeepAgentRail):
             self.system_prompt_builder = None
         self.attachment_manager = None
 
-        # Async shutdown via LspRail pattern
-        try:
-            loop = asyncio.get_running_loop()
-
-            async def _shutdown_with_timeout():
-                try:
-                    await asyncio.wait_for(self._provider.shutdown(), timeout=10.0)
-                except asyncio.TimeoutError:
-                    logger.warning("[ExternalMemoryRail] provider shutdown timed out")
-                except Exception as e:
-                    logger.warning(f"[ExternalMemoryRail] provider shutdown error: {e}")
-
-            future = asyncio.run_coroutine_threadsafe(_shutdown_with_timeout(), loop)
-            future.result(timeout=15.0)
-        except RuntimeError:
-            try:
-                asyncio.run(self._provider.shutdown())
-            except Exception as exc:
-                logger.warning(f"[ExternalMemoryRail] shutdown failed: {exc}")
-        except Exception as exc:
-            logger.warning(f"[ExternalMemoryRail] shutdown failed: {exc}")
-
         self._initialized = False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(self._shutdown(5.0))
+        else:
+            # Never block the owning event loop waiting for its own future.
+            self._start_shutdown(5.0)
+
+    def _start_shutdown(self, timeout: float) -> asyncio.Task:
+        if self._shutdown_task is None:
+            task = asyncio.create_task(self._shutdown(timeout))
+            self._shutdown_task = task
+            _closing_tasks.add(task)
+            task.add_done_callback(_closing_tasks.discard)
+        return self._shutdown_task
+
+    async def _shutdown(self, timeout: float) -> None:
+        loop = asyncio.get_running_loop()
+        pending = {t for t in self._pending_sync_tasks | self._pending_prefetch_tasks
+                   if t.get_loop() is loop and not t.done()}
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=timeout)
+            for task in pending:
+                task.cancel()
+            if pending:
+                # A plugin can catch cancellation. It must not stall server stop.
+                _, stuck = await asyncio.wait(pending, timeout=1.0)
+                if stuck:
+                    logger.warning("[ExternalMemoryRail] %s memory tasks ignored cancellation", len(stuck))
+        try:
+            await asyncio.wait_for(self._provider.shutdown(), timeout=10.0)
+        except Exception as exc:
+            logger.warning("[ExternalMemoryRail] provider shutdown failed: %s", type(exc).__name__)
+        finally:
+            self._initialized = False
+            _active_rails.discard(self)
 
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         # Restore a parent's prefetch task after a nested invoke finishes.
         tokens = ctx.extra.setdefault(_PREFETCH_TOKENS_KEY, {})
         tokens[self] = self._prefetch_state.set(_PrefetchState(turn=self._take_interrupted_turn(ctx)))
 
-        if not self._initialized:
+        async with self._init_lock:
+            # Warm agents can reuse a rail before its async uninit finishes.
+            if self._shutdown_task is not None:
+                await asyncio.shield(self._shutdown_task)
+                self._shutdown_task = None
+            if self._initialized:
+                return
             try:
                 emit_timing("memory_init_start", ctx=ctx, session_id=self._session_id)
+                # Existing providers serialize all kwargs to JSON.
+                extra = {}
+                try:
+                    if getattr(self._provider, "supports_memory_observability", False) is True:
+                        extra["recorder"] = self._recorder
+                except Exception:  # noqa: BLE001 - fall back to legacy initialization
+                    logger.debug("[ExternalMemoryRail] provider observability unavailable")
                 await self._provider.initialize(
+                    **extra,
                     user_id=self._user_id,
                     scope_id=self._scope_id,
                     session_id=self._session_id,
                     thread_id=self._thread_id,
                 )
                 self._initialized = True
+                self._loop = asyncio.get_running_loop()
+                _active_rails.add(self)
                 emit_timing("memory_init_end", ctx=ctx, session_id=self._session_id, provider=self._provider.name)
                 logger.info(f"[ExternalMemoryRail] Provider '{self._provider.name}' initialized")
             except Exception as e:
@@ -269,7 +331,8 @@ class ExternalMemoryRail(DeepAgentRail):
                 return None
             state.searched_at = time.monotonic()
             emit_timing("memory_recall_start", ctx=ctx, session_id=self._session_id)
-            task = asyncio.create_task(self._prefetch_with_retry(query))
+            operation = MemoryOperation("search_memory")
+            task = asyncio.create_task(self._prefetch_with_retry(query, operation))
             state.task = task
             self._pending_prefetch_tasks.add(task)
             task.add_done_callback(self._pending_prefetch_tasks.discard)
@@ -280,7 +343,10 @@ class ExternalMemoryRail(DeepAgentRail):
                 emit_timing("memory_wait_done", ctx=ctx, session_id=self._session_id)
             except asyncio.CancelledError:
                 task.cancel()
+                operation.root_event("jiuwen.memory.prefetch.wait", {"jiuwen.memory.wait": "cancelled"})
                 raise
+            state_name = "cancelled" if task.cancelled() else ("done" if task.done() else "pending")
+            operation.root_event("jiuwen.memory.prefetch.wait", {"jiuwen.memory.wait": state_name})
             if not task.done():
                 emit_timing("memory_wait_pending", ctx=ctx, session_id=self._session_id)
                 logger.debug("[ExternalMemoryRail] prefetch continuing in background")
@@ -288,15 +354,20 @@ class ExternalMemoryRail(DeepAgentRail):
             return None
         return task.result()
 
-    async def _prefetch_with_retry(self, query: str) -> Optional[str]:
+    async def _prefetch_with_retry(self, query: str, operation: MemoryOperation) -> str | None:
+        with operation.run():
+            return await self._attempt_prefetch(query, operation)
+
+    async def _attempt_prefetch(self, query: str, operation: MemoryOperation) -> str | None:
         for attempt in range(self.PREFETCH_MAX_ATTEMPTS):
             if attempt:
                 await asyncio.sleep(self.PREFETCH_RETRY_DELAY * (2 ** (attempt - 1)))
             try:
-                return await asyncio.wait_for(
-                    self._provider.prefetch(query, user_id=self._user_id, scope_id=self._scope_id),
-                    timeout=self.PREFETCH_TIMEOUT,
-                )
+                with operation.attempt(attempt + 1):
+                    return await asyncio.wait_for(
+                        self._provider.prefetch(query, user_id=self._user_id, scope_id=self._scope_id),
+                        timeout=self.PREFETCH_TIMEOUT,
+                    )
             except asyncio.TimeoutError:
                 logger.warning(
                     "[ExternalMemoryRail] prefetch timeout (attempt %s/%s)", attempt + 1, self.PREFETCH_MAX_ATTEMPTS
@@ -395,17 +466,20 @@ class ExternalMemoryRail(DeepAgentRail):
             except Exception as exc:
                 logger.warning(f"[ExternalMemoryRail] Error waiting for sync task: {exc}")
 
+        operation = MemoryOperation("jiuwen.memory.sync_turn")
+
         async def _serialized_sync():
             try:
                 emit_timing("memory_sync_start", session_id=self._session_id, provider=self._provider.name)
-                await self._provider.sync_turn(
-                    query,
-                    output,
-                    user_id=self._user_id,
-                    scope_id=self._scope_id,
-                    session_id=self._session_id,
-                    thread_id=self._thread_id,
-                )
+                with operation.run():
+                    await self._provider.sync_turn(
+                        query,
+                        output,
+                        user_id=self._user_id,
+                        scope_id=self._scope_id,
+                        session_id=self._session_id,
+                        thread_id=self._thread_id,
+                    )
                 emit_timing("memory_sync_end", session_id=self._session_id, provider=self._provider.name)
                 self._sync_consecutive_failures = 0
             except Exception as e:
@@ -420,6 +494,9 @@ class ExternalMemoryRail(DeepAgentRail):
                     logger.warning(f"[ExternalMemoryRail] sync_turn failed: {e}")
 
         self._sync_task = asyncio.create_task(_serialized_sync())
+        self._pending_sync_tasks.add(self._sync_task)
+        self._sync_task.add_done_callback(self._pending_sync_tasks.discard)
+        operation.root_event("jiuwen.memory.sync.scheduled")
 
     # ---- Tool registration ----
 
@@ -451,7 +528,7 @@ class ExternalMemoryRail(DeepAgentRail):
                     except json.JSONDecodeError:
                         return {"result": result_str}
 
-                local_func = LocalFunction(card=tool_card, func=_tool_func)
+                local_func = _MemoryTool(card=tool_card, func=_tool_func)
 
                 result = agent.ability_manager.add_ability(tool_card, local_func)
                 if result.added:
