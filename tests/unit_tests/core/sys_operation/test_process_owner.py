@@ -8,7 +8,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -98,6 +97,26 @@ def test_linux_procfs_ignores_zombies_and_handles_parentheses(monkeypatch):
     assert module._posix_members(45) == {10, 14}
 
 
+def test_ohos_platform_scans_procfs_not_bsd_ps(monkeypatch):
+    """Device regression: OHOS reports sys.platform "ohos", not "linux".
+
+    OHOS runs a Linux kernel with standard procfs; routing it to the macOS
+    ``ps -axo`` fallback fails on its toybox and the reaper's inspection
+    raises forever, so every guardian leaks (pids cgroup exhaustion).
+    """
+    entries = [SimpleNamespace(name="10", path="/proc/10")]
+    scan = MagicMock()
+    scan.__enter__.return_value = entries
+    ps = Mock()
+    monkeypatch.setattr(module.os, "scandir", Mock(return_value=scan))
+    monkeypatch.setattr(module.sys, "platform", "ohos")
+    monkeypatch.setattr(module.subprocess, "check_output", ps)
+    monkeypatch.setattr(module.Path, "read_bytes", Mock(
+        return_value=b"10 (live) R 1 45 10"))
+    assert module._posix_members(45) == {10}
+    ps.assert_not_called()
+
+
 def test_macos_group_enumeration_uses_only_numeric_fields(monkeypatch):
     monkeypatch.setattr(module.sys, "platform", "darwin")
     query = Mock(return_value="10 45 S\n11 45 Z\n12 46 S\n14 45 R\n")
@@ -108,7 +127,7 @@ def test_macos_group_enumeration_uses_only_numeric_fields(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("stat", [b"truncated", b"10 (name) S 1 invalid"])
+@pytest.mark.parametrize("stat", [b"truncated", b"10 (name) S 1 invalid", PermissionError("denied")])
 def test_linux_unknown_membership_does_not_produce_an_empty_snapshot(monkeypatch, stat):
     scan = MagicMock()
     scan.__enter__.return_value = [SimpleNamespace(name="10", path="/proc/10")]
@@ -117,28 +136,6 @@ def test_linux_unknown_membership_does_not_produce_an_empty_snapshot(monkeypatch
     monkeypatch.setattr(module.Path, "read_bytes", Mock(side_effect=[stat]))
     with pytest.raises(OSError):
         module._posix_members(45)
-
-
-def test_linux_procfs_skips_unreadable_foreign_processes(monkeypatch):
-    """Sandboxed procfs lists foreign processes whose stat read is denied.
-
-    Such an entry cannot be a member of the guardian's group (members are
-    same-uid descendants whose stat is always readable), so the scan must
-    skip it instead of failing, which would disable reaping forever.
-    """
-    entries = [
-        SimpleNamespace(name="10", path="/proc/10"),
-        SimpleNamespace(name="999", path="/proc/999"),
-    ]
-    scan = MagicMock()
-    scan.__enter__.return_value = entries
-    monkeypatch.setattr(module.os, "scandir", Mock(return_value=scan))
-    monkeypatch.setattr(module.sys, "platform", "linux")
-    monkeypatch.setattr(module.Path, "read_bytes", Mock(side_effect=[
-        b"10 (live) R 1 45 10",
-        PermissionError(13, "Permission denied (sandboxed procfs)"),
-    ]))
-    assert module._posix_members(45) == {10}
 
 
 @pytest.mark.parametrize("output", ["", "10 45", "10 invalid S", "invalid 45 S", "10 45 S extra"])
@@ -365,55 +362,3 @@ async def test_await_confirms_membership_after_helper_joins():
             child.wait(timeout=3)
         guardian.kill()
         guardian.wait(timeout=3)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
-def test_guardian_is_reaped_while_foreign_stat_reads_are_denied(monkeypatch):
-    """Device regression: sandboxed procfs denies foreign stat reads.
-
-    A real guardian plus an injected unreadable foreign /proc entry must not
-    block the empty-group observation; before the fix every is_empty() call
-    raised PermissionError and the reaper skipped this owner forever,
-    leaking one guardian per shell invocation (pids cgroup exhaustion).
-    """
-    owner = module.PosixProcessOwner()
-    real_scandir = module.os.scandir
-    real_read_bytes = Path.read_bytes
-
-    class _ForeignEntry:
-        name = "999999"
-        path = "/proc/999999"
-
-    class _ChainedEntries:
-        def __init__(self, entries):
-            self._entries = entries
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc_info):
-            return False
-
-        def __iter__(self):
-            return iter(self._entries)
-
-    def scandir_with_foreign(path):
-        if path != "/proc":
-            return real_scandir(path)
-        return _ChainedEntries(list(real_scandir(path)) + [_ForeignEntry()])
-
-    def read_bytes_unless_foreign(self):
-        if str(self) == "/proc/999999/stat":
-            raise PermissionError(13, "Permission denied (sandboxed procfs)")
-        return real_read_bytes(self)
-
-    monkeypatch.setattr(module.os, "scandir", scandir_with_foreign)
-    monkeypatch.setattr(module.Path, "read_bytes", read_bytes_unless_foreign)
-    try:
-        deadline = time.monotonic() + 5
-        while not owner.is_empty():
-            if time.monotonic() >= deadline:
-                pytest.fail("owner never became empty while foreign stat reads are denied")
-            time.sleep(0.1)
-    finally:
-        owner.close()

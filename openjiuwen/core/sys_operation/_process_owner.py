@@ -40,15 +40,13 @@ class ProcessOwner(Protocol):
 
 
 def _posix_members(group: int) -> set[int]:
-    """Return live group members; inability to inspect must not mean empty.
-
-    A stat that cannot be read does not invalidate the scan: guardian group
-    members are same-uid descendants whose stat is always readable, so an
-    unreadable entry cannot be a member (sandboxed procfs lists foreign
-    processes whose stat is denied).
-    """
+    """Return live group members; inability to inspect must not mean empty."""
     members = set()
-    if sys.platform.startswith("linux"):
+    # OHOS runs a Linux kernel with standard procfs, but its HNP Python port
+    # reports sys.platform "ohos"; the BSD ps fallback fails there (toybox
+    # rejects -axo), so the reaper's inspection would fail forever and every
+    # guardian would leak.
+    if sys.platform.startswith(("linux", "ohos")):
         with os.scandir("/proc") as entries:
             for entry in entries:
                 if not entry.name.isdigit():
@@ -61,11 +59,6 @@ def _posix_members(group: int) -> set[int]:
                     pid, pgid = int(entry.name), int(fields[2])
                 except (FileNotFoundError, ProcessLookupError):
                     continue  # A process exited between listing and reading its status.
-                except PermissionError:
-                    # The entry belongs to a foreign (sandboxed) process and
-                    # cannot be a member of this group; skipping keeps reaping
-                    # alive instead of leaking the guardian forever.
-                    continue
                 except ValueError as exc:
                     # Unknown membership must not turn a partial scan into "empty".
                     raise OSError(f"Cannot inspect process {entry.name}: invalid procfs stat") from exc
