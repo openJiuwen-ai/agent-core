@@ -28,6 +28,7 @@ limit are counted with the character estimate (biased high, see
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from threading import Lock
 from typing import Callable
@@ -90,6 +91,7 @@ def _separator_codes() -> list[int]:
 
 
 _PIECE_SEPARATOR_TABLE = str.maketrans({code: _PIECE_DELIMITER for code in _separator_codes()})
+_SEPARATOR = re.compile("[" + re.escape("".join(map(chr, _PIECE_SEPARATOR_TABLE))) + "]")
 
 
 def longest_piece_length(text: str) -> int:
@@ -112,7 +114,15 @@ def longest_piece_length(text: str) -> int:
 def is_pathological(text: str) -> bool:
     """Return whether encoding ``text`` is refused for cost reasons."""
     # A piece cannot be longer than its enclosing message or serialized tool.
-    return bool(text) and len(text) >= MAX_PIECE_CHARS and longest_piece_length(text) >= MAX_PIECE_CHARS
+    if not text or len(text) < MAX_PIECE_CHARS:
+        return False
+    # Any oversized run contains at least one complete aligned half-block.
+    # Ordinary prose needs only a short search in each block, with no copies.
+    step = MAX_PIECE_CHARS // 2
+    for end in range(step, len(text) + 1, step):
+        if _SEPARATOR.search(text, end - step, end) is None:
+            return longest_piece_length(text) >= MAX_PIECE_CHARS
+    return False
 
 
 def estimate_tokens(text: str) -> int:

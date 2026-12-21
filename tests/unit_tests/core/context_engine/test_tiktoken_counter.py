@@ -223,6 +223,17 @@ def test_unknown_block_counted_from_compact_json() -> None:
     assert with_block - without_block == expected
 
 
+def test_restored_message_without_tool_calls_skips_serialization(monkeypatch):
+    msg = AssistantMessage(content="x")
+    msg.__dict__.pop("tool_calls", None)
+
+    def unexpected_dump(*args, **kwargs):
+        raise AssertionError("unexpected serialization")
+
+    monkeypatch.setattr(AssistantMessage, "model_dump", unexpected_dump)
+    assert _counter().count_messages([msg]) > 0
+
+
 def test_plain_string_paths_unchanged_and_tool_calls_still_priced() -> None:
     """The multimodal branch must not disturb the existing contracts: empty
     input costs nothing, and assistant tool_calls keep contributing tokens."""

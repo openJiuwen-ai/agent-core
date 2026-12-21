@@ -39,6 +39,7 @@ from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import LogEventType, session_logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.graph.pregel import TASK_STATUS_INTERRUPT
 from openjiuwen.core.graph.store import GraphState, Store
 from openjiuwen.core.session import BaseSession, Checkpointer, InteractiveInput, NodeSession
@@ -55,6 +56,7 @@ from openjiuwen.core.session.checkpointer.jsonl.engine import (
     DEFAULT_FSYNC,
     DEFAULT_MAX_SEGMENT_BYTES,
     DEFAULT_MAX_SEGMENT_EVENTS,
+    RecoverResult,
     SessionEngineBrokenError,
     SingleSessionJsonlEngine,
     SnapshotRequiredError,
@@ -509,23 +511,38 @@ class JsonlCheckpointer(Checkpointer):
     async def _retire(self, handle: _SessionHandle) -> None:
         """Drop ``handle`` from the pool and release its fd + lock. Never deletes data files."""
         handle.retired = True
-        if self._pool.get(handle.session_id) is handle:
-            del self._pool[handle.session_id]
         handle.entities.clear()
         handle.loaded = False
         try:
             await handle.close()
         except Exception:  # noqa: BLE001 - closing must not mask the original error
             session_logger.exception("[jsonl-checkpointer] failed to close engine: session=%s", handle.session_id)
+        finally:
+            # Keep new readers queued on this handle until the old file lock has been released.
+            if self._pool.get(handle.session_id) is handle:
+                del self._pool[handle.session_id]
+
+    def _load_engine_sync(self, handle: _SessionHandle) -> RecoverResult:
+        # The caller owns the handle lock. Publish the engine for _retire before
+        # opening it so even a failed recovery releases the writer lock.
+        emit_timing("jsonl_worker_start", session_id=handle.session_id)
+        handle._engine = self._new_engine(handle.session_id)
+        emit_timing("jsonl_paths_ready", session_id=handle.session_id)
+        result = handle.engine._open_and_recover_sync()
+        emit_timing("jsonl_worker_end", session_id=handle.session_id, from_archive=result.from_archive)
+        return result
 
     async def _ensure_loaded(self, handle: _SessionHandle) -> None:
         if handle.loaded:
             return
         try:
-            handle._engine = await asyncio.to_thread(self._new_engine, handle.session_id)
-            await handle.engine.open()
-            result = await handle.engine.read_and_recover()
+            # Resolve mounted paths, acquire the lock and scan without an event
+            # loop round trip between filesystem operations.
+            emit_timing("jsonl_load_start", session_id=handle.session_id)
+            result = await SingleSessionJsonlEngine._run_blocking(self._load_engine_sync, handle)
+            emit_timing("jsonl_replay_start", session_id=handle.session_id)
             handle.entities = _replay(result.records)
+            emit_timing("jsonl_replay_end", session_id=handle.session_id)
             if result.from_archive:
                 # D1: the recovered state came from an archive; the new active segment needs its own snapshot.
                 await handle.engine.rotate_with_snapshot(lambda: self._build_snapshot(handle))
@@ -537,6 +554,7 @@ class JsonlCheckpointer(Checkpointer):
                 entity.resume = None
                 entity.status = "active"
             handle.loaded = True
+            emit_timing("jsonl_load_end", session_id=handle.session_id)
         except BaseException:
             await self._retire(handle)
             raise
@@ -570,8 +588,10 @@ class JsonlCheckpointer(Checkpointer):
 
     async def preload_session(self, session_id: str) -> None:
         """Warm the normal handle without changing session state or committing a turn."""
+        emit_timing("jsonl_preload_start", session_id=session_id)
         async with self._session(session_id):
             pass
+        emit_timing("jsonl_preload_end", session_id=session_id)
 
     async def _evict(self) -> None:
         """Close the least recently used idle handles beyond capacity or idle timeout. Files are kept."""
@@ -784,12 +804,15 @@ class JsonlCheckpointer(Checkpointer):
             if inputs is not None:
                 session.state().update({INTERACTIVE_INPUT: [inputs]})
             return
+        emit_timing("jsonl_restore_start", session_id=session.session_id(), agent_id=agent_id)
         async with self._session(session.session_id()) as handle:
+            emit_timing("jsonl_handle_ready", session_id=handle.session_id, agent_id=agent_id)
             entity = handle.entities.get(_agent_key(agent_id))
             if entity is not None and entity.snapshot is not None:
                 session.state().set_state(restore_full_state(entity.snapshot))
         if inputs is not None:
             session.state().update({INTERACTIVE_INPUT: [inputs]})
+        emit_timing("jsonl_restore_end", session_id=handle.session_id, agent_id=agent_id)
 
     async def save_agent_step(
         self,
@@ -889,6 +912,10 @@ class JsonlCheckpointer(Checkpointer):
 
     async def post_agent_execute(self, session: BaseSession):
         """Persist the agent state at the end of a run; merges with the step track and skips no-op writes."""
+        await self.try_commit_agent(session)
+
+    async def try_commit_agent(self, session: BaseSession) -> bool:
+        """Report whether a temporary session can close without repeating the same commit."""
         agent_id = safe_agent_id(session)
         session_logger.info(
             "Agent checkpoint save on completion",
@@ -898,10 +925,10 @@ class JsonlCheckpointer(Checkpointer):
             metadata={"reason": "agent_finished", "storage_type": _STORAGE_TYPE},
         )
         if agent_id is None:
-            return
+            return False
         try:
             async with self._session(session.session_id()) as handle:
-                await self._post_agent_locked(session, handle, agent_id)
+                return await self._post_agent_locked(session, handle, agent_id)
         except (SessionLockConflictError, ValueError, SnapshotRequiredError, SessionEngineBrokenError):
             raise
         except Exception as exc:  # noqa: BLE001 - lifecycle tolerance: ordinary I/O failures do not fail the run
@@ -913,8 +940,9 @@ class JsonlCheckpointer(Checkpointer):
                 error_message=str(exc),
                 metadata={"operation": "post_agent_execute", "storage_type": _STORAGE_TYPE},
             )
+            return False
 
-    async def _post_agent_locked(self, session: BaseSession, handle: _SessionHandle, agent_id: str) -> None:
+    async def _post_agent_locked(self, session: BaseSession, handle: _SessionHandle, agent_id: str) -> bool:
         log_base = {"session_id": session.session_id(), "agent_id": agent_id}
         entity = handle.entities.get(_agent_key(agent_id))
         persisted = entity is not None and entity.snapshot is not None
@@ -925,7 +953,7 @@ class JsonlCheckpointer(Checkpointer):
                 **log_base,
                 metadata={"reason": "step_active", "storage_type": _STORAGE_TYPE},
             )
-            return
+            return False
 
         diff = self._diff_agent(session, entity)
 
@@ -934,7 +962,7 @@ class JsonlCheckpointer(Checkpointer):
             if diff.changed or entity.last_kind != OP_INTERRUPT:
                 await self._maybe_rotate(handle)
                 await self._append_agent_record(session, handle, agent_id, OP_INTERRUPT, diff=diff)
-            return
+            return True
         if persisted and entity.status == "idle":
             if not diff.changed:
                 session_logger.debug(
@@ -943,15 +971,16 @@ class JsonlCheckpointer(Checkpointer):
                     **log_base,
                     metadata={"reason": "no_diff", "storage_type": _STORAGE_TYPE},
                 )
-                return
+                return True
             await self._maybe_rotate(handle)
             await self._append_agent_record(session, handle, agent_id, OP_FINAL, diff=diff)
-            return
+            return True
         # Direct paths (early checkpoint, fork / rewind, offline permission settlement ...).
         if persisted and not diff.changed:
-            return
+            return True
         await self._maybe_rotate(handle)
         await self._append_agent_upsert(session, handle, agent_id, diff)
+        return True
 
     # ------------------------------------------------------------------ agent-team domain
 

@@ -114,11 +114,11 @@ DAILY_MEMORY_GUIDANCE = {
 # inside the sandbox, so a same-named file on the host would stamp content that
 # was never read — the check below keeps that case on the uncached path rather
 # than serving a wrong answer.
-_CONTEXT_FILE_CACHE: dict[str, tuple[tuple[int, int], str | None]] = {}
+_CONTEXT_FILE_CACHE: dict[str, tuple[tuple[int, ...], str | None]] = {}
 _CONTEXT_FILE_CACHE_LOCK = threading.Lock()
 
 
-def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int] | None:
+def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, ...] | None:
     """Return the identity a cached read of this context file is keyed on.
 
     Args:
@@ -126,7 +126,7 @@ def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int]
         full_path: Absolute path of the context file.
 
     Returns:
-        ``(mtime_ns, size)`` for a local, stat-able file; None when the read is
+        File identity and timestamps for a local, stat-able file; None when the read is
         not local or the file cannot be stat'd, meaning it must not be cached.
     """
     if getattr(sys_operation, "mode", None) != OperationMode.LOCAL:
@@ -135,7 +135,9 @@ def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int]
         stat_result = full_path.stat()
     except OSError:
         return None
-    return stat_result.st_mtime_ns, stat_result.st_size
+    # A mounted workspace can replace the prewarm file at the same path with identical mtime and size.
+    return (stat_result.st_dev, stat_result.st_ino, stat_result.st_ctime_ns,
+            stat_result.st_mtime_ns, stat_result.st_size)
 
 
 async def _read_context_file(
@@ -189,7 +191,7 @@ async def _read_context_file(
         elif content and not _is_unfilled_template(content):
             resolved = content
 
-    if stamp is not None:
+    if stamp is not None and result.code == 0 and result.data is not None:
         with _CONTEXT_FILE_CACHE_LOCK:
             _CONTEXT_FILE_CACHE[cache_key] = (stamp, resolved)
     return resolved

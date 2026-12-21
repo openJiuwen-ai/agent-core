@@ -1,15 +1,47 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
+import stat
 from datetime import UTC, datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from openjiuwen.core.session.checkpointer.jsonl import path_security
 from openjiuwen.core.session.checkpointer.jsonl.path_security import (
     resolve_session_files,
     validate_session_id,
 )
+
+
+@pytest.mark.parametrize("suffix", [".jsonl", ".snapshot.tmp", ".lock"])
+def test_posix_leaf_links_still_require_containment(tmp_path, monkeypatch, suffix):
+    root = tmp_path.resolve()
+    leaf = root / ("s1" + suffix)
+    resolve, lstat = Path.resolve, Path.lstat
+    monkeypatch.setattr(path_security, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(Path, "lstat", lambda p: SimpleNamespace(st_mode=stat.S_IFLNK) if p == leaf else lstat(p))
+    monkeypatch.setattr(Path, "resolve", lambda p, **kw: root.parent / "escape" if p == leaf else resolve(p, **kw))
+    with pytest.raises(ValueError, match="escapes root"):
+        resolve_session_files(root, "s1")
+
+
+def test_posix_regular_files_share_ancestor_checks_and_reject_root_redirect(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    (root / "s1.jsonl").touch()
+    calls = []
+
+    def resolve(path, **kw):
+        calls.append(path)
+        return path if len(calls) < 4 else root.parent
+
+    monkeypatch.setattr(path_security, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert resolve_session_files(root, "s1").active == root / "s1.jsonl"
+    assert calls == [root, root]
+    with pytest.raises(ValueError, match="root changed"):
+        resolve_session_files(root, "s1")
 
 
 class TestValidateSessionId:

@@ -20,6 +20,7 @@ first ``.`` is unambiguous, so archives can be matched with an exact regex.
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -113,18 +114,35 @@ def _checked(root_resolved: Path, target: Path) -> Path:
     return target
 
 
+def _session_child(root: Path, name: str) -> Path:
+    """Check one validated basename without resolving its ancestors for every sibling."""
+    target = root / name
+    if os.name == "posix":
+        try:
+            mode = target.lstat().st_mode
+        except FileNotFoundError:
+            return target
+        if not stat.S_ISLNK(mode):
+            return target
+    # Keep full resolution for links (including dangling ones) and Windows reparse points.
+    return _checked(root, target)
+
+
 def resolve_session_files(root: Path, session_id: str) -> SessionFilePaths:
     """Validate ``session_id`` and build its file set under ``root``.
 
-    Pure path computation: nothing is created or touched on disk. Raises
+    Reads path metadata but never creates files. Raises
     ``ValueError`` for an invalid ``session_id`` or any path escaping ``root``.
     """
     validate_session_id(session_id)
     root_resolved = Path(root).resolve(strict=False)
-    return SessionFilePaths(
+    paths = SessionFilePaths(
         root=root_resolved,
         session_id=session_id,
-        active=_checked(root_resolved, root_resolved / f"{session_id}{ACTIVE_SUFFIX}"),
-        snapshot_tmp=_checked(root_resolved, root_resolved / f"{session_id}{SNAPSHOT_TMP_SUFFIX}"),
-        lock=_checked(root_resolved, root_resolved / f"{session_id}{LOCK_SUFFIX}"),
+        active=_session_child(root_resolved, f"{session_id}{ACTIVE_SUFFIX}"),
+        snapshot_tmp=_session_child(root_resolved, f"{session_id}{SNAPSHOT_TMP_SUFFIX}"),
+        lock=_session_child(root_resolved, f"{session_id}{LOCK_SUFFIX}"),
     )
+    if os.name == "posix" and root_resolved.resolve(strict=False) != root_resolved:
+        raise ValueError("JSONL root changed during path validation")
+    return paths

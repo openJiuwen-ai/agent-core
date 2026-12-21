@@ -85,6 +85,30 @@ async def restore_default_checkpointer():
     CheckpointerFactory.set_default_checkpointer(original)
 
 
+async def test_preload_and_restore_timing_share_one_load(make_cp, kit, monkeypatch):
+    events = []
+
+    def record(event, **fields):
+        events.append((event, fields))
+
+    for module in ("checkpointer", "engine"):
+        monkeypatch.setattr(f"openjiuwen.core.session.checkpointer.jsonl.{module}.emit_timing", record)
+    cp = make_cp()
+    try:
+        await cp.preload_session("s1")
+        await cp.pre_agent_execute(kit.agent_session(), None)
+        assert [name for name, _ in events] == [
+            "jsonl_preload_start", "jsonl_load_start", "jsonl_worker_start", "jsonl_paths_ready",
+            "jsonl_writer_lock_acquired", "jsonl_active_scan_start", "jsonl_active_scan_end",
+            "jsonl_archive_scan_start", "jsonl_worker_end", "jsonl_replay_start", "jsonl_replay_end", "jsonl_load_end",
+            "jsonl_preload_end", "jsonl_restore_start", "jsonl_handle_ready", "jsonl_restore_end",
+        ]
+        assert all(fields["session_id"] == "s1" for _, fields in events)
+        assert not dict(events)["jsonl_worker_end"]["from_archive"]
+    finally:
+        await cp.close()
+
+
 async def test_preload_joins_normal_restore_and_preserves_history(make_cp, kit, monkeypatch):
     writer = make_cp()
     original = kit.agent_session()
@@ -93,17 +117,18 @@ async def test_preload_joins_normal_restore_and_preserves_history(make_cp, kit, 
     await writer.close()
     cp = make_cp()
     started = asyncio.Event()
-    release = asyncio.Event()
-    read = SingleSessionJsonlEngine.read_and_recover
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    read = SingleSessionJsonlEngine._recover_sync
     reads = []
 
-    async def slow_read(engine):
+    def slow_read(engine):
         reads.append(engine)
-        started.set()
-        await release.wait()
-        return await read(engine)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return read(engine)
 
-    monkeypatch.setattr(SingleSessionJsonlEngine, "read_and_recover", slow_read)
+    monkeypatch.setattr(SingleSessionJsonlEngine, "_recover_sync", slow_read)
     warm = asyncio.create_task(cp.preload_session("s1"))
     await asyncio.wait_for(started.wait(), 5)
     restored = kit.agent_session()
@@ -143,6 +168,91 @@ async def test_preload_shares_path_resolution_with_concurrent_readers(make_cp, m
     assert created == ["s1"]
 
 
+async def test_worker_creates_engine_off_loop_and_preserves_context(make_cp, monkeypatch):
+    from contextvars import ContextVar
+
+    cp = make_cp()
+    create = cp._new_engine
+    binding = ContextVar("binding")
+    binding.set("request")
+    thread = threading.get_ident()
+    calls = []
+
+    def record(sid):
+        calls.append((threading.get_ident() != thread, binding.get()))
+        return create(sid)
+
+    monkeypatch.setattr(cp, "_new_engine", record)
+    try:
+        await cp.preload_session("s1")
+        assert calls == [(True, "request")]
+    finally:
+        await cp.close()
+
+
+async def test_first_open_and_recovery_share_one_worker_dispatch(make_cp, monkeypatch):
+    cp = make_cp()
+    loop = asyncio.get_running_loop()
+    run = loop.run_in_executor
+    calls = []
+
+    def counted(*args):
+        calls.append(args)
+        return run(*args)
+
+    monkeypatch.setattr(loop, "run_in_executor", counted)
+    preload = asyncio.create_task(cp.preload_session("s1"))
+    await asyncio.sleep(0)
+    assert len(calls) == 1
+    await preload
+    assert len(calls) == 1
+    assert cp._pool["s1"].engine.is_open
+
+
+async def test_new_reader_waits_for_cancelled_preload_to_unlock(make_cp, monkeypatch):
+    cp = make_cp()
+    opened, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    close = SingleSessionJsonlEngine.close
+
+    loop = asyncio.get_running_loop()
+    reading = threading.Event()
+    read = SingleSessionJsonlEngine._recover_sync
+
+    def blocked_read(engine):
+        assert engine.is_open
+        loop.call_soon_threadsafe(opened.set)
+        assert reading.wait(5)
+        return read(engine)
+
+    async def blocked_close(engine):
+        closing.set()
+        await release.wait()
+        await close(engine)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(SingleSessionJsonlEngine, "_recover_sync", blocked_read)
+        patcher.setattr(SingleSessionJsonlEngine, "close", blocked_close)
+        first = asyncio.create_task(cp.preload_session("s1"))
+        await asyncio.wait_for(opened.wait(), 5)
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.sleep(0)
+        assert not closing.is_set()
+        reading.set()
+        await asyncio.wait_for(closing.wait(), 5)
+    retry = asyncio.create_task(cp.preload_session("s1"))
+    try:
+        await asyncio.sleep(0)
+        assert cp._pool["s1"].retired and not retry.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await asyncio.wait_for(retry, 5)
+    assert cp._pool["s1"].loaded
+
+
 async def test_preload_retries_after_construction_failure(make_cp, monkeypatch):
     cp = make_cp()
     with monkeypatch.context() as patcher:
@@ -161,15 +271,21 @@ async def test_cancel_preload_releases_writer_lock(make_cp, monkeypatch):
     cp = make_cp()
     started = asyncio.Event()
 
-    async def block(_engine):
-        started.set()
-        await asyncio.Event().wait()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    read = SingleSessionJsonlEngine._recover_sync
+
+    def block(engine):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return read(engine)
 
     with monkeypatch.context() as patcher:
-        patcher.setattr(SingleSessionJsonlEngine, "read_and_recover", block)
+        patcher.setattr(SingleSessionJsonlEngine, "_recover_sync", block)
         task = asyncio.create_task(cp.preload_session("s1"))
         await asyncio.wait_for(started.wait(), 5)
         task.cancel()
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
     await make_cp().preload_session("s1")

@@ -369,12 +369,11 @@ class TiktokenCounter(TokenCounter):
                 # ballooning bug through a side door — sanitize before counting.
                 piece = f"<|start|>{msg.role}\n{sanitize_content_for_text(msg.content)}<|end|>"
             total += self.count(piece, model=model, **kwargs)
-            if isinstance(msg, AssistantMessage):
-                dict_msg = msg.model_dump()
-                # count tool calls
-                tool_calls = dict_msg.get("tool_calls")
-                if tool_calls:
-                    total += self.count(json.dumps(dict_msg["tool_calls"], ensure_ascii=False), model=model, **kwargs)
+            if isinstance(msg, AssistantMessage) and getattr(msg, "tool_calls", None):
+                # Preserve the wire format, but skip dumping tool-free responses.
+                calls = msg.model_dump().get("tool_calls")
+                if calls:
+                    total += self.count(json.dumps(calls, ensure_ascii=False), model=model, **kwargs)
         return total + 3
 
     def _count_content_blocks(self, blocks: list, *, model: str = "", **kwargs) -> tuple:

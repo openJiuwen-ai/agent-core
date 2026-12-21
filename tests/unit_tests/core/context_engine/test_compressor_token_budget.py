@@ -1,8 +1,19 @@
 from unittest.mock import MagicMock
 
+import pytest
+
+from openjiuwen.core.context_engine.base import ContextWindow
+from openjiuwen.core.context_engine.processor.forked.compressor.current_round_compressor import (
+    CurrentRoundCompressor,
+    CurrentRoundCompressorConfig,
+)
 from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
     DialogueCompressor,
     DialogueCompressorConfig,
+)
+from openjiuwen.core.context_engine.processor.forked.compressor.round_level_compressor import (
+    RoundLevelCompressor,
+    RoundLevelCompressorConfig,
 )
 from openjiuwen.core.context_engine.processor.forked.compressor.support.util import (
     count_messages_tokens,
@@ -10,6 +21,27 @@ from openjiuwen.core.context_engine.processor.forked.compressor.support.util imp
     resolve_ratio_token_threshold,
 )
 from openjiuwen.core.foundation.llm import UserMessage
+
+
+@pytest.mark.asyncio
+async def test_fresh_window_skips_tokenization_only_when_no_compression_target():
+    window = ContextWindow(system_messages=[], context_messages=[UserMessage(content="hello")], tools=[])
+    for processor in (
+        DialogueCompressor(DialogueCompressorConfig()),
+        CurrentRoundCompressor(CurrentRoundCompressorConfig()),
+        RoundLevelCompressor(RoundLevelCompressorConfig()),
+    ):
+        processor._compression_executor = MagicMock()
+        processor._count_context_window_tokens = MagicMock(return_value=1000)
+        assert not await processor.trigger_get_context_window(MagicMock(), window)
+        processor._count_context_window_tokens.assert_not_called()
+
+    processor = RoundLevelCompressor(RoundLevelCompressorConfig(keep_recent_messages=0, min_target_context_ratio=0))
+    processor._compression_executor = MagicMock()
+    processor._resolve_context_max = MagicMock(return_value=100)
+    processor._count_context_window_tokens = MagicMock(return_value=99)
+    processor._count_messages_tokens = MagicMock(return_value=99)
+    assert await processor.trigger_get_context_window(MagicMock(), window)
 
 
 def test_compressor_delegates_message_counting_to_shared_helper(monkeypatch):

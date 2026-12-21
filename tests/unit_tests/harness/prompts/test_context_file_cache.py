@@ -80,6 +80,33 @@ async def test_unchanged_file_is_read_once(agent_md: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_replaced_workspace_file_with_preserved_timestamp(agent_md):
+    op = _FakeSysOperation()
+    workspace = _FakeWorkspace(agent_md)
+    original = await _read_context_file(op, workspace, "AGENT.md")
+    st = agent_md.stat()
+    replacement = agent_md.with_suffix(".tmp")
+    replacement.write_bytes(agent_md.read_bytes().replace(b"real", b"next"))
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    replacement.replace(agent_md)
+    assert await _read_context_file(op, workspace, "AGENT.md") == original.replace("real", "next")
+    assert len(op.fs().reads) == 2
+
+
+@pytest.mark.asyncio
+async def test_transient_local_read_failure_is_not_cached(agent_md, monkeypatch):
+    op = _FakeSysOperation()
+    workspace = _FakeWorkspace(agent_md)
+    with monkeypatch.context() as patcher:
+        async def failed_read(path):
+            return SimpleNamespace(code=1, data=None)
+
+        patcher.setattr(op.fs(), "read_file", failed_read)
+        assert await _read_context_file(op, workspace, "AGENT.md") is None
+    assert "real content" in await _read_context_file(op, workspace, "AGENT.md")
+
+
+@pytest.mark.asyncio
 async def test_edited_file_is_re_read(agent_md: Path) -> None:
     """A changed file must not be served from cache."""
     sys_op = _FakeSysOperation()
