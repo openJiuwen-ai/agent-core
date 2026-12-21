@@ -2276,10 +2276,14 @@ class AbilityManager:
             if configured is not None:
                 limit = min(limit, configured)
         origin_turn_id = callback_context.extra.get("origin_turn_id") or ""
+        invoke_kwargs = self._build_tool_invoke_kwargs(tool, limit, session, callback_context)
         result = await runtime.execute(
             tool,
             inputs,
-            ToolExecutionContext(session, get_cwd(), limit, current_execution_environment(), callback_context),
+            ToolExecutionContext(
+                session, get_cwd(), limit, current_execution_environment(), callback_context,
+                invoke_kwargs=invoke_kwargs,
+            ),
             origin_turn_id=origin_turn_id,
             tool_call_id=tool_call.id,
         )

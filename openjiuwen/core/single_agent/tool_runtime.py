@@ -10,7 +10,7 @@ import inspect
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -18,6 +18,7 @@ import anyio
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig, ToolCard
+from openjiuwen.core.foundation.tool.execution_context import tool_execution_context
 from openjiuwen.core.single_agent.tool_registry import ToolRegistry
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.sys_operation._process_owner import process_tree_ownership_enabled
@@ -43,6 +44,7 @@ class ToolExecutionContext:
     hard_timeout: float
     execution_env: ExecutionEnvironment
     callback_context: AgentCallbackContext | None = None
+    invoke_kwargs: dict[str, Any] | None = field(default=None, kw_only=True, repr=False)
 
 
 @dataclass(frozen=True)
@@ -213,13 +215,21 @@ class ToolRuntime:
     @staticmethod
     async def _invoke(
         tool: Tool, inputs: dict[str, Any], context: ToolExecutionContext,
-        shell: ManagedShellRun, hard_deadline: float,
+        shell: ManagedShellRun, hard_deadline: float, tool_call_id: str,
     ) -> tuple[ToolOutput, TaskStatus]:
         token = _current.set((tool.card, asyncio.current_task(), _Invocation(context.cwd, shell)))
-        remaining = max(0.0, hard_deadline - asyncio.get_running_loop().time())
         try:
-            with execution_environment_scope(context.execution_env), anyio.fail_after(remaining):
-                result = await tool.invoke(inputs, session=context.session)
+            with execution_environment_scope(context.execution_env):
+                # The host guard belongs to the invocation task, which may outlive the receipt.
+                async with tool_execution_context(
+                    tool_name=tool.card.name, inputs=inputs, session=context.session, tool_call_id=tool_call_id,
+                ):
+                    kwargs = context.invoke_kwargs or {"session": context.session}
+                    remaining = hard_deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    with anyio.fail_after(remaining):
+                        result = await tool.invoke(inputs, **kwargs)
             return result, "completed" if result.success else "failed"
         except TimeoutError:
             error = f"execution timeout after {context.hard_timeout:g} seconds"
@@ -259,7 +269,7 @@ class ToolRuntime:
         )
         shell = ManagedShellRun(policy.excerpt_max_chars, keep_foreground_output=not explicit)
         hard_deadline = asyncio.get_running_loop().time() + exec_ctx.hard_timeout
-        task = asyncio.create_task(self._invoke(tool, inputs, exec_ctx, shell, hard_deadline))
+        task = asyncio.create_task(self._invoke(tool, inputs, exec_ctx, shell, hard_deadline, tool_call_id))
         run = _Run(identity, ToolExecutionHandle(task, shell), callback, explicit=explicit)
         self._runs[identity.task_id] = run
         task.add_done_callback(lambda finished: self._finished(run, finished))

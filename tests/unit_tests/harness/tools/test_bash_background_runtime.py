@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,6 +19,7 @@ import pytest_asyncio
 
 from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
 from openjiuwen.core.foundation.llm import ToolCall
+from openjiuwen.core.foundation.tool.execution_context import bind_tool_execution_context
 from openjiuwen.core.single_agent.tool_runtime import ToolRuntime
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import AbilityManager, create_agent_session
@@ -95,6 +97,80 @@ async def background_call(monkeypatch, tmp_path, request):
     finally:
         await runtime.terminate_session(sid)
         manager.remove_ability(tool.card.name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["foreground", "explicit", "automatic", "cancel", "timeout"])
+async def test_managed_shell_host_context_covers_invoke(background_call, monkeypatch, tmp_path, mode):
+    runtime, call, sid, _ = background_call
+    runtime.set_task_completed_callback(lambda event: None)
+    events = []
+    tool = Runner.resource_mgr.get_tool(tool_id=f"bash_{sid}")
+    invoke = tool.invoke
+
+    @asynccontextmanager
+    async def guard(*, tool_name, inputs, session, tool_call_id):
+        assert tool_name == "bash" and tool_call_id == "call-1"
+        assert session.get_session_id() == sid
+        events.append(("enter", asyncio.current_task(), inputs, session))
+        try:
+            yield
+        finally:
+            await asyncio.sleep(0)  # Host cleanup may itself need to await.
+            events.append(("exit", asyncio.current_task()))
+
+    async def guarded_invoke(inputs, **kwargs):
+        assert events == [("enter", asyncio.current_task(), inputs, kwargs["session"])]
+        assert kwargs["_tool_callback_context"].extra["origin_turn_id"] == "turn-1"
+        events.append(("invoke", asyncio.current_task()))
+        return await invoke(inputs, **kwargs)
+
+    monkeypatch.setattr(tool, "accepts_tool_callback_context", True, raising=False)
+    monkeypatch.setattr(tool, "invoke", guarded_invoke)
+    script = "from pathlib import Path; import time\nwhile not Path('release').exists(): time.sleep(0.01)"
+    if mode == "foreground":
+        (tmp_path / "release").touch()
+    with bind_tool_execution_context(guard):
+        result, _ = await call(
+            script, background=mode in ("explicit", "cancel", "timeout"),
+            auto_after_ms=10 if mode == "automatic" else 60_000, timeout=1 if mode == "timeout" else 10,
+        )
+    assert result.success, result.error
+    if mode != "foreground":
+        assert [event[0] for event in events] == ["enter", "invoke"]
+        task_id = result.data["background_task_id"]
+        if mode == "cancel":
+            assert await runtime.cancel_task(task_id) == "cancelled"
+        else:
+            if mode != "timeout":
+                (tmp_path / "release").touch()
+            event = await asyncio.wait_for(runtime.wait(task_id), 8)
+            assert event.status == ("timed_out" if mode == "timeout" else "completed")
+    assert [event[0] for event in events] == ["enter", "invoke", "exit"]
+    assert events[0][1] is events[-1][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("background_call", "script"),
+    [("bash", "from pathlib import Path; Path('started').touch()"), ("powershell", "Add-Content started launched")],
+    indirect=["background_call"],
+)
+async def test_managed_shell_host_denial_prevents_launch(background_call, tmp_path, script):
+    runtime, call, sid, _ = background_call
+    runtime.set_task_completed_callback(lambda event: None)
+
+    @asynccontextmanager
+    async def deny(**kwargs):
+        if kwargs["tool_name"] in ("bash", "powershell"):
+            raise PermissionError("blocked by host")
+        yield
+
+    with bind_tool_execution_context(deny):
+        result, _ = await call(script)
+    assert not result.success and "blocked by host" in result.error
+    assert not (tmp_path / "started").exists()
+    assert not runtime.list_running_tasks(sid)
 
 
 @pytest.mark.asyncio
