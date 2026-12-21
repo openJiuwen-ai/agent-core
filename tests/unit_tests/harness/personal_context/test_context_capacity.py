@@ -212,7 +212,11 @@ async def test_maintenance_failure_does_not_rollback_committed_cursor(tmp_path, 
         await core._run_fetch_once("notes", LocalFilesFetchService(config.fetch_services[0], home=home))
         record = (await core.get_fetch_run_status("notes"))["runs"][0]
         assert record["run_state"] == "succeeded"
-        assert record["capacity_maintenance"] == {"status": "failed", "reason": "OSError"}
+        assert "capacity_maintenance" not in record
+        assert "capacity_maintenance" not in (await core.snapshot()).fetch_run_progress["notes"]
+        assert core._read_run_history("notes")[0]["capacity_maintenance"] == {
+            "status": "failed", "reason": "OSError",
+        }
         assert core._read_cursor("notes") is not None
     finally:
         core.shutdown()

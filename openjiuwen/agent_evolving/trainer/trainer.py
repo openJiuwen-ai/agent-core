@@ -118,6 +118,11 @@ class Trainer:
             return
 
         ckpt = self._checkpoint_store.load_checkpoint(self._resume_from)
+        if ckpt is None:
+            # Corrupt/schema-drifted checkpoint: resume would crash the whole
+            # training run, so start fresh instead.
+            logger.warning(f"[resume] checkpoint {self._resume_from} is unreadable; starting fresh")
+            return
         restored = self._checkpoint_manager.restore(agent=agent, checkpoint=ckpt)
         progress.start_epoch = int(restored.get("start_epoch", 0))
         progress.best_score = float(restored.get("best_score", 0.0))

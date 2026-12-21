@@ -77,10 +77,8 @@ class ModelStreamErrorDetector(ErrorBurstDetector):
     """Detect frequent or consecutive model-call errors.
 
     There is no per-chunk streaming hook, so this operates at model-call
-    granularity: a MODEL_EXCEPTION raised by the call, or an error surfaced on
-    AFTER_MODEL_CALL that the rail re-emits as a MODEL_EXCEPTION signal.
-    Mid-stream single-chunk errors are not observable here. An
-    AFTER_MODEL_CALL (success) clears the consecutive streak.
+    granularity. The rail sends MODEL_EXCEPTION on failure and only sends
+    AFTER_MODEL_CALL on success, clearing the consecutive streak.
 
     Errors carrying a model-group routing verdict (``Signal.model_failure``)
     bypass the burst counting: a verdict that needs a human escalates at once

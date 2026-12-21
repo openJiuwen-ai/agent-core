@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import re
 import time
+import uuid
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -37,6 +38,7 @@ from openjiuwen.agent_teams.schema.status import (
 )
 from openjiuwen.agent_teams.schema.stream import TeamOutputSchema
 from openjiuwen.core.common.logging import set_member_id, team_logger
+from openjiuwen.core.foundation.llm.utils.provider_error import is_provider_billing_error
 from openjiuwen.core.session.stream.base import OutputSchema
 
 if TYPE_CHECKING:
@@ -50,7 +52,8 @@ if TYPE_CHECKING:
 ChunkObserver = Callable[[OutputSchema], Awaitable[None]]
 
 # Transient DeepAgent round errors surface as a ``task_failed`` chunk carrying a
-# ``[code] ...`` prefix; code 181001 is retryable. The forwarder detects it,
+# ``[code] ...`` prefix; code 181001 is retryable unless a direct provider
+# rejected the request for billing. The forwarder detects retryable failures,
 # swallows the failed round's remaining chunks, and re-drives the round with a
 # retry query. Exhausted / non-retryable failures are forwarded so the consumer
 # sees the error (the supervisor model removed the old raise-based exhaustion).
@@ -188,6 +191,12 @@ class StreamController:
         # ever alive: arming replaces, any movement cancels, and both stream
         # teardown paths cancel. See _schedule / _cancel below.
         self._idle_marker_task: Optional[asyncio.Task] = None
+        # Stream-scoped monotonic activity epoch (leader stream): incremented
+        # before admitting a follow-up/interrupt resume so stale team.idle
+        # frames already queued or mid-debounce can be distinguished from new
+        # work without blocking the stream consumer.
+        self._stream_id: str = uuid.uuid4().hex
+        self._activity_epoch: int = 0
         # Transient-retry state (per cycle): attempts so far, and whether to
         # swallow the remaining chunks of a round that emitted a retryable
         # task_failed (reset when the next round starts).
@@ -197,6 +206,47 @@ class StreamController:
     def _member_name(self) -> Optional[str]:
         bp = self._get_blueprint()
         return bp.member_name if bp else None
+
+    @property
+    def stream_id(self) -> str:
+        """Return the identifier of the current stream cycle."""
+        return self._stream_id
+
+    @property
+    def activity_epoch(self) -> int:
+        """Return the current monotonic activity epoch of this stream cycle."""
+        return self._activity_epoch
+
+    @property
+    def has_pending_team_idle(self) -> bool:
+        """Return whether a debounced team-idle timer is currently armed."""
+        task = self._idle_marker_task
+        return task is not None and not task.done()
+
+    def advance_activity_epoch(self) -> tuple[str, int]:
+        """Advance the stream activity epoch and cancel any pending idle timer.
+
+        Called before admitting new team work so any ``team.idle`` emitted by
+        that work carries at least the returned epoch, while any older
+        ``team.idle`` still in flight or already queued carries a smaller one.
+        """
+        self._activity_epoch += 1
+        self.cancel_team_idle()
+        return self._stream_id, self._activity_epoch
+
+    def reschedule_team_idle_if_idle(self) -> None:
+        """Re-arm the debounced team-idle marker if the roster is still at rest.
+
+        Used when a pre-admitted interaction cancelled an already-armed idle
+        timer and the roster remains idle afterwards (for example on failure,
+        exception, or a payload that produces no member status transition such
+        as messaging a passive human member).
+        """
+        if self.stream_queue is None or self.has_pending_team_idle:
+            return
+        registry = self._state.member_registry
+        if registry is not None and registry.is_idle():
+            self.schedule_team_idle()
 
     # ------------------------------------------------------------------
     # Observers + chunk tagging
@@ -318,6 +368,8 @@ class StreamController:
             return
         self._retry_attempt = 0
         self._swallow_failed_round = False
+        self._stream_id = uuid.uuid4().hex
+        self._activity_epoch = 0
         await harness.subscribe(on_state=self._map_state, on_round=self._map_round)
         if self._forward_task is None or self._forward_task.done():
             self._forward_task = asyncio.create_task(self._forward_outputs())
@@ -418,6 +470,12 @@ class StreamController:
         code, text = detected
         harness = self._resources.harness
         if harness is not None and code in _RETRYABLE_ERROR_CODES and self._retry_attempt < _MAX_RETRY_ATTEMPTS:
+            # Router errors may mention a failed deployment's balance while a
+            # different deployment is still usable. Keep the router's behavior.
+            if is_provider_billing_error(text) and not (
+                self._model_group_label_getter and self._model_group_label_getter()
+            ):
+                return False
             self._retry_attempt += 1
             team_logger.warning(
                 "DeepAgent round transient error (code=%s, attempt=%d/%d): %s",
@@ -564,11 +622,12 @@ class StreamController:
         movement in that window cancels it via :meth:`cancel_team_idle`.
         """
         self.cancel_team_idle()
-        task = asyncio.create_task(self._emit_team_idle_after_debounce())
+        epoch = self._activity_epoch
+        task = asyncio.create_task(self._emit_team_idle_after_debounce(epoch))
         self._idle_marker_task = task
         task.add_done_callback(self._on_idle_marker_done)
 
-    def cancel_team_idle(self) -> None:
+    def cancel_team_idle(self) -> bool:
         """Drop a team-idle marker still waiting to fire; idempotent.
 
         Called on any observed movement and from both stream teardown paths
@@ -576,11 +635,16 @@ class StreamController:
         stream it would have written to. The field is cleared *before* the
         cancel so the done callback — which runs later, on the event loop —
         cannot null out a marker armed in the meantime.
+
+        Returns:
+            ``True`` if an armed idle timer was cancelled, ``False`` otherwise.
         """
         task = self._idle_marker_task
         self._idle_marker_task = None
         if task is not None and not task.done():
             task.cancel()
+            return True
+        return False
 
     def _on_idle_marker_done(self, task: asyncio.Task) -> None:
         """Clear the pending reference and surface a failed timer.
@@ -601,7 +665,7 @@ class StreamController:
                 error,
             )
 
-    async def _emit_team_idle_after_debounce(self) -> None:
+    async def _emit_team_idle_after_debounce(self, expected_epoch: Optional[int] = None) -> None:
         """Wait out the debounce window, then emit if the team is still at rest.
 
         Two conditions, checked strictly in this order: every member has held
@@ -613,10 +677,13 @@ class StreamController:
         ``CancelledError`` is deliberately not caught: the cancel path wants
         the task to end *as cancelled*, and swallowing it here would both
         report a clean finish and risk holding up loop shutdown. The re-check
-        of ``is_idle()`` is belt-and-braces — the cancel on movement already
-        covers it, but this way the marker can never contradict the registry.
+        of ``is_idle()`` and ``_activity_epoch`` after the async board probe
+        prevents a concurrent input from being shadowed by a stale idle frame.
         """
+        epoch = self._activity_epoch if expected_epoch is None else expected_epoch
         await asyncio.sleep(_TEAM_IDLE_DEBOUNCE_SECONDS)
+        if self._activity_epoch != epoch:
+            return
         registry = self._state.member_registry
         if registry is None or not registry.is_idle():
             return
@@ -624,13 +691,15 @@ class StreamController:
             self._team_quiet_callback()
         if not await self._is_task_board_settled():
             return
+        if self._activity_epoch != epoch or not registry.is_idle():
+            return
         snapshot = registry.snapshot()
         team_logger.info(
             "[{}] team went idle: {}",
             self._member_name() or "?",
             snapshot,
         )
-        self.emit_team_idle(snapshot)
+        self.emit_team_idle(snapshot, activity_epoch=epoch)
 
     async def _is_task_board_settled(self) -> bool:
         """Return whether the task board leaves nothing for the team to do.
@@ -649,7 +718,12 @@ class StreamController:
             return True
         return await self._task_board_probe()
 
-    def emit_team_idle(self, members: dict[str, str]) -> None:
+    def emit_team_idle(
+        self,
+        members: dict[str, str],
+        *,
+        activity_epoch: Optional[int] = None,
+    ) -> None:
         """Enqueue a team-idle marker chunk; the stream stays open.
 
         Unlike :meth:`emit_completion_and_close` this is not a terminal
@@ -661,9 +735,11 @@ class StreamController:
 
         Args:
             members: Member name to status value for the whole roster.
+            activity_epoch: Stream activity epoch captured when idle started.
         """
         if self.stream_queue is None:
             return
+        epoch = self._activity_epoch if activity_epoch is None else activity_epoch
         bp = self._get_blueprint()
         marker = TeamOutputSchema(
             type="message",
@@ -672,6 +748,8 @@ class StreamController:
                 "event_type": "team.idle",
                 "member_count": len(members),
                 "members": members,
+                "stream_id": self._stream_id,
+                "activity_epoch": epoch,
             },
             source_member=bp.member_name if bp else None,
             role=bp.role if bp else None,
@@ -748,7 +826,12 @@ class StreamController:
         if harness is not None:
             await harness.pause()
 
-    async def resume_agent(self, *, query: str | None = None) -> None:
+    async def resume_agent(
+        self,
+        *,
+        query: str | None = None,
+        replay_query: bool = False,
+    ) -> None:
         """Continue a paused round in place, from its preserved context.
 
         ``query`` drives a cold resume (the harness was rebuilt and its context
@@ -756,7 +839,10 @@ class StreamController:
         """
         harness = self._resources.harness
         if harness is not None:
-            await harness.resume(query=query)
+            if replay_query:
+                await harness.resume(query=query, replay_query=True)
+            else:
+                await harness.resume(query=query)
 
     async def drain_agent_task(self) -> None:
         """Tear down the in-flight round during lifecycle stop / teardown.

@@ -211,6 +211,7 @@ def test_provider_rail_comparison_preserves_subclass_state() -> None:
     original = build(SysOperationRail())
     assert same_subagent_declaration(original, build(SysOperationRail()))
     assert not same_subagent_declaration(original, build(SysOperationRail(read_only=True)))
+    assert not same_subagent_declaration(original, build(SysOperationRail(allow_shell=False)))
     assert not same_subagent_declaration(build(CustomRail("first")), build(CustomRail("second")))
 
 

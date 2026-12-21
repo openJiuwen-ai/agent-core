@@ -376,6 +376,163 @@ async def test_paused_query_is_exposed_for_persistence() -> None:
 
             assert harness.state is HarnessState.PAUSED
             assert harness.paused_query == "first"
+            assert harness.paused_needs_query_replay is False
+        finally:
+            await harness.stop()
+            await consumer
+    finally:
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_send_while_paused_during_iteration_0_replays_rolled_back_query() -> None:
+    """Pausing during iteration 0 rolls back to pre_round_snapshot (wiping the prompt).
+
+    When the user follows up with a new message (e.g. "继续"), the harness must
+    replay the unwound originating query as a user turn and steer the new
+    content in, rather than running RESUME_CONTINUATION over an empty context.
+    """
+    await Runner.start()
+    try:
+        harness = NativeHarness(make_spec())
+        fake = await start_harness(harness, iterations=1, sleep_seconds=5.0)
+        fake.sleep_from_iteration = 0  # iteration 0 parks in its model call
+
+        ctx = fake.context_engine.get_context(session_id=harness.session_id)
+        collected: list = []
+        consumer = asyncio.create_task(drain_outputs(harness, collected))
+        try:
+            await harness.send("first")
+            await wait_invoke_running(fake)
+            await harness.pause()
+
+            assert harness.state is HarnessState.PAUSED
+            assert harness.paused_query == "first"
+            assert harness.paused_needs_query_replay is True
+            assert _contents(ctx) == []
+
+            fake.sleep_seconds = 0.0
+            await harness.send("继续")
+            assert await wait_for_state(harness, HarnessState.IDLE)
+
+            last = fake.invocations[-1]
+            assert last.get("_resume_continuation") is not True
+            assert last["query"] == "first"
+            assert "继续" in fake.seen_steers
+            assert _contents(ctx).count("first") == 1
+            assert harness.paused_needs_query_replay is False
+        finally:
+            await harness.stop()
+            await consumer
+    finally:
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_warm_resume_after_iteration_0_pause_replays_rolled_back_query() -> None:
+    """Warm resume after an iteration-0 rollback replays the originating query."""
+    await Runner.start()
+    try:
+        harness = NativeHarness(make_spec())
+        fake = await start_harness(harness, iterations=1, sleep_seconds=5.0)
+        fake.sleep_from_iteration = 0
+
+        ctx = fake.context_engine.get_context(session_id=harness.session_id)
+        collected: list = []
+        consumer = asyncio.create_task(drain_outputs(harness, collected))
+        try:
+            await harness.send("first")
+            await wait_invoke_running(fake)
+            await harness.pause()
+            assert harness.paused_needs_query_replay is True
+
+            fake.sleep_seconds = 0.0
+            await harness.resume()
+            assert await wait_for_state(harness, HarnessState.IDLE)
+
+            last = fake.invocations[-1]
+            assert last.get("_resume_continuation") is not True
+            assert last["query"] == "first"
+            assert _contents(ctx).count("first") == 1
+        finally:
+            await harness.stop()
+            await consumer
+    finally:
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_cold_resume_with_replay_query_appends_original_query() -> None:
+    """Cold resume with replay_query=True re-appends the unwound query."""
+    await Runner.start()
+    try:
+        harness = NativeHarness(make_spec())
+        fake = await start_harness(harness)
+
+        ctx = fake.context_engine.get_context(session_id=harness.session_id)
+        collected: list = []
+        consumer = asyncio.create_task(drain_outputs(harness, collected))
+        try:
+            assert harness.state is HarnessState.IDLE
+            await harness.resume(query="original task", replay_query=True)
+            assert await wait_for_state(harness, HarnessState.IDLE)
+
+            last = fake.invocations[-1]
+            assert last.get("_resume_continuation") is not True
+            assert last["query"] == "original task"
+            assert _contents(ctx).count("original task") == 1
+        finally:
+            await harness.stop()
+            await consumer
+    finally:
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_double_pause_on_resume_continuation_does_not_duplicate_query() -> None:
+    """A second pause during iteration 0 of a RESUME_CONTINUATION round must not set replay.
+
+    ``pre_round_snapshot`` of a ``RESUME_CONTINUATION`` round already contains
+    the originating user turn from the earlier round; replaying it on the next
+    resume would append a duplicate copy of the prompt to context.
+    """
+    await Runner.start()
+    try:
+        harness = NativeHarness(make_spec())
+        fake = await start_harness(harness, iterations=2, sleep_seconds=5.0)
+        fake.sleep_from_iteration = 1
+
+        ctx = fake.context_engine.get_context(session_id=harness.session_id)
+        collected: list = []
+        consumer = asyncio.create_task(drain_outputs(harness, collected))
+        try:
+            # First pause after iteration 0 completes: context keeps "first".
+            await harness.send("first")
+            assert await wait_completed_iterations(fake, 1)
+            await wait_invoke_running(fake)
+            await harness.pause()
+            assert harness.state is HarnessState.PAUSED
+            assert harness.paused_needs_query_replay is False
+            assert _contents(ctx).count("first") == 1
+
+            # Resume into RESUME_CONTINUATION, then pause again during its
+            # first model call (before last_iter_snapshot is taken).
+            fake.sleep_from_iteration = 0
+            await harness.resume()
+            await wait_invoke_running(fake)
+            await harness.pause()
+            assert harness.state is HarnessState.PAUSED
+            assert harness.paused_needs_query_replay is False
+            assert _contents(ctx).count("first") == 1
+
+            # Final resume must stay RESUME_CONTINUATION and not duplicate "first".
+            fake.sleep_seconds = 0.0
+            await harness.resume()
+            assert await wait_for_state(harness, HarnessState.IDLE)
+
+            last = fake.invocations[-1]
+            assert last.get("_resume_continuation") is True
+            assert _contents(ctx).count("first") == 1
         finally:
             await harness.stop()
             await consumer

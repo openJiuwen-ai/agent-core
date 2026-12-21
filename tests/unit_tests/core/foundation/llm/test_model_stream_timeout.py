@@ -18,6 +18,16 @@ from openjiuwen.core.foundation.llm import (
 )
 
 
+@pytest.mark.parametrize("value", [None, 45.0, 180.0])
+def test_model_client_stream_idle_timeout_default_and_overrides(value):
+    options = {"client_provider": ProviderType.OpenAI, "api_key": "sk-test", "api_base": "https://api.openai.com/v1"}
+    default = ModelClientConfig(**options)
+    configured = ModelClientConfig(**options, stream_idle_timeout=value)
+
+    assert default.stream_idle_timeout == 180.0
+    assert configured.stream_idle_timeout == value
+
+
 def _build_model_with_stream(
         stream_fn,
         *,
@@ -37,6 +47,44 @@ def _build_model_with_stream(
     )
     model._client.stream = stream_fn
     return model
+
+
+@pytest.mark.asyncio
+async def test_model_stream_propagates_cancel_when_chunk_is_ready() -> None:
+    chunk_ready = asyncio.get_running_loop().create_future()
+    read_started = asyncio.Event()
+    reads = 0
+
+    class ControlledStream:
+        def __aiter__(self) -> "ControlledStream":
+            return self
+
+        def __anext__(self) -> asyncio.Future[AssistantMessageChunk]:
+            nonlocal reads
+            reads += 1
+            if reads != 1:
+                raise StopAsyncIteration
+            read_started.set()
+            return chunk_ready
+
+    model = _build_model_with_stream(lambda **_: ControlledStream())
+    received = []
+
+    async def consume() -> None:
+        async for chunk in model.stream(messages=[]):
+            received.append(chunk.content)
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(read_started.wait(), timeout=1)
+    # Make the chunk ready and cancel before handing control back to the reader.
+    chunk_ready.set_result(AssistantMessageChunk(content="ready"))
+    assert task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert received == []
+    assert reads == 1
 
 
 @pytest.mark.asyncio

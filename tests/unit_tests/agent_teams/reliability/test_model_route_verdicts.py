@@ -1,12 +1,16 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Reliability handling of model-group routing verdicts (issue #5489)."""
+import asyncio
+
 import pytest
 
 from openjiuwen.agent_teams.i18n import get_language, set_language
+from openjiuwen.agent_teams.reliability import ReliabilityConfig
 from openjiuwen.agent_teams.reliability.anomaly import Anomaly, AnomalyKind, Severity
 from openjiuwen.agent_teams.reliability.detectors.model_error import ModelStreamErrorDetector
 from openjiuwen.agent_teams.reliability.detectors.pingpong import PingPongDetector
+from openjiuwen.agent_teams.reliability.factory import build_reliability_rail
 from openjiuwen.agent_teams.reliability.handler import ReliabilityHandler
 from openjiuwen.agent_teams.reliability.rail import _model_failure
 from openjiuwen.agent_teams.reliability.remediation.local import LocalAutoRemediator
@@ -16,6 +20,7 @@ from openjiuwen.agent_teams.schema.events import AnomalyDetectedEvent, EventMess
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
 
 _FAILURE = {
     "deployment_id": "dpl_c",
@@ -291,14 +296,41 @@ class TestHandler:
 
         assert host.delivered == []
 
-    @pytest.mark.asyncio
-    @pytest.mark.level1
-    async def test_leader_other_anomalies_still_delivered(self):
-        handler, host = _handler()
 
-        await handler.handle_local_anomaly(_anomaly(AnomalyKind.MODEL_ERROR, Severity.MEDIUM))
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_leader_model_outage_creates_no_input_or_steering() -> None:
+    """Neither a report nor a local nudge may call the same failing leader again."""
+    handler, host = _handler()
+    rail = build_reliability_rail(
+        ReliabilityConfig(enabled=True),
+        member_name="team_leader",
+        messager=None,
+        team_name="t",
+        sender_id="leader",
+        is_leader=True,
+    )
+    reported = []
 
-        assert len(host.delivered) == 1
+    async def report(anomaly: Anomaly) -> None:
+        reported.append(anomaly.severity)
+        await handler.handle_local_anomaly(anomaly)
+
+    rail.bind_local_sink(report)
+    queue = asyncio.Queue()
+    for _ in range(12):
+        ctx = AgentCallbackContext(
+            agent=None,
+            inputs=ModelCallInputs(),
+            exception=RuntimeError("[181001] Error code: 402 - Insufficient Balance"),
+        )
+        ctx.bind_steering_queue(queue)
+        await rail.on_model_exception(ctx)
+        await rail.after_model_call(ctx)
+
+    assert host.delivered == []
+    assert queue.empty()
+    assert reported == [Severity.MEDIUM, Severity.HIGH]
 
 
 class TestLocalSteering:
