@@ -14,7 +14,7 @@ import uuid
 import pytest
 
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
-from openjiuwen.core.graph.store import create_state, create_serializer
+from openjiuwen.core.graph.store import RestrictedUnpicklingError, create_state, create_serializer
 from openjiuwen.core.graph.store.serde import _RestrictedUnpickler
 from openjiuwen.core.session.checkpointer.step_delta import RangeDelta, StepRecord
 from openjiuwen.core.session.vcs.models import MessageDelta, StateDelta
@@ -73,8 +73,56 @@ def test_restricted_unpickler_rejects_malicious_payload(payload):
 
 def test_restricted_unpickler_rejects_custom_class():
     payload = pickle.dumps(_CustomClass(1))
-    with pytest.raises(pickle.UnpicklingError):
+    with pytest.raises(RestrictedUnpicklingError):
         _SERDE.loads_typed(("pickle", payload))
+
+
+def test_restricted_unpickling_error_is_dedicated_unpickling_error():
+    assert issubclass(RestrictedUnpicklingError, pickle.UnpicklingError)
+    with pytest.raises(RestrictedUnpicklingError, match="Forbidden pickle global"):
+        _SERDE.loads_typed(("pickle", _payload(builtins.eval, ("1 + 1",))))
+
+
+def test_restricted_unpickler_rejects_non_type_builtin_global(monkeypatch):
+    """builtins 分支也必须校验是类型，不能因名字在白名单就放行函数/属性。"""
+    import openjiuwen.core.graph.store.serde as serde_module
+
+    monkeypatch.setattr(
+        serde_module,
+        "_ALLOWED_BUILTIN_NAMES",
+        serde_module._ALLOWED_BUILTIN_NAMES | {"eval"},
+    )
+    with pytest.raises(RestrictedUnpicklingError, match="not a type: builtins.eval"):
+        _RestrictedUnpickler(io.BytesIO(b"cbuiltins\neval\n.")).load()
+
+
+def test_restricted_unpickler_getattr_only_supports_enum_members():
+    """Python 3.11+ 枚举 pickle 使用 getattr，但只能解析枚举成员，不能变成通用 getattr。"""
+    payload = _payload(builtins.getattr, ("abc", "upper"))
+    with pytest.raises(RestrictedUnpicklingError, match="Forbidden pickle getattr target"):
+        _SERDE.loads_typed(("pickle", payload))
+
+
+@pytest.mark.parametrize(
+    "module,name,error_type",
+    [
+        pytest.param("openjiuwen.missing.module", "Missing", ModuleNotFoundError, id="missing-module"),
+        pytest.param("collections", "MissingClass", AttributeError, id="missing-attribute"),
+    ],
+)
+def test_restricted_unpickler_wraps_import_and_getattr_errors(monkeypatch, module, name, error_type):
+    """白名单条目无法导入/取属性时也必须抛专用受限异常并带 module.name 上下文。"""
+    import openjiuwen.core.graph.store.serde as serde_module
+
+    monkeypatch.setattr(
+        serde_module,
+        "_ALLOWED_GLOBALS",
+        serde_module._ALLOWED_GLOBALS | {(module, name)},
+    )
+    payload = f"c{module}\n{name}\n.".encode()
+    with pytest.raises(RestrictedUnpicklingError, match=rf"{module}\.{name}") as exc_info:
+        _RestrictedUnpickler(io.BytesIO(payload)).load()
+    assert isinstance(exc_info.value.__cause__, error_type)
 
 
 @pytest.mark.parametrize(
@@ -258,6 +306,9 @@ _CHECKPOINT_STATE_TYPES = [
     ("openjiuwen.core.single_agent.agents.react_agent", "InterruptionState"),
     ("openjiuwen.core.common.constants.enums", "TaskType"),
     ("openjiuwen.core.context_engine.schema.messages", "OffloadUserMessage"),
+    ("openjiuwen.core.context_engine.schema.messages", "OffloadAssistantMessage"),
+    ("openjiuwen.core.context_engine.schema.messages", "OffloadSystemMessage"),
+    ("openjiuwen.core.context_engine.schema.messages", "OffloadToolMessage"),
     ("openjiuwen.core.session.interaction.interactive_input", "InteractiveInput"),
     ("openjiuwen.core.single_agent.interrupt.state", "ToolInterruptEntry"),
     ("openjiuwen.core.single_agent.interrupt.state", "InterruptAnswer"),

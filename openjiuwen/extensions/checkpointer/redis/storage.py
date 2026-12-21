@@ -14,6 +14,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.graph.store import (
     create_serializer,
     GraphState,
+    RestrictedUnpicklingError,
     Serializer,
     Store,
 )
@@ -80,6 +81,9 @@ class BaseRedisStorage(Storage, ABC):
         dump_type_str = self._decode_dump_type(dump_type)
         try:
             return self._serde.loads_typed((dump_type_str, blob))
+        except RestrictedUnpicklingError as e:
+            logger.error(f"Restricted unpickler rejected state; keeping stored blob: {e}")
+            raise
         except Exception as e:
             logger.error(f"Failed to deserialize state: {e}")
             return None
@@ -360,15 +364,17 @@ class WorkflowStorage(BaseRedisStorage):
                 f"for workflow {workflow_id}, session {session_id}")
             return
 
-        # Recover state
+        # Deserialize both state and updates before mutating the session so a
+        # restricted unpickler rejection fails closed without half-restored state.
+        state = None
         state_dump_type, state_blob = results[0], results[1]
         state_dump_type_str = self._decode_dump_type(state_dump_type)
 
         if state_blob and state_dump_type_str and state_dump_type_str != "empty":
             try:
                 state = self._deserialize_state(state_dump_type_str, state_blob)
-                if state is not None:
-                    session.state().set_state(state)
+            except RestrictedUnpicklingError:
+                raise
             except Exception as e:
                 logger.error(f"Failed to deserialize state for workflow {workflow_id}, session {session_id}: {e}")
                 # Continue execution even if state deserialization fails
@@ -376,25 +382,31 @@ class WorkflowStorage(BaseRedisStorage):
                 # Always refresh TTL if data was read, even if deserialization failed
                 await self._refresh_ttl([state_dump_type_key, state_blob_key], "workflow", workflow_id)
 
-        # Process interactive inputs
-        if inputs is not None:
-            self._process_interactive_inputs(session, inputs)
-
-        # Recover updates
+        updates = None
         updates_dump_type, updates_blob = results[2], results[3]
         updates_dump_type_str = self._decode_dump_type(updates_dump_type)
 
         if updates_blob and updates_dump_type_str and updates_dump_type_str != "empty":
             try:
-                state_updates = self._deserialize_state(updates_dump_type_str, updates_blob)
-                if state_updates is not None:
-                    session.state().set_updates(state_updates)
+                updates = self._deserialize_state(updates_dump_type_str, updates_blob)
+            except RestrictedUnpicklingError:
+                raise
             except Exception as e:
                 logger.error(f"Failed to deserialize updates for workflow {workflow_id}, session {session_id}: {e}")
                 # Continue execution even if updates deserialization fails
             finally:
                 # Always refresh TTL for updates keys if data was read, even if deserialization failed
                 await self._refresh_ttl([updates_dump_type_key, updates_blob_key], "workflow updates", workflow_id)
+
+        if state is not None:
+            session.state().set_state(state)
+
+        # Process interactive inputs
+        if inputs is not None:
+            self._process_interactive_inputs(session, inputs)
+
+        if updates is not None:
+            session.state().set_updates(updates)
 
     async def clear(self, workflow_id: str, session_id: str):
         state_dump_type_key = build_key_with_namespace(
@@ -582,6 +594,9 @@ class GraphStore(Store):
             return None
         try:
             return self._serde.loads_typed((dump_type, blob))
+        except RestrictedUnpicklingError as e:
+            logger.error(f"Restricted unpickler rejected graph state; keeping stored blob: {e}")
+            raise
         except Exception as e:
             logger.error(f"Failed to deserialize graph state: {e}")
             return None

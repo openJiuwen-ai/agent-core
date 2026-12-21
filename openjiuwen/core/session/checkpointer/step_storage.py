@@ -26,7 +26,10 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from openjiuwen.core.common.logging import LogEventType, session_logger
-from openjiuwen.core.graph.store import create_serializer
+from openjiuwen.core.graph.store import (
+    create_serializer,
+    RestrictedUnpicklingError,
+)
 from openjiuwen.core.session.checkpointer.base import build_key_with_namespace, safe_agent_id
 from openjiuwen.core.session.checkpointer.step_delta import (
     StepKind,
@@ -241,6 +244,16 @@ class AgentStepStorage:
         for index, store_key in enumerate(exact):
             try:
                 records.append((self._seq_of(store_key, prefix), self._deserialize(raw[store_key])))
+            except RestrictedUnpicklingError as exc:
+                session_logger.error(
+                    "Agent step record rejected by restricted unpickler; preserving stored records",
+                    event_type=LogEventType.CHECKPOINT_ERROR,
+                    session_id=sid,
+                    agent_id=aid,
+                    error_message=str(exc),
+                    metadata={"storage_type": "persistence", "key": store_key, "fail_closed": True},
+                )
+                raise
             except Exception as exc:
                 doomed = exact[index:]
                 await self._kv_store.batch_delete(doomed)

@@ -8,6 +8,7 @@ import io
 import json
 import pickle
 from abc import ABC, abstractmethod
+from enum import Enum
 from typing import Any
 
 
@@ -61,6 +62,10 @@ _ALLOWED_BUILTIN_NAMES = frozenset({
     "TimeoutError",
     "StopIteration",
 })
+
+class RestrictedUnpicklingError(pickle.UnpicklingError):
+    """受限反序列化拒绝未授权全局名，或白名单条目无法解析时抛出。"""
+
 
 # 显式白名单：只允许精确的 (module, name) 数据模型/安全值类型，禁止按模块前缀放行。
 # 不能只判断 openjiuwen.* 前缀：pickle 的 GLOBAL/REDUCE 可以调用任意模块级函数。
@@ -124,6 +129,9 @@ _ALLOWED_GLOBALS = frozenset({
     ("openjiuwen.core.single_agent.agents.react_agent", "InterruptionState"),
     ("openjiuwen.core.common.constants.enums", "TaskType"),
     ("openjiuwen.core.context_engine.schema.messages", "OffloadUserMessage"),
+    ("openjiuwen.core.context_engine.schema.messages", "OffloadAssistantMessage"),
+    ("openjiuwen.core.context_engine.schema.messages", "OffloadSystemMessage"),
+    ("openjiuwen.core.context_engine.schema.messages", "OffloadToolMessage"),
     # pre_agent_execute 把 callers 传入的 InteractiveInput 写进 session state，
     # HITL 中断时随 checkpoint 落盘，恢复时同样需要反序列化。
     ("openjiuwen.core.session.interaction.interactive_input", "InteractiveInput"),
@@ -148,17 +156,64 @@ _ALLOWED_GLOBALS = frozenset({
 })
 
 
+def _restricted_enum_getattr(obj: Any, name: str) -> Any:
+    """Python 3.11+ 用 getattr(EnumCls, 'MEMBER') 序列化枚举成员，这里只放行枚举成员解析。"""
+    if not (isinstance(obj, type) and issubclass(obj, Enum)):
+        raise RestrictedUnpicklingError(
+            f"Forbidden pickle getattr target: {type(obj).__name__}.{name}"
+        )
+    if not isinstance(name, str) or name.startswith("_"):
+        raise RestrictedUnpicklingError(f"Forbidden pickle enum member: {name!r}")
+    try:
+        member = getattr(obj, name)
+    except AttributeError as exc:
+        raise RestrictedUnpicklingError(
+            f"Failed to resolve allowed pickle enum member: {obj.__module__}.{obj.__qualname__}.{name}"
+        ) from exc
+    if not isinstance(member, obj):
+        raise RestrictedUnpicklingError(
+            f"Forbidden pickle enum member: {obj.__module__}.{obj.__qualname__}.{name}"
+        )
+    return member
+
+
 class _RestrictedUnpickler(pickle.Unpickler):
     """只反序列化显式白名单内的基础类型、标准库值类型和仓库数据模型。"""
 
+    @staticmethod
+    def _resolve_type(module: str, name: str):
+        try:
+            if module == "builtins":
+                obj = getattr(builtins, name)
+            else:
+                obj = getattr(importlib.import_module(module), name)
+        except Exception as exc:
+            raise RestrictedUnpicklingError(
+                f"Failed to resolve allowed pickle global {module}.{name}: {exc}"
+            ) from exc
+        if not isinstance(obj, type):
+            raise RestrictedUnpicklingError(
+                f"Allowed pickle global is not a type: {module}.{name}"
+            )
+        return obj
+
     def find_class(self, module: str, name: str):
-        if module == "builtins" and name in _ALLOWED_BUILTIN_NAMES:
-            return getattr(builtins, name)
+        if module == "builtins":
+            if name == "getattr":
+                # 不返回内建 getattr，只返回仅支持枚举成员解析的安全实现。
+                return _restricted_enum_getattr
+            if name not in _ALLOWED_BUILTIN_NAMES:
+                raise RestrictedUnpicklingError(f"Forbidden pickle global: {module}.{name}")
+            return self._resolve_type(module, name)
         if (module, name) in _ALLOWED_GLOBALS:
-            obj = getattr(importlib.import_module(module), name)
-            if isinstance(obj, type):
-                return obj
-        raise pickle.UnpicklingError(f"Forbidden pickle global: {module}.{name}")
+            return self._resolve_type(module, name)
+        raise RestrictedUnpicklingError(f"Forbidden pickle global: {module}.{name}")
+
+    def load(self):
+        result = super().load()
+        if result is _restricted_enum_getattr:
+            raise RestrictedUnpicklingError("Forbidden pickle global: builtins.getattr")
+        return result
 
 
 class PickleSerializer(Serializer):
