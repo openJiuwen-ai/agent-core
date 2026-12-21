@@ -245,3 +245,26 @@ decrypt_memory_if_needed(key, ciphertext) ->
   crypt.decrypt(key, ciphertext) -> 返回明文字符串
   解密异常 -> 记录 warning 日志 -> 返回 ciphertext
 ```
+
+---
+
+## 相关：Windows DPAPI 字节接口
+
+不需要注册加密器的 Windows 调用方可以直接使用 `openjiuwen.core.common.security.windows_dpapi`：
+
+```python
+from openjiuwen.core.common.security.windows_dpapi import protect_data, unprotect_data
+
+ciphertext = protect_data(
+    b"plaintext",
+    context="my-application",
+    optional_entropy=b"record-specific context",
+)
+plaintext = unprotect_data(
+    ciphertext,
+    context="my-application",
+    optional_entropy=b"record-specific context",
+)
+```
+
+两个接口均只接受并返回 `bytes`，使用 CurrentUser 范围且禁止系统 UI。`context` 是解密时会核对的描述；`optional_entropy` 用于绑定调用方记录上下文，解密必须传入相同值。非 Windows、系统加解密失败、描述或附加上下文不匹配都会显式抛出 `DPAPIError` 的子类，不会返回原文或回退到其他格式。

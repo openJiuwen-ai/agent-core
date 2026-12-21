@@ -10,6 +10,7 @@ for persistent storage, supporting any KV store implementation (shelve, database
 
 import base64
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from pathlib import Path
 from typing import (
     Any,
@@ -66,19 +67,37 @@ class BaseStorage(Storage, ABC):
     This class uses BaseKVStore interface and does not depend on specific implementations.
     """
 
-    def __init__(self, kv_store: BaseKVStore):
+    def __init__(self, kv_store: BaseKVStore, codec=None):
         """
         Initialize BaseStorage with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
-            ttl (Optional[dict[str, Any]]): Optional TTL configuration.
+            codec: Optional protected record codec. Omit for legacy behavior.
         """
         self._kv_store = kv_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._codec = codec
+        self._protected = codec is not None
+        self._serde: Optional[Serializer] = None if self._protected else create_serializer("pickle")
 
-    def _serialize_state(self, state: Any) -> Optional[Tuple[str, bytes]]:
+    @staticmethod
+    def _context(session_id: str, namespace: str, entity_id: str, record: str) -> dict[str, str]:
+        return {
+            "session_id": session_id,
+            "namespace": namespace,
+            "entity_id": entity_id,
+            "record": record,
+        }
+
+    def _error_message(self, error: Exception) -> str:
+        return "protected checkpoint operation failed" if self._protected else str(error)
+
+    def _serialize_state(
+            self, state: Any, data_type: Optional[str] = None, context: Optional[dict[str, str]] = None
+    ) -> Optional[Tuple[str, bytes]]:
         """Serialize state and return (dump_type, blob) tuple."""
+        if self._protected:
+            return self._codec.dumps(state, data_type=data_type, context=context)
         return self._serde.dumps_typed(state)
 
     def _decode_dump_type(self, dump_type: Any) -> str:
@@ -87,8 +106,18 @@ class BaseStorage(Storage, ABC):
             return dump_type.decode("utf-8")
         return dump_type if dump_type is not None else ""
 
-    def _deserialize_state(self, dump_type: Any, blob: Any) -> Any:
+    def _deserialize_state(
+            self,
+            dump_type: Any,
+            blob: Any,
+            data_type: Optional[str] = None,
+            context: Optional[dict[str, str]] = None,
+    ) -> Any:
         """Deserialize state from (dump_type, blob) tuple."""
+        if self._protected:
+            if dump_type is None and blob is None:
+                return None
+            return self._codec.loads(dump_type, blob, data_type=data_type, context=context)
         if dump_type is None or blob is None:
             return None
         # Decode dump_type if needed
@@ -105,7 +134,7 @@ class BaseStorage(Storage, ABC):
             session_logger.error(
                 "Failed to deserialize state",
                 event_type=LogEventType.CHECKPOINT_ERROR,
-                error_message=str(e),
+                error_message=self._error_message(e),
                 metadata={"operation": "deserialize"}
             )
             return None
@@ -175,7 +204,11 @@ class BaseSingleStateStorage(BaseStorage, ABC):
         session_id = session.session_id()
         entity_id = self._get_entity_id(session)
 
-        state_blob = self._serialize_state(state)
+        state_blob = self._serialize_state(
+            state,
+            data_type=self._data_type,
+            context=self._context(session_id, self._namespace, entity_id, "state"),
+        )
         if not state_blob:
             session_logger.warning(
                 f"Failed to serialize {self._entity_label} state",
@@ -200,7 +233,7 @@ class BaseSingleStateStorage(BaseStorage, ABC):
         except Exception as e:
             session_logger.error(
                 f"Failed to save {self._entity_label} state",
-                error_message=str(e),
+                error_message=self._error_message(e),
                 **self._log_kwargs(session_id, entity_id, "save"),
             )
             raise
@@ -217,6 +250,9 @@ class BaseSingleStateStorage(BaseStorage, ABC):
         results = await pipeline.execute()
 
         if len(results) != self._KEY_NUMS:
+            if self._protected:
+                from openjiuwen.core.session.checkpointer.protected_codec import CheckpointProtectionError
+                raise CheckpointProtectionError("Incomplete protected checkpoint result")
             session_logger.debug(
                 f"Unexpected key count during {self._entity_label} state recovery",
                 event_type=LogEventType.CHECKPOINT_RESTORE,
@@ -227,7 +263,12 @@ class BaseSingleStateStorage(BaseStorage, ABC):
             return
 
         dump_type, blob = results[0], results[1]
-        state = self._deserialize_state(dump_type, blob)
+        state = self._deserialize_state(
+            dump_type,
+            blob,
+            data_type=self._data_type,
+            context=self._context(session_id, self._namespace, entity_id, "state"),
+        )
         if state is None:
             session_logger.debug(
                 f"No {self._entity_label} state found",
@@ -250,7 +291,7 @@ class BaseSingleStateStorage(BaseStorage, ABC):
         except Exception as e:
             session_logger.error(
                 f"Failed to set {self._entity_label} state",
-                error_message=str(e),
+                error_message=self._error_message(e),
                 **self._log_kwargs(session_id, entity_id, "set_state"),
             )
             raise
@@ -281,6 +322,9 @@ class BaseSingleStateStorage(BaseStorage, ABC):
         if len(results) != self._KEY_NUMS:
             return False
 
+        if self._protected and any(results) and not all(results):
+            from openjiuwen.core.session.checkpointer.protected_codec import CheckpointProtectionError
+            raise CheckpointProtectionError("Incomplete protected checkpoint keys")
         # Both keys must exist for the state to be considered existing
         return results[0] is True and results[1] is True
 
@@ -288,6 +332,7 @@ class BaseSingleStateStorage(BaseStorage, ABC):
 class AgentStorage(BaseSingleStateStorage):
     """Agent state storage using BaseKVStore."""
 
+    _data_type = "agent"
     _namespace = SESSION_NAMESPACE_AGENT
     _entity_label = "agent"
     _state_blobs_key = "agent_state_blobs"
@@ -306,6 +351,7 @@ class AgentStorage(BaseSingleStateStorage):
 class AgentTeamStorage(BaseSingleStateStorage):
     """Agent team global state storage using BaseKVStore."""
 
+    _data_type = "agent_team"
     _namespace = SESSION_NAMESPACE_AGENT_TEAM
     _entity_label = "agent_team"
     _state_blobs_key = "agent_team_state_blobs"
@@ -358,7 +404,11 @@ class WorkflowStorage(BaseStorage):
         pipeline = self._kv_store.pipeline()
         has_operations = False
 
-        state_blob = self._serialize_state(state)
+        state_blob = self._serialize_state(
+            state,
+            data_type="workflow_state",
+            context=self._context(session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, "state"),
+        )
         if state_blob:
             dump_type, blob = state_blob
             dump_type_key = build_key_with_namespace(
@@ -380,7 +430,11 @@ class WorkflowStorage(BaseStorage):
             )
 
         updates = session.state().get_updates()
-        updates_blob = self._serialize_state(updates)
+        updates_blob = self._serialize_state(
+            updates,
+            data_type="workflow_updates",
+            context=self._context(session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, "updates"),
+        )
         if updates_blob:
             dump_type, blob = updates_blob
             dump_type_key = build_key_with_namespace(
@@ -409,7 +463,7 @@ class WorkflowStorage(BaseStorage):
                     event_type=LogEventType.CHECKPOINT_ERROR,
                     session_id=session_id,
                     workflow_id=workflow_id,
-                    error_message=str(e),
+                    error_message=self._error_message(e),
                     metadata={"operation": "save", "storage_type": "persistence"}
                 )
                 raise
@@ -439,6 +493,9 @@ class WorkflowStorage(BaseStorage):
         results = await pipeline.execute()
 
         if len(results) != self._KEY_NUMS:
+            if self._protected:
+                from openjiuwen.core.session.checkpointer.protected_codec import CheckpointProtectionError
+                raise CheckpointProtectionError("Incomplete protected workflow checkpoint result")
             session_logger.warning(
                 "Unexpected key count during workflow state recovery",
                 event_type=LogEventType.CHECKPOINT_RESTORE,
@@ -446,6 +503,51 @@ class WorkflowStorage(BaseStorage):
                 workflow_id=workflow_id,
                 metadata={"expected_keys": self._KEY_NUMS, "actual_keys": len(results)}
             )
+            return
+
+        state_dump_type, state_blob = results[0], results[1]
+        if self._protected:
+            state_missing = state_dump_type is None and state_blob is None
+            updates_missing = results[2] is None and results[3] is None
+            if state_missing != updates_missing:
+                from openjiuwen.core.session.checkpointer.protected_codec import CheckpointProtectionError
+                raise CheckpointProtectionError("Incomplete protected workflow checkpoint")
+            state = self._deserialize_state(
+                state_dump_type,
+                state_blob,
+                data_type="workflow_state",
+                context=self._context(session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, "state"),
+            )
+            state_updates = self._deserialize_state(
+                results[2],
+                results[3],
+                data_type="workflow_updates",
+                context=self._context(session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, "updates"),
+            )
+            previous_state = deepcopy(session.state().get_state())
+            previous_updates = deepcopy(session.state().get_updates())
+            previous_state_object = None
+            if getattr(session, "_state", None) is session.state():
+                try:
+                    previous_state_object = deepcopy(session._state)
+                except Exception:
+                    # Custom state objects may not be copyable; use their public setters below.
+                    previous_state_object = None
+            try:
+                if state is not None:
+                    session.state().set_state(state)
+                if inputs is not None:
+                    self._process_interactive_inputs(session, inputs)
+                if state_updates is not None:
+                    session.state().set_updates(state_updates)
+            except Exception:
+                # Restore the whole object when possible so empty dictionaries also roll back.
+                if previous_state_object is not None:
+                    session._state = previous_state_object
+                else:
+                    session.state().set_updates(previous_updates)
+                    session.state().set_state(previous_state)
+                raise
             return
 
         # Recover state
@@ -463,7 +565,7 @@ class WorkflowStorage(BaseStorage):
                     event_type=LogEventType.CHECKPOINT_ERROR,
                     session_id=session_id,
                     workflow_id=workflow_id,
-                    error_message=str(e),
+                    error_message=self._error_message(e),
                     metadata={"operation": "deserialize_state"}
                 )
 
@@ -486,7 +588,7 @@ class WorkflowStorage(BaseStorage):
                     event_type=LogEventType.CHECKPOINT_ERROR,
                     session_id=session_id,
                     workflow_id=workflow_id,
-                    error_message=str(e),
+                    error_message=self._error_message(e),
                     metadata={"operation": "deserialize_updates"}
                 )
 
@@ -546,6 +648,12 @@ class WorkflowStorage(BaseStorage):
         if len(results) != self._KEY_NUMS:
             return False
 
+        if self._protected:
+            if any(results) and not all(results):
+                from openjiuwen.core.session.checkpointer.protected_codec import CheckpointProtectionError
+                raise CheckpointProtectionError("Incomplete protected workflow checkpoint keys")
+            return all(results)
+
         # At least state keys must exist for the workflow state to be considered existing
         # Updates are optional, so we only require state keys to exist
         return results[0] is True and results[1] is True
@@ -563,18 +671,37 @@ class GraphStore(Store):
     _DATA_VALUE = "checkpoint_data_value"
     _KEY_NUMS = 2
 
-    def __init__(self, kv_store: BaseKVStore) -> None:
+    def __init__(self, kv_store: BaseKVStore, codec=None) -> None:
         """
         Initialize GraphStore with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
+            codec: Optional protected record codec. Omit for legacy behavior.
         """
         self._kv_store = kv_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._codec = codec
+        self._protected = codec is not None
+        self._serde: Optional[Serializer] = None if self._protected else create_serializer("pickle")
 
-    def _serialize_graph_state(self, graph_state: GraphState) -> Optional[Tuple[str, bytes]]:
+    @staticmethod
+    def _context(session_id: str, ns: str) -> dict[str, str]:
+        return {
+            "session_id": session_id,
+            "namespace": WORKFLOW_NAMESPACE_GRAPH,
+            "entity_id": ns,
+            "record": "graph",
+        }
+
+    def _error_message(self, error: Exception) -> str:
+        return "protected checkpoint operation failed" if self._protected else str(error)
+
+    def _serialize_graph_state(
+            self, graph_state: GraphState, session_id: str, ns: str
+    ) -> Optional[Tuple[str, bytes]]:
         """Serialize graph state and return (dump_type, blob) tuple."""
+        if self._protected:
+            return self._codec.dumps(graph_state, data_type="graph", context=self._context(session_id, ns))
         return self._serde.dumps_typed(graph_state)
 
     def _decode_dump_type(self, dump_type: Any) -> str:
@@ -583,8 +710,14 @@ class GraphStore(Store):
             return dump_type.decode("utf-8")
         return dump_type if dump_type is not None else ""
 
-    def _deserialize_graph_state(self, dump_type: Any, blob: Any) -> Optional[GraphState]:
+    def _deserialize_graph_state(
+            self, dump_type: Any, blob: Any, session_id: str, ns: str
+    ) -> Optional[GraphState]:
         """Deserialize graph state from (dump_type, blob) tuple."""
+        if self._protected:
+            if dump_type is None and blob is None:
+                return None
+            return self._codec.loads(dump_type, blob, data_type="graph", context=self._context(session_id, ns))
         if not dump_type or blob is None:
             return None
         dump_type_str = self._decode_dump_type(dump_type)
@@ -599,7 +732,7 @@ class GraphStore(Store):
             session_logger.error(
                 "Failed to deserialize graph state",
                 event_type=LogEventType.CHECKPOINT_ERROR,
-                error_message=str(e),
+                error_message=self._error_message(e),
                 metadata={"operation": "deserialize"}
             )
             return None
@@ -618,6 +751,9 @@ class GraphStore(Store):
         results = await pipeline.execute()
 
         if len(results) != self._KEY_NUMS:
+            if self._protected:
+                from openjiuwen.core.session.checkpointer.protected_codec import CheckpointProtectionError
+                raise CheckpointProtectionError("Incomplete protected graph checkpoint result")
             session_logger.error(
                 "Unexpected key count during graph state retrieval",
                 event_type=LogEventType.CHECKPOINT_ERROR,
@@ -627,7 +763,9 @@ class GraphStore(Store):
             return None
 
         _type, _value = results[0], results[1]
-        if not _type or not _value:
+        if self._protected and _type is None and _value is None:
+            return None
+        if not self._protected and (not _type or not _value):
             session_logger.debug(
                 "Graph state not found in KV store",
                 event_type=LogEventType.CHECKPOINT_RESTORE,
@@ -636,7 +774,7 @@ class GraphStore(Store):
             )
             return None
 
-        graph_state = self._deserialize_graph_state(_type, _value)
+        graph_state = self._deserialize_graph_state(_type, _value, session_id, ns)
         if graph_state is None:
             session_logger.debug(
                 "Failed to deserialize graph state",
@@ -649,7 +787,7 @@ class GraphStore(Store):
 
     async def save(self, session_id: str, ns: str, state: GraphState) -> None:
         """Save graph state to KV store."""
-        serialized = self._serialize_graph_state(state)
+        serialized = self._serialize_graph_state(state, session_id, ns)
         if not serialized:
             session_logger.warning(
                 "Failed to serialize graph state",
@@ -684,7 +822,7 @@ class GraphStore(Store):
                 "Failed to save graph state",
                 event_type=LogEventType.CHECKPOINT_ERROR,
                 session_id=session_id,
-                error_message=str(e),
+                error_message=self._error_message(e),
                 metadata={"namespace": ns, "operation": "save", "storage_type": "graph"}
             )
             raise
@@ -730,18 +868,19 @@ class PersistenceCheckpointer(Checkpointer):
     supporting any KV store implementation (shelve, database, etc.).
     """
 
-    def __init__(self, kv_store: BaseKVStore):
+    def __init__(self, kv_store: BaseKVStore, codec=None):
         """
         Initialize PersistenceCheckpointer with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
+            codec: Optional protected record codec shared by every storage path.
         """
         self._kv_store = kv_store
-        self._agent_storage = AgentStorage(kv_store)
-        self._agent_team_storage = AgentTeamStorage(kv_store)
-        self._workflow_storage = WorkflowStorage(kv_store)
-        self._graph_state = GraphStore(kv_store)
+        self._agent_storage = AgentStorage(kv_store, codec=codec)
+        self._agent_team_storage = AgentTeamStorage(kv_store, codec=codec)
+        self._workflow_storage = WorkflowStorage(kv_store, codec=codec)
+        self._graph_state = GraphStore(kv_store, codec=codec)
 
     async def pre_agent_execute(self, session: BaseSession, inputs):
         """Prepare agent execution by recovering agent state."""
@@ -973,6 +1112,12 @@ def _enable_sqlite_wal(engine: AsyncEngine) -> None:
         cursor.close()
 
 
+def _protected_sqlite_path(db_path: str) -> str:
+    """Return a separate sibling path without touching the legacy database."""
+    path = Path(db_path)
+    return str(path.with_name(f"{path.stem}.protected{path.suffix}"))
+
+
 @CheckpointerFactory.register("persistence")
 class PersistenceCheckpointerProvider(CheckpointerProvider):
     """
@@ -985,6 +1130,7 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
             "db_client": AsyncEngine,         # Optional: Pre-configured database engine
             "db_timeout": 30,                 # Optional: SQLite lock wait seconds (default: 30)
             "db_enable_wal": True,            # Optional: Enable SQLite WAL mode (default: True)
+            "enable_protection": False,       # Optional: Windows CurrentUser DPAPI + typed JSON
         }
     """
 
@@ -999,20 +1145,49 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
                 - 'db_client': Pre-configured AsyncEngine instance (optional)
                 - 'db_timeout': Seconds to wait when SQLite DB is locked (default: 30)
                 - 'db_enable_wal': Enable SQLite WAL mode for better concurrency (default: True)
+                - 'enable_protection': Use a separate DPAPI-protected SQLite DB (default: False)
         
         Returns:
             Checkpointer: A PersistenceCheckpointer instance.
         """
         db_type = conf.get("db_type", "sqlite")
         db_path = conf.get("db_path", "checkpointer")
+        enable_protection = conf.get("enable_protection", False)
+        if type(enable_protection) is not bool:
+            raise build_error(StatusCode.CHECKPOINTER_CONFIG_ERROR, reason="enable_protection must be a boolean")
+        if enable_protection and db_type != "sqlite":
+            raise build_error(
+                StatusCode.CHECKPOINTER_CONFIG_ERROR,
+                reason="protected checkpoints require the sqlite backend",
+            )
 
+        codec = None
         if db_type == "sqlite":
             db_client = conf.get("db_client")
+            if enable_protection and db_client is not None:
+                raise build_error(
+                    StatusCode.CHECKPOINTER_CONFIG_ERROR,
+                    reason="protected checkpoints require a separate db_path",
+                )
             if db_client is not None and isinstance(db_client, AsyncEngine):
                 kv_store = DbBasedKVStore(db_client)
             else:
                 if not db_path.endswith(".db"):
                     db_path = f"{db_path}.db"
+                if enable_protection:
+                    if db_path.strip().startswith(":memory:"):
+                        raise build_error(
+                            StatusCode.CHECKPOINTER_CONFIG_ERROR,
+                            reason="protected checkpoints require a file-backed database",
+                        )
+                    db_path = _protected_sqlite_path(db_path)
+                    # Fail at initialization rather than on the first user checkpoint.
+                    from openjiuwen.core.common.security.windows_dpapi import protect_data, unprotect_data
+                    probe = protect_data(b"", context="openjiuwen.checkpoint.initialize")
+                    if unprotect_data(probe, context="openjiuwen.checkpoint.initialize") != b"":
+                        raise RuntimeError("Windows DPAPI initialization verification failed")
+                    from openjiuwen.core.session.checkpointer.protected_codec import ProtectedCheckpointCodec
+                    codec = ProtectedCheckpointCodec()
                 # Ensure parent directory exists; SQLite cannot create it.
                 if db_path and not db_path.strip().startswith(":memory:"):
                     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1032,4 +1207,4 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
             kv_store = ShelveStore(db_path)
         else:
             raise build_error(StatusCode.CHECKPOINTER_CONFIG_ERROR, reason=f"db type[{db_type}] is not supported")
-        return PersistenceCheckpointer(kv_store)
+        return PersistenceCheckpointer(kv_store, codec=codec)

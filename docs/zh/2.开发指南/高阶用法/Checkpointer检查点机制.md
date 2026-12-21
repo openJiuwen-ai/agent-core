@@ -96,6 +96,37 @@ checkpointer = await CheckpointerFactory.create(config)
 - `db_timeout`: SQLite 数据库锁等待超时时间（秒），默认 `30`
 - `db_enable_wal`: 是否启用 SQLite WAL（Write-Ahead Logging）模式，默认 `True`。WAL 模式可提高写入性能
 
+#### Windows 受保护 SQLite 检查点（显式启用）
+
+仅在 Windows 上，可通过 `enable_protection=True` 显式启用 CurrentUser DPAPI 保护：
+
+```python
+from openjiuwen.core.session.checkpointer import CheckpointerFactory
+from openjiuwen.core.session.checkpointer.checkpointer import CheckpointerConfig
+
+config = CheckpointerConfig(
+    type="persistence",
+    conf={
+        "db_type": "sqlite",
+        "db_path": "checkpointer.db",
+        "enable_protection": True,
+        "db_timeout": 30,
+        "db_enable_wal": True,
+    }
+)
+checkpointer = await CheckpointerFactory.create(config)
+```
+
+启用后的行为和边界如下：
+
+- 实际使用同目录下的独立文件 `checkpointer.protected.db`。原 `checkpointer.db` 不会被读取、修改或明文双写，也不会自动迁移旧记录；旧版本仍可按原配置读取旧库。重复初始化会复用同一个受保护文件。
+- Agent、Agent Team、Workflow state、Workflow updates 和 Graph state 使用相同的受保护记录格式。正文先编码为固定类型白名单的 JSON，再由 Windows CurrentUser DPAPI 加密；不使用 pickle，也不支持通过模块名动态导入对象。
+- 每条密文都绑定格式版本、内部数据类型以及 session、命名空间、实体和记录类别。复制到其他记录、篡改、降级为 pickle、损坏或未知格式都会显式失败。Workflow state 和 updates 都验证通过后才会恢复会话。
+- 保存时会先加密并立即解密、解码和重新编码校验，校验成功才覆盖 SQLite 中的旧记录。DPAPI 不可用、非 Windows 环境或保护后校验失败均不会回退为明文。
+- 支持 JSON 标量、二进制、常用容器、图执行状态/消息/中断以及内置模型消息等固定类型。未知自定义类型会保存失败；需要新增类型时必须同步扩展代码白名单和往返测试。
+- DPAPI 的边界是“当前 Windows 用户”。同一用户账户中能够主动调用 DPAPI 的其他程序仍可能解密数据；此模式不等同于独立密钥保险库，也不防止该账户已经被完全控制。
+- 受保护模式要求文件型 SQLite，不能与 `db_client`、`:memory:` 或 Shelve 一起使用。`enable_protection` 缺省及为 `False` 时，路径和原有格式保持完全不变。
+
 # 使用 Shelve 存储
 
 ```
