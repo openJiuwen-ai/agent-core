@@ -513,9 +513,16 @@ async def test_two_rails_same_path_do_not_wipe_each_others_rules(tmp_path):
 def test_rail_inherits_evolution_rail_and_triggers_when_enabled(tmp_path):
     rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
     assert isinstance(rail, EvolutionRail)
-    assert rail._allow_evolution_trigger(EvolutionTriggerPoint.AFTER_INVOKE, ctx=None) is True
-    rail._ttse_config.evolve_enabled = False
+    assert rail._trigger_mode == "review"
     assert rail._allow_evolution_trigger(EvolutionTriggerPoint.AFTER_INVOKE, ctx=None) is False
+    invoke = _make_rail(
+        tmp_path,
+        ScriptedLLM(lambda p: "NONE"),
+        cfg=TTSEConfig(store_path=str(tmp_path / "invoke.json"), trigger_mode="invoke"),
+    )
+    assert invoke._allow_evolution_trigger(EvolutionTriggerPoint.AFTER_INVOKE, ctx=None) is True
+    invoke._ttse_config.evolve_enabled = False
+    assert invoke._allow_evolution_trigger(EvolutionTriggerPoint.AFTER_INVOKE, ctx=None) is False
 
 
 def test_update_llm_replaces_induction_and_detector_clients(tmp_path):
@@ -2344,3 +2351,265 @@ def test_ttse_rail_exported_from_harness_rails() -> None:
 
     assert rails_pkg.TTSERail is TTSERail
     assert "TTSERail" in rails_pkg.__all__
+
+
+def _review_ctx(*, follow_up: bool = False, conversation_id: str = "chat", language: str = "cn", prompts: list | None = None):
+    recorded = prompts if prompts is not None else []
+
+    class _Controller:
+        def enqueue_follow_up(self, prompt: str) -> None:
+            recorded.append(prompt)
+
+    return SimpleNamespace(
+        inputs=SimpleNamespace(
+            is_follow_up=follow_up,
+            conversation_id=conversation_id,
+            system_prompt_builder=SimpleNamespace(language=language),
+        ),
+        extra={},
+        agent=SimpleNamespace(_loop_controller=_Controller()),
+        session=None,
+    ), recorded
+
+
+def test_review_interval_rejects_non_positive(tmp_path):
+    with pytest.raises(ValueError, match="review_interval"):
+        TTSERail(
+            llm=ScriptedLLM(lambda p: "NONE"),
+            model="dummy-model",
+            ttse_config=TTSEConfig(store_path=str(tmp_path / "bank.json")),
+            review_interval=0,
+            trajectory_span_processor=_PROCESSOR,
+        )
+
+
+@pytest.mark.asyncio
+async def test_review_followup_fires_on_the_fifth_ordinary_iteration(tmp_path):
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    ctx, prompts = _review_ctx()
+    for _ in range(4):
+        await rail.after_task_iteration(ctx)
+    assert prompts == []
+    await rail.after_task_iteration(ctx)
+    assert len(prompts) == 1
+    assert prompts[0].startswith("<auto_ttse_evolution_review_followup>")
+    assert "commit_ttse_induction" in prompts[0]
+    assert "不要询问用户" in prompts[0]
+    assert rail._review_non_followup_count == 0
+
+
+@pytest.mark.asyncio
+async def test_followup_heartbeat_and_cron_do_not_count_toward_review(tmp_path):
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    for conversation_id, follow_up in (
+        ("chat", True),
+        ("heartbeat_1", False),
+        ("cron:nightly", False),
+    ):
+        ctx, prompts = _review_ctx(follow_up=follow_up, conversation_id=conversation_id)
+        for _ in range(5):
+            await rail.after_task_iteration(ctx)
+        assert prompts == []
+    assert rail._review_non_followup_count == 0
+
+
+@pytest.mark.asyncio
+async def test_invoke_mode_does_not_self_schedule_review(tmp_path):
+    rail = _make_rail(
+        tmp_path,
+        ScriptedLLM(lambda p: "NONE"),
+        cfg=TTSEConfig(store_path=str(tmp_path / "bank.json"), trigger_mode="invoke"),
+    )
+    ctx, prompts = _review_ctx()
+    for _ in range(5):
+        await rail.after_task_iteration(ctx)
+    assert prompts == []
+
+
+def test_review_protocol_tells_the_model_to_write_without_asking(tmp_path):
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+
+    class _Builder:
+        def __init__(self) -> None:
+            self.sections: dict = {}
+
+        def add_section(self, section) -> None:
+            self.sections[section.name] = section
+
+        def remove_section(self, name: str) -> None:
+            self.sections.pop(name, None)
+
+    builder = _Builder()
+    rail._apply_review_protocol(builder)
+    text = builder.sections["ttse_review_protocol"].content["cn"]
+    assert "commit_ttse_induction" in text
+    assert "不要询问用户" in text
+    rail._ttse_config.evolve_enabled = False
+    rail._apply_review_protocol(builder)
+    assert "ttse_review_protocol" not in builder.sections
+
+
+@pytest.mark.asyncio
+async def test_induce_from_external_snapshot_skips_the_cadence(tmp_path):
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    seen: list[dict] = []
+
+    async def _capture(trajectory, ctx=None, snapshot=None):
+        del trajectory, ctx
+        seen.append(snapshot)
+
+    rail._run_ttse_induction = _capture
+    await rail.induce_from_external_snapshot({"messages": [], "ttse_score": 0.2, "ttse_task_query": "q"})
+    assert seen == [{"messages": [], "ttse_score": 0.2, "ttse_task_query": "q"}]
+    rail._ttse_config.evolve_enabled = False
+    await rail.induce_from_external_snapshot({"ttse_score": 1.0})
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_commit_tool_starts_induction_without_an_approval_state(tmp_path):
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    rail._async_evolution = False
+    rail._current_capture = lambda: SimpleNamespace(session_id="s", member_id=None, team_id=None)
+    rail.get_trajectory = lambda **_kwargs: object()
+    rail._trajectory_to_messages = lambda _trajectory: [{"role": "user", "content": "csv columns are case-sensitive"}]
+    started: list = []
+
+    async def _run(prepared):
+        started.append(prepared)
+
+    rail._safe_run_evolution = _run
+    from openjiuwen.agent_evolving.tools.ttse_commit import create_ttse_commit_tool
+
+    tool = create_ttse_commit_tool(rail)
+    from openjiuwen.core.foundation.tool import ToolExposure
+
+    assert tool.card.exposure is ToolExposure.DIRECT
+    assert tool.card.get_exposure_declared() is True
+    payload = json.loads(await tool.func())
+    assert payload == {"success": True, "status": "started"}
+    assert started[0].ttse_task_query == "csv columns are case-sensitive"
+    assert rail._skip_review_count_this_invoke is True
+    assert not hasattr(rail, "_pending_approval_snapshots")
+
+
+@pytest.mark.asyncio
+async def test_commit_uses_the_rail_capture_when_the_tool_task_has_no_contextvar(tmp_path):
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    rail._async_evolution = False
+    rail._current_capture = lambda: None
+    seen: list = []
+
+    def _trajectory(**kwargs):
+        seen.append(kwargs)
+        return object()
+
+    rail.get_trajectory = _trajectory
+    rail._trajectory_to_messages = lambda _trajectory: [{"role": "user", "content": "csv columns are case-sensitive"}]
+    started: list = []
+
+    async def _run(prepared):
+        started.append(prepared)
+
+    rail._safe_run_evolution = _run
+    active = SimpleNamespace(session_id="sess-a", member_id="agent-a", team_id=None, scope_key=("agent", "sess-a", "agent-a"))
+    other = SimpleNamespace(session_id="sess-b", member_id="agent-b", team_id=None, scope_key=("agent", "sess-b", "agent-b"))
+    rail._active_captures = {object(): active, object(): other}
+
+    skipped = await rail.commit_current_invoke()
+    assert skipped == {"success": False, "status": "skipped"}
+    assert started == []
+
+    session = SimpleNamespace(get_session_id=lambda: "sess-a", get_agent_id=lambda: "agent-a")
+    ctx = AgentCallbackContext(agent=None, session=session)
+    started_payload = await rail.commit_current_invoke(ctx=ctx)
+    assert started_payload == {"success": True, "status": "started"}
+    assert seen == [{"session_id": "sess-a", "member_id": "agent-a", "team_id": None}]
+    assert started[0].ttse_task_query == "csv columns are case-sensitive"
+
+    rail._active_captures = {object(): active}
+    rail._skip_review_count_this_invoke = False
+    from openjiuwen.agent_evolving.tools.ttse_commit import create_ttse_commit_tool
+
+    tool = create_ttse_commit_tool(rail)
+    payload = json.loads(await tool.invoke({}))
+    assert payload == {"success": True, "status": "started"}
+    assert tool.accepts_tool_callback_context is True
+
+
+@pytest.mark.asyncio
+async def test_commit_skips_background_invoke_and_keeps_the_other_capture(tmp_path):
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    rail._async_evolution = False
+    rail._reset_current_scope = lambda: None
+    heartbeat = SimpleNamespace(session_id="heartbeat_1", member_id=None, team_id=None, background=False)
+    user = SimpleNamespace(session_id="web", member_id=None, team_id=None, background=False)
+    current = {"capture": heartbeat}
+    rail._current_capture = lambda: current["capture"]
+
+    await rail._on_before_invoke(_background_ctx("heartbeat_1"))
+    current["capture"] = user
+    await rail._on_before_invoke(_background_ctx("web_session"))
+
+    assert heartbeat.background is True
+    assert user.background is False
+
+    started: list = []
+
+    async def _run(prepared):
+        started.append(prepared)
+
+    rail._safe_run_evolution = _run
+    rail.get_trajectory = lambda **_kwargs: object()
+    rail._trajectory_to_messages = lambda _trajectory: [{"role": "user", "content": "csv columns are case-sensitive"}]
+
+    current["capture"] = heartbeat
+    assert await rail.commit_current_invoke() == {"success": False, "status": "skipped"}
+    assert started == []
+
+    current["capture"] = user
+    assert await rail.commit_current_invoke() == {"success": True, "status": "started"}
+    assert len(started) == 1
+
+
+@pytest.mark.asyncio
+async def test_commit_skips_review_followup_and_keeps_the_real_task_query(tmp_path):
+    from openjiuwen.agent_evolving.prompts.sections.ttse import ttse_review_followup_prompt
+
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    rail._async_evolution = False
+    rail._current_capture = lambda: SimpleNamespace(session_id="s", member_id=None, team_id=None)
+    rail.get_trajectory = lambda **_kwargs: object()
+    followup = ttse_review_followup_prompt("cn")
+    messages = [
+        {"role": "user", "content": "csv columns are case-sensitive"},
+        {"role": "assistant", "content": "noted"},
+        {"role": "user", "content": followup},
+    ]
+    rail._trajectory_to_messages = lambda _trajectory: messages
+    started: list = []
+
+    async def _run(prepared):
+        started.append(prepared)
+
+    rail._safe_run_evolution = _run
+    await rail.commit_current_invoke()
+    assert started[0].ttse_task_query == "csv columns are case-sensitive"
+
+    rail._trajectory_to_messages = lambda _trajectory: [{"role": "user", "content": followup}]
+    rail._last_real_task_query = ""
+    rail._reset_current_scope = lambda: None
+    await rail._on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            inputs=InvokeInputs(query="read the local TTSE doc", conversation_id="s"),
+        )
+    )
+    await rail._on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            inputs=InvokeInputs(query=followup, conversation_id="s"),
+        )
+    )
+    await rail.commit_current_invoke()
+    assert started[1].ttse_task_query == "read the local TTSE doc"

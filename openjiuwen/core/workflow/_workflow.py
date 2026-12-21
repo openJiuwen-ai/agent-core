@@ -133,6 +133,9 @@ async def execute_single_component(
     except GraphInterrupt as e:
         exception = e
         return e.value[0].value
+    except Exception as e:
+        exception = e
+        raise
     finally:
         # 9. Commit all state updates
         node_session.state().commit()
@@ -273,19 +276,19 @@ class BaseWorkflow:
 
     def add_conditional_connection(self, src_comp_id: str, router: Router) -> Self:
         if not src_comp_id:
-            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_comp_id=src_comp_id,
+            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_cmp_id=src_comp_id,
                               reason="src_comp_id cannot be empty or None",
                               workflow=self._workflow_config.card.to_str())
         if not isinstance(src_comp_id, str):
-            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_comp_id=src_comp_id,
+            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_cmp_id=src_comp_id,
                               reason=f"src_comp_id must be a string, got {type(src_comp_id).__name__}",
                               workflow=self._workflow_config.card.to_str())
         if not router:
-            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_comp_id=src_comp_id,
+            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_cmp_id=src_comp_id,
                               reason="router function is required for conditional edges",
                               workflow=self._workflow_config.card.to_str())
         elif not isinstance(router, Callable):
-            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_comp_id=src_comp_id,
+            raise build_error(StatusCode.WORKFLOW_CONDITION_EDGE_INVALID, src_cmp_id=src_comp_id,
                               reason=f"router must be a callable function, got {type(router).__name__}",
                               workflow=self._workflow_config.card.to_str())
         if isinstance(router, BranchRouter):
@@ -535,25 +538,25 @@ class BaseWorkflow:
 
     def _validate_edge(self, src_comp_id: Union[str, list[str]], target_comp_id: str, error_code):
         if not src_comp_id:
-            raise build_error(error_code, src_comp_id=src_comp_id,
-                              target_comp_id=target_comp_id, reason="src_comp_id cannot be empty or None",
+            raise build_error(error_code, src_cmp_id=src_comp_id,
+                              target_cmp_id=target_comp_id, reason="src_comp_id cannot be empty or None",
                               workflow=self._workflow_config.card.to_str())
         if isinstance(src_comp_id, list):
             for idx, comp_id in enumerate(src_comp_id):
                 if not comp_id:
-                    raise build_error(error_code, src_comp_id=src_comp_id,
-                                      target_comp_id=target_comp_id,
-                                      reason="src_comp_id list contains empty or None value at index {idx}",
+                    raise build_error(error_code, src_cmp_id=src_comp_id,
+                                      target_cmp_id=target_comp_id,
+                                      reason=f"src_comp_id list contains empty or None value at index {idx}",
                                       workflow=self._workflow_config.card.to_str())
                 if not isinstance(comp_id, str):
-                    raise build_error(error_code, src_comp_id=src_comp_id,
-                                      target_comp_id=target_comp_id,
-                                      reason="src_comp_id list contains non-string value at index {idx}: "
+                    raise build_error(error_code, src_cmp_id=src_comp_id,
+                                      target_cmp_id=target_comp_id,
+                                      reason=f"src_comp_id list contains non-string value at index {idx}: "
                                              f"{type(comp_id).__name__}",
                                       workflow=self._workflow_config.card.to_str())
         elif not isinstance(src_comp_id, str):
-            raise build_error(error_code, src_comp_id=src_comp_id,
-                              target_comp_id=target_comp_id,
+            raise build_error(error_code, src_cmp_id=src_comp_id,
+                              target_cmp_id=target_comp_id,
                               reason=f"src_comp_id must be a string or list[string], got {type(src_comp_id).__name__}",
                               workflow=self._workflow_config.card.to_str())
 

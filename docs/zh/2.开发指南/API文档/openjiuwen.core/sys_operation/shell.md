@@ -32,6 +32,11 @@ abstractmethod async execute_cmd(
 * **environment**(Dict[str, str], 可选)：自定义环境变量。
 * **options**(Dict[str, Any], 可选)：扩展配置选项。支持以下键值：
   * **encoding**(str, 可选)：输出流的字符编码。默认值：`"utf-8"`。
+  * **observe_windows_elevation**(bool, 可选)：仅限本地 Windows。对明确授权的单条字面量
+    PowerShell `Start-Process -Verb RunAs`，启用后即使省略 `-Wait` 也会等待程序退出，
+    在 stdout 返回启动或子进程状态 JSON。原退出码仍表示外层 Shell 的退出码。默认值：`False`。
+    Bash 和 PowerShell 工具会为受支持的前台调用启用此选项。若程序在 `timeout` 内未退出，
+    `execute_cmd` 报告超时，工具返回 `unknown`，程序可能仍在运行。
 
 **返回**：
 

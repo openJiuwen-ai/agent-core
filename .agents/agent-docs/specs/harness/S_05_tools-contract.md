@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-09 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -107,6 +107,12 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
    - worktree：`WorktreeManager` / `WorktreeConfig` / `WorktreeLifecyclePolicy` +
      `EnterWorktreeTool` / `ExitWorktreeTool`（`tools/worktree/`）。
    - shell：`BashTool` / `PowerShellTool` / `CodeTool`（`tools/shell/` + `code.py`）。
+     本地 Windows 前台 Bash（auto / powershell）及 PowerShell 对可识别的单条字面量
+     `Start-Process -Verb RunAs` 即使省略 `-Wait` 也等待子进程退出，不在启动时返回。
+     超时不代表提权进程已停止。原命令先经权限、白名单、沙箱检查；
+     invoke 与 stream 末态使用同一 `data.windows_elevation`，启动错误码与子进程退出码分离。
+     仅启动阶段的 Win32 1223 表示取消，5 表示访问被拒；无有效状态或等待超时为 unknown。
+     不从普通失败自动提权，不重试，不处理密码。见 [修复记录](../../bugfix/harness/B_20261218_1144_windows-uac-result.md)。
      Bash 前台命令的执行期限统一取输入 `timeout`，经既有校验后默认 300 秒，
      上限由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
      流式执行均直接使用调用方传入的期限，不再读取 `JW_EXECUTE_CMD_MAX_TIMEOUT` 截断。
@@ -321,6 +327,14 @@ class WorktreeLifecyclePolicy(str, Enum): ...
   依次识别 `main/master/develop`、最后才是当前分支）→ 缺失时 fetch → fetch 成功也须再次
   解析 `origin/<branch>`，失败回退本地 HEAD，不用不受控的 `FETCH_HEAD`。两种解析都以已
   解析的固定 SHA 创建工作树，展示元数据保留基线引用名，不切换或修改用户分支。
+
+### EditFileTool 后端条件写
+
+普通编辑仅在文件系统明确声明 `supports_conditional_write=True` 时传入
+`expected_content_sha256`；未声明支持的后端使用普通写入，保留读前检查、文件变更检查及原有编辑锁。
+普通写入的检查与写入之间仍有竞争窗口，不承诺跨进程原子比较更新。
+显式配置 `enable_conditional_writes=True` 的调用仍要求后端支持条件写，否则失败且不执行写入。
+支持条件写的后端继续使用 SHA 校验，版本冲突不得覆盖其他写入者的内容。
 
 ## 数据结构
 

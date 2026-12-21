@@ -15,6 +15,7 @@ import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.local.windows_elevation import observed_launch
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.shell import BaseShellOperation, ShellType
@@ -437,6 +438,27 @@ class ShellOperation(BaseShellOperation):
         creation = None
         process = None
         try:
+            from openjiuwen.core.sys_operation.local.process_launcher import get_process_launcher
+
+            launcher = get_process_launcher()
+            if launcher is not None and os.name == "nt":
+                async def spawn_before_resume(*_argv, **options):
+                    nonlocal creation, process
+                    if use_shell:
+                        spawn = asyncio.create_subprocess_shell(args, **options)
+                    else:
+                        spawn = asyncio.create_subprocess_exec(*args, **options)
+                    creation = asyncio.create_task(spawn)
+                    process = await asyncio.shield(creation)
+                    # The launcher owns the Job and resumes the suspended child.
+                    # Register it before returning control to the launcher.
+                    adopt_shell_process(ticket, process, None)
+                    return process
+
+                argv = ("cmd.exe", "/c", args) if use_shell else args
+                return await launcher(
+                    spawn_before_resume, *argv, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                )
             owner = create_process_owner()
             subprocess_kw = owner.spawn_options() if owner is not None else {}
             if use_shell:
@@ -596,10 +618,21 @@ class ShellOperation(BaseShellOperation):
                 if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
                     lang_encoding = self._get_lang_encoding(system_encoding)
                     exec_env["LANG"] = f"C.{lang_encoding}"
-            proc = await self._create_subprocess(command, actual_cwd, exec_env, shell_type=shell_type_enum)
+            # Apply policy and sandbox checks to the original, unmodified command.
+            launch = command
+            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+            if (options or {}).get("observe_windows_elevation"):
+                if os.name != "nt" or shell_type_enum not in (ShellType.AUTO, ShellType.POWERSHELL):
+                    return _create_exec_cmd_err("Windows elevation requires PowerShell")
+                launch = observed_launch(command)
+                if launch is None:
+                    return _create_exec_cmd_err("Expected one literal Start-Process with explicit -Verb RunAs")
+                shell_type_enum = ShellType.POWERSHELL
+                # The observation script writes UTF-8 JSON, not the console code page.
+                encoding = "utf-8"
+            proc = await self._create_subprocess(launch, actual_cwd, exec_env, shell_type=shell_type_enum)
             track_sid = _track_shell_process(proc)
 
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
             process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
             try:
                 invoke_data = await process_handler.invoke()

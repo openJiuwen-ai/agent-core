@@ -25,6 +25,18 @@ _STATUS_IN_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _HEADING_STATUS_RE = re.compile(r"\b([1-5]\d{2})\b")
+_BILLING_ERROR_MARKERS = (
+    "insufficient balance", "insufficient_balance", "insufficient quota", "insufficient_quota",
+    "account balance is not enough", "payment required", "billing hard limit", "billing_hard_limit",
+    "余额不足", "余额已用完", "欠费", "请先充值", "需要充值",
+)
+
+
+def is_provider_billing_error(text: str, *, status_code: Optional[int] = None) -> bool:
+    """Recognize payment failures without treating ordinary rate limits as billing failures."""
+    return status_code == 402 or _extract_status_from_text(text) == 402 or any(
+        marker in text.lower() for marker in _BILLING_ERROR_MARKERS
+    )
 
 
 def format_provider_exception(exc: BaseException, *, include_exc_type: bool = True) -> str:

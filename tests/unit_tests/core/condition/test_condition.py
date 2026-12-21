@@ -2,16 +2,19 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from openjiuwen.core.common.constants.constant import MAX_EXPRESSION_LENGTH, MAX_AST_DEPTH
+from openjiuwen.core.common.constants.constant import MAX_AST_DEPTH, MAX_EXPRESSION_LENGTH
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.core.workflow import ArrayCondition
-from openjiuwen.core.workflow import Condition, FuncCondition, AlwaysTrue
-from openjiuwen.core.workflow import ExpressionCondition
-from openjiuwen.core.workflow import NumberCondition
 from openjiuwen.core.context_engine import ModelContext
 from openjiuwen.core.graph.executable import Input
-from openjiuwen.core.session import BaseSession
-from openjiuwen.core.session import CommitState
+from openjiuwen.core.session import BaseSession, CommitState
+from openjiuwen.core.workflow import (
+    AlwaysTrue,
+    ArrayCondition,
+    Condition,
+    ExpressionCondition,
+    FuncCondition,
+    NumberCondition,
+)
 
 
 class TestConditionBase:
@@ -263,6 +266,41 @@ class TestExpressionCondition(TestConditionBase):
 
         # Verify results
         assert result is True
+
+    def test_expression_condition_short_circuits_and_guard(self):
+        """Guards like "${a} && ${a}[0] == 1" must not evaluate later operands
+        once the left side settles the result (empty list must not crash);
+        the condition yields a real bool, like Python's truthiness."""
+        expression = "${a} && ${a}[0] == 1"
+        self.mock_state.get_global.side_effect = lambda x: [] if x == "a" else None
+
+        expr_condition = ExpressionCondition(expression)
+
+        assert expr_condition.invoke({}, self.mock_session) is False
+
+    def test_expression_condition_short_circuits_division_guard(self):
+        """Zero guards like "${b} != 0 && 10 / ${b} > 1" must skip the division
+        when the left operand already decides the outcome."""
+        expression = "${b} != 0 && 10 / ${b} > 1"
+        self.mock_state.get_global.side_effect = lambda x: 0 if x == "b" else None
+
+        expr_condition = ExpressionCondition(expression)
+
+        assert expr_condition.invoke({}, self.mock_session) is False
+
+    def test_expression_condition_bool_op_keeps_python_value_semantics(self):
+        """Bool ops keep Python truthiness semantics: falsy `and` operands
+        short-circuit to False, truthy `or` operands short-circuit to True."""
+        self.mock_state.get_global.side_effect = lambda x: {"a": [], "b": 3}.get(x)
+
+        expr_and = ExpressionCondition("${a} && ${b}")
+        assert expr_and.invoke({}, self.mock_session) is False
+
+        expr_or = ExpressionCondition("${a} || ${b}")
+        assert expr_or.invoke({}, self.mock_session) is True
+
+        expr_or_last = ExpressionCondition("${a} || ${a}")
+        assert expr_or_last.invoke({}, self.mock_session) is False
 
     def test_expression_condition_trace_info(self):
         """Test ExpressionCondition's trace_info method"""

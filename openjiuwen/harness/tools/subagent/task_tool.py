@@ -35,6 +35,7 @@ from openjiuwen.core.single_agent.rail.base import (
     reset_usage_delegation,
 )
 from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
+from openjiuwen.extensions.observability.semconv import DEFAULT_EXECUTION_SUBJECT_ID
 from openjiuwen.harness.execution_subject import (
     ExecutionSubject,
     current_execution_subject,
@@ -230,6 +231,11 @@ class TaskTool(Tool):
         self.language = language
         self._active_browser_queries: set[tuple[str, str]] = set()
         self.set_allowed_subagent_types(allowed_subagent_types)
+
+    @property
+    def allowed_subagent_types(self) -> frozenset[str] | None:
+        """Return the current dispatch allowlist, or None for all configured types."""
+        return self._allowed_subagent_types
 
     def set_allowed_subagent_types(
         self,
@@ -1054,7 +1060,7 @@ class TaskTool(Tool):
         succeeded = False
         child_session: Session | None = None
         parent_subject = current_execution_subject()
-        parent_subject_id = parent_subject.subject_id if parent_subject else "main"
+        parent_subject_id = parent_subject.subject_id if parent_subject else DEFAULT_EXECUTION_SUBJECT_ID
         subject = ExecutionSubject(
             subject_id=f"subagent:{uuid.uuid4().hex}",
             display_name=str(getattr(getattr(subagent, "card", None), "name", None) or normalized_type),

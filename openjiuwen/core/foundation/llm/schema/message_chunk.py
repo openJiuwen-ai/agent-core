@@ -3,9 +3,10 @@
 
 from typing import Any, List, Optional
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage, AssistantMessage, ToolMessage
+from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 
 
@@ -129,6 +130,15 @@ def merge_pydantic_models(left: Any, right: Any) -> Any:
         return right
 
 
+def merge_reply_metadata(left: dict, right: dict) -> dict:
+    """Merge the ``metadata`` of two chunks of one reply, key by key; ``right`` wins for a shared key.
+
+    A reply's metadata may come from more than one writer (the Responses item collector,
+    a provider's own keys), so neither side's keys are dropped. Values are not merged.
+    """
+    return {**(left or {}), **(right or {})}
+
+
 class BaseMessageChunk(BaseMessage):
     model_config = ConfigDict(arbitrary_types_allowed=True, json_encoders={type(None): lambda _: None})
 
@@ -149,6 +159,10 @@ class BaseMessageChunk(BaseMessage):
 
 
 class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
+    # Typed stream updates, only for a caller that asks (``Model.stream(stream_events=True)``).
+    # Left out of model_dump(), model_dump_json() and repr; merging chunks with + drops them.
+    stream_events: tuple[ModelStreamEvent, ...] = Field(default=(), exclude=True, repr=False)
+
     def __add__(self, other: Any) -> "AssistantMessageChunk":
         if not isinstance(other, AssistantMessageChunk):
             raise TypeError(f"Cannot add AssistantMessageChunk to {type(other)}")
@@ -232,7 +246,7 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
         return AssistantMessageChunk(
             role=self.role,
             content=combined_content,
-            metadata=other.metadata or self.metadata,
+            metadata=merge_reply_metadata(self.metadata, other.metadata),
             tool_calls=merged_tool_calls if merged_tool_calls else None,
             usage_metadata=other.usage_metadata or self.usage_metadata,
             finish_reason=merged_finish_reason,
@@ -332,6 +346,20 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
         if self.reasoning_content:
             return True
         return any(call.name or call.arguments for call in self.tool_calls or ())
+
+    def carries_only_stream_events(self) -> bool:
+        """Return whether this chunk holds typed stream updates and nothing else.
+
+        Such chunks reach only a caller that asks for updates. They hold no model output,
+        usage or finish reason, so stream timing, chunk counts and traces skip them.
+        """
+        if not self.stream_events:
+            return False
+        return all(
+            getattr(self, name) == field.get_default(call_default_factory=True)
+            for name, field in type(self).model_fields.items()
+            if name != "stream_events"
+        )
 
 
 def _concat_token_ids(left: Any, right: Any) -> Any:

@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_01 / package-loading` |
 | 关联模块 | `openjiuwen/core/extension/`；消费方包括管理事件 Core Handler 与宿主启动逻辑 |
-| 最近一次修订日期 | 2026-12-12 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联 feature | [F_01](../features/F_01_package-source.md)、[F_02](../features/F_02_plan-runtime.md)、[F_06](../features/F_06_package-enable.md) |
 | 设计依据 | [设计概览](../designs/extension-overview.md)、[详细架构](../designs/extension-architecture.md)、[开发计划](../designs/extension-development-plan.md) |
 
@@ -60,9 +60,17 @@
 9. 可选的 `mcp.json` 与 `manifest.json` 同级。顶层只允许 `mcpServers`，其下每个 server 名匹配 `^[a-z][a-z0-9_-]{0,63}$`；条目允许 `client_type`、`server_path`、`params`、`auth_headers`、`auth_query_params`、`include_image_content`，未知字段或非法值使安装失败。`client_type` 默认 `sse`；`stdio` 必须提供非空 `params.command`，非 `stdio` 必须提供 `server_path`。文件缺失表示本包不使用 MCP。
 10. `enable` 是可选布尔字段，省略时按 `true` 处理。它表示安装副本是否参与当前进程的加载与 Handler 发布；`false` 的包保留在安装目录中，但不导入包模块、不登记 Handler 或 MCP 声明。非布尔值使声明非法。
 
-安装来源中省略 `enable` 时，安装副本会补写 `"enable": true`；启动扫描到的旧安装副本也会在加载前补写该字段。该补写只作用于受管安装副本，不修改用户提供的来源目录或 zip。
+在未接入独立开关的宿主中，若安装来源省略 `enable`，安装副本会补写 `"enable": true`；启动扫描到的旧安装副本也会在加载前补写该字段。该补写只作用于受管安装副本，不修改用户提供的来源目录或 zip。
 
 `package.domain` 为可选字符串；设置 `domain` 或 `allowed_domains` 后必须填写非空字符串。匹配保留大小写和首尾字符，不自动修正。`allowed_domains` 由宿主指定；SDK 不固定产品域名。显式安装归属不匹配报 `EXTENSION_DOMAIN_MISMATCH`，启动只过滤合法的其它域包。
+
+#### 宿主如何接管开关和只读目录
+
+宿主可通过 `PackageManager.switches` 保存普通插件的开关。读取结果必须是布尔值，字符串 `"false"` 等非法值会被拒绝。组合包根目录只描述成员，始终不参与加载，宿主的默认开启规则只作用于可运行的插件。未接入的宿主保持原有行为。
+
+- `register_managed_root(..., read_only_store=...)` 校验目录边界、清单身份与版本，只登记明确选中的根目录。扫描目录或由宿主指定启动路径时，都先排除同 ID 的普通副本，再选版本。普通副本包括独立安装的插件和组合包中登记的成员。只读副本固定开启，管理接口不能覆盖、关闭或删除它。
+- `InstallState.read()` 读取安装记录，`update(change)` 在同一把进程间锁内读取、修改并替换文件。修改方保留其他模块的字段。读取失败时不得用空记录覆盖。
+- 宿主可给 `ConflictDiagnostics` 传入同一份 `install_state`，将冲突和暂存开关写入 `conflicts`。重新安装暂存副本时，宿主的 `switches.enabled` 按副本路径和 ID 读取 `disabled` 标记。原文件保持不变。未接入共享记录时继续用独立诊断文件和暂存副本中的开关。
 
 #### 宿主如何接入冲突检测
 

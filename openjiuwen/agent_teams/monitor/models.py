@@ -182,6 +182,8 @@ class MonitorEventType(str, Enum):
     MEMBER_EXECUTION_CHANGED = "member_execution_changed"
     MEMBER_SHUTDOWN = "member_shutdown"
     MEMBER_CANCELED = "member_canceled"
+    MEMBER_PAUSED = "member_paused"
+    MEMBER_RESUMED = "member_resumed"
 
     # Task
     TASK_CREATED = "task_created"

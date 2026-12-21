@@ -5,9 +5,11 @@ from pathlib import Path
 
 import pytest
 
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context import PersonalContext
 from openjiuwen.harness.personal_context import context_pipeline as pipeline
 from openjiuwen.harness.personal_context import personal_context as runtime
+from openjiuwen.harness.personal_context._organization import quality_error
 from openjiuwen.harness.personal_context.models import RawChangeItem
 from openjiuwen.harness.personal_context.source_metadata import upsert_source_metadata
 
@@ -131,6 +133,138 @@ def test_tracked_move_can_reuse_another_moved_pages_original_path():
     after = {"c.md": ("A", "A"), "a.md": ("B", "B")}
     result = pipeline._count_published_nodes(before, after, relocations={"a.md": "c.md", "b.md": "a.md"})
     assert result == {"created_node_count": 0, "updated_node_count": 0, "no_new_content": True}
+
+
+def test_tracked_move_record_survives_later_reuse_of_its_source_path():
+    relocations = {}
+    pipeline._record_context_relocations(relocations, {"a/页.md": "b/页.md"})
+    pipeline._record_context_relocations(relocations, {"b/页.md": "c/页.md"})
+    assert relocations == {"a/页.md": "c/页.md"}
+    pipeline._record_context_relocations(relocations, {"a/页.md": "d/页.md"})
+    assert relocations == {"a/页.md": "c/页.md"}
+
+
+def test_agent_relocation_is_revoked_once_rollback_restores_or_removes_the_move(tmp_path):
+    root = tmp_path / "context"
+    _write(root, "甲/description.md", "# 甲\n")
+    _write(root, "甲/页.md", "# 页\n\n原始正文。\n")
+    _write(root, "乙/description.md", "# 乙\n")
+    context_baseline = pipeline._snapshot_managed_files(root)
+    (root / "甲" / "页.md").replace(root / "乙" / "页.md")
+    relocations = {"甲/页.md": "乙/页.md"}
+
+    pipeline._prune_agent_relocations(relocations, root=root, context_baseline=context_baseline)
+    assert relocations == {"甲/页.md": "乙/页.md"}
+
+    _write(root, "甲/页.md", "# 页\n\n原始正文。\n")
+    pipeline._prune_agent_relocations(relocations, root=root, context_baseline=context_baseline)
+    assert relocations == {}
+
+    (root / "乙" / "页.md").unlink()
+    relocations = {"甲/页.md": "乙/页.md"}
+    pipeline._prune_agent_relocations(relocations, root=root, context_baseline=context_baseline)
+    assert relocations == {}
+
+
+def test_agent_relocation_survives_a_different_page_reusing_the_original_path(tmp_path):
+    root = tmp_path / "context"
+    _write(root, "甲/description.md", "# 甲\n")
+    _write(root, "甲/页.md", "# 页\n\n原始正文。\n")
+    _write(root, "乙/description.md", "# 乙\n")
+    context_baseline = pipeline._snapshot_managed_files(root)
+    (root / "甲" / "页.md").replace(root / "乙" / "页.md")
+    _write(root, "甲/页.md", "# 页\n\n复用旧址的新页。\n")
+    relocations = {"甲/页.md": "乙/页.md"}
+
+    pipeline._prune_agent_relocations(relocations, root=root, context_baseline=context_baseline)
+    assert relocations == {"甲/页.md": "乙/页.md"}
+
+
+def _partial_selection_roots(tmp_path):
+    live = tmp_path / "workspace" / "context"
+    source_root = tmp_path / "workspace" / "source-meta"
+    sources = {
+        logical_id: upsert_source_metadata(
+            source_root,
+            RawChangeItem(
+                logical_id=logical_id, revision_id="1", operation="upsert", title=logical_id,
+                content=f"Body {logical_id}.", original_ref=f"https://example.test/{logical_id}",
+            ),
+            provider="local_files", service_id="notes", observed_at="2026-09-27T00:00:00Z",
+        )
+        for logical_id in ("one", "two")
+    }
+    _write(live, "description.md", "# Context\n\n- [目录](目录/description.md)\n")
+    _write(live, "目录/description.md", "# 目录\n\n- [页一](页一.md)\n- [页二](页二.md)\n")
+    _write(live, "目录/页一.md", f"# 页一\n\n正文一。\n\n[来源](../../source-meta/{sources['one']}.md)\n")
+    _write(live, "目录/页二.md", f"# 页二\n\n正文二。\n\n[来源](../../source-meta/{sources['two']}.md)\n")
+    return live, source_root, sources
+
+
+def test_partial_selection_revokes_relocations_when_no_group_can_be_assigned(tmp_path):
+    live, source_root, sources = _partial_selection_roots(tmp_path)
+    sandbox = tmp_path / "sandbox"
+    root = sandbox / "context"
+    for relative, markdown in (
+        ("description.md", "# Context\n\n- [目录](目录/description.md)\n"),
+        ("目录/description.md", "# 目录\n\n- [页一](页一.md)\n- [页二](页二.md)\n"),
+        ("目录/页一.md", f"# 页一\n\n修订正文一。\n\n[来源](../../source-meta/{sources['one']}.md)\n"),
+        ("目录/页二.md", f"# 页二\n\n修订正文二。\n\n[来源](../../source-meta/{sources['two']}.md)\n"),
+    ):
+        _write(root, relative, markdown)
+    processed = {"documents": [{"logical_id": "one"}, {"logical_id": "two"}]}
+    failure = quality_error(
+        "directory_navigation", "candidate directory navigation is incomplete",
+        paths=["其他目录/页三.md"], exhausted=True,
+    )
+
+    def validate(_text: str, _sandbox: Path) -> list[str]:
+        processed["_agent_validation_error"] = failure
+        return ["candidate directory navigation is incomplete"]
+
+    relocations = {"目录/页一.md": "目录/页一-移动.md"}
+    assert pipeline._select_agent_partial(
+        processed, sandbox=sandbox, baseline_root=live,
+        context_baseline=pipeline._snapshot_managed_files(live), source_root=source_root,
+        final_context_root=live, source_ids=sources, alias_targets={},
+        validate=validate, failure=failure, relocations=relocations,
+    ) is False
+    assert relocations == {}
+    assert set(processed["_organization_errors"]) == {"one", "two"}
+
+
+def test_partial_selection_revokes_relocations_when_the_rollback_cannot_be_validated(tmp_path):
+    live, source_root, sources = _partial_selection_roots(tmp_path)
+    sandbox = tmp_path / "sandbox"
+    root = sandbox / "context"
+    _write(root, "description.md", "# Context\n\n- [目录](目录/description.md)\n")
+    _write(root, "目录/description.md", "# 目录\n\n- [页一](页一.md)\n- [页二](页二.md)\n- [页二移动](页二-移动.md)\n")
+    _write(root, "目录/页一.md", f"# 页一\n\n修订正文一。\n\n[来源](../../source-meta/{sources['one']}.md)\n")
+    _write(root, "目录/页二.md", f"# 页二\n\n复用旧址的新页。\n\n[来源](../../source-meta/{sources['two']}.md)\n")
+    _write(root, "目录/页二-移动.md", f"# 页二\n\n移动后的正文二。\n\n[来源](../../source-meta/{sources['two']}.md)\n")
+    processed = {"documents": [{"logical_id": "one"}, {"logical_id": "two"}]}
+    rejected = quality_error(
+        "directory_navigation", "candidate directory navigation is incomplete",
+        paths=["目录/页一.md"], exhausted=True,
+    )
+    calls = {"count": 0}
+
+    def validate(_text: str, _sandbox: Path) -> list[str]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            processed["_agent_validation_error"] = rejected
+            return ["candidate directory navigation is incomplete"]
+        raise pipeline._publish_error("candidate could not be validated")
+
+    relocations = {"目录/页二.md": "目录/页二-移动.md"}
+    with pytest.raises(BaseError, match="could not be validated"):
+        pipeline._select_agent_partial(
+            processed, sandbox=sandbox, baseline_root=live,
+            context_baseline=pipeline._snapshot_managed_files(live), source_root=source_root,
+            final_context_root=live, source_ids=sources, alias_targets={},
+            validate=validate, failure=rejected, relocations=relocations,
+        )
+    assert relocations == {}
 
 
 @pytest.mark.asyncio

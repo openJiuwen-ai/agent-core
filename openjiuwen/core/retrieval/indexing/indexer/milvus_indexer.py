@@ -166,8 +166,9 @@ class MilvusIndexer(Indexer):
                     use_caption_for_images=config.use_caption_for_images,
                 )
 
+            database_name = kwargs.pop("database_name", None) or self.database_name
             vector_store_config = VectorStoreConfig(
-                store_provider="milvus", collection_name=collection_name, database_name=kwargs.pop("database_name", "")
+                store_provider="milvus", collection_name=collection_name, database_name=database_name
             )
 
             vs_alias = f"{self.milvus_alias}_{collection_name}" if self.milvus_alias else None

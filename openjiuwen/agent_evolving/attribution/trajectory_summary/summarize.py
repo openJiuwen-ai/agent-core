@@ -255,13 +255,16 @@ class _Runner:
                         if context_retries == 0:
                             self.warn("input_truncated", purpose + ": provider context limit; original nodes retained")
                 count = failures.get(category, 0)
-                if count >= cap or delay > 60:
+                if count >= cap:
                     raise
                 failures[category] = count + 1
                 if failures.get("context"):
                     feedback += prompts["shortened"]
                 if category == "rate_limit":
-                    delay = delay or min(60, 2 ** (count + 1))
+                    # Retry-After can legitimately exceed 60s under heavy
+                    # throttling; waiting (clamped) still beats discarding the
+                    # whole retry budget and failing the summary.
+                    delay = min(delay, 60) or min(60, 2 ** (count + 1))
                 elif category in {"timeout", "provider_error", "request_error"}:
                     delay = 0.25 * 2 ** count
             finally:

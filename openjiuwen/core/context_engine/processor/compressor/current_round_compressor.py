@@ -1,5 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+import json
 from typing import Any, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
@@ -19,7 +20,7 @@ from openjiuwen.core.context_engine.processor.compressor.util import (
     message_to_text,
 )
 from openjiuwen.core.foundation.llm import (
-    BaseMessage, AssistantMessage, UserMessage,
+    BaseMessage, AssistantMessage, ToolMessage, UserMessage,
     ModelRequestConfig, ModelClientConfig, Model
 )
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
@@ -584,6 +585,21 @@ class CurrentRoundCompressor(ContextProcessor):
             .replace("{prior_context_and_query}", prior_context_and_query if prior_context_and_query else "(none)")
         )
 
+    @staticmethod
+    def _format_message(msg: BaseMessage) -> str:
+        """One message as a line of the compression prompt: its role, content and tool calls.
+
+        Other fields stay out. They don't help a summary, and ``metadata`` may hold the items a
+        Responses reply saved, sealed reasoning included, which must not reach the compression model.
+        """
+        line = f"role:{msg.role}, content:{msg.content}"
+        if isinstance(msg, AssistantMessage) and msg.tool_calls:
+            calls = [{"id": call.id, "name": call.name, "arguments": call.arguments} for call in msg.tool_calls]
+            line += f", tool_calls:{json.dumps(calls, ensure_ascii=False)}"
+        if isinstance(msg, ToolMessage):
+            line += f", tool_call_id:{msg.tool_call_id}"
+        return line
+
     def _format_recent_context(self, all_context_messages: List[BaseMessage], end_idx: int) -> str:
         """Serialize the raw tail after the compression span as boundary context.
 
@@ -598,7 +614,7 @@ class CurrentRoundCompressor(ContextProcessor):
             recent_messages.append(msg)
         if not recent_messages:
             return ""
-        return "\n".join(f"role:{msg.role}, content:{msg}" for msg in recent_messages)
+        return "\n".join(self._format_message(msg) for msg in recent_messages)
 
     def _format_prior_context_and_query(
             self,
@@ -617,11 +633,11 @@ class CurrentRoundCompressor(ContextProcessor):
             prior_messages = prior_messages[-self._prior_context_window_size:]
 
         for msg in prior_messages:
-            lines.append(f"role:{msg.role}, content:{msg}")
+            lines.append(self._format_message(msg))
 
         if 0 <= current_query_idx < len(all_context_messages):
             query_msg = all_context_messages[current_query_idx]
-            lines.append(f"\n--- Current User Intent ---\nrole:{query_msg.role}, content:{query_msg}")
+            lines.append(f"\n--- Current User Intent ---\n{self._format_message(query_msg)}")
 
         return "\n".join(lines) if lines else ""
 
@@ -861,8 +877,7 @@ class CurrentRoundCompressor(ContextProcessor):
             prior_context_and_query,
         )
 
-        processed_messages = "\n".join([f"role:{msg.role}, content:{msg}"
-            for msg in messages_to_compress])
+        processed_messages = "\n".join(self._format_message(msg) for msg in messages_to_compress)
         filled_prompt = filled_prompt.replace("{selected_messages}", str(processed_messages))
 
         try:

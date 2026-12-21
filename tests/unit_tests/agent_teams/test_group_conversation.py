@@ -71,7 +71,7 @@ async def test_group_mention_selects_delivery_without_discarding(group, monkeypa
     else:
         client.system_one.return_value = {"delivery": {"choice": choice}}
     monkeypatch.setattr("openjiuwen.agent_evolving.attribution.jev.JevClient", lambda **kwargs: client)
-    await post(group, "change the current draft", ["alice"] if mentioned else ["bob"])
+    result = await post(group, "change the current draft", ["alice"] if mentioned else ["bob"])
     await group.handler.on_poll_mailbox(None)
 
     if busy and mentioned:
@@ -81,6 +81,12 @@ async def test_group_mention_selects_delivery_without_discarding(group, monkeypa
     if mentioned:
         group.host.deliver_input.assert_awaited_once()
         assert group.host.deliver_input.call_args.kwargs["use_steer"] is steers
+        saved = await group.db.message.get_message(result.message.message_id)
+        feedback = json.loads(saved.meta)["delivery_feedback"]["alice"]
+        expected = choice if choice in ("steer", "follow_up") else "legacy"
+        assert feedback["mode"] == (expected if busy else "direct")
+        assert feedback["handled"] is True
+        assert feedback["state"] == "submitted"
         assert await group.db.message.get_broadcast_read_at("group", "alice") == 10
     else:
         group.host.deliver_input.assert_not_awaited()

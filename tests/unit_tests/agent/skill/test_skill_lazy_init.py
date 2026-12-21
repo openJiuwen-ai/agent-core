@@ -57,13 +57,13 @@ class TestSkillLazyInit:
 
     @pytest.mark.asyncio
     async def test_register_skill_raises_when_sys_operation_id_missing(self):
-        """register_skill() raises AttributeError when sys_operation_id is None."""
+        """register_skill() reports the missing sys operation instead of AttributeError."""
         agent = self._make_agent()
         agent.configure(self._make_config(sys_operation_id=None))
 
         agent.lazy_init_skill = MagicMock(wraps=agent.lazy_init_skill)
 
-        with pytest.raises(AttributeError):
+        with pytest.raises(ValueError, match="sys_operation_id"):
             await agent.register_skill("/tmp/skills")
 
         agent.lazy_init_skill.assert_called_once()

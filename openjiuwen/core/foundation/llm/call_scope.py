@@ -9,14 +9,9 @@ from another instead of guessing by recency: the input event, every stream
 chunk, the output event and the error event of one request all report the
 same id, and no two concurrent requests ever share one.
 
-Why the id is bound here and not inside the callback handlers:
-``Model.stream`` drives the underlying async generator through
-``asyncio.wait_for``, which runs each ``__anext__`` in its own task. A task
-copies the context, so a ``ContextVar`` bound *inside* a chunk callback is
-discarded the moment that chunk is delivered, and the next chunk starts from
-the context that existed before the stream began. Binding the id in the
-calling frame — before the first ``__anext__`` — puts it in exactly that
-context, which every per-chunk task then inherits.
+The calling frame binds the ID before dispatching to the provider, so
+callbacks can use the same identity from request start through completion.
+Provider tasks inherit this context when they are created.
 """
 
 from __future__ import annotations

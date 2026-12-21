@@ -18,6 +18,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_model_client import (
     ModelParamRule,
     OpenAIModelClient,
 )
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.request_context import disabled_thinking_fallback_scope
 from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, LLMAuthMode
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, ToolMessage
@@ -1068,10 +1069,10 @@ def test_parse_stream_chunk_usage_model_name_falls_back_to_request_config():
 
 
 class TestOpenAIResponsesApiKeyMode:
-    """OpenAIModelClient with api_mode=responses talks to /responses."""
+    """With api_mode=responses, ResponsesModelClient talks to /responses."""
 
     @staticmethod
-    def _make_responses_client() -> OpenAIModelClient:
+    def _make_responses_client(client_class=ResponsesModelClient):
         client_config = ModelClientConfig(
             client_provider="OpenAI",
             api_key="sk-test-key",
@@ -1081,7 +1082,7 @@ class TestOpenAIResponsesApiKeyMode:
             verify_ssl=False,
         )
         request_config = ModelRequestConfig(model="gpt-5.4-mini", temperature=0.2, top_p=0.1)
-        return OpenAIModelClient(request_config, client_config)
+        return client_class(request_config, client_config)
 
     @staticmethod
     def _responses_stream_body() -> bytes:
@@ -1095,7 +1096,7 @@ class TestOpenAIResponsesApiKeyMode:
         ).encode()
 
     def test_uses_responses_api_detects_api_mode(self):
-        assert self._make_responses_client()._uses_responses_api() is True
+        assert self._make_responses_client(OpenAIModelClient)._uses_responses_api() is True
         assert _make_client()._uses_responses_api() is False
 
     @pytest.mark.asyncio
@@ -1232,6 +1233,148 @@ class TestOpenAIResponsesApiKeyMode:
         ):
             with pytest.raises(BaseError):
                 await client.invoke("hello")
+
+    @pytest.mark.asyncio
+    async def test_direct_openai_client_hands_responses_calls_off_and_warns_once(self, monkeypatch):
+        import httpx
+
+        seen_requests = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen_requests.append((request.headers.get("X-Request"), json.loads(request.content.decode())["model"]))
+            return httpx.Response(
+                200,
+                content=self._responses_stream_body(),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        monkeypatch.setattr(OpenAIModelClient, "_responses_hand_off_warned", False)
+        client = self._make_responses_client(OpenAIModelClient)
+        with patch.object(
+            ResponsesModelClient,
+            "_make_responses_transport",
+            side_effect=lambda **_: OpenAIAccountResponsesTransport(transport=httpx.MockTransport(handler)),
+        ), patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as logger:
+            response = await client.invoke("hello", custom_headers={"X-Request": "v"})
+            chunks = [chunk async for chunk in client.stream("hello")]
+            await self._make_responses_client(OpenAIModelClient).invoke("hello")
+
+        assert response.content == "ok"
+        assert "".join(chunk.content for chunk in chunks) == "ok"
+        assert seen_requests == [("v", "gpt-5.4-mini"), (None, "gpt-5.4-mini"), (None, "gpt-5.4-mini")]
+        logger.warning.assert_called_once()
+        assert "ResponsesModelClient" in logger.warning.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_hand_off_uses_configs_replaced_after_the_first_call(self):
+        """Chat mode reads the configs on every call; the hand-off client is rebuilt when they are replaced."""
+        import copy
+
+        import httpx
+
+        seen_requests = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode())
+            seen_requests.append((request.url.host, request.headers.get("Authorization"), body["model"]))
+            return httpx.Response(
+                200,
+                content=self._responses_stream_body(),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        client = self._make_responses_client(OpenAIModelClient)
+        with patch.object(
+            ResponsesModelClient,
+            "_make_responses_transport",
+            autospec=True,
+            side_effect=lambda responses_client, **_: OpenAIAccountResponsesTransport(
+                base_url=responses_client.model_client_config.api_base,
+                transport=httpx.MockTransport(handler),
+            ),
+        ):
+            await client.invoke("hello")
+            first_hand_off = client._responses_client
+            await client.invoke("hello")
+            kept_while_unchanged = client._responses_client is first_hand_off
+            client.model_config = ModelRequestConfig(model="gpt-5.4")
+            client.model_client_config = client.model_client_config.model_copy(
+                update={"api_base": "https://b.example.test/v1", "api_key": "sk-b"}
+            )
+            await client.invoke("hello")
+            copied = copy.copy(client)
+            copied.model_config = ModelRequestConfig(model="gpt-5.4-nano")
+            await copied.invoke("hello")
+            await client.invoke("hello")
+
+        assert kept_while_unchanged
+        assert seen_requests == [
+            ("api.openai.com", "Bearer sk-test-key", "gpt-5.4-mini"),
+            ("api.openai.com", "Bearer sk-test-key", "gpt-5.4-mini"),
+            ("b.example.test", "Bearer sk-b", "gpt-5.4"),
+            ("b.example.test", "Bearer sk-b", "gpt-5.4-nano"),
+            ("b.example.test", "Bearer sk-b", "gpt-5.4"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_hand_off_keeps_refused_parameters_after_a_config_is_replaced(self):
+        """A rebuilt hand-off client keeps the refused temperature, so it is not sent and refused again."""
+        import httpx
+
+        sent_bodies = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode())
+            sent_bodies.append(body)
+            if "temperature" in body:
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": "Unsupported parameter: 'temperature' is not supported with this model.",
+                            "type": "invalid_request_error",
+                            "param": "temperature",
+                            "code": "unsupported_parameter",
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                content=self._responses_stream_body(),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        client = self._make_responses_client(OpenAIModelClient)
+        with patch.object(
+            ResponsesModelClient,
+            "_make_responses_transport",
+            autospec=True,
+            side_effect=lambda responses_client, **_: OpenAIAccountResponsesTransport(
+                base_url=responses_client.model_client_config.api_base,
+                transport=httpx.MockTransport(handler),
+                request_fallback=responses_client._responses_request_fallback,
+            ),
+        ):
+            await client.invoke("hello")
+            first_hand_off = client._responses_client
+            first_hand_off._affinity_warning_logged = True
+            client.model_client_config = client.model_client_config.model_copy(update={"api_key": "sk-rotated"})
+            await client.invoke("hello")
+
+        assert client._responses_client is not first_hand_off
+        # The first call learns the refusal (refused, then sent without temperature); after the
+        # replacement, one request without it.
+        assert ["temperature" in body for body in sent_bodies] == [True, False, False]
+        assert client._responses_client._affinity_warning_logged
+
+    def test_responses_client_does_not_use_the_chat_client(self):
+        import inspect
+        from pathlib import Path
+
+        source = Path(inspect.getfile(ResponsesModelClient)).read_text(encoding="utf-8")
+
+        assert "openai_model_client" not in source
+        assert "OpenAIModelClient(" not in source
 
 
 @pytest.mark.asyncio

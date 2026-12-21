@@ -40,6 +40,9 @@ runtime 何时构建、session 相关的绑定何时发生。
 2. **投影在 adapter，团队语义在 runtime**。`OutputSchema` chunk 的形状（`llm_output` /
    `llm_reasoning` / `tool_call` / `tool_result` / `__interaction__`）由 `HarnessIOAdapter` 决定；
    member runtime 不复制投影逻辑，只叠加 team session、可靠性、观测、fallback 持久化与 MCP 挂载。
+   provider 的 `IDLE` 保留轨迹窗口。Stop 沿用既有收尾流程，注销事件订阅、关闭 recorder、执行 teardown hook 并结束成员会话。
+   确认 provider 已停止、事件泵退出且 recorder 收尾完成后，runtime 按原执行令牌释放窗口。Stop 抛错或取消且生产者退出尚未确认时保留窗口，后续 Stop 或 Dispose 重试未完成的停止步骤。
+   同一主体重建后从新 epoch 的基线继续。历史消息的来源标记随原有轨迹记录保存。
 3. **宿主服务在 start 时注入**。`_host_context` 用 `dataclasses.replace` 把成员 child AgentSession 的
    checkpoint / checkpoint sink、`bind_mcp_servers` 的 MCP、`bind_tools` 的 Native Tools、adapter 的
    interaction handler 与相应 `HostCapability` 合并进 provider `HarnessContext`；context factory 只描述

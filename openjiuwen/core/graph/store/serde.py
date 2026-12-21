@@ -24,14 +24,16 @@ class Serializer(ABC):
 
 class JsonSerializer(Serializer):
     def dumps_typed(self, obj: Any) -> tuple[str, bytes]:
-        return "json", json.dumps(obj, ensure_ascii=False).encode()
+        return "json", json.dumps(obj, ensure_ascii=False).encode("utf-8")
 
     def loads_typed(self, data: tuple[str, bytes]) -> Any:
         if data is None:
             return None
         if data[0] != "json":
             return None
-        return json.loads(data[1].decode())
+        raw = data[1]
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+        return json.loads(text)
 
 
 # 状态数据允许反序列化的 builtins 基础类型与常见异常类型。
@@ -230,7 +232,7 @@ class PickleSerializer(Serializer):
 
 def create_serializer(type_name: str) -> Serializer:
     if type_name == "json":
-        raise ValueError("json is not yet supported")
+        return JsonSerializer()
     elif type_name == "pickle":
         return PickleSerializer()
     else:

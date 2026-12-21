@@ -1,6 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Responses mode diagnostics: error text (status, provider detail) and the success log."""
+"""Responses mode diagnostics: error text (status, provider detail), the success log and the output event."""
 
 from __future__ import annotations
 
@@ -10,14 +10,15 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import LogEventType
-from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig, UserMessage
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
     DEFAULT_OPENAI_ACCOUNT_BASE_URL,
     OpenAIAccountModelClient,
 )
-from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.config import ProviderType
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
@@ -25,6 +26,8 @@ from openjiuwen.core.foundation.llm.utils.responses_utils import (
     ResponsesStreamParser,
     raise_for_http_error,
 )
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.runner.callback.events import LLMCallEvents
 
 _URL = "https://openrouter.example/api/v1/responses"
 _OPENAI_UNKNOWN_FIELD = {
@@ -98,7 +101,7 @@ def _use_mock_transport(monkeypatch, handler) -> list[dict]:
         return await handler(request)
 
     monkeypatch.setattr(
-        OpenAIModelClient,
+        ResponsesModelClient,
         "_make_responses_transport",
         lambda self, *, timeout: OpenAIAccountResponsesTransport(transport=httpx.MockTransport(recording_handler)),
     )
@@ -272,7 +275,7 @@ async def test_responses_invoke_logs_success(monkeypatch):
 
     bodies = _use_mock_transport(monkeypatch, handler)
 
-    with patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as logger:
+    with patch("openjiuwen.core.foundation.llm.model_clients.responses_model_client.llm_logger") as logger:
         response = await _model().invoke("Name a city.")
 
     assert response.content == "Kyoto"
@@ -298,12 +301,45 @@ async def test_responses_invoke_error_does_not_log_success(monkeypatch):
 
     _use_mock_transport(monkeypatch, handler)
 
-    with patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as logger:
+    with patch("openjiuwen.core.foundation.llm.model_clients.responses_model_client.llm_logger") as logger:
         with pytest.raises(BaseError):
             await _model().invoke("Name a city.")
 
     assert _info_calls(logger, "Responses API response received.") == []
     logger.error.assert_called_once()
+
+
+_SEALED_STREAM = (
+    "event: response.output_text.delta\n"
+    'data: {"delta":"Kyoto"}\n\n'
+    "event: response.completed\n"
+    'data: {"response":{"id":"resp-2","status":"completed","output":['
+    '{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"gAAAA-sealed"},'
+    '{"type":"message","id":"msg_2","role":"assistant","status":"completed",'
+    '"content":[{"type":"output_text","text":"Kyoto","annotations":[]}]}]}}\n\n'
+)
+
+
+# The logs leave out saved reply items: sealed reasoning stays in the session, out of log files.
+@pytest.mark.asyncio
+async def test_responses_logs_leave_out_saved_reply_items(monkeypatch):
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return _sse(_SEALED_STREAM) if len(bodies) == 1 else httpx.Response(429, json=_OPENROUTER_429)
+
+    bodies = _use_mock_transport(monkeypatch, handler)
+    model = _model()
+    with patch("openjiuwen.core.foundation.llm.model_clients.responses_model_client.llm_logger") as logger:
+        reply = await model.invoke("Name a city.")
+        with pytest.raises(BaseError):
+            await model.invoke([UserMessage(content="Name a city."), reply, UserMessage(content="Another one.")])
+
+    success = _info_calls(logger, "Responses API response received.")
+    error = [call.kwargs for call in logger.error.call_args_list]
+    assert len(success) == len(error) == 1
+    for logged in (str(success[0]), str(error[0])):
+        assert "Kyoto" in logged
+        assert "responses_items" not in logged and "gAAAA" not in logged
+    assert reply.metadata["responses_items"]["items"][0]["encrypted_content"] == "gAAAA-sealed"
 
 
 @pytest.mark.asyncio
@@ -331,3 +367,84 @@ async def test_account_invoke_logs_success():
     assert logged[0]["max_tokens"] is None
     assert logged[0]["is_stream"] is False
     assert "Kyoto" in logged[0]["metadata"]["response"]
+
+
+# Both Responses clients send LLM_OUTPUT with the same fields, from invoke and from stream.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["invoke", "stream"])
+@pytest.mark.parametrize("client", ["api_key", "account"])
+async def test_llm_output_event_has_the_same_fields_in_both_clients(monkeypatch, client, call):
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return _sse(_OK_STREAM)
+
+    if client == "api_key":
+        _use_mock_transport(monkeypatch, handler)
+        model = _model()
+    else:
+        model = _account_client(handler)
+    events: list[dict] = []
+
+    async def capture(session=None, **kwargs):  # the callback framework adds the session
+        events.append(kwargs)
+
+    framework = Runner.callback_framework
+    framework.register_sync(LLMCallEvents.LLM_OUTPUT, capture, namespace="test-responses-llm-output")
+    try:
+        if call == "invoke":
+            await model.invoke("Name a city.")
+        else:
+            async for _ in model.stream("Name a city."):
+                pass
+    finally:
+        framework.unregister_sync(LLMCallEvents.LLM_OUTPUT, capture)
+
+    assert len(events) == 1
+    assert set(events[0]) == {
+        "model_name", "model_provider", "response", "reasoning_content", "usage", "tool_calls", "is_stream",
+    }
+    assert events[0]["response"] == "Kyoto"
+    assert events[0]["is_stream"] is (call == "stream")
+
+
+# Unusable custom_headers fail the call in both clients: after LLM_INPUT, with LLM_CALL_ERROR and a wrapped error.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["invoke", "stream"])
+@pytest.mark.parametrize("client", ["api_key", "account"])
+async def test_custom_headers_error_is_reported_as_a_failed_call(monkeypatch, client, call):
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _sse(_OK_STREAM)
+
+    if client == "api_key":
+        _use_mock_transport(monkeypatch, handler)
+        model = _model()
+    else:
+        model = _account_client(handler)
+    events: list[str] = []
+
+    async def capture_input(session=None, **kwargs):  # the callback framework adds the session
+        events.append("input")
+
+    async def capture_error(session=None, **kwargs):
+        events.append("error")
+
+    framework = Runner.callback_framework
+    framework.register_sync(LLMCallEvents.LLM_INPUT, capture_input, namespace="test-responses-header-error")
+    framework.register_sync(LLMCallEvents.LLM_CALL_ERROR, capture_error, namespace="test-responses-header-error")
+    try:
+        with pytest.raises(BaseError) as caught:
+            if call == "invoke":
+                await model.invoke("Name a city.", custom_headers=["not", "a", "mapping"])
+            else:
+                async for _ in model.stream("Name a city.", custom_headers=["not", "a", "mapping"]):
+                    pass
+    finally:
+        framework.unregister_sync(LLMCallEvents.LLM_INPUT, capture_input)
+        framework.unregister_sync(LLMCallEvents.LLM_CALL_ERROR, capture_error)
+
+    assert caught.value.code == StatusCode.MODEL_CALL_FAILED.code
+    assert isinstance(caught.value.__cause__, AttributeError)
+    assert events == ["input", "error"]
+    assert requests == []

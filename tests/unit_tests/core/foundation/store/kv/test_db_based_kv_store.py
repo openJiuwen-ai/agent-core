@@ -99,3 +99,83 @@ class TestExclusiveSet:
         # back must degrade to "refuse", not crash the caller.
         await kv_store.set("lock:live", "plain")
         assert await kv_store.exclusive_set("lock:live", "owner-2", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_exclusive_set_bytes_roundtrip_via_get(self, kv_store):
+        payload = b"\x00\x01exclusive-bytes\xff"
+        assert await kv_store.exclusive_set("lock:bytes", payload, expiry=60) is True
+        result = await kv_store.get("lock:bytes")
+        assert isinstance(result, bytes)
+        assert result == payload
+
+    @pytest.mark.asyncio
+    async def test_exclusive_set_str_roundtrip_via_get(self, kv_store):
+        assert await kv_store.exclusive_set("lock:str", "owner-1", expiry=60) is True
+        assert await kv_store.get("lock:str") == "owner-1"
+
+    @pytest.mark.asyncio
+    async def test_exclusive_set_str_with_bytes_marker_stays_str(self, kv_store):
+        valid_b64_like = "__BYTES__:YWJj"
+        malformed_marker = "__BYTES__:!!!not-valid-base64!!!"
+        assert await kv_store.exclusive_set("lock:marker-valid", valid_b64_like, expiry=60) is True
+        assert await kv_store.exclusive_set("lock:marker-bad", malformed_marker, expiry=60) is True
+
+        res_valid = await kv_store.get("lock:marker-valid")
+        res_bad = await kv_store.get("lock:marker-bad")
+        assert isinstance(res_valid, str) and res_valid == valid_b64_like
+        assert isinstance(res_bad, str) and res_bad == malformed_marker
+
+    @pytest.mark.asyncio
+    async def test_legacy_untagged_envelope_with_bytes_marker_stays_verbatim_str(self, kv_store):
+        # Legacy envelopes written before explicit value-type tagging carry no
+        # exclusive_value_type key and must remain verbatim strings on read.
+        await kv_store.set(
+            "lock:legacy-valid",
+            '{"exclusive_value": "__BYTES__:YWJj", "exclusive_expiry": 9999999999}',
+        )
+        await kv_store.set(
+            "lock:legacy-malformed",
+            '{"exclusive_value": "__BYTES__:!!!not-valid-base64!!!", "exclusive_expiry": 9999999999}',
+        )
+
+        res_valid = await kv_store.get("lock:legacy-valid")
+        res_bad = await kv_store.get("lock:legacy-malformed")
+        assert isinstance(res_valid, str) and res_valid == "__BYTES__:YWJj"
+        assert isinstance(res_bad, str) and res_bad == "__BYTES__:!!!not-valid-base64!!!"
+
+
+@pytest.mark.asyncio
+async def test_legacy_sqlite_envelopes_survive_reopen_and_failed_takeover(tmp_path) -> None:
+    """Read old untyped rows verbatim and preserve them on refused takeover."""
+    import json
+    from sqlalchemy import text
+
+    path = tmp_path / "legacy.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    store = DbBasedKVStore(engine)
+    await store.set("seed", "seed")
+    # Frozen legacy exclusive_set envelopes: no type information exists here.
+    fixtures = {str(i): json.dumps({
+        "exclusive_value": value, "exclusive_expiry": 9999999999,
+    }) for i, value in enumerate(["__BYTES__:aGVsbG8=", "__BYTES__:a", "__BYTES__:"])}
+    async with engine.begin() as connection:
+        for key, raw in fixtures.items():
+            await connection.execute(text("INSERT INTO kv_store (key, value) VALUES (:key, :value)"), {
+                "key": key, "value": raw,
+            })
+    await engine.dispose()
+
+    reopened_engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    reopened = DbBasedKVStore(reopened_engine)
+    try:
+        for key, raw in fixtures.items():
+            assert await reopened.get(key) == json.loads(raw)["exclusive_value"]
+            assert not await reopened.exclusive_set(key, b"replacement", expiry=60)
+        assert await reopened.exclusive_set("new-bytes", b"hello", expiry=60)
+        assert await reopened.get("new-bytes") == b"hello"
+        async with reopened_engine.connect() as connection:
+            for key, raw in fixtures.items():
+                actual = await connection.scalar(text("SELECT value FROM kv_store WHERE key = :key"), {"key": key})
+                assert actual == raw
+    finally:
+        await reopened_engine.dispose()

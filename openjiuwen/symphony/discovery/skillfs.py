@@ -414,6 +414,8 @@ class SkillFS:
     ) -> None:
         if not callable(records_provider):
             raise TypeError("records_provider must be callable")
+        self._view_lock = threading.RLock()
+        self._search_descriptions: dict[str, str] = {}
         self._records_provider = records_provider
         self._pinned_expert_index_snapshot = pinned_expert_index_snapshot
         self._settings = settings
@@ -475,7 +477,9 @@ class SkillFS:
 
     def selection_cards(self, *, refresh: bool = True) -> dict[str, dict[str, str]]:
         if refresh:
-            self._refresh()
+            with self._view_lock:
+                self._refresh()
+                return self.selection_cards(refresh=False)
         return {
             record.worker_id: {
                 "name": record.worker_id,
@@ -488,8 +492,7 @@ class SkillFS:
         if refresh:
             self._refresh()
         documents = tuple(sorted(self._artifact.items, key=lambda item: (item.worker_id.casefold(), item.worker_id)))
-        rendered = "\n".join(f"- {item.worker_id}: {' '.join(item.description.split())}" for item in documents)
-        estimated = _estimate_tokens(rendered)
+        estimated = estimate_candidate_tokens((item.worker_id, item.description) for item in documents)
         small = estimated < self._settings.prompt.candidate_budget_tokens
         selected = documents if small else self._large_prompt_items(documents)
         mode = (
@@ -624,7 +627,15 @@ class SkillFS:
             return ()
         return self._lexical_index.missing_terms(query)
 
+    def read_view(self):
+        """Serialize worker-side refreshes with an entire search page, including its cursor."""
+        return self._view_lock
+
     def _refresh(self) -> None:
+        with self._view_lock:
+            self._refresh_locked()
+
+    def _refresh_locked(self) -> None:
         inventory = inventory_from_records(self.records())
         visible = self._visible_skill_names() if callable(self._visible_skill_names) else self._visible_skill_names
         visible_set = None if visible is None else {str(item) for item in visible}
@@ -968,8 +979,10 @@ def _join_path(parent: str, segment: str) -> str:
     return f"/{segment}" if parent == "/" else f"{parent}/{segment}"
 
 
-def _estimate_tokens(value: str) -> int:
-    return max(0, (len(str(value or "")) + 3) // 4)
+def estimate_candidate_tokens(candidates: Iterable[tuple[str, str]]) -> int:
+    """Estimate the token cost of newline-separated candidate metadata rows."""
+    rendered = "\n".join(f"- {identifier}: {' '.join(description.split())}" for identifier, description in candidates)
+    return (len(rendered) + 3) // 4
 
 
 __all__ = [

@@ -26,7 +26,8 @@ import pytest
 import pytest_asyncio
 from mcp.types import AudioContent, BlobResourceContents, CallToolResult, EmbeddedResource, ImageContent
 
-from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.context_engine.context_engine import ContextEngine
+from openjiuwen.core.foundation.llm import AssistantMessage, Model, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.tool import LocalFunction, McpServerConfig, McpToolCard, StdioClient, ToolCard
 from openjiuwen.core.foundation.tool.mcp.base import MCPTool
 from openjiuwen.core.runner import Runner
@@ -162,7 +163,7 @@ def _keys_and_types(value: Any, keys: set[str], types: set[str]) -> None:
             _keys_and_types(item, keys, types)
 
 
-async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, streaming: bool):
+async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, streaming: bool, tag: str = ""):
     pictures: list[str] = []
 
     def take_picture(label: str) -> ToolOutput:
@@ -175,7 +176,7 @@ async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, stream
             },
         )
 
-    suffix = f"{api_mode or 'chat'}_{'stream' if streaming else 'invoke'}"
+    suffix = f"{api_mode or 'chat'}_{'stream' if streaming else 'invoke'}{tag}"
     card = ToolCard(
         id=f"take_picture_{suffix}",
         name="take_picture",
@@ -241,6 +242,40 @@ async def test_camera_task_sends_no_key_of_the_other_protocol(
         assert not set(body) & other_keys
         assert not types & other_types
         assert not nested_keys & _INTERNAL_KEYS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
+@pytest.mark.parametrize(
+    ("api_mode", "response_id", "provider_metadata", "saved_items"),
+    [
+        pytest.param(None, "chatcmpl-fake-{}", {}, [None, None], id="chat"),
+        pytest.param("responses", "resp_fake_{}", {"status": "completed"}, [
+            [{"type": "function_call", "call_id": "call_1", "name": "take_picture", "status": "completed"}],
+            [{"type": "message", "role": "assistant", "status": "completed"}],
+        ], id="responses"),
+    ],
+)
+async def test_stored_replies_keep_what_the_model_returned(
+    fake_model_server, runner, monkeypatch, streaming, api_mode, response_id, provider_metadata, saved_items,
+):
+    contexts = []
+    create_context = ContextEngine.create_context
+
+    async def keep_context(engine, *args, **kwargs):
+        contexts.append(await create_context(engine, *args, **kwargs))
+        return contexts[-1]
+
+    monkeypatch.setattr(ContextEngine, "create_context", keep_context)
+    # Its own agent: the history of an agent the other tests ran is still kept.
+    await _run_camera_task(fake_model_server, api_mode, streaming=streaming, tag="_stored")
+
+    replies = [message for message in contexts[-1].get_messages() if isinstance(message, AssistantMessage)]
+    assert [(reply.response_id, reply.response_model) for reply in replies] == [
+        (response_id.format(1), "gpt-test"), (response_id.format(2), "gpt-test"),
+    ]
+    assert [reply.provider_metadata for reply in replies] == [provider_metadata] * 2
+    assert [reply.metadata.get("responses_items", {}).get("items") for reply in replies] == saved_items
 
 
 @pytest.mark.asyncio

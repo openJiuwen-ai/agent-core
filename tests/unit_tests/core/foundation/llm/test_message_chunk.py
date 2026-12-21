@@ -584,6 +584,15 @@ def test_assistant_add_keeps_latest_non_empty_metadata():
     assert result.metadata == chunk2.metadata
 
 
+def test_assistant_add_keeps_the_metadata_keys_of_both_chunks():
+    blocks = {"anthropic_content_blocks": [{"type": "thinking", "thinking": "a"}]}
+    items = {"responses_items": {"version": 1, "items": []}}
+
+    result = AssistantMessageChunk(content="", metadata=blocks) + AssistantMessageChunk(content="", metadata=items)
+
+    assert result.metadata == {**blocks, **items}
+
+
 @pytest.mark.parametrize(
     "parser_content",
     [False, 0, "", [], {}],

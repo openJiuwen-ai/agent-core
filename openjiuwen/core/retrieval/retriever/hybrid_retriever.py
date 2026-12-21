@@ -6,7 +6,7 @@ Hybrid Retriever Implementation
 Hybrid retriever combining vector retrieval and sparse retrieval.
 """
 
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -44,6 +44,7 @@ class HybridRetriever(Retriever):
         top_k: int = 5,
         score_threshold: Optional[float] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -54,6 +55,7 @@ class HybridRetriever(Retriever):
             top_k: Number of results to return
             score_threshold: Score threshold
             mode: Retrieval mode (this retriever supports hybrid, can also fallback to vector or sparse)
+            filters: Metadata filter conditions passed through to the vector store
             **kwargs: Additional parameters (can include alpha parameter to override default)
 
         Returns:
@@ -78,7 +80,7 @@ class HybridRetriever(Retriever):
                 query_vector=query_vector,
                 top_k=top_k,
                 alpha=alpha,
-                filters=None,
+                filters=filters,
             )
         elif mode == "vector":
             # Pure vector retrieval
@@ -92,20 +94,20 @@ class HybridRetriever(Retriever):
             search_results = await self.vector_store.search(
                 query_vector=query_vector,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
             if not search_results:
                 search_results = await self.vector_store.sparse_search(
                     query_text=query,
                     top_k=top_k,
-                    filters=None,
+                    filters=filters,
                 )
         elif mode == "sparse":
             # Pure sparse retrieval
             search_results = await self.vector_store.sparse_search(
                 query_text=query,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
         else:
             raise build_error(StatusCode.RETRIEVAL_RETRIEVER_MODE_NOT_SUPPORT, error_msg=f"Unsupported mode: {mode}")
@@ -148,6 +150,7 @@ class HybridRetriever(Retriever):
         query: str,
         top_k: int = 5,
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> List[SearchResult]:
         """
@@ -157,6 +160,7 @@ class HybridRetriever(Retriever):
             query: Query string
             top_k: Number of results to return
             mode: Retrieval mode (this retriever supports hybrid, can also fallback to vector or sparse)
+            filters: Metadata filter conditions passed through to the vector store
             **kwargs: Additional parameters (can include alpha parameter to override default)
 
         Returns:
@@ -175,7 +179,7 @@ class HybridRetriever(Retriever):
                 query_vector=query_vector,
                 top_k=top_k,
                 alpha=alpha,
-                filters=None,
+                filters=filters,
             )
         elif mode == "vector":
             # Pure vector retrieval
@@ -189,20 +193,20 @@ class HybridRetriever(Retriever):
             search_results = await self.vector_store.search(
                 query_vector=query_vector,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
             if not search_results:
                 search_results = await self.vector_store.sparse_search(
                     query_text=query,
                     top_k=top_k,
-                    filters=None,
+                    filters=filters,
                 )
         elif mode == "sparse":
             # Pure sparse retrieval
             search_results = await self.vector_store.sparse_search(
                 query_text=query,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
         else:
             raise build_error(StatusCode.RETRIEVAL_RETRIEVER_MODE_NOT_SUPPORT, error_msg=f"Unsupported mode: {mode}")

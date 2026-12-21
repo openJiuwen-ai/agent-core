@@ -291,12 +291,27 @@ class ToolMgr:
         list_kwargs = {} if timeout is None else {"timeout": timeout}
         mcp_cards = await client.list_tools(**list_kwargs)
         mcp_cards = mcp_cards if mcp_cards else []
+        previous = self._mcp_server_resources.get(server_config.server_id)
         for card in mcp_cards:
             card.id = self.generate_mcp_tool_id(server_config.server_id, server_config.server_name, card.name)
-            self.add_tool(card.id, MCPTool(mcp_client=client, tool_info=deepcopy(card)))
+            # Tool ids are deterministic, so a refresh always hits ids that are
+            # already registered; replace them instead of going through
+            # add_tool, which rejects duplicates.
+            self._tools[card.id] = MCPTool(mcp_client=client, tool_info=deepcopy(card))
         mcp_ids = [card.id for card in mcp_cards]
+        if previous is not None:
+            # Drop tools the server no longer exposes.
+            self._inner_remove_mcp_tools([tool_id for tool_id in previous.tool_ids if tool_id not in set(mcp_ids)])
+        # ``allowed_tools`` is an agent-level policy (AbilityManager), not part of
+        # the server's connection identity. Strip it from the shared registry copy
+        # so configs handed back via ``get_mcp_server_config`` carry connection
+        # parameters only and never leak one agent's allowlist to another agent
+        # mounting the same server_id (ops.mcp.connect publish, extension_binder,
+        # browser_tools).
         self._mcp_server_resources[server_config.server_id] = McpServerResource(
-            config=server_config.model_copy(update={"params": server_config.params.copy()}),
+            config=server_config.model_copy(
+                update={"params": server_config.params.copy(), "allowed_tools": None}
+            ),
             expiry_time=expiry_time,
             client=client,
             last_update_time=time.time(),

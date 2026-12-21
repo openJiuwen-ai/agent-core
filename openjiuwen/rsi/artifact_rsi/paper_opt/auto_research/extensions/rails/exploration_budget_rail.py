@@ -14,12 +14,11 @@ exploration with zero deliverable progress before a reminder fires.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from openjiuwen.harness.prompts import PromptSection
 from openjiuwen.harness.rails.base import DeepAgentRail
 
-_SECTION_NAME = "exploration_budget_warning"
 _WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file"})
 
 _WARNING_CN = (
@@ -44,6 +43,13 @@ _WARNING_TEXT = {"cn": _WARNING_CN, "en": _WARNING_EN}
 def _is_output_write(tool_name: str, tool_args: Any) -> bool:
     if tool_name not in _WRITE_TOOL_NAMES:
         return False
+    # The model's tool call arrives with ``arguments`` as the raw JSON string, so it has to be decoded first;
+    # otherwise no write is ever recognised and the counter below never resets.
+    if isinstance(tool_args, (str, bytes)):
+        try:
+            tool_args = json.loads(tool_args)
+        except (TypeError, ValueError):
+            return False
     file_path = ""
     if isinstance(tool_args, dict):
         file_path = str(tool_args.get("file_path") or "")
@@ -56,6 +62,11 @@ def _is_output_write(tool_name: str, tool_args: Any) -> bool:
 class ExplorationBudgetRail(DeepAgentRail):
     """Reminds the agent to attempt an implementation after too much
     exploration with no deliverable progress. See module docstring.
+
+    The reminder is delivered through the steering queue (appended to the end
+    of the conversation), never by editing the system prompt: the system
+    prompt is the head of every request, so changing it mid-run invalidates
+    the provider's prompt cache for the whole request.
     """
 
     priority = 90
@@ -67,11 +78,9 @@ class ExplorationBudgetRail(DeepAgentRail):
         self.system_prompt_builder = None
 
     def init(self, agent) -> None:
+        # Read-only: only used to pick the reminder language. The system
+        # prompt itself must never be mutated mid-run (see class docstring).
         self.system_prompt_builder = getattr(agent, "system_prompt_builder", None)
-
-    def uninit(self, agent) -> None:
-        if self.system_prompt_builder is not None:
-            self.system_prompt_builder.remove_section(_SECTION_NAME)
 
     async def after_tool_call(self, ctx) -> None:
         inputs = getattr(ctx, "inputs", None)
@@ -79,20 +88,16 @@ class ExplorationBudgetRail(DeepAgentRail):
         tool_args = getattr(inputs, "tool_args", None)
         if _is_output_write(tool_name, tool_args):
             self._calls_since_write = 0
-        else:
-            self._calls_since_write += 1
-
-    async def before_model_call(self, ctx) -> None:
-        if self.system_prompt_builder is None:
             return
-        if self._calls_since_write >= self._threshold:
+        self._calls_since_write += 1
+        # Fire once per `threshold` consecutive non-writing calls (30, 60, ...)
+        # instead of on every call past the threshold: steering messages are
+        # appended to the persistent context, so repeating each call would
+        # pile up duplicate reminders.
+        if self._calls_since_write % self._threshold == 0:
             language = getattr(self.system_prompt_builder, "language", "cn") or "cn"
             text = _WARNING_TEXT.get(language, _WARNING_TEXT["cn"]).format(count=self._calls_since_write)
-            self.system_prompt_builder.add_section(
-                PromptSection(name=_SECTION_NAME, content={language: text}, priority=90)
-            )
-        else:
-            self.system_prompt_builder.remove_section(_SECTION_NAME)
+            ctx.push_steering(text)
 
 
 __all__ = [

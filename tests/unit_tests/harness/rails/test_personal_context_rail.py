@@ -278,7 +278,8 @@ async def test_rail_caps_root_at_3000_and_points_to_semantic_root_navigation(tmp
     assert f"description_path: `{context_root / 'description.md'}`" in content
     assert "sources_description_path" not in content
     assert "从顶层 description.md 开始，按其中相对链接继续读取" in content
-    assert "本次仅载入前 3000 个字符" in content
+    assert "根说明共 3001 字符，当前显示第 1 至 3000 字符" in content
+    assert 'pcs_read(file_path="description.md", offset=0, limit=200)' in content
     assert "中" * 3000 in content
     assert "中" * 3001 not in content
 
@@ -301,12 +302,22 @@ async def test_rail_does_not_mark_exactly_3000_characters_as_truncated(tmp_path:
     assert "本次仅载入前 3000 个字符" not in (item.content or "")
 
 
-def test_read_description_requests_only_one_character_beyond_limit(
+@pytest.mark.parametrize(
+    "characters, character",
+    [(4000, "x"), (2 * 1024 * 1024, "x"), (2 * 1024 * 1024 + 1, "x"), (700000, "中")],
+    ids=["regular", "size-boundary", "large-legacy", "multibyte-legacy"],
+)
+def test_read_description_counts_the_bounded_file_for_continuation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    characters: int,
+    character: str,
 ) -> None:
     description = tmp_path / "description.md"
-    description.write_text("x" * 4000, encoding="utf-8")
+    description_text = character * 1000 + "\n" + character * (characters - 1001)
+    description.write_bytes(description_text.encode("utf-8"))
+    size_bytes = len(description_text.encode("utf-8"))
+    large = size_bytes > 2 * 1024 * 1024
     real_open = Path.open
     requested_sizes: list[int] = []
 
@@ -329,9 +340,22 @@ def test_read_description_requests_only_one_character_beyond_limit(
 
     content, total_bytes = personal_context_rail._read_description(description) or ("", 0)
 
-    assert requested_sizes == [3001]
-    assert len(content) == 3001
-    assert total_bytes == 4000
+    assert requested_sizes == [3001 if large else 2 * 1024 * 1024 + 1]
+    assert len(content) == (3001 if large else characters)
+    assert total_bytes == size_bytes
+    rendered = personal_context_rail._render_content(
+        tmp_path, description, content, description_size_bytes=total_bytes,
+    )
+    assert description_text[:3000] in rendered
+    assert description_text[:3001] not in rendered
+    assert "当前显示第 1 至 3000 字符，内容已截断" in rendered
+    if large:
+        assert f"根说明文件共 {size_bytes} 字节" in rendered
+        assert f'read_file(file_path="{description.as_posix()}", offset=1, limit=200)' in rendered
+        assert "pcs_read(file_path=" not in rendered
+    else:
+        assert f"根说明共 {characters} 字符" in rendered
+        assert 'pcs_read(file_path="description.md", offset=1, limit=200)' in rendered
 
 
 @pytest.mark.asyncio
@@ -425,7 +449,7 @@ async def test_complete_tool_group_allows_injection(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "description_text, expected_marker",
-    [("", None), ("x" * 3001, "本次仅载入前 3000 个字符")],
+    [("", None), ("x" * 3001, "根说明共 3001 字符")],
 )
 async def test_missing_empty_and_long_description_are_fail_open(
     tmp_path: Path,

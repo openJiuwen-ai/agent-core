@@ -435,6 +435,14 @@ class CoordinationKernel:
         team_logger.info("[{}] coordination pausing (persistent)", host.member_name or "?")
         if self._scheduler is not None:
             self._scheduler.deactivate()
+        # Quiesce inbound transport and event-bus dispatch before pausing the
+        # round or tearing down teammates so late teammate events cannot wake
+        # an idle leader into a new round mid-pause.
+        await self.unsubscribe_transport()
+        if self._event_bus:
+            await self._event_bus.stop()
+        if self._dispatcher is not None:
+            await self._dispatcher.group_message.cancel_host_notifications()
         # Pause, do not tear down: the round stops at a clean inner-iteration
         # boundary and stays resumable in place. This used to hard-cancel via
         # ``drain_agent_task`` → ``abort(immediate=True)``, which threw away
@@ -478,11 +486,6 @@ class CoordinationKernel:
                     )
                 except Exception as e:
                     team_logger.error("Failed to publish TEAM_STANDBY: {}", e)
-        await self.unsubscribe_transport()
-        if self._event_bus:
-            await self._event_bus.stop()
-        if self._dispatcher is not None:
-            await self._dispatcher.group_message.cancel_host_notifications()
         self.close_stream()
         host.session_manager.release_session()
         # team_member status update is owned by ``TeamRuntimeManager.finalize_member``
@@ -586,7 +589,10 @@ class CoordinationKernel:
         from openjiuwen.agent_teams.runtime.metadata import merge_pending_resume
 
         try:
-            merge_pending_resume(session, team_name, {"query": harness.paused_query or ""})
+            payload: dict[str, Any] = {"query": harness.paused_query or ""}
+            if getattr(harness, "paused_needs_query_replay", False):
+                payload["replay_query"] = True
+            merge_pending_resume(session, team_name, payload)
         except Exception as e:
             team_logger.warning(
                 "[{}] failed to persist pending resume: {}",
@@ -910,6 +916,7 @@ class CoordinationKernel:
         )
         await self._host.stream_controller.resume_agent(
             query=str(pending.get("query") or ""),
+            replay_query=bool(pending.get("replay_query", False)),
         )
         self._clear_pending_resume()
 

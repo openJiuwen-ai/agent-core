@@ -640,6 +640,15 @@ class PrefixCompactProcessor(ContextProcessor):
         if fit_count <= 0:
             return None
 
+        # Never split a tool-call group: if the cut lands right before a tool
+        # result, move it back to before the assistant message that issued the
+        # call, so the retry request does not end with an unanswered tool call
+        # and the protected tail does not start with an orphan tool result.
+        while fit_count > 0 and isinstance(span.messages_to_compress[fit_count], ToolMessage):
+            fit_count -= 1
+        if fit_count <= 0:
+            return None
+
         moved_to_tail = span.messages_to_compress[fit_count:]
         if not moved_to_tail:
             return None

@@ -1,4 +1,5 @@
 # coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Tests for the session-scoped Goal capability."""
 
 from __future__ import annotations
@@ -510,6 +511,25 @@ async def test_active_usage_accounting_flushes_elapsed_time(
 
 
 @pytest.mark.asyncio
+async def test_accumulate_usage_is_committed_immediately() -> None:
+    harness = ManagerHarness(output_attached=False)
+
+    goal = await harness.manager.set("write a report")
+    assert harness.session.commit_count == 1
+
+    await harness.manager.begin_attempt(goal_id=goal.goal_id, revision=goal.revision)
+    assert harness.session.commit_count == 2
+
+    await harness.manager.accumulate_usage(
+        goal_id=goal.goal_id,
+        revision=goal.revision,
+        input_tokens=5,
+        output_tokens=7,
+    )
+    assert harness.session.commit_count == 3
+
+
+@pytest.mark.asyncio
 async def test_clear_removes_goal_work_cancels_active_round_and_emits_snapshot() -> None:
     harness = ManagerHarness()
     goal = await harness.manager.set("write a report")
@@ -608,3 +628,74 @@ async def test_pause_then_complete_assessment_overrides_paused() -> None:
     assert completed.last_assessment is not None
     assert completed.last_stop_reason == "completed"
     assert harness.events.next_work() is None
+
+
+@pytest.mark.asyncio
+async def test_active_step_usage_is_durable_before_next_step_and_retries_safely(tmp_path, monkeypatch) -> None:
+    """A real SQLite Session must replay new usage without advancing its step."""
+    from unittest.mock import AsyncMock
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from openjiuwen.core.foundation.store import DbBasedKVStore
+    from openjiuwen.core.session.agent import create_agent_session
+    from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointer
+    from openjiuwen.core.single_agent import AgentCard
+
+    database = tmp_path / "usage.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+    kv = DbBasedKVStore(engine)
+    cp = PersistenceCheckpointer(kv)
+    card = AgentCard(id="goal-agent", name="goal-agent")
+    session = create_agent_session(session_id="usage", card=card, checkpointer=cp)
+    await session.pre_run(inputs=None)
+    store = SessionGoalStore(session)
+    manager = GoalManager(
+        store=store,
+        event_manager=EventManager(),
+        control_lock=asyncio.Lock(),
+        has_output_stream=lambda: True,
+        cancel_active_round=AsyncMock(),
+        emit_event=lambda event: None,
+        notify_work=lambda: None,
+    )
+    record = await manager.set("finish the task")
+    await manager.begin_attempt(goal_id=record.goal_id, revision=record.revision)
+    await manager.accumulate_usage(goal_id=record.goal_id, revision=record.revision, input_tokens=12)
+    session.begin_agent_steps()
+    await session.save_agent_step(0, query="question")
+    await manager.accumulate_usage(goal_id=record.goal_id, revision=record.revision, input_tokens=12)
+
+    async def read_after_restart(expected: int) -> None:
+        reader_engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+        try:
+            reader_cp = PersistenceCheckpointer(DbBasedKVStore(reader_engine))
+            reader = create_agent_session(session_id="usage", card=card, checkpointer=reader_cp)
+            await reader.pre_run(inputs=None)
+            assert SessionGoalStore(reader).load().token_usage.total_tokens == expected
+            resume = reader.peek_agent_step_resume()
+            assert resume.iteration == 0
+            assert resume.query == "question"
+        finally:
+            await reader_engine.dispose()
+
+    try:
+        await read_after_restart(24)
+        original_set = kv.set
+        fail_once = True
+
+        async def fail_write(key: str, value: str | bytes) -> None:
+            nonlocal fail_once
+            if ":agent-step:" in key and fail_once:
+                fail_once = False
+                raise OSError("isolated write failure")
+            await original_set(key, value)
+
+        monkeypatch.setattr(kv, "set", fail_write)
+        with pytest.raises(OSError, match="isolated write failure"):
+            await manager.accumulate_usage(goal_id=record.goal_id, revision=record.revision, input_tokens=12)
+        await read_after_restart(24)
+        await session.commit()
+        await read_after_restart(36)
+        await session.save_agent_step(0, query="question")
+        await read_after_restart(36)
+    finally:
+        await engine.dispose()

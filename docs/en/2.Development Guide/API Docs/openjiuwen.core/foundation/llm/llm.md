@@ -2,8 +2,8 @@
 
 `openjiuwen.core.foundation.llm` is the unified **large model invocation and management module** in openJiuwen, responsible for:
 
-- Providing `Model` as the unified entry; `client_provider` selects the OpenAI-compatible or Anthropic protocol;
-- Defining `BaseModelClient` plus `OpenAIModelClient` and `AnthropicModelClient`; legacy vendor names are aliases, see [LLM Protocol Consolidation](../../../../Basic%20Functions/LLM%20Protocol%20Consolidation.md);
+- Providing `Model` as the unified entry; `client_provider` selects the OpenAI-compatible or Anthropic protocol, and `api_mode="responses"` selects the OpenAI Responses API;
+- Defining `BaseModelClient` plus `OpenAIModelClient`, `ResponsesModelClient` and `AnthropicModelClient`; legacy vendor names are aliases, see [LLM Protocol Consolidation](../../../../Basic%20Functions/LLM%20Protocol%20Consolidation.md);
 - Providing `JevSystemOneClient` as a standalone lightweight client for System One typed evaluations;
 - Providing model request/client configuration (`ModelRequestConfig`, `ModelClientConfig`) and schemas for messages, streaming chunks, tool calls, etc.;
 - Providing output parser abstraction (`BaseOutputParser`) and `JsonOutputParser` implementation.
@@ -115,7 +115,7 @@ Asynchronously invoke LLM, returning complete assistant message.
 你好！我是一个AI助手，可以帮助你解答问题和完成各种任务。
 ```
 
-### async stream(messages: Union[str, List[BaseMessage], List[dict]], *, tools: Union[List[ToolInfo], List[dict], None] = None, temperature: Optional[float] = None, top_p: Optional[float] = None, max_tokens: Optional[int] = None, stop: Union[Optional[str], None] = None, model: str = None, output_parser: Optional[BaseOutputParser] = None, timeout: float = None, **kwargs) -> AsyncIterator[AssistantMessageChunk]
+### async stream(messages: Union[str, List[BaseMessage], List[dict]], *, tools: Union[List[ToolInfo], List[dict], None] = None, temperature: Optional[float] = None, top_p: Optional[float] = None, max_tokens: Optional[int] = None, stop: Union[Optional[str], None] = None, model: str = None, output_parser: Optional[BaseOutputParser] = None, timeout: float = None, stream_events: bool = False, **kwargs) -> AsyncIterator[AssistantMessageChunk]
 
 Asynchronously stream LLM invocation, returning assistant messages chunk by chunk.
 
@@ -130,6 +130,7 @@ Asynchronously stream LLM invocation, returning assistant messages chunk by chun
 * **model** (str, optional): Model name, takes precedence over model_name in model_config. Default value: `None`.
 * **output_parser** (BaseOutputParser, optional): Output parser for parsing model-returned content. Default value: `None`.
 * **timeout** (float, optional): Request timeout in seconds. Default value: `None`.
+* **stream_events** (bool, optional): When `True`, the chunks also carry typed updates (`ModelStreamEvent`), and some chunks hold only updates (`carries_only_stream_events()`): skip them when counting or timing output. OpenAI Responses API mode only; other clients drop it with one warning per model. Default value: `False`.
 * **kwargs**: Variadic parameters, passed through to ModelClient.
 
 **Returns**:
@@ -178,7 +179,7 @@ Asynchronously stream LLM invocation, returning assistant messages chunk by chun
 
 ### async generate_image(...) -> ImageGenerationResponse
 
-Generate images (text-to-image or image-to-image). **Note**: Available when `client_provider="DashScope"` or `endpoint_profile="dashscope"`, implemented by `OpenAIModelClient`.
+Generate images (text-to-image or image-to-image). **Note**: Available when `client_provider="DashScope"` or `endpoint_profile="dashscope"`, implemented by `OpenAIModelClient` (by `ResponsesModelClient` with `api_mode="responses"`).
 
 ### async generate_speech(...) -> AudioGenerationResponse
 
@@ -264,6 +265,38 @@ The client keeps process-wide caches of long-lived HTTP clients, bucketed by `ap
 
 ---
 
+## class openjiuwen.core.foundation.llm.model_clients.responses_model_client.ResponsesModelClient
+
+```
+class openjiuwen.core.foundation.llm.model_clients.responses_model_client.ResponsesModelClient(model_config: ModelRequestConfig, model_client_config: ModelClientConfig)
+```
+
+Inherits `BaseModelClient`, calls the OpenAI Responses API (`POST {api_base}/responses`); implements `invoke` and `stream`, and supports tool_calls and output_parser. `Model` uses it when `client_provider="OpenAI"` (or a provider name that maps to it) and `api_mode="responses"`; the Anthropic and IntelliRouter clients ignore that mode. Built directly, it needs `api_mode` unset or `"responses"`. It shares `OpenAIModelClient`'s HTTP client cache, offers `generate_image`, `generate_speech` and `generate_video` under the DashScope alias, and doesn't support KV-cache affinity. `OpenAIAccountModelClient` inherits everything below.
+
+An `OpenAIModelClient` with `api_mode="responses"` is deprecated: it hands its calls to this class without its own overrides, so put Responses-mode overrides in a subclass of `ResponsesModelClient`.
+
+A stream that breaks before its closing event (cut off, dropped or garbled) fails with a `MODEL_CALL_FAILED` error caused by `ResponsesStreamInterruptedError`.
+
+With `Model.stream(..., stream_events=True)` the chunks also carry typed updates; see `ModelStreamEvent`.
+
+Each reply keeps the model's output items in `metadata["responses_items"]` (on the message from `invoke`, and on the closing chunk of `stream`). Chat Completions requests and model logs leave the value out.
+
+Settings written for Chat Completions are translated:
+
+* **Thinking switches** (`thinking`, `enable_thinking`, `reasoning_effort`, ...) become `reasoning`. The call beats the model config; within each, a `reasoning` dict beats a switch, which beats a `ReasoningConfig`.
+* **`max_completion_tokens`** is the output limit when `max_tokens` is not set.
+* **Other Chat fields** (`seed`, `logit_bias`, `presence_penalty`, `logprobs`, ...) are sent as given. If the provider refuses one, the request is sent again without it, and it is left out for that model from then on.
+* **Never sent:** `n` and the thinking budgets (`thinking_budget`, `thinking.budget_tokens`, ...).
+
+Tools of a type other than `function` (`web_search`, `mcp`, ...) are sent unchanged; whether they work depends on the provider.
+
+**Parameters**:
+
+* **model_config** (ModelRequestConfig): Model request parameters.
+* **model_client_config** (ModelClientConfig): Client configuration.
+
+---
+
 ## SiliconFlowModelClient (removed)
 
 Use `Model` with `client_provider="SiliconFlow"`. Implementation is the OpenAI-compatible alias.
@@ -276,7 +309,7 @@ Use `Model` with `client_provider="SiliconFlow"`. Implementation is the OpenAI-c
 class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.OpenAIAccountModelClient(model_config: ModelRequestConfig, model_client_config: ModelClientConfig)
 ```
 
-Inherits `BaseModelClient`, interfaces with the OpenAI account backend (`chatgpt.com/backend-api/codex`). This provider does not require `api_key` in `ModelClientConfig`; instead, it resolves an access token at request time via `OpenAIAccountAuthManager` from the local OAuth credential store, and refreshes it automatically when it expires. Implements `invoke`, `stream`, and supports tool_calls, output_parser.
+Inherits `ResponsesModelClient`, interfaces with the OpenAI account backend (`chatgpt.com/backend-api/codex`). This provider does not require `api_key` in `ModelClientConfig`; instead, it resolves an access token at request time via `OpenAIAccountAuthManager` from the local OAuth credential store, and refreshes it automatically when it expires. Implements `invoke`, `stream`, and supports tool_calls, output_parser.
 
 The client keeps a process-wide cache of long-lived httpx clients, one per base address, `verify_ssl`, `ssl_cert`, token store (`auth_path`) and event loop, so accounts in different token stores never share a client. The clients keep no cookies, so after another account logs in to the same token store, no cookie of the first account is sent. `connection_key`, `aclose`, `aclose_connections` and `use_shared_llm_http_client` work as on `OpenAIModelClient`. For a config without an auth manager, `aclose_connections` also closes clients built while the default token store resolved to another file (before `OPENJIUWEN_AUTH_FILE` or `OPENJIUWEN_HOME` changed, or a relative path under another working directory).
 
@@ -289,7 +322,7 @@ The client keeps a process-wide cache of long-lived httpx clients, one per base 
 
 ## DashScopeModelClient (removed)
 
-Use `Model` with `client_provider="DashScope"`. Multimodal APIs are on `OpenAIModelClient` under that alias.
+Use `Model` with `client_provider="DashScope"`. Multimodal APIs are on `OpenAIModelClient` (on `ResponsesModelClient` with `api_mode="responses"`) under that alias.
 
 ---
 ## class openjiuwen.core.foundation.llm.schema.config.ProviderType
@@ -405,6 +438,38 @@ Message chunk base class, inheriting from `BaseMessage`, supports content merge 
 ## class openjiuwen.core.foundation.llm.schema.message_chunk.AssistantMessageChunk
 
 Streaming chunk of assistant message, inheriting from `AssistantMessage` and `BaseMessageChunk`. Supports merging with another `AssistantMessageChunk` (content, tool_calls merge fragments by id, usage_metadata, finish_reason, etc. take the latter or merge).
+
+`stream_events` (tuple[ModelStreamEvent, ...]) holds the typed updates a caller asked for with `Model.stream(stream_events=True)`. It is left out of `model_dump()` and `repr`, and merging chunks with `+` drops it. `carries_only_stream_events()` returns `True` for a chunk that holds updates and nothing else.
+
+---
+
+## class openjiuwen.core.foundation.llm.schema.stream_event.ModelStreamEvent
+
+A typed stream update (frozen, but a `provider_event` update can't be hashed). With `Model.stream(..., stream_events=True)`, a provider event's updates ride on its chunk, in `AssistantMessageChunk.stream_events`; an event that adds no text, reasoning or tool call gets a chunk that holds only updates. Such chunks don't count as output for the stream timeouts, and traces skip them. The chunks' other fields are the same as without the option.
+
+The updates carry the provider's output as received: an `LLM_STREAM_OUTPUT` transform that changes a chunk's text must also change or drop its deltas, and one that builds a new chunk from `model_dump()` must copy `stream_events` over.
+
+* **kind** (ModelStreamEventKind): What happened; see below.
+* **response_id**, **model** (str, optional): The response's id and model.
+* **item_id**, **item_type**, **output_index** (optional): The output item an item update belongs to. A function call also has **call_id**, **name** and **tool_call_index** (the `ToolCall.index` of its chunks).
+* **delta** (str): The text a delta adds; **refusal** (bool) marks refusal text.
+* **part** (`text` or `summary`), **part_index** (int, optional): Where a reasoning delta comes from.
+* **status**, **reason**, **message** (str, optional): The item's or response's status, the incomplete or failure reason, and the error's message.
+* **open_item_ids** (tuple[str, ...]): The items started but not done when the stream failed.
+* **event_type**, **data**: For `provider_event`, the event's type and the event as received.
+
+`ModelStreamEventKind` values, in the order they come:
+
+* `response_started`, once.
+* For each output item:
+  * `item_started`.
+  * Its `reasoning_delta`, `text_delta` or `arguments_delta` updates. Text, reasoning or arguments that arrive only when the item closes, or only in the closing event's output list, come as one delta, so the joined deltas equal what the merged chunks hold.
+  * `item_done`, with the item's status, not its content.
+* Last, one closing update:
+  * `response_done`, on the chunk of `response.completed` or `response.incomplete`.
+  * `response_failed` (`response.failed`, `error` or `response.cancelled`) or `stream_interrupted` (with the `reason` of `ResponsesStreamInterruptedError`), on a chunk of its own once the error is reported (the `LLM_CALL_ERROR` callback and the error log). Then the error is raised; a reader that stops at this update gets no exception.
+
+A `Model.stream` timeout, or a reader that stops early, ends with no closing update. `provider_event` carries, in stream order, the events the parser doesn't read, such as `response.metadata` and hosted-tool events; `content_part.*`, `reasoning_summary_part.*` and the `.done` events of text, reasoning and arguments give no update.
 
 ---
 

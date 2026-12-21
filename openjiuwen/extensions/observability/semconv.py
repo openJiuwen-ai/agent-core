@@ -99,6 +99,7 @@ OJ_EXECUTION_SUBJECT_KIND = "openjiuwen.execution.subject.kind"
 OJ_EXECUTION_SUBJECT_PARENT_ID = "openjiuwen.execution.subject.parent_id"
 OJ_EXECUTION_SUBJECT_SESSION_ID = "openjiuwen.execution.subject.session_id"
 OJ_EXECUTION_SUBJECT_REQUEST_NUMBER = "openjiuwen.execution.subject.request.number"
+DEFAULT_EXECUTION_SUBJECT_ID = "main"
 
 OJ_GEN_AI_USAGE_INPUT_COST = "openjiuwen.gen_ai.usage.input_cost"
 OJ_GEN_AI_USAGE_OUTPUT_COST = "openjiuwen.gen_ai.usage.output_cost"

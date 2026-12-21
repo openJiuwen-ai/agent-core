@@ -7,8 +7,9 @@ dev-stable 适配说明（相对 0708 ``jiuwenclaw...deep_agent/rails/skill_auth
 - 使用 ``BaseInterruptRail`` 的中断路由和 Skill 专属审批类型。
 - ``PermissionEngine`` 经构造注入（不再回落 0708 的进程级 ``get_permission_engine``）；
   未注入时策略评估按失败处理（fail-closed，主 Agent 交还原权限 Rail，子 Agent 拒载）；
-- DENY 预判改用 agent-core ``PermissionEngine.evaluate_global_policy_directly``
-  （无 channel/session/overlay 参数；agent-core 引擎本身不感知 Skill overlay）；
+- DENY 预判改用 ``agent_shield`` ``PermissionManager.evaluate_global_policy_directly``
+  （async API，``before_tool_call`` 内 await；无 channel/session/overlay 参数；
+  agent_shield 引擎本身不感知 Skill overlay）；
 - trust 判定通过调用方注入的可信 Skill 目录完成，core 不感知产品安装账本；
 - file_guard 差分适配 native ``paths`` 条目口径（移植版
   ``effective_file_guard_axis_level(paths, raw_path, axis, *, defaults, workspace_root)``），
@@ -20,8 +21,10 @@ dev-stable 适配说明（相对 0708 ``jiuwenclaw...deep_agent/rails/skill_auth
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -313,6 +316,7 @@ class SkillAuthorizationRail(BaseInterruptRail):
         self,
         *,
         engine: Any = None,
+        permission_key: str | None = None,
         skill_resolver: SkillResolver | None = None,
         trust_resolver: TrustResolver | None = None,
         prebuilt_dirs_provider: Callable[[], Any] | None = None,
@@ -323,9 +327,11 @@ class SkillAuthorizationRail(BaseInterruptRail):
         session_config_merger: SessionConfigMerger | None = None,
         scene_bypass: SceneBypass | None = None,
         agent_scope_id: str = MAIN_AGENT_SCOPE_ID,
+        deny_config_provider: Callable[[], Mapping[str, Any] | None] | None = None,
     ) -> None:
         super().__init__(tool_names=[SKILL_TOOL_NAME, SKILL_COMPLETE_TOOL_NAME])
         self._engine = engine
+        self._permission_key = permission_key
         self._skill_resolver = skill_resolver
         self._trust_resolver = (
             trust_resolver
@@ -343,6 +349,7 @@ class SkillAuthorizationRail(BaseInterruptRail):
         )
         self._scene_bypass = scene_bypass
         self._agent_scope_id = agent_scope_id
+        self._deny_config_provider = deny_config_provider
         # Skill 目录 -> ((permission 指纹, SKILL.md 指纹, trust), Manifest|None)；任一变化重校验。
         self._manifest_cache: dict[
             str,
@@ -583,7 +590,7 @@ class SkillAuthorizationRail(BaseInterruptRail):
         """
         base_paths, base_defaults = self._native_file_guard_parts(base)
         merged_paths, merged_defaults = self._native_file_guard_parts(merged)
-        ws_root = getattr(self._engine, "_workspace_root", None)
+        ws_root = self._published_workspace_root()
         return base_paths, merged_paths, base_defaults, merged_defaults, ws_root
 
     def _compute_permission_diff(
@@ -771,26 +778,142 @@ class SkillAuthorizationRail(BaseInterruptRail):
 
     # ---------- 门禁（before_tool_call） ----------
 
-    def _evaluate_skill_tool_deny(
+    def _published_config(self) -> dict[str, Any] | None:
+        """The config the decision is made against: manager key first, engine fallback.
+
+        过渡期（P4 删除）：``engine`` 注入路径仅服务尚未改接 manager 的调用方。
+        Manager ``get_config`` 返回 ``MappingProxyType``，按 ``Mapping`` 判断并
+        浅拷贝成 ``dict`` 返回，避免调用方（差分基线等）丢弃配置。
+        """
+        if self._permission_key:
+            try:
+                from agent_shield.tool_permission import get_permission_manager
+
+                cfg = get_permission_manager().get_config(self._permission_key)
+                if isinstance(cfg, Mapping):
+                    return dict(cfg)
+            except KeyError:
+                logger.debug(
+                    "[skill_authorization] gate manager key not registered key=%s",
+                    self._permission_key,
+                )
+            except Exception:  # noqa: BLE001 — 配置读取失败回落注入引擎/provider
+                logger.debug(
+                    "[skill_authorization] gate manager config read failed key=%s",
+                    self._permission_key,
+                    exc_info=True,
+                )
+        if self._engine is not None:
+            cfg = getattr(self._engine, "config", None)
+            return dict(cfg) if isinstance(cfg, Mapping) else None
+        return None
+
+    def _published_workspace_root(self) -> Any:
+        """Workspace root as the decider sees it (manager ``runtime`` first)."""
+        if self._permission_key:
+            cfg = self._published_config()
+            if isinstance(cfg, Mapping):
+                runtime = cfg.get("runtime")
+                if isinstance(runtime, Mapping) and runtime.get("workspace_root"):
+                    return runtime["workspace_root"]
+                return None
+        return getattr(self._engine, "_workspace_root", None)
+
+    async def _evaluate_skill_tool_deny(
         self,
         tool_args: dict[str, Any],
     ) -> str | None | object:
         """按原权限流程裁决 skill_tool；DENY 返回原因，否则返回 ``None``。
 
-        dev-stable：agent-core ``PermissionEngine`` 不感知 Skill overlay，
-        ``evaluate_global_policy_directly`` 天然等价 0708 的
-        ``apply_skill_overlay=False``；引擎未注入时按评估失败处理。
+        dev-stable：判定走 ``agent_shield`` 的 ``PermissionManager``
+        （``permission_key`` 已发布时）；engine 注入路径为过渡期兼容。
+        ``PermissionManager.evaluate_global_policy_directly`` 是 async API，
+        本方法因此为 async，由 ``before_tool_call`` await；engine 注入路径
+        兼容同步与 async 两种契约（dev-stable 注入的旧引擎为同步实现），
+        同步返回值直接解包、可 await 结果再 await。
+        两侧都不传 ``include_external_directory``（d3 裁决）。
+
+        ``deny_config_provider`` 注入时优先以其返回值作为 one-off config 裁决，
+        使子 Agent 门禁可见成员级权限 overlay（issue #8372）。非 DENY 时继续
+        fall-through 到 ``permission_key`` / engine 路径，避免全局 deny 被绕过。
+        当 ``deny_config_provider`` 已成功评估为非 DENY 且无后续评估源
+        （``permission_key`` 与 ``engine`` 均未注入）时，按已评估放行（返回 ``None``），
+        而非误判为策略评估失败；仅在完全无可用评估源时才 fail-closed。
         """
+        provider_evaluated = False
+        if self._deny_config_provider is not None:
+            try:
+                deny_cfg = self._deny_config_provider()
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "[skill_authorization] deny_config_provider read failed",
+                    exc_info=True,
+                )
+                return _POLICY_EVALUATION_FAILED
+            if deny_cfg:
+                try:
+                    from agent_shield.tool_permission import (
+                        PermissionLevel as _ShieldPermissionLevel,
+                        get_permission_manager,
+                    )
+
+                    level, matched_rule = (
+                        await get_permission_manager().evaluate_global_policy_directly(
+                            SKILL_TOOL_NAME,
+                            tool_args,
+                            config=deny_cfg,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "[skill_authorization] gate deny_config evaluation failed",
+                        exc_info=True,
+                    )
+                    return _POLICY_EVALUATION_FAILED
+                if level == _ShieldPermissionLevel.DENY:
+                    return str(matched_rule or "tiered_policy")
+                # Non-DENY: record that a successful evaluation already happened,
+                # then fall through to permission_key / engine so global deny
+                # rules are not bypassed. If neither follow-up source is injected,
+                # the recorded evaluation authorizes release instead of failing.
+                provider_evaluated = True
+        if self._permission_key:
+            try:
+                from agent_shield.tool_permission import (
+                    PermissionLevel as _ShieldPermissionLevel,
+                    get_permission_manager,
+                )
+
+                level, matched_rule = await get_permission_manager().evaluate_global_policy_directly(
+                    SKILL_TOOL_NAME,
+                    tool_args,
+                    key=self._permission_key,
+                )
+            except Exception:  # noqa: BLE001 — 调用方必须走原 Rail 或直接拒绝
+                logger.warning("[skill_authorization] gate policy evaluation failed", exc_info=True)
+                return _POLICY_EVALUATION_FAILED
+            if level == _ShieldPermissionLevel.DENY:
+                return str(matched_rule or "tiered_policy")
+            return None
         if self._engine is None:
+            if provider_evaluated:
+                # deny_config_provider already evaluated this call as non-DENY;
+                # no other source is available, so release instead of failing.
+                return None
             logger.warning(
                 "[skill_authorization] gate policy evaluation skipped: engine not injected",
             )
             return _POLICY_EVALUATION_FAILED
         try:
-            level, matched_rule = self._engine.evaluate_global_policy_directly(
+            result = self._engine.evaluate_global_policy_directly(
                 SKILL_TOOL_NAME,
                 tool_args,
             )
+            if inspect.isawaitable(result):
+                result = await result
+            # Fail closed on a malformed engine return instead of raising out
+            # of the gate (same disposition as an evaluation failure).
+            level, matched_rule = result
         except Exception:  # noqa: BLE001 — 调用方必须走原 Rail 或直接拒绝
             logger.warning("[skill_authorization] gate policy evaluation failed", exc_info=True)
             return _POLICY_EVALUATION_FAILED
@@ -852,7 +975,7 @@ class SkillAuthorizationRail(BaseInterruptRail):
         session_id = scope[0] if scope else _resolve_session_id(ctx)
 
         # 1. 原权限流程裁决：DENY 直接拒载，不弹卡。
-        deny_rule = self._evaluate_skill_tool_deny(tool_args)
+        deny_rule = await self._evaluate_skill_tool_deny(tool_args)
         if deny_rule is _POLICY_EVALUATION_FAILED:
             self._on_policy_evaluation_failed(ctx, tool_call, tool_name)
             return
@@ -1108,12 +1231,10 @@ class SkillAuthorizationRail(BaseInterruptRail):
     def _base_effective_config(self, session_id: str | None) -> dict[str, Any]:
         """差分基线：全局 + 会话 overlay（不含 Skill overlay）。
 
-        优先取注入引擎的实时配置（``engine.config``）；引擎未注入或配置形态
-        非法时回落 ``config_provider``。
+        优先取判定侧实时配置（manager key 或注入引擎，见 ``_published_config``）；
+        未注入或配置形态非法时回落 ``config_provider``。
         """
-        base_source: Any = None
-        if self._engine is not None:
-            base_source = getattr(self._engine, "config", None)
+        base_source: Any = self._published_config()
         if not isinstance(base_source, dict):
             try:
                 base_source = self._config_provider()

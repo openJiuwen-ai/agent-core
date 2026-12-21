@@ -73,7 +73,11 @@ author_email: yangzequ1@huawei.com
 6. **取数服务受时钟驱动**:`start_fetch_service(service_id)` /
    `stop_fetch_service(service_id, timeout_seconds=30)`；`_run_fetch_service` 按
    `interval_seconds` 循环；`run_fetch(...)` 手动跑一次。结果经 `RawChangeItem` /
-   `FetchBatch` 进 pipeline。
+   `FetchBatch` 进 pipeline。采集状态和逐轮回读只投影该轮失败明细；
+  历史隔离项及其重试条件仍由 cursor 管理。容量维护的实际结果保留在运行记录，
+  不进入采集卡状态。图片引用通过运行目录和文件校验、进入视觉处理后才计入
+  `vision_processing`；无准入图片不返回该摘要。升级前无法验证口径的图像
+  原始统计不回填、不对采集卡展示。
 7. **安全面**:`_assert_no_symlink_chain(path)` 拒绝符号链接链（context 根必须是真实目录）；
    `_redact_text(value, limit=512)` 清洗日志/错误文本；`_source_fingerprint(config)` 源指纹；
    凭证 `repr=False`。

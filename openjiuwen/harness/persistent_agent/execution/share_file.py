@@ -12,10 +12,11 @@ from collections.abc import AsyncIterator, Mapping
 from typing import Any
 from uuid import uuid4
 
+from agent_shield.tool_permission.fileguard.file_tool_specs import FileToolSpec, register_file_tool
+
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.harness.rails.base import DeepAgentRail
-from openjiuwen.harness.security.permission_engine.fileguard.file_tool_specs import FileToolSpec, register_file_tool
 
 from ..schema.execution import ExecutionContext
 from ..workspace.access import PermissionProfile, WorkspaceAccessPort
