@@ -48,10 +48,8 @@ from openjiuwen.agent_teams.schema.events import (
     TeamTopic,
 )
 from openjiuwen.agent_teams.schema.status import (
-    MEMBER_DEPARTED_STATUSES,
     TASK_TRANSITIONS,
     MemberMode,
-    MemberStatus,
     TaskStatus,
     is_valid_transition,
 )
@@ -2287,17 +2285,10 @@ class TeamTaskManager:
     async def reassign(self, task_id: str, new_assignee: str) -> TaskOpResult:
         """Hand an owned task from its current owner to another member.
 
-        Live-owner path: atomic assignee swap — **the task keeps whatever
-        status it had** and never bounces through PENDING, so no spurious
-        ``TASK_RELEASED`` wakes idle teammates and there is no claimable-pool
-        window to race into.
-
-        Departed-owner path (``SHUTDOWN_REQUESTED`` / ``SHUTDOWN``): an
-        ``IN_PROGRESS`` task is redirected to ``PENDING`` *with*
-        ``new_assignee`` already set. Keeping the assignee closes the public
-        claimable-pool race; landing on ``PENDING`` makes the new owner's
-        startup board survey see the work even if the transient
-        ``TASK_CLAIMED`` event was published before its runtime was up.
+        Redirect an executing task to directed PENDING so the new owner can
+        start it even if the assignment notification was sent before startup.
+        Preserve the status of other reassignable tasks. Both paths swap the
+        owner atomically, without opening the task to the public claim pool.
 
         Works across ``TASK_REASSIGNABLE_STATUSES``. Fires exactly two
         targeted events: ``TASK_REVOKED`` for the former owner,
@@ -2336,10 +2327,10 @@ class TeamTaskManager:
                 "wait for the subtasks to finish, or cancel them first"
             )
 
-        if (
-            task.status == TaskStatus.IN_PROGRESS.value
-            and await self._owner_is_departed(old_assignee)
-        ):
+        if old_assignee == new_assignee and task.status == TaskStatus.IN_PROGRESS.value:
+            return TaskOpResult.success()
+
+        if task.status == TaskStatus.IN_PROGRESS.value:
             redirected = await self.db.task.redirect_working_task_to_pending(
                 task_id, old_assignee, new_assignee
             )
@@ -2349,7 +2340,7 @@ class TeamTaskManager:
                     f"it is either no longer held by {old_assignee}, or not in_progress"
                 )
             team_logger.info(
-                "Task %s handed from departed %s to %s as directed pending",
+                "Task %s handed from %s to %s as directed pending",
                 task_id,
                 old_assignee,
                 new_assignee,
@@ -2366,54 +2357,15 @@ class TeamTaskManager:
             TaskRevokedEvent(team_name=self.team_name, task_id=task_id, member_name=old_assignee),
             error_label=f"Task revoked event for {task_id} (from {old_assignee})",
         )
+        if task.status == TaskStatus.IN_PROGRESS.value and self._dispatch_mode != "scheduled":
+            current = await self.get(task_id)
+            if current is not None and current.assignee == new_assignee:
+                await self._start_human_assigned_task_if_ready(current)
         await self._publish_task_event(
             TaskClaimedEvent(team_name=self.team_name, task_id=task_id, member_name=new_assignee),
             error_label=f"Task claimed event for {task_id} (to {new_assignee})",
         )
         return TaskOpResult.success()
-
-    @staticmethod
-    def _parse_member_status(status: str | None) -> MemberStatus | None:
-        """Normalize a persisted member status into ``MemberStatus``.
-
-        Accepts the canonical enum value (``shut_down``), a lower-cased value
-        (``BUSY`` → ``busy``), and the enum *name* used by some fixtures /
-        legacy rows (``SHUTDOWN`` → ``MemberStatus.SHUTDOWN``). The last form
-        matters because ``"SHUTDOWN".lower()`` is ``"shutdown"``, which is
-        *not* the value ``"shut_down"``.
-        """
-        if status is None:
-            return None
-        raw = str(status).strip()
-        if not raw:
-            return None
-        for candidate in (raw, raw.lower()):
-            try:
-                return MemberStatus(candidate)
-            except ValueError:
-                pass
-        try:
-            return MemberStatus[raw.upper()]
-        except KeyError:
-            return None
-
-    async def _owner_is_departed(self, member_name: str) -> bool:
-        """Whether ``member_name`` has been released by the leader (shutdown)."""
-        status = await self.db.member.get_member_status(self.team_name, member_name)
-        if not status:
-            # Missing roster row: treat as gone so the task is not left on a ghost.
-            return True
-        member_status = self._parse_member_status(status)
-        if member_status is None:
-            team_logger.warning(
-                "Unrecognized member status %r for %s in team %s; "
-                "treating owner as still on the team (not departed)",
-                status,
-                member_name,
-                self.team_name,
-            )
-            return False
-        return member_status in MEMBER_DEPARTED_STATUSES
 
     async def approve_plan(
         self,

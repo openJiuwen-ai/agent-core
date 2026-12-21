@@ -1302,15 +1302,14 @@ async def test_active_task_whose_handoff_landed_is_escalated_when_its_owner_is_r
 @pytest.mark.asyncio
 @pytest.mark.level0
 async def test_reassigned_active_task_is_handed_to_its_new_owner(db, bus):
-    """An ``update_task`` reassignment keeps the task IN_PROGRESS, so the start
-    scan never fires for the new owner; the handoff scan mails it the same
-    start instruction and lazily starts it."""
+    """The start scan starts a reassigned task and mails the new owner."""
     scheduler, host, mm, tm = _build_scheduler(db, bus)
     await tm.add_graph([TaskGraphSpec(title="one", content="c", task_id="a", assignee="dev-1")])
     await scheduler.activate()
     assert _dm_targets(mm) == [("dev-1", {"template": "scheduler_task_start", "refs": {"task": "a"}})]
 
     assert (await tm.reassign("a", "dev-2")).ok
+    assert (await tm.get("a")).status == TaskStatus.PENDING.value
     await scheduler.on_event(InnerEventMessage(event_type=InnerEventType.SCHEDULER_SCAN))
 
     task = await tm.get("a")
@@ -1323,17 +1322,16 @@ async def test_reassigned_active_task_is_handed_to_its_new_owner(db, bus):
 @pytest.mark.asyncio
 @pytest.mark.level0
 async def test_handoff_scan_sends_each_owner_its_start_once(db, bus):
-    """Repeated wakes do not re-mail an owner that already holds its handoff."""
+    """Repeated wakes do not re-mail an owner of a legacy active handoff."""
     scheduler, host, mm, tm = _build_scheduler(db, bus)
     await tm.add_graph([TaskGraphSpec(title="one", content="c", task_id="a", assignee="dev-1")])
     await scheduler.activate()
-    assert (await tm.reassign("a", "dev-2")).ok
+    assert await tm.db.task.reassign_task("a", "dev-1", "dev-2")
 
     for _ in range(3):
         await scheduler.on_event(InnerEventMessage(event_type=InnerEventType.SCHEDULER_SCAN))
 
     assert [target for target, _ in _dm_targets(mm)] == ["dev-1", "dev-2"]
-
 
 @pytest.mark.asyncio
 @pytest.mark.level1
@@ -1349,7 +1347,7 @@ async def test_restarted_scheduler_trusts_the_mailbox_before_re_sending_a_handof
         ]
     )
     await seeded.activate()
-    assert (await tm.reassign("b", "planner")).ok
+    assert await tm.db.task.reassign_task("b", "dev-2", "planner")
 
     scheduler, host, mm, tm = _build_scheduler(db, bus)
 
