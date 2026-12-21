@@ -470,7 +470,7 @@ class ExtensionEventBus:
                 except Exception as handler_failure:
                     if validator_failure is None:
                         if getattr(handler_failure, _NESTED_TRIGGER_FAILURE, False):
-                            raise
+                            raise handler_failure
                         return await skip_handler(handler_failure)
 
                 # A handler cannot swallow an event-definition failure or an invalid forwarded input.
