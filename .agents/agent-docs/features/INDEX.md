@@ -49,6 +49,7 @@ generated: true
 | [harness/security](#module-harness-security) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/tools/browser_move](#module-harness-tools-browser_move) |
+| [harness/tools/shell](#module-harness-tools-shell) |
 | [harness/tools/browser_move/playwright_runtime](#module-harness-tools-browser_move-playwright_runtime) |
 | [harness/tools/shell/bash](#module-harness-tools-shell-bash) |
 | [harness_providers](#module-harness_providers) |
@@ -340,6 +341,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
+| [F_20261208_0936_background-tool-execution](F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
 | [F_20261209_1900_browser-query-deadlines](F_20261209_1900_browser-query-deadlines.md) | F | 浏览器 Query 的分档与共享截止时间 | ShowHsiang | 无独立 D：两仓按已确认方案直接实施，无独立设计文档。 |
 
 <a id="module-core-foundation-tool-mcp"></a>
@@ -383,6 +385,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D_20261125_1725_team-prompt-event-identity/design.md) |
 | [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
+| [F_20261208_0936_background-tool-execution](F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
 | [F_20261215_1306_responses-separate-connector](F_20261215_1306_responses-separate-connector.md) | F | Responses phase 1: a separate ResponsesModelClient | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
 | [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
 
@@ -401,6 +404,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261104_1720_tool-execution-environment](F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
+| [F_20261208_0936_background-tool-execution](F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
 
 <a id="module-extension-management"></a>
 
@@ -589,6 +593,13 @@ generated: true
 |---|---|---|---|---|
 | [F_20261029_1852_optional-handoff-and-resume](F_20261029_1852_optional-handoff-and-resume.md) | F | Optional browser handoff recovery and invocation-exit lifecycle | ShowHsiang | 无独立 D：Implements the approved consolidated multiversion report section 22 using existing browser contracts. |
 
+<a id="module-harness-tools-shell"></a>
+
+## harness/tools/shell
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261208_0936_background-tool-execution](F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
 <a id="module-harness-tools-browser_move-playwright_runtime"></a>
 
 ## harness/tools/browser_move/playwright_runtime

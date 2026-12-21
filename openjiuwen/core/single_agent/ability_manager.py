@@ -27,6 +27,10 @@ from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure
 from openjiuwen.core.foundation.tool.base import render_tool_output
+from openjiuwen.core.single_agent.tool_registry import ToolRegistry
+from openjiuwen.core.single_agent.tool_runtime import (
+    BackgroundLaunch, ToolExecutionContext, ToolRuntime, background_request_value,
+)
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import EMPTY_TOOL_RESULT_TEXT
 from openjiuwen.core.foundation.tool.timeout import DEFAULT_TOOL_CALL_TIMEOUT, ToolCallTimeouts
@@ -303,6 +307,8 @@ class AbilityManager:
     def __init__(self, owner_id: Optional[str] = None):
         self.execution_environment_resolver: Callable[[], Awaitable[ExecutionEnvironment]] | None = None
         self._tools: Dict[str, ToolCard] = {}
+        self._tool_registry = ToolRegistry()
+        self._tool_runtime: ToolRuntime | None = None
         self._workflows: Dict[str, WorkflowCard] = {}
         self._agents: Dict[str, AgentCard] = {}
         self._hidden_agent_names: set[str] = set()
@@ -331,6 +337,17 @@ class AbilityManager:
         self._owner_id: Optional[str] = owner_id
         self._tool_call_timeouts = ToolCallTimeouts()
         self._tool_timeout_cards: Dict[str, ToolCard] = {}
+
+    @property
+    def tool_registry(self) -> ToolRegistry:
+        """Return this manager's background policy registry."""
+        return self._tool_registry
+
+    def attach_tool_runtime(self, runtime: ToolRuntime | None) -> None:
+        """Attach a host-managed runtime using this manager's policy registry."""
+        if runtime is not None and runtime.registry is not self._tool_registry:
+            raise ValueError("ToolRuntime must use this AbilityManager's ToolRegistry")
+        self._tool_runtime = runtime
 
     def set_tool_call_timeouts(self, config: ToolCallTimeouts | dict | None) -> None:
         """Update timeout cards without replacing registered cards or their owners."""
@@ -1085,6 +1102,7 @@ class AbilityManager:
                     )
                 self._tool_timeout_cards[_ability.name] = self._apply_tool_call_timeout(_ability)
                 self._apply_tool_exposure_policy(_ability)
+                self._tool_registry.sync_from_card(_ability)
                 existing = self._tools.get(_ability.name)
                 if existing is not None and existing.id == _ability.id:
                     # Same registry id: this is a re-registration of one logical
@@ -1345,6 +1363,13 @@ class AbilityManager:
             what=f"tag={owner_tag}",
         )
 
+    def _remove_tool_card(self, name: str) -> ToolCard | None:
+        card = self._tools.pop(name, None)
+        self._tool_timeout_cards.pop(name, None)
+        self._stateless_tool_exposures.pop(name, None)
+        self._tool_registry.unregister(name)
+        return card
+
     def remove(self, name: Union[str, List[str]]) -> Union[None, Ability, List[Ability]]:
         """Remove an ability by name
 
@@ -1357,9 +1382,7 @@ class AbilityManager:
         if isinstance(name, str):
             removed = None
             if name in self._tools:
-                removed = self._tools.pop(name, None)
-                self._tool_timeout_cards.pop(name, None)
-                self._stateless_tool_exposures.pop(name, None)
+                removed = self._remove_tool_card(name)
             if name in self._workflows:
                 removed = self._workflows.pop(name, None)
             if name in self._agents:
@@ -1376,9 +1399,7 @@ class AbilityManager:
                         if tool_card.id and tool_card.id.startswith(f"{server_id}.")
                     ]
                     for tool_name in tools_to_remove:
-                        self._tools.pop(tool_name, None)
-                        self._tool_timeout_cards.pop(tool_name, None)
-                        self._stateless_tool_exposures.pop(tool_name, None)
+                        self._remove_tool_card(tool_name)
                     self._mcp_tool_allowlists.pop(server_id, None)
                 removed = mcp_server
             if removed is not None:
@@ -1389,9 +1410,7 @@ class AbilityManager:
             for item in name:
                 removed = None
                 if item in self._tools:
-                    removed = self._tools.pop(item, None)
-                    self._tool_timeout_cards.pop(item, None)
-                    self._stateless_tool_exposures.pop(item, None)
+                    removed = self._remove_tool_card(item)
                 if item in self._workflows:
                     removed = self._workflows.pop(item, None)
                 if item in self._agents:
@@ -1408,9 +1427,7 @@ class AbilityManager:
                             if tool_card.id and tool_card.id.startswith(f"{server_id}.")
                         ]
                         for tool_name in tools_to_remove:
-                            self._tools.pop(tool_name, None)
-                            self._tool_timeout_cards.pop(tool_name, None)
-                            self._stateless_tool_exposures.pop(tool_name, None)
+                            self._remove_tool_card(tool_name)
                         self._mcp_tool_allowlists.pop(server_id, None)
                     removed = mcp_server
                 result.append(removed)
@@ -2231,6 +2248,60 @@ class AbilityManager:
                 tool_call, session, tag, callback_context,
             )
 
+    async def _try_background_call(
+        self, tool: Tool, inputs: Any, tool_card: ToolCard, tool_call: ToolCall,
+        session: Session, callback_context: AgentCallbackContext | None,
+    ) -> Tuple[Any, ToolMessage] | None:
+        runtime = self._tool_runtime
+        if runtime is None or session is None or callback_context is None:
+            return None
+        if not isinstance(inputs, dict):
+            return None
+        if callback_context.extra.get("_allow_background_launch") is False:
+            if background_request_value(tool, inputs):
+                error = "Background execution is paused until a user message or interaction reply arrives."
+                return ToolOutput(success=False, error=error), ToolMessage(content=error, tool_call_id=tool_call.id)
+            return None  # Automatic handoff is disabled; a foreground command is still allowed.
+        requested = runtime.background_timeout(tool, inputs)
+        if requested is None:
+            return None
+
+        from openjiuwen.core.sys_operation.cwd import get_cwd
+        from openjiuwen.core.sys_operation.execution_environment import current_execution_environment
+
+        limit = min(requested, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+        resilience = tool_card.properties.get("resilience")
+        if "call_timeout" in tool_card.model_fields_set or (isinstance(resilience, dict) and "timeout_s" in resilience):
+            configured = self._resolve_call_timeout(tool_card)
+            if configured is not None:
+                limit = min(limit, configured)
+        origin_turn_id = callback_context.extra.get("origin_turn_id") or ""
+        invoke_kwargs = self._build_tool_invoke_kwargs(tool, limit, session, callback_context)
+        result = await runtime.execute(
+            tool,
+            inputs,
+            ToolExecutionContext(
+                session, get_cwd(), limit, current_execution_environment(), callback_context,
+                invoke_kwargs=invoke_kwargs,
+            ),
+            origin_turn_id=origin_turn_id,
+            tool_call_id=tool_call.id,
+        )
+        if isinstance(result, BackgroundLaunch):
+            return result, ToolMessage(
+                content=(
+                    f"Started background job {result.task_id}. You will be notified automatically when it finishes. "
+                    "Do not poll the job, search for output files, or run sleep to wait. "
+                    "If the user asked for the task ID, report it now. If there is no other work, end this turn."
+                ),
+                tool_call_id=tool_call.id,
+                metadata={"background_task_id": result.task_id, "background_pending": True},
+            )
+        return result, ToolMessage(
+            content=self._render_tool_result(tool, tool_call, result),
+            tool_call_id=tool_call.id,
+        )
+
     async def _execute_single_tool_call_bound(
             self,
             tool_call: ToolCall,
@@ -2279,6 +2350,11 @@ class AbilityManager:
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
+                background_result = await self._try_background_call(
+                    tool, tool_args, tool_card, tool_call, session, callback_context,
+                )
+                if background_result is not None:
+                    return background_result
                 call_timeout = self._resolve_configured_invocation_timeout(
                     tool, tool_card, tool_args, call_timeout, budget_is_hard_limit=budget_is_hard_limit,
                 )
