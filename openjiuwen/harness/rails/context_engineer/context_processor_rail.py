@@ -434,10 +434,10 @@ class ContextProcessorRail(DeepAgentRail):
                 break
         if memory_cfg is None:
             return
-        if memory_cfg.model is None:
-            memory_cfg.model = model_config
-        if memory_cfg.model_client is None:
-            memory_cfg.model_client = model_client_config
+        # Leave unset fields alone here: ``bind_model_defaults`` fills them and
+        # records that this class owns them, so a later model switch knows they
+        # may follow. Filling them beforehand would make the manager read them
+        # as user-set and freeze them at the startup model.
         if self._session_memory_mgr is None:
             self._session_memory_mgr = SessionMemoryManager(memory_cfg)
         self._session_memory_mgr.bind_model_defaults(model_config, model_client_config)

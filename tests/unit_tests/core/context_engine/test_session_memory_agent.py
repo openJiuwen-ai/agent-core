@@ -556,3 +556,68 @@ def test_context_processor_rail_follows_second_switch():
     assert compressor_cfg.memory.model is second_model
     assert compressor_cfg.memory.model_client is second_client
     assert rail._session_memory_mgr.config.model is second_model
+
+
+def test_context_processor_rail_keeps_explicit_memory_model_with_live_manager():
+    """Explicit ``memory.model`` survives the switch on the real production path.
+
+    The manager shares one config object with the processor config, so the
+    first ``after_model_call`` used to overwrite an explicitly configured
+    ``memory.model`` with the session model before ``_rebind_processor_configs``
+    guards could see the original binding. Setting ``_session_memory_mgr``
+    exercises that path; the guard-only tests never created a manager.
+    """
+    from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+        SessionMemoryCompressorConfig,
+    )
+    from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
+
+    default_model, default_client = _model_pair("glm-52")
+    explicit_model, explicit_client = _model_pair("cheap-memory-model")
+    memory = SessionMemoryConfig()
+    memory.model, memory.model_client = explicit_model, explicit_client
+    compressor_cfg = SessionMemoryCompressorConfig(enabled=True, memory=memory)
+
+    rail = ContextProcessorRail(preset=False)
+    rail._all_processors = [("SessionMemoryCompressor", compressor_cfg)]
+    rail._default_model_binding = (default_model, default_client)
+    rail._session_memory_mgr = SessionMemoryManager(memory)
+    rail._session_memory_mgr.bind_model_defaults(default_model, default_client)
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=_model_pair("dsv41")[0],
+                                                            model_client_config=_model_pair("dsv41")[1]))
+    )
+
+    rail._sync_session_memory_model()
+
+    assert memory.model is explicit_model
+    assert memory.model_client is explicit_client
+    assert rail._session_memory_mgr.config.model is explicit_model
+    assert rail._session_memory_mgr.config.model_client is explicit_client
+
+
+def test_session_memory_update_agent_follows_default_but_keeps_explicit_model():
+    """An unset binding follows the session; an explicit one never moves."""
+    from openjiuwen.core.context_engine.context.session_memory_manager import SessionMemoryUpdateAgent
+
+    # Default-filled binding follows the switch.
+    following = SessionMemoryUpdateAgent(SessionMemoryConfig())
+    following.bind_model_defaults(*_model_pair("glm-52"))
+    following.rebind_model(*_model_pair("dsv41"))
+    assert following._config.model.model_name == "dsv41"
+    assert following._config.model_client.model_name == "dsv41"
+
+    # Explicit binding stays, and caches are not invalidated by the no-op.
+    # A user-set binding is present before the agent is constructed, which is
+    # how production configures ``SessionMemoryCompressorConfig.memory``.
+    explicit_model, explicit_client = _model_pair("cheap-memory-model")
+    explicit_cfg = SessionMemoryConfig()
+    explicit_cfg.model, explicit_cfg.model_client = explicit_model, explicit_client
+    pinned = SessionMemoryUpdateAgent(explicit_cfg)
+    pinned.bind_model_defaults(explicit_model, explicit_client)
+    cached_agent = object()
+    pinned._agent = cached_agent
+    pinned.rebind_model(*_model_pair("dsv41"))
+    assert pinned._config.model is explicit_model
+    assert pinned._config.model_client is explicit_client
+    assert pinned._agent is cached_agent
