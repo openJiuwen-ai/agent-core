@@ -8,7 +8,7 @@
 | 编号 / slug | S_04 / tools-and-workspace |
 | 关联模块 | [workspace/access.py](../../workspace/access.py)、[path_policy.py](../../workspace/path_policy.py)、[file_access.py](../../workspace/file_access.py)、[tools/workspace_read.py](../../tools/workspace_read.py)、[execution/share_file.py](../../execution/share_file.py)、[execution/handoff.py](../../execution/handoff.py) |
 | 最近一次修订日期 | 2026-10-24 |
-| 关联 feature | [F_14](../features/F_14_workspace-file-read.md)、[F_18](../features/F_18_output-handoff.md)（share_file）、[F_20](../features/F_20_continuation.md)（续做的登记范围）、[F_24](../features/F_24_permission-confirmation.md)；文件修改接入见开发计划 PA-16 |
+| 关联 feature | [F_14](../../../../../.agents/agent-docs/feature-impl/F_20261009_persistent-agent-workspace-and-tool-effects_workspace-file-read.md)、[F_18](../../../../../.agents/agent-docs/feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md)（share_file）、[F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md)（续做的登记范围）、[F_24](../../../../../.agents/agent-docs/feature-impl/F_20261024_persistent-agent-execution-and-confirmation_permission-confirmation.md)；文件修改接入见开发计划 PA-16 |
 | 设计依据 | [架构设计：办公空间](../designs/persistent-agent-architecture.md#47-办公空间与知识)、[身份与隔离](../designs/persistent-agent-architecture.md#9-权限隔离与资源限制) |
 
 本规约维护 WorkspaceAccessPort、调用级读取授权、逻辑路径、文件读取结果、私有草稿隔离及 `share_file` 的文件登记。通用副作用和工具事件从本文拆出，由 S_08 唯一维护。
@@ -99,7 +99,7 @@ WorkspaceReadScope 与 WorkspaceWriteScope 为宿主按 Execution 返回的不�
 
 ## 6. 当前限制与替代关系
 
-- PA-16 的 agent-core 文件修改组件已实现，独立写授权端口及精确内容条件在 preflight 中绑定，PA-15 意图记账成功后才委托 Harness 写工具。内容哈希及条件创建冲突由 SysOperation 稳定错误码映射为 version_conflict，不解析本地化错误文本。真实授权端口、provider 和跨仓联调仍待完成；不能承诺跨进程事务、自动接管或恰好一次写入。普通 DeepAgent 不启用 workspace_write 时保留原 Write/Edit 行为，详见 [F_16](../features/F_16_workspace-file-write.md)。
+- PA-16 的 agent-core 文件修改组件已实现，独立写授权端口及精确内容条件在 preflight 中绑定，PA-15 意图记账成功后才委托 Harness 写工具。内容哈希及条件创建冲突由 SysOperation 稳定错误码映射为 version_conflict，不解析本地化错误文本。真实授权端口、provider 和跨仓联调仍待完成；不能承诺跨进程事务、自动接管或恰好一次写入。普通 DeepAgent 不启用 workspace_write 时保留原 Write/Edit 行为，详见 [F_16](../../../../../.agents/agent-docs/feature-impl/F_20261012_persistent-agent-workspace-and-tool-effects_workspace-file-write.md)。
 - 当前路径保护不提供完整 OS 沙箱，也不证明 Shell / MCP / 子进程隔离；不因保存脚本或 SOP 自动安装 Skill 或扩大权限。
 - 目标分支后续提交已将 WorkspaceAccessPort / WorkspaceReadScope 的外层懒导出映射修正为 workspace.access，并新增写授权端口和范围导出；F_14 保留的导入失败是修正前历史证据。真实宿主能力仍不能只凭 __all__ 声明证明可用。
 - 原 S_04 的通用副作用、操作标识、意图与完成规则转由 [S_08](S_08_tool-effects-and-intent.md) 维护；旧租约围栏、外部查询 / 补偿与所有工具统一返回回执的协议不属于现行 PA-14 保证。

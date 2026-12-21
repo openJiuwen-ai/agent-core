@@ -1,5 +1,7 @@
 # Events 开发与文档维护规范
 
+F 统一放在仓库根 `.agents/agent-docs/feature-impl/`，新文件使用 `F_YYYYMMDD_HHMM_<topic>.md`；下文 F_NN 仅保留历史编号语境。
+
 本目录维护 Core 的事件机制实现及其设计、规约、特性记录和开发计划。
 通用开发与文档要求采用 [Core 公共规范](../AGENTS.md)，本文仅补充模块职责和维护入口；
 当前行为通过实现与测试核实，已确认契约由主责规约维护。两者不一致时，按
@@ -27,7 +29,7 @@
 | [AGENTS.md](AGENTS.md) | 模块规则、职责边界与阅读入口 | 模块职责或维护要求变化时 |
 | [docs/designs/](docs/designs/) | 概览、详细架构、开发计划、备选方案和待确认问题 | 整体方案、范围或开发安排变化时 |
 | [docs/specs/](docs/specs/) 中的 `S_NN_*.md` | 事件接口、执行语义、状态、边界和不变量 | 新契约形成或已有契约变化时 |
-| [docs/features/](docs/features/) 中的 `F_NN_*.md` | 具体特性或重构的方案、决策、实施影响和验证记录 | 实现前建档，开发中补充，落地后保留历史 |
+| [docs/features/](../../../.agents/agent-docs/feature-impl/INDEX.md) 中的 `F_NN_*.md` | 具体特性或重构的方案、决策、实施影响和验证记录 | 实现前建档，开发中补充，落地后保留历史 |
 
 ### 主要设计文件
 
@@ -39,7 +41,7 @@
 | [详细架构](docs/designs/events-architecture.md) | 注册与执行机制、Ops 按需构建及名词/动词能力、上下文与状态隔离、故障责任、验证归属及待确认事项 |
 | [S_01 Events 公共契约规约](docs/specs/S_01_events-contract.md) | 公共模型、接口协议、错误码、Builder/Ops 边界和基础生命周期语义 |
 | [Events 特性开发计划](docs/designs/events-development-plan.md) | 4 个实际工作项、原 EV 子验收组及 M-01～M-02 的依赖、负责人、进度和验收入口 |
-| [F_01 EV-01 公共契约](docs/features/F_01_ev01-public-contract.md) | 公共模型、Protocol、错误码和导出的实现取舍与证据 |
+| [F_01 EV-01 公共契约](../../../.agents/agent-docs/feature-impl/F_20261019_events_ev01-public-contract.md) | 公共模型、Protocol、错误码和导出的实现取舍与证据 |
 | [F_06 EV-06 AgentRuntime 与业务事件](docs/features/F_06_ev06-agent-runtime-business-events.md) | CORE 经 Runtime 执行业务、Ops 嵌套触发及 `tool.register` / `tool.call` 接入方案 |
 
 具体实现方案和验证记录在开工前按实际特性建立，不为填满目录创建空文档。

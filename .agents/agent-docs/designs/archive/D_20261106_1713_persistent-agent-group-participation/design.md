@@ -63,7 +63,7 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 实施单元 | 当前代码输入 | 适用边界 |
 | --- | --- | --- |
-| [F_07](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md) | judge_participation 在群消息正式执行前判定参与；执行入口保留独立的群消息分支。 | 组件判断、真实群成员身份和平台消息投递是不同验证层级，不能合并为已验收。 |
+| [F_07](../../../feature-impl/F_20261009_persistent-agent-group-participation_group-participation.md) | judge_participation 在群消息正式执行前判定参与；执行入口保留独立的群消息分支。 | 组件判断、真实群成员身份和平台消息投递是不同验证层级，不能合并为已验收。 |
 
 ## 4. 总体方案与设计取舍
 
@@ -119,7 +119,7 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 实施单元 | 实施记录与独立边界 | 现有回归入口 |
 | --- | --- | --- |
-| F_07 | [F_07 Persistent Agent 群消息参与判断：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md) | [test_group_history.py](../../../../../tests/unit_tests/harness/persistent_agent/test_group_history.py)、[test_entries.py](../../../../../tests/unit_tests/harness/persistent_agent/test_entries.py) |
+| F_07 | [F_07 Persistent Agent 群消息参与判断：实施与决策记录](../../../feature-impl/F_20261009_persistent-agent-group-participation_group-participation.md) | [test_group_history.py](../../../../../tests/unit_tests/harness/persistent_agent/test_group_history.py)、[test_entries.py](../../../../../tests/unit_tests/harness/persistent_agent/test_entries.py) |
 
 最低开发前置是取得本专题实际消费的已有 DTO、可信上下文、配置或端口，可用可控时钟、存储和平台替身独立验证本职责。真实模型、应用凭据或平台条件只在相应联合验收中要求；不把所有关联专题互相列为必须等待的开工条件。
 
@@ -161,7 +161,7 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-07 及 [F_07_group-participation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md)，仅校准已有专题的管理阶段。开发计划将 PA-07 记为已完成，F_07 保留参与判断组件的验收和后续展示修订证据。本专题以参与判断、忽略及事件交接为独立交付范围；真实 IM 接入、成员服务和后续业务投递属于宿主专题，不作为该组件已完成结论的反证。
+依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-07 及 [F_07_group-participation](../../../feature-impl/F_20261009_persistent-agent-group-participation_group-participation.md)，仅校准已有专题的管理阶段。开发计划将 PA-07 记为已完成，F_07 保留参与判断组件的验收和后续展示修订证据。本专题以参与判断、忽略及事件交接为独立交付范围；真实 IM 接入、成员服务和后续业务投递属于宿主专题，不作为该组件已完成结论的反证。
 
 按上述独立交付边界迁入 archive，status 为 shipped；archived-date 仅记录本次设计资产归档管理日期，不充当原始交付或验收日期。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 
@@ -169,7 +169,7 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 | 原实施标识 | 历史设计输入 | 实际实施与证据 |
 | --- | --- | --- |
-| F_07_group-participation | [F_07_group-participation.md](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_07 Persistent Agent 群消息参与判断：实施与决策记录](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md) |
+| F_07_group-participation | [F_07_group-participation.md](../../../feature-impl/F_20261009_persistent-agent-group-participation_group-participation.md#2-%E7%89%B9%E6%80%A7%E5%AE%9A%E4%B9%89%E4%B8%8E%E8%AE%BE%E8%AE%A1) | [F_07 Persistent Agent 群消息参与判断：实施与决策记录](../../../feature-impl/F_20261009_persistent-agent-group-participation_group-participation.md) |
 
 开发交接以本目标、现行契约、第 5 节权威边界和第 8 节通过条件为依据；需要决策的目标变化先确认。本文不授权功能实现、提交、推送、平台操作或 PR；实际结果和未覆盖范围继续由关联 F 记录。
 

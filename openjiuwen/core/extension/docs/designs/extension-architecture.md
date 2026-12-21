@@ -20,7 +20,7 @@
 
 **实现状态：** EX-01～EX-04 已落地：控制面、Registry、九类管理事件编排与 Bus 发布。本文管理事件流程与实现一致；待确认项见第 12 节。
 
-契约见 [S_01](../specs/S_01_package-loading.md)、[S_02](../specs/S_02_registry-and-bus.md)；方案见 [F_01](../features/F_01_package-source.md)～[F_04](../features/F_04_bus-wiring.md)。工作项见 [开发计划](extension-development-plan.md)。错误码使用仓库统一 `StatusCode`（`EXTENSION_*`，201000–201015）。九类事件编排在 extension；`events/builtins` 登记转发。
+契约见 [S_01](../specs/S_01_package-loading.md)、[S_02](../specs/S_02_registry-and-bus.md)；方案见 [F_01](../../../../../.agents/agent-docs/feature-impl/F_20261019_extension_package-source.md)～[F_04](../../../../../.agents/agent-docs/feature-impl/F_20261021_extension_bus-wiring.md)。工作项见 [开发计划](extension-development-plan.md)。错误码使用仓库统一 `StatusCode`（`EXTENSION_*`，201000–201015）。九类事件编排在 extension；`events/builtins` 登记转发。
 
 | 阅读目的 | 章节入口 |
 | --- | --- |
@@ -224,7 +224,7 @@ Core 业务模块需要提供所属业务事件的默认行为和能力处理器
 
 `init` 是 jiuwenswarm 显式调用的方法。EventBus 初始化时已经登记 core 内置事件，包括 9 类管理事件及其 Core Handler。`init` 只接收这份 EventBus，并执行 jiuwenswarm 的事件和处理器登记回调。进程启动时只调用一次。它不读取用户 manifest，不加载扩展代码，不执行包安装。宿主回调返回后，它触发一次 `ops.build`，调用方不再单独触发。
 
-`init` 返回后，宿主异步调用 `open_install_dir`，传安装根目录、报告路径、可选域和宿主版本。随后调用 `load_installed`，由 Core 完整发现、检查和排序，再按域激活。报告记录另一进程的安装进度，但不把对方 Handler 注册到本地 Bus。详细规则见 [F_05](../features/F_05_domain-install-report.md)。
+`init` 返回后，宿主异步调用 `open_install_dir`，传安装根目录、报告路径、可选域和宿主版本。随后调用 `load_installed`，由 Core 完整发现、检查和排序，再按域激活。报告记录另一进程的安装进度，但不把对方 Handler 注册到本地 Bus。详细规则见 [F_05](../../../../../.agents/agent-docs/feature-impl/F_extension_domain-install-report.md)。
 
 必需事件或平台处理器登记失败时，Registry 不能标为就绪。目前建议拒绝重复 `init`，失败实例清理后由调用方重建。事件基础设施的准备方式遵循 Events 公共约定，Extension 不重复定义。
 
@@ -1100,4 +1100,4 @@ Extension 的规约在 `docs/specs/`，特性说明在 `docs/features/`。Regist
 
 ## 按域启动与共享报告
 
-[按域加载与共享安装报告](../features/F_05_domain-install-report.md)实现与验证见开发计划 EX-05。宿主传根目录与必传报告路径，Core 完整排序后筛域。
+[按域加载与共享安装报告](../../../../../.agents/agent-docs/feature-impl/F_extension_domain-install-report.md)实现与验证见开发计划 EX-05。宿主传根目录与必传报告路径，Core 完整排序后筛域。

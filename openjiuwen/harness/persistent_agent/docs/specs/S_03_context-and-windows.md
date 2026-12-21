@@ -8,7 +8,7 @@
 | 编号 / slug | S_03 / context-and-windows |
 | 关联模块 | [seams.py](../../execution/seams.py)、[BaseKVStore 注入集合](../../ports.py)、[integration.py](../../schema/integration.py)、[window_assembly.py](../../execution/window_assembly.py)、[session_state.py](../../execution/session_state.py)、[session_record.py](../../schema/session_record.py)；PA-11 agent-core 组件已接入，真实服务端后端待联调 |
 | 最近一次修订日期 | 2026-10-28 |
-| 关联 feature | [F_04](../features/F_04_contract-convergence.md)、[F_05](../features/F_05_execution-entries.md)、[F_11](../features/F_11_window-management.md)、[F_12](../features/F_12_session-history-search.md)（PA-12 设计与实现）、[F_17](../features/F_17_session-state-record.md)、[F_18](../features/F_18_output-handoff.md)；待实现与验证范围见[开发计划](../designs/persistent-agent-development-plan.md) PA-06、PA-10～PA-12；[F_20](../features/F_20_continuation.md)（PA-18 联动修订） |
+| 关联 feature | [F_04](../../../../../.agents/agent-docs/feature-impl/F_20261007_persistent-agent-construction-and-isolation_contract-convergence.md)、[F_05](../../../../../.agents/agent-docs/feature-impl/F_20261008_persistent-agent-execution-and-confirmation_execution-entries.md)、[F_11](../../../../../.agents/agent-docs/feature-impl/F_20261013_persistent-agent-execution-context_window-management.md)、[F_12](../../../../../.agents/agent-docs/feature-impl/F_20261018_persistent-agent-execution-context_session-history-search.md)（PA-12 设计与实现）、[F_17](../../../../../.agents/agent-docs/feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md)、[F_18](../../../../../.agents/agent-docs/feature-impl/F_20261014_persistent-agent-result-handoff_output-handoff.md)；待实现与验证范围见[开发计划](../designs/persistent-agent-development-plan.md) PA-06、PA-10～PA-12；[F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md)（PA-18 联动修订） |
 | 设计依据 | [架构设计：窗口](../designs/persistent-agent-architecture.md#44-上下文窗口管理)、[换窗](../designs/persistent-agent-architecture.md#522-运行中换窗主动交接容量兜底与状态提交)、[保存规则](../designs/persistent-agent-architecture.md#7-数据管理与保存规则) |
 
 本规约唯一维护 Session 当前窗口、会话状态记录、内部 WindowStore 接入、归档与本 Session 历史；合并旧 S_05 中的状态保存责任。
@@ -41,7 +41,7 @@ BaseKVStore 注入位及 LoadedRecord、WindowAssembly、ExecutionEnding、Sessi
 
 LoadedRecord 的 waiting 引用 [S_05](S_05_confirmation-and-continuation.md#2-确认输入与等待现场) 的 WaitingScene，另含服务端确认已扫描到的位置 last_group_message_id；与实际展示范围和正文是否完整分开，不表示群消息成为任务输入。
 
-PA-10 会话状态记录采用 schema_version=1 的唯一最终结构：白名单为 context 中的默认窗口、`__react_agent_interruption__`（只在等待确认时）、INTERRUPT_AUTO_CONFIRM_KEY、DeepAgent 状态快照 `deepagent`、当前检查点元数据、顶层群消息扫描游标及可选终态 `ending`，作为一条 JSON 记录写入（结构见 [F_17](../features/F_17_session-state-record.md)）。`ending` 只表示已结束 Execution；执行中检查点不设置本次 Execution 的 ending。由于尚未启用真实持久化，直接调整未发布的 V1 结构，不兼容此前组件级 V1 记录；启用前检查后端没有旧结构记录，若发现则显式迁移或清理。未知版本、损坏或身份不符仍失败关闭。结束信息不含 pending_answer：超长回答分段交出，完整正文随窗口保存；带该键的记录（含值为 null）按记录无效处理。中断请求带类型标记保存，只接受 InterruptRequest 与 AskUserRequest，其他类型明确失败。白名单以外的 Session 字段不保存，线程、锁、连接、隐藏推理和凭证不进入记录；不复制旧 CheckpointBody。
+PA-10 会话状态记录采用 schema_version=1 的唯一最终结构：白名单为 context 中的默认窗口、`__react_agent_interruption__`（只在等待确认时）、INTERRUPT_AUTO_CONFIRM_KEY、DeepAgent 状态快照 `deepagent`、当前检查点元数据、顶层群消息扫描游标及可选终态 `ending`，作为一条 JSON 记录写入（结构见 [F_17](../../../../../.agents/agent-docs/feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md)）。`ending` 只表示已结束 Execution；执行中检查点不设置本次 Execution 的 ending。由于尚未启用真实持久化，直接调整未发布的 V1 结构，不兼容此前组件级 V1 记录；启用前检查后端没有旧结构记录，若发现则显式迁移或清理。未知版本、损坏或身份不符仍失败关闭。结束信息不含 pending_answer：超长回答分段交出，完整正文随窗口保存；带该键的记录（含值为 null）按记录无效处理。中断请求带类型标记保存，只接受 InterruptRequest 与 AskUserRequest，其他类型明确失败。白名单以外的 Session 字段不保存，线程、锁、连接、隐藏推理和凭证不进入记录；不复制旧 CheckpointBody。
 
 PA-11 在同一条 Session 状态记录中增加 `current_window_id`、`window_seq` 和 `last_rollover`：前两者标识唯一当前窗口及其 Session 内序号，后者记录最近一次已提交切换的旧 / 新窗口标识、`archive_ref`、触发类型和 token 用量。PA-10 在每个完整 ReAct 轮次后提交当前窗口；若该轮触发换窗，先保存与归档源快照一致的当前轮次检查点，再归档和提交新窗口。换窗因而多一次源状态写入，不能只依赖上一轮快照，否则归档成功而新状态失败时无法精确核验恢复。执行中检查点、换窗提交与 Execution 结束保存共用 WindowStore 和状态键；不建立 `replacement_history` 或第二个活动窗口指针。schema_version=1 的唯一最终结构中，活动记录必须恰有非空 `checkpoint`、空 `ending`；终态记录恰有空 `checkpoint`、非空 `ending`。游标保存在记录顶层；不兼容此前组件级旧 V1 结构，也不提供读取映射。未知版本或无效记录不得降级为空状态；真实后端启用前须确认不存在旧结构记录。
 
@@ -55,7 +55,7 @@ group_share 问题补固定业务 owner/kind。旧 AskUserRequest、带完整 pe
 带 auto_confirm_key 和匹配 ConfirmPayload schema 的问题补各自内置 rail 的 owner/kind；无法确定的
 自定义旧问题保留未知 owner，由 rail 再次询问，不把答复借给其他 rail。kind 校验沿用 native 的
 `interrupt_kind_of`，兼容 metadata 中的旧 kind。未知请求类型或 carried owner/kind 错配拒绝恢复。
-普通工具 ask 批准后分享再暂停、落盘重建不得重新询问已批准工具，见 [F_25](../features/F_25_group-sharing-confirmation.md)。
+普通工具 ask 批准后分享再暂停、落盘重建不得重新询问已批准工具，见 [F_25](../../../../../.agents/agent-docs/feature-impl/F_20261028_persistent-agent-group-search-and-share_group-sharing-confirmation.md)。
 
 ## 3. 不变量
 
@@ -80,11 +80,11 @@ PA-06 已实现：加载之后，按稳定到临时顺序保留窗口历史，�
 
 追加消息的元信息键为 `persistent_window_part`：执行头值 execution_header，临时背景值 temporary_background。返回 native_input 及本次群消息游标。正常确认恢复不调用 assemble、不读取新背景，也不追加执行头或任务输入。来源和读取权限见 S_09；组装失败不允许原生流在半装配窗口上运行。
 
-PA-06 已实现窗口组装（`execution/window_assembly.py`，接入点 `seams.window_assembler`），设计与取舍见 [F_06](../features/F_06_window-assembly.md)：
+PA-06 已实现窗口组装（`execution/window_assembly.py`，接入点 `seams.window_assembler`），设计与取舍见 [F_06](../../../../../.agents/agent-docs/feature-impl/F_20261009_persistent-agent-execution-context_window-assembly.md)：
 
 - **组成与位置**：加载会话状态记录之后，在 Session state `context` 中已保存窗口的末尾依次追加执行头、临时背景块（均为 `UserMessage`，带上述标记），任务输入由原生 ReAct 加在最后。新任务的 query 为 RequestInput.text 原文；续做的 query 在原文之后追加可选继续指示。系统提示词和工具定义不变；此后执行中只追加。
 - **执行头**：一行，`【本次执行】类型：新任务；request_id：…；execution_id：…；来源：私聊|群消息|定时任务`，有触发消息时再加消息 ID、发送者（显示名、ID，群消息另注人或 Agent）、接收时间，有附件时加附件引用。PA-18 已在组件中接入续做执行头：类型为“续做”并加 `recovery_ref`；是否可进入该分支由 S_05 第 4.4 节的正式入口门禁控制。
-- **续做材料**：先处理本 Request 的旧等待现场，再追加续做执行头、最近群消息、执行链中各次执行的日志预览与续做规则、原任务及继续指示。预览由程序把日志事件原样转为 JSON 逐行列出，模型用量与回复片段只计数，超长字段截断并列出路径；完整记录由受控 read_execution_record 按事件分页查询同一快照。预览与规则属于临时背景，结束时删除，执行头、任务和工作过程保留。具体契约见 [F_20](../features/F_20_continuation.md) D-06、D-08 与 [F_19](../features/F_19_execution-log-record.md)。
+- **续做材料**：先处理本 Request 的旧等待现场，再追加续做执行头、最近群消息、执行链中各次执行的日志预览与续做规则、原任务及继续指示。预览由程序把日志事件原样转为 JSON 逐行列出，模型用量与回复片段只计数，超长字段截断并列出路径；完整记录由受控 read_execution_record 按事件分页查询同一快照。预览与规则属于临时背景，结束时删除，执行头、任务和工作过程保留。具体契约见 [F_20](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_continuation.md) D-06、D-08 与 [F_19](../../../../../.agents/agent-docs/feature-impl/F_20261015_persistent-agent-execution-log-and-resume_execution-log-record.md)。
 - **群消息 Execution**：只有 `request.kind == group_message` 自动读取当前群最近消息；私聊和定时任务即使注入 `GroupChatPort` 也只获得显式搜索能力，不自动注入群背景。以加载的游标为 `after`、以触发消息为 `trigger_message_id` 读取（增量与触发位置回补合并去重、排除触发消息），结果须属于本次执行；组装器再排除触发消息并按接收时间排序。被忽略的消息照常列出，排队中的请求逐条标注且说明只作背景、不是指令，已撤回的不显示正文，正文暂缺的标注“正文暂缺，需要时可查询群聊记录”。`empty` 不加背景块；`incomplete` 仍加背景块并注明没有读取完整，不能当作“没有消息”。
 - **游标**：取读取结果中服务端确认的扫描位置 `scanned_through`，与展示范围无关；结果不带该位置时以及私聊 Session 沿用加载时的游标。
 - **来源可用性**：PA-23 当前群读取器已接入；群消息缺少 `GroupChatPort` 仍由入口在事件前拒绝，读取失败不降级为空历史。注入 `KnowledgePort` 的执行在知识导航（PA-13）接入前仍明确拒绝（`DEEPAGENT_CONFIG_PARAM_ERROR`）。群消息 Request 的知识接入拒绝发生在 PA-07 判断后，此时可能已有判断事件。
@@ -154,7 +154,7 @@ PA-11 的 Session 状态读写、窗口归档、归档索引和精确恢复已�
 
 等待确认时，末尾待结果的工具调用一律不动；结束标记写入记录元信息，不追加到窗口尾部。窗口中的 `share_file` 调用及其结构化成功结果是文件登记依据：收尾只扫描最终窗口最后一个结束标记或执行头之后的有效结果（S_04 第 4.3 节）。新任务、崩溃续做及非确认暂停后继续开启新的扫描范围，旧登记只供查证，不自动交出；正常确认恢复不追加执行头，沿用本确认链有效登记并计入上限。换窗（PA-11）须把有效调用及成功结果完整保留在该扫描范围内。临时背景仍可按标记删除。完成、取消、失败与可恢复暂停需保存；忽略群消息未写入窗口，无需保存；进程崩溃无法保存。停止能否取得完整现场须按实现验证，不据控制入口返回宣称已保存。
 
-**中途结束后的安全窗口：** 停止、取消或执行中报错时，原生执行路径保留已发出的调用组（Persistent 显式启用）：后续处理（含安全 Rail 的替换）全部完成的结果按最终结果保留；已返回或已抛错、但后续处理未完成的调用只保留说明，不保存未经处理的内容。这里的“处理完成”指事件链走完，不等于安全检查成功：回调框架对 Rail 的普通异常只记日志、继续执行其余 Rail，内容照常保留；宿主安全 Rail 要拦截内容，须先替换成安全说明，再请求强制结束。PA-10 保存时按调用组为缺失工具结果的调用幂等补充标为 `stopped_tool_placeholder` 的结果，说明“结果未取得，实际效果需核实”，具体结束原因由结束记录说明；已有结果、说明及原生“已中断”结果不重复补位，正常等待确认不补位。加载结局为停止、取消或失败的旧记录时同样修补。保存补位、加载修补与原生事实保留均已有组件实现，core 改动待 core 维护者评审；“停止、取消或报错 → 保存 → 重新加载 → 下一任务”已有组件验证，仍需真实服务端联调（见 [F_17](../features/F_17_session-state-record.md)）。
+**中途结束后的安全窗口：** 停止、取消或执行中报错时，原生执行路径保留已发出的调用组（Persistent 显式启用）：后续处理（含安全 Rail 的替换）全部完成的结果按最终结果保留；已返回或已抛错、但后续处理未完成的调用只保留说明，不保存未经处理的内容。这里的“处理完成”指事件链走完，不等于安全检查成功：回调框架对 Rail 的普通异常只记日志、继续执行其余 Rail，内容照常保留；宿主安全 Rail 要拦截内容，须先替换成安全说明，再请求强制结束。PA-10 保存时按调用组为缺失工具结果的调用幂等补充标为 `stopped_tool_placeholder` 的结果，说明“结果未取得，实际效果需核实”，具体结束原因由结束记录说明；已有结果、说明及原生“已中断”结果不重复补位，正常等待确认不补位。加载结局为停止、取消或失败的旧记录时同样修补。保存补位、加载修补与原生事实保留均已有组件实现，core 改动待 core 维护者评审；“停止、取消或报错 → 保存 → 重新加载 → 下一任务”已有组件验证，仍需真实服务端联调（见 [F_17](../../../../../.agents/agent-docs/feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md)）。
 
 ### 5.3 后端、清理与部分成功
 
@@ -162,7 +162,7 @@ PA-11 的 Session 状态读写、窗口归档、归档索引和精确恢复已�
 
 ## 6. 当前限制与替代关系
 
-PA-10 的终态保存语义保持不变；逐轮检查点和最终 V1 记录结构已在 agent-core 实现并通过组件测试（见 [F_17](../features/F_17_session-state-record.md)）。PA-11 的换窗、归档和精确对账也已接入组件执行链；真实 BaseKVStore 持久化、隔离、单 Session 串行和真实 provider 容量边界仍待联调。PA-12 的搜索和只读工具已在 agent-core 实现；PA 包与个人版定向回归通过，完整 harness 回归因缺少 `observability` 可选依赖未能收集。真实 JiuwenSwarm 后端验证仍待完成。最终 V1 将执行中检查点与可选终态 `ending` 分开表达；活动记录只含 checkpoint，终态记录只含 ending。此前组件级旧 V1 格式不在兼容范围内，启用真实后端前须确认并处理旧结构记录。归档保留期由 AgentServer 策略决定。不得沿用旧 epoch、head_revision 或旧 schema 错误名。
+PA-10 的终态保存语义保持不变；逐轮检查点和最终 V1 记录结构已在 agent-core 实现并通过组件测试（见 [F_17](../../../../../.agents/agent-docs/feature-impl/F_20261013_persistent-agent-execution-context_session-state-record.md)）。PA-11 的换窗、归档和精确对账也已接入组件执行链；真实 BaseKVStore 持久化、隔离、单 Session 串行和真实 provider 容量边界仍待联调。PA-12 的搜索和只读工具已在 agent-core 实现；PA 包与个人版定向回归通过，完整 harness 回归因缺少 `observability` 可选依赖未能收集。真实 JiuwenSwarm 后端验证仍待完成。最终 V1 将执行中检查点与可选终态 `ending` 分开表达；活动记录只含 checkpoint，终态记录只含 ending。此前组件级旧 V1 格式不在兼容范围内，启用真实后端前须确认并处理旧结构记录。归档保留期由 AgentServer 策略决定。不得沿用旧 epoch、head_revision 或旧 schema 错误名。
 
 原 S_03 的 ContextStore、SessionContextHead、独立内容 revision、window.activated、每次模型调用重装配及即时知识刷新规则已被本规约替代；原 S_05 的 Checkpoint 保存责任合并到本规约的会话记录。旧方案在 Git / feature 历史追溯，不作为现行保证。群聊与知识模型转由 S_09 独立维护。
 
@@ -172,4 +172,4 @@ PA-10 的终态保存语义保持不变；逐轮检查点和最终 V1 记录结�
 - S_09 提供获授权资料，S_04 提供当前文件读取；摘要、原文和工具实际结果分别承担不同事实职责。
 - 当前接入协议、NoopCheckpointer 隔离与保存先后可定位 [test_entries.py](../../../../../tests/unit_tests/harness/persistent_agent/test_entries.py)；其中替身部分不证明真实后端行为。
 - 会话状态记录：[test_session_state.py](../../../../../tests/unit_tests/harness/persistent_agent/test_session_state.py) 覆盖记录格式、键编码、中断请求类型、补位、整理与校验；test_entries.py 用正式存储与组装器覆盖跨 Request 窗口延续、确认现场、停止、后端故障与无效记录，以及工具执行中途停止、取消、报错和宿主安全 Rail 处理未完成时的保存；core 的事实保留由 test_ability_manager_tool_results.py 与 test_react_agent_tool_fact_retention.py 覆盖。均为内存后端的组件验证，不证明真实服务端后端的持久化与隔离。
-- 主动换窗、模型容量兜底、归档 / Session 状态部分提交恢复以及 PA-12 历史检索已有 agent-core 组件测试；本轮 PA 包 856 passed / 10 skipped，个人版定向回归 243 passed。真实后端跨重启、隔离、单 Session 单执行者及 provider hard limit 仍待服务端联调。完整 harness 回归因环境缺少 `observability` 可选依赖未能收集。PA-12 组件验证见 [F_12](../features/F_12_session-history-search.md)；PA-06 组装已有组件验证，容量验收未关闭。真实后端和真实模型保证不能由替身测试证明。验证证据维护于唯一开发计划，不能把待执行联调写成已通过。
+- 主动换窗、模型容量兜底、归档 / Session 状态部分提交恢复以及 PA-12 历史检索已有 agent-core 组件测试；本轮 PA 包 856 passed / 10 skipped，个人版定向回归 243 passed。真实后端跨重启、隔离、单 Session 单执行者及 provider hard limit 仍待服务端联调。完整 harness 回归因环境缺少 `observability` 可选依赖未能收集。PA-12 组件验证见 [F_12](../../../../../.agents/agent-docs/feature-impl/F_20261018_persistent-agent-execution-context_session-history-search.md)；PA-06 组装已有组件验证，容量验收未关闭。真实后端和真实模型保证不能由替身测试证明。验证证据维护于唯一开发计划，不能把待执行联调写成已通过。

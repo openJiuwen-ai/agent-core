@@ -1,5 +1,7 @@
 # Harness
 
+F 路径：新记录与存量记录统一放在仓库根 `.agents/agent-docs/feature-impl/`；新文件使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）。下文旧 F 编号及局部目录说明仅保留历史语境，现行建档按仓库根 `AGENTS.md` 执行。
+
 `openjiuwen.harness` 编码智能体框架。构建在 core 原语（`ReActAgent` / `AgentRail` / `Runner` /
 session）之上，为编码场景提供**深度代理**：模型调用、工具执行、rails 行为约束、子代理、
 任务循环、工作空间、权限引擎的完整闭环。
@@ -133,14 +135,14 @@ harness/
 新 feature 使用分钟时间命名，历史文件名保留；spec 沿用已有编号。
 
 前置铁律——**文档先是设计的输入，才是提交的产出**。动手改任何代码设计**之前**，先 `grep` +
-读相关的 `.agents/agent-docs/specs/harness/S_NN_*`（现有契约 / 不变量 / 边界）与 `.agents/agent-docs/features/F_YYYYMMDD_HHMM_*`（为什么长
+读相关的 `.agents/agent-docs/specs/harness/S_NN_*`（现有契约 / 不变量 / 边界）与 `.agents/agent-docs/feature-impl/F_YYYYMMDD_HHMM_*`（为什么长
 这样、当初拒绝了哪些方案），拿它们校准方案；方案定了**当场**同步改掉对应 S / F。先码后档、
 拖到提交前才补文档是把流程做反了。
 
 三条强制约束，提交时必查：
 
 1. **每次特性更新必须归档 feature 文档，且特性代码、测试代码、文档拆成三个连续提交**：在
-   `.agents/agent-docs/features/` 下新增 `F_YYYYMMDD_HHMM_<slug>.md`，记录决策、拒绝的方案、验证基线、已知遗留。落地
+   `.agents/agent-docs/feature-impl/` 下新增 `F_YYYYMMDD_HHMM_<slug>.md`，记录决策、拒绝的方案、验证基线、已知遗留。落地
    顺序固定为三个紧邻的提交——提交 1 特性代码（`feat(harness): ...` 或对应 type），提交 2 单测
    （`test(harness): ...`），提交 3 文档（`docs(harness): ...`，含 `F_YYYYMMDD_HHMM_*.md` 新增 +
    `S_NN_*.md` 修订）。
@@ -148,7 +150,7 @@ harness/
    API 形态变化时同步修订 `.agents/agent-docs/specs/harness/S_NN_<slug>.md`；新规约 = 新 spec 文件（编号 = 目录内
    现有最大号 + 1）。
 3. **双向同步：读到与代码不一致的描述必须当场修文档**。在本模块任何一份 `AGENTS.md` /
-   `.agents/agent-docs/specs/harness/S_*` / `.agents/agent-docs/features/harness/F_*` 里读到的接口名、枚举值、truth table 行数、文件路径、
+   `.agents/agent-docs/specs/harness/S_*` / `.agents/agent-docs/feature-impl/F_*` 里读到的接口名、枚举值、truth table 行数、文件路径、
    不变量只要与当前代码不符，**不要**把过时表述当作新约束执行、也不要原样转述给用户；先
    `grep` 代码、以代码为准刷新文档，在同一次改动里落地。`AGENTS.md` 里每条点名了"X 个分支 /
    Y 路 dispatch / Z 方法"的句子都是契约的一部分。**更新目标是 `AGENTS.md`，不是 `CLAUDE.md`**。
@@ -172,11 +174,11 @@ harness/
 footer 用 `Refs: #<issue>` 格式关联 issue。issue 号若无法从当前上下文明确，必须先询问用户，
 不要臆造或留空。
 
-涉及 `.agents/agent-docs/features/harness/F_*` / `.agents/agent-docs/specs/harness/S_*` 文档更新的特性改动，**特性代码、测试代码、文档拆
+涉及 `.agents/agent-docs/feature-impl/F_*` / `.agents/agent-docs/specs/harness/S_*` 文档更新的特性改动，**特性代码、测试代码、文档拆
 成三个连续提交**（`feat(harness)` → `test(harness)` → `docs(harness)`），细则见上文「设计文档
 归档与双向同步」约束 #1。
 
-新 F 文档直接放 `.agents/agent-docs/features/`，模块以 frontmatter modules 标注；历史子目录通过 features/INDEX.md 定位。作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 自动同步索引。
+新 F 文档直接放 `.agents/agent-docs/feature-impl/`，模块以 frontmatter modules 标注；历史记录通过 `.agents/agent-docs/feature-impl/INDEX.md` 定位。作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 自动同步索引。
 
 ## 工具执行环境
 
