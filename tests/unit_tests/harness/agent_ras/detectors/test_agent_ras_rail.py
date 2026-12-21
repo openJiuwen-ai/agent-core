@@ -44,6 +44,7 @@ class TestInspectStreamChunk:
             "abs_start": None,
             "chunk_type": "",
             "scanned_text": "",
+            "literal_repeat": False,
         }
         assert "thinking-loop" in (ei.value.message or "")
         monitor.on_stream_chunk.assert_not_called()
@@ -59,6 +60,7 @@ class TestInspectStreamChunk:
         monitor = MagicMock()
         monitor.should_abort_stream = True
         monitor.last_abnormal_recovery = SimpleNamespace(
+            source="text_repetition",
             start_pos=256,
             chunk_type="llm_reasoning",
             scanned_text="repeated tail window",
@@ -74,6 +76,7 @@ class TestInspectStreamChunk:
             "abs_start": 1024,
             "chunk_type": "llm_reasoning",
             "scanned_text": "repeated tail window",
+            "literal_repeat": True,
         }
 
     @pytest.mark.asyncio

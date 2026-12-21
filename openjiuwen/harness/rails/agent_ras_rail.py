@@ -367,6 +367,8 @@ class AgentRASRail(DeepAgentRail):
                     "abs_start": abs_start,
                     "chunk_type": chunk_type,
                     "scanned_text": scanned_text,
+                    "literal_repeat": getattr(pending, "source", None)
+                    == "text_repetition",
                 },
             )
         for field, chunk_type in (
@@ -394,16 +396,17 @@ class AgentRASRail(DeepAgentRail):
             logger.warning(
                 "AgentRASRail.finalize_stream_recovery failed", exc_info=True,
             )
-        # ④ companion: finalize's text-repetition fallback only arms the
-        # stream abort, but the stream has already ended — no later chunk
-        # will reach inspect_stream_chunk's armed branch, and the next
-        # round's prepare_for_next_model_call clears the armed state, so
-        # the armed Termination never fires. Trim the repeated tail from
-        # this call's assistant partial in place instead (ctx.inputs.response
-        # aliases the message the agent persists). Idempotent with the
-        # mid-stream Termination path: an already-trimmed text no longer
-        # ends with the detector window, alignment fails, and a second
-        # trim is a no-op.
+        # ④ companion: an abnormal verdict can land while the stream is
+        # already ending (the Reviewer resolves inside
+        # finalize_stream_recovery). That path commits and arms the stream
+        # abort, but the stream has already ended — no later chunk will
+        # reach inspect_stream_chunk's armed branch, and the next round's
+        # prepare_for_next_model_call clears the armed state, so the armed
+        # Termination never fires. Trim the repeated tail from this call's
+        # assistant partial in place instead (ctx.inputs.response aliases
+        # the message the agent persists). Idempotent with the mid-stream
+        # Termination path: an already-trimmed text no longer ends with the
+        # detector window, alignment fails, and a second trim is a no-op.
         if not getattr(monitor, "should_abort_stream", False):
             return
         pending = getattr(monitor, "last_abnormal_recovery", None)
@@ -430,6 +433,8 @@ class AgentRASRail(DeepAgentRail):
                     "abs_start": _pending_abs_start(pending),
                     "chunk_type": str(getattr(pending, "chunk_type", "") or ""),
                     "scanned_text": str(getattr(pending, "scanned_text", "") or ""),
+                    "literal_repeat": getattr(pending, "source", None)
+                    == "text_repetition",
                 },
             ),
         )
