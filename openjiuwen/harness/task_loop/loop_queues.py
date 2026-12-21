@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import List
+from typing import Dict, List, Optional
 
 from openjiuwen.core.single_agent.rail.base import SteeringInput
+
+FOLLOW_UP_ROUND_BOUNDARY_EVENT = "follow_up_round_boundary"
+FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK = "evolution_self_check"
 
 
 @dataclass
@@ -36,6 +39,9 @@ class LoopQueues:
     follow_up: asyncio.Queue = field(
         default_factory=asyncio.Queue
     )
+    _follow_up_sources: Dict[str, List[str]] = field(
+        default_factory=dict
+    )
 
     def push_steer(self, msg: str | SteeringInput) -> None:
         """Push a steering message.
@@ -45,13 +51,27 @@ class LoopQueues:
         """
         self.steering.put_nowait(msg)
 
-    def push_follow_up(self, msg: str) -> None:
+    def push_follow_up(self, msg: str, *, source: Optional[str] = None) -> None:
         """Push a follow-up message.
 
         Args:
             msg: Follow-up content text.
+            source: Optional producer tag (e.g. ``evolution_self_check``)
+                used by DeepAgent to emit in-band round boundary markers.
         """
+        if source:
+            self._follow_up_sources.setdefault(msg, []).append(source)
         self.follow_up.put_nowait(msg)
+
+    def consume_follow_up_source(self, msg: str) -> Optional[str]:
+        """Pop the FIFO source tag associated with ``msg``, if any."""
+        sources = self._follow_up_sources.get(msg)
+        if not sources:
+            return None
+        source = sources.pop(0)
+        if not sources:
+            self._follow_up_sources.pop(msg, None)
+        return source
 
     def has_follow_up(self) -> bool:
         """Return whether follow-up messages are pending."""
@@ -86,4 +106,8 @@ class LoopQueues:
         return msgs
 
 
-__all__ = ["LoopQueues"]
+__all__ = [
+    "FOLLOW_UP_ROUND_BOUNDARY_EVENT",
+    "FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK",
+    "LoopQueues",
+]

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import re
 from typing import Any, Mapping
 
 from openjiuwen.agent_evolving.signal.skill_creation import (
@@ -13,6 +15,7 @@ from openjiuwen.agent_evolving.signal.skill_creation import (
     SkillCreationSignalDetector,
     SkillCreationWindowMetrics,
 )
+from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.rails.evolution.manager.module import EvolutionModule
 from openjiuwen.harness.rails.evolution.manager.types import (
@@ -36,6 +39,32 @@ _CREATION_ACTION_TERMS = (
     "capture",
 )
 _CREATION_SKILL_TERMS = ("skill", "技能")
+_CREATION_INQUIRY_CUES = (
+    "?",
+    "？",
+    "是否",
+    "要不要",
+    "需要我",
+    "希望我",
+    "要我",
+    "可以帮你",
+    "建议",
+    "确认",
+    "would you like",
+    "should i",
+    "do you want",
+    "want me to",
+    "shall i",
+)
+_CREATION_DEFINITIONAL_EXCLUSION_CUES = ("什么是", "what is ", "what are ")
+
+
+def _extract_creation_tail_sentences(text: str) -> list[str]:
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return []
+    tail = "\n".join(lines[-3:])[-360:]
+    return [seg.strip() for seg in re.split(r"[。\n!！]+", tail) if seg.strip()]
 
 
 class SkillCreateModule(EvolutionModule):
@@ -61,9 +90,36 @@ class SkillCreateModule(EvolutionModule):
         self._interaction_mode = interaction_mode
         self._enabled = bool(enabled)
         self._signal_detector = SkillCreationSignalDetector()
-        self._skill_tool_seen_this_invoke: bool = False
-        self._last_followed_tool_call_counts: dict[str, int] = {}
-        self._last_prompted_tool_totals: dict[str, tuple[int, int]] = {}
+        self._max_tracked_sessions: int = 256
+        self._skill_tool_seen_by_session: OrderedDict[str, bool] = OrderedDict()
+        self._last_followed_tool_call_counts: OrderedDict[str, int] = OrderedDict()
+        self._last_prompted_tool_totals: OrderedDict[str, tuple[int, int]] = OrderedDict()
+
+    @staticmethod
+    def _resolve_session_id(ctx: AgentCallbackContext | None) -> str:
+        if ctx is None:
+            return ""
+        session = getattr(ctx, "session", None)
+        if session is not None:
+            getter = getattr(session, "get_session_id", None)
+            if callable(getter):
+                sid = getter()
+                if sid:
+                    return str(sid)
+            sid = getattr(session, "session_id", None)
+            if callable(sid):
+                sid = sid()
+            if sid:
+                return str(sid)
+        inputs = getattr(ctx, "inputs", None)
+        cid = getattr(inputs, "conversation_id", None)
+        return str(cid or "")
+
+    def _set_bounded(self, store: OrderedDict[str, Any], key: str, value: Any) -> None:
+        store[key] = value
+        store.move_to_end(key)
+        while len(store) > self._max_tracked_sessions:
+            store.popitem(last=False)
 
     @property
     def module_id(self) -> str:
@@ -145,9 +201,43 @@ class SkillCreateModule(EvolutionModule):
             priority=20,
         )
 
+    @staticmethod
+    def _is_interrupt_resume_query(raw_query: Any) -> bool:
+        if isinstance(raw_query, InteractiveInput):
+            return True
+        if isinstance(raw_query, str):
+            stripped = raw_query.strip()
+            return (
+                stripped.startswith("user_inputs=")
+                and ("raw_inputs=" in stripped or "interrupt_answers=" in stripped)
+            )
+        return False
+
     async def on_before_invoke(self, ctx: AgentCallbackContext) -> None:
-        del ctx
-        self._skill_tool_seen_this_invoke = False
+        raw_query = getattr(getattr(ctx, "inputs", None), "query", None)
+        if self._is_interrupt_resume_query(raw_query):
+            return
+        session_id = self._resolve_session_id(ctx)
+        self._set_bounded(self._skill_tool_seen_by_session, session_id or "__default__", False)
+
+    def evict_session(self, session_id: str) -> None:
+        """Drop per-session creation watermarks and invoke flags."""
+        if not session_id:
+            return
+        self._skill_tool_seen_by_session.pop(session_id, None)
+        self._last_followed_tool_call_counts.pop(session_id, None)
+        self._last_prompted_tool_totals.pop(session_id, None)
+
+    async def aclose(
+        self,
+        *,
+        timeout: float = 30.0,
+        grace_timeout: float = 5.0,
+    ) -> None:
+        del timeout, grace_timeout
+        self._skill_tool_seen_by_session.clear()
+        self._last_followed_tool_call_counts.clear()
+        self._last_prompted_tool_totals.clear()
 
     def on_blocked_turn(self, summary: TurnSignalSummary) -> None:
         """Advance raw tool-call watermark on blocked runs (follow-up/cron/heartbeat)."""
@@ -175,9 +265,10 @@ class SkillCreateModule(EvolutionModule):
             trajectory,
             raw_tool_call_watermark=watermark,
         )
+        sess_key = session_id or "__default__"
         if summary.skill_tools_used:
-            self._skill_tool_seen_this_invoke = True
-        if self._skill_tool_seen_this_invoke:
+            self._set_bounded(self._skill_tool_seen_by_session, sess_key, True)
+        if self._skill_tool_seen_by_session.get(sess_key, False):
             self._refresh_watermark(session_id, metrics)
             return
         if summary.assistant_output and self.has_proposed_in_reply(summary.assistant_output):
@@ -205,10 +296,11 @@ class SkillCreateModule(EvolutionModule):
             metrics=metrics,
         )
 
+        sess_key = session_id or "__default__"
         cover_signal = self._find_signal(signals, SKILL_CREATION_SIGNAL_SKILL_TOOL_COVER)
         if cover_signal is not None or summary.skill_tools_used:
-            self._skill_tool_seen_this_invoke = True
-        if self._skill_tool_seen_this_invoke:
+            self._set_bounded(self._skill_tool_seen_by_session, sess_key, True)
+        if self._skill_tool_seen_by_session.get(sess_key, False):
             self._refresh_watermark(session_id, metrics)
             return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
 
@@ -230,10 +322,16 @@ class SkillCreateModule(EvolutionModule):
     def has_proposed_in_reply(self, assistant_output: str) -> bool:
         if not assistant_output:
             return False
-        normalized = assistant_output.lower()
-        has_action = any(term in normalized for term in _CREATION_ACTION_TERMS)
-        has_skill = any(term in normalized for term in _CREATION_SKILL_TERMS)
-        return has_action and has_skill
+        for sentence in _extract_creation_tail_sentences(assistant_output):
+            normalized = sentence.lower()
+            if any(cue in normalized for cue in _CREATION_DEFINITIONAL_EXCLUSION_CUES):
+                continue
+            has_action = any(term in normalized for term in _CREATION_ACTION_TERMS)
+            has_skill = any(term in normalized for term in _CREATION_SKILL_TERMS)
+            has_cue = any(cue in normalized for cue in _CREATION_INQUIRY_CUES)
+            if has_action and has_skill and has_cue:
+                return True
+        return False
 
     def on_language_update(self, language: str) -> None:
         self._language = str(language or "cn")
@@ -255,12 +353,16 @@ class SkillCreateModule(EvolutionModule):
         return None
 
     def _refresh_watermark(self, session_id: str, metrics: SkillCreationWindowMetrics) -> None:
-        self._last_followed_tool_call_counts[session_id] = metrics.total_raw_tool_calls
+        self._set_bounded(self._last_followed_tool_call_counts, session_id, metrics.total_raw_tool_calls)
 
     def _record_prompted_totals(self, session_id: str, metrics: SkillCreationWindowMetrics) -> None:
-        self._last_prompted_tool_totals[session_id] = (
-            metrics.total_effective_tool_calling_iterations,
-            metrics.total_effective_tool_calls,
+        self._set_bounded(
+            self._last_prompted_tool_totals,
+            session_id,
+            (
+                metrics.total_effective_tool_calling_iterations,
+                metrics.total_effective_tool_calls,
+            ),
         )
 
 

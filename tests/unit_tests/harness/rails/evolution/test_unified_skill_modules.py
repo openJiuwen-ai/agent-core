@@ -290,7 +290,8 @@ async def test_skill_create_watermark_advances_on_blocked_turns_and_preserves_on
     assert not decision_cron.should_trigger
     assert create._last_followed_tool_call_counts["s-wm"] == 7
 
-    # 2) When another module silently dispatched in-turn, SkillCreateModule's prompted totals must NOT be consumed.
+    # 2) When another module silently dispatched in-turn (e.g. TTSE), SkillCreateModule is NOT suppressed
+    # and can still emit its own trigger signal.
     silent_other_summary = TurnSignalSummary(
         session_id="s-wm",
         scope_key=("agent", "s-wm", ""),
@@ -303,9 +304,43 @@ async def test_skill_create_watermark_advances_on_blocked_turns_and_preserves_on
         silent_dispatched_modules=frozenset({"ttse"}),
         session_trajectory=dummy_traj,  # type: ignore[arg-type]
     )
-    decision_other = gate.evaluate(silent_other_summary, [create])
-    assert decision_other.skipped_reason == "already_silent_dispatched"
-    assert "s-wm" not in create._last_prompted_tool_totals
+    decision_silent_other = gate.evaluate(silent_other_summary, [create])
+    assert decision_silent_other.should_trigger
+    assert any("skill_create:" in r for r in decision_silent_other.reasons)
+
+    # 3) When a sibling user-facing module proposes in-reply, SkillCreateModule's prompted totals
+    # must NOT be consumed and handled_module_ids only includes the proposing sibling.
+    skill_evo = SkillEvolutionModule(str(tmp_path / "skills"), llm=MagicMock(), model="mock-model")
+    create_fresh = SkillCreateModule()
+    monkeypatch.setattr(create_fresh._signal_detector, "collect_metrics", lambda traj, raw_tool_call_watermark=0: fake_metrics)
+    monkeypatch.setattr(
+        create_fresh._signal_detector,
+        "detect",
+        lambda traj, raw_tool_call_watermark=0, prompted_snapshot=None, metrics=None: [
+            SkillCreationSignal(
+                signal_type=SKILL_CREATION_SIGNAL_PROMPT_ELIGIBLE,
+                reason="threshold",
+                metrics=fake_metrics,
+            )
+        ],
+    )
+    proposed_other_summary = TurnSignalSummary(
+        session_id="s-wm",
+        scope_key=("agent", "s-wm", ""),
+        turn_index=2,
+        turns_since_last_check=2,
+        is_follow_up=False,
+        run_kind="",
+        invoke_tool_calls=5,
+        has_execution_failure=False,
+        assistant_output="任务已完成。\n是否需要针对该技能发起 Skill 演进？",
+        session_trajectory=dummy_traj,  # type: ignore[arg-type]
+    )
+    decision_other = gate.evaluate(proposed_other_summary, [skill_evo, create_fresh])
+    assert not decision_other.should_trigger
+    assert decision_other.skipped_reason == "already_proposed_in_reply"
+    assert decision_other.handled_module_ids == (SKILL_EVOLUTION_MODULE_ID,)
+    assert "s-wm" not in create_fresh._last_prompted_tool_totals
 
 
 @pytest.mark.asyncio
@@ -408,5 +443,161 @@ def test_skill_evolution_module_build_evaluation_snippet_self_contained():
     assert "older unrelated turn" not in snippet
     assert "loading skill" in snippet
     assert "Deployment finished with [已复核]." in snippet
+
+
+def test_has_proposed_in_reply_strict_tail_and_definitional_exclusion(tmp_path: Path):
+    """Strict proposal detection ignores definitional answers and non-tail mentions."""
+    skill_evo = SkillEvolutionModule(str(tmp_path / "skills"), llm=MagicMock(), model="mock-model")
+    skill_create = SkillCreateModule()
+
+    # Definitional / explanatory answers must NOT suppress evolution triggers.
+    definitional_create = "什么是 Skill 创建流程：创建 Skill 需要编写 SKILL.md 并放入目录。"
+    definitional_evo = "什么是 Skill 演进：系统会在任务后回顾并优化技能经验。"
+    en_definitional = "What is skill creation? To create a skill, write SKILL.md."
+    assert not skill_create.has_proposed_in_reply(definitional_create)
+    assert not skill_evo.has_proposed_in_reply(definitional_create)
+    assert not skill_evo.has_proposed_in_reply(definitional_evo)
+    assert not skill_create.has_proposed_in_reply(en_definitional)
+
+    # Proposal phrase buried at the very top (far outside tail lines/chars) should NOT trigger.
+    buried = "是否要创建新 Skill？\n" + "\n".join(f"详细说明第 {i} 行：" + "x" * 100 for i in range(1, 8))
+    assert not skill_create.has_proposed_in_reply(buried)
+
+    # Genuine end-of-reply proposals MUST be detected.
+    assert skill_create.has_proposed_in_reply("脚本已跑通。\n需要我把这套流程沉淀并创建为一个新 Skill 吗？")
+    assert skill_create.has_proposed_in_reply("All checks passed. Would you like me to create a reusable skill for this?")
+    assert skill_evo.has_proposed_in_reply("问题已修复。\n是否需要把这条避坑经验写入该技能并执行演进？")
+    assert skill_evo.has_proposed_in_reply("Done. Should I evolve this skill with the new rule?")
+
+
+@pytest.mark.asyncio
+async def test_skill_evolution_active_turn_suppresses_redundant_followup_and_resets_next_turn(tmp_path: Path):
+    """Active /evolve or evolution-tool turns suppress redundant fallback follow-up and reset on next user turn."""
+    from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+    from openjiuwen.harness.rails.evolution.manager.trigger_gate import SignalUnionTriggerGate, UnifiedTriggerGate
+    from openjiuwen.harness.rails.evolution.manager.types import TurnSignalSummary
+
+    skills_dir = _create_skill_dir(tmp_path / "skills", "deploy-helper")
+    skill_evo = SkillEvolutionModule(
+        str(skills_dir),
+        llm=MagicMock(),
+        model="mock-model",
+        review_interval=5,
+    )
+    gate = UnifiedTriggerGate(SignalUnionTriggerGate(fallback_interval=5))
+    session = SimpleNamespace(get_session_id=lambda: "sess-evolve-turn")
+
+    def _summary(turn_idx: int) -> TurnSignalSummary:
+        return TurnSignalSummary(
+            session_id="sess-evolve-turn",
+            scope_key=("agent", "sess-evolve-turn", ""),
+            turn_index=turn_idx,
+            turns_since_last_check=turn_idx,
+            is_follow_up=False,
+            run_kind="",
+            invoke_tool_calls=2,
+            has_execution_failure=False,
+            assistant_output="演进结果已确认并生效。",
+        )
+
+    # 1) Normal invoke starts with active flag cleared.
+    await skill_evo.on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            session=session,
+            inputs=InvokeInputs(conversation_id="sess-evolve-turn", query="/evolve deploy-helper"),
+        )
+    )
+    assert not skill_evo.has_acted_in_turn(_summary(5))
+
+    # 2) Invoking an active evolution tool (e.g. prepare_skill_evolution) marks this turn as active.
+    await skill_evo.on_after_tool_call(
+        AgentCallbackContext(
+            agent=None,
+            session=session,
+            inputs=ToolCallInputs(tool_name="prepare_skill_evolution", tool_args={"skill_name": "deploy-helper"}),
+        ),
+        tool_name="prepare_skill_evolution",
+        tool_args={"skill_name": "deploy-helper"},
+        tool_result={"ok": True},
+    )
+    assert skill_evo.has_acted_in_turn(_summary(5))
+
+    # Even on turn 5 (matching review_interval=5), UnifiedTriggerGate suppresses a redundant follow-up.
+    decision = gate.evaluate(_summary(5), [skill_evo])
+    assert not decision.should_trigger
+    assert decision.skipped_reason == "already_active_in_turn"
+    assert decision.handled_module_ids == (SKILL_EVOLUTION_MODULE_ID,)
+
+    # 3) Interrupt resume (InteractiveInput) preserves active flag within the same logical evolution turn.
+    await skill_evo.on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            session=session,
+            inputs=InvokeInputs(conversation_id="sess-evolve-turn", query=InteractiveInput()),
+        )
+    )
+    assert skill_evo.has_acted_in_turn(_summary(5))
+
+    # 4) Next normal user turn clears active flag so subsequent turns can trigger normally.
+    await skill_evo.on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            session=session,
+            inputs=InvokeInputs(conversation_id="sess-evolve-turn", query="regular follow-up question"),
+        )
+    )
+    assert not skill_evo.has_acted_in_turn(_summary(5))
+
+
+@pytest.mark.asyncio
+async def test_skill_create_preserves_skill_tool_seen_on_interrupt_resume(tmp_path: Path):
+    """SkillCreateModule preserves _skill_tool_seen_by_session across interrupt resume turns."""
+    from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+
+    create_mod = SkillCreateModule(skills_dir=str(tmp_path / "skills"))
+    session = SimpleNamespace(get_session_id=lambda: "sess-sc-resume")
+    await create_mod.on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            session=session,
+            inputs=InvokeInputs(conversation_id="sess-sc-resume", query="use deploy skill"),
+        )
+    )
+    create_mod._set_bounded(create_mod._skill_tool_seen_by_session, "sess-sc-resume", True)
+
+    # Interrupt resume (InteractiveInput or serialized string form) must NOT clear the flag.
+    await create_mod.on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            session=session,
+            inputs=InvokeInputs(conversation_id="sess-sc-resume", query=InteractiveInput()),
+        )
+    )
+    assert create_mod._skill_tool_seen_by_session["sess-sc-resume"] is True
+
+    await create_mod.on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            session=session,
+            inputs=InvokeInputs(
+                conversation_id="sess-sc-resume",
+                query="user_inputs={'ok': True} raw_inputs={}",
+            ),
+        )
+    )
+    assert create_mod._skill_tool_seen_by_session["sess-sc-resume"] is True
+
+    # Next regular user turn resets the flag cleanly.
+    await create_mod.on_before_invoke(
+        AgentCallbackContext(
+            agent=None,
+            session=session,
+            inputs=InvokeInputs(conversation_id="sess-sc-resume", query="next unrelated task"),
+        )
+    )
+    assert create_mod._skill_tool_seen_by_session["sess-sc-resume"] is False
+
+
 
 

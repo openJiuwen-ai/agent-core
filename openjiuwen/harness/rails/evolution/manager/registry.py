@@ -100,6 +100,7 @@ class EvolutionRegistry:
             self._bound_tools.pop(module_id, None)
             self._bound_subagent_names.pop(module_id, None)
             self._prompt_sections_by_module.pop(module_id, None)
+            self._history_attachments_by_module.pop(module_id, None)
         return module
 
     def get(self, module_id: str) -> EvolutionModule | None:
@@ -194,6 +195,29 @@ class EvolutionRegistry:
                         )
         for sid, section in tracked:
             self.forget_module_history_attachment(module_id, sid, section)
+
+    def evict_session(self, session_id: str) -> None:
+        """Drop tracked history attachment records for an evicted session across all modules."""
+        if not session_id:
+            return
+        for module_id in list(self._history_attachments_by_module.keys()):
+            entries = self._history_attachments_by_module.get(module_id)
+            if not entries:
+                continue
+            remaining = {(sid, sec) for sid, sec in entries if sid != session_id}
+            if remaining:
+                self._history_attachments_by_module[module_id] = remaining
+            else:
+                self._history_attachments_by_module.pop(module_id, None)
+
+    def clear_all_registrations(self) -> None:
+        """Drop all module references and tracking tables during manager shutdown."""
+        self._modules.clear()
+        self._bound_tools.clear()
+        self._bound_subagent_names.clear()
+        self._prompt_sections_by_module.clear()
+        self._history_attachments_by_module.clear()
+        self._interrupt_rail = None
 
     def bind_all_to_agent(self, *, manager: Any, agent: Any) -> None:
         """Bind all registered modules' tools, subagents, and specs onto an agent."""
@@ -308,17 +332,30 @@ class EvolutionRegistry:
     @staticmethod
     def _unregister_runtime_tools(agent: Any, registrations: list[ToolRegistration]) -> None:
         ability_manager = getattr(agent, "ability_manager", None)
+        getter = getattr(ability_manager, "get", None) if ability_manager is not None else None
         if ability_manager is not None and hasattr(ability_manager, "remove_ability"):
             for reg in registrations:
                 name = reg.tool_name
-                if name:
-                    ability_manager.remove_ability(name)
+                if not name:
+                    continue
+                card = getattr(reg.tool, "card", None)
+                if callable(getter) and card is not None:
+                    current = getter(name)
+                    if current is not None and current is not card:
+                        continue
+                ability_manager.remove_ability(name)
             return
         for reg in registrations:
             name = reg.tool_name
-            if name and ability_manager is not None:
-                ability_manager.remove(name)
             card = getattr(reg.tool, "card", None)
+            if name and ability_manager is not None:
+                should_remove = True
+                if callable(getter) and card is not None:
+                    current = getter(name)
+                    if current is not None and current is not card:
+                        should_remove = False
+                if should_remove:
+                    ability_manager.remove(name)
             tool_id = getattr(card, "id", None)
             if tool_id:
                 Runner.resource_mgr.remove_tool(tool_id)

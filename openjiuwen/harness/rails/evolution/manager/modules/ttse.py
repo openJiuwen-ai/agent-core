@@ -10,7 +10,11 @@ primitives directly without importing or wrapping legacy ``TTSERail``.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from copy import copy, deepcopy
+import json
+import os
+from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
@@ -30,7 +34,7 @@ from openjiuwen.agent_evolving.ttse.capabilities import (
 )
 from openjiuwen.agent_evolving.ttse.catalog import project_catalog, render_catalog_markdown
 from openjiuwen.agent_evolving.ttse.classify import classify_rules
-from openjiuwen.agent_evolving.ttse.config import TTSEConfig
+from openjiuwen.agent_evolving.ttse.config import TTSEConfig, normalize_ttse_trigger_mode
 from openjiuwen.agent_evolving.ttse.consult import TTSE_CONSULT_TOOL_NAME, create_ttse_consult_tools
 from openjiuwen.agent_evolving.ttse.dream import (
     bump_dream_session_count,
@@ -204,6 +208,10 @@ class TTSEEvolutionModule(EvolutionModule):
         self._ttse_llm = llm
         self._ttse_model = model
         self._ttse_config = TTSEConfig() if ttse_config is None else copy(ttse_config)
+        self._trigger_mode = normalize_ttse_trigger_mode(
+            getattr(self._ttse_config, "trigger_mode", "review")
+        )
+        self._ttse_config.trigger_mode = self._trigger_mode
         resolved_embedding = embedding if embedding is not None else self._ttse_config.embedding
         self._ttse_config.embedding = resolved_embedding
         self._ttse_store = shared_store(self._ttse_config, embedding=resolved_embedding)
@@ -215,10 +223,11 @@ class TTSEEvolutionModule(EvolutionModule):
         self._evolution_lock = self._ttse_store.evolution_lock
         self._batch_buffer: list[dict[str, Any]] = []
         self._last_capabilities: str | None = None
-        self._last_real_task_query: str = ""
+        self._max_tracked_sessions: int = 256
+        self._last_real_task_query_by_session: OrderedDict[str, str] = OrderedDict()
         self._review_interval = int(review_interval)
-        self._review_counts: dict[str, int] = {}
-        self._skip_review_count_this_invoke = False
+        self._review_counts: OrderedDict[str, int] = OrderedDict()
+        self._skip_review_by_session: OrderedDict[str, bool] = OrderedDict()
         self._async_evolution = bool(async_evolution)
         self._language = str(language or "cn")
         self._dream_non_followup_count: int = 0
@@ -226,6 +235,43 @@ class TTSEEvolutionModule(EvolutionModule):
         self._closing: bool = False
         self._manager: Any | None = None
         self._agent: Any | None = None
+
+    @property
+    def _last_real_task_query(self) -> str:
+        """Return the most recently recorded real user query (backward-compatible accessor)."""
+        if not self._last_real_task_query_by_session:
+            return ""
+        return next(reversed(self._last_real_task_query_by_session.values()))
+
+    @_last_real_task_query.setter
+    def _last_real_task_query(self, value: str) -> None:
+        self._set_bounded(self._last_real_task_query_by_session, "__default__", str(value or ""))
+
+    def _set_bounded(self, store: OrderedDict[str, Any], key: str, value: Any) -> None:
+        store[key] = value
+        store.move_to_end(key)
+        while len(store) > self._max_tracked_sessions:
+            store.popitem(last=False)
+
+    @staticmethod
+    def _resolve_session_id(ctx: AgentCallbackContext | None) -> str:
+        if ctx is None:
+            return ""
+        session = getattr(ctx, "session", None)
+        if session is not None:
+            getter = getattr(session, "get_session_id", None)
+            if callable(getter):
+                sid = getter()
+                if sid:
+                    return str(sid)
+            sid = getattr(session, "session_id", None)
+            if callable(sid):
+                sid = sid()
+            if sid:
+                return str(sid)
+        inputs = getattr(ctx, "inputs", None)
+        cid = getattr(inputs, "conversation_id", None)
+        return str(cid or "")
 
     # ---- EvolutionModule identity & state ----
 
@@ -244,8 +290,14 @@ class TTSEEvolutionModule(EvolutionModule):
     @property
     def enabled(self) -> bool:
         return not self._closing and (
-            bool(self._ttse_config.evolve_enabled) or bool(self._ttse_config.inject_enabled)
+            bool(self._ttse_config.evolve_enabled)
+            or bool(self._ttse_config.inject_enabled)
+            or bool(getattr(self._ttse_config, "trajectory_export_enabled", False))
         )
+
+    @property
+    def trigger_mode(self) -> str:
+        return self._trigger_mode
 
     @property
     def max_concurrent_tasks(self) -> int:
@@ -280,7 +332,11 @@ class TTSEEvolutionModule(EvolutionModule):
     # ---- Routing, tools, prompts, and history attachments ----
 
     def get_routing_profile(self, language: str = "cn") -> ModuleRoutingProfile | None:
-        if self._closing or not self._ttse_config.evolve_enabled:
+        if (
+            self._closing
+            or not self._ttse_config.evolve_enabled
+            or self._trigger_mode != "review"
+        ):
             return None
         if str(language or self._language).lower().startswith("en"):
             return ModuleRoutingProfile(
@@ -349,7 +405,11 @@ class TTSEEvolutionModule(EvolutionModule):
                         internal_silent=False,
                     )
                 )
-        if self._ttse_config.evolve_enabled and not self._closing:
+        if (
+            self._ttse_config.evolve_enabled
+            and not self._closing
+            and self._trigger_mode == "review"
+        ):
             commit_tool = create_ttse_commit_tool(self)
             registrations.append(
                 ToolRegistration(
@@ -416,25 +476,38 @@ class TTSEEvolutionModule(EvolutionModule):
             self._agent = None
         self._manager = None
 
+    def evict_session(self, session_id: str) -> None:
+        """Drop per-session review counters, flags, and cached task query."""
+        if not session_id:
+            return
+        self._review_counts.pop(session_id, None)
+        self._skip_review_by_session.pop(session_id, None)
+        self._last_real_task_query_by_session.pop(session_id, None)
+
     async def on_before_invoke(self, ctx: AgentCallbackContext) -> None:
+        session_id = self._resolve_session_id(ctx) or "__default__"
         raw_query = getattr(getattr(ctx, "inputs", None), "query", None)
         is_interrupt_resume = isinstance(raw_query, InteractiveInput) or (
             isinstance(raw_query, str) and _is_interactive_input_repr(raw_query)
         )
         if not is_interrupt_resume:
-            self._skip_review_count_this_invoke = False
+            self._set_bounded(self._skip_review_by_session, session_id, False)
         query = self._extract_query(ctx)
         if query and not _is_system_injected_user_text(query):
-            self._last_real_task_query = query
+            self._set_bounded(self._last_real_task_query_by_session, session_id, query)
 
     def evaluate_trigger_signal(self, summary: TurnSignalSummary) -> ModuleTriggerSignal:
-        if self._closing or not self._ttse_config.evolve_enabled:
+        if (
+            self._closing
+            or not self._ttse_config.evolve_enabled
+            or self._trigger_mode != "review"
+        ):
             return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
-        if self._skip_review_count_this_invoke:
+        session_id = summary.session_id or "__default__"
+        if self._skip_review_by_session.get(session_id, False):
             return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
-        session_id = summary.session_id
         count = self._review_counts.get(session_id, 0) + 1
-        self._review_counts[session_id] = count
+        self._set_bounded(self._review_counts, session_id, count)
         if count >= self._review_interval:
             return ModuleTriggerSignal(
                 module_id=self.module_id,
@@ -443,6 +516,128 @@ class TTSEEvolutionModule(EvolutionModule):
             )
         return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
 
+    async def on_turn_completed(self, summary: TurnSignalSummary) -> None:
+        """Handle opt-in bench trajectory export and passive ``trigger_mode='invoke'`` induction."""
+        if summary.is_follow_up or summary.run_kind in {"background", "heartbeat", "cron"}:
+            return
+
+        if getattr(self._ttse_config, "trajectory_export_enabled", False):
+            await self._export_trajectory_for_bench(summary)
+
+        if (
+            self._closing
+            or not self._ttse_config.evolve_enabled
+            or self._trigger_mode != "invoke"
+        ):
+            return
+
+        session_id = summary.session_id or ""
+        trajectory = summary.invoke_trajectory or summary.session_trajectory
+        messages: list[dict[str, Any]] = []
+        frozen_traj = trajectory
+        if self._manager is not None and summary.scope_key:
+            frozen = self._manager.freeze_snapshot(
+                scope_key=summary.scope_key,
+                session_id=session_id,
+                view_kind=TrajectoryViewKind.INVOKE_LOCAL,
+            )
+            if frozen is not None:
+                frozen_traj = frozen.trajectory
+                messages = [deepcopy(msg) for msg in frozen.messages]
+        if not messages and frozen_traj is not None:
+            messages = trajectory_to_messages(
+                frozen_traj,
+                fields=DEFAULT_EVOLUTION_MESSAGE_FIELDS,
+                invoke_local=True,
+            )
+        if not messages:
+            return
+
+        try:
+            capabilities = await render_capabilities(self._agent)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[TTSEEvolutionModule] capability enumeration failed: %s", exc)
+            capabilities = ""
+        task_query = (
+            self._last_user_text(messages)
+            or self._last_real_task_query_by_session.get(session_id or "__default__", "")
+            or self._last_real_task_query
+        )
+        snapshot: dict[str, Any] = {
+            "messages": messages,
+            "ttse_capabilities": capabilities,
+            "ttse_task_query": task_query,
+            "ttse_commit_reason": "invoke_mode",
+        }
+        if self._async_evolution and self._manager is not None:
+            receipt = self._manager.dispatch_silent(
+                self.module_id,
+                lambda: self._safe_run_induction(frozen_traj, snapshot),
+                session_id=session_id,
+                suppress_observation=True,
+                task_label="invoke_induce",
+            )
+            if receipt.accepted and session_id:
+                self._manager.mark_silent_dispatched(session_id, self.module_id)
+            return
+        await self._safe_run_induction(frozen_traj, snapshot)
+
+    async def _export_trajectory_for_bench(self, summary: TurnSignalSummary) -> None:
+        """Export invoke-local trajectory JSON when ``trajectory_export_enabled`` is True."""
+        export_path = str(getattr(self._ttse_config, "trajectory_export_path", "") or "").strip()
+        if not export_path:
+            export_path = (os.environ.get("TTSE_TRAJECTORY_EXPORT_PATH") or "").strip()
+        if not export_path:
+            logger.debug("[TTSEEvolutionModule] traj export skipped: no path configured")
+            return
+        path = Path(export_path).expanduser()
+        if not path.is_absolute():
+            logger.warning(
+                "[TTSEEvolutionModule] traj export path must be absolute; skipping: %s",
+                export_path,
+            )
+            return
+        trajectory = summary.invoke_trajectory or summary.session_trajectory
+        messages = (
+            trajectory_to_messages(
+                trajectory,
+                fields=DEFAULT_EVOLUTION_MESSAGE_FIELDS,
+                invoke_local=True,
+            )
+            if trajectory is not None
+            else []
+        )
+        if not messages:
+            logger.debug("[TTSEEvolutionModule] traj export skipped: no messages")
+            return
+        try:
+            capabilities = await render_capabilities(self._agent)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[TTSEEvolutionModule] traj export capabilities failed: %s", exc)
+            capabilities = ""
+        session_id = summary.session_id or "__default__"
+        task_query = (
+            self._last_user_text(messages)
+            or self._last_real_task_query_by_session.get(session_id, "")
+            or self._last_real_task_query
+        )
+        payload = {
+            "messages": messages,
+            "ttse_task_query": task_query,
+            "ttse_capabilities": capabilities,
+            "evolve_enabled": bool(self._ttse_config.evolve_enabled),
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            logger.info(
+                "[TTSEEvolutionModule] exported trajectory snapshot to %s (%s msgs)",
+                path,
+                len(messages),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[TTSEEvolutionModule] traj export failed: %s", exc)
+
     def on_check_completed(
         self,
         session_id: str,
@@ -450,7 +645,7 @@ class TTSEEvolutionModule(EvolutionModule):
         triggered_fallback: bool = False,
     ) -> None:
         del triggered_fallback
-        self._review_counts[session_id] = 0
+        self._set_bounded(self._review_counts, session_id or "__default__", 0)
 
     async def on_maintenance_tick(self, maint_ctx: MaintenanceContext) -> None:
         """Count non-follow-up user turns and schedule silent Auto-dream every dream_interval."""
@@ -486,6 +681,14 @@ class TTSEEvolutionModule(EvolutionModule):
     def on_language_update(self, language: str) -> None:
         self._language = str(language or "cn")
 
+    def _rebind_store_for_path(self, new_path: str) -> None:
+        """Clone config and re-acquire shared_store for a new path without mutating the old store."""
+        new_cfg = copy(self._ttse_config)
+        new_cfg.store_path = new_path
+        self._ttse_config = new_cfg
+        self._ttse_store = shared_store(self._ttse_config, embedding=self._ttse_config.embedding)
+        self._evolution_lock = self._ttse_store.evolution_lock
+
     def apply_runtime_config(
         self,
         *,
@@ -493,14 +696,12 @@ class TTSEEvolutionModule(EvolutionModule):
         evolve_enabled: bool,
         inject_enabled: bool,
     ) -> None:
-        """Update live store path and evolve/inject flags without remounting."""
-        cfg = self._ttse_config
-        old_path = str(getattr(cfg, "store_path", "") or "")
-        cfg.store_path = store_path
-        cfg.evolve_enabled = bool(evolve_enabled)
-        cfg.inject_enabled = bool(inject_enabled)
+        """Update live store path and evolve/inject flags without mutating shared stores in-place."""
+        old_path = str(getattr(self._ttse_config, "store_path", "") or "")
         if old_path != store_path:
-            self._ttse_store.reload()
+            self._rebind_store_for_path(store_path)
+        self._ttse_config.evolve_enabled = bool(evolve_enabled)
+        self._ttse_config.inject_enabled = bool(inject_enabled)
         self._resync_agent_bindings()
 
     def on_config_update(self, config: Mapping[str, Any]) -> None:
@@ -512,18 +713,24 @@ class TTSEEvolutionModule(EvolutionModule):
         old_binding_sig = (
             bool(cfg.inject_enabled),
             bool(cfg.evolve_enabled),
+            self._trigger_mode,
             old_path,
             int(getattr(cfg, "consult_max_chars", 8000) or 8000),
             int(getattr(cfg, "consult_max_rules", 40) or 40),
             int(getattr(cfg, "consult_top_k", 8) or 8),
             int(getattr(cfg, "consult_rrf_k", 60) or 60),
         )
-        if "store_path" in config and config["store_path"]:
-            cfg.store_path = str(config["store_path"])
+        requested_path = str(config["store_path"]) if "store_path" in config and config["store_path"] else old_path
+        if requested_path != old_path:
+            self._rebind_store_for_path(requested_path)
+            cfg = self._ttse_config
         if "evolve_enabled" in config:
             cfg.evolve_enabled = bool(config["evolve_enabled"])
         if "inject_enabled" in config:
             cfg.inject_enabled = bool(config["inject_enabled"])
+        if "trigger_mode" in config and config["trigger_mode"] is not None:
+            self._trigger_mode = normalize_ttse_trigger_mode(str(config["trigger_mode"]))
+            cfg.trigger_mode = self._trigger_mode
         if "review_interval" in config and config["review_interval"] is not None:
             self.set_review_interval(int(config["review_interval"]))
         for attr in (
@@ -535,6 +742,8 @@ class TTSEEvolutionModule(EvolutionModule):
             "consult_retrieve_mode",
             "consult_rrf_k",
             "induce_llm_policy",
+            "trajectory_export_enabled",
+            "trajectory_export_path",
         ):
             if attr in config and hasattr(cfg, attr):
                 setattr(cfg, attr, config[attr])
@@ -553,12 +762,10 @@ class TTSEEvolutionModule(EvolutionModule):
                 attach(embedding)
 
         new_path = str(getattr(cfg, "store_path", "") or "")
-        if new_path != old_path:
-            self._ttse_store.reload()
-
         new_binding_sig = (
             bool(cfg.inject_enabled),
             bool(cfg.evolve_enabled),
+            self._trigger_mode,
             new_path,
             int(getattr(cfg, "consult_max_chars", 8000) or 8000),
             int(getattr(cfg, "consult_max_rules", 40) or 40),
@@ -618,7 +825,12 @@ class TTSEEvolutionModule(EvolutionModule):
                 logger.warning("[TTSEEvolutionModule] capability enumeration failed: %s", exc)
 
         messages = [deepcopy(msg) for msg in frozen.messages]
-        query = self._last_real_task_query or self._last_user_text(messages)
+        session_key = capture.session_id or "__default__"
+        query = (
+            self._last_real_task_query_by_session.get(session_key)
+            or self._last_real_task_query_by_session.get("__default__")
+            or self._last_user_text(messages)
+        )
         snapshot = {
             "trajectory": frozen.trajectory,
             "messages": messages,
@@ -626,7 +838,7 @@ class TTSEEvolutionModule(EvolutionModule):
             "ttse_task_query": query,
             "ttse_invoke_tool_calls": count_tool_calls(messages),
         }
-        self._skip_review_count_this_invoke = True
+        self._set_bounded(self._skip_review_by_session, session_key, True)
 
         if self._async_evolution:
             receipt = self._manager.dispatch_silent(
@@ -1073,16 +1285,32 @@ class TTSEEvolutionModule(EvolutionModule):
         grace_timeout: float = 5.0,
     ) -> None:
         del grace_timeout
-        self.begin_close()
-        flush_meta = getattr(self._ttse_store, "flush_inject_metadata", None)
-        if callable(flush_meta):
-            try:
-                if timeout > 0:
-                    await asyncio.wait_for(flush_meta(), timeout=timeout)
-                else:
-                    await flush_meta()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("[TTSEEvolutionModule] flush_inject_metadata during close failed: %s", exc)
+        try:
+            if self._batch_buffer and self._ttse_config.evolve_enabled:
+                try:
+                    if timeout > 0:
+                        await asyncio.wait_for(self.flush(), timeout=timeout)
+                    else:
+                        await self.flush()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[TTSEEvolutionModule] batch flush during close failed: %s", exc)
+            self.begin_close()
+            flush_meta = getattr(self._ttse_store, "flush_inject_metadata", None)
+            if callable(flush_meta):
+                try:
+                    if timeout > 0:
+                        await asyncio.wait_for(flush_meta(), timeout=timeout)
+                    else:
+                        await flush_meta()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[TTSEEvolutionModule] flush_inject_metadata during close failed: %s", exc)
+        finally:
+            self._batch_buffer.clear()
+            self._review_counts.clear()
+            self._skip_review_by_session.clear()
+            self._last_real_task_query_by_session.clear()
+            self._agent = None
+            self._manager = None
 
     # ---- Query extraction helpers ----
 

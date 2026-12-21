@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import uuid
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -28,13 +30,26 @@ from openjiuwen.harness.rails.evolution.manager.types import (
     TurnSignalSummary,
 )
 
-_FAILURE_RESULT_MARKERS = (
-    '"success": false',
-    '"success":false',
-    '"ok": false',
-    '"ok":false',
-    "traceback (most recent call last)",
-    "command exited with code",
+_READ_ONLY_TOOL_NAMES = frozenset(
+    {
+        "read",
+        "read_file",
+        "read_file_stream",
+        "grep",
+        "glob",
+        "list_files",
+        "search_files",
+        "ttse_consult",
+    }
+)
+_SHELL_TOOL_NAMES = frozenset(
+    {
+        "bash",
+        "shell",
+        "execute_command",
+        "run_command",
+        "code_execute",
+    }
 )
 
 
@@ -96,6 +111,14 @@ def _extract_assistant_output(ctx: AgentCallbackContext) -> str:
     return ""
 
 
+def _span_tool_name(span: Mapping[str, Any], attrs: Mapping[str, Any]) -> str:
+    raw = attrs.get(observability_semconv.GEN_AI_TOOL_NAME) or attrs.get("tool.name") or span.get("name") or ""
+    name = str(raw).strip().lower()
+    if name.startswith("tool."):
+        name = name[5:]
+    return name
+
+
 def _is_tool_span_failure(span: Mapping[str, Any]) -> bool:
     status = span.get("status")
     if isinstance(status, Mapping):
@@ -106,12 +129,36 @@ def _is_tool_span_failure(span: Mapping[str, Any]) -> bool:
     for key in ("error", "error.type", "exception.type", "exception.message"):
         if attrs.get(key):
             return True
+
+    tool_name = _span_tool_name(span, attrs)
+    # Read-only inspection tools often return file/log text containing words like
+    # "traceback" or '"success": false'; never treat their plain content as execution failure.
+    if tool_name in _READ_ONLY_TOOL_NAMES:
+        return False
+
     result_text = attrs.get(observability_semconv.GEN_AI_TOOL_CALL_RESULT)
-    if isinstance(result_text, str) and result_text:
-        lowered = result_text.lower()
-        if any(marker in lowered for marker in _FAILURE_RESULT_MARKERS):
-            if "command exited with code 0" not in lowered:
+    if not isinstance(result_text, str) or not result_text:
+        return False
+
+    stripped = result_text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except Exception:  # noqa: BLE001
+            parsed = None
+        if isinstance(parsed, dict):
+            if parsed.get("success") is False or parsed.get("ok") is False:
                 return True
+            if parsed.get("is_error") is True:
+                return True
+            return False
+
+    if tool_name in _SHELL_TOOL_NAMES:
+        lowered = result_text.lower()
+        if "command exited with code" in lowered and "command exited with code 0" not in lowered:
+            return True
+        if "traceback (most recent call last)" in lowered:
+            return True
     return False
 
 
@@ -123,9 +170,17 @@ class SharedTrajectoryHub:
     - ``INVOKE_LOCAL``: per-invoke clean window reset at every ``on_before_invoke``.
     """
 
-    def __init__(self, *, max_trajectory_spans: int | None = 200) -> None:
+    def __init__(
+        self,
+        *,
+        max_trajectory_spans: int | None = 200,
+        max_sessions: int = 256,
+    ) -> None:
         self._max_trajectory_spans = max_trajectory_spans
+        self._max_sessions = max(1, int(max_sessions))
         self._lock = threading.RLock()
+        self._session_lru: OrderedDict[str, None] = OrderedDict()
+        self._scopes_by_session: dict[str, set[tuple[str, ...]]] = {}
         self._session_windows: dict[tuple[str, ...], OnlineTrajectoryWindow] = {}
         self._invoke_windows: dict[tuple[str, ...], OnlineTrajectoryWindow] = {}
         self._latest_metadata: dict[tuple[str, ...], dict[str, Any]] = {}
@@ -136,9 +191,62 @@ class SharedTrajectoryHub:
         self._invoke_tool_failures: dict[str, bool] = {}
         self._invoke_tool_calls: dict[str, int] = {}
 
+    @staticmethod
+    def _session_id_from_scope_key(scope_key: tuple[str, ...], metadata: Mapping[str, Any] | None = None) -> str:
+        if metadata:
+            sid = str(metadata.get("session_id") or "").strip()
+            if sid:
+                return sid
+        if len(scope_key) >= 2 and scope_key[0] == "agent":
+            return str(scope_key[1] or "")
+        if len(scope_key) >= 3 and scope_key[0] == "team":
+            return str(scope_key[2] or "")
+        return ""
+
+    def _touch_session_locked(
+        self,
+        session_id: str,
+        *,
+        scope_key: tuple[str, ...] | None = None,
+    ) -> None:
+        if session_id:
+            self._session_lru[session_id] = None
+            self._session_lru.move_to_end(session_id)
+            if scope_key is not None:
+                self._scopes_by_session.setdefault(session_id, set()).add(scope_key)
+            while len(self._session_lru) > self._max_sessions:
+                oldest_sid, _ = self._session_lru.popitem(last=False)
+                self._evict_session_locked(oldest_sid)
+
+    def _evict_session_locked(self, session_id: str) -> None:
+        self._session_lru.pop(session_id, None)
+        scopes = self._scopes_by_session.pop(session_id, set())
+        for scope_key in scopes:
+            self._session_windows.pop(scope_key, None)
+            self._invoke_windows.pop(scope_key, None)
+            self._latest_metadata.pop(scope_key, None)
+        for key in [k for k in self._session_windows if self._session_id_from_scope_key(k) == session_id]:
+            self._session_windows.pop(key, None)
+            self._invoke_windows.pop(key, None)
+            self._latest_metadata.pop(key, None)
+        self._session_turn_counts.pop(session_id, None)
+        self._last_check_turn.pop(session_id, None)
+        self._invoke_silent_dispatched.pop(session_id, None)
+        self._invoke_skills_touched.pop(session_id, None)
+        self._invoke_tool_failures.pop(session_id, None)
+        self._invoke_tool_calls.pop(session_id, None)
+
+    def evict_session(self, session_id: str) -> None:
+        """Evict all trajectory windows and per-session tracking state for ``session_id``."""
+        if not session_id:
+            return
+        with self._lock:
+            self._evict_session_locked(session_id)
+
     def on_before_invoke(self, scope_key: tuple[str, ...], *, session_id: str) -> None:
         """Reset invoke-local trajectory window and per-invoke tracking state."""
         with self._lock:
+            self._touch_session_locked(session_id, scope_key=scope_key)
             self._invoke_windows.pop(scope_key, None)
             self._invoke_silent_dispatched[session_id] = set()
             self._invoke_skills_touched[session_id] = []
@@ -159,7 +267,10 @@ class SharedTrajectoryHub:
         meta_copy = dict(metadata)
         if not meta_copy.get(TRAJECTORY_ID):
             meta_copy[TRAJECTORY_ID] = str(uuid.uuid4())
+        session_id = self._session_id_from_scope_key(scope_key, meta_copy)
         with self._lock:
+            if session_id:
+                self._touch_session_locked(session_id, scope_key=scope_key)
             session_window = self._session_windows.get(scope_key) or OnlineTrajectoryWindow()
             updated_session = session_window.updated(increment, self._max_trajectory_spans)
             self._session_windows[scope_key] = updated_session
@@ -184,6 +295,7 @@ class SharedTrajectoryHub:
     ) -> None:
         """Record lightweight per-invoke tool metrics during after_tool_call."""
         with self._lock:
+            self._touch_session_locked(session_id)
             self._invoke_tool_calls[session_id] = self._invoke_tool_calls.get(session_id, 0) + 1
             if failed:
                 self._invoke_tool_failures[session_id] = True
@@ -196,11 +308,13 @@ class SharedTrajectoryHub:
     def mark_silent_dispatched(self, session_id: str, module_id: str) -> None:
         """Mark that a SILENT_EXECUTE module was dispatched during the active invoke."""
         with self._lock:
+            self._touch_session_locked(session_id)
             self._invoke_silent_dispatched.setdefault(session_id, set()).add(module_id)
 
     def mark_check_completed(self, session_id: str, *, turn_index: int | None = None) -> None:
         """Advance the session's unified-check watermark to the current turn."""
         with self._lock:
+            self._touch_session_locked(session_id)
             current = turn_index if turn_index is not None else self._session_turn_counts.get(session_id, 0)
             self._last_check_turn[session_id] = current
 
@@ -314,6 +428,8 @@ class SharedTrajectoryHub:
     def clear(self) -> None:
         """Release all in-memory windows and session counters."""
         with self._lock:
+            self._session_lru.clear()
+            self._scopes_by_session.clear()
             self._session_windows.clear()
             self._invoke_windows.clear()
             self._latest_metadata.clear()

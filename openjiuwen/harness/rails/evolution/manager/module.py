@@ -107,6 +107,11 @@ class EvolutionModule(ABC):
         del assistant_output
         return False
 
+    def has_acted_in_turn(self, summary: TurnSignalSummary) -> bool:
+        """Return True when this module already executed an active workflow in the current turn."""
+        del summary
+        return False
+
     def on_attach(self, manager: Any, agent: Any) -> None:
         """Called when the module is registered on a manager attached to an agent."""
         del manager, agent
@@ -183,6 +188,10 @@ class EvolutionModule(ABC):
     def on_config_update(self, config: Mapping[str, Any]) -> None:
         """Hot-update module-specific runtime configuration."""
         del config
+
+    def evict_session(self, session_id: str) -> None:
+        """Optional hook to release per-session in-memory state."""
+        del session_id
 
     async def aclose(
         self,

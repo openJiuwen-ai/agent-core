@@ -45,6 +45,10 @@ from openjiuwen.harness.rails.evolution.manager.types import (
     TurnSignalSummary,
 )
 from openjiuwen.harness.rails.evolution.manager.unified_rail import UnifiedEvolutionRail
+from openjiuwen.harness.task_loop.loop_queues import (
+    FOLLOW_UP_ROUND_BOUNDARY_EVENT,
+    FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+)
 
 __all__ = [
     "DispatchReceipt",
@@ -54,6 +58,8 @@ __all__ = [
     "EvolutionRegistry",
     "ExplicitTriggerRequest",
     "ExplicitTriggerResult",
+    "FOLLOW_UP_ROUND_BOUNDARY_EVENT",
+    "FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK",
     "FixedIntervalTriggerGate",
     "FrozenTrajectorySnapshot",
     "GateDecision",

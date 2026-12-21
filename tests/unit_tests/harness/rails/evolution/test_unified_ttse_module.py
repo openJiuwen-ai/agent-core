@@ -656,3 +656,210 @@ async def test_interrupt_resume_preserves_invoke_local_window_and_ttse_task_quer
     await rail.after_invoke(ctx_next)
 
     await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unregister_then_aclose_clears_ttse_catalog_and_breaks_cycles(tmp_path: Path):
+    """P1-4 & P1-2 regression: uninit() -> aclose() still clears ttse_catalog and breaks reference cycles."""
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=str(tmp_path / "bank.json"), evolve_enabled=True, inject_enabled=True),
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+    rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+    sess = _DummySession("sess-teardown")
+
+    await rail.before_model_call(AgentCallbackContext(agent=agent, session=sess, inputs=SimpleNamespace()))
+    assert ("sess-teardown", "ttse_catalog") in agent.prompt_attachment_manager.sections
+
+    # Exact host teardown order: uninit (detaches agent) BEFORE manager.aclose().
+    rail.uninit(agent)
+    assert manager.attached_agent is None
+    await manager.aclose()
+
+    assert ("sess-teardown", "ttse_catalog") not in agent.prompt_attachment_manager.sections
+    assert manager._rail is None
+    assert manager._agent is None
+    assert ttse_mod._manager is None
+
+
+@pytest.mark.asyncio
+async def test_ttse_hot_store_path_change_does_not_mutate_shared_old_store(tmp_path: Path):
+    """P1-6 regression: hot-changing store_path on one module must not mutate another module's shared store."""
+    path_a = str(tmp_path / "bank_a.json")
+    path_b = str(tmp_path / "bank_b.json")
+    mod_a = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=path_a, evolve_enabled=True, inject_enabled=True),
+    )
+    mod_b = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=path_a, evolve_enabled=True, inject_enabled=True),
+    )
+    await mod_a.ttse_store.add_fact("Fact belonging to tenant A")
+    assert mod_a.ttse_store is mod_b.ttse_store
+
+    mod_b.on_config_update({"store_path": path_b})
+    assert mod_b.ttse_store is not mod_a.ttse_store
+    assert mod_a.ttse_config.store_path == path_a
+    assert mod_b.ttse_config.store_path == path_b
+    assert "Fact belonging to tenant A" in mod_a.ttse_store.facts_texts()
+    assert "Fact belonging to tenant A" not in mod_b.ttse_store.facts_texts()
+
+
+@pytest.mark.asyncio
+async def test_multi_session_state_isolation_and_weakref_session_gc(tmp_path: Path):
+    """P1-1 & P1-6 regression: weakref session avoids GC pin; concurrent sessions do not clobber each other."""
+    import gc
+
+    skill_mod = SkillEvolutionModule(
+        skills_dir=str(tmp_path / "skills"),
+        llm=MagicMock(),
+        model="mock-model",
+    )
+
+    class _EphemeralSession:
+        def __init__(self, sid: str) -> None:
+            self._sid = sid
+
+        def get_session_id(self) -> str:
+            return self._sid
+
+    ephemeral = _EphemeralSession("sess-gc")
+    skill_mod._store_session_ref("sess-gc", ephemeral)
+    assert skill_mod._get_session_ref("sess-gc") is ephemeral
+    del ephemeral
+    gc.collect()
+    assert skill_mod._get_session_ref("sess-gc") is None
+
+    # TTSEEvolutionModule isolates _last_real_task_query across concurrent sessions.
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=str(tmp_path / "bank_iso.json"), evolve_enabled=True, inject_enabled=True),
+    )
+    await ttse_mod.on_before_invoke(
+        AgentCallbackContext(agent=None, inputs=InvokeInputs(query="query A"), session=_DummySession("sess-A"))
+    )
+    await ttse_mod.on_before_invoke(
+        AgentCallbackContext(agent=None, inputs=InvokeInputs(query="query B"), session=_DummySession("sess-B"))
+    )
+    assert ttse_mod._last_real_task_query_by_session["sess-A"] == "query A"
+    assert ttse_mod._last_real_task_query_by_session["sess-B"] == "query B"
+
+    # SkillCreateModule isolates _skill_tool_seen across concurrent sessions.
+    create_mod = SkillCreateModule(skills_dir=str(tmp_path / "skills"))
+    await create_mod.on_before_invoke(
+        AgentCallbackContext(agent=None, inputs=InvokeInputs(query="a"), session=_DummySession("sess-A"))
+    )
+    create_mod._set_bounded(create_mod._skill_tool_seen_by_session, "sess-A", True)
+    await create_mod.on_before_invoke(
+        AgentCallbackContext(agent=None, inputs=InvokeInputs(query="b"), session=_DummySession("sess-B"))
+    )
+    assert create_mod._skill_tool_seen_by_session["sess-A"] is True
+    assert create_mod._skill_tool_seen_by_session["sess-B"] is False
+
+
+@pytest.mark.asyncio
+async def test_ttse_invoke_trigger_mode_and_trajectory_export_for_bench(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """TTSEEvolutionModule supports trigger_mode='invoke' and opt-in bench trajectory_export_enabled."""
+    import json
+
+    export_file = tmp_path / "bench" / "traj.json"
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(
+            store_path=str(tmp_path / "bank_invoke.json"),
+            evolve_enabled=True,
+            inject_enabled=True,
+            trigger_mode="invoke",
+            trajectory_export_enabled=True,
+            trajectory_export_path=str(export_file),
+        ),
+        async_evolution=False,
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+
+    # 1) Invoke mode does not expose commit_ttse_induction or routing profile, keeps ttse_consult.
+    assert ttse_mod.trigger_mode == "invoke"
+    assert ttse_mod.get_routing_profile("cn") is None
+    assert "ttse_consult" in agent.ability_manager.items
+    assert TTSE_COMMIT_TOOL_NAME not in agent.ability_manager.items
+
+    # 2) on_turn_completed exports trajectory JSON AND runs passive invoke induction.
+    induce_snapshots: list[dict[str, object]] = []
+
+    async def _fake_induce(traj, snapshot):
+        del traj
+        induce_snapshots.append(snapshot)
+
+    monkeypatch.setattr(ttse_mod, "_safe_run_induction", _fake_induce)
+    monkeypatch.setattr(
+        ttse_module_impl,
+        "trajectory_to_messages",
+        lambda _traj, **_kw: [
+            {"role": "user", "content": "fix nginx config"},
+            {"role": "assistant", "content": "fixed nginx reload"},
+        ],
+    )
+
+    summary = TurnSignalSummary(
+        session_id="sess-inv",
+        scope_key=("agent", "sess-inv", ""),
+        turn_index=1,
+        turns_since_last_check=1,
+        is_follow_up=False,
+        run_kind="",
+        invoke_tool_calls=1,
+        has_execution_failure=False,
+        invoke_trajectory=object(),  # type: ignore[arg-type]
+    )
+    assert ttse_mod.evaluate_trigger_signal(summary).should_trigger is False
+    await ttse_mod.on_turn_completed(summary)
+
+    assert len(induce_snapshots) == 1
+    assert induce_snapshots[0]["ttse_commit_reason"] == "invoke_mode"
+    assert export_file.exists()
+    exported = json.loads(export_file.read_text(encoding="utf-8"))
+    assert exported["ttse_task_query"] == "fix nginx config"
+    assert exported["evolve_enabled"] is True
+    assert len(exported["messages"]) == 2
+
+    # 3) Follow-up and cron turns skip both export and passive invoke induction.
+    induce_snapshots.clear()
+    await ttse_mod.on_turn_completed(
+        TurnSignalSummary(
+            session_id="sess-inv",
+            scope_key=("agent", "sess-inv", ""),
+            turn_index=1,
+            turns_since_last_check=1,
+            is_follow_up=True,
+            run_kind="",
+            invoke_tool_calls=0,
+            has_execution_failure=False,
+            invoke_trajectory=object(),  # type: ignore[arg-type]
+        )
+    )
+    assert induce_snapshots == []
+
+    # 4) Hot-switching trigger_mode -> "review" dynamically mounts commit_ttse_induction.
+    manager.update_module_config(TTSE_MODULE_ID, {"trigger_mode": "review"})
+    assert ttse_mod.trigger_mode == "review"
+    assert ttse_mod.get_routing_profile("cn") is not None
+    assert TTSE_COMMIT_TOOL_NAME in agent.ability_manager.items
+    await manager.aclose()
+
+

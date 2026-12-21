@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import Any, Awaitable, Callable, Mapping
 
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
@@ -90,6 +91,7 @@ class EvolutionManager:
         self._auto_save_deferred = False
         self._sys_operation: Any | None = None
         self._agent: Any | None = None
+        self._last_agent_ref: weakref.ReferenceType[Any] | None = None
         self._rail: Any | None = None
 
         self._interrupt_rail = interrupt_rail or EvolutionInterruptRail(
@@ -211,6 +213,10 @@ class EvolutionManager:
     def attach_agent(self, agent: Any) -> None:
         """Bind all registered modules to an agent instance."""
         self._agent = agent
+        try:
+            self._last_agent_ref = weakref.ref(agent) if agent is not None else None
+        except TypeError:
+            self._last_agent_ref = None
         self._registry.bind_all_to_agent(manager=self, agent=agent)
 
     def detach_agent(self, agent: Any) -> None:
@@ -220,7 +226,25 @@ class EvolutionManager:
         if prompt_builder is not None:
             prompt_builder.remove_section(SectionName.UNIFIED_EVOLUTION_ROUTING)
         if self._agent is agent:
+            try:
+                self._last_agent_ref = weakref.ref(agent)
+            except TypeError:
+                self._last_agent_ref = None
             self._agent = None
+
+    def evict_session(self, session_id: str) -> None:
+        """Release all per-session state across hub, rail, registry, and registered modules."""
+        if not session_id:
+            return
+        self._trajectory_hub.evict_session(session_id)
+        self._registry.evict_session(session_id)
+        rail_evict = getattr(self._rail, "evict_session", None)
+        if callable(rail_evict):
+            rail_evict(session_id)
+        for module in self._registry.list_modules():
+            evict_fn = getattr(module, "evict_session", None)
+            if callable(evict_fn):
+                evict_fn(session_id)
 
     def sync_after_reload(self, agent: Any | None = None) -> None:
         """Restore all module subagents, tools, and interrupt specs after DeepAgent reload."""
@@ -291,11 +315,25 @@ class EvolutionManager:
         *,
         turn_index: int | None = None,
         triggered_fallback: bool = False,
+        module_ids: tuple[str, ...] | set[str] | list[str] | None = None,
     ) -> None:
-        """Record check completion on the hub and reset per-module periodic counters."""
-        self._trajectory_hub.mark_check_completed(session_id, turn_index=turn_index)
-        for module in self._registry.list_modules(enabled_only=True):
-            module.on_check_completed(session_id, triggered_fallback=triggered_fallback)
+        """Record check completion on the hub and reset periodic counters for covered modules."""
+        enabled_modules = self._registry.list_modules(enabled_only=True)
+        if module_ids is None:
+            self._trajectory_hub.mark_check_completed(session_id, turn_index=turn_index)
+            for module in enabled_modules:
+                module.on_check_completed(session_id, triggered_fallback=triggered_fallback)
+            return
+
+        target_ids = set(module_ids)
+        if not target_ids:
+            return
+        for module in enabled_modules:
+            if module.module_id in target_ids:
+                module.on_check_completed(session_id, triggered_fallback=triggered_fallback)
+        enabled_ids = {module.module_id for module in enabled_modules}
+        if enabled_ids and enabled_ids.issubset(target_ids):
+            self._trajectory_hub.mark_check_completed(session_id, turn_index=turn_index)
 
     def update_module_config(self, module_id: str, config: Mapping[str, Any]) -> bool:
         """Forward module-specific runtime config update to one registered module."""
@@ -431,25 +469,47 @@ class EvolutionManager:
         *,
         timeout: float = 30.0,
         grace_timeout: float = 5.0,
+        agent: Any | None = None,
     ) -> None:
         """Gracefully drain all background tasks and close every registered module."""
-        for module in self._registry.list_modules():
+        cleanup_agent = agent or self._agent
+        if cleanup_agent is None and self._last_agent_ref is not None:
+            cleanup_agent = self._last_agent_ref()
+
+        modules = self._registry.list_modules()
+        for module in modules:
             begin_close = getattr(module, "begin_close", None)
             if callable(begin_close):
                 begin_close()
-        await self._runner.aclose_all(timeout=timeout, grace_timeout=grace_timeout)
-        for module in self._registry.list_modules():
-            await self._registry.clear_module_history_attachments(module.module_id, self._agent)
-            try:
-                await module.aclose(timeout=timeout, grace_timeout=grace_timeout)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "[EvolutionManager] module aclose failed for module=%s: %s",
-                    module.module_id,
-                    exc,
-                    exc_info=True,
-                )
-        self._trajectory_hub.clear()
+
+        drain_error: TimeoutError | None = None
+        try:
+            await self._runner.aclose_all(timeout=timeout, grace_timeout=grace_timeout)
+        except TimeoutError as exc:
+            drain_error = exc
+
+        try:
+            for module in modules:
+                await self._registry.clear_module_history_attachments(module.module_id, cleanup_agent)
+                try:
+                    await module.aclose(timeout=timeout, grace_timeout=grace_timeout)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[EvolutionManager] module aclose failed for module=%s: %s",
+                        module.module_id,
+                        exc,
+                        exc_info=True,
+                    )
+        finally:
+            self._trajectory_hub.clear()
+            self._registry.clear_all_registrations()
+            self._rail = None
+            self._agent = None
+            self._last_agent_ref = None
+            self._sys_operation = None
+
+        if drain_error is not None:
+            raise drain_error
 
 
 __all__ = ["EvolutionManager"]

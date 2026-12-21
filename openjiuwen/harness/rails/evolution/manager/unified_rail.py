@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 import json
 import re
@@ -24,6 +25,9 @@ from openjiuwen.harness.rails.evolution.evolution_rail import (
 )
 from openjiuwen.harness.rails.evolution.manager.manager import EvolutionManager
 from openjiuwen.harness.rails.evolution.manager.types import TrajectoryViewKind
+from openjiuwen.harness.task_loop.loop_queues import (
+    FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+)
 
 _SKILL_PATH_RE = re.compile(r"[/\\]([^/\\]+)[/\\]SKILL\.md", re.IGNORECASE)
 _SKILL_READ_TOOLS = frozenset({"read", "read_file", "read_file_stream"})
@@ -91,8 +95,23 @@ class UnifiedEvolutionRail(EvolutionRail):
         self._manager = manager
         self._manager.bind_rail(self)
         self._system_prompt_builder: Any | None = None
-        self._fallback_enqueued_this_invoke: bool = False
-        self._iteration_handled_this_invoke: bool = False
+        self._max_tracked_sessions: int = 256
+        self._fallback_enqueued_by_session: OrderedDict[str, bool] = OrderedDict()
+        self._iteration_handled_by_session: OrderedDict[str, bool] = OrderedDict()
+
+    def _set_session_flag(self, store: OrderedDict[str, bool], session_id: str, value: bool) -> None:
+        key = session_id or "__default__"
+        store[key] = value
+        store.move_to_end(key)
+        while len(store) > self._max_tracked_sessions:
+            store.popitem(last=False)
+
+    def evict_session(self, session_id: str) -> None:
+        """Drop per-session invoke flags for an evicted session."""
+        if not session_id:
+            return
+        self._fallback_enqueued_by_session.pop(session_id, None)
+        self._iteration_handled_by_session.pop(session_id, None)
 
     def set_sys_operation(self, sys_operation: Any) -> None:
         """Propagate SysOperation to base EvolutionRail and all registered modules."""
@@ -156,6 +175,8 @@ class UnifiedEvolutionRail(EvolutionRail):
         try:
             self._manager.detach_agent(agent)
         finally:
+            self._fallback_enqueued_by_session.clear()
+            self._iteration_handled_by_session.clear()
             self._system_prompt_builder = None
             super().uninit(agent)
 
@@ -166,13 +187,29 @@ class UnifiedEvolutionRail(EvolutionRail):
         capture: _InvokeCapture,
         increment: Trajectory,
     ) -> Trajectory:
-        session_traj = super()._merge_clean_increment(capture, increment)
-        self._manager.trajectory_hub.merge_increment(
+        # Store strictly in SharedTrajectoryHub (SESSION_WINDOW + INVOKE_LOCAL)
+        # without duplicating a third copy in EvolutionRail._scope_windows.
+        session_traj, _ = self._manager.trajectory_hub.merge_increment(
             capture.scope_key,
             increment,
             self._scope_metadata(capture),
         )
         return session_traj
+
+    def get_trajectory(
+        self,
+        *,
+        session_id: str,
+        member_id: str | None = None,
+        team_id: str | None = None,
+    ) -> Trajectory | None:
+        """Read the session trajectory directly from SharedTrajectoryHub."""
+        scope_key = self._scope_key(
+            session_id=str(session_id),
+            member_id=member_id,
+            team_id=team_id,
+        )
+        return self._manager.trajectory_hub.get_view(scope_key, TrajectoryViewKind.SESSION_WINDOW)
 
     # ---- Model call injection ----
 
@@ -318,12 +355,13 @@ class UnifiedEvolutionRail(EvolutionRail):
         return False
 
     async def _on_before_invoke(self, ctx: AgentCallbackContext) -> None:
-        self._fallback_enqueued_this_invoke = False
-        self._iteration_handled_this_invoke = False
+        capture = self._resolve_capture(ctx=ctx)
+        session_id = capture.session_id if capture is not None else self._resolve_session_id(ctx)
+        self._set_session_flag(self._fallback_enqueued_by_session, session_id, False)
+        self._set_session_flag(self._iteration_handled_by_session, session_id, False)
         is_interrupt_resume = self._is_interrupt_resume_query(
             getattr(getattr(ctx, "inputs", None), "query", None),
         )
-        capture = self._resolve_capture(ctx=ctx)
         if capture is not None:
             capture.background = self._is_background_run(ctx)
             if not is_interrupt_resume:
@@ -390,9 +428,6 @@ class UnifiedEvolutionRail(EvolutionRail):
         ctx: AgentCallbackContext,
         trajectory: Trajectory | None,
     ) -> None:
-        self._iteration_handled_this_invoke = True
-        if self._is_interrupted_turn(ctx):
-            return
         capture = self._resolve_capture(ctx=ctx)
         if capture is None:
             session_id = self._resolve_session_id(ctx)
@@ -400,6 +435,9 @@ class UnifiedEvolutionRail(EvolutionRail):
         else:
             session_id = capture.session_id
             scope_key = capture.scope_key
+        self._set_session_flag(self._iteration_handled_by_session, session_id, True)
+        if self._is_interrupted_turn(ctx):
+            return
 
         session_traj = trajectory or self._manager.trajectory_hub.get_view(
             scope_key, TrajectoryViewKind.SESSION_WINDOW
@@ -428,23 +466,28 @@ class UnifiedEvolutionRail(EvolutionRail):
                 )
 
         decision = self._manager.trigger_gate.evaluate(summary, enabled_modules)
-        if decision.skipped_reason in {"already_silent_dispatched", "already_proposed_in_reply"}:
-            self._manager.notify_check_completed(
-                session_id,
-                turn_index=summary.turn_index,
-                triggered_fallback=False,
-            )
-            logger.debug(
-                "[UnifiedEvolutionRail] fallback follow-up skipped (%s): session_id=%s",
-                decision.skipped_reason,
-                session_id,
-            )
-        elif decision.should_trigger and not self._fallback_enqueued_this_invoke:
+        if decision.should_trigger and not self._fallback_enqueued_by_session.get(
+            session_id or "__default__",
+            False,
+        ):
             self._enqueue_unified_fallback_follow_up(ctx, session_id=session_id, reasons=decision.reasons)
             self._manager.notify_check_completed(
                 session_id,
                 turn_index=summary.turn_index,
                 triggered_fallback=True,
+            )
+        elif decision.handled_module_ids:
+            self._manager.notify_check_completed(
+                session_id,
+                turn_index=summary.turn_index,
+                triggered_fallback=False,
+                module_ids=decision.handled_module_ids,
+            )
+            logger.debug(
+                "[UnifiedEvolutionRail] fallback follow-up skipped (%s) for modules=%s: session_id=%s",
+                decision.skipped_reason,
+                ",".join(decision.handled_module_ids),
+                session_id,
             )
 
         if not summary.is_follow_up and summary.run_kind not in {"background", "heartbeat", "cron"}:
@@ -456,8 +499,6 @@ class UnifiedEvolutionRail(EvolutionRail):
         trajectory: Trajectory | None,
     ) -> None:
         """Fallback turn/maintenance notification when enable_task_loop=False skipped task iterations."""
-        if self._iteration_handled_this_invoke or self._is_interrupted_turn(ctx):
-            return
         capture = self._resolve_capture(ctx=ctx)
         if capture is None:
             session_id = self._resolve_session_id(ctx)
@@ -465,6 +506,8 @@ class UnifiedEvolutionRail(EvolutionRail):
         else:
             session_id = capture.session_id
             scope_key = capture.scope_key
+        if self._iteration_handled_by_session.get(session_id or "__default__", False) or self._is_interrupted_turn(ctx):
+            return
 
         session_traj = trajectory or self._manager.trajectory_hub.get_view(
             scope_key, TrajectoryViewKind.SESSION_WINDOW
@@ -581,8 +624,14 @@ class UnifiedEvolutionRail(EvolutionRail):
             profiles,
             language=language,
         )
-        controller.enqueue_follow_up(prompt)
-        self._fallback_enqueued_this_invoke = True
+        try:
+            controller.enqueue_follow_up(
+                prompt,
+                source=FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+            )
+        except TypeError:
+            controller.enqueue_follow_up(prompt)
+        self._set_session_flag(self._fallback_enqueued_by_session, session_id, True)
         logger.info(
             "[UnifiedEvolutionRail] unified fallback follow-up enqueued: session_id=%s reasons=%s",
             session_id,

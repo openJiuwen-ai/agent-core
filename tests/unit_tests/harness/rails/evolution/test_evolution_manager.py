@@ -340,14 +340,29 @@ def test_unified_trigger_gate_decision_d2_and_strategies():
     assert not gate.evaluate(_summary(run_kind="cron"), [ask_mod]).should_trigger
     assert not gate.evaluate(_summary(run_kind="heartbeat"), [ask_mod]).should_trigger
 
-    # Suppressed when silent dispatch or in-turn proposal already happened (Decision D2).
-    dispatched = gate.evaluate(_summary(silent_dispatched_modules=frozenset({"fake_silent"})), [ask_mod, silent_mod])
+    # Silent dispatch by one module must NOT suppress an unrelated signaling sibling module.
+    sibling_still_triggers = gate.evaluate(
+        _summary(silent_dispatched_modules=frozenset({"fake_silent"})),
+        [ask_mod, silent_mod],
+    )
+    assert sibling_still_triggers.should_trigger
+    assert any("fake_ask:ask_signal" in r for r in sibling_still_triggers.reasons)
+
+    # When remaining modules have no signal (or only silent_mod is enabled), silent dispatch skips fallback
+    # and reports ONLY the silently handled module ID.
+    quiet_ask = _FakeAskModule(should_signal=False)
+    dispatched = gate.evaluate(
+        _summary(silent_dispatched_modules=frozenset({"fake_silent"})),
+        [quiet_ask, silent_mod],
+    )
     assert not dispatched.should_trigger
     assert dispatched.skipped_reason == "already_silent_dispatched"
+    assert dispatched.handled_module_ids == ("fake_silent",)
 
     proposed = gate.evaluate(_summary(assistant_output="已完成，是否发起演进？"), [ask_mod, silent_mod])
     assert not proposed.should_trigger
     assert proposed.skipped_reason == "already_proposed_in_reply"
+    assert proposed.handled_module_ids == ("fake_ask",)
 
     # Triggers via OR union of module signals.
     triggered = gate.evaluate(_summary(), [ask_mod, silent_mod])
@@ -824,7 +839,7 @@ async def test_fake_silent_module_full_lifecycle_end_to_end():
         language="cn",
         trigger_strategy=SignalUnionTriggerGate(fallback_interval=5),
     )
-    ask_mod = _FakeAskModule("ask_sibling", should_signal=True)
+    ask_mod = _FakeAskModule("ask_sibling", should_signal=False)
     await configure_unified_evolution_runtime(agent, manager=manager, modules=[ask_mod])
     unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
 
@@ -921,6 +936,398 @@ async def test_fake_silent_module_full_lifecycle_end_to_end():
     assert manager.get_module("ask_sibling") is ask_mod
 
     await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_silent_task_runner_semaphore_order_prevents_global_starvation():
+    """P1-3 regression: queued tasks in one module must not occupy global slots and starve other modules."""
+    runner = SilentTaskRunner(global_max_concurrent=2, default_timeout=5.0)
+    runner.configure_module_limit("ttse", 1)
+    runner.configure_module_limit("skill_evolution", 1)
+
+    ttse_1_started = asyncio.Event()
+    release_ttse_1 = asyncio.Event()
+    skill_done = asyncio.Event()
+
+    async def _ttse_task_1() -> None:
+        ttse_1_started.set()
+        await release_ttse_1.wait()
+
+    async def _ttse_task_2() -> None:
+        await asyncio.sleep(0.01)
+
+    async def _skill_task() -> None:
+        skill_done.set()
+
+    runner.submit("ttse", _ttse_task_1, task_label="t1")
+    await asyncio.wait_for(ttse_1_started.wait(), timeout=2.0)
+    runner.submit("ttse", _ttse_task_2, task_label="t2")
+    await asyncio.sleep(0.02)
+
+    # With module_sem acquired before global_sem, ttse_task_2 waits on module_sem and leaves global slot #2 free.
+    runner.submit("skill_evolution", _skill_task, task_label="score")
+    await asyncio.wait_for(skill_done.wait(), timeout=1.0)
+
+    release_ttse_1.set()
+    await runner.aclose_all(timeout=2.0, grace_timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_silent_task_runner_aclose_raises_and_retains_stubborn_task_handles():
+    """P1-5 regression: stubborn uncancellable tasks raise TimeoutError and retain handles."""
+    runner = SilentTaskRunner(global_max_concurrent=1, default_timeout=10.0)
+    started = asyncio.Event()
+    allow_exit = asyncio.Event()
+
+    async def _stubborn_task() -> None:
+        started.set()
+        while not allow_exit.is_set():
+            try:
+                await allow_exit.wait()
+            except asyncio.CancelledError:
+                continue
+
+    runner.submit("ttse", _stubborn_task, task_label="stubborn")
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    with pytest.raises(TimeoutError):
+        await runner.aclose_module("ttse", timeout=0.02, grace_timeout=0.05)
+
+    assert runner.active_task_count("ttse") == 1
+    allow_exit.set()
+    await runner.aclose_module("ttse", timeout=2.0, grace_timeout=1.0)
+    assert runner.active_task_count("ttse") == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_trajectory_hub_lru_eviction_and_no_parent_scope_duplication():
+    """P1-2 regression: hub evicts oldest sessions beyond max_sessions and rail does not duplicate parent _scope_windows."""
+    hub = SharedTrajectoryHub(max_trajectory_spans=50, max_sessions=2)
+    for sid in ("s1", "s2", "s3"):
+        scope = ("agent", sid, "")
+        hub.on_before_invoke(scope, session_id=sid)
+        hub.merge_increment(scope, _make_trajectory(f"000000000000000{sid[-1]}"), {"session_id": sid})
+
+    assert hub.get_view(("agent", "s1", ""), TrajectoryViewKind.SESSION_WINDOW) is None
+    assert hub.get_view(("agent", "s2", ""), TrajectoryViewKind.SESSION_WINDOW) is not None
+    assert hub.get_view(("agent", "s3", ""), TrajectoryViewKind.SESSION_WINDOW) is not None
+
+    hub.evict_session("s2")
+    assert hub.get_view(("agent", "s2", ""), TrajectoryViewKind.SESSION_WINDOW) is None
+
+    # UnifiedEvolutionRail._merge_clean_increment writes only to SharedTrajectoryHub (not parent _scope_windows).
+    processor = TrajectorySpanProcessor()
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    rail = UnifiedEvolutionRail(manager)
+    capture = SimpleNamespace(
+        scope_key=("agent", "sess-dedup", "agent-1"),
+        session_id="sess-dedup",
+        member_id="agent-1",
+        team_id=None,
+    )
+    rail._merge_clean_increment(capture, _make_trajectory("0" * 15 + "9"))
+    assert rail._scope_windows == {}
+    assert rail.get_trajectory(session_id="sess-dedup", member_id="agent-1") is not None
+    await manager.aclose()
+
+
+def test_registry_unregister_checks_card_identity_and_clears_detached_attachments():
+    """P1-2 & P1-6 regression: card identity guard on tool removal + detached attachment cleanup."""
+    from openjiuwen.harness.rails.evolution.manager.registry import EvolutionRegistry
+
+    class _CardAbilityMgr:
+        def __init__(self) -> None:
+            self.cards: dict[str, Any] = {}
+
+        def add_ability(self, card, tool) -> None:
+            del tool
+            self.cards[card.name] = card
+
+        def get(self, name: str):
+            return self.cards.get(name)
+
+        def remove_ability(self, name: str) -> None:
+            self.cards.pop(name, None)
+
+    agent = SimpleNamespace(ability_manager=_CardAbilityMgr(), deep_config=SimpleNamespace(subagents=[]))
+    reg = EvolutionRegistry()
+    own_tool = _FakeTool("shared_tool")
+    foreign_card = ToolCard(id="foreign_id", name="shared_tool", description="foreign")
+    registrations = [ToolRegistration(tool=own_tool)]
+
+    reg._register_runtime_tools(agent, registrations)
+    assert agent.ability_manager.get("shared_tool") is own_tool.card
+
+    # Replace with foreign card of same name -> _unregister_runtime_tools must NOT remove foreign card.
+    agent.ability_manager.cards["shared_tool"] = foreign_card
+    reg._unregister_runtime_tools(agent, registrations)
+    assert agent.ability_manager.get("shared_tool") is foreign_card
+
+    # Restore own card -> now _unregister_runtime_tools removes it.
+    agent.ability_manager.cards["shared_tool"] = own_tool.card
+    reg._unregister_runtime_tools(agent, registrations)
+    assert agent.ability_manager.get("shared_tool") is None
+
+    # Unregistering when agent=None also clears _history_attachments_by_module.
+    class _TinyMod(EvolutionModule):
+        module_id = "tiny"
+        interaction_mode = InteractionMode.ASK_BEFORE_RUN
+        required_trajectory_view = TrajectoryViewKind.SESSION_WINDOW
+
+        def get_routing_profile(self, language: str = "cn"):
+            del language
+            return None
+
+    mod = _TinyMod()
+    reg.register(mod, manager=None, agent=None)
+    reg.record_module_history_attachment("tiny", "sess-x", "sec-x")
+    reg.unregister("tiny", manager=None, agent=None)
+    assert reg.get_module_history_attachments("tiny") == set()
+
+
+def test_signal_union_gate_defaults_and_strict_tool_failure_detection():
+    """Option A regression: default trigger_on_execution_failure=False + strict failure detection."""
+    default_strategy = SignalUnionTriggerGate(fallback_interval=5)
+    assert default_strategy.trigger_on_execution_failure is False
+
+    quiet_mod = _FakeAskModule(should_signal=False)
+    gate = UnifiedTriggerGate(default_strategy)
+    fail_summary = TurnSignalSummary(
+        session_id="sess-opt-a",
+        scope_key=("agent", "sess-opt-a", ""),
+        turn_index=1,
+        turns_since_last_check=1,
+        is_follow_up=False,
+        run_kind="",
+        invoke_tool_calls=2,
+        has_execution_failure=True,
+        assistant_output="Done.",
+    )
+    # Default Option A does NOT fire global fallback purely on execution failure.
+    assert not gate.evaluate(fail_summary, [quiet_mod]).should_trigger
+
+    # Explicit opt-in still triggers when configured.
+    opt_in_gate = UnifiedTriggerGate(
+        SignalUnionTriggerGate(fallback_interval=5, trigger_on_execution_failure=True)
+    )
+    opt_in_decision = opt_in_gate.evaluate(fail_summary, [quiet_mod])
+    assert opt_in_decision.should_trigger
+    assert "execution_failure" in opt_in_decision.reasons
+
+    # Strict _is_tool_span_failure: read_file/grep output text with traceback or exit code is NOT a failure.
+    def _otlp_tool_traj(span_id: str, tool_name: str, result_text: str, *, status_code: int | None = None) -> Trajectory:
+        span: dict[str, Any] = {
+            "traceId": "0" * 31 + "1",
+            "spanId": span_id,
+            "name": f"tool.{tool_name}",
+            "startTimeUnixNano": "1000",
+            "endTimeUnixNano": "2000",
+            "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "execute_tool"}},
+                {"key": "gen_ai.tool.name", "value": {"stringValue": tool_name}},
+                {"key": "gen_ai.tool.call.result", "value": {"stringValue": result_text}},
+            ],
+        }
+        if status_code is not None:
+            span["status"] = {"code": status_code}
+        return Trajectory.from_otlp(
+            {
+                "resourceSpans": [
+                    {
+                        "resource": {
+                            "attributes": [
+                                {"key": TRAJECTORY_ID, "value": {"stringValue": f"traj-{span_id}"}},
+                            ]
+                        },
+                        "scopeSpans": [{"spans": [span]}],
+                    }
+                ]
+            }
+        )
+
+    hub = SharedTrajectoryHub()
+    scope_key = ("agent", "sess-strict", "")
+    dummy_ctx = AgentCallbackContext(agent=None, session=None, inputs=SimpleNamespace(result={"output": "Done."}))
+
+    hub.on_before_invoke(scope_key, session_id="sess-strict")
+    hub.merge_increment(
+        scope_key,
+        _otlp_tool_traj("1" * 16, "read_file", "Traceback (most recent call last):\nCommand exited with code 1\n"),
+        {},
+    )
+    hub.merge_increment(
+        scope_key,
+        _otlp_tool_traj("2" * 16, "grep", "Command exited with code 1"),
+        {},
+    )
+    summary_read = hub.extract_turn_summary(dummy_ctx, scope_key=scope_key, session_id="sess-strict")
+    assert summary_read.has_execution_failure is False
+
+    # Shell tool with non-zero exit code IS a real failure.
+    hub.merge_increment(
+        scope_key,
+        _otlp_tool_traj("3" * 16, "bash", "pytest failed\nCommand exited with code 1"),
+        {},
+    )
+    summary_bash = hub.extract_turn_summary(dummy_ctx, scope_key=scope_key, session_id="sess-strict")
+    assert summary_bash.has_execution_failure is True
+
+    # OTLP error status code (2) on any tool is also detected as a real failure.
+    hub.on_before_invoke(scope_key, session_id="sess-strict")
+    hub.merge_increment(
+        scope_key,
+        _otlp_tool_traj("4" * 16, "read_file", "permission denied", status_code=2),
+        {},
+    )
+    summary_otlp = hub.extract_turn_summary(dummy_ctx, scope_key=scope_key, session_id="sess-strict")
+    assert summary_otlp.has_execution_failure is True
+
+
+@pytest.mark.asyncio
+async def test_per_module_notify_check_completed_preserves_sibling_counters_and_global_watermark():
+    """Partial notify_check_completed only resets handled modules and preserves global check watermark."""
+    class _CountingMod(_FakeAskModule):
+        def __init__(self, module_id: str) -> None:
+            super().__init__(module_id=module_id, should_signal=False)
+            self.check_resets: list[tuple[str, bool]] = []
+
+        def on_check_completed(self, session_id: str, *, triggered_fallback: bool = False) -> None:
+            self.check_resets.append((session_id, triggered_fallback))
+
+    mod_a = _CountingMod("mod_a")
+    mod_b = _CountingMod("mod_b")
+    manager = EvolutionManager(trajectory_span_processor=TrajectorySpanProcessor(), language="cn")
+    manager.register_module(mod_a)
+    manager.register_module(mod_b)
+
+    scope_key = ("agent", "sess-iso", "")
+    user_ctx = AgentCallbackContext(agent=None, session=None, inputs=SimpleNamespace(result={"output": "Done."}))
+    follow_up_ctx = AgentCallbackContext(
+        agent=None,
+        session=None,
+        inputs=SimpleNamespace(is_follow_up=True, result={"output": "Done."}),
+    )
+    for _ in range(3):
+        manager.trajectory_hub.extract_turn_summary(user_ctx, scope_key=scope_key, session_id="sess-iso")
+
+    # Partial check completion for mod_a ONLY.
+    manager.notify_check_completed("sess-iso", turn_index=3, triggered_fallback=False, module_ids=("mod_a",))
+    assert mod_a.check_resets == [("sess-iso", False)]
+    assert mod_b.check_resets == []
+    # Global turns_since_last_check stays at 3 (not wiped by single-module handling).
+    assert (
+        manager.trajectory_hub.extract_turn_summary(
+            follow_up_ctx, scope_key=scope_key, session_id="sess-iso"
+        ).turns_since_last_check
+        == 3
+    )
+
+    # Full check completion (merged fallback or all modules covered) resets everyone and advances watermark.
+    manager.notify_check_completed("sess-iso", turn_index=3, triggered_fallback=True, module_ids=None)
+    assert len(mod_a.check_resets) == 2
+    assert mod_b.check_resets == [("sess-iso", True)]
+    assert (
+        manager.trajectory_hub.extract_turn_summary(
+            follow_up_ctx, scope_key=scope_key, session_id="sess-iso"
+        ).turns_since_last_check
+        == 0
+    )
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_round_boundary_source_queue_and_deep_agent_emission():
+    """In-band follow_up_round_boundary contract: queue source tagging + DeepAgent marker emission."""
+    from openjiuwen.harness.deep_agent import DeepAgent
+    from openjiuwen.harness.rails.evolution import (
+        FOLLOW_UP_ROUND_BOUNDARY_EVENT,
+        FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+    )
+    from openjiuwen.harness.task_loop.loop_queues import LoopQueues
+
+    # 1) LoopQueues tracks FIFO source tags without breaking drain_follow_up() -> List[str].
+    queues = LoopQueues()
+    queues.push_follow_up("msg-a", source=FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK)
+    queues.push_follow_up("msg-b")
+    assert queues.drain_follow_up() == ["msg-a", "msg-b"]
+    assert queues.consume_follow_up_source("msg-a") == FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+    assert queues.consume_follow_up_source("msg-a") is None
+    assert queues.consume_follow_up_source("msg-b") is None
+
+    # 2) UnifiedEvolutionRail passes source=FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK when enqueueing fallback.
+    recorded_enqueues: list[tuple[str, str | None]] = []
+
+    class _SourceAwareController:
+        def enqueue_follow_up(self, msg: str, *, source: str | None = None) -> None:
+            recorded_enqueues.append((msg, source))
+
+        def consume_follow_up_source(self, msg: str) -> str | None:
+            for m, src in recorded_enqueues:
+                if m == msg:
+                    return src
+            return None
+
+    controller = _SourceAwareController()
+    agent = _FakeAgent(language="cn")
+    agent._loop_controller = controller
+    manager = EvolutionManager(trajectory_span_processor=TrajectorySpanProcessor(), language="cn")
+    ask_mod = _FakeAskModule("ask_src", should_signal=True)
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ask_mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+
+    session = SimpleNamespace(get_session_id=lambda: "sess-src")
+    enqueued = unified_rail._enqueue_unified_fallback_follow_up(
+        AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace()),
+        session_id="sess-src",
+        reasons=("ask_src:signal",),
+    )
+    assert enqueued is True
+    assert len(recorded_enqueues) == 1
+    enqueued_prompt, enqueued_source = recorded_enqueues[0]
+    assert enqueued_source == FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+
+    # 3) DeepAgent resolves source via controller OR fallback tag, and writes ordered OutputSchema markers.
+    assert DeepAgent._resolve_follow_up_source(enqueued_prompt, controller=controller) == (
+        FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+    )
+    assert DeepAgent._resolve_follow_up_source(f"{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}\ncheck") == (
+        FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+    )
+    assert DeepAgent._resolve_follow_up_source("ordinary follow-up") is None
+
+    emitted_chunks: list[Any] = []
+
+    class _StreamSession:
+        async def write_stream(self, chunk: Any) -> None:
+            emitted_chunks.append(chunk)
+
+    stream_session = _StreamSession()
+    await DeepAgent._write_follow_up_round_boundary(
+        stream_session,
+        phase="start",
+        source=FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+    )
+    await DeepAgent._write_follow_up_round_boundary(
+        stream_session,
+        phase="end",
+        source=FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+    )
+    assert [c.type for c in emitted_chunks] == [
+        FOLLOW_UP_ROUND_BOUNDARY_EVENT,
+        FOLLOW_UP_ROUND_BOUNDARY_EVENT,
+    ]
+    assert emitted_chunks[0].payload == {
+        "phase": "start",
+        "source": FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+    }
+    assert emitted_chunks[1].payload == {
+        "phase": "end",
+        "source": FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+    }
+    await manager.aclose()
+
+
+
 
 
 

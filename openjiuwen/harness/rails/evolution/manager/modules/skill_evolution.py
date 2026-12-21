@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence, Union
+import weakref
 
 from openjiuwen.agent_evolving.checkpointing import EvolutionStore
 from openjiuwen.agent_evolving.experience import ExperienceTracker
@@ -28,6 +30,7 @@ from openjiuwen.agent_evolving.trajectory.messages import (
 )
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
+from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 from openjiuwen.harness.rails.evolution.commands import (
     build_evolve_review_command_prompt,
@@ -66,6 +69,53 @@ SKILL_EVOLUTION_MODULE_ID = "skill_evolution"
 _NON_REGULAR_SKILL_KINDS = frozenset({"team-skill", "swarm-skill"})
 _EVAL_SNIPPET_MAX_MESSAGES = 20
 _EVAL_SNIPPET_POST_PRESENT_MAX_CHARS = 800
+
+_ACTIVE_EVOLUTION_TOOL_NAMES = frozenset(
+    {
+        "prepare_skill_evolution",
+        "evolve_review_task",
+        "evolve_skill_experiences",
+        "simplify_skill_experiences",
+    }
+)
+_PROPOSAL_INQUIRY_CUES = (
+    "?",
+    "？",
+    "是否",
+    "要不要",
+    "需要我",
+    "希望我",
+    "要我",
+    "可以帮你",
+    "建议",
+    "确认",
+    "would you like",
+    "should i",
+    "do you want",
+    "want me to",
+    "shall i",
+)
+_DEFINITIONAL_EXCLUSION_CUES = ("什么是", "what is ", "what are ")
+
+
+def _extract_proposal_tail_sentences(text: str) -> list[str]:
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return []
+    tail = "\n".join(lines[-3:])[-360:]
+    return [seg.strip() for seg in re.split(r"[。\n!！]+", tail) if seg.strip()]
+
+
+def _is_interactive_input_resume(raw_query: Any) -> bool:
+    if isinstance(raw_query, InteractiveInput):
+        return True
+    if isinstance(raw_query, str):
+        stripped = raw_query.strip()
+        return stripped.startswith("user_inputs=") and (
+            "raw_inputs=" in stripped or "interrupt_answers=" in stripped
+        )
+    return False
+
 
 _EVOLUTION_PROPOSAL_ACTION_TERMS = (
     "演进",
@@ -198,8 +248,66 @@ class SkillEvolutionModule(EvolutionModule):
         )
         self._manager: Any | None = None
         self._agent: Any | None = None
-        self._last_session_ref: dict[str, Any] = {}
-        self._review_turns_by_session: dict[str, int] = {}
+        self._max_tracked_sessions: int = 256
+        self._last_session_ref: OrderedDict[str, Any] = OrderedDict()
+        self._review_turns_by_session: OrderedDict[str, int] = OrderedDict()
+        self._active_evolution_by_session: OrderedDict[str, bool] = OrderedDict()
+
+    def _set_active_evolution(self, session_id: str, active: bool) -> None:
+        key = session_id or "__default__"
+        self._active_evolution_by_session[key] = active
+        self._active_evolution_by_session.move_to_end(key)
+        while len(self._active_evolution_by_session) > self._max_tracked_sessions:
+            self._active_evolution_by_session.popitem(last=False)
+
+    @staticmethod
+    def _resolve_session_id(ctx: AgentCallbackContext | None) -> str:
+        if ctx is None:
+            return ""
+        session = getattr(ctx, "session", None)
+        if session is not None:
+            getter = getattr(session, "get_session_id", None)
+            if callable(getter):
+                sid = getter()
+                if sid:
+                    return str(sid)
+            sid = getattr(session, "session_id", None)
+            if callable(sid):
+                sid = sid()
+            if sid:
+                return str(sid)
+        inputs = getattr(ctx, "inputs", None)
+        cid = getattr(inputs, "conversation_id", None)
+        return str(cid or "")
+
+    def _store_session_ref(self, session_id: str, session: Any) -> None:
+        if not session_id or session is None:
+            return
+        try:
+            ref: Any = weakref.ref(session)
+        except TypeError:
+            ref = session
+        self._last_session_ref[session_id] = ref
+        self._last_session_ref.move_to_end(session_id)
+        while len(self._last_session_ref) > self._max_tracked_sessions:
+            self._last_session_ref.popitem(last=False)
+
+    def _get_session_ref(self, session_id: str) -> Any | None:
+        stored = self._last_session_ref.get(session_id)
+        if stored is None:
+            return None
+        if isinstance(stored, weakref.ReferenceType):
+            resolved = stored()
+            if resolved is None:
+                self._last_session_ref.pop(session_id, None)
+            return resolved
+        return stored
+
+    def _set_review_turns(self, session_id: str, count: int) -> None:
+        self._review_turns_by_session[session_id] = count
+        self._review_turns_by_session.move_to_end(session_id)
+        while len(self._review_turns_by_session) > self._max_tracked_sessions:
+            self._review_turns_by_session.popitem(last=False)
 
     # ---- Protocol identity & properties ----
 
@@ -417,9 +525,12 @@ class SkillEvolutionModule(EvolutionModule):
     # ---- Trigger signal & reply detection ----
 
     def evaluate_trigger_signal(self, summary: TurnSignalSummary) -> ModuleTriggerSignal:
+        if self.has_acted_in_turn(summary):
+            self._set_review_turns(summary.session_id, 0)
+            return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
         active_skills = [s for s in summary.skill_tools_used if s not in self._disabled_skills]
         if active_skills and summary.has_execution_failure:
-            self._review_turns_by_session[summary.session_id] = 0
+            self._set_review_turns(summary.session_id, 0)
             return ModuleTriggerSignal(
                 module_id=self.module_id,
                 should_trigger=True,
@@ -429,13 +540,13 @@ class SkillEvolutionModule(EvolutionModule):
         session_id = summary.session_id
         count = self._review_turns_by_session.get(session_id, 0) + 1
         if count >= self._review_interval:
-            self._review_turns_by_session[session_id] = 0
+            self._set_review_turns(session_id, 0)
             return ModuleTriggerSignal(
                 module_id=self.module_id,
                 should_trigger=True,
                 reason=f"review_interval:{self._review_interval}",
             )
-        self._review_turns_by_session[session_id] = count
+        self._set_review_turns(session_id, count)
         return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
 
     def on_check_completed(
@@ -446,15 +557,26 @@ class SkillEvolutionModule(EvolutionModule):
     ) -> None:
         """Reset periodic review counter whenever an in-turn or fallback unified check completes."""
         del triggered_fallback
-        self._review_turns_by_session[session_id] = 0
+        self._set_review_turns(session_id, 0)
+
+    def has_acted_in_turn(self, summary: TurnSignalSummary) -> bool:
+        """Return True when active Skill evolution tools or review scope ran during this invoke."""
+        key = summary.session_id or "__default__"
+        return bool(self._active_evolution_by_session.get(key, False))
 
     def has_proposed_in_reply(self, assistant_output: str) -> bool:
         if not assistant_output:
             return False
-        normalized = assistant_output.lower()
-        has_action = any(term in normalized for term in _EVOLUTION_PROPOSAL_ACTION_TERMS)
-        has_skill = any(term in normalized for term in _EVOLUTION_PROPOSAL_SKILL_TERMS)
-        return has_action and has_skill
+        for sentence in _extract_proposal_tail_sentences(assistant_output):
+            normalized = sentence.lower()
+            if any(cue in normalized for cue in _DEFINITIONAL_EXCLUSION_CUES):
+                continue
+            has_action = any(term in normalized for term in _EVOLUTION_PROPOSAL_ACTION_TERMS)
+            has_skill = any(term in normalized for term in _EVOLUTION_PROPOSAL_SKILL_TERMS)
+            has_cue = any(cue in normalized for cue in _PROPOSAL_INQUIRY_CUES)
+            if has_action and has_skill and has_cue:
+                return True
+        return False
 
     # ---- Lifecycle & presentation tracking (Anchor 3) ----
 
@@ -466,6 +588,37 @@ class SkillEvolutionModule(EvolutionModule):
         del manager
         if self._agent is agent:
             self._agent = None
+        self._manager = None
+        self._last_session_ref.clear()
+        self._active_evolution_by_session.clear()
+
+    async def on_before_invoke(self, ctx: AgentCallbackContext) -> None:
+        raw_query = getattr(getattr(ctx, "inputs", None), "query", None)
+        if _is_interactive_input_resume(raw_query):
+            return
+        session_id = self._resolve_session_id(ctx)
+        self._set_active_evolution(session_id, False)
+
+    def evict_session(self, session_id: str) -> None:
+        """Drop per-session weak references and counters."""
+        if not session_id:
+            return
+        self._last_session_ref.pop(session_id, None)
+        self._review_turns_by_session.pop(session_id, None)
+        self._active_evolution_by_session.pop(session_id, None)
+
+    async def aclose(
+        self,
+        *,
+        timeout: float = 30.0,
+        grace_timeout: float = 5.0,
+    ) -> None:
+        del timeout, grace_timeout
+        self._last_session_ref.clear()
+        self._review_turns_by_session.clear()
+        self._active_evolution_by_session.clear()
+        self._agent = None
+        self._manager = None
 
     async def on_after_tool_call(
         self,
@@ -477,7 +630,7 @@ class SkillEvolutionModule(EvolutionModule):
         trajectory: Any = None,
     ) -> None:
         """Preserve experience presentation tracking from SKILL.md and evolution/*.md reads."""
-        del tool_name, tool_args, tool_result, trajectory
+        del tool_args, tool_result, trajectory
         inputs = ctx.inputs
         if not isinstance(inputs, ToolCallInputs):
             return
@@ -486,7 +639,10 @@ class SkillEvolutionModule(EvolutionModule):
         if session is not None and hasattr(session, "get_session_id"):
             session_id = str(session.get_session_id() or "")
         if session_id and session is not None:
-            self._last_session_ref[session_id] = session
+            self._store_session_ref(session_id, session)
+        resolved_tool = str(tool_name or getattr(inputs, "tool_name", "") or "").strip()
+        if resolved_tool in _ACTIVE_EVOLUTION_TOOL_NAMES:
+            self._set_active_evolution(session_id, True)
 
         content = EvolutionRail._extract_tool_content(inputs)
         detail_skill = self._detect_experience_detail_read(inputs)
@@ -517,7 +673,7 @@ class SkillEvolutionModule(EvolutionModule):
 
     async def on_maintenance_tick(self, maint_ctx: MaintenanceContext) -> None:
         """Run periodic experience effectiveness scoring when presented entries reach eval_interval."""
-        session = self._last_session_ref.get(maint_ctx.session_id)
+        session = self._get_session_ref(maint_ctx.session_id)
         if session is None:
             return
         presented_entries = self._experience_tracker.consume_eval_state(session)
@@ -801,6 +957,7 @@ class SkillEvolutionModule(EvolutionModule):
         if trajectory is None:
             raise RuntimeError("no clean trajectory is available for evolution review")
 
+        self._set_active_evolution(capture.session_id, True)
         return self._review_runtime.create_scope(
             source=source,
             subject=subject,

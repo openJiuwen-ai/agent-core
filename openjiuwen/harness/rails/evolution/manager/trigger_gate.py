@@ -36,7 +36,7 @@ class SignalUnionTriggerGate(TriggerGateStrategy):
         self,
         *,
         fallback_interval: int = 5,
-        trigger_on_execution_failure: bool = True,
+        trigger_on_execution_failure: bool = False,
     ) -> None:
         if fallback_interval < 1:
             raise ValueError("fallback_interval must be >= 1")
@@ -46,6 +46,10 @@ class SignalUnionTriggerGate(TriggerGateStrategy):
     @property
     def fallback_interval(self) -> int:
         return self._fallback_interval
+
+    @property
+    def trigger_on_execution_failure(self) -> bool:
+        return self._trigger_on_execution_failure
 
     def evaluate(
         self,
@@ -130,17 +134,64 @@ class UnifiedTriggerGate:
                 module.on_blocked_turn(summary)
             return GateDecision(should_trigger=False, skipped_reason=f"blocked_run_kind:{summary.run_kind}")
 
-        # Decision D2: suppress fallback follow-up BEFORE consuming module trigger watermarks
-        # when the main agent already acted in-turn, so unrelated modules keep their watermarks.
-        if summary.silent_dispatched_modules:
-            return GateDecision(should_trigger=False, skipped_reason="already_silent_dispatched")
-        if summary.assistant_output and any(
-            module.has_proposed_in_reply(summary.assistant_output) for module in enabled_modules
-        ):
-            return GateDecision(should_trigger=False, skipped_reason="already_proposed_in_reply")
+        silent_handled = {
+            mid
+            for mid in summary.silent_dispatched_modules
+            if any(m.module_id == mid for m in enabled_modules)
+        }
+        active_handled = {
+            module.module_id
+            for module in enabled_modules
+            if module.has_acted_in_turn(summary)
+        }
+        proposed_handled = (
+            {
+                module.module_id
+                for module in enabled_modules
+                if module.has_proposed_in_reply(summary.assistant_output)
+            }
+            if summary.assistant_output
+            else set()
+        )
 
-        signals = [module.evaluate_trigger_signal(summary) for module in enabled_modules]
-        return self._strategy.evaluate(summary, signals)
+        # User-visible active evolution/proposal suppresses a second user-facing follow-up
+        # in the same turn, while recording ONLY the handled module IDs so unrelated modules
+        # preserve their own periodic counters and watermarks.
+        if active_handled:
+            return GateDecision(
+                should_trigger=False,
+                skipped_reason="already_active_in_turn",
+                handled_module_ids=tuple(sorted(active_handled | silent_handled | proposed_handled)),
+            )
+        if proposed_handled:
+            return GateDecision(
+                should_trigger=False,
+                skipped_reason="already_proposed_in_reply",
+                handled_module_ids=tuple(sorted(proposed_handled | silent_handled)),
+            )
+
+        # Silent execution (e.g. TTSE commit_ttse_induction) is invisible to the user and only
+        # satisfies its own module. If all enabled modules were silently handled, skip fallback;
+        # otherwise still evaluate remaining modules without wiping their counters.
+        remaining_modules = [
+            module for module in enabled_modules if module.module_id not in silent_handled
+        ]
+        if not remaining_modules and silent_handled:
+            return GateDecision(
+                should_trigger=False,
+                skipped_reason="already_silent_dispatched",
+                handled_module_ids=tuple(sorted(silent_handled)),
+            )
+
+        signals = [module.evaluate_trigger_signal(summary) for module in remaining_modules]
+        decision = self._strategy.evaluate(summary, signals)
+        if not decision.should_trigger and silent_handled:
+            return GateDecision(
+                should_trigger=False,
+                skipped_reason="already_silent_dispatched",
+                handled_module_ids=tuple(sorted(silent_handled)),
+            )
+        return decision
 
 
 __all__ = [

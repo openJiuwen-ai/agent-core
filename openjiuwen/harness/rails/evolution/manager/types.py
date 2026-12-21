@@ -122,6 +122,7 @@ class GateDecision:
     should_trigger: bool
     reasons: tuple[str, ...] = ()
     skipped_reason: str = ""
+    handled_module_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

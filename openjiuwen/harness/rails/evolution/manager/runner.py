@@ -146,7 +146,18 @@ class SilentTaskRunner:
             )
             for task in still_running:
                 task.cancel()
-            await asyncio.wait(still_running, timeout=grace_timeout)
+            _, stubborn = await asyncio.wait(still_running, timeout=grace_timeout)
+            if stubborn:
+                self._tasks_by_module[module_id] = set(stubborn)
+                logger.warning(
+                    "[SilentTaskRunner] module=%s still has %d task(s) after %.1fs cancel grace; retaining handles",
+                    module_id,
+                    len(stubborn),
+                    grace_timeout,
+                )
+                raise TimeoutError(
+                    f"SilentTaskRunner module={module_id} has {len(stubborn)} unfinished task(s) after cancel grace"
+                )
         self._tasks_by_module.pop(module_id, None)
         self._module_sems.pop(module_id, None)
 
@@ -179,7 +190,22 @@ class SilentTaskRunner:
             )
             for task in still_running:
                 task.cancel()
-            await asyncio.wait(still_running, timeout=grace_timeout)
+            _, stubborn = await asyncio.wait(still_running, timeout=grace_timeout)
+            if stubborn:
+                retained: dict[str, set[asyncio.Task[Any]]] = {}
+                for mid, bucket in self._tasks_by_module.items():
+                    alive = {t for t in bucket if t in stubborn and not t.done()}
+                    if alive:
+                        retained[mid] = alive
+                self._tasks_by_module = retained
+                logger.warning(
+                    "[SilentTaskRunner] %d background task(s) still running after %.1fs cancel grace; retaining handles",
+                    len(stubborn),
+                    grace_timeout,
+                )
+                raise TimeoutError(
+                    f"SilentTaskRunner still has {len(stubborn)} unfinished task(s) after cancel grace"
+                )
         self._tasks_by_module.clear()
         self._module_sems.clear()
 
@@ -219,8 +245,8 @@ class SilentTaskRunner:
         )
         try:
             with obs_ctx, traj_ctx:
-                async with global_sem:
-                    async with module_sem:
+                async with module_sem:
+                    async with global_sem:
                         coro = coro_factory()
                         if timeout is not None and timeout > 0:
                             await asyncio.wait_for(coro, timeout=timeout)
