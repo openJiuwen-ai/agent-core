@@ -128,7 +128,7 @@ async def flush_suppressed_stream(
         logger.warning("flush_suppressed_stream failed", exc_info=True)
 
 
-async def inject_steering(ctx: AgentCallbackContext, message: str) -> None:
+async def inject_steering(ctx: AgentCallbackContext, message: str) -> bool:
     """Push a self-correction steering message onto the agent context.
 
     Applies the standard ``<system-reminder>`` envelope via ``format_steering``.
@@ -137,14 +137,19 @@ async def inject_steering(ctx: AgentCallbackContext, message: str) -> None:
     rebuilt the ctx after ``before_invoke``), fall back to writing directly
     into the shared ``ctx.context`` (ModelContext), using the same ``[STEERING]``
     user-message shape the main loop produces.
+
+    Returns True only when the steering message was actually delivered to one
+    of those channels, so callers must not claim a recovery that never ran.
     """
+    text = format_steering(message or "")
+    if not text:
+        return False
     try:
-        text = format_steering(message or "")
         queue = getattr(ctx, "steering_queue", None)
         if queue is not None:
             ctx.push_steering(text)
             logger.info("inject_steering pushed via queue chars=%s", len(text))
-            return
+            return True
 
         context = getattr(ctx, "context", None)
         add_messages = getattr(context, "add_messages", None)
@@ -153,7 +158,7 @@ async def inject_steering(ctx: AgentCallbackContext, message: str) -> None:
 
             await add_messages([UserMessage(content=f"[STEERING] {text}")])
             logger.info("inject_steering pushed via context chars=%s", len(text))
-            return
+            return True
 
         logger.warning(
             "inject_steering skipped: no steering_queue nor context chars=%s",
@@ -161,6 +166,7 @@ async def inject_steering(ctx: AgentCallbackContext, message: str) -> None:
         )
     except Exception:
         logger.error("inject_steering failed", exc_info=True)
+    return False
 
 
 async def emit_user_notice(ctx: AgentCallbackContext, message: str) -> None:
@@ -306,8 +312,12 @@ async def apply_recovery_abnormal(
     pending: PendingRecovery,
     *,
     locale: str = "cn",
-) -> str:
-    """Abnormal path: inject recovery steering and return notice text."""
+) -> tuple[str, bool]:
+    """Abnormal path: inject recovery steering and return ``(notice, applied)``.
+
+    ``applied`` is False when steering could not be delivered; callers must not
+    emit the "recovery executed" notice in that case.
+    """
     steering = recovery_steering_on_abnormal(
         pending,
         locale=locale,
@@ -321,5 +331,5 @@ async def apply_recovery_abnormal(
         pending.extra.get("primary_fault") or "",
         len(steering),
     )
-    await inject_steering(ctx, steering)
-    return recovery_user_notice_for(pending, locale=locale)
+    applied = await inject_steering(ctx, steering)
+    return recovery_user_notice_for(pending, locale=locale), applied
