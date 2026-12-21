@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Sequence
@@ -77,6 +78,14 @@ _SEVERITY_TEXT: dict[SeverityNumber, str] = {
 # Cleanup runs at most every N export cycles to keep latency low.
 _CLEANUP_INTERVAL = 64
 _SECONDS_PER_DAY = 86400
+
+# This exporter owns exactly one file shape: telemetry-YYYY-MM-DD.jsonl.
+_TELEMETRY_DAY_FILE = re.compile(r"^telemetry-\d{4}-\d{2}-\d{2}\.jsonl$")
+
+
+def _is_telemetry_day_file(entry: str) -> bool:
+    """Return whether ``entry`` is a day file this exporter owns."""
+    return _TELEMETRY_DAY_FILE.fullmatch(entry) is not None
 
 
 def _active_span_context() -> tuple[int | None, int | None, "TraceFlags | None"]:
@@ -280,8 +289,13 @@ class TelemetryLogFileExporter(LogRecordExporter):
             logger.warning("telemetry file exporter: cleanup failed - {}", exc)
 
     def _cleanup_old_files(self) -> None:
-        """Delete log files whose mtime predates the retention cutoff.
+        """Delete this exporter's day files whose mtime predates the cutoff.
 
+        Only ``telemetry-YYYY-MM-DD.jsonl`` files this exporter owns are
+        considered: ``logs_dir`` is user-configurable and may point at a
+        directory shared with other components, so an unrelated ``*.jsonl``
+        (another subsystem's log, an archive, a session export) is never
+        touched, expired or not.
         ``FileNotFoundError`` is silently ignored in both the listdir and
         per-file steps (the dir may not exist yet; a file may have been
         removed by another process between listdir and stat/remove). Any
@@ -300,7 +314,7 @@ class TelemetryLogFileExporter(LogRecordExporter):
 
         cutoff = time.time() - self.retention_days * _SECONDS_PER_DAY
         for entry in entries:
-            if not entry.endswith(".jsonl"):
+            if not _is_telemetry_day_file(entry):
                 continue
             file_path = os.path.join(self.root_dir, entry)
             if not os.path.isfile(file_path):

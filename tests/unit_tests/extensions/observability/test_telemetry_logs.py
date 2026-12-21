@@ -328,10 +328,11 @@ async def test_second_tier_can_open_logs_after_first_init_without_logs(tmp_path:
         init_observability(second)
         assert get_observability_runtime().get_telemetry_logs_backend() is not None
 
-        # The stored config must follow the latest caller, otherwise the
-        # telemetry logs gate keeps reading the first initializer's
-        # ``telemetry_logs.enabled=False`` and never lets a record through.
-        assert get_observability_runtime().get_config() is second
+        # The telemetry logs switches must follow the latest caller, otherwise
+        # the gate keeps reading the first initializer's
+        # ``telemetry_logs.enabled=False`` and never lets a record through...
+        stored = get_observability_runtime().get_config()
+        assert stored.telemetry_logs is second.telemetry_logs
         bus = ExtensionEventBus()
         attach_telemetry_to_bus(bus)
         await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
@@ -343,8 +344,46 @@ async def test_second_tier_can_open_logs_after_first_init_without_logs(tmp_path:
         shutdown_observability()
 
 
+@pytest.mark.asyncio
+async def test_second_tier_init_keeps_first_tier_redaction_policy(tmp_path: Path) -> None:
+    """A later init (with or without logs) never loosens redaction.
+
+    The trace provider and the span-attribute readers (run_span / rail call
+    ``get_config()`` per record) keep serving the first initializer's privacy
+    policy; only the telemetry logs sub-config follows the latest caller.
+    """
+    first = ObservabilityConfig(
+        enabled=True,
+        exporter="file",
+        traces_dir=str(tmp_path / "traces"),
+        redact_prompts=True,
+        redact_completions=True,
+    )
+    try:
+        init_observability(first)
+        from openjiuwen.extensions.observability.setup import get_observability_runtime
+
+        # A later tier arrives with redaction off and the logs signal on.
+        second = ObservabilityConfig(
+            enabled=True,
+            exporter="file",
+            traces_dir=str(tmp_path / "traces"),
+            redact_prompts=False,
+            redact_completions=False,
+            telemetry_logs=_file_config(str(tmp_path / "logs")),
+        )
+        init_observability(second)
+        stored = get_observability_runtime().get_config()
+        assert stored is not second, "the whole snapshot must not be replaced"
+        assert stored.redact_prompts is True
+        assert stored.redact_completions is True
+        assert stored.telemetry_logs is second.telemetry_logs
+    finally:
+        shutdown_observability()
+
+
 def test_file_exporter_prunes_expired_log_files(tmp_path: Path) -> None:
-    """Retention cleanup: only files older than the cutoff are pruned."""
+    """Retention cleanup: only this exporter's expired day files are pruned."""
     import os
 
     from openjiuwen.extensions.observability.telemetry_logs import TelemetryLogFileExporter
@@ -362,6 +401,57 @@ def test_file_exporter_prunes_expired_log_files(tmp_path: Path) -> None:
 
     assert not stale.exists()
     assert fresh.exists()
+
+
+def test_file_exporter_never_touches_unrelated_files_in_shared_dir(tmp_path: Path) -> None:
+    """Cleanup owns only ``telemetry-YYYY-MM-DD.jsonl``: a shared logs_dir
+    keeps every other file — expired jsonl, other naming, subdirectories and
+    symlinks — untouched."""
+    import os
+
+    from openjiuwen.extensions.observability.telemetry_logs import TelemetryLogFileExporter
+
+    exporter = TelemetryLogFileExporter(root_dir=str(tmp_path), retention_days=7)
+    day_old = 8 * 86400
+    expired = time.time() - day_old
+
+    # An expired jsonl another subsystem owns, plus near-miss names that must
+    # not match the day-file pattern.
+    foreign_jsonl = tmp_path / "app-2026-01-01.jsonl"
+    foreign_jsonl.write_text("{}\n", encoding="utf-8")
+    os.utime(foreign_jsonl, (expired, expired))
+    plain_txt = tmp_path / "telemetry-2026-01-01.txt"
+    plain_txt.write_text("x", encoding="utf-8")
+    loose_shape = tmp_path / "telemetry-notes.jsonl"
+    loose_shape.write_text("{}\n", encoding="utf-8")
+    os.utime(loose_shape, (expired, expired))
+    double_ext = tmp_path / "telemetry-2026-01-01.jsonl.bak"
+    double_ext.write_text("x", encoding="utf-8")
+
+    # A subdirectory and a symlink whose names look like day files.
+    subdir = tmp_path / "telemetry-2026-01-02.jsonl"
+    subdir.mkdir()
+    os.utime(subdir, (expired, expired))
+    link_target = tmp_path / "outside.txt"
+    link_target.write_text("keep", encoding="utf-8")
+    link = tmp_path / "telemetry-2026-01-03.jsonl"
+    if os.symlink is not None:
+        os.symlink(link_target, link)
+
+    # The one expired telemetry day file we do own.
+    own_stale = tmp_path / "telemetry-2026-01-01.jsonl"
+    own_stale.write_text("{}\n", encoding="utf-8")
+    os.utime(own_stale, (expired, expired))
+
+    exporter._cleanup_old_files()
+
+    assert not own_stale.exists()
+    assert foreign_jsonl.exists()
+    assert plain_txt.exists()
+    assert loose_shape.exists()
+    assert double_ext.exists()
+    assert subdir.exists()
+    assert link_target.exists()
 
 
 def test_file_exporter_keeps_all_files_when_retention_disabled(tmp_path: Path) -> None:
