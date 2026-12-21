@@ -106,3 +106,8 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 - 为缩短长命令占用前台的时间，将本地 Bash 和 PowerShell 共用的自动转后台默认等待时间从 120 秒调至 60 秒。显式请求仍在进程就绪后立即交接，命令的硬超时、工具说明和通知格式保持原样。自定义阈值仍以工具卡片为准。
 - Windows 实测两条 65 秒的命令，BashTool 使用 cmd 后端，PowerShellTool 使用本地 PowerShell。均省略后台参数，在 60.06 秒收到回执，随后原进程各完成一次并收到一次完成通知。
 - 定向回归 34 项通过，另 5 项在 tasklist 查询处失败。用 Windows 进程句柄替换测试中的退出检查后，5 项均通过，另有 1 项活进程对照通过。
+
+## 2026-12-21 PR 复查
+
+- Bash 和 PowerShell 的中英文 `run_in_background` 参数说明已同步为默认 60 秒。测试直接核对 `ToolCard.tool_info()` 中的描述与卡片的自动转后台阈值。命令硬超时不变。
+- Windows 宿主启动器下的进程归属修复和实测结果见[受管 Shell 启动故障记录](../bugfix/core_runtime/B_20261221_1957_windows-managed-shell-launcher.md)。

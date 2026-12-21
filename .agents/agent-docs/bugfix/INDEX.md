@@ -68,6 +68,7 @@ generated: true
 | [session](#module-session) |
 | [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
+| [system-operations](#module-system-operations) |
 | [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
 | [tooling](#module-tooling) |
 | [workflow](#module-workflow) |
@@ -586,6 +587,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261109_1721_symphony-hidden-skill-scan](openjiuwen/symphony/B_20261109_1721_symphony-hidden-skill-scan.md) | B | Symphony 忽略技能归档和隐藏资产 | lin-xiaoyu | 无独立 D：技能文件夹扫描的局部修复。 |
+
+<a id="module-system-operations"></a>
+
+## system-operations
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261221_1957_windows-managed-shell-launcher](core_runtime/B_20261221_1957_windows-managed-shell-launcher.md) | B | Windows 宿主启动器下受管 Shell 无法启动 | Asker9527 | 无独立 D：恢复现有受管 Shell 的进程树回收契约，无独立设计。 |
 
 <a id="module-tests-unit_tests-agent-react_agent"></a>
 
