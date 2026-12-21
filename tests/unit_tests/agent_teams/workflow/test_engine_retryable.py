@@ -114,6 +114,7 @@ async def test_attempt_calls_retries_default_backend_error():
         raise BackendError(f"try {calls}")
 
     rt = _rt()  # rt.retries == 2
+    rt.retry_backoff_s = 0.0  # exercise retry accounting without the wait
     out = await _p._attempt_calls(rt, {"label": "t"}, None, None, make_call)
     assert calls == 3                 # 1 + rt.retries (2)
     assert out.succeeded is False
@@ -183,3 +184,119 @@ def test_build_opts_still_rejects_unknown_key():
     rt = _rt()
     with pytest.raises(EngineError):
         _p._build_opts(rt, {}, {"not_a_knob": 1})
+
+
+@pytest.mark.asyncio
+async def test_attempt_calls_backend_error_retry_backs_off_exponentially():
+    """Backend failures wait before retrying: the delay doubles per attempt."""
+    times: list[float] = []
+
+    async def make_call(feedback=None):
+        times.append(asyncio.get_running_loop().time())
+        raise BackendError(f"transient {len(times)}")
+
+    rt = _rt()
+    rt.retry_backoff_s = 0.05
+    rt.retry_max_backoff_s = 1.0
+    rt.retry_jitter = 0.0
+    out = await _p._attempt_calls(rt, {"label": "t"}, None, None, make_call)
+
+    assert out.attempts == 3
+    assert len(times) == 3
+    first_gap = times[1] - times[0]
+    second_gap = times[2] - times[1]
+    assert first_gap >= 0.035
+    assert second_gap >= 0.07
+    assert second_gap > first_gap
+
+
+@pytest.mark.asyncio
+async def test_attempt_calls_retry_backoff_option_can_disable_wait():
+    """Per-call ``options={'retry_backoff_s': 0}`` retries without sleeping."""
+    calls = 0
+
+    async def make_call(feedback=None):
+        nonlocal calls
+        calls += 1
+        raise BackendError(f"try {calls}")
+
+    rt = _rt()
+    rt.retry_backoff_s = 5.0
+    started = asyncio.get_running_loop().time()
+    out = await _p._attempt_calls(
+        rt, {"label": "t", "retry_backoff_s": 0}, None, None, make_call
+    )
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert calls == 3
+    assert out.attempts == 3
+    assert elapsed < 0.5
+
+
+@pytest.mark.asyncio
+async def test_attempt_calls_backoff_wakes_promptly_on_abort():
+    """A pause/stop during backoff wakes the wait instead of sleeping it out."""
+    from openjiuwen.agent_teams.workflow.engine.errors import WorkflowAborted
+    from openjiuwen.agent_teams.workflow.engine.runtime import AbortSignal
+
+    ev = AbortSignal()
+    rt = _rt()
+    rt.abort_event = ev
+    rt.retry_backoff_s = 5.0
+    rt.retry_max_backoff_s = 5.0
+    rt.retry_jitter = 0.0
+
+    async def make_call(feedback=None):
+        ev.set(reason="pause")
+        raise BackendError("backend boom")
+
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(WorkflowAborted) as exc_info:
+        await _p._attempt_calls(rt, {"label": "t"}, None, None, make_call)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert exc_info.value.reason == "pause"
+    assert elapsed < 0.5
+
+
+@pytest.mark.asyncio
+async def test_attempt_calls_schema_validation_retry_does_not_back_off():
+    """Schema feedback retries stay immediate even when backend backoff is set."""
+    from openjiuwen.agent_teams.workflow.engine.backends.base import AgentResult
+
+    seen = 0
+
+    async def make_call(feedback=None):
+        nonlocal seen
+        seen += 1
+        if seen == 1:
+            return AgentResult(text="t", structured={"answers": "not-a-list"})
+        return AgentResult(
+            text="t",
+            structured={"answers": [{"q_id": "q1", "answer": "x"}]},
+        )
+
+    rt = _rt()
+    rt.retry_backoff_s = 5.0
+    rt.retry_jitter = 0.0
+    schema = {
+        "type": "object",
+        "required": ["answers"],
+        "properties": {
+            "answers": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["q_id", "answer"],
+                    "properties": {"q_id": {"type": "string"}, "answer": {"type": "string"}},
+                },
+            }
+        },
+    }
+    started = asyncio.get_running_loop().time()
+    out = await _p._attempt_calls(rt, {"label": "t"}, schema, None, make_call)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert out.succeeded is True
+    assert seen == 2
+    assert elapsed < 0.5

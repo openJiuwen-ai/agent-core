@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import random
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Sequence, TypeVar, overload
@@ -223,6 +224,54 @@ def _outcome_from_result(raw_text: str | None, result: Any) -> str | None:
     if isinstance(raw_text, str) and raw_text.strip():
         return raw_text
     return _preview(result)
+
+
+def _retry_backoff_delay(rt, opts: dict, attempt: int) -> float:
+    """Delay before retrying a failed backend attempt: bounded exponential + jitter.
+
+    ``options={"retry_backoff_s": 0}`` disables the wait for a call; ``Runtime``
+    supplies the defaults (``retry_backoff_s``, ``retry_max_backoff_s``,
+    ``retry_jitter``). Schema-validation retries do not use this helper.
+    """
+    raw_base = opts.get("retry_backoff_s", getattr(rt, "retry_backoff_s", 0.0))
+    try:
+        base = float(raw_base)
+    except (TypeError, ValueError):
+        base = 0.0
+    if base <= 0:
+        return 0.0
+    delay = base * (2 ** (attempt - 1))
+    try:
+        max_delay = float(getattr(rt, "retry_max_backoff_s", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        max_delay = 0.0
+    if max_delay > 0:
+        delay = min(delay, max_delay)
+    try:
+        jitter = float(getattr(rt, "retry_jitter", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        jitter = 0.0
+    if jitter > 0:
+        delay *= random.uniform(1.0 - jitter, 1.0 + jitter)
+    return max(0.0, delay)
+
+
+async def _wait_retry_backoff(rt, delay: float) -> None:
+    """Wait out a retry delay, waking early when the workflow is paused/stopped.
+
+    The next loop iteration re-runs ``_check_abort(rt)``, so an abort during the
+    wait unwinds as ``WorkflowAborted`` instead of sleeping through it.
+    """
+    if delay <= 0:
+        return
+    abort = getattr(rt, "abort_event", None)
+    if abort is not None:
+        try:
+            await asyncio.wait_for(abort.event.wait(), timeout=delay)
+        except TimeoutError:
+            return
+        return
+    await asyncio.sleep(delay)
 
 
 def _check_abort(rt) -> None:
@@ -513,7 +562,7 @@ def _emit_agent_failed(
 #: ``KNOWN_OPTIONS``; anything outside the union is a typo and fails fast.
 _ENGINE_OPTIONS = frozenset(
     {"label", "phase", "schema", "model", "timeout", "isolation", "agent_type",
-     "builtin_model", "effort"}
+     "builtin_model", "effort", "retry_backoff_s"}
 )
 
 
@@ -908,6 +957,8 @@ async def _attempt_calls(
             rt.log_sink(
                 f"[wf] agent {label!r} attempt {attempt}/{attempts} failed: {str(last_err)}"
             )
+            if attempt < attempts:
+                await _wait_retry_backoff(rt, _retry_backoff_delay(rt, opts, attempt))
             continue
         # Token accounting here: the backend already billed this call to the
         # shared ledger as its model calls returned (``AgentBackend.bind_budget``);
