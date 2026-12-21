@@ -652,9 +652,12 @@ class _UpdateFailureState:
         self.retry_at = retry_at
         self.kind = kind
         self.permanent = permanent
-        # Context shape when the failure was recorded. A permanent failure (bad
-        # request, overflow, credentials) cannot be fixed by waiting, so it is
-        # only retried once the completed context actually changed.
+        # Context shape when the failure was recorded. A permanent failure (a
+        # request the endpoint rejects outright: context overflow or a malformed
+        # API request) cannot be fixed by waiting, so it is only retried once the
+        # completed context actually changed. Authentication and credential
+        # errors are classified as transient: they can be fixed by refreshing
+        # the client, so they honour the time backoff instead.
         self.marker = marker
 
 
@@ -768,6 +771,9 @@ class SessionMemoryManager:
                 task.cancel()
         self._tasks.clear()
         self._task_owners.clear()
+        # The manager outlives individual sessions, so failure state must not
+        # accumulate one entry per session for the whole process lifetime.
+        self._failure_state.clear()
 
     def should_update(
         self,
