@@ -11,11 +11,18 @@ from openjiuwen.symphony.orchestration.contracts import (
     PlanningInput,
 )
 from openjiuwen.symphony.orchestration.service import OrchestrationService, PrepareArtifactHook
-from openjiuwen.symphony.orchestration.routing import PlanningContext, RoutingCapability
+from openjiuwen.symphony.orchestration.routing import (
+    PlanningContext,
+    PreparedRoute,
+    RoutingCapability,
+    RoutingExperience,
+)
 
 __all__ = [
     "PlanningContext",
+    "PreparedRoute",
     "RoutingCapability",
+    "RoutingExperience",
     "CapabilityGraph",
     "GraphArtifactStatus",
     "GraphBuildResult",

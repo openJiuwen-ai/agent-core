@@ -39,6 +39,7 @@ generated: true
 | [persistent-agent](#module-persistent-agent) |
 | [subagents](#module-subagents) |
 | [swarmflow](#module-swarmflow) |
+| [symphony](#module-symphony) |
 | [ttse](#module-ttse) |
 | [未分类](#module-unclassified) |
 
@@ -418,6 +419,16 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261113-0933-orchestration-and-worker](archive/D_20261113_0933_orchestration-and-worker/design.md) | SwarmFlow 编排与单次 Worker 执行 | shipped | henry hu | core | 2026-11-16 |
 | [D-20261111-1704-progress-events](archive/D_20261111_1704_progress-events/design.md) | SwarmFlow 验证与 Fork 进度事件 | superseded | henry hu | core | 2026-11-13 |
+
+<a id="module-symphony"></a>
+
+## symphony
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261221-1454-compose-experience](active/D-20261221-1454-compose-experience/design.md) | Symphony 编排经验统一路由 | in-development | lin-xiaoyu | core | 2026-12-21 |
 
 <a id="module-ttse"></a>
 
