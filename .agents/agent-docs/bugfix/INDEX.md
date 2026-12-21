@@ -47,6 +47,7 @@ generated: true
 | [extensions/a2a](#module-extensions-a2a) |
 | [extensions/observability](#module-extensions-observability) |
 | [extensions/tracer_otel](#module-extensions-tracer_otel) |
+| [graph/store](#module-graph-store) |
 | [harness](#module-harness) |
 | [harness/moa](#module-harness-moa) |
 | [harness/personal_context](#module-harness-personal_context) |
@@ -399,6 +400,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261108_2028_llm-span-model-display-name](core_runtime/B_20261108_2028_llm-span-model-display-name.md) | B | llm span 的 gen_ai.request.model 与 span 名显示网关服务 ID 而非模型名缺陷 | yidaaichixia | 无独立 D：常规缺陷修复（遥测展示层纯增量可选字段），无方案取舍与公开契约变更，未归档独立设计。 |
+
+<a id="module-graph-store"></a>
+
+## graph/store
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261217_2218_pickle-rce](graph-store/B_20261217_2218_pickle-rce.md) | B | Checkpoint 状态反序列化任意代码执行修复记录 | zhangzj | 无独立 D：明确的安全缺陷修复，无独立设计文档。 |
 
 <a id="module-harness"></a>
 
