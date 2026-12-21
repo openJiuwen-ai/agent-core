@@ -149,6 +149,19 @@ class TestAutoFileParser:
             os.unlink(temp_path)
 
     @pytest.mark.asyncio
+    async def test_parse_image_without_doc_id(self, tmp_path):
+        image = tmp_path / "example.png"
+        image.touch()
+        with patch("openjiuwen.core.retrieval.indexing.processor.parser.image_parser.ImageCaptioner") as captioner:
+            captioner.return_value.cp_image.return_value = str(image)
+            captioner.return_value.caption_images = AsyncMock(return_value=["a caption"])
+            document, = await AutoFileParser().parse(str(image))
+
+        assert document.id_
+        assert document.metadata["doc_id"] == document.id_
+        assert document.metadata["image_path"] == str(image)
+
+    @pytest.mark.asyncio
     async def test_parse_file_not_found(self):
         """Test parsing non-existent file"""
         parser = AutoFileParser()
