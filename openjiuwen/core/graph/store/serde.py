@@ -65,6 +65,7 @@ _ALLOWED_BUILTIN_NAMES = frozenset({
     "StopIteration",
 })
 
+
 class RestrictedUnpicklingError(pickle.UnpicklingError):
     """受限反序列化拒绝未授权全局名，或白名单条目无法解析时抛出。"""
 
