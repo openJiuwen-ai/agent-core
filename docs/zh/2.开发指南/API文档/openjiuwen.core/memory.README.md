@@ -13,3 +13,4 @@
 | [BaseKVStore](./memory/store.md)      | KV 存储抽象基类。 |
 | [BaseDbStore](./memory/store.md)      | 关系型数据库存储抽象基类。 |
 | [LakeBaseMemoryProvider](./memory/external/lakebase_memory_provider.md) | 基于 LakeBase的外部记忆提供者，支持语义检索、记忆类型、分支与版本快照。 |
+| [Recorder 与 SpanHandle](./memory/external/recorder.md) | 外接记忆插件可选的事件与子 span 接口。 |
