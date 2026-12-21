@@ -162,6 +162,7 @@ async def test_abort_clears_mailbox_and_only_new_leader_input_resumes(delivery_h
     pending = [delivery_mail("later", "follow_up"), delivery_mail("now", "steer"),
                delivery_mail("stop", "abort", timestamp=2), delivery_mail("queued", "steer", timestamp=3),
                delivery_mail("default", timestamp=3), delivery_mail("queued-later", "follow_up", timestamp=3)]
+    resume = delivery_mail("resume", "follow_up", timestamp=7)
     h._read_all_unread.return_value = pending
     await h._process_unread_messages("dev-1")
     h._round.cancel_agent.assert_awaited_once()
@@ -173,7 +174,7 @@ async def test_abort_clears_mailbox_and_only_new_leader_input_resumes(delivery_h
     h._read_all_unread.return_value = blocked
     await h._process_unread_messages("dev-1")
     h._round.deliver_input.assert_not_awaited()
-    h._read_all_unread.return_value = [delivery_mail("resume", "follow_up", timestamp=4)]
+    h._read_all_unread.return_value = [resume]
     h._round.deliver_input.side_effect = RuntimeError("admission rejected")
     with pytest.raises(RuntimeError, match="admission rejected"):
         await h._process_unread_messages("dev-1")

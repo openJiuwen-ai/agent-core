@@ -256,6 +256,8 @@ class TodoWriteTool(Tool):
             raise build_error(StatusCode.TOOL_TODOS_VALIDATION_INVALID, reason="Provide the complete todos list")
         if revision is not None and not isinstance(revision, str):
             raise build_error(StatusCode.TOOL_TODOS_VALIDATION_INVALID, reason="Provide a valid revision")
+        if revision == "":
+            revision = None
         try:
             path = self._path(session.get_session_id())
             async with self.lock_file(path):

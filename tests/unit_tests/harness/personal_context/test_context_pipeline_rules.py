@@ -41,6 +41,53 @@ async def test_retain_related_documents_preserves_valid_managed_block(tmp_path: 
     assert one.read_text(encoding="utf-8") == original
 
 
+def test_managed_block_bounds_ignores_code_examples_and_rejects_real_markers() -> None:
+    start, end = context_pipeline._RELATED_START, context_pipeline._RELATED_END
+    examples = (
+        f"```markdown\n{start}\n{end}\n```\n~~~~\n{start}\n~~~~\n\n"
+        f"`{start}`\n\n    {end}\n\n<!-- documentation includes {start} -->\n"
+    )
+    prefix = ("# Page `\n\n" + examples).replace("\n", "\r\n")
+    original = prefix + f"{start} kept {end}\r\n"
+    assert context_pipeline._managed_block_bounds(examples, start=start, end=end) is None
+    assert context_pipeline._replace_managed_block(
+        original, start=start, end=end, body="New\nBody", default_heading="Page",
+    ) == prefix + f"{start}\r\nNew\r\nBody\r\n{end}\r\n"
+    for malformed in (start, end, f"{start}\n{start}\n{end}", f"\\`{start}`"):
+        with pytest.raises(BaseError, match="managed Markdown block markers"):
+            context_pipeline._managed_block_bounds(malformed, start=start, end=end)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "raises"), [("published", None), ("finishing", BaseError), ("published", asyncio.CancelledError)],
+)
+async def test_sandbox_cleanup_respects_publication_and_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, raises: type[BaseException] | None,
+) -> None:
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    key = ("notes", "run")
+    lease = object()
+    released: list[object] = []
+
+    def fail(_key: tuple[str, str]) -> None:
+        if raises is asyncio.CancelledError:
+            raise asyncio.CancelledError
+        raise context_pipeline._publish_error("run sandbox could not be removed")
+
+    monkeypatch.setattr(context_pipeline, "release_sandbox", released.append)
+    monkeypatch.setattr(service, "_delete_run_sandbox", fail)
+    service._run_states[key] = {"status": status, "sandbox_lease": lease}
+
+    if raises is None:
+        await service._cleanup_run_state(key)
+        assert released == [lease] and not service._run_states
+    else:
+        with pytest.raises(raises):
+            await service._cleanup_run_state(key)
+        assert not released and service._run_states[key]["sandbox_lease"] is lease
+
+
 @pytest.mark.asyncio
 async def test_retain_related_documents_prunes_only_stale_managed_block(tmp_path: Path) -> None:
     context_root = tmp_path / "context"
@@ -484,8 +531,6 @@ def _item(
 # Upper bound for one queued event to complete. It only turns a hang into a
 # failure; finishing a run does real CPU work (briefing and publication), so a
 # tight bound fails on a loaded CI machine although nothing is stuck.
-
-
 @pytest.mark.asyncio
 async def test_workspace_symlink_is_rejected_before_publication(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
@@ -519,5 +564,3 @@ async def test_start_rejects_uncontrolled_stale_sandbox_entry(tmp_path: Path) ->
 
     assert marker.is_file()
     assert not service.is_running()
-
-

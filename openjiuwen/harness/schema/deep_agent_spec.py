@@ -569,6 +569,7 @@ class DeepAgentSpec(BaseModel):
         language: str,
         tool_id_prefix: str | None = None,
         context: "BuildContext | None" = None,
+        registration_mode: Literal["legacy", "event"] = "legacy",
     ) -> tuple[list | None, list[Tool] | None]:
         """Resolve tools list: BuiltinToolSpec → Tool instance, ToolCard passes through."""
         if not self.tools:
@@ -581,13 +582,18 @@ class DeepAgentSpec(BaseModel):
                 tid = f"{tool_id_prefix}.{item.type}" if tool_id_prefix else None
                 built = _as_built_list(item.build(language=language, tool_id=tid, context=context))
                 resolved.extend(built)
-                if self.tool_registration_mode == "event" and (
+                if registration_mode == "event" and (
                     self.event_tool_types is None or item.type in selected_event_types
                 ):
                     event_tools.extend(tool for tool in built if isinstance(tool, Tool))
             else:
                 resolved.append(item)
-        return resolved or None, event_tools if self.event_tool_types is not None else None
+        return (
+            resolved or None,
+            event_tools
+            if registration_mode == "event" and self.event_tool_types is not None
+            else None,
+        )
 
     def resolve_parts(self, context: "BuildContext | None" = None) -> Any:
         """Assemble this spec's DeepAgent parts without creating an instance.
@@ -664,6 +670,13 @@ class DeepAgentSpec(BaseModel):
         audio_config = self.audio_model.build() if self.audio_model else None
         system_prompt_sections = build_ctx.extras.pop(SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY, None)
 
+        extension_bus = get_extension_bus(build_ctx)
+        tool_registration_mode = self.tool_registration_mode
+        subagent_registration_mode = self.subagent_registration_mode
+        if extension_bus is None:
+            tool_registration_mode = "legacy"
+            subagent_registration_mode = "legacy"
+
         # Resolved before rails / sub-agents so the sub-agent factories can hand
         # it to their specs: a sub-agent that carries no sys_operation gets a
         # fresh LOCAL one from ``create_deep_agent``, which both ignores this
@@ -694,7 +707,7 @@ class DeepAgentSpec(BaseModel):
                 language=language,
                 context=build_ctx,
             )
-            if self.subagent_registration_mode == "event":
+            if subagent_registration_mode == "event":
                 selected_event_types = set(self.event_subagent_types or ())
                 event_subagent_configs = []
                 for item in resolved_subagents:
@@ -718,19 +731,20 @@ class DeepAgentSpec(BaseModel):
             language,
             self.card.id if self.card else None,
             context=build_ctx,
+            registration_mode=tool_registration_mode,
         )
 
         return resolve_deep_agent_parts(
             llm_model,
             card=self.card,
             tool_owner_id=build_ctx.tool_owner_id,
-            tool_registration_mode=self.tool_registration_mode,
+            tool_registration_mode=tool_registration_mode,
             tool_call_timeouts=self.tool_call_timeouts,
             subagent_timeouts=self.subagent_timeouts,
-            subagent_registration_mode=self.subagent_registration_mode,
+            subagent_registration_mode=subagent_registration_mode,
             event_tool_instances=event_tool_instances,
             event_subagent_configs=event_subagent_configs,
-            extension_bus=get_extension_bus(build_ctx),
+            extension_bus=extension_bus,
             system_prompt=self.system_prompt,
             system_prompt_sections=system_prompt_sections,
             tools=resolved_tools,

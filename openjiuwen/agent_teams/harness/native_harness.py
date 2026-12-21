@@ -351,6 +351,16 @@ class NativeHarness(DeepAgent):
         return self._st.paused_query
 
     @property
+    def paused_needs_query_replay(self) -> bool:
+        """Whether resuming the paused round must re-append ``paused_query``.
+
+        True when ``pause()`` interrupted iteration 0's model call before any
+        iteration boundary existed and rolled back to ``pre_round_snapshot``,
+        which unwound the round's originating user turn out of context.
+        """
+        return self._st.paused_needs_query_replay
+
+    @property
     def active_round(self) -> ActiveRound | None:
         """Round currently in flight, or None when no round is running.
 
@@ -851,7 +861,12 @@ class NativeHarness(DeepAgent):
         await self._control.put(_CmdPause(ack=ack))
         await ack
 
-    async def resume(self, *, query: str | None = None) -> None:
+    async def resume(
+        self,
+        *,
+        query: str | None = None,
+        replay_query: bool = False,
+    ) -> None:
         """Resume a paused round in place, continuing from its boundary.
 
         Starts a continuation round over the preserved context: no new user turn
@@ -862,14 +877,18 @@ class NativeHarness(DeepAgent):
         - **cold** (harness is IDLE and ``query`` is given): this harness was
           rebuilt after a stop and its context was restored from the session
           checkpoint. Continue over that context, using the query the pause
-          recorded.
+          recorded. When ``replay_query`` is True (iteration 0 was paused and
+          rolled back to ``pre_round_snapshot``), re-append ``query`` as a user
+          turn so the originating prompt is not lost.
 
         No-op in any other state.
         """
         self._require_alive()
         clear_cancellation_cause(self.session_id)
         ack: asyncio.Future = asyncio.get_running_loop().create_future()
-        await self._control.put(_CmdResume(ack=ack, query=query))
+        await self._control.put(
+            _CmdResume(ack=ack, query=query, replay_query=replay_query)
+        )
         await ack
 
     # ------------------------------------------------------------------
@@ -1186,6 +1205,7 @@ class NativeHarness(DeepAgent):
                 # An interrupt-resume payload drives its own single round; it
                 # cannot be steered into a continuation.
                 self._st.paused_query = None
+                self._st.paused_needs_query_replay = False
                 active = self._start_round(
                     msg.content,
                     run_context=msg.run_context,
@@ -1196,11 +1216,22 @@ class NativeHarness(DeepAgent):
                 # before its next model call). This supersedes the legacy
                 # "merge onto paused_query and restart the round", which threw
                 # away every iteration the paused round had completed.
+                # When iteration 0 rolled back to pre_round_snapshot, the
+                # originating user turn was unwound out of context: replay it
+                # via DEFAULT so the steered follow-up (e.g. "继续") still has
+                # the original prompt in context.
                 query = self._st.paused_query or ""
+                replay_query = self._st.paused_needs_query_replay and bool(query)
                 self._st.paused_query = None
+                self._st.paused_needs_query_replay = False
+                start_mode = (
+                    _StartMode.DEFAULT
+                    if replay_query
+                    else _StartMode.RESUME_CONTINUATION
+                )
                 active = self._start_round(
                     query,
-                    _StartMode.RESUME_CONTINUATION,
+                    start_mode,
                     run_context=msg.run_context,
                 )
                 self._push_steer(
@@ -1232,6 +1263,7 @@ class NativeHarness(DeepAgent):
             return
         if phase is HarnessState.PAUSED:
             self._st.paused_query = None
+            self._st.paused_needs_query_replay = False
             await self._transition(HarnessState.IDLE)
             self._ack(cmd.ack, None)
             return
@@ -1311,17 +1343,24 @@ class NativeHarness(DeepAgent):
         # An InteractiveInput resume payload is single-round and not replayable,
         # so it is not cached.
         self._st.paused_query = _query_text(active.original_query)
+        self._st.paused_needs_query_replay = False
 
         # Arm the cooperative stop first — it is the correctness authority; the
         # hard-cancel below is only a promptness optimisation.
         active.pause_requested = True
 
         if active.model_call_in_flight:
+            rolled_back_to_pre_round = active.last_iter_snapshot is None
             await self._hard_cancel_round(active)
             await self._rollback_to_snapshot(
                 active.last_iter_snapshot or active.pre_round_snapshot,
             )
             self._reset_coordinator()
+            self._st.paused_needs_query_replay = (
+                rolled_back_to_pre_round
+                and not active.is_resume_continuation
+                and bool(self._st.paused_query)
+            )
             # The interrupted iteration's streamed chunks are void: its
             # AssistantMessage never landed in context.
             await self._emit_round_aborted(active.round_id, "pause")
@@ -1355,15 +1394,23 @@ class NativeHarness(DeepAgent):
         phase = self._st.phase
         if phase is HarnessState.PAUSED:
             query = self._st.paused_query or ""
+            replay_query = self._st.paused_needs_query_replay and bool(query)
         elif phase is HarnessState.IDLE and cmd.query is not None:
             query = cmd.query
+            replay_query = bool(cmd.replay_query) and bool(query)
         else:
             # Only a paused (warm) or checkpoint-restored (cold) harness resumes.
             self._ack(cmd.ack, None)
             return
 
         self._st.paused_query = None
-        active = self._start_round(query, _StartMode.RESUME_CONTINUATION)
+        self._st.paused_needs_query_replay = False
+        start_mode = (
+            _StartMode.DEFAULT
+            if replay_query
+            else _StartMode.RESUME_CONTINUATION
+        )
+        active = self._start_round(query, start_mode)
         await self._transition(HarnessState.RUNNING)
         await self._emit_round("started", active.round_id)
         self._ack(cmd.ack, None)
@@ -1762,6 +1809,7 @@ class NativeHarness(DeepAgent):
             await self._hard_cancel_round(active)
             self._st.active = None
         self._st.paused_query = None
+        self._st.paused_needs_query_replay = False
         await self._transition(HarnessState.TERMINATED)
         self._ack(cmd.ack, None)
 
@@ -1831,6 +1879,7 @@ class NativeHarness(DeepAgent):
             run_kind=run_kind,
             turn_opened=turn_opened,
             failure_retry=mode is _StartMode.FAILURE_RETRY,
+            is_resume_continuation=mode is _StartMode.RESUME_CONTINUATION,
             pre_round_snapshot=pre_round,
         )
 

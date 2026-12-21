@@ -5,8 +5,6 @@ import zipfile
 import pytest
 
 from openjiuwen.harness.personal_context.fetch import local_files, local_markdown
-
-
 def test_html_optional_markdown_failure_uses_extracted_text(monkeypatch):
     import markdownify
 
@@ -52,5 +50,3 @@ def test_markdown_cleanup_preserves_blank_lines_and_whitespace_inside_code():
     assert "# Title\n\n```" in cleaned
     assert ".a {  \n\n\n  color: red;" in cleaned
     assert cleaned.endswith("```\n\ntext")
-
-

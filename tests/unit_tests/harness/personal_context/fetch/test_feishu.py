@@ -1421,5 +1421,3 @@ def test_extract_config_init_url_ignores_non_feishu_hosts() -> None:
     text = "see https://github.com/x and https://example.com/y for details"
 
     assert _feishu_module._extract_config_init_url(text) is None
-
-

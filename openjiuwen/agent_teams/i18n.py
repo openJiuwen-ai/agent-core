@@ -273,6 +273,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "dispatcher.task_verified_to_self": (
             "[验证通过] 你的任务 [{task_id}] 已通过验证并标记完成。请通过 view_task 查看是否有新的可认领任务。"
         ),
+        # agent/team_agent.py — direct notice for tasks the member itself just unblocked
+        # (B_20261215): the member's own TASK_UNBLOCKED events are dropped by the
+        # kernel self-filter, so this rides deliver_input instead of the mailbox.
+        "dispatcher.task_unblocked_to_self": (
+            "[任务解锁] 以下指派给你的任务已解除全部依赖：\n{tasks}\n\n"
+            "用 claim_task(status=claimed) 认领并开始执行。"
+        ),
         # agent/scheduling/render.py — leader-side digests / escalations (F_62).
         # Member handoffs are NOT here: they are mailbox messages rendered at
         # delivery from prompts/<lang>/scheduler_*.md, the single source of
@@ -819,6 +826,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "dispatcher.task_verified_to_self": (
             "[Verified] Your task [{task_id}] passed verification and is now completed. "
             "Call view_task to find your next available task."
+        ),
+        # agent/team_agent.py — direct notice for tasks the member itself just unblocked
+        # (B_20261215): the member's own TASK_UNBLOCKED events are dropped by the
+        # kernel self-filter, so this rides deliver_input instead of the mailbox.
+        "dispatcher.task_unblocked_to_self": (
+            "[Task Unblocked] The following task(s) assigned to you have all dependencies "
+            "resolved:\n{tasks}\n\nClaim and start them with claim_task(status=claimed)."
         ),
         # agent/scheduling/render.py — leader-side digests / escalations (F_62).
         # Member handoffs are NOT here: they are mailbox messages rendered at
