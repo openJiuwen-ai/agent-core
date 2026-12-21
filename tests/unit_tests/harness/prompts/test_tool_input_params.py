@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
 from openjiuwen.harness.prompts.tools import get_tool_input_params
 from openjiuwen.harness.prompts.tools.audio import (
     get_audio_metadata_input_params,
@@ -178,6 +179,19 @@ class TestGetToolInputParams:
 
 
 class TestToolClassInputParams:
+    @staticmethod
+    @pytest.mark.parametrize("tool_cls", [BashTool, PowerShellTool])
+    @pytest.mark.parametrize(("language", "template"), [("cn", "默认 {:g} 秒"), ("en", "default {:g} seconds")])
+    def test_shell_background_default(tool_cls, language, template):
+        operation = SysOperation(
+            SysOperationCard(id="shell-prompt", mode=OperationMode.LOCAL, work_config=LocalWorkConfig())
+        )
+        card = tool_cls(operation, language=language).card
+        wait_ms = card.background.auto_background_after_ms
+        assert wait_ms is not None
+        description = card.tool_info().parameters["properties"]["run_in_background"]["description"]
+        assert template.format(wait_ms / 1000) in description
+
     @staticmethod
     def test_existing_tools_use_builders():
         bash_tool = BashTool(MagicMock(), language="en")

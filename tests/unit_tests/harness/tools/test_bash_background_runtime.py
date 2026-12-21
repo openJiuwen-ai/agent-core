@@ -28,6 +28,7 @@ from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
 from openjiuwen.core.sys_operation import _process_owner, shell_process_registry
 from openjiuwen.core.sys_operation.local import shell_operation
+from openjiuwen.core.sys_operation.local.process_launcher import bind_process_launcher
 from openjiuwen.core.sys_operation.managed_shell import ManagedShellRun
 from openjiuwen.harness.tools.shell.bash._tool import BashTool
 from openjiuwen.harness.tools.shell.powershell._tool import PowerShellTool
@@ -326,6 +327,36 @@ def _assert_child_stopped(pid):
         assert not state.stdout.strip() or state.stdout.strip().startswith(b"Z")
 
 
+@pytest.fixture(
+    params=[
+        pytest.param(False, id="direct"),
+        pytest.param(True, id="host-launcher", marks=pytest.mark.skipif(os.name != "nt", reason="Windows Job")),
+    ]
+)
+def shell_launcher(request):
+    if not request.param:
+        yield
+        return
+
+    from openjiuwen.core.sys_operation._windows_process_job import WindowsProcessJob
+
+    # Keep the host Job open through the assertions so only the runtime can reap the tree.
+    host = WindowsProcessJob()
+
+    async def launch(factory, *args, **options):
+        child = await factory(*args, **options, **host.spawn_options())
+        host.attach(child.pid)
+        host.start()
+        return child
+
+    try:
+        with bind_process_launcher(launch):
+            yield
+    finally:
+        host.close()
+
+
+@pytest.mark.usefixtures("shell_launcher")
 @pytest.mark.asyncio
 async def test_automatic_handoff_preserves_pid_and_output(background_call, tmp_path):
     runtime, call, sid, _ = background_call
@@ -342,6 +373,7 @@ while not Path('release').exists():
     time.sleep(0.01)
 print(f'after-handoff:{os.getpid()}', flush=True)
 """, background=False, auto_after_ms=400)
+    assert result.success, result.error
     task_id = result.data["background_task_id"]
     assert receipt.metadata == {"background_task_id": task_id, "background_pending": True}
     await runtime.abort_turn(sid, "turn-1")
@@ -448,6 +480,7 @@ exit {exit_code}
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("background_call", ["powershell"], indirect=True)
+@pytest.mark.usefixtures("shell_launcher")
 @pytest.mark.parametrize("stop", ["timeout", "cancel", "terminate"])
 async def test_powershell_background_stops_process_tree(background_call, tmp_path, monkeypatch, stop):
     runtime, call, sid, _ = background_call
@@ -469,6 +502,7 @@ async def test_powershell_background_stops_process_tree(background_call, tmp_pat
     )
     python = sys.executable.replace("'", "''")
     result, _ = await call(f"& '{python}' 'child.py'", timeout=5 if stop == "timeout" else 10)
+    assert result.success, result.error
     task_id = result.data["background_task_id"]
     runtime.mark_receipt_written(task_id)
     marker = tmp_path / "child.pid"
