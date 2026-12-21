@@ -3,13 +3,14 @@ type: D
 id: D-20261210-1020-telemetry-extension-events
 title: 遥测 Event 与 Ops 扩展设计
 slug: telemetry-extension-events
-status: in-development
-stage: active
+status: shipped
+stage: archive
 author: zhanglongmin
 author_email: zhanglongmin@huawei.com
 reviewers: [alan_cheng]
 created: 2026-12-10
-updated: 2026-12-21
+updated: 2026-12-22
+archived-date: 2026-12-22
 domain: observability
 modules: [core/events, extensions/observability]
 files: []
@@ -205,3 +206,9 @@ observability:
 - 接口取舍的确认记录：装配机制采用方案 B（事件随 builtins 自动注册、宿主经 `attach_telemetry_to_bus` 绑定 sink/gate），导出器集合从 `otlp_grpc`+`file` 扩至 `otlp_grpc`/`otlp_http`/`file`/`console`，均经 zhanglongmin 逐项确认后修订（2026-12-12 至 2026-12-20，会话内裁决）；宿主接线（jiuwenswarm 侧）按设计第 6 节由平台另行交付。
 - 关联：issue #2163（AgentTeams 扩展性）承载本特性需求；实施证据见 [F_20261212_1818](../../../features/F_20261212_1818_telemetry-extension-events.md)。
 - 遗留：交付确认后状态流转（in-development → shipped 并迁 archive）；宿主接线随 jiuwenswarm 提交节奏跟进。
+
+### 2026-12-22 交付确认（zhanglongmin）
+
+- 载体：agent-core PR #4635 已合入 develop（2026-12-21，含三轮检视修复：gate 异常隔离、二次初始化脱敏保持、清理范围收窄）；alan_cheng 检视通过（approve / lgtm）。
+- 状态流转：in-development → shipped，active → archive（本节即该遗留项的落实）。
+- 剩余遗留更新：宿主接线已在 jiuwenswarm PR !12932 落地（含 pin bump 与三轮宿主侧检视修复，reviewer 已 approve，合并由该仓节奏决定）；平台业务上报点仍按"逐项接入"待业务需求。
