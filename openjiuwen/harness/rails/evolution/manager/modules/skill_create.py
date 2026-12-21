@@ -117,7 +117,7 @@ class SkillCreateModule(EvolutionModule):
                     "and a direct question asking whether to create a Skill; only start Skill creation after clear "
                     "user confirmation. Creation confirmation is not Skill evolution confirmation."
                 ),
-                priority=30,
+                priority=20,
             )
         return ModuleRoutingProfile(
             module_id=self.module_id,
@@ -139,7 +139,7 @@ class SkillCreateModule(EvolutionModule):
                 "仅在普通最终回复末尾追加 1~2 句，同时包含具体可复用方法与是否创建新 Skill 的明确问题；"
                 "仅在用户明确肯定确认后进入 Skill 创建流程；创建确认不等于 Skill 演进确认。"
             ),
-            priority=30,
+            priority=20,
         )
 
     async def on_before_invoke(self, ctx: AgentCallbackContext) -> None:

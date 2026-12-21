@@ -12,7 +12,7 @@ from typing import Any
 from openjiuwen.agent_evolving.trajectory.model import Trajectory
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind, ToolCallInputs
 from openjiuwen.harness.prompts.builder import PromptSection
 from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentKind
 from openjiuwen.harness.prompts.sections import SectionName
@@ -114,16 +114,30 @@ class UnifiedEvolutionRail(EvolutionRail):
     def resolve_active_capture(
         self,
         *,
+        ctx: AgentCallbackContext | None = None,
         session_id: str | None = None,
         member_id: str | None = None,
         team_id: str | None = None,
+        fallback_single: bool = False,
     ) -> _InvokeCapture | None:
-        """Expose active capture resolution for modules needing frozen session trajectories."""
-        return self._resolve_capture(
+        """Expose active capture resolution for modules needing frozen trajectories."""
+        capture = self._current_capture()
+        if capture is not None and (session_id is None or capture.session_id == session_id):
+            return capture
+        resolved = self._resolve_capture(
+            ctx=ctx,
             session_id=session_id,
             member_id=member_id,
             team_id=team_id,
         )
+        if resolved is not None:
+            return resolved
+        if fallback_single:
+            with self._subscription_lock:
+                captures = list(self._active_captures.values())
+            if len(captures) == 1:
+                return captures[0]
+        return None
 
     def has_active_captures(self) -> bool:
         """Return True when at least one invoke trajectory capture is currently active."""
@@ -178,19 +192,29 @@ class UnifiedEvolutionRail(EvolutionRail):
         else:
             builder.remove_section(SectionName.UNIFIED_EVOLUTION_ROUTING)
 
-        for module in self._manager.list_modules(enabled_only=True):
-            for contribution in module.get_prompt_contributions(ctx, language):
-                builder.add_section(
-                    PromptSection(
-                        name=contribution.section_name,
-                        content=dict(contribution.content),
-                        priority=contribution.priority,
+        for module in self._manager.list_modules():
+            active_sections: set[str] = set()
+            if module.enabled:
+                for contribution in module.get_prompt_contributions(ctx, language):
+                    builder.add_section(
+                        PromptSection(
+                            name=contribution.section_name,
+                            content=dict(contribution.content),
+                            priority=contribution.priority,
+                        )
                     )
-                )
-                self._manager.registry.record_module_prompt_section(
-                    module.module_id,
-                    contribution.section_name,
-                )
+                    active_sections.add(contribution.section_name)
+                    self._manager.registry.record_module_prompt_section(
+                        module.module_id,
+                        contribution.section_name,
+                    )
+            for old_section in self._manager.registry.get_module_prompt_sections(module.module_id):
+                if old_section not in active_sections:
+                    builder.remove_section(old_section)
+                    self._manager.registry.forget_module_prompt_section(
+                        module.module_id,
+                        old_section,
+                    )
 
         await self._sync_history_attachments(ctx, language=language)
 
@@ -212,8 +236,8 @@ class UnifiedEvolutionRail(EvolutionRail):
         add_section = getattr(attachment_manager, "add_section", None)
         clear_section = getattr(attachment_manager, "clear_section", None)
 
-        for module in self._manager.list_modules(enabled_only=True):
-            contributions = list(module.get_history_attachments(ctx, language))
+        for module in self._manager.list_modules():
+            contributions = list(module.get_history_attachments(ctx, language)) if module.enabled else []
             active_sections: set[str] = set()
             for item in contributions:
                 section = item.section
@@ -285,6 +309,7 @@ class UnifiedEvolutionRail(EvolutionRail):
         self._iteration_handled_this_invoke = False
         capture = self._resolve_capture(ctx=ctx)
         if capture is not None:
+            capture.background = self._is_background_run(ctx)
             self._manager.trajectory_hub.on_before_invoke(
                 capture.scope_key,
                 session_id=capture.session_id,
@@ -453,6 +478,32 @@ class UnifiedEvolutionRail(EvolutionRail):
                 module.on_blocked_turn(summary)
             return
         await self._manager.notify_maintenance_tick(summary)
+
+    @staticmethod
+    def _is_background_run(ctx: AgentCallbackContext) -> bool:
+        """Return True when the current invoke is a heartbeat/cron background run."""
+        inputs = getattr(ctx, "inputs", None)
+        for method_name in ("is_heartbeat", "is_cron"):
+            method = getattr(inputs, method_name, None)
+            if callable(method) and method():
+                return True
+        run_kind = getattr(inputs, "run_kind", None)
+        if run_kind is None:
+            extra = getattr(ctx, "extra", None) or {}
+            run_kind = extra.get("run_kind")
+        if run_kind in (RunKind.HEARTBEAT, RunKind.CRON):
+            return True
+        if isinstance(run_kind, str) and run_kind.strip().lower() in {
+            RunKind.HEARTBEAT.value,
+            RunKind.CRON.value,
+            "background",
+        }:
+            return True
+        conversation_id = getattr(inputs, "conversation_id", None)
+        if isinstance(conversation_id, str):
+            cid = conversation_id.strip().lower()
+            return cid in {"heartbeat", "cron"} or cid.startswith(("heartbeat_", "cron_", "heartbeat:", "cron:"))
+        return False
 
     @staticmethod
     def _is_interrupted_turn(ctx: AgentCallbackContext) -> bool:

@@ -62,7 +62,7 @@ class EvolutionModule(ABC):
         return 1
 
     @abstractmethod
-    def get_routing_profile(self, language: str = "cn") -> ModuleRoutingProfile:
+    def get_routing_profile(self, language: str = "cn") -> ModuleRoutingProfile | None:
         """Return compact routing guidance assembled into the unified standing prompt."""
 
     def get_tools(self, context: ModuleBindingContext) -> Sequence[ToolRegistration]:

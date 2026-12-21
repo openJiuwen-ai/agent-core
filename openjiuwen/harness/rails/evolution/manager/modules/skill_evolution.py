@@ -280,7 +280,7 @@ class SkillEvolutionModule(EvolutionModule):
                     "user confirmation (never use interactive confirmation; refusal ends it; ambiguity gets a "
                     "minimal plain-text clarification)."
                 ),
-                priority=20,
+                priority=10,
             )
         return ModuleRoutingProfile(
             module_id=self.module_id,
@@ -305,7 +305,7 @@ class SkillEvolutionModule(EvolutionModule):
                 "仅在上一条回复明确询问且用户肯定确认后，调用 prepare_skill_evolution / evolve_review_task / "
                 "evolve_skill_experiences（拒绝则结束，含糊或冲突用普通文本最小澄清，勿用交互式确认）。"
             ),
-            priority=20,
+            priority=10,
         )
 
     # ---- Tools, SubAgents & Dynamic Interrupt Specs ----
@@ -335,10 +335,9 @@ class SkillEvolutionModule(EvolutionModule):
         return (config,)
 
     def get_interrupt_specs(self) -> Sequence[EvolutionInterruptSpec]:
-        submission_service = self._experience_manager.experience_submission_service
-        review_runtime = self._review_runtime
-
         async def _preflight_evolve(ctx: AgentCallbackContext, args: dict[str, Any]) -> Any:
+            submission_service = self._experience_manager.experience_submission_service
+            review_runtime = self._review_runtime
             subject = normalize_subject(args.get("subject")).to_payload()
             try:
                 resolved = submission_service.prepare_evolve_submission(
@@ -354,6 +353,7 @@ class SkillEvolutionModule(EvolutionModule):
 
         async def _preflight_simplify(ctx: AgentCallbackContext, args: dict[str, Any]) -> Any:
             del ctx
+            submission_service = self._experience_manager.experience_submission_service
             subject = normalize_subject(args.get("subject")).to_payload()
             await submission_service.prepare_simplify_submission(subject, list(args.get("actions") or []))
             return (subject, None)

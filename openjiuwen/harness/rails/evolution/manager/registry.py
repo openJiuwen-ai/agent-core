@@ -113,7 +113,14 @@ class EvolutionRegistry:
 
     def get_routing_profiles(self, language: str | None = None) -> list[ModuleRoutingProfile]:
         lang = language or self._language
-        return [m.get_routing_profile(lang) for m in self._modules.values() if m.enabled]
+        profiles: list[ModuleRoutingProfile] = []
+        for module in self._modules.values():
+            if not module.enabled:
+                continue
+            profile = module.get_routing_profile(lang)
+            if profile is not None:
+                profiles.append(profile)
+        return profiles
 
     def get_silent_tool_names(self) -> set[str]:
         """Return all currently bound tool names marked as internal_silent."""
@@ -127,6 +134,18 @@ class EvolutionRegistry:
     def record_module_prompt_section(self, module_id: str, section_name: str) -> None:
         """Track extra prompt sections injected by a module so unregister cleans them up."""
         self._prompt_sections_by_module.setdefault(module_id, set()).add(section_name)
+
+    def get_module_prompt_sections(self, module_id: str) -> set[str]:
+        """Return tracked extra prompt sections owned by a module."""
+        return set(self._prompt_sections_by_module.get(module_id, set()))
+
+    def forget_module_prompt_section(self, module_id: str, section_name: str) -> None:
+        """Stop tracking a removed extra prompt section."""
+        sections = self._prompt_sections_by_module.get(module_id)
+        if sections is not None:
+            sections.discard(section_name)
+            if not sections:
+                self._prompt_sections_by_module.pop(module_id, None)
 
     def record_module_history_attachment(self, module_id: str, session_id: str, section: str) -> None:
         """Track history attachment sections injected by a module for deterministic cleanup."""

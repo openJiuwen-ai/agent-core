@@ -7,8 +7,11 @@ from openjiuwen.harness.rails.evolution.manager.module import EvolutionModule
 from openjiuwen.harness.rails.evolution.manager.modules import (
     SKILL_CREATE_MODULE_ID,
     SKILL_EVOLUTION_MODULE_ID,
+    TTSE_COMMIT_TOOL_NAME,
+    TTSE_MODULE_ID,
     SkillCreateModule,
     SkillEvolutionModule,
+    TTSEEvolutionModule,
 )
 from openjiuwen.harness.rails.evolution.manager.prompt_builder import (
     EvolutionPromptBuilder,
@@ -64,11 +67,14 @@ __all__ = [
     "PromptContribution",
     "SKILL_CREATE_MODULE_ID",
     "SKILL_EVOLUTION_MODULE_ID",
+    "TTSE_COMMIT_TOOL_NAME",
+    "TTSE_MODULE_ID",
     "SharedTrajectoryHub",
     "SignalUnionTriggerGate",
     "SilentTaskRunner",
     "SkillCreateModule",
     "SkillEvolutionModule",
+    "TTSEEvolutionModule",
     "ToolRegistration",
     "TrajectoryViewKind",
     "TriggerGateStrategy",

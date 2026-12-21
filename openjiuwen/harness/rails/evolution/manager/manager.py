@@ -310,16 +310,24 @@ class EvolutionManager:
     def get_active_capture(
         self,
         *,
+        ctx: Any | None = None,
         session_id: str | None = None,
         member_id: str | None = None,
         team_id: str | None = None,
+        fallback_single: bool = False,
     ) -> Any:
         """Return the active invoke capture from UnifiedEvolutionRail when available."""
         if self._rail is None:
             return None
         resolver = getattr(self._rail, "resolve_active_capture", None)
         if callable(resolver):
-            return resolver(session_id=session_id, member_id=member_id, team_id=team_id)
+            return resolver(
+                ctx=ctx,
+                session_id=session_id,
+                member_id=member_id,
+                team_id=team_id,
+                fallback_single=fallback_single,
+            )
         return None
 
     def freeze_snapshot(
@@ -425,6 +433,10 @@ class EvolutionManager:
         grace_timeout: float = 5.0,
     ) -> None:
         """Gracefully drain all background tasks and close every registered module."""
+        for module in self._registry.list_modules():
+            begin_close = getattr(module, "begin_close", None)
+            if callable(begin_close):
+                begin_close()
         await self._runner.aclose_all(timeout=timeout, grace_timeout=grace_timeout)
         for module in self._registry.list_modules():
             await self._registry.clear_module_history_attachments(module.module_id, self._agent)

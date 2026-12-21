@@ -1,0 +1,541 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Unit tests for TTSEEvolutionModule (Plan A) under EvolutionManager."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
+from openjiuwen.agent_evolving.ttse.config import TTSEConfig
+from openjiuwen.agent_evolving.ttse.success import SuccessDetector, SuccessOutcome
+from openjiuwen.core.foundation.tool import ToolExposure
+from openjiuwen.core.single_agent.rail.base import (
+    AgentCallbackContext,
+    InvokeInputs,
+    ModelCallInputs,
+    RunKind,
+)
+from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.harness.prompts.builder import PromptMode, SystemPromptBuilder
+from openjiuwen.harness.prompts.sections import SectionName
+from openjiuwen.harness.rails.evolution import (
+    EvolutionManager,
+    ExplicitTriggerRequest,
+    SKILL_CREATE_MODULE_ID,
+    SKILL_EVOLUTION_MODULE_ID,
+    SkillCreateModule,
+    SkillEvolutionModule,
+    TTSEEvolutionModule,
+    TTSE_COMMIT_TOOL_NAME,
+    TTSE_MODULE_ID,
+    UnifiedEvolutionRail,
+    configure_unified_evolution_runtime,
+)
+from openjiuwen.harness.rails.evolution.manager.modules import ttse as ttse_module_impl
+from openjiuwen.harness.rails.evolution.manager.types import (
+    MaintenanceContext,
+    TurnSignalSummary,
+)
+
+
+class _DummyAbilityManager:
+    def __init__(self) -> None:
+        self.items: dict[str, tuple[object, object]] = {}
+
+    def add_ability(self, card, tool) -> None:
+        self.items[card.name] = (card, tool)
+
+    def remove_ability(self, name: str) -> None:
+        self.items.pop(name, None)
+
+    def get(self, name: str):
+        entry = self.items.get(name)
+        return entry[0] if entry is not None else None
+
+
+class _DummyAttachmentManager:
+    def __init__(self) -> None:
+        self.sections: dict[tuple[str, str], dict[str, object]] = {}
+        self.cleared: list[tuple[str, str]] = []
+
+    async def add_section(self, *, session_id: str, section: str, content: str, **kwargs) -> None:
+        self.sections[(session_id, section)] = {"content": content, **kwargs}
+
+    async def clear_section(self, *, session_id: str, section: str) -> None:
+        self.sections.pop((session_id, section), None)
+        self.cleared.append((session_id, section))
+
+
+class _DummyLoopController:
+    def __init__(self) -> None:
+        self.follow_ups: list[str] = []
+
+    def enqueue_follow_up(self, msg: str) -> None:
+        self.follow_ups.append(msg)
+
+
+class _DummyAgent:
+    def __init__(self, *, language: str = "cn") -> None:
+        self.card = AgentCard(id="agent-ttse-test", name="main")
+        self.ability_manager = _DummyAbilityManager()
+        self.prompt_attachment_manager = _DummyAttachmentManager()
+        self.deep_config = SimpleNamespace(subagents=[])
+        self.system_prompt_builder = SystemPromptBuilder(language=language, mode=PromptMode.FULL)
+        self._loop_controller = _DummyLoopController()
+        self._pending_rails: list[object] = []
+        self._registered_rails: list[object] = []
+
+    def add_rail(self, rail) -> None:
+        self._pending_rails.append(rail)
+
+    async def register_rail(self, rail) -> None:
+        rail.init(self)
+        self._registered_rails.append(rail)
+
+    def find_rails_by_type(self, rail_types: tuple[type, ...]):
+        return [r for r in [*self._registered_rails, *self._pending_rails] if isinstance(r, rail_types)]
+
+    def strip_rails_by_type(self, rail_types: tuple[type, ...]) -> int:
+        before = len(self._registered_rails) + len(self._pending_rails)
+        for r in list(self._registered_rails):
+            if isinstance(r, rail_types):
+                r.uninit(self)
+        self._registered_rails = [r for r in self._registered_rails if not isinstance(r, rail_types)]
+        self._pending_rails = [r for r in self._pending_rails if not isinstance(r, rail_types)]
+        return before - (len(self._registered_rails) + len(self._pending_rails))
+
+
+class _DummySession:
+    def __init__(self, session_id: str = "sess-ttse") -> None:
+        self._session_id = session_id
+
+    def get_session_id(self) -> str:
+        return self._session_id
+
+    def get_agent_id(self) -> str:
+        return "agent-ttse-test"
+
+
+class _StaticDetector(SuccessDetector):
+    def __init__(self, outcome: str = "success", score: float = 1.0) -> None:
+        self._outcome = outcome
+        self._score = score
+
+    async def detect(self, trajectory, messages, *, ctx=None, snapshot=None) -> SuccessOutcome:
+        del trajectory, messages, ctx, snapshot
+        return SuccessOutcome(outcome=self._outcome, score=self._score, reason="static-test")
+
+
+def _emit_llm_span(processor: TrajectorySpanProcessor, *, session_id: str, user_text: str, assistant_text: str) -> None:
+    span = SimpleNamespace(
+        name="llm.call",
+        context=SimpleNamespace(trace_id=0x2001, span_id=0x1001),
+        parent=None,
+        start_time=1_000_000,
+        end_time=2_000_000,
+        status=SimpleNamespace(status_code=SimpleNamespace(name="OK")),
+        attributes={
+            "gen_ai.conversation.id": session_id,
+            "gen_ai.operation.name": "chat",
+            "openjiuwen.trajectory.record.kind": "inference",
+            "gen_ai.input.messages": json.dumps([{"role": "user", "content": user_text}]),
+            "gen_ai.output.messages": json.dumps([{"role": "assistant", "content": assistant_text}]),
+        },
+    )
+    processor.on_end(span)
+
+
+@pytest.mark.asyncio
+async def test_ttse_module_coexists_with_skill_modules_and_registers_silent_direct_tools(tmp_path: Path):
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    llm = MagicMock()
+    store_path = str(tmp_path / "bank.json")
+
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    skill_evo = SkillEvolutionModule(str(tmp_path), llm=llm, model="mock-model", language="cn")
+    skill_create = SkillCreateModule(str(tmp_path), language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=llm,
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=store_path, evolve_enabled=True, inject_enabled=True),
+        success_detector=_StaticDetector(),
+        language="cn",
+    )
+
+    await configure_unified_evolution_runtime(
+        agent,
+        manager=manager,
+        modules=[skill_evo, skill_create, ttse_mod],
+    )
+
+    # Both TTSE tools are DIRECT; only commit_ttse_induction is internal_silent.
+    assert "ttse_consult" in agent.ability_manager.items
+    assert TTSE_COMMIT_TOOL_NAME in agent.ability_manager.items
+    consult_card, _ = agent.ability_manager.items["ttse_consult"]
+    commit_card, _ = agent.ability_manager.items[TTSE_COMMIT_TOOL_NAME]
+    assert consult_card.exposure == ToolExposure.DIRECT
+    assert commit_card.exposure == ToolExposure.DIRECT
+    assert manager.silent_tool_names == {TTSE_COMMIT_TOOL_NAME}
+
+    # Single unified routing section covers all three modules, plus TTSE_FACTS_TIPS and catalog attachment.
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+    session = _DummySession("sess-coexist")
+    await unified_rail.before_model_call(AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace()))
+
+    routing = agent.system_prompt_builder.get_section(SectionName.UNIFIED_EVOLUTION_ROUTING)
+    assert routing is not None
+    rendered = routing.render("cn")
+    assert f"[{SKILL_EVOLUTION_MODULE_ID}]" in rendered
+    assert f"[{SKILL_CREATE_MODULE_ID}]" in rendered
+    assert f"[{TTSE_MODULE_ID}]" in rendered
+    assert TTSE_COMMIT_TOOL_NAME in rendered
+    assert agent.system_prompt_builder.get_section(SectionName.TTSE_FACTS_TIPS) is not None
+    assert agent.system_prompt_builder.get_section(SectionName.TTSE_REVIEW_PROTOCOL) is None
+    assert ("sess-coexist", "ttse_catalog") in agent.prompt_attachment_manager.sections
+
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ttse_commit_tool_freezes_invoke_window_writes_bank_and_suppresses_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    llm = MagicMock()
+    store_path = str(tmp_path / "bank.json")
+
+    induce_calls: list[dict[str, object]] = []
+
+    async def _fake_induce(**kwargs):
+        induce_calls.append(kwargs)
+        return (["API requires header X-Tenant-Id"], ["Prefer rg over grep for repo search"])
+
+    async def _fake_classify(**kwargs):
+        return {text: "environment" for text, _ in kwargs["items"]}
+
+    monkeypatch.setattr(ttse_module_impl, "induce", _fake_induce)
+    monkeypatch.setattr(ttse_module_impl, "classify_rules", _fake_classify)
+
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=llm,
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=store_path, evolve_enabled=True, inject_enabled=True),
+        success_detector=_StaticDetector("success", 1.0),
+        review_interval=1,
+        async_evolution=True,
+        language="cn",
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+
+    session = _DummySession("sess-commit")
+    invoke_ctx = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(conversation_id="sess-commit", query="configure tenant header"),
+    )
+    await unified_rail.before_invoke(invoke_ctx)
+    _emit_llm_span(
+        processor,
+        session_id="sess-commit",
+        user_text="configure tenant header",
+        assistant_text="Added X-Tenant-Id header and verified.",
+    )
+    await unified_rail.after_model_call(
+        AgentCallbackContext(agent=agent, session=session, inputs=ModelCallInputs())
+    )
+
+    # Call the bound commit_ttse_induction tool directly (simulating Main Agent mid-turn call).
+    _, commit_tool = agent.ability_manager.items[TTSE_COMMIT_TOOL_NAME]
+    raw_receipt = await commit_tool.invoke({}, _tool_callback_context=AgentCallbackContext(agent=agent, session=session))
+    receipt = json.loads(raw_receipt)
+    assert receipt["success"] is True
+    assert receipt["status"] == "started"
+
+    # Wait for background SilentTaskRunner to finish writing the bank.
+    for _ in range(50):
+        if manager.runner.active_task_count(TTSE_MODULE_ID) == 0:
+            break
+        await asyncio.sleep(0.02)
+
+    assert len(induce_calls) == 1
+    assert induce_calls[0]["task_prompt"] == "configure tenant header"
+    assert "API requires header X-Tenant-Id" in ttse_mod.ttse_store.facts_texts()
+    assert "Prefer rg over grep for repo search" in ttse_mod.ttse_store.tips_texts()
+
+    # Fallback follow-up must be suppressed because TTSE was already silently dispatched in-turn.
+    await unified_rail._on_after_task_iteration(
+        AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace(result={"output": "Done."})),
+        trajectory=None,
+    )
+    assert agent._loop_controller.follow_ups == []
+
+    await unified_rail.after_invoke(invoke_ctx)
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ttse_commit_skips_background_heartbeat_runs(tmp_path: Path):
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=str(tmp_path / "bank.json")),
+        success_detector=_StaticDetector(),
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+
+    session = _DummySession("heartbeat_1")
+    hb_ctx = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(conversation_id="heartbeat_1", query="heartbeat check"),
+        extra={"run_kind": RunKind.HEARTBEAT},
+    )
+    await unified_rail.before_invoke(hb_ctx)
+    result = await ttse_mod.commit_current_invoke(ctx=hb_ctx)
+    assert result["success"] is False
+    assert result["status"] == "skipped"
+
+    await unified_rail.after_invoke(hb_ctx)
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ttse_fail_path_blames_consulted_rule_and_retires_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    store_path = str(tmp_path / "bank.json")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=store_path, evolve_enabled=True, inject_enabled=True),
+        success_detector=_StaticDetector("fail", 0.0),
+    )
+    await ttse_mod.ttse_store.add_tip("Use deprecated --legacy-flag when building")
+
+    async def _fake_blame(**kwargs):
+        assert kwargs["n_rules"] == 1
+        return (1, "Flag was removed in v2")
+
+    async def _fake_induce(**kwargs):
+        assert kwargs["outcome"] == "fail"
+        return ([], ["Use --v2-flag when building"])
+
+    async def _fake_classify(**kwargs):
+        return {text: "tooling" for text, _ in kwargs["items"]}
+
+    monkeypatch.setattr(ttse_module_impl, "blame", _fake_blame)
+    monkeypatch.setattr(ttse_module_impl, "induce", _fake_induce)
+    monkeypatch.setattr(ttse_module_impl, "classify_rules", _fake_classify)
+
+    snapshot = {
+        "messages": [
+            {"role": "user", "content": "build the project"},
+            {
+                "role": "tool",
+                "name": "ttse_consult",
+                "content": "# TIP\n1. Use deprecated --legacy-flag when building\n",
+            },
+            {"role": "assistant", "content": "Build failed with unknown flag --legacy-flag"},
+        ],
+        "ttse_task_query": "build the project",
+        "ttse_score": 0.0,
+        "ttse_capabilities": "tools: bash",
+    }
+    await ttse_mod.induce_from_external_snapshot(snapshot)
+
+    assert "Use deprecated --legacy-flag when building" not in ttse_mod.ttse_store.tips_texts()
+    assert "Use --v2-flag when building" in ttse_mod.ttse_store.tips_texts()
+    assert len(ttse_mod.ttse_store.retired) == 1
+
+
+@pytest.mark.asyncio
+async def test_ttse_review_interval_hot_config_toggle_and_unregister_cleanup(tmp_path: Path):
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=str(tmp_path / "bank.json"), evolve_enabled=True, inject_enabled=True),
+        review_interval=3,
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+    session = _DummySession("sess-toggle")
+
+    # Review interval=3 triggers only on the 3rd turn and resets on check completion.
+    summary = TurnSignalSummary(
+        session_id="sess-toggle",
+        scope_key=("agent", "sess-toggle", ""),
+        turn_index=1,
+        turns_since_last_check=1,
+        is_follow_up=False,
+        run_kind="",
+        invoke_tool_calls=1,
+        has_execution_failure=False,
+    )
+    assert ttse_mod.evaluate_trigger_signal(summary).should_trigger is False
+    assert ttse_mod.evaluate_trigger_signal(summary).should_trigger is False
+    sig3 = ttse_mod.evaluate_trigger_signal(summary)
+    assert sig3.should_trigger is True
+    assert sig3.reason == "review_interval:3"
+    ttse_mod.on_check_completed("sess-toggle", triggered_fallback=True)
+    assert ttse_mod.evaluate_trigger_signal(summary).should_trigger is False
+
+    # Initial before_model_call injects guidance and catalog attachment.
+    await unified_rail.before_model_call(AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace()))
+    assert agent.system_prompt_builder.get_section(SectionName.TTSE_FACTS_TIPS) is not None
+    assert ("sess-toggle", "ttse_catalog") in agent.prompt_attachment_manager.sections
+
+    # Hot-disable inject_enabled -> removes ttse_consult, removes TTSE_FACTS_TIPS, clears ttse_catalog.
+    manager.update_module_config(TTSE_MODULE_ID, {"inject_enabled": False})
+    assert "ttse_consult" not in agent.ability_manager.items
+    assert TTSE_COMMIT_TOOL_NAME in agent.ability_manager.items
+    await unified_rail.before_model_call(AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace()))
+    assert agent.system_prompt_builder.get_section(SectionName.TTSE_FACTS_TIPS) is None
+    assert ("sess-toggle", "ttse_catalog") not in agent.prompt_attachment_manager.sections
+
+    # Hot-disable evolve_enabled -> removes commit_ttse_induction and routing profile.
+    manager.update_module_config(TTSE_MODULE_ID, {"evolve_enabled": False})
+    assert TTSE_COMMIT_TOOL_NAME not in agent.ability_manager.items
+    assert manager.silent_tool_names == set()
+    await unified_rail.before_model_call(AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace()))
+    assert agent.system_prompt_builder.get_section(SectionName.UNIFIED_EVOLUTION_ROUTING) is None
+
+    # Hot-unregister cleans up cleanly.
+    assert await manager.unregister_module(TTSE_MODULE_ID) is True
+    assert ttse_mod.closing is True
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ttse_maintenance_tick_schedules_auto_dream_and_explicit_trigger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(
+            store_path=str(tmp_path / "bank.json"),
+            dream_enabled=True,
+            dream_interval=2,
+            dream_min_hours=0.0,
+        ),
+        success_detector=_StaticDetector("success", 1.0),
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+
+    dream_calls: list[dict[str, object]] = []
+
+    async def _fake_dream_pass(store, config, **kwargs):
+        del store, config
+        dream_calls.append(kwargs)
+        return (SimpleNamespace(skipped=False, added_items=[]), {})
+
+    monkeypatch.setattr(ttse_module_impl, "run_dream_pass", _fake_dream_pass)
+
+    summary = TurnSignalSummary(
+        session_id="sess-dream",
+        scope_key=("agent", "sess-dream", ""),
+        turn_index=1,
+        turns_since_last_check=1,
+        is_follow_up=False,
+        run_kind="",
+        invoke_tool_calls=0,
+        has_execution_failure=False,
+    )
+    maint_ctx = MaintenanceContext(
+        session_id="sess-dream",
+        scope_key=("agent", "sess-dream", ""),
+        turn_index=1,
+        summary=summary,
+        manager=manager,
+    )
+    await ttse_mod.on_maintenance_tick(maint_ctx)
+    assert dream_calls == []
+    await ttse_mod.on_maintenance_tick(maint_ctx)
+
+    for _ in range(50):
+        if dream_calls and manager.runner.active_task_count(TTSE_MODULE_ID) == 0:
+            break
+        await asyncio.sleep(0.02)
+    assert len(dream_calls) == 1
+
+    # Explicit trigger supports dream/flush/induce_snapshot.
+    res = await manager.trigger_explicit(
+        TTSE_MODULE_ID,
+        ExplicitTriggerRequest(action="dream", session_id="sess-dream"),
+    )
+    assert res.accepted is True
+    assert res.status == "completed"
+    assert len(dream_calls) == 2
+
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ttse_skips_system_reminder_when_extracting_query_and_avoids_noop_rebind(tmp_path: Path):
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=str(tmp_path / "bank.json"), evolve_enabled=True, inject_enabled=True),
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+
+    # Trailing <system-reminder> user-role attachments must never override the real user query.
+    messages = [
+        {"role": "user", "content": "debug staging /api/v2/orders 403"},
+        {"role": "assistant", "content": "Checking..."},
+        {"role": "user", "content": "<system-reminder>\nAvailable skills...\n</system-reminder>"},
+    ]
+    assert ttse_mod._last_user_text(messages) == "debug staging /api/v2/orders 403"
+
+    # No-op on_config_update must not churn ability_manager / Runner.resource_mgr bindings.
+    rebind_calls: list[str] = []
+    orig_bind = manager.registry.bind_module_to_agent
+
+    def _spy_bind(*args, **kwargs):
+        rebind_calls.append("bind")
+        return orig_bind(*args, **kwargs)
+
+    manager.registry.bind_module_to_agent = _spy_bind
+    manager.update_module_config(
+        TTSE_MODULE_ID,
+        {
+            "store_path": str(tmp_path / "bank.json"),
+            "evolve_enabled": True,
+            "inject_enabled": True,
+            "review_interval": 5,
+        },
+    )
+    assert rebind_calls == []
+
+    # Changing inject_enabled DOES trigger rebind.
+    manager.update_module_config(TTSE_MODULE_ID, {"inject_enabled": False})
+    assert rebind_calls == ["bind"]
+
+    await manager.aclose()
