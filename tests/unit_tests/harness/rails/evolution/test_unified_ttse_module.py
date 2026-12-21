@@ -539,3 +539,120 @@ async def test_ttse_skips_system_reminder_when_extracting_query_and_avoids_noop_
     assert rebind_calls == ["bind"]
 
     await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_resume_preserves_invoke_local_window_and_ttse_task_query(tmp_path: Path):
+    from openjiuwen.agent_evolving.trajectory.model import Trajectory
+    from openjiuwen.agent_evolving.trajectory.schema import TRAJECTORY_ID
+    from openjiuwen.core.session import InteractiveInput
+    from openjiuwen.harness.rails.evolution.manager.types import TrajectoryViewKind
+
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=str(tmp_path / "bank.json"), evolve_enabled=True, inject_enabled=True),
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+    rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+
+    sess = _DummySession("sess-intr")
+
+    # 1. Normal user turn sets real query and records pre-interrupt tool call.
+    ctx_turn = AgentCallbackContext(
+        agent=agent,
+        inputs=InvokeInputs(query="read workspace env rules and summarize"),
+        session=sess,
+    )
+    await rail.before_invoke(ctx_turn)
+    assert ttse_mod._last_real_task_query == "read workspace env rules and summarize"
+    capture = rail._resolve_capture(ctx=ctx_turn)
+    assert capture is not None
+    scope_key = capture.scope_key
+
+    manager.trajectory_hub.record_tool_event(
+        session_id="sess-intr",
+        tool_name="read_file",
+        failed=True,
+    )
+    traj = Trajectory.from_otlp(
+        {
+            "resourceSpans": [
+                {
+                    "resource": {
+                        "attributes": [
+                            {"key": TRAJECTORY_ID, "value": {"stringValue": "traj-intr"}},
+                            {"key": "session_id", "value": {"stringValue": "sess-intr"}},
+                        ]
+                    },
+                    "scopeSpans": [
+                        {
+                            "spans": [
+                                {
+                                    "traceId": "0" * 31 + "1",
+                                    "spanId": "0" * 15 + "1",
+                                    "name": "tool.read_file",
+                                    "startTimeUnixNano": "1000",
+                                    "endTimeUnixNano": "2000",
+                                    "attributes": [],
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    manager.trajectory_hub.merge_increment(
+        scope_key,
+        traj,
+        {TRAJECTORY_ID: "traj-intr", "session_id": "sess-intr"},
+    )
+    await rail.after_invoke(ctx_turn)
+
+    # 2a. Raw InteractiveInput resume preserves both real query and INVOKE_LOCAL state.
+    ctx_resume = AgentCallbackContext(
+        agent=agent,
+        inputs=InvokeInputs(query=InteractiveInput()),
+        session=sess,
+    )
+    await rail.before_invoke(ctx_resume)
+    assert ttse_mod._last_real_task_query == "read workspace env rules and summarize"
+    assert manager.trajectory_hub.get_view(scope_key, TrajectoryViewKind.INVOKE_LOCAL) is not None
+    await rail.after_invoke(ctx_resume)
+
+    # 2b. Stringified InteractiveInput repr resume also preserves real query and INVOKE_LOCAL state.
+    ctx_str_resume = AgentCallbackContext(
+        agent=agent,
+        inputs=InvokeInputs(
+            query="user_inputs={} raw_inputs=None interrupt_answers={'intr_abc': 'session_allow'}",
+        ),
+        session=sess,
+    )
+    await rail.before_invoke(ctx_str_resume)
+    assert ttse_mod._last_real_task_query == "read workspace env rules and summarize"
+    assert manager.trajectory_hub.get_view(scope_key, TrajectoryViewKind.INVOKE_LOCAL) is not None
+    summary = manager.trajectory_hub.extract_turn_summary(
+        ctx_str_resume,
+        scope_key=scope_key,
+        session_id="sess-intr",
+    )
+    assert summary.invoke_tool_calls >= 1
+    assert summary.has_execution_failure is True
+    await rail.after_invoke(ctx_str_resume)
+
+    # 3. Next normal user turn DOES reset INVOKE_LOCAL and updates query.
+    ctx_next = AgentCallbackContext(
+        agent=agent,
+        inputs=InvokeInputs(query="next user turn"),
+        session=sess,
+    )
+    await rail.before_invoke(ctx_next)
+    assert ttse_mod._last_real_task_query == "next user turn"
+    assert manager.trajectory_hub.get_view(scope_key, TrajectoryViewKind.INVOKE_LOCAL) is None
+    await rail.after_invoke(ctx_next)
+
+    await manager.aclose()

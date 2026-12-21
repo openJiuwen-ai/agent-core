@@ -11,6 +11,7 @@ from typing import Any
 
 from openjiuwen.agent_evolving.trajectory.model import Trajectory
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind, ToolCallInputs
 from openjiuwen.harness.prompts.builder import PromptSection
@@ -304,16 +305,32 @@ class UnifiedEvolutionRail(EvolutionRail):
 
     # ---- Invoke & tool hooks ----
 
+    @staticmethod
+    def _is_interrupt_resume_query(raw_query: Any) -> bool:
+        if isinstance(raw_query, InteractiveInput):
+            return True
+        if isinstance(raw_query, str):
+            stripped = raw_query.strip()
+            return (
+                stripped.startswith("user_inputs=")
+                and ("raw_inputs=" in stripped or "interrupt_answers=" in stripped)
+            )
+        return False
+
     async def _on_before_invoke(self, ctx: AgentCallbackContext) -> None:
         self._fallback_enqueued_this_invoke = False
         self._iteration_handled_this_invoke = False
+        is_interrupt_resume = self._is_interrupt_resume_query(
+            getattr(getattr(ctx, "inputs", None), "query", None),
+        )
         capture = self._resolve_capture(ctx=ctx)
         if capture is not None:
             capture.background = self._is_background_run(ctx)
-            self._manager.trajectory_hub.on_before_invoke(
-                capture.scope_key,
-                session_id=capture.session_id,
-            )
+            if not is_interrupt_resume:
+                self._manager.trajectory_hub.on_before_invoke(
+                    capture.scope_key,
+                    session_id=capture.session_id,
+                )
         for module in self._manager.list_modules(enabled_only=True):
             try:
                 await module.on_before_invoke(ctx)

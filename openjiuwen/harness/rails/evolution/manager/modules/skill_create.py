@@ -27,7 +27,10 @@ SKILL_CREATE_MODULE_ID = "skill_create"
 
 _CREATION_ACTION_TERMS = (
     "创建",
+    "新建",
     "沉淀",
+    "固化为",
+    "做成",
     "create",
     "creation",
     "capture",

@@ -58,6 +58,7 @@ from openjiuwen.agent_evolving.ttse.success import (
 from openjiuwen.agent_evolving.ttse.trajectory_adapter import count_tool_calls
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
+from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.memory.lite.embeddings import EmbeddingProvider
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
 from openjiuwen.harness.prompts.sections import SectionName
@@ -134,12 +135,21 @@ def _is_internal_followup_text(text: str) -> bool:
     return UNIFIED_EVOLUTION_FOLLOW_UP_TAG in raw or TTSE_REVIEW_FOLLOWUP_TAG in raw
 
 
+def _is_interactive_input_repr(text: str) -> bool:
+    """Return True when ``text`` is a stringified InteractiveInput resume payload."""
+    stripped = str(text or "").strip()
+    return (
+        stripped.startswith("user_inputs=")
+        and ("raw_inputs=" in stripped or "interrupt_answers=" in stripped)
+    )
+
+
 def _is_system_injected_user_text(text: str) -> bool:
     """Return True for runtime-injected user-role wrappers (reminders, attachments, follow-ups)."""
     stripped = str(text or "").strip()
     if not stripped:
         return True
-    if _is_internal_followup_text(stripped):
+    if _is_internal_followup_text(stripped) or _is_interactive_input_repr(stripped):
         return True
     lowered = stripped.lower()
     return lowered.startswith(("<system-reminder>", "<context-attachment>", "<ttse_catalog>"))
@@ -407,9 +417,14 @@ class TTSEEvolutionModule(EvolutionModule):
         self._manager = None
 
     async def on_before_invoke(self, ctx: AgentCallbackContext) -> None:
-        self._skip_review_count_this_invoke = False
+        raw_query = getattr(getattr(ctx, "inputs", None), "query", None)
+        is_interrupt_resume = isinstance(raw_query, InteractiveInput) or (
+            isinstance(raw_query, str) and _is_interactive_input_repr(raw_query)
+        )
+        if not is_interrupt_resume:
+            self._skip_review_count_this_invoke = False
         query = self._extract_query(ctx)
-        if query and not _is_internal_followup_text(query):
+        if query and not _is_system_injected_user_text(query):
             self._last_real_task_query = query
 
     def evaluate_trigger_signal(self, summary: TurnSignalSummary) -> ModuleTriggerSignal:
@@ -1076,9 +1091,18 @@ class TTSEEvolutionModule(EvolutionModule):
         if ctx is None:
             return ""
         inputs = getattr(ctx, "inputs", None)
-        query = getattr(inputs, "query", None) or getattr(inputs, "retrieval_query", None)
-        if query:
-            return str(query)
+        query = getattr(inputs, "query", None)
+        if isinstance(query, InteractiveInput):
+            return ""
+        if isinstance(query, str) and query.strip():
+            if _is_system_injected_user_text(query):
+                return ""
+            return query
+        retrieval_query = getattr(inputs, "retrieval_query", None)
+        if isinstance(retrieval_query, str) and retrieval_query.strip():
+            if _is_system_injected_user_text(retrieval_query):
+                return ""
+            return retrieval_query
         return cls._last_user_text(getattr(inputs, "messages", None))
 
     @staticmethod
