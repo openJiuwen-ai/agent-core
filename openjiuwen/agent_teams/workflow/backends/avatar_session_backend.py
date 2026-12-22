@@ -794,6 +794,16 @@ class AvatarSessionManager:
             len(messages),
         )
 
+    async def discard_unsubmitted_session(self, session_id: str) -> bool:
+        """Release an unused external session and its reserved provider identity."""
+        state = self._sessions.get(session_id)
+        if not state or not state.entry or state.submitted:
+            return False
+        await self.close_session(session_id)
+        self._external_members.discard(session_id)
+        self._external_provider.pop(session_id, None)
+        return True
+
     async def close_session(self, session_id: str) -> None:
         """Dispose one session's avatar and drop its row (idempotent)."""
         state = self._sessions.pop(session_id, None)
@@ -1217,7 +1227,9 @@ class AvatarSessionManager:
             if seed:
                 resume = True
             creds = state.fork_credentials
-            if resume and not creds and not seed and state.worker_identity:
+            restoring_expert = resume and bool(state.worker_identity)
+            has_fork_source = bool(creds) or bool(seed)
+            if restoring_expert and not has_fork_source:
                 saved = await self._external_record(state.member_name)
                 if not saved or not saved.get("pointer") or saved.get("identity") != state.worker_identity:
                     raise BackendError("Missing or mismatched external expert checkpoint", retryable=False)

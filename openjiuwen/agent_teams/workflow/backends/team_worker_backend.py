@@ -538,14 +538,10 @@ class TeamWorkerBackend(AgentBackend):
             await self._session_mgr.close_session(session_id)
 
     async def discard_unsubmitted_session(self, session_id: str) -> bool:
-        mgr = self._session_mgr
-        state = mgr._sessions.get(session_id) if mgr else None
-        if not state or not state.entry or state.submitted:
+        """Discard an external session before any request was submitted."""
+        if self._session_mgr is None:
             return False
-        await mgr.close_session(session_id)
-        mgr._external_members.discard(session_id)
-        mgr._external_provider.pop(session_id, None)
-        return True
+        return await self._session_mgr.discard_unsubmitted_session(session_id)
 
     async def aclose(self) -> None:
         """Dispose every session opened during the run (run-end teardown)."""
@@ -715,7 +711,9 @@ class TeamWorkerBackend(AgentBackend):
         """
         plan = getattr(opts, "plan", None)
         if plan:
-            return plan.model_plan.display if plan.model_plan else plan.identity.get("model") or self.describe_base_model()
+            if plan.model_plan:
+                return plan.model_plan.display
+            return plan.identity.get("model") or self.describe_base_model()
         agent_type = self.describe_agent_type(opts)
         if not agent_type:
             return None
@@ -781,8 +779,11 @@ class TeamWorkerBackend(AgentBackend):
         entry = self._expert_specs.get(ref)
         if entry is None:
             candidate = self._expert_specs.get(ref.name)
-            if ref.group == self._group or (ref.group is None and candidate is not None and candidate.group is None):
+            if ref.group == self._group:
                 entry = candidate
+            elif ref.group is None and candidate is not None:
+                if candidate.group is None:
+                    entry = candidate
         if entry is not None and (entry.member_name != ref.name or entry.group != ref.group):
             raise BackendError("Preloaded expert does not match the requested source", retryable=False)
         return entry
