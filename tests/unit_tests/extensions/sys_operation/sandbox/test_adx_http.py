@@ -860,6 +860,75 @@ def test_invoke_retries_a_resuming_environment(monkeypatch):
     assert calls[0]["headers"]["X-ADX-Processing-Timeout-Ms"] == "29000"
 
 
+@pytest.mark.parametrize("variant,should_delete", [
+    ("rejected", True), ("forwarded", False), ("missing_marker", False),
+    ("ordinary_conflict", False), ("delete_failed", True), ("already_running", False),
+    ("same_id_recreated", True), ("cache_replaced", False),
+    ("already_deleted", True), ("still_resuming", False),
+])
+def test_invoke_restore_rejection_only_recreates_on_next_call(monkeypatch, variant, should_delete):
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx
+
+    provider = _invoke_provider()
+    provider._instance = None
+    key = provider._shared_scope_key()
+    monkeypatch.setattr(adx._AdxProviderMixin, "_shared_instances", {key: ("old", "runsc", {})})
+    detail = {"code": "ENV_UNAVAILABLE", "retry": "never", "outcome": "not_started",
+              "requestForwarded": False, "message": "cannot restore"}
+    if variant == "forwarded":
+        detail["requestForwarded"] = True
+    if variant == "missing_marker":
+        detail.pop("requestForwarded")
+    if variant == "ordinary_conflict":
+        detail["code"] = "CONFLICT"
+    monkeypatch.setattr(adx, "ADX_RESUME_RETRIES", 2)
+    monkeypatch.setattr(adx, "ADX_RESUME_RETRY_SLEEP_SECONDS", 0)
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        if method == "DELETE":
+            calls.append("delete")
+            return {"delete_failed": 503, "already_deleted": 404}.get(variant, 204), {}
+        if "/api/instances" in url:
+            return 200, [{"id": "old", "status": "running" if variant == "already_running" else "paused"}]
+        if "/old/invoke" in url:
+            if "create" in calls:
+                calls.append("recreated")
+                return 200, {"exists": True}
+            if variant == "cache_replaced":
+                provider._shared_instances[key] = ("old", "runsc", {"X-Test-Replacement": "yes"})
+            calls.append("old")
+            if variant == "still_resuming":
+                return 503, {"error": {**detail, "code": "ENV_RESUMING", "retry": "same_operation"}}
+            return 409, {"error": detail}
+        if "/new/invoke" in url:
+            calls.append("new")
+            return 200, {"exists": True}
+        calls.append("create")
+        return 200, {"data": {"environmentId": "old" if variant == "same_id_recreated" else "new"}}
+
+    monkeypatch.setattr(adx, "_adx_request", fake_request)
+
+    def invoke(eid):
+        return provider._invoke(eid, "file.exists", {"path": "/workspace"}, timeout=30)
+
+    with pytest.raises(adx.AdxHttpError, match="cannot restore"):
+        provider._call_with_recreate(invoke)
+    if variant == "still_resuming":
+        assert calls == ["old", "old"]
+        assert provider._shared_instances[key][0] == "old"
+        return
+    assert calls == (["old", "delete"] if should_delete else ["old"])
+    if variant in ("rejected", "same_id_recreated", "already_deleted"):
+        assert key not in provider._shared_instances
+        assert provider._call_with_recreate(invoke) == {"exists": True}
+        assert calls == ["old", "delete", "create", "recreated" if variant == "same_id_recreated" else "new"]
+    else:
+        assert provider._shared_instances[key][0] == "old"
+        if variant == "cache_replaced":
+            assert provider._shared_instances[key][2] == {"X-Test-Replacement": "yes"}
+
+
 def test_invoke_gives_up_after_resume_retries(monkeypatch):
     from openjiuwen.extensions.sys_operation.sandbox.providers import adx
 
