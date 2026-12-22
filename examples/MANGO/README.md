@@ -5,6 +5,10 @@
 ## Demo
 Demo of MANGO in real-world financial applications.
 
+
+https://github.com/user-attachments/assets/328f8365-fea0-4c29-bb37-8714f929662c
+
+
 ## Datasets
 
 The datasets are included under the folder `\dateset`. `DROP`, `GPQA`, `GSM8K`, `HumanEval`, `MATH`, `MBPP` and `MMLU` 7 datasets are included. The file structure is:
