@@ -98,6 +98,12 @@ _SKILL_RELAY_NESTED_KEY = "__skill_relay_nested_tool_call__"
 # lifecycle tools themselves and the relay wrapper.
 _INTERCEPT_EXEMPT_TOOL_NAMES = frozenset({"skill_tool", "skill_complete", "tool_call"})
 
+# Attribute a co-mounted SysOperationRail(allow_shell=False) sets on the agent
+# so this rail's fallback bash registration defers to that policy (the string
+# mirrors SysOperationRail.SHELL_DISABLED_ATTR without a module-level import,
+# which would make skills depend on sys_operation).
+_SHELL_DISABLED_ATTR = "_sys_operation_shell_disabled"
+
 # Session state key holding disclosed skill tools, as a JSON-encoded mapping
 # ``{skill_name: [model-facing tool name, ...]}``. JSON keeps tool names that
 # contain dots from being split into nested paths by session state.
@@ -953,17 +959,23 @@ class SkillUseRail(DeepAgentRail):
         )
 
         if self.include_tools:
-            tools.extend(
-                [
-                    ReadFileTool(
-                        self.sys_operation,
-                        language=lang,
-                        agent_id=agent_id,
-                        enable_image_multimodal=enable_read_image_multimodal,
-                    ),
-                    BashTool(self.sys_operation, language=lang, agent_id=agent_id),
-                ]
+            tools.append(
+                ReadFileTool(
+                    self.sys_operation,
+                    language=lang,
+                    agent_id=agent_id,
+                    enable_image_multimodal=enable_read_image_multimodal,
+                )
             )
+            # Co-mounted SysOperationRail(allow_shell=False) marks the agent;
+            # the fallback must not re-register bash behind that policy.
+            if getattr(agent, _SHELL_DISABLED_ATTR, False):
+                logger.debug(
+                    "[SkillUseRail] shell is explicitly disabled on this agent; "
+                    "skip the fallback bash tool registration"
+                )
+            else:
+                tools.append(BashTool(self.sys_operation, language=lang, agent_id=agent_id))
 
         if self.skill_mode == self.SKILL_MODE_AUTO_LIST:
             tools.append(
