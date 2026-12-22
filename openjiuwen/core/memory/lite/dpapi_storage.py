@@ -538,12 +538,11 @@ def _iter_sql_dump(connection: sqlite3.Connection):
             "WHERE type = 'table' AND sql IS NOT NULL ORDER BY name"
         ).fetchall()
         table_names = {row[0] for row in tables}
-        rowid_tables = {
-            row[0]: row[1] == 0
-            for row in schema_cursor.execute(
-                "SELECT name, wr FROM pragma_table_list WHERE schema = 'main'"
-            )
-        }
+        rowid_tables = {}
+        for row in schema_cursor.execute(
+            "SELECT name, wr FROM pragma_table_list WHERE schema = 'main'"
+        ):
+            rowid_tables[row[0]] = row[1] == 0
         for table_name, sql in tables:
             if table_name in {"sqlite_sequence", "sqlite_stat1", "sqlite_stat4"}:
                 continue
