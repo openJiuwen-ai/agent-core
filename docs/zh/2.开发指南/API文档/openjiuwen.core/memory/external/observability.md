@@ -1,8 +1,14 @@
 # 外接记忆可观测性
 
-`openjiuwen.core.memory.external` 不提供自定义采集接口。外接记忆插件直接使用原生 OpenTelemetry。预取和后台同步由 `ExternalMemoryRail` 创建并激活 `search_memory` 和 `jiuwen.memory.sync_turn`，插件在 `prefetch`、`sync_turn` 内用 `trace.get_current_span()` 补充事件或属性。工具 Span 由工具框架创建和结束，`handle_tool_call` 不能假设 `trace.get_current_span()` 是工具，应通过 `openjiuwen.extensions.observability.span_context.get_current_tool_span()` 取得并校验。需要单独计时时，用与宿主共用的 `get_tracer(MEMORY_TRACER_NAME)` 创建子 Span，并自行结束。只写事件不需要另建子 Span。
+外接记忆插件直接使用 OpenTelemetry。`initialize` 只接收业务参数。框架负责创建和结束以下 Span，插件在方法执行期间补充业务结果。
 
-预取、工具调用和后台同步的耗时与归属由框架记录，插件只补充内部步骤和业务结果。旧的自定义 `Recorder`、`SpanHandle` 及其空实现已移除，`MemoryProvider` 不再声明采集能力，`initialize` 只接收业务参数。
+| 方法 | 写入目标 | 获取方式 |
+|---|---|---|
+| `prefetch` | 每个预取任务一条 `search_memory`，重试共用同一条 | `trace.get_current_span()` |
+| `sync_turn` | 实际执行后台保存时创建的 `jiuwen.memory.sync_turn` | `trace.get_current_span()` |
+| `handle_tool_call` | 框架已建立的工具 Span | 调用 `openjiuwen.extensions.observability.span_context.get_current_tool_span()` 并校验工具名与请求归属 |
+
+Rail 在调度时保留本轮请求根，在执行时用它指定父级。预取和保存的 Span 携带请求编号、会话编号和 Agent 模式。预取还设置 `gen_ai.operation.name=search_memory`。插件可以直接写事件。需要单独计时时，使用共享的 `get_tracer(MEMORY_TRACER_NAME)` 创建并结束自己的子 Span。
 
 ## 在当前操作上写事件
 
@@ -67,13 +73,13 @@ async def handle_tool_call(self, tool_name, args):
     return self.format_result(kept)
 ```
 
-只保护采集语句，业务调用、异常处理、返回值和重试策略保持不变。框架自行记录 `jiuwen.memory.attempt`、`jiuwen.memory.prefetch.wait` 和 `jiuwen.memory.sync.scheduled`，插件不要覆盖。写入结果按真实回执记录，方法正常返回只代表 `returned`。
+只保护采集语句。插件每次进入 `prefetch` 可以记录本次结果。预取抛错或超时后，Rail 可能重试。插件若捕获异常并返回空串，Rail 会按正常返回处理，需由插件在返回前区分查询失败和未命中。写入结果按服务回执记录。
 
 ## 为内部步骤单独计时
 
 用 `openjiuwen.extensions.observability.setup.get_tracer` 与 `MEMORY_TRACER_NAME` 获取与宿主共用的原生 Tracer。该名称用于识别需要保留到任务结束的记忆 Span。生产插件不要配置全局 TracerProvider，也不要自行刷新或关闭导出器。
 
-自建子 Span 时显式传入 `context=trace.set_span_in_context(parent)`，同时只从直接父级复制非空的 `openjiuwen.request.id`、`openjiuwen.session.id` 和 `openjiuwen.agent.mode`。使用 `attributes={k: parent.attributes[k] for k in (OJ_REQUEST_ID, OJ_SESSION_ID, OJ_AGENT_MODE) if parent.attributes.get(k)}`，不复制全部属性，也不猜值。工具内使用按上节校验得到的工具 Span 作父级，预取和同步内使用当前记录 Span 作父级。JiuwenSwarm 现有 `SpanRegistryProcessor` 维持 dev-stable 行为，不做记忆专用继承和自动补挂。父级不可记录或不存在时跳过子 Span，业务仍只执行一次。
+自建子 Span 时显式传入 `context=trace.set_span_in_context(parent)`，同时只从直接父级复制非空的 `openjiuwen.request.id`、`openjiuwen.session.id` 和 `openjiuwen.agent.mode`。使用 `attributes={k: parent.attributes[k] for k in (OJ_REQUEST_ID, OJ_SESSION_ID, OJ_AGENT_MODE) if parent.attributes.get(k)}`，不复制全部属性，也不猜值。工具内使用按上节校验得到的工具 Span 作父级，预取和同步内使用当前记录 Span 作父级。JiuwenSwarm 现有 `SpanRegistryProcessor` 维持 dev-stable 行为，不做记忆专用继承和自动补挂。父级不可记录或不存在时跳过子 Span，不改变原有业务调用次数。
 
 ```python
 from contextlib import ExitStack, suppress
@@ -117,9 +123,11 @@ async def search_with_scope(self, query, parent):
 
 ## 没有有效目标或采集失败时
 
-预取和同步由 Rail 激活。激活失败时，本次调用内屏蔽已绑定的根 Span 和原生当前 Span，离开作用域后恢复。此时 `trace.get_current_span()` 返回无效 Span，`is_recording()` 为假。
+预取和同步缺少有效父级、未采样或创建 Span 失败时，Rail 临时屏蔽外层 Span 和请求绑定，退出时恢复。插件发现当前 Span 的 `is_recording()` 为假时，继续执行业务并跳过采集。
 
-工具调用不能假设 `trace.get_current_span()` 是工具。无法取得绑定根、工具 Span 不存在或已结束、工具名不符、跨 Trace、请求编号冲突，或者读取属性出错时，跳过采集并继续执行业务。业务方法仍只执行一次，异常与取消照常传播。创建子 Span 前先检查父级 `is_recording()`，没有可靠父级时不要创建子 Span，不创建孤儿记录，也不操作框架 Span 生命周期。
+工具调用中的当前 Span 可能是 Agent。若找不到有效工具 Span、工具名不符、请求归属冲突或读取属性失败，跳过采集。保持原有调用次数、返回值和异常行为。
+
+预取重试耗尽、保存抛错或运行中的任务取消，都会使对应的 Span 标为 `ERROR`。前台等待 0.3 秒后结束等待不会改变预取的状态。
 
 ## 数据约束
 
