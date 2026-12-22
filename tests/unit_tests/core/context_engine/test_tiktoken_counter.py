@@ -156,14 +156,18 @@ def test_low_detail_requests_cost_flat_low_rate() -> None:
     assert low - base == 85
 
 
-def test_data_url_inside_plain_string_content_does_not_balloon() -> None:
-    """The ballooning bug through a side door: a data URL pasted into ordinary
-    string content (tool results, logs) must be counted as a placeholder, not
-    as tens of thousands of base64 'text' tokens."""
+def test_data_url_inside_plain_string_content_is_priced_verbatim() -> None:
+    """Plain string content reaches the model verbatim, so a data URL pasted
+    into ordinary text (tool results, logs) is priced as the text it is: far
+    above the placeholder form, and growing with the payload length."""
     counter = _counter()
     embedded = counter.count_messages([UserMessage(content=f"see screenshot: {_FAKE_DATA_URL} end")])
     clean = counter.count_messages([UserMessage(content="see screenshot: [image:data-url-omitted] end")])
-    assert embedded == clean
+    assert embedded > clean * 100
+
+    longer_url = "data:image/jpeg;base64," + ("A" * 400_000)
+    longer = counter.count_messages([UserMessage(content=f"see screenshot: {longer_url} end")])
+    assert longer > embedded
 
 
 def test_data_url_inside_unknown_block_does_not_balloon() -> None:
