@@ -202,7 +202,13 @@ class AsyncTaskCancelTool(TeamTool):
         if not task_id:
             return ToolOutput(success=False, error="'task_id' is required")
         try:
-            ok = await self._parent_agent.async_tool_runtime.cancel(task_id)
+            controller = getattr(self._parent_agent, "background_task_controller", None)
+            cancel_by_task = getattr(controller, "cancel_by_task_id", None)
+            ok = False
+            if callable(cancel_by_task):
+                ok = await cancel_by_task(task_id, native=self._parent_agent)
+            if not ok:
+                ok = await self._parent_agent.async_tool_runtime.cancel(task_id)
         except Exception as exc:  # noqa: BLE001 - always return a ToolOutput
             team_logger.error("[async_task_cancel] failed: %s", exc, exc_info=True)
             return ToolOutput(success=False, error=f"Internal error: {exc}")
