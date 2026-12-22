@@ -472,6 +472,16 @@ def test_forced_sql_fallback_migration_commit_reopen_fts_embedding_and_format(tm
     assert not Path(str(database) + "-journal").exists()
 
 
+def test_sql_dump_rejects_unknown_rowid_layout():
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute("CREATE TABLE chunks (id TEXT)")
+        with pytest.raises(MemoryEnvelopeError, match="rowid layout"):
+            list(dpapi_storage._iter_table_inserts(connection.cursor(), connection.cursor(), "chunks", None))
+    finally:
+        connection.close()
+
+
 def test_forced_sql_fallback_orphaned_empty_sqlite_sequence_reopens(tmp_path, monkeypatch):
     force_sql_dump_fallback(monkeypatch, block_native_methods=True)
     memory_root = tmp_path / "memory"

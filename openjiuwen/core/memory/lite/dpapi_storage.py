@@ -502,12 +502,14 @@ def _sql_value_literal(value: object) -> str:
     raise MemoryEnvelopeError(f"Unsupported SQLite value type: {type(value).__name__}")
 
 
-def _iter_table_inserts(schema_cursor, data_cursor, table_name: str, has_rowid: bool):
+def _iter_table_inserts(schema_cursor, data_cursor, table_name: str, has_rowid: Optional[bool]):
     quoted_name = _quote_sql_identifier(table_name)
     columns = schema_cursor.execute(f"PRAGMA table_info({quoted_name})").fetchall()
     column_names = [row[1] for row in columns]
     if not column_names:
         return
+    if has_rowid is None:
+        raise MemoryEnvelopeError(f"Could not determine SQLite rowid layout for table: {table_name}")
     select_names = list(column_names)
     if has_rowid:
         lower_names = {name.lower() for name in column_names}
@@ -556,7 +558,7 @@ def _iter_sql_dump(connection: sqlite3.Connection):
                 schema_cursor,
                 data_cursor,
                 table_name,
-                rowid_tables[table_name],
+                rowid_tables.get(table_name),
             )
 
         if "sqlite_sequence" in table_names:
@@ -569,7 +571,7 @@ def _iter_sql_dump(connection: sqlite3.Connection):
                     schema_cursor,
                     data_cursor,
                     "sqlite_sequence",
-                    rowid_tables["sqlite_sequence"],
+                    rowid_tables.get("sqlite_sequence"),
                 )
 
         schema_objects = schema_cursor.execute(
