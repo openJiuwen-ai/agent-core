@@ -189,6 +189,7 @@ test = [
     "aiosqlite>=0.22.1",
     "tree-sitter>=0.25.0,<0.26.0",
     "tree-sitter-bash>=0.25.0,<0.26.0",
+    "fakeredis>=2.0",
 ]
 
 # Linting & formatting

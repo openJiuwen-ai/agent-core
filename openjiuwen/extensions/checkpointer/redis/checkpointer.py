@@ -31,6 +31,10 @@ from openjiuwen.core.session.checkpointer import (
     CheckpointerFactory,
     CheckpointerProvider,
 )
+from openjiuwen.core.session.checkpointer.step_storage import (
+    AgentStepStorage,
+    StepResume,
+)
 from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
 from openjiuwen.extensions.checkpointer.redis.storage import (
     AgentStorage,
@@ -361,6 +365,7 @@ class RedisCheckpointer(Checkpointer):
         self._agent_group_storage = AgentGroupStorage(redis_store, ttl)
         self._workflow_storage = WorkflowStorage(redis_store, ttl)
         self._graph_state = GraphStore(redis_store, ttl)
+        self._step_storage = AgentStepStorage(redis_store, serializer="pickle")
 
     async def pre_agent_execute(self, session: BaseSession, inputs):
         agent_id = session.agent_id()  # type: ignore[attr-defined]
@@ -513,3 +518,32 @@ class RedisCheckpointer(Checkpointer):
 
     def graph_store(self):
         return self._graph_state
+
+    async def save_agent_step(
+        self,
+        session: BaseSession,
+        iteration: int,
+        query: str = "",
+        final: bool = False,
+    ) -> None:
+        await self._step_storage.append(
+            session,
+            kind="final" if final else "step",
+            iteration=iteration,
+            query=query,
+        )
+
+    def begin_agent_steps(self, session: BaseSession) -> StepResume | None:
+        return self._step_storage.begin(session)
+
+    def peek_agent_step_resume(self, session: BaseSession) -> StepResume | None:
+        return self._step_storage.peek_resume(session)
+
+    async def end_agent_steps(self, session: BaseSession, interrupted: bool) -> None:
+        await self._step_storage.end(session, interrupted=interrupted)
+
+    def settle_agent_steps(self, session: BaseSession) -> None:
+        self._step_storage.settle(session)
+
+    def forget_agent_steps(self, session_id: str) -> None:
+        self._step_storage.forget_session(session_id, force=False)
