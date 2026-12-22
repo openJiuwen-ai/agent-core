@@ -1310,7 +1310,7 @@ class _AdxProviderMixin:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[adx] could not confirm paused environment %s: %s", environment_id, exc)
                 return False
-            # This is a state recheck, not an atomic condition on ADX's DELETE.
+            # A concurrent wake can still occur between this state check and ADX's DELETE.
             headers = cached[2] if cached is not None else self._auth_headers
             if not _delete_environment(self._base_url(), environment_id, headers):
                 return False
