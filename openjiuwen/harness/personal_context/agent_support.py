@@ -7,6 +7,7 @@ the validated result (or the clean redo) has completed.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import os
@@ -17,7 +18,7 @@ import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import ContextEngineConfig
@@ -698,6 +699,35 @@ def _make_agent(
     return agent, rails, context_workspace
 
 
+_T = TypeVar("_T")
+
+
+async def _cancel_safe_to_thread(
+    function: Callable[..., _T],
+    /,
+    *args: object,
+    **kwargs: object,
+) -> _T:
+    """Wait for thread I/O to settle before propagating caller cancellation."""
+
+    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            if cancellation is None:
+                cancellation = error
+        except BaseException:
+            if cancellation is None:
+                raise
+    if cancellation is not None:
+        with contextlib.suppress(BaseException):
+            task.result()
+        raise cancellation
+    return task.result()
+
+
 async def _maybe_await(value: object) -> object:
     if inspect.isawaitable(value):
         return await value
@@ -916,7 +946,7 @@ async def _cleanup_runtime(
             pass
 
     if context_workspace is not None:
-        _remove_tree(context_workspace, ignore_errors=True)
+        await _cancel_safe_to_thread(_remove_tree, context_workspace, ignore_errors=True)
 
 
 def _copy_tree_contents(source: Path, target: Path) -> None:
@@ -1049,7 +1079,8 @@ async def _invoke_and_validate(
         else:
             raise
     try:
-        validation = await _maybe_await(validate_result(text, sandbox))
+        result = await _cancel_safe_to_thread(validate_result, text, sandbox)
+        validation = await _maybe_await(result)
     except asyncio.CancelledError:
         raise
     except BaseError:
@@ -1170,8 +1201,18 @@ async def run_personal_context_agent(
     except BaseError:
         history_closed = False
 
-    try:
+    baseline = None
+
+    def snapshot() -> None:
+        nonlocal baseline
         baseline = _snapshot_sandbox(sandbox)
+
+    try:
+        await _cancel_safe_to_thread(snapshot)
+    except asyncio.CancelledError:
+        if baseline is not None:
+            await _cancel_safe_to_thread(_discard_baseline, baseline)
+        raise
     except Exception as exc:
         raise _agent_error("agent sandbox baseline failed", fallback_allowed=False) from exc
     agent: object | None = None
@@ -1280,14 +1321,19 @@ async def run_personal_context_agent(
         callbacks = []
         callback_state = None
         context_workspace = None
-        try:
+
+        def restore_attempt() -> None:
+            # Cancellation must not leave retry metadata pointing at the discarded sandbox.
             _restore_sandbox(sandbox, baseline)
             if relocations is not None:
                 relocations.clear()
                 relocations.update(initial_relocations)
+            messages[:] = original_messages
+
+        try:
+            await _cancel_safe_to_thread(restore_attempt)
         except Exception as exc:
             raise _agent_error("agent sandbox restore failed", fallback_allowed=False) from exc
-        messages[:] = original_messages
 
         model, agent, rails, context_workspace = create_agent()
         callbacks, callback_state = await _register_agent_callbacks(
@@ -1342,15 +1388,21 @@ async def run_personal_context_agent(
     except Exception as exc:
         raise _agent_error() from exc
     finally:
-        await _cleanup_runtime(
-            agent, rails, session_id, callbacks, callback_state, context_workspace=context_workspace,
-        )
         try:
-            _make_tree_writable(baseline)
-        except OSError:
-            # Cleanup must not replace the Agent result or its real failure.
-            pass
-        _remove_tree(baseline, ignore_errors=True)
+            await _cleanup_runtime(
+                agent, rails, session_id, callbacks, callback_state, context_workspace=context_workspace,
+            )
+        finally:
+            await _cancel_safe_to_thread(_discard_baseline, baseline)
+
+
+def _discard_baseline(baseline: Path) -> None:
+    try:
+        _make_tree_writable(baseline)
+    except OSError:
+        # Cleanup must not replace the Agent result or its real failure.
+        pass
+    _remove_tree(baseline, ignore_errors=True)
 
 
 __all__ = ["run_personal_context_agent", "trim_personal_context_messages", "validate_personal_context_messages"]

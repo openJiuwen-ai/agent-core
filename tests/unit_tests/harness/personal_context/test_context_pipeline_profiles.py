@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, cast
@@ -7082,6 +7083,64 @@ async def test_pcs_migration_rollback_cannot_acknowledge_a_restored_deletion(
     assert (context / "主题乙" / "新页.md").is_file()
 
 
+@pytest.mark.asyncio
+async def test_pipeline_requests_loop_turn_only_from_background(monkeypatch) -> None:
+    loop = asyncio.get_running_loop()
+    owner = threading.get_ident()
+    calls = []
+    original = loop.call_soon_threadsafe
+
+    def record(callback, *args, **kwargs):
+        if isinstance(getattr(callback, "__self__", None), threading.Event):
+            calls.append(threading.get_ident())
+        return original(callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_soon_threadsafe", record)
+    checkpoint = context_pipeline._make_background_turn()
+    checkpoint()
+    assert not calls
+    token = context_pipeline._background_turn.set(checkpoint)
+    try:
+        await asyncio.to_thread(
+            context_pipeline._capacity_constrained_clusters,
+            {"a": {"word": 1.0}, "b": {"word": 1.0}}, max_members=2, target_members=2,
+        )
+    finally:
+        context_pipeline._background_turn.reset(token)
+    assert calls and owner not in calls
+
+
+def test_description_split_preserves_navigation_sources_only_on_verified_pages(tmp_path: Path) -> None:
+    start = _pcs_migration_context(tmp_path / "original", ("主题甲", "主题乙"))
+    sources = start.parent / "source-meta"
+    source = _write_atomic_source(sources, locator="file:///notes/old.md")
+    page = "主题甲/原页.md"
+    moved = "主题乙/新页.md"
+    description = "主题甲/description.md"
+    link = _source_link(page_relative=page, final_context_root=start, source_root=sources, source_id=source)
+    nav = f"{context_pipeline._DIRECTORY_DESCRIPTION_START}\n[原页](原页.md)\n{context_pipeline._DIRECTORY_DESCRIPTION_END}"
+    _write_context_pages(start, {description: f"# 甲\n\n{nav}\n", page: f"# 原页\n\n{link}\n"})
+    candidate = tmp_path / "candidate"
+    _write_context_pages(candidate, {description: "# 甲\n", moved: f"# 新页\n\n{link}\n"})
+    args = dict(
+        baseline_root=start, context_root=candidate, final_context_root=start, source_root=sources,
+        original_relative=description, target=description, moves={page: moved},
+    )
+    assert context_pipeline._agent_move_keeps_sources(**args)
+    _write_context_pages(candidate, {page: f"# 原页\n\n{link}\n"})
+    assert not context_pipeline._agent_move_keeps_sources(**{**args, "moves": {"other.md": moved}})
+    (candidate / page).unlink()
+    other = "主题甲/推荐.md"
+    related = f"{context_pipeline._RELATED_START}\n[推荐](推荐.md)\n{context_pipeline._RELATED_END}"
+    _write_context_pages(start, {description: f"# 甲\n\n{nav}\n\n{related}\n", other: f"# 推荐\n\n{link}\n"})
+    assert not context_pipeline._agent_move_keeps_sources(**{**args, "moves": {other: moved}})
+    (start / description).write_text(f"# 甲\n\n{link}\n\n{nav}\n", encoding="utf-8")
+    assert not context_pipeline._agent_move_keeps_sources(**args)
+    (start / description).write_text(f"# 甲\n\n{nav}\n", encoding="utf-8")
+    (candidate / moved).write_text("# 新页\n", encoding="utf-8")
+    assert not context_pipeline._agent_move_keeps_sources(**args)
+
+
 def test_pcs_migration_source_attribution_cannot_be_bypassed_by_a_move_record(tmp_path: Path) -> None:
     start = _pcs_migration_context(tmp_path / "original", ("主题甲", "主题乙"))
     sources = start.parent / "source-meta"
@@ -7114,3 +7173,60 @@ def test_pcs_migration_source_attribution_cannot_be_bypassed_by_a_move_record(tm
     with pytest.raises(BaseError, match="lost the sources") as raised:
         _pcs_migration_candidate(start, candidate, sources, moves=moves)
     assert raised.value.details["organization_diagnostic"]["reason"] == "move_sources_lost"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["rules", "balanced", "agent"])
+async def test_publication_allows_loop_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str,
+) -> None:
+    from openjiuwen.harness.personal_context import _publication, context_guidance
+
+    service = ContextPipelineService(home=tmp_path, config=_config(profile), input_queue=asyncio.Queue())
+    sandbox = tmp_path / "sandbox"
+    root = sandbox / "context"
+    (root / "topic").mkdir(parents=True)
+    source_root = tmp_path / "workspace" / "source-meta"
+    source_id = _write_atomic_source(source_root)
+    link = _source_link(
+        page_relative="topic/note.md", final_context_root=tmp_path / "workspace" / "context",
+        source_root=source_root, source_id=source_id,
+    )
+    (root / "description.md").write_text("# Context\n\n- [Topic](topic/description.md)\n", encoding="utf-8")
+    (root / "topic/description.md").write_text("# Topic\n\n- [Note](note.md)\n", encoding="utf-8")
+    (root / "topic/note.md").write_text(f"# Note\n\nBody.\n\n{link}\n", encoding="utf-8")
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    observed = set()
+
+    def guard(module: Any, name: str) -> None:
+        original = getattr(module, name)
+
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            # Check before waiting so a direct call on the loop fails immediately.
+            assert threading.get_ident() != loop_thread, name
+            if name not in observed:
+                heartbeat = threading.Event()
+                loop.call_soon_threadsafe(heartbeat.set)
+                heartbeat.wait()
+                observed.add(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, checked)
+
+    checks = {
+        context_pipeline: ("_related_page_fields", "_related_rankings", "_render_context_navigation",
+                           "_validate_candidate", "_validate_reference_graph"),
+        context_guidance: ("try_refresh_guidance",),
+        _publication: ("commit_publication",),
+    }
+    for module, names in checks.items():
+        for name in names:
+            guard(module, name)
+    await service._publish_processed(
+        service_id="local", run_id="publish", batch=_batch(), sandbox=sandbox, alias_targets={},
+        processed={"_filesystem_candidate_prepared": True, "_filesystem_candidate_profile": profile,
+                   "_agent_changed_context_paths": {"topic/note.md", "topic/description.md", "description.md"}},
+    )
+    assert observed == {name for names in checks.values() for name in names}
+    assert "Body." in (tmp_path / "workspace" / "context" / "topic/note.md").read_text(encoding="utf-8")

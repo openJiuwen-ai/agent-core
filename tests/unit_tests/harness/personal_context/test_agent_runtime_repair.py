@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from typing import Any, cast
 
@@ -81,6 +82,13 @@ async def test_length_stop_continues_same_agent_before_validation(
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
     validation_calls: list[str] = []
+    loop_thread = threading.get_ident()
+
+    def validate(text: str, _path: Path) -> list[str]:
+        assert threading.get_ident() != loop_thread
+        validation_calls.append(text)
+        return []
+
     messages = [UserMessage(content="build context")]
 
     output = await agent_support.run_personal_context_agent(
@@ -88,7 +96,7 @@ async def test_length_stop_continues_same_agent_before_validation(
         model_request=cast(Any, object()),
         sandbox_path=sandbox,
         messages=messages,
-        validate_result=lambda text, _path: validation_calls.append(text) or [],
+        validate_result=validate,
     )
 
     agent = created["agents"][0]

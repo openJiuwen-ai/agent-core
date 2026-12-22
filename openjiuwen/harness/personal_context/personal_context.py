@@ -2441,6 +2441,13 @@ class PersonalContext:
         retry_quarantined: bool = False,
     ) -> None:
         normal_started = asyncio.get_running_loop().time()
+        # Prepare the optional helper while collection runs. Never await its imports here.
+        try:
+            from .context_capacity import _warm_capacity_worker
+
+            _warm_capacity_worker(self._home)
+        except Exception as exc:
+            logger.warning("PersonalContext capacity warmup deferred (%s)", type(exc).__name__)
         config = self._service_config(service_id)
         # Model selection is immutable for this run, including partial retention.
         visual_config = self._config
