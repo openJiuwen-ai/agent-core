@@ -150,6 +150,15 @@ def _load_encoding(encoding_name: str, loader):
     return loader(encoding_name)
 
 
+def _load_and_publish_encoding(encoding_name: str, loader):
+    """Publish successful default loads under the existing lock, including LRU hits."""
+    global _warmed_default
+    encoding = _load_encoding(encoding_name, loader)
+    if encoding_name == _DEFAULT_ENCODING_NAME:
+        _warmed_default = (loader, encoding)
+    return encoding
+
+
 def warmed_default_encoding():
     """Return only the already loaded vocabulary. Never import, take the load lock or perform I/O."""
     cached = _warmed_default
@@ -167,7 +176,6 @@ def warm_up_default_encoding() -> None:
     cooldown negative-cache keeps later sessions from re-paying the timeout,
     and the first real use retries after the cooldown window.
     """
-    global _warmed_default
     if _vocab_cooldown_active():
         return
     try:
@@ -177,8 +185,7 @@ def warm_up_default_encoding() -> None:
             _note_vocab_failure("warmup_lock_timeout")
             return
         try:
-            loader = tiktoken.get_encoding
-            _warmed_default = (loader, _load_encoding(_DEFAULT_ENCODING_NAME, loader))
+            _load_and_publish_encoding(_DEFAULT_ENCODING_NAME, tiktoken.get_encoding)
         finally:
             _ENCODING_LOAD_LOCK.release()
         _note_vocab_success()
@@ -300,7 +307,7 @@ class TiktokenCounter(TokenCounter):
                             self.measurement_source = "tiktoken_fallback"
                         if self.measurement_fallback_reason is None:
                             self.measurement_fallback_reason = "model_not_registered"
-                self._enc = _load_encoding(enc_name, tiktoken.get_encoding)
+                self._enc = _load_and_publish_encoding(enc_name, tiktoken.get_encoding)
             finally:
                 _ENCODING_LOAD_LOCK.release()
             self.measurement_tokenizer = getattr(self._enc, "name", default_encoding)
