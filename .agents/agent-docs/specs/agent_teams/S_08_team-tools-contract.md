@@ -37,7 +37,7 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/tools/` |
-| 最近一次修订日期 | 2026-12-04 |
+| 最近一次修订日期 | 2026-12-22 |
 | 关联 feature | F_10_temporary-leader-clean-team-stream-end.md、F_13_human-agent-send-message.md、F_24_agent-time-awareness.md、F_38_team-teammate-worktree-isolation-agenttool.md、F_55_create-task-atomic-graph-and-depended-by-contract.md、F_57_tool-variants-and-templated-descriptions.md、F_59_condition-named-task-state-machine-with-verify-gate.md、F_62_scheduled-dispatch-runtime-and-review-voting.md、F_64_message-channel-policy-and-content-size-guard.md、F_75_fork-context-inheritance.md、F_76_leader-progressive-policy-disclosure.md、F_82_reassign-before-a-task-starts.md、F_109_send-message-recipient-parameter-split.md、F_113_external-harness-builtin-model-selection.md、F_118_task-scoped-member-lifetime.md、F_119_scheduled-completion-handoff-via-note.md、F_120_autonomous-completion-summary-and-note.md、F_123_team-tools-direct-under-progressive-exposure.md、F_125_team-expert-catalog-and-spawn.md、F_20261022_2319_inline-member-worktree-isolation.md、F_128_scheduled-member-subtasks.md、F_129_task-revision-and-staleness.md |
 
 ## 范围 / 边界
@@ -227,10 +227,12 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     "活跃" = `{PLANNING, IN_PROGRESS, IN_REVIEW}`——三个 owned 非终态处境（plan 闸 / 执行 /
     verify 闸），两模式统一（见 F_59）。
     `ClaimTaskTool`（teammate 自认领）、`UpdateTaskTool`（leader 指派）、
-    `TeamTaskManager.start_task`（调度器开工）在写状态前经
+    `TeamTaskManager.start_task`（调度器开工）、`TeamTaskManager.submit_plan`（plan 闸预留
+    `PENDING → PLANNING` 与同一任务的 re-plan 同受检）、`TeamTaskManager.approve_plan`（仅
+    `approved=True`——批准即 `PLANNING → IN_PROGRESS`；驳回不改任务状态，不受限）在写状态前经
     `TeamTaskManager.get_other_active_task_id(member, exclude_task_id)`（DB 层单列 `task_id`
     投影 + `LIMIT 1` 的存在性探测，`status IN (PLANNING, IN_PROGRESS, IN_REVIEW)`，不物化该成员
-    的全部活跃行）校验，命中即拒绝（`exclude_task_id` 放行幂等 re-claim / re-assign / re-start
+    的全部活跃行）校验，命中即拒绝（`exclude_task_id` 放行幂等 re-claim / re-assign / re-start / re-plan
     同一任务）；`UpdateTaskTool` 的校验落在改派**之前**，
     拒绝时原任务与当前 owner 均不受扰动。改派已有 owner 的任务走
     `TeamTaskManager.reassign`——DAO 层**原子 CAS 交换 assignee**。执行中的任务转为归新负责人所有的 `PENDING`，
