@@ -981,15 +981,16 @@ def test_local_files_rejects_subtitle_larger_than_one_mib_before_reading(tmp_pat
     root.mkdir()
     (root / "large.srt").write_bytes(b"x" * (1024 * 1024 + 1))
 
-    read_called = False
+    opened = []
+    original_open = Path.open
 
-    def unexpected_read(_path: Path):
-        nonlocal read_called
-        read_called = True
-        raise AssertionError("oversized file must be rejected before read_bytes")
+    def track_open(path, *args, **kwargs):
+        if path == root / "large.srt":
+            opened.append(path)
+        return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", unexpected_read)
+    monkeypatch.setattr(Path, "open", track_open)
     batches = asyncio.run(_batches(LocalFilesFetchService(_config(root), home=tmp_path / "home")))
     assert batches[0].items == ()
     assert batches[0].failures[0]["code"] == StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code
-    assert read_called is False
+    assert opened == []

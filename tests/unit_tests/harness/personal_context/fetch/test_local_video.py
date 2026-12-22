@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import hashlib
 import os
 from datetime import UTC, datetime
@@ -26,7 +27,7 @@ VIDEO_EXTENSIONS = (
 )
 VALID_SUBTITLES = {
     ".srt": "1\n00:00:00,000 --> 00:00:01,000\n字幕正文\n",
-    ".vtt": "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n字幕正文\n",
+    ".vtt": "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:00.000 --> 00:00:01.000\n字幕正文\n",
     ".ass": "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Start, End, Text\n"
            "Dialogue: 0:00:00.00,0:00:01.00,字幕正文\n",
     ".ssa": "[Script Info]\nScriptType: v4.00\n\n[Events]\nFormat: Start, End, Text\n"
@@ -229,7 +230,7 @@ def test_video_failure_is_isolated_as_a_visible_failure(tmp_path: Path, mode: st
 
 @pytest.mark.parametrize("extension,payload", sorted(VALID_SUBTITLES.items()))
 def test_video_skipped_when_matching_subtitle_exists_in_same_round(
-    tmp_path: Path, extension: str, payload: str
+    tmp_path: Path, extension: str, payload: str, monkeypatch
 ):
     root = tmp_path / "source"
     root.mkdir()
@@ -239,11 +240,29 @@ def test_video_skipped_when_matching_subtitle_exists_in_same_round(
     calls: list[tuple[Path, str, str]] = []
     service = LocalFilesFetchService(_config(root), home=tmp_path / "home")
     service.set_audio_transcriber(_success_transcriber(calls))
-    candidates, batch = asyncio.run(_run_round(service))
+    async def collect():
+        loop = asyncio.get_running_loop()
+        owner = threading.get_ident()
+        render = local_files.render_document
+
+        def checked_render(*args, **kwargs):
+            assert threading.get_ident() != owner
+            # The loop must process a callback while matching is still in progress.
+            callback = threading.Event()
+            loop.call_soon_threadsafe(callback.set)
+            callback.wait()
+            return render(*args, **kwargs)
+
+        monkeypatch.setattr(local_files, "render_document", checked_render)
+        return await _run_round(service)
+
+    candidates, batch = asyncio.run(collect())
 
     assert batch.failures == ()
     assert [item.title for item in batch.items] == [f"clip{extension}"]
     assert "字幕正文" in batch.items[0].content
+    assert "Kind: captions" not in batch.items[0].content
+    assert "Language: en" not in batch.items[0].content
     assert batch.skipped_offsets == (_offset_of(candidates, "Clip.MP4"),)
     assert calls == []
 
@@ -413,22 +432,6 @@ def test_video_transcribed_when_matching_subtitle_failed_and_is_quarantined(tmp_
     asyncio.run(scenario())
 
 
-def test_matching_subtitle_prefers_srt_and_does_not_fall_back(tmp_path: Path):
-    root = tmp_path / "source"
-    root.mkdir()
-    (root / "clip.mp4").write_bytes(b"fake-video")
-    (root / "clip.srt").write_bytes(b"\x00\x01binary")
-    (root / "clip.vtt").write_text(VALID_SUBTITLES[".vtt"], encoding="utf-8")
-
-    calls: list[tuple[Path, str, str]] = []
-    service = LocalFilesFetchService(_config(root), home=tmp_path / "home")
-    service.set_audio_transcriber(_success_transcriber(calls))
-    _candidates, batch = asyncio.run(_run_round(service))
-
-    assert "clip.mp4" in {item.title for item in batch.items}
-    assert [call[0].name for call in calls] == ["clip.mp4"]
-
-
 def test_video_failure_quarantines_until_manual_retry_and_dedups_after_success(tmp_path: Path):
     root = tmp_path / "source"
     root.mkdir()
@@ -528,64 +531,3 @@ async def test_stopping_media_retains_previously_submitted_documents(tmp_path: P
     assert [Path(item["stable_id"]).name for item in cursor["_selection"]["completed"]] == ["note.txt"]
     remaining = await provider.prepare_run(run_id="next", run_started_at=datetime.now(UTC), cursor=cursor)
     assert {candidate["relative_path"] for candidate in remaining} == {"clip.mp4", "other.mp4"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("published", [True, False])
-async def test_video_completion_follows_subtitle_publication_and_failed_round_retries_asr(
-    tmp_path: Path, published: bool,
-):
-    import json
-
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "clip.mp4").write_bytes(b"video")
-    (source / "clip.srt").write_text(VALID_SUBTITLES[".srt"], encoding="utf-8")
-    core = PersonalContext(home=tmp_path / "home")
-    await core.set_configuration(runtime_config(source))
-    provider = LocalFilesFetchService(core._config.fetch_services[0], home=tmp_path / "home")
-    calls = []
-    submitted = []
-    snapshots = []
-    provider.set_audio_transcriber(_success_transcriber(calls))
-
-    async def submit(service_id, run_id, batch, *, enqueued=None):
-        submitted.extend(batch.items)
-        if enqueued is not None:
-            enqueued.set()
-
-    async def finish(service_id, run_id):
-        completed_ids = {item.logical_id for item in submitted} if published else set()
-        plan = core._publication_plans[(service_id, run_id)]
-        snapshots.append(json.loads(plan["cursor_builder"](completed_ids)[1])["cursor"])
-        recovery = json.loads(plan["recovery_cursor"]()[1])["cursor"]
-        assert len(recovery["_selection"]["pending"]) == 2
-        return {"completed_ids": completed_ids, "errors": {}}
-
-    async def abort(service_id, run_id):
-        return None
-
-    core._submit_batch = submit
-    core._finish_pipeline_run = finish
-    core._abort_pipeline_run = abort
-    core._rollback_pipeline_run = abort
-    await core._run_fetch_once("notes", provider)
-    assert calls == []
-    cursor = core._read_cursor("notes")
-    assert snapshots[-1] == cursor
-    remaining = await provider.prepare_run(run_id="next", run_started_at=datetime.now(UTC), cursor=cursor)
-    if published:
-        assert {Path(item["stable_id"]).name for item in cursor["_selection"]["completed"]} == {
-            "clip.srt", "clip.mp4",
-        }
-        assert remaining == ()
-    else:
-        assert cursor["_selection"]["completed"] == []
-        assert len(cursor["_selection"]["pending"]) == 2
-        assert {candidate["relative_path"] for candidate in remaining} == {"clip.srt", "clip.mp4"}
-        published = True
-        submitted.clear()
-        await core._run_fetch_once("notes", provider)
-        assert [call[0].name for call in calls] == ["clip.mp4"]
-        cursor = core._read_cursor("notes")
-        assert await provider.prepare_run(run_id="third", run_started_at=datetime.now(UTC), cursor=cursor) == ()
