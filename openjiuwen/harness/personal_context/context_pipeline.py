@@ -23,7 +23,9 @@ import tempfile
 import threading
 import unicodedata
 import uuid
+from array import array
 from collections import Counter
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Awaitable, Callable, Collection, Iterable, Mapping, NoReturn, Sequence, TypeVar, cast
@@ -1140,7 +1142,7 @@ def _queue_item_completion(item: object) -> asyncio.Future[None] | None:
 
 
 @contextlib.asynccontextmanager
-async def _publication_lock(lock: asyncio.Lock):
+async def _publication_lock(lock: asyncio.Lock, baseline):
     """Never leave another operation waiting indefinitely for publication."""
     try:
         async with asyncio.timeout(0.5):
@@ -1148,7 +1150,12 @@ async def _publication_lock(lock: asyncio.Lock):
     except TimeoutError as exc:
         raise _publish_error("context publication is busy; retry later") from exc
     try:
-        yield
+        session = _related_index.get()
+        if session is None:
+            with _ranking_session(baseline) as ranking:
+                yield ranking
+        else:
+            yield session
     finally:
         lock.release()
 
@@ -3304,10 +3311,24 @@ def _retain_related_blocks(context_root: Path) -> set[str]:
     return changed
 
 
+# One transaction per candidate. Only a committed publication replaces the service baseline.
+_related_index: ContextVar[dict | None] = ContextVar("pcs_related_index", default=None)
+
+
+@contextlib.contextmanager
+def _ranking_session(baseline):
+    session = {"baseline": baseline}
+    token = _related_index.set(session)
+    try:
+        yield session
+    finally:
+        _related_index.reset(token)
+
+
 def _related_rankings(
     context_root: Path, *, hybrid: bool, cancel_requested: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, list[tuple[str, float]]], dict[str, str]]:
-    """Index positive term weights once. Each query still uses its own exact comparison corpus."""
+    """Reuse old directed scores until the next full maintenance pass."""
     _assert_no_symlinks(context_root)
     fields = {}
     texts = {}
@@ -3326,43 +3347,100 @@ def _related_rankings(
         for term, weight in fields[path].items():
             postings.setdefault(term, {})[path] = weight
 
+    session = _related_index.get()
+    previous = session.get("baseline") if session is not None else None
+    previous = previous or {}
+    positions = previous.get("positions", {})
+    old_signatures = previous.get("signatures", {})
+    changed = {name for name in fields if old_signatures.get(name) != signatures[name]}
+    paths = sorted(fields, key=lambda name: (name.casefold(), name))
+    removed = positions.keys() - fields.keys()
+    same_layout = not removed and len(paths) == len(positions)
+    rows = {}
     rankings = {}
     limit = max(_SPARSE_SHORTLIST_LIMIT, _RELATED_LIMIT)
     for page in _managed_pages_by_source(context_root).values():
         _raise_if_thread_cancelled(cancel_requested)
         path = page.relative_to(context_root).as_posix()
         query = fields.get(path, {})
-        candidates = set()
-        for term in query:
-            candidates.update(postings[term])
-        candidates.discard(path)
-        if not candidates:
-            rankings[path] = []
-            continue
-        ordered = sorted(candidates, key=lambda name: (name.casefold(), name))
-        digest = hashlib.sha256(signatures[path])
-        for name in ordered:
-            digest.update(signatures[name])
-        rankings[path] = derived(
-            ("ranking", limit, digest.digest()),
-            lambda: _rank_postings(path, query, ordered, postings, lengths)[:limit],
-        )
+        previous_row = previous.get("rows", {}).get(path)
+        if previous_row is not None and path not in changed:
+            old_scores, stats, shortlist = previous_row
+            if same_layout and not changed:
+                rows[path] = previous_row
+                rankings[path] = shortlist
+                continue
+            # Only the incoming edges to changed documents need new BM25 scores.
+            targets = [name for name in changed if not query.keys().isdisjoint(fields[name])]
+            fresh = dict(_rank_postings(path, query, targets, postings, lengths, stats)) if targets else {}
+            if same_layout:
+                scores = old_scores[:]
+                for name in changed:
+                    scores[positions[name]] = fresh.get(name, 0.0)
+            else:
+                scores = array("d", (
+                    fresh.get(name, 0.0) if name in changed else old_scores[positions[name]] for name in paths
+                ))
+            if any(name in changed or name in removed for name, _ in shortlist):
+                # Refill a vacated slot from retained scores, including those below the previous cutoff.
+                candidates = [(name, score) for name, score in zip(paths, scores, strict=True) if score > 0]
+            else:
+                candidates = [*shortlist, *fresh.items()]
+        else:
+            # New or changed queries score all their outgoing matches, excluding self.
+            matches = set()
+            for term in query:
+                matches.update(postings[term])
+            matches.discard(path)
+            targets = [name for name in paths if name in matches]
+            stats = _ranking_statistics(path, query, targets, postings, lengths)
+            if session is None:
+                digest = hashlib.sha256(signatures[path])
+                for name in targets:
+                    digest.update(signatures[name])
+                rankings[path] = derived(
+                    ("ranking", limit, digest.digest()),
+                    lambda: _rank_postings(path, query, targets, postings, lengths, stats)[:limit],
+                )
+                continue
+            candidates = _rank_postings(path, query, targets, postings, lengths, stats) if targets else []
+            fresh = dict(candidates)
+            scores = array("d", (fresh.get(name, 0.0) for name in paths))
+        candidates.sort(key=lambda item: (-item[1], item[0].casefold(), item[0]))
+        rankings[path] = candidates[:limit]
+        rows[path] = (scores, stats, rankings[path])
+    if session is not None:
+        session["next"] = {
+            "positions": {name: i for i, name in enumerate(paths)}, "signatures": signatures, "rows": rows,
+        }
     return rankings, texts
 
 
-def _rank_postings(path, query, ordered, postings, lengths):
-    # Every posting of a query term belongs to the candidate union (including self).
-    # Iterate terms in query order to retain the original floating point summation.
+def _ranking_statistics(path, query, ordered, postings, lengths):
+    # Freeze the query's corpus statistics so incoming scores are comparable to its retained scores.
     count = len(ordered) + 1
     average = max((sum(lengths[name] for name in ordered) + lengths[path]) / count, 1.0)
+    inverses = {}
+    for term in query:
+        frequency = len(postings[term])
+        inverses[term] = math.log(1.0 + (count - frequency + 0.5) / (frequency + 0.5))
+    return average, inverses
+
+
+def _rank_postings(path, query, ordered, postings, lengths, stats):
+    average, inverses = stats
     norms = {name: _BM25_K1 * (1.0 - _BM25_B + _BM25_B * lengths[name] / average)
              for name in [*ordered, path]}
     totals = {name: [0.0, 0.0, 0.0] for name in norms}
     for term, weight in query.items():
         matches = postings[term]
-        inverse = math.log(1.0 + (count - len(matches) + 0.5) / (len(matches) + 0.5))
+        inverse = inverses[term]
         phrase = 0.0 if term.isdigit() else min(1.0, len(term) / (4.0 if re.search(r"[\u3400-\u9fff]", term) else 8.0))
-        for name, frequency in matches.items():
+        names = matches if len(matches) <= len(totals) else totals
+        for name in names:
+            if name not in matches or name not in totals:
+                continue
+            frequency = matches[name]
             row = totals[name]
             row[0] += weight * inverse * frequency * (_BM25_K1 + 1.0) / (frequency + norms[name])
             row[1] += min(weight, frequency)
@@ -3404,35 +3482,42 @@ async def _refresh_related_documents_hybrid(
     rankings, texts = await _cancel_cooperative_to_thread(
         lambda cancelled: _related_rankings(context_root, hybrid=True, cancel_requested=cancelled)
     )
+    session = _related_index.get()
+    previous = (session.get("baseline") or {}).get("hybrid_scores", {}) if session else {}
+    fused = {}
+    keys = {path: hashlib.sha256(text.encode()).digest() for path, text in texts.items()}
     selected_by_relative: dict[str, list[str]] = {}
     for relative, ranked_candidates in rankings.items():
         shortlist = ranked_candidates[:_SPARSE_SHORTLIST_LIMIT]
         if not shortlist:
             selected_by_relative[relative] = []
             continue
-        try:
-            raw_vectors = await embed_texts([texts[relative], *(texts[candidate] for candidate, _score in shortlist)])
-        except Exception:
-            return await _refresh_related_documents_cooperative(context_root)
-        vectors = _validated_embedding_vectors(raw_vectors, expected_count=len(shortlist) + 1)
-        if vectors is None:
-            return await _refresh_related_documents_cooperative(context_root)
+        pairs = [(keys[relative], keys[name], sparse) for name, sparse in shortlist]
+        missing = []
+        for pair, (name, _) in zip(pairs, shortlist, strict=True):
+            if pair in previous:
+                fused[pair] = previous[pair]
+            elif pair not in fused:
+                missing.append((pair, name))
+        if missing:
+            try:
+                raw_vectors = await embed_texts([texts[relative], *(texts[name] for _, name in missing)])
+            except Exception:
+                return await _refresh_related_documents_cooperative(context_root)
+            vectors = _validated_embedding_vectors(raw_vectors, expected_count=len(missing) + 1)
+            if vectors is None:
+                return await _refresh_related_documents_cooperative(context_root)
+            for (pair, _), vector in zip(missing, vectors[1:], strict=True):
+                fused[pair] = _fused_semantic_score(pair[2], _cosine_similarity(vectors[0], vector))
         ranked = sorted(
-            (
-                (
-                    candidate,
-                    _fused_semantic_score(
-                        sparse,
-                        _cosine_similarity(vectors[0], vector),
-                    ),
-                )
-                for (candidate, sparse), vector in zip(shortlist, vectors[1:], strict=True)
-            ),
+            ((name, fused[pair]) for (name, _), pair in zip(shortlist, pairs, strict=True)),
             key=lambda item: (-item[1], item[0].casefold(), item[0]),
         )
         selected_by_relative[relative] = [candidate for candidate, score in ranked if score >= _RELATED_ACCEPT_SCORE][
             :_RELATED_LIMIT
         ]
+    if session is not None:
+        session["next"]["hybrid_scores"] = fused
     return await _cancel_safe_to_thread(
         _render_related_document_selections,
         context_root,
@@ -8391,6 +8476,7 @@ class ContextPipelineService:
         self._publish_lock = asyncio.Lock()
         self._syntax = make_range_cache()
         self._derived = make_publication_cache()
+        self._related_baseline = None
         self._index_day = None
         self._index_busy = False
         self._progress_callback = progress_callback
@@ -8570,8 +8656,7 @@ class ContextPipelineService:
         )
 
     async def _warm_publication_index(self, idle: Callable[[], bool]) -> None:
-        """Read only. Every cached entry is content addressed, never a live path or a write plan."""
-        from .context_guidance import _entry
+        """Rebuild exact scores on an isolated snapshot and reject stale corrections."""
 
         today = datetime.now().date()
 
@@ -8582,24 +8667,18 @@ class ContextPipelineService:
         if self._index_busy or self._index_day == today or not available():
             return
 
-        def warm(cancelled: Callable[[], bool]) -> None:
-            _related_rankings(self._context_root, hybrid=False, cancel_requested=cancelled)
-            for page in _related_context_pages(self._context_root):
-                _raise_if_thread_cancelled(cancelled)
-                _entry(self._context_root, page, {})
-
         self._index_busy = True
         syntax = range_cache.set(self._syntax)
         cache = publication_cache.set(self._derived)
         try:
-            task = asyncio.create_task(_cancel_cooperative_to_thread(warm))
+            task = asyncio.create_task(self._correct_related_index(available))
             try:
                 while not task.done():
                     await asyncio.wait({task}, timeout=0.1)
                     if not available():
                         return
-                await task
-                self._index_day = today
+                if await task:
+                    self._index_day = today
             finally:
                 if not task.done():
                     task.cancel()
@@ -8610,6 +8689,59 @@ class ContextPipelineService:
             publication_cache.reset(cache)
             range_cache.reset(syntax)
             self._index_busy = False
+
+    async def _correct_related_index(self, available: Callable[[], bool]) -> bool:
+        from ._publication import commit_publication
+        from .context_guidance import _entry
+        from .context_levels import read_levels
+
+        temporary = tempfile.TemporaryDirectory(prefix="pcs-related-")
+        candidate = Path(temporary.name) / "context"
+
+        def prepare(cancelled):
+            _copy_tree(self._context_root, candidate)
+            snapshot = _snapshot_managed_files(candidate)
+            for page in _related_context_pages(candidate):
+                _raise_if_thread_cancelled(cancelled)
+                _entry(candidate, page, {})
+            return snapshot
+
+        def validate():
+            options = dict(final_context_root=self._context_root, source_root=self._source_meta_root,
+                           changed_paths=changed)
+            _validate_candidate(
+                candidate, **options, max_pages_per_directory=self._config.max_pages_per_directory,
+                max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
+            )
+            _validate_reference_graph(candidate, **options, repairable=False)
+
+        def publish():
+            for relative in sorted(changed):
+                _atomic_write(self._context_root / relative, (candidate / relative).read_bytes())
+
+        def commit():
+            commit_publication(self._home, changed_paths=changed, levels=read_levels(self._home), publish=publish)
+
+        try:
+            snapshot = await _cancel_cooperative_to_thread(prepare)
+            with _ranking_session(None) as session:
+                changed = await _refresh_related_documents_hybrid(
+                    candidate, embed_texts=self._embed_semantic_texts if self._embedding is not None else None,
+                )
+            if changed:
+                await _cancel_safe_to_thread(validate)
+            if not available():
+                return False
+            async with context_update_lock(self._home):
+                current = await _cancel_safe_to_thread(_snapshot_managed_files, self._context_root)
+                if not available() or current != snapshot:
+                    return False
+                if changed:
+                    await _cancel_safe_to_thread(commit)
+                self._related_baseline = session["next"]
+                return True
+        finally:
+            await _cancel_safe_to_thread(temporary.cleanup)
 
     async def _consume(self) -> None:
         # Each consumer owns its cache. Event tasks and to_thread inherit this context.
@@ -8631,7 +8763,7 @@ class ContextPipelineService:
                 usage = None
                 if self._run_usage is not None and self._active_run_key is not None:
                     usage = self._run_usage.get(self._active_run_key)
-                with run_usage_scope(usage):
+                with run_usage_scope(usage), _ranking_session(self._related_baseline):
                     event_task = asyncio.create_task(
                         self._process_queue_item(item),
                         name="personal-context-context-pipeline-event",
@@ -10860,7 +10992,7 @@ class ContextPipelineService:
         update_lock_held: bool = False,
     ) -> None:
         del batch
-        async with _publication_lock(self._publish_lock):
+        async with _publication_lock(self._publish_lock, self._related_baseline) as ranking:
             relocations = cast(dict[str, str], processed.get("_context_relocations", {}))
             _assert_path_chain_no_symlinks(self._home / "workspace")
             candidate_context = sandbox / "context"
@@ -11176,6 +11308,8 @@ class ContextPipelineService:
                     # A cancellation can arrive while the atomic commit is in its
                     # worker thread. Report only after that worker has settled.
                     if committed:
+                        if "next" in ranking:
+                            self._related_baseline = ranking["next"]
                         state = self._run_states.get((service_id, run_id))
                         if state is not None:
                             state["status"] = "published"
