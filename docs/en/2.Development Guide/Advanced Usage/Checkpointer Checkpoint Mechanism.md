@@ -611,6 +611,24 @@ Checkpoints automatically save state when exceptions occur, but you need to ensu
 - Regularly clean up expired or invalid state
 - Monitor checkpoint storage usage
 
+If a workflow raises an exception, its checkpoint is kept for resume. Re-running the same `session_id` with non-interactive input then fails with error `111121` (`workflow state exists but non-interactive input and cleanup is disabled`). To recover:
+
+- Resume the interrupted workflow with `InteractiveInput`.
+- Prefer session-scoped cleanup that only affects the target session: set the session env `_force_del_workflow_state=True` on that session (for example via `envs={FORCE_DEL_WORKFLOW_STATE_KEY: True}` when creating the session, or by wrapping only the target run with `workflow_session_vars`), and reset/unset it immediately after the run:
+
+  ```python
+  from openjiuwen.core.session import workflow_session_vars
+
+  token = workflow_session_vars.set({"FORCE_DEL_WORKFLOW_STATE": True})
+  try:
+      await Runner.run_workflow(workflow, inputs, session="target-session")
+  finally:
+      workflow_session_vars.reset(token)
+  ```
+
+- `await Runner.release(session_id)` to clear all checkpoints (workflow, agent, and agent team) for that session. `Runner.release` is an async classmethod; call it with `await`.
+- Avoid using the process environment variable `FORCE_DEL_WORKFLOW_STATE=true` as a routine fix: `Config` loads it for every config created afterwards in the process, so other sessions encountering an existing checkpoint with non-interactive input will also force-delete their workflow state, losing recovery context. If you must set it, unset it immediately after the target run.
+
 ### 4. State Cleanup
 
 Regularly clean up state that is no longer needed:
