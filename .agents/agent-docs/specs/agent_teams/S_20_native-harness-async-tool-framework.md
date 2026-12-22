@@ -18,7 +18,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `harness/async_tools.py`、`harness/native_harness.py`、`id_generator.py`、`tools/tool_async.py`、`tools/tool_factory.py`、`tools/tool_permissions.py`、`paths.py`、`rails/team_tool_rail.py`、`workflow/tool_swarmflow.py`、`workflow/observer.py` |
-| 最近一次修订日期 | 2026-10-29 |
+| 最近一次修订日期 | 2026-12-22 |
 | 关联 feature | `F_35_native-harness-async-tool-framework.md`、`F_41_async-tool-control-and-spill.md`、`F_47_swarmflow-concurrency-governor.md`、`F_48_swarmflow-inline-script-execution.md` |
 
 ## 范围 / 边界
@@ -116,7 +116,7 @@ openjiuwen 工具循环与 Anthropic API 一样**强配对**：每个 `tool_call
 |---|---|---|
 | `async_tasks_list` | 无 | `list_all()` → 每行 `task_id / tool / status / description` |
 | `async_task_output` | `task_id`，`block:bool=false`，`timeout:int=30000`(ms) | block=false 取当前 record；block=true `wait(task_id, min(timeout,600000)/1000)`；`output_file` 非空读盘，否则内存 result。返回 `{task_id, status, result, error}` |
-| `async_task_cancel` | `task_id` | `cancel(task_id)` |
+| `async_task_cancel` | `task_id` | 优先经 `parent_agent.background_task_controller.cancel_by_task_id(task_id, native=parent_agent)` 走终态取消（活跃 swarmflow 走三步终止：置 `reason="cancel"`、清理子会话、封口 WAL、发 `WORKFLOW_STOPPED` 且不回灌调用方；已暂停 swarmflow 弹出 `_paused` 票据并补发 `WORKFLOW_STOPPED` 防止被 `resume` 复活）；未命中时回退 `async_tool_runtime.cancel(task_id)`（见 `B_20261222_1605`） |
 
 - 装配：均在 `LEADER_ONLY_TOOLS`（`tool_permissions.py`），`create_team_tools` 始终随 leader
   注入（**不 gate** —— registry 空时 list 返回 "No async tasks."，无害）。`timeout` 上限封顶
