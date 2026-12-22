@@ -7,6 +7,7 @@ import fakeredis.aioredis
 import pytest
 import pytest_asyncio
 
+from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.config.base import Config
 from openjiuwen.core.session.internal.agent import AgentSession
 from openjiuwen.extensions.checkpointer.redis.checkpointer import RedisCheckpointer
@@ -20,10 +21,15 @@ def make_session(sid: str = "s1", aid: str = "agent-1") -> AgentSession:
 
 
 @pytest_asyncio.fixture
-async def cp():
-    store = RedisStore(fakeredis.aioredis.FakeRedis(decode_responses=False))
-    yield RedisCheckpointer(store)
-    await store.redis.aclose()
+async def store():
+    s = RedisStore(fakeredis.aioredis.FakeRedis(decode_responses=False))
+    yield s
+    await s.redis.aclose()
+
+
+@pytest_asyncio.fixture
+async def cp(store):
+    return RedisCheckpointer(store)
 
 
 @pytest.mark.asyncio
@@ -50,3 +56,37 @@ async def test_step_methods_exist_and_delegate(cp):
 
     prefix = cp._step_storage._prefix(session.session_id(), "agent-1")
     assert await cp._redis_store.get_by_prefix(prefix)
+
+
+@pytest.mark.asyncio
+async def test_pre_recovers_step_resume_point(store):
+    writer = make_session()
+    cp = RedisCheckpointer(store)
+    await cp.save_agent_step(writer, iteration=0, query="q")
+
+    reader = make_session()
+    restarted = RedisCheckpointer(store)
+    await restarted.pre_agent_execute(reader, None)
+    assert restarted.peek_agent_step_resume(reader) == StepResume(iteration=0, query="q")
+
+
+@pytest.mark.asyncio
+async def test_post_merges_blob_and_clears_step(cp):
+    session = make_session()
+    await cp.save_agent_step(session, iteration=0, query="q")
+    await cp.end_agent_steps(session, interrupted=False)
+    await cp.post_agent_execute(session)
+
+    prefix = cp._step_storage._prefix(session.session_id(), "agent-1")
+    assert not await cp._redis_store.get_by_prefix(prefix)
+    assert await cp._agent_storage.exists(session) is True
+
+
+@pytest.mark.asyncio
+async def test_interrupt_writes_step_not_blob(cp):
+    session = make_session()
+    await cp.interrupt_agent_execute(session)
+
+    prefix = cp._step_storage._prefix(session.session_id(), "agent-1")
+    assert await cp._redis_store.get_by_prefix(prefix)
+    assert await cp._agent_storage.exists(session) is False

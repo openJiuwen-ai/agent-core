@@ -372,6 +372,9 @@ class RedisCheckpointer(Checkpointer):
         logger.info(
             f"agent: {agent_id} create or restore checkpoint from session: {session.session_id()}")
         await self._agent_storage.recover(session)
+        # Step increments carry the whole state, so they must be applied after
+        # the older blob and before the interaction inputs.
+        await self._step_storage.recover(session)
         if inputs is not None:
             session.state().update({INTERACTIVE_INPUT: [inputs]})
 
@@ -386,12 +389,30 @@ class RedisCheckpointer(Checkpointer):
     async def interrupt_agent_execute(self, session: BaseSession):
         logger.info(f"interaction required, save checkpoint for "
                     f"agent: {session.agent_id()} in session: {session.session_id()}")  # type: ignore[attr-defined]
-        await self._agent_storage.save(session)
+        await self._step_storage.end(session, interrupted=True)
 
     async def post_agent_execute(self, session: BaseSession):
+        agent_id = session.agent_id()  # type: ignore[attr-defined]
         logger.info(f"agent finished, save checkpoint for "
-                    f"agent: {session.agent_id()} in session: {session.session_id()}")  # type: ignore[attr-defined]
+                    f"agent: {agent_id} in session: {session.session_id()}")
+        if not self._step_storage.has_records(session):
+            await self._agent_storage.save(session)
+            return
+        status = self._step_storage.status(session)
+        if status in ("active", "resume_pending"):
+            await self._step_storage.flush_state(session)
+            return
+        if status == "interrupted":
+            # Keep the post-interrupt memory state on disk for a crash that
+            # lands before the blob is written below.
+            await self._step_storage.append(session, kind="interrupt")
         await self._agent_storage.save(session)
+        try:
+            await self._step_storage.clear(session.session_id(), agent_id)
+        except Exception as exc:
+            # The blob is already durable, so a cleanup failure must not turn a
+            # finished task into an error. Leftover keys are retried later.
+            logger.warning("Agent steps could not be cleared after completion: %s", exc)
 
     async def post_agent_team_execute(self, session: BaseSession):
         logger.info(
