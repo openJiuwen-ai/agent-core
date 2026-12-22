@@ -60,6 +60,7 @@ class VisionModelConfig:
     base_url: str = DEFAULT_OPENAI_BASE_URL
     model: str = DEFAULT_OPENAI_VISION_MODEL
     max_retries: int = 3
+    verify_ssl: bool = True
 
     @classmethod
     def from_env(cls) -> "VisionModelConfig":
@@ -90,6 +91,7 @@ class VisionModelConfig:
             base_url=base_url,
             model=model,
             max_retries=_parse_int_from_env("VISION_MAX_RETRIES", 3),
+            verify_ssl=os.getenv("VISION_SSL_VERIFY", "true").strip().lower() not in ("0", "false", "no"),
         )
 
 

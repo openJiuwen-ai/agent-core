@@ -336,6 +336,32 @@ class TestServiceConstruction:
         return svc
 
     @staticmethod
+    def test_ssl_verify_config_forwarded_to_wrappers():
+        from openjiuwen.extensions.context_evolver.core import config as _cfg
+        snap = _cfg.snapshot()
+        try:
+            _cfg.set_value("API_KEY", "test-key")
+            _cfg.set_value("LLM_SSL_VERIFY", False)
+            _cfg.set_value("EMBEDDING_SSL_VERIFY", False)
+            _cfg.delete("PERSIST_TYPE")
+            with patch(
+                "openjiuwen.extensions.context_evolver.service.task_memory_service.LLMWrapper"
+            ) as mock_llm_cls, patch(
+                "openjiuwen.extensions.context_evolver.service.task_memory_service.EmbeddingWrapper"
+            ) as mock_emb_cls:
+                mock_llm_cls.return_value = MagicMock()
+                mock_emb_cls.return_value = MagicMock()
+                TaskMemoryService(
+                    llm_model="gpt-test",
+                    embedding_model="emb-test",
+                    api_key="test-key",
+                )
+        finally:
+            _cfg.restore(snap)
+        assert mock_llm_cls.call_args.kwargs["verify_ssl"] is False
+        assert mock_emb_cls.call_args.kwargs["verify_ssl"] is False
+
+    @staticmethod
     def test_explicit_ace_algorithm():
         svc = TestServiceConstruction._make_service(retrieval_algo="ACE", summary_algo="ACE")
         assert svc.summary_algorithm == "ACE"
