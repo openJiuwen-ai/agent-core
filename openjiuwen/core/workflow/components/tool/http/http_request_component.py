@@ -179,12 +179,13 @@ class HTTPRequestExecutable(ComponentExecutable):
     def _resolve_template_to_dict(template: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
         """Resolve {{key}} placeholders in a template string and evaluate as a dict."""
         resolved = HTTPRequestExecutable._resolve_placeholders(template, inputs)
-        try:
-            result = ast.literal_eval(resolved)
-            if isinstance(result, dict):
-                return result
-        except (ValueError, SyntaxError):
-            pass
+        # Accept JSON literals (true, false, null) and retain Python-style templates.
+        for parser in (json.loads, ast.literal_eval):
+            try:
+                result = parser(resolved)
+            except (ValueError, SyntaxError):
+                continue
+            return result if isinstance(result, dict) else {}
         return {}
 
     async def process_inputs(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
