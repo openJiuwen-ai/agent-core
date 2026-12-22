@@ -318,6 +318,39 @@ async def test_ensure_initialized_uses_cached_read_image_multimodal(
     _mock_image_modality_probe.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared_vision", [False, True])
+async def test_ensure_initialized_skips_probe_when_model_declares_supports_vision(
+    _mock_image_modality_probe,
+    declared_vision: bool,
+) -> None:
+    llm = Model(
+        model_client_config=ModelClientConfig(
+            client_provider="OpenAI",
+            api_key="test-key",
+            api_base="http://127.0.0.1:19999/v1",
+            supports_vision=declared_vision,
+        ),
+        model_config=ModelRequestConfig(model="declared-model"),
+    )
+    rail = CapturingRail()
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(
+        DeepAgentConfig(
+            model=llm,
+            enable_task_loop=False,
+            auto_create_workspace=False,
+        )
+    )
+    agent.set_react_agent(FakeReactAgent(), initialized=False)
+    agent.add_rail(rail)
+
+    await agent.ensure_initialized()
+
+    assert agent.deep_config.enable_read_image_multimodal is None
+    assert should_enable_read_image_multimodal(agent) is declared_vision
+    _mock_image_modality_probe.assert_not_called()
+
+
 def test_configure_set_react_agent_and_is_initialized() -> None:
     agent = DeepAgent(AgentCard(name="deep", description="test"))
 

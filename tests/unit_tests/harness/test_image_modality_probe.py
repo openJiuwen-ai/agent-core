@@ -12,6 +12,7 @@ import pytest
 from openjiuwen.harness import image_modality_probe
 from openjiuwen.harness.image_modality_probe import (
     get_cached_image_support,
+    get_declared_image_support,
     probe_cache_key,
     probe_image_support,
     reset_image_support_cache,
@@ -291,3 +292,33 @@ def test_probe_on_a_plain_model_uses_it_as_is() -> None:
     llm = _make_llm()
 
     assert _isolated_probe_model(llm) is llm
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [(True, True), (False, False), (None, None), ("true", None), (1, None)],
+)
+def test_get_declared_image_support_accepts_only_bool(
+    declared: Any,
+    expected: bool | None,
+) -> None:
+    llm = _make_llm()
+    llm.model_client_config.supports_vision = declared
+
+    assert get_declared_image_support(llm) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [False, True])
+async def test_scheduled_probe_skips_model_with_declared_supports_vision(
+    declared: bool,
+) -> None:
+    invoke = AsyncMock(return_value=_FakeResponse("red"))
+    llm = _make_llm(invoke=invoke)
+    llm.model_client_config.supports_vision = declared
+
+    schedule_image_support_probe(llm)
+
+    assert not image_modality_probe._probe_tasks
+    assert get_cached_image_support(llm) is None
+    invoke.assert_not_awaited()
