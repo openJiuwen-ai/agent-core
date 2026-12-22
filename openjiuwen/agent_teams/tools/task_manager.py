@@ -48,8 +48,10 @@ from openjiuwen.agent_teams.schema.events import (
     TeamTopic,
 )
 from openjiuwen.agent_teams.schema.status import (
+    MEMBER_DEPARTED_STATUSES,
     TASK_TRANSITIONS,
     MemberMode,
+    MemberStatus,
     TaskStatus,
     is_valid_transition,
 )
@@ -89,6 +91,39 @@ def _open_assignee_status(task: TeamTaskBase, member_statuses: dict[str, str]) -
     if not task.assignee or task.status in TASK_TERMINAL_STATUSES:
         return None
     return member_statuses.get(task.assignee)
+
+
+#: Persisted values of ``MEMBER_DEPARTED_STATUSES``. Member rows store the
+#: enum ``value``, and the same set drives the leader-side assignee check
+#: (``tool_task._retired_assignee_error``) and the scheduler's retired-owner
+#: skip, so every "may this member still take work" question has one answer.
+_DEPARTED_STATUS_VALUES = frozenset(status.value for status in MEMBER_DEPARTED_STATUSES)
+
+
+def _departed_member_error(member_name: str, status: str, *, action: str) -> str | None:
+    """Refuse task ownership work by a member that has left or is leaving.
+
+    ``SHUTDOWN`` is final: no startup path brings the member back, so a task
+    claimed by or handed to it would sit on the board with nobody to work it.
+    A member still shutting down (``SHUTDOWN_REQUESTED``) is refused as well:
+    it may settle into ``SHUTDOWN`` before the task is touched. ``DORMANT`` is
+    not in ``MEMBER_DEPARTED_STATUSES`` — a dormant member is woken by the
+    handoff and stays eligible.
+
+    Args:
+        member_name: The member the refused action would be attributed to.
+        status: The member's current persisted status.
+        action: What the member is refused, phrased for the caller's
+            operation (``"claim"``, ``"be assigned"``).
+
+    Returns:
+        The failure reason, or None when the member may proceed.
+    """
+    if status not in _DEPARTED_STATUS_VALUES:
+        return None
+    if status == MemberStatus.SHUTDOWN.value:
+        return f"Member {member_name} has shut down and cannot {action} team tasks"
+    return f"Member {member_name} is shutting down and cannot {action} team tasks"
 
 
 def _now_iso() -> str:
@@ -260,8 +295,26 @@ class TeamTaskManager:
         if team_plan_id is not None:
             self.team_plan_id = _safe_token(team_plan_id, "team_plan")
 
-    async def _validate_task_owner(self, member_name: str) -> TaskOpResult:
-        """Validate that the named member can own a team task."""
+    async def _validate_task_owner(self, member_name: str, *, check_departed: bool = True) -> TaskOpResult:
+        """Validate that the named member can own a team task.
+
+        The member must exist, must not be the leader or host-managed, and —
+        unless ``check_departed`` is cleared — must not have left the team
+        (``MEMBER_DEPARTED_STATUSES``). A task owned by a departed member has
+        nobody to work it: ``SHUTDOWN`` is final and a ``SHUTDOWN_REQUESTED``
+        member may settle into it before the task is touched. The row is
+        already loaded for the role check, so the status check adds no read.
+
+        Args:
+            member_name: Member the task would be owned by.
+            check_departed: Also refuse a departed member. ``assign`` clears
+                it and applies the same gate itself after its idempotent
+                no-op, so restating a task's current owner stays a no-op even
+                when that owner has left.
+
+        Returns:
+            The failure result, or success when the member may own the task.
+        """
         owner = str(member_name or "").strip()
         if not owner:
             return TaskOpResult.success()
@@ -276,6 +329,11 @@ class TeamTaskManager:
             return TaskOpResult.fail(f"Member {owner} not found in team {self.team_name}")
         if member.role == TeamRole.HOST_MANAGED.value:
             return TaskOpResult.fail(f"Host-managed member {owner} cannot be assigned team tasks")
+        if not check_departed:
+            return TaskOpResult.success()
+        departed_error = _departed_member_error(owner, member.status, action="be assigned")
+        if departed_error:
+            return TaskOpResult.fail(departed_error)
         return TaskOpResult.success()
 
     async def add_graph(self, specs: list[TaskGraphSpec], *, suspend_parent: str | None = None) -> TaskGraphResult:
@@ -608,8 +666,8 @@ class TeamTaskManager:
         task = await self.get(task_id)
         if not task:
             return TaskOpResult.fail(f"Task {task_id} not found")
-
-        owner_result = await self._validate_task_owner(assignee)
+        # The departed gate runs below, after the idempotent no-op.
+        owner_result = await self._validate_task_owner(assignee, check_departed=False)
         if not owner_result.ok:
             return owner_result
         member = await self.db.member.get_member(assignee, self.team_name)
@@ -627,6 +685,13 @@ class TeamTaskManager:
         if task.assignee == assignee and task.status == entry_status.value:
             team_logger.debug(f"Task {task_id} already assigned to {assignee}; no-op")
             return TaskOpResult.success()
+
+        # Everything past the no-op hands the task to ``assignee`` — a fresh
+        # assignment, or the start of a task the same owner still holds at
+        # PENDING — so a member that has left or is leaving is refused here.
+        departed_error = _departed_member_error(assignee, member.status, action="be assigned")
+        if departed_error:
+            return TaskOpResult.fail(departed_error)
 
         if task.assignee and task.assignee != assignee:
             return TaskOpResult.fail(
@@ -704,6 +769,14 @@ class TeamTaskManager:
             return TaskOpResult.fail(f"Member {member_name} not found in team {self.team_name}")
         if member.role == TeamRole.HOST_MANAGED.value:
             return TaskOpResult.fail(f"Host-managed member {member_name} cannot claim team tasks")
+        # A member the leader is shutting down can still have a claim call in
+        # flight. Both claim paths below move a task onto the caller — the
+        # public pool claim and the start of a pre-assigned PENDING task — so
+        # the gate sits ahead of both; otherwise the task parks in_progress on
+        # a member that is gone and nobody else can pick it up.
+        departed_error = _departed_member_error(member_name, member.status, action="claim")
+        if departed_error:
+            return TaskOpResult.fail(departed_error)
         if member.mode == MemberMode.PLAN_MODE.value:
             return TaskOpResult.fail(
                 "PLAN_MODE members must call submit_plan first; "
