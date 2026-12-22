@@ -4,9 +4,11 @@
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
+from functools import lru_cache
 from typing import List, Optional
 
 from openjiuwen.core.common.logging import context_engine_logger
@@ -63,6 +65,7 @@ _VOCAB_URLS = {
 #: Background warm-up thread handle (see :func:`start_background_warm_up`).
 _warm_up_thread: Optional[threading.Thread] = None
 _warm_up_lock = threading.Lock()
+_warmed_default = None
 
 #: Default encoding used when a model name has no explicit mapping.
 _DEFAULT_ENCODING_NAME = "cl100k_base"
@@ -140,6 +143,30 @@ def _ensure_vocab_cached(encoding_name: str) -> None:
     os.replace(tmp_path, cache_path)
 
 
+@lru_cache(maxsize=4)
+def _load_encoding(encoding_name: str, loader):
+    """Only cache successful loads. The caller owns the bounded encoding lock."""
+    _ensure_vocab_cached(encoding_name)
+    return loader(encoding_name)
+
+
+def _load_and_publish_encoding(encoding_name: str, loader):
+    """Publish successful default loads under the existing lock, including LRU hits."""
+    global _warmed_default
+    encoding = _load_encoding(encoding_name, loader)
+    if encoding_name == _DEFAULT_ENCODING_NAME:
+        _warmed_default = (loader, encoding)
+    return encoding
+
+
+def warmed_default_encoding():
+    """Return only the already loaded vocabulary. Never import, take the load lock or perform I/O."""
+    cached = _warmed_default
+    if cached and getattr(sys.modules.get("tiktoken"), "get_encoding", None) is cached[0]:
+        return cached[1]
+    return None
+
+
 def warm_up_default_encoding() -> None:
     """Load the default tiktoken encoding in the caller's thread.
 
@@ -158,8 +185,7 @@ def warm_up_default_encoding() -> None:
             _note_vocab_failure("warmup_lock_timeout")
             return
         try:
-            _ensure_vocab_cached(_DEFAULT_ENCODING_NAME)
-            tiktoken.get_encoding(_DEFAULT_ENCODING_NAME)
+            _load_and_publish_encoding(_DEFAULT_ENCODING_NAME, tiktoken.get_encoding)
         finally:
             _ENCODING_LOAD_LOCK.release()
         _note_vocab_success()
@@ -177,6 +203,8 @@ def start_background_warm_up() -> None:
     global _warm_up_thread
 
     with _warm_up_lock:
+        if warmed_default_encoding() is not None or _vocab_cooldown_active():
+            return
         if _warm_up_thread is not None and _warm_up_thread.is_alive():
             return
         _warm_up_thread = threading.Thread(
@@ -238,6 +266,15 @@ class TiktokenCounter(TokenCounter):
         self.measurement_tokenizer = None
         self.measurement_fallback_reason = fallback_reason
         self.measurement_fallback_tokenizer_model = fallback_tokenizer_model
+        if isinstance(model, str) and self._MODEL2ENC.get(model) == _DEFAULT_ENCODING_NAME:
+            self._enc = warmed_default_encoding()
+            if self._enc is not None:
+                self.measurement_tokenizer = getattr(self._enc, "name", default_encoding)
+                self._fallback_warning_printed = False
+                self._base_measurement = (
+                    self.measurement_source, self.measurement_tokenizer, self.measurement_fallback_reason,
+                )
+                return
         try:
             if _vocab_cooldown_active():
                 raise RuntimeError("tiktoken vocab unavailable (recent failure cooldown)")
@@ -270,8 +307,7 @@ class TiktokenCounter(TokenCounter):
                             self.measurement_source = "tiktoken_fallback"
                         if self.measurement_fallback_reason is None:
                             self.measurement_fallback_reason = "model_not_registered"
-                _ensure_vocab_cached(enc_name)
-                self._enc = tiktoken.get_encoding(enc_name)
+                self._enc = _load_and_publish_encoding(enc_name, tiktoken.get_encoding)
             finally:
                 _ENCODING_LOAD_LOCK.release()
             self.measurement_tokenizer = getattr(self._enc, "name", default_encoding)
@@ -340,12 +376,11 @@ class TiktokenCounter(TokenCounter):
                 # ballooning bug through a side door — sanitize before counting.
                 piece = f"<|start|>{msg.role}\n{sanitize_content_for_text(msg.content)}<|end|>"
             total += self.count(piece, model=model, **kwargs)
-            if isinstance(msg, AssistantMessage):
-                dict_msg = msg.model_dump()
-                # count tool calls
-                tool_calls = dict_msg.get("tool_calls")
-                if tool_calls:
-                    total += self.count(json.dumps(dict_msg["tool_calls"], ensure_ascii=False), model=model, **kwargs)
+            if isinstance(msg, AssistantMessage) and getattr(msg, "tool_calls", None):
+                # Preserve the wire format, but skip dumping tool-free responses.
+                calls = msg.model_dump().get("tool_calls")
+                if calls:
+                    total += self.count(json.dumps(calls, ensure_ascii=False), model=model, **kwargs)
         return total + 3
 
     def _count_content_blocks(self, blocks: list, *, model: str = "", **kwargs) -> tuple:

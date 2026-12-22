@@ -177,13 +177,22 @@ class PrefixCompactProcessor(ContextProcessor):
         if self._compression_executor is None:
             return False
 
+        # A fresh window usually has just the user message. Check the actual split
+        # before tokenizing the whole system prompt and tool catalog. A one-message
+        # window can still be eligible (e.g. round compression with keep_recent=0).
+        messages = context_window.context_messages
+        span = self._build_span(messages) if len(messages) <= 1 else None
+        if span is not None and not span.has_target:
+            return False
+
         total_tokens = self._count_context_window_tokens(context_window, context)
         context_max = self._resolve_context_max(context, kwargs)
         absolute_threshold = self._resolve_trigger_token_limit(context_max)
         if total_tokens < absolute_threshold:
             return False
 
-        span = self._build_span(context_window.context_messages)
+        if span is None:
+            span = self._build_span(messages)
         if not span.has_target:
             return False
         target_tokens = self._count_messages_tokens(span.messages_to_compress, context)

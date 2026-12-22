@@ -1191,6 +1191,7 @@ class ReActAgent(BaseAgent):
     async def _update_skill_prompt_builder_section(
             self,
             rendered_system_prompt: str,
+            tools: List[ToolInfo],
     ) -> None:
         """Update skills section on prompt_builder in the invoke-stage flow."""
         if self._skill_util is None:
@@ -1200,7 +1201,7 @@ class ReActAgent(BaseAgent):
             self.prompt_builder.remove_section(_SKILLS_SECTION)
             return
 
-        await self._warn_missing_skill_read_file_tool()
+        await self._warn_missing_skill_read_file_tool(tools)
         self.add_prompt_builder_section(
             _SKILLS_SECTION,
             self._skill_util.get_skill_prompt(),
@@ -3157,13 +3158,11 @@ class ReActAgent(BaseAgent):
             return interactive_input
         return InteractiveInput(raw_inputs=str(user_query))
 
-    async def _warn_missing_skill_read_file_tool(self) -> None:
+    async def _warn_missing_skill_read_file_tool(self, tool_infos: List[ToolInfo]) -> None:
         """
         Log a warning when skill prompt is enabled but the required read_file tool
         is missing from ability_manager.
         """
-        tool_infos = await self.ability_manager.list_tool_info()
-
         has_read_file = False
         existing_tool_names: List[str] = []
 
@@ -3330,11 +3329,10 @@ class ReActAgent(BaseAgent):
                 )
                 system_prompt_ready_at = time.monotonic()
 
-                await self._update_skill_prompt_builder_section(rendered_system_prompt)
-                skills_ready_at = time.monotonic()
-
                 tools = await self.ability_manager.list_tool_info()
                 tools_ready_at = time.monotonic()
+                await self._update_skill_prompt_builder_section(rendered_system_prompt, tools)
+                skills_ready_at = time.monotonic()
 
                 ctx.extra["_active_system_messages"] = [
                     SystemMessage(content=rendered_system_prompt)
@@ -3349,7 +3347,7 @@ class ReActAgent(BaseAgent):
                         tools=ctx.extra.get("_active_tools") or [],
                     )
 
-                prep_elapsed = tools_ready_at - prep_started_at
+                prep_elapsed = skills_ready_at - prep_started_at
                 if prep_elapsed >= SLOW_INVOKE_PREP_SECONDS:
                     logger.info(
                         "[InvokePrep] slow invoke preparation, total_ms=%.1f "
@@ -3359,8 +3357,8 @@ class ReActAgent(BaseAgent):
                         (state_loaded_at - prep_started_at) * 1000,
                         (context_ready_at - state_loaded_at) * 1000,
                         (system_prompt_ready_at - context_ready_at) * 1000,
-                        (skills_ready_at - system_prompt_ready_at) * 1000,
-                        (tools_ready_at - skills_ready_at) * 1000,
+                        (skills_ready_at - tools_ready_at) * 1000,
+                        (tools_ready_at - system_prompt_ready_at) * 1000,
                     )
 
                 start_iteration = 0

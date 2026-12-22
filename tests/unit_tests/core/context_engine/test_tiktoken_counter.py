@@ -223,6 +223,17 @@ def test_unknown_block_counted_from_compact_json() -> None:
     assert with_block - without_block == expected
 
 
+def test_restored_message_without_tool_calls_skips_serialization(monkeypatch):
+    msg = AssistantMessage(content="x")
+    msg.__dict__.pop("tool_calls", None)
+
+    def unexpected_dump(*args, **kwargs):
+        raise AssertionError("unexpected serialization")
+
+    monkeypatch.setattr(AssistantMessage, "model_dump", unexpected_dump)
+    assert _counter().count_messages([msg]) > 0
+
+
 def test_plain_string_paths_unchanged_and_tool_calls_still_priced() -> None:
     """The multimodal branch must not disturb the existing contracts: empty
     input costs nothing, and assistant tool_calls keep contributing tokens."""
@@ -285,6 +296,8 @@ def _reset_vocab_state(monkeypatch) -> None:
 
     import openjiuwen.core.context_engine.token.tiktoken_counter as mod
 
+    # A warmed default bypasses the load lock these cold-start tests exercise.
+    monkeypatch.setattr(mod, "_warmed_default", None)
     monkeypatch.setattr(mod, "_vocab_unavailable_until", 0.0)
     monkeypatch.setattr(mod, "_ENCODING_LOAD_TIMEOUT_S", 1.0)
     assert mod._vocab_unavailable_until <= _time.monotonic()
@@ -310,8 +323,6 @@ def test_cooldown_makes_subsequent_inits_instant(monkeypatch) -> None:
     """After a failure the negative cache must skip the lock and the download
     entirely: every new session must not re-pay the timeout."""
     import time
-
-    import openjiuwen.core.context_engine.token.tiktoken_counter as mod
 
     _reset_vocab_state(monkeypatch)
     with _StuckLockGuard():

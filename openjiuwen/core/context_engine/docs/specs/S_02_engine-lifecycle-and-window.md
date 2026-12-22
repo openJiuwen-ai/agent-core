@@ -20,6 +20,7 @@
 ## 不变量
 
 1. **默认 token 计数**：`create_context` 未传 `token_counter` 时**默认不创建** `TiktokenCounter`；仅 `enable_tiktoken_counter=True` 才创建并后台 warm-up tiktoken 词表（不阻塞 event loop 首次 HTTPS），否则记录 `tiktoken counter disabled; using character-based token estimation` 并走字符估算。图片按像素尺寸估算（`token/image_tokens.py`），base64 data URL 不按文本计 token，读图预算可覆盖（对应 `963b81029`）。
+   后台预热和直接构造成功加载默认编码后都发布同一缓存。加载器身份匹配时，新上下文直接复用编码，其他编码的失败冷却不影响该缓存。
 2. **窗口 GET 是副作用入口**：processor 链在组装 `ContextWindow` 时运行；依赖「下一次 GET」的 API（如 FullCompact force）以此为准（[[S_04]]）。
 3. **硬消息上限**：`max_context_message_num` 非空时，上下文消息数不得超过该值（ enforcement 在 context 层）。
 4. **轮次窗口优先于消息数窗口**：当 `default_window_round_num` 与 `default_window_message_num` 同时有意义时，轮次语义优先（见 `ContextEngineConfig` docstring）。
