@@ -67,6 +67,8 @@ from openjiuwen.core.runner.callback.models import (
     FilterResult,
 )
 
+_LiveCallbacks = tuple[Set[Callable], List[Callable]]
+
 # Above this, a single callback is reported at INFO so a slow hook is visible
 # without enabling debug logging. Mirrors ``SLOW_RAIL_CHAIN_SECONDS`` on the
 # rail side; kept local so this low-level module does not import from
@@ -925,6 +927,8 @@ class AsyncCallbackFramework:
             return _TRANSFORM_NOOP
         result: Any = _TRANSFORM_NOOP
         for info in callbacks:
+            if not info.enabled:
+                continue
             callback = info.callback
 
             # Apply filters the same way trigger() does, so per-callback
@@ -1008,6 +1012,92 @@ class AsyncCallbackFramework:
                 callback_type=callback_type,
             )
 
+    def _collect_live_callbacks(self) -> _LiveCallbacks:
+        """Collect remaining registrations once, including unhashable callables."""
+        live: Set[Callable] = set()
+        unhashable: List[Callable] = []
+        for callbacks in self._callbacks.values():
+            for ci in callbacks:
+                try:
+                    live.add(ci.callback)
+                except TypeError:
+                    unhashable.append(ci.callback)
+        return live, unhashable
+
+    def _remove_unused_callback_filters(self, callback: Callable, live_callbacks: Optional[_LiveCallbacks]) -> None:
+        """Callback filters are shared across all registrations of a callable."""
+        if not self._callback_filters:
+            return
+        try:
+            if callback not in self._callback_filters:
+                return
+        except TypeError:
+            # Unhashable callables cannot own a callback filter entry.
+            return
+        live, unhashable = live_callbacks if live_callbacks is not None else self._collect_live_callbacks()
+        if callback not in live and callback not in unhashable:
+            self._callback_filters.pop(callback, None)
+
+    def _detach_callbacks(self, event: str, matches: Callable[[CallbackInfo], bool]) -> List[CallbackInfo]:
+        """Disable removed registrations so in-flight dispatches skip them in old snapshots."""
+        removed: List[CallbackInfo] = []
+        kept: List[CallbackInfo] = []
+        for ci in self._callbacks[event]:
+            if matches(ci):
+                ci.enabled = False
+                removed.append(ci)
+            else:
+                kept.append(ci)
+        if removed:
+            if kept:
+                self._callbacks[event] = kept
+            else:
+                del self._callbacks[event]
+        return removed
+
+    @staticmethod
+    def _hashable_chain_callbacks(infos: List[CallbackInfo]) -> Set[Callable]:
+        """Only hashable callbacks can own entries in the chain's handler maps."""
+        callbacks: Set[Callable] = set()
+        for ci in infos:
+            try:
+                callbacks.add(ci.callback)
+            except TypeError:
+                continue
+        return callbacks
+
+    def _cleanup_removed_names(self, event: str, removed_names: Set[str]) -> None:
+        """Remove metrics and breakers only after the last registration of each name."""
+        live_names = {getattr(ci.callback, "__name__", "") for ci in self._callbacks.get(event, ())}
+        removed_breaker_ids = set()
+        for cb_name in removed_names - live_names:
+            cb_key = f"{event}:{cb_name}"
+            self._metrics.pop(cb_key, None)
+            breaker = self._circuit_breakers.pop(cb_key, None)
+            if breaker is not None:
+                removed_breaker_ids.add(id(breaker))
+        if removed_breaker_ids and event in self._filters:
+            remaining = [f for f in self._filters[event] if id(f) not in removed_breaker_ids]
+            if remaining:
+                self._filters[event] = remaining
+            else:
+                del self._filters[event]
+
+    def _cleanup_removed_callback(self, event: str, callback: Callable) -> None:
+        """Drop auxiliary state after removing every registration of a callable in an event."""
+        self._remove_unused_callback_filters(callback, None)
+        self._cleanup_removed_names(event, {getattr(callback, "__name__", "")})
+
+        if event in self._chains:
+            try:
+                hash(callback)
+            except TypeError:
+                # Chain handler maps can only contain hashable callbacks.
+                return
+            self._chains[event].remove(callback)
+            if not self._chains[event].callbacks:
+                del self._chains[event]
+
     def unregister_sync(self, event: str, callback: Callable) -> None:
         """Synchronous unregistration method for internal use.
 
@@ -1041,15 +1131,8 @@ class AsyncCallbackFramework:
                     break
 
         if callback_to_remove is not None:
-            self._callbacks[event] = [
-                ci for ci in self._callbacks[event] if ci.callback != callback_to_remove
-            ]
-            self._callback_filters.pop(callback_to_remove, None)
-            # Drop stale metrics so statistics/state reflect only live callbacks
-            self._metrics.pop(f"{event}:{getattr(callback_to_remove, '__name__', '')}", None)
-
-            if event in self._chains:
-                self._chains[event].remove(callback_to_remove)
+            self._detach_callbacks(event, lambda ci: ci.callback == callback_to_remove)
+            self._cleanup_removed_callback(event, callback_to_remove)
 
             if self.enable_logging:
                 callback_name = getattr(callback_to_remove, '__name__', 'unknown')
@@ -1068,6 +1151,38 @@ class AsyncCallbackFramework:
         async with self._locks["registration"]:
             self.unregister_sync(event, callback)
 
+    def _unregister_matching(self, matches: Callable[[CallbackInfo], bool]) -> None:
+        """Update all affected events before checking which callbacks still have registrations."""
+        removed_by_event: Dict[str, List[CallbackInfo]] = {}
+        for event in list(self._callbacks):
+            removed = self._detach_callbacks(event, matches)
+            if removed:
+                removed_by_event[event] = removed
+
+        if not removed_by_event:
+            return
+        live_callbacks = self._collect_live_callbacks() if self._callback_filters else None
+        for event, removed in removed_by_event.items():
+            removed_names = set()
+            for ci in removed:
+                self._remove_unused_callback_filters(ci.callback, live_callbacks)
+                removed_names.add(getattr(ci.callback, "__name__", ""))
+            self._cleanup_removed_names(event, removed_names)
+
+            chain = self._chains.get(event)
+            if chain is None:
+                continue
+            # Chain entries belong to registrations, but handlers are shared by callable.
+            removed_info_ids = {id(ci) for ci in removed}
+            chain.callbacks = [ci for ci in chain.callbacks if id(ci) not in removed_info_ids]
+            if not chain.callbacks:
+                del self._chains[event]
+                continue
+            live_chain_callbacks = self._hashable_chain_callbacks(chain.callbacks)
+            for cb in self._hashable_chain_callbacks(removed) - live_chain_callbacks:
+                chain.rollback_handlers.pop(cb, None)
+                chain.error_handlers.pop(cb, None)
+
     async def unregister_namespace(self, namespace: str) -> None:
         """Unregister all callbacks in a namespace.
 
@@ -1075,11 +1190,7 @@ class AsyncCallbackFramework:
             namespace: Namespace to clear
         """
         async with self._locks["registration"]:
-            for event in list(self._callbacks.keys()):
-                self._callbacks[event] = [
-                    ci for ci in self._callbacks[event]
-                    if ci.namespace != namespace
-                ]
+            self._unregister_matching(lambda ci: ci.namespace == namespace)
 
     async def unregister_by_tags(self, tags: Set[str]) -> None:
         """Unregister callbacks matching any of the given tags.
@@ -1088,11 +1199,7 @@ class AsyncCallbackFramework:
             tags: Set of tags to match
         """
         async with self._locks["registration"]:
-            for event in list(self._callbacks.keys()):
-                self._callbacks[event] = [
-                    ci for ci in self._callbacks[event]
-                    if not ci.tags.intersection(tags)
-                ]
+            self._unregister_matching(lambda ci: not ci.tags.isdisjoint(tags))
 
     async def unregister_event(self, event: str) -> None:
         """Unregister all callbacks for a specific event.
@@ -1104,18 +1211,15 @@ class AsyncCallbackFramework:
             event: Event name to clear
         """
         async with self._locks["registration"]:
-            # Remove all callbacks for this event
-            if event in self._callbacks:
-                # Remove callback filters and circuit breakers for all callbacks in this event
-                for callback_info in self._callbacks[event]:
-                    callback = callback_info.callback
-                    self._callback_filters.pop(callback, None)
-                    # Remove circuit breakers for this callback
-                    cb_key = f"{event}:{callback.__name__}"
+            removed_infos = self._callbacks.pop(event, None)
+            if removed_infos:
+                live_callbacks = self._collect_live_callbacks() if self._callback_filters else None
+                for ci in removed_infos:
+                    ci.enabled = False
+                    callback = ci.callback
+                    self._remove_unused_callback_filters(callback, live_callbacks)
+                    cb_key = f"{event}:{getattr(callback, '__name__', '')}"
                     self._circuit_breakers.pop(cb_key, None)
-
-                # Clear callbacks
-                del self._callbacks[event]
 
             # Drop metrics recorded for this event so they don't leak after unregister
             for _k in [k for k in self._metrics if k.split(":", 1)[0] == event]:
@@ -1811,6 +1915,9 @@ class AsyncCallbackFramework:
         """
         key = f"{event}:{callback.__name__}"
         breaker = CircuitBreakerFilter(failure_threshold, timeout)
+        previous = self._circuit_breakers.get(key)
+        if previous is not None and event in self._filters:
+            self._filters[event] = [f for f in self._filters[event] if f is not previous]
         self._circuit_breakers[key] = breaker
         self.add_filter(event, breaker)
 
