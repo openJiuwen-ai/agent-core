@@ -63,7 +63,7 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
-from openjiuwen.extensions.observability.span_context import bind_request_root, get_bound_root_span
+from openjiuwen.extensions.observability.span_context import bind_request_root
 from openjiuwen.harness.image_modality_probe import (
     get_cached_image_support,
     get_declared_image_support,
@@ -3214,26 +3214,16 @@ class DeepAgent(BaseAgent):
             return None
 
         state = self.load_state(session)
-        if state.pending_follow_ups:
-            query = state.pending_follow_ups.pop(0)
+        is_follow_up = bool(state.pending_follow_ups)
+        if not is_follow_up and not self._has_remaining_tasks(session):
+            return None
+        inputs = copy.deepcopy(work.inputs)
+        if is_follow_up:
+            inputs["query"] = state.pending_follow_ups.pop(0)
             self.save_state(session, state)
-            inputs = copy.deepcopy(work.inputs)
-            inputs["query"] = query
-            return RoundWorkItem.user(
-                request_id=work.request_id,
-                root_span=work.root_span,
-                inputs=inputs,
-                is_follow_up=True,
-                reset_loop=False,
-            )
-        if self._has_remaining_tasks(session):
-            return RoundWorkItem.user(
-                request_id=work.request_id,
-                root_span=work.root_span,
-                inputs=work.inputs,
-                reset_loop=False,
-            )
-        return None
+        return dataclasses.replace(
+            work, inputs=inputs, context={"reset_loop": False}, is_follow_up=is_follow_up,
+        )
 
     @property
     def phase(self) -> InteractionPhase:
@@ -3623,7 +3613,6 @@ class DeepAgent(BaseAgent):
                 self._event_manager.push_user(
                     RoundWorkItem.user(
                         request_id=request.request_id,
-                        root_span=get_bound_root_span(),
                         inputs=inputs,
                         reset_loop=False,
                     )
@@ -3655,7 +3644,6 @@ class DeepAgent(BaseAgent):
                 self._event_manager.push_user(
                     RoundWorkItem.user(
                         request_id=request.request_id,
-                        root_span=get_bound_root_span(),
                         inputs=inputs,
                         is_follow_up=True,
                         reset_loop=False,
@@ -3670,7 +3658,7 @@ class DeepAgent(BaseAgent):
             context_factory = self._fresh_input_context_factory
             if context_factory is None:
                 self._event_manager.push_user(
-                    RoundWorkItem.user(request_id=request.request_id, inputs=inputs, root_span=get_bound_root_span())
+                    RoundWorkItem.user(request_id=request.request_id, inputs=inputs)
                 )
                 self._interaction_lease_hold = False
                 self._notify_work()
@@ -3694,7 +3682,7 @@ class DeepAgent(BaseAgent):
         try:
             self._ensure_interaction_running()
             self._event_manager.push_user(
-                RoundWorkItem.user(request_id=request_id, inputs=inputs, root_span=get_bound_root_span())
+                RoundWorkItem.user(request_id=request_id, inputs=inputs)
             )
             self._interaction_lease_hold = False
             self._notify_work()

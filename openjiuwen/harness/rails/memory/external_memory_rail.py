@@ -9,7 +9,6 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Dict, Optional
-from uuid import uuid4
 from weakref import WeakSet
 
 from opentelemetry.trace import Span
@@ -21,7 +20,6 @@ from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
-from openjiuwen.extensions.observability.span_context import get_bound_root_span
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
 )
@@ -30,7 +28,13 @@ from openjiuwen.harness.prompts.sections.external_memory import (
     build_external_memory_section,
 )
 from openjiuwen.harness.rails.base import DeepAgentRail
-from openjiuwen.harness.rails.memory.observability import attempt, operation, root_event, tool_call
+from openjiuwen.harness.rails.memory.observability import (
+    attempt,
+    operation,
+    operation_context,
+    root_event,
+    tool_call,
+)
 
 EXTERNAL_MEMORY_PREFETCH_SECTION = "external_memory_prefetch"
 _PREFETCH_TOKENS_KEY = "_external_memory_prefetch_tokens"
@@ -318,8 +322,7 @@ class ExternalMemoryRail(DeepAgentRail):
                 return None
             state.searched_at = time.monotonic()
             emit_timing("memory_recall_start", ctx=ctx, session_id=self._session_id)
-            root = get_bound_root_span()
-            operation_id = uuid4().hex if root is not None else ""
+            root, operation_id = operation_context()
             task = asyncio.create_task(self._prefetch_with_retry(query, root, operation_id))
             state.task = task
             self._pending_prefetch_tasks.add(task)
@@ -442,6 +445,8 @@ class ExternalMemoryRail(DeepAgentRail):
         if not query:
             return
 
+        root, operation_id = operation_context()
+
         # Serialize: wait for previous sync_turn to complete
         if self._sync_task and not self._sync_task.done():
             try:
@@ -453,9 +458,6 @@ class ExternalMemoryRail(DeepAgentRail):
                 )
             except Exception as exc:
                 logger.warning(f"[ExternalMemoryRail] Error waiting for sync task: {exc}")
-
-        root = get_bound_root_span()
-        operation_id = uuid4().hex if root is not None else ""
 
         async def _serialized_sync():
             try:

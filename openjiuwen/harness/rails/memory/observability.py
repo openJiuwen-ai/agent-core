@@ -7,6 +7,7 @@ import asyncio
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from uuid import uuid4
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
@@ -36,6 +37,11 @@ def get_tracer(name: str):
     from openjiuwen.extensions.observability.setup import get_tracer as get_runtime_tracer
 
     return get_runtime_tracer(name)
+
+
+def operation_context() -> tuple[trace.Span | None, str]:
+    root = get_bound_root_span()
+    return root, uuid4().hex if root is not None else ""
 
 
 def _is_recording(span: trace.Span | None) -> bool:

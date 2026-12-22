@@ -18,6 +18,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Dict, Literal, Optional
 
 from openjiuwen.core.session.stream import OutputSchema
+from openjiuwen.extensions.observability.span_context import get_bound_root_span
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -78,7 +79,6 @@ class RoundWorkItem:
         inputs: Dict[str, object],
         is_follow_up: bool = False,
         reset_loop: bool = True,
-        root_span: Span | None = None,
     ) -> "RoundWorkItem":
         """Build an isolated user work item from host supplied inputs."""
         return cls(
@@ -87,7 +87,8 @@ class RoundWorkItem:
             inputs=copy.deepcopy(inputs),
             context={"reset_loop": reset_loop},
             is_follow_up=is_follow_up,
-            root_span=root_span,
+            # Internal follow-ups have no submitter and must not inherit the supervisor's root.
+            root_span=get_bound_root_span() if request_id is not None else None,
         )
 
     @classmethod

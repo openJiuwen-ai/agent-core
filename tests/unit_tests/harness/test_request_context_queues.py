@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -24,7 +25,7 @@ from openjiuwen.extensions.observability.semconv import (
 )
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.schema.config import DeepAgentConfig
-from openjiuwen.harness.schema.interaction import SendInputRequest
+from openjiuwen.harness.schema.interaction import RoundWorkItem, SendInputRequest
 from openjiuwen.harness.task_loop.task_loop_event_handler import TaskLoopEventHandler
 from tests.unit_tests.agent_teams.harness.fixtures import FakeReactAgent
 
@@ -153,3 +154,38 @@ async def test_internal_auto_invoke_does_not_inherit_the_workers_request(monkeyp
         await handler._complete_session_spawn("task", SimpleNamespace(event=TaskCompletionEvent()), is_error=False)
         assert await asyncio.wait_for(observed, 2) is None
         assert get_bound_root_span() is source
+
+
+@pytest.mark.asyncio
+async def test_internal_follow_up_does_not_inherit_the_supervisor_root():
+    agent = DeepAgent(AgentCard(name="follow-ups", description="test"))
+    agent._loop_controller = Mock()
+    agent._loop_controller.drain_follow_up.return_value = ["auto"]
+    with bind_request_root(_request(1)):
+        await agent._promote_loop_follow_ups()
+    work = agent._event_manager.next_work()
+    assert work.request_id is None
+    assert work.root_span is None
+
+
+@pytest.mark.parametrize("follow_up", [True, False])
+def test_continuation_keeps_the_original_request(follow_up, monkeypatch):
+    agent = DeepAgent(AgentCard(name="continuation", description="test"))
+    state = SimpleNamespace(pending_follow_ups=["next"] if follow_up else [])
+    monkeypatch.setattr(agent, "load_state", lambda _: state)
+    monkeypatch.setattr(agent, "save_state", lambda *_: None)
+    monkeypatch.setattr(agent, "_has_remaining_tasks", lambda _: not follow_up)
+    root = _request(1)
+    with bind_request_root(root):
+        work = RoundWorkItem.user(request_id="A", inputs={"query": "first"})
+    with bind_request_root(_request(2)):
+        continuation = agent._build_interaction_next_work(
+            work=work, result={}, session=Mock(), coordinator=Mock(is_aborted=False),
+            controller=SimpleNamespace(drain_follow_up=lambda: []),
+        )
+    assert continuation.request_id == "A"
+    assert continuation.root_span is root
+    assert continuation.is_follow_up is follow_up
+    assert not continuation.reset_loop
+    assert continuation.query == ("next" if follow_up else "first")
+    assert work.query == "first"

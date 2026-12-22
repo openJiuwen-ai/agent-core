@@ -174,6 +174,30 @@ async def test_late_sync_keeps_original_parent_after_request_flush(traces, alrea
     assert [event.name for event in span.events] == ["ack"]
 
 
+async def test_sync_keeps_parent_that_ends_while_waiting_for_previous_sync(traces):
+    root, exporter, _, _ = traces
+    rail = ExternalMemoryRail(MockMemoryProvider())
+    ctx = make_context()
+    ctx.inputs.result = {"output": "done"}
+    await rail.before_invoke(ctx)
+
+    release = asyncio.Event()
+
+    async def previous_sync():
+        await release.wait()
+        root.end()
+
+    rail._sync_task = asyncio.create_task(previous_sync())
+    release.set()
+    await rail.after_invoke(ctx)
+    await rail._sync_task
+
+    (span,) = _spans(exporter, "jiuwen.memory.sync_turn")
+    assert span.parent == root.context
+    assert span.start_time >= root.end_time
+    assert not root.events
+
+
 async def test_telemetry_failure_never_retries_the_plugin(traces, monkeypatch):
     root, exporter, _, _ = traces
     plugin = MockMemoryProvider()
