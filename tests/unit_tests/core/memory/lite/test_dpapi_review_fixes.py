@@ -314,7 +314,13 @@ async def test_nested_coding_memory_top_migration_commit_and_reopen(tmp_path):
 
 
 @pytest.mark.parametrize("after_replace", [False, True])
-def test_commit_failure_requires_reload_and_restores_verified_state(tmp_path, monkeypatch, after_replace):
+@pytest.mark.parametrize("force_sql_fallback", [False, True], ids=["native-binary", "forced-sql"])
+def test_commit_failure_requires_reload_and_restores_verified_state(
+    tmp_path, monkeypatch, after_replace, force_sql_fallback
+):
+    if force_sql_fallback:
+        monkeypatch.setattr(dpapi_storage, "_sqlite_serialize_api_available", lambda: False)
+        monkeypatch.setattr(dpapi_storage, "_sqlite_deserialize_api_available", lambda: False)
     memory_root = tmp_path / "memory"
     memory_root.mkdir()
     database = memory_root / "memory.db"
@@ -495,8 +501,12 @@ def test_wal_change_during_snapshot_is_detected(tmp_path, monkeypatch):
         connection.close()
 
 
-def test_real_sqlite_vec_deserialize_commit_and_reopen(tmp_path):
+@pytest.mark.parametrize("force_sql_fallback", [False, True], ids=["native-binary", "forced-sql"])
+def test_real_sqlite_vec_deserialize_commit_and_reopen(tmp_path, monkeypatch, force_sql_fallback):
     sqlite_vec = pytest.importorskip("sqlite_vec")
+    if force_sql_fallback:
+        monkeypatch.setattr(dpapi_storage, "_sqlite_serialize_api_available", lambda: False)
+        monkeypatch.setattr(dpapi_storage, "_sqlite_deserialize_api_available", lambda: False)
     memory_root = tmp_path / "memory"
     memory_root.mkdir()
     database = memory_root / "memory.db"

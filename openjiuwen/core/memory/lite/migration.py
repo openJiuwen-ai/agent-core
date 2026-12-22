@@ -16,6 +16,7 @@ from .dpapi_storage import (
     _MARKDOWN_KIND,
     _decode_envelope,
     _normalize_sqlite_image_for_memory,
+    _serialize_sqlite_image,
     _write_envelope_atomic,
     MemoryStorageConflictError,
     protected_file_lock,
@@ -327,7 +328,7 @@ def _read_sqlite_image(source_path: str) -> bytes:
     try:
         connection.execute("PRAGMA query_only=ON")
         connection.execute("BEGIN")
-        return connection.serialize()
+        return _serialize_sqlite_image(connection)
     finally:
         connection.close()
 

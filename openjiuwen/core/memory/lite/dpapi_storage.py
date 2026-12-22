@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from typing import Callable, Optional, Union
@@ -34,6 +35,11 @@ _GCM_NONCE_BYTES = 12
 _GCM_TAG_BYTES = 16
 _MARKDOWN_KIND = "markdown"
 _DATABASE_KIND = "sqlite"
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_SQL_DUMP_MAGIC = b"OPENJIUWEN-MEMORY-LITE-SQL-DUMP\x00"
+_SQL_DUMP_VERSION = 1
+_SQLITE_VEC_EXTENSION = "sqlite_vec"
+_VEC0_MODULE_PATTERN = re.compile(r"\bUSING\s+vec0\s*\(", re.IGNORECASE)
 
 
 class MemoryLiteSecurityError(RuntimeError):
@@ -171,7 +177,7 @@ def _parse_envelope_header(envelope: bytes, relative_path: str, kind: str) -> di
 def _decode_base64_field(header: dict, name: str) -> bytes:
     try:
         return base64.b64decode(header[name], validate=True)
-    except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+    except (KeyError, TypeError, binascii.Error) as exc:
         raise MemoryEnvelopeError(f"Invalid lite-memory DPAPI field: {name}") from exc
 
 
@@ -412,12 +418,181 @@ def protected_markdown_to_logical_path(filename: str) -> Optional[str]:
 
 def _normalize_sqlite_image_for_memory(database_image: bytes) -> bytes:
     """Clear on-disk WAL header flags before using an image in ``:memory:``."""
-    if len(database_image) >= 100 and database_image.startswith(b"SQLite format 3\x00"):
+    if len(database_image) >= 100 and database_image.startswith(_SQLITE_HEADER):
         normalized = bytearray(database_image)
         normalized[18] = 1
         normalized[19] = 1
         return bytes(normalized)
     return database_image
+
+
+def _sqlite_serialize_api_available() -> bool:
+    """Return whether this Python build exposes the optional binary serializer."""
+    return callable(getattr(sqlite3.Connection, "serialize", None))
+
+
+def _sqlite_deserialize_api_available() -> bool:
+    """Return whether this Python build exposes the optional binary deserializer."""
+    return callable(getattr(sqlite3.Connection, "deserialize", None))
+
+
+def _virtual_table_schemas(connection: sqlite3.Connection) -> list[tuple[str, str]]:
+    rows = sqlite3.Connection.execute(
+        connection,
+        "SELECT name, sql FROM sqlite_master "
+        "WHERE type = 'table' AND sql IS NOT NULL ORDER BY name"
+    ).fetchall()
+    return [
+        (row[0], row[1])
+        for row in rows
+        if row[1].startswith("CREATE VIRTUAL TABLE")
+    ]
+
+
+def _sql_dump_extensions(virtual_schemas: list[tuple[str, str]]) -> list[str]:
+    if any(_VEC0_MODULE_PATTERN.search(sql) for _, sql in virtual_schemas):
+        return [_SQLITE_VEC_EXTENSION]
+    return []
+
+
+def _load_sql_dump_extensions(connection: sqlite3.Connection, extensions: list[str]) -> None:
+    for extension in extensions:
+        if extension != _SQLITE_VEC_EXTENSION:
+            raise MemoryEnvelopeError(f"Unsupported SQL dump extension: {extension!r}")
+        try:
+            import sqlite_vec
+
+            connection.enable_load_extension(True)
+            try:
+                sqlite_vec.load(connection)
+            finally:
+                connection.enable_load_extension(False)
+        except Exception as exc:
+            raise MemoryEnvelopeError("sqlite-vec is required to restore this memory database") from exc
+
+
+def _serialize_sql_dump(connection: sqlite3.Connection) -> bytes:
+    """Serialize committed state as portable SQL, including virtual-table shadow data."""
+    virtual_schemas = _virtual_table_schemas(connection)
+    _load_sql_dump_extensions(connection, _sql_dump_extensions(virtual_schemas))
+    schema_by_name = iter(sql for _, sql in virtual_schemas)
+    virtual_insert_prefixes = tuple(
+        f'INSERT INTO "{name.replace(chr(34), chr(34) * 2)}"'
+        for name, _ in virtual_schemas
+    )
+    statements = []
+    for statement in connection.iterdump():
+        # stdlib iterdump writes virtual tables through sqlite_master. That only
+        # becomes usable after reopening a file, which an in-memory database
+        # cannot do. Instantiate the module instead and restore its shadow rows.
+        if statement.startswith("PRAGMA writable_schema="):
+            continue
+        if statement.startswith("INSERT INTO sqlite_master"):
+            statement = next(schema_by_name) + ";"
+        elif statement.startswith(virtual_insert_prefixes):
+            # Shadow rows below carry the exact index. Logical inserts would
+            # duplicate vec0 rows and cannot reconstruct contentless FTS text.
+            continue
+        elif statement.startswith("CREATE TABLE ") and not statement.startswith(
+            "CREATE TABLE IF NOT EXISTS "
+        ):
+            # Modules create their shadow tables. IF NOT EXISTS is a no-op for
+            # those tables and still creates ordinary tables on an empty target.
+            statement = "CREATE TABLE IF NOT EXISTS " + statement[len("CREATE TABLE "):]
+        elif statement.startswith("INSERT INTO "):
+            # FTS and vec0 create default configuration rows before their saved
+            # shadow rows are restored. REPLACE overwrites only those defaults;
+            # the destination otherwise starts empty and triggers come last.
+            statement = "INSERT OR REPLACE INTO " + statement[len("INSERT INTO "):]
+        statements.append(statement)
+
+    header = {
+        "version": _SQL_DUMP_VERSION,
+        "extensions": _sql_dump_extensions(virtual_schemas),
+    }
+    encoded_header = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return _SQL_DUMP_MAGIC + encoded_header + b"\n" + "\n".join(statements).encode("utf-8")
+
+
+def _serialize_sqlite_image(connection: sqlite3.Connection) -> bytes:
+    """Prefer the native image, with a tagged in-memory SQL fallback."""
+    if _sqlite_serialize_api_available() and _sqlite_deserialize_api_available():
+        return connection.serialize()
+    return _serialize_sql_dump(connection)
+
+
+def _parse_sql_dump(database_image: bytes) -> tuple[list[str], str]:
+    try:
+        encoded_header, encoded_script = database_image[len(_SQL_DUMP_MAGIC):].split(b"\n", 1)
+        header = json.loads(encoded_header.decode("utf-8"))
+        script = encoded_script.decode("utf-8")
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise MemoryEnvelopeError("Invalid lite-memory SQL dump header or encoding") from exc
+    if not isinstance(header, dict) or header.get("version") != _SQL_DUMP_VERSION:
+        raise MemoryEnvelopeError("Unsupported lite-memory SQL dump version")
+    extensions = header.get("extensions")
+    if not isinstance(extensions, list) or any(not isinstance(item, str) for item in extensions):
+        raise MemoryEnvelopeError("Invalid lite-memory SQL dump extension list")
+    return extensions, script
+
+
+def _restore_sql_dump(connection: sqlite3.Connection, database_image: bytes) -> None:
+    extensions, script = _parse_sql_dump(database_image)
+    _load_sql_dump_extensions(connection, extensions)
+    restored = sqlite3.connect(":memory:")
+    try:
+        _load_sql_dump_extensions(restored, extensions)
+        restored.executescript(script)
+        # Backup replaces the complete destination, so reload cannot retain
+        # rows or tables deleted from the newer durable image.
+        restored.backup(connection)
+    finally:
+        restored.close()
+
+
+def _restore_binary_without_deserialize(connection: sqlite3.Connection, database_image: bytes) -> None:
+    """Read legacy images through an anonymous RAM file on Linux, never a disk file."""
+    memfd_create = getattr(os, "memfd_create", None)
+    if not callable(memfd_create) or not os.path.isdir("/proc/self/fd"):
+        raise MemoryEnvelopeError(
+            "This SQLite build cannot restore a legacy binary envelope without deserialize; "
+            "an anonymous Linux memory file is required"
+        )
+    file_descriptor = memfd_create("openjiuwen-memory-lite", flags=getattr(os, "MFD_CLOEXEC", 0))
+    source = None
+    try:
+        remaining = memoryview(database_image)
+        while remaining:
+            written = os.write(file_descriptor, remaining)
+            remaining = remaining[written:]
+        os.lseek(file_descriptor, 0, os.SEEK_SET)
+        uri = f"file:/proc/self/fd/{file_descriptor}?mode=ro&immutable=1"
+        source = sqlite3.connect(uri, uri=True)
+        source.execute("PRAGMA query_only=ON")
+        source.backup(connection)
+    finally:
+        if source is not None:
+            source.close()
+        os.close(file_descriptor)
+
+
+def _deserialize_sqlite_image(connection: sqlite3.Connection, database_image: bytes) -> None:
+    """Dispatch by an explicit payload tag; SQL text is never treated as an image."""
+    try:
+        if database_image.startswith(_SQL_DUMP_MAGIC):
+            _restore_sql_dump(connection, database_image)
+            return
+        if not database_image.startswith(_SQLITE_HEADER):
+            raise MemoryEnvelopeError("Decrypted database is neither a SQLite image nor a tagged SQL dump")
+        normalized = _normalize_sqlite_image_for_memory(database_image)
+        if _sqlite_deserialize_api_available():
+            connection.deserialize(normalized)
+        else:
+            _restore_binary_without_deserialize(connection, normalized)
+    except MemoryEnvelopeError:
+        raise
+    except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
+        raise MemoryEnvelopeError("Could not restore the decrypted lite-memory database") from exc
 
 
 class DpapiSQLiteConnection(sqlite3.Connection):
@@ -444,7 +619,12 @@ class DpapiSQLiteConnection(sqlite3.Connection):
 
         if os.path.isfile(self._encrypted_path):
             database_image, encrypted_image = self._read_current_database_image()
-            self.deserialize(database_image)
+            try:
+                _deserialize_sqlite_image(self, database_image)
+            except MemoryEnvelopeError as exc:
+                raise MemoryEnvelopeError(
+                    f"Invalid decrypted SQLite image: {self._database_path}"
+                ) from exc
             self._protected_sha256 = _sha256(encrypted_image)
         elif os.path.exists(self._database_path):
             raise MemoryNotMigratedError(
@@ -452,7 +632,7 @@ class DpapiSQLiteConnection(sqlite3.Connection):
             )
 
         self._configure_connection()
-        self._last_verified_image = self.serialize()
+        self._last_verified_image = _serialize_sqlite_image(self)
 
     def _configure_connection(self) -> None:
         super().execute("PRAGMA busy_timeout=10000")
@@ -467,10 +647,7 @@ class DpapiSQLiteConnection(sqlite3.Connection):
         database_image, self._data_key, self._wrapped_data_key = _decode_envelope_details(
             encrypted_image, relative_path, _DATABASE_KIND
         )
-        try:
-            return _normalize_sqlite_image_for_memory(database_image), encrypted_image
-        except sqlite3.Error as exc:
-            raise MemoryEnvelopeError(f"Invalid decrypted SQLite image: {self._database_path}") from exc
+        return database_image, encrypted_image
 
     def _require_open(self) -> None:
         if self._state == "needs_reload":
@@ -508,15 +685,15 @@ class DpapiSQLiteConnection(sqlite3.Connection):
             super().rollback()
             database_image, encrypted_image = self._read_current_database_image()
             try:
-                self.deserialize(database_image)
-            except sqlite3.Error as exc:
+                _deserialize_sqlite_image(self, database_image)
+            except MemoryEnvelopeError as exc:
                 self._state = "needs_reload"
                 raise MemoryStorageConflictError(
                     f"Could not reload protected memory database: {self._database_path}"
                 ) from exc
             self._configure_connection()
             self._protected_sha256 = _sha256(encrypted_image)
-            self._last_verified_image = self.serialize()
+            self._last_verified_image = _serialize_sqlite_image(self)
             self._state = "open"
 
     def commit(self) -> None:
@@ -531,7 +708,7 @@ class DpapiSQLiteConnection(sqlite3.Connection):
                 )
             try:
                 super().commit()
-                database_image = self.serialize()
+                database_image = _serialize_sqlite_image(self)
                 if database_image == self._last_verified_image:
                     return
                 if self._data_key is None:

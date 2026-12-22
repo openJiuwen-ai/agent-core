@@ -233,6 +233,27 @@ def test_typed_json_rejects_unknown_types_without_pickle(codec):
         codec.dumps({"unknown": UnknownValue()}, data_type="agent", context=context)
 
 
+@pytest.mark.parametrize("numeric_tag", ["int", "float"])
+def test_typed_json_rejects_boolean_for_numeric_tags(codec, protection, numeric_tag):
+    context = {"session_id": "s", "namespace": "agent", "entity_id": "a", "record": "state"}
+    dump_type, blob = codec.dumps({"value": 0}, data_type="agent", context=context)
+    envelope = json.loads(blob)
+    token = base64.b64decode(envelope["ciphertext"], validate=True)
+    _, record_context, entropy = protection.records[token]
+    typed_value = {
+        "t": "dict",
+        "v": [[{"t": "str", "v": "value"}, {"t": numeric_tag, "v": True}]],
+    }
+    protection.records[token] = (
+        json.dumps(typed_value, separators=(",", ":"), sort_keys=True).encode("utf-8"),
+        record_context,
+        entropy,
+    )
+
+    with pytest.raises(CheckpointProtectionError):
+        codec.loads(dump_type, blob, data_type="agent", context=context)
+
+
 @pytest.mark.asyncio
 async def test_real_sqlite_all_five_paths_round_trip_and_raw_db_has_no_plaintext(tmp_path, codec):
     checkpointer, engine = await _sqlite_checkpointer(tmp_path, codec)

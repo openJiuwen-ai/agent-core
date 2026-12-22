@@ -45,6 +45,7 @@ from openjiuwen.core.session import (
     Checkpointer,
     InteractiveInput,
     NodeSession,
+    WorkflowSession,
 )
 from openjiuwen.core.session.checkpointer import (
     build_key,
@@ -527,9 +528,10 @@ class WorkflowStorage(BaseStorage):
             previous_state = deepcopy(session.state().get_state())
             previous_updates = deepcopy(session.state().get_updates())
             previous_state_object = None
-            if getattr(session, "_state", None) is session.state():
+            workflow_session = session if isinstance(session, (WorkflowSession, NodeSession)) else None
+            if workflow_session is not None:
                 try:
-                    previous_state_object = deepcopy(session._state)
+                    previous_state_object = workflow_session.snapshot_state()
                 except Exception:
                     # Custom state objects may not be copyable; use their public setters below.
                     previous_state_object = None
@@ -542,8 +544,8 @@ class WorkflowStorage(BaseStorage):
                     session.state().set_updates(state_updates)
             except Exception:
                 # Restore the whole object when possible so empty dictionaries also roll back.
-                if previous_state_object is not None:
-                    session._state = previous_state_object
+                if previous_state_object is not None and workflow_session is not None:
+                    workflow_session.restore_state_snapshot(previous_state_object)
                 else:
                     session.state().set_updates(previous_updates)
                     session.state().set_state(previous_state)
@@ -1153,7 +1155,7 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
         db_type = conf.get("db_type", "sqlite")
         db_path = conf.get("db_path", "checkpointer")
         enable_protection = conf.get("enable_protection", False)
-        if type(enable_protection) is not bool:
+        if not isinstance(enable_protection, bool):
             raise build_error(StatusCode.CHECKPOINTER_CONFIG_ERROR, reason="enable_protection must be a boolean")
         if enable_protection and db_type != "sqlite":
             raise build_error(

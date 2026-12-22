@@ -69,10 +69,12 @@ def list_memory_files(
             add_directory(os.path.join(memory_dir, daily_rel))
 
     user_md_path = workspace.get_node_path("USER.md")
-    if user_md_path and (
-        os.path.isfile(user_md_path) or (secure and os.path.isfile(str(user_md_path) + DPAPI_SUFFIX))
-    ):
-        files.append(str(user_md_path))
+    if user_md_path:
+        if os.path.isfile(user_md_path):
+            files.append(str(user_md_path))
+        elif secure:
+            if os.path.isfile(str(user_md_path) + DPAPI_SUFFIX):
+                files.append(str(user_md_path))
 
     for extra in extra_paths:
         full_path = os.path.join(memory_dir, extra) if memory_dir else extra

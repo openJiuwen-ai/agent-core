@@ -322,18 +322,20 @@ def _decode_value(value: Any) -> Any:
 
     if tag == "none" and raw is None:
         return None
-    if tag == "bool" and type(raw) is bool:
+    if tag == "bool" and isinstance(raw, bool):
         return raw
-    if tag == "int" and type(raw) is int:
+    if tag == "int" and isinstance(raw, int):
+        if not isinstance(raw, bool):
+            return raw
+    if tag == "float" and isinstance(raw, (int, float)):
+        if not isinstance(raw, bool) and math.isfinite(raw):
+            return float(raw)
+    if tag == "str" and isinstance(raw, str):
         return raw
-    if tag == "float" and type(raw) in (int, float) and math.isfinite(raw):
-        return float(raw)
-    if tag == "str" and type(raw) is str:
-        return raw
-    if tag in ("bytes", "bytearray") and type(raw) is str:
+    if tag in ("bytes", "bytearray") and isinstance(raw, str):
         decoded = base64.b64decode(raw, validate=True)
         return decoded if tag == "bytes" else bytearray(decoded)
-    if tag in ("datetime", "date", "time", "uuid", "decimal") and type(raw) is str:
+    if tag in ("datetime", "date", "time", "uuid", "decimal") and isinstance(raw, str):
         constructors = {
             "datetime": datetime.fromisoformat,
             "date": date.fromisoformat,
@@ -341,7 +343,10 @@ def _decode_value(value: Any) -> Any:
             "uuid": UUID,
             "decimal": Decimal,
         }
-        return constructors[tag](raw)
+        constructor = constructors.get(tag)
+        if constructor is None:
+            raise CheckpointProtectionError("Unknown protected checkpoint value type")
+        return constructor(raw)
 
     if tag == "graph_state":
         fields = _expect_object(
@@ -403,7 +408,10 @@ def _decode_value(value: Any) -> Any:
             raise CheckpointProtectionError("Invalid protected checkpoint container")
         items = [_decode_value(item) for item in raw]
         constructors = {"list": list, "tuple": tuple, "set": set, "frozenset": frozenset}
-        return constructors[tag](items)
+        constructor = constructors.get(tag)
+        if constructor is None:
+            raise CheckpointProtectionError("Unknown protected checkpoint value type")
+        return constructor(items)
     if tag in ("dict", "defaultdict_int"):
         if not isinstance(raw, list):
             raise CheckpointProtectionError("Invalid protected checkpoint dictionary")
@@ -427,7 +435,7 @@ def _loads_typed_json(data: bytes) -> Any:
 def _validate_context(context: dict[str, str]) -> None:
     if not isinstance(context, dict) or set(context) != _CONTEXT_KEYS:
         raise CheckpointProtectionError("Incomplete protected checkpoint context")
-    if any(type(value) is not str for value in context.values()):
+    if any(not isinstance(value, str) for value in context.values()):
         raise CheckpointProtectionError("Invalid protected checkpoint context")
 
 
@@ -442,9 +450,9 @@ def _header(data_type: str, context: dict[str, str]) -> dict[str, Any]:
 
 def _validate_root(value: Any, data_type: str) -> None:
     if data_type == "graph":
-        if type(value) is not GraphState:
+        if not isinstance(value, GraphState):
             raise CheckpointProtectionError("Protected graph checkpoint has the wrong root type")
-    elif type(value) is not dict:
+    elif not isinstance(value, dict):
         raise CheckpointProtectionError("Protected session checkpoint has the wrong root type")
 
 
@@ -511,7 +519,7 @@ class ProtectedCheckpointCodec:
                 dump_type = dump_type.decode("ascii")
             except UnicodeDecodeError:
                 raise CheckpointProtectionError("Invalid protected checkpoint dump type") from None
-        if dump_type != PROTECTED_DUMP_TYPE or type(blob) is not bytes:
+        if dump_type != PROTECTED_DUMP_TYPE or not isinstance(blob, bytes):
             raise CheckpointProtectionError("Legacy or unknown checkpoint format is not allowed")
         try:
             plaintext = self._open(blob, data_type=data_type, context=context)
@@ -540,7 +548,7 @@ class ProtectedCheckpointCodec:
         actual_header = {key: envelope[key] for key in expected_header}
         if actual_header != expected_header or _json_bytes(actual_header) != _json_bytes(expected_header):
             raise CheckpointProtectionError("Protected checkpoint context does not match")
-        if type(envelope["ciphertext"]) is not str:
+        if not isinstance(envelope["ciphertext"], str):
             raise CheckpointProtectionError("Invalid protected checkpoint ciphertext")
         ciphertext = base64.b64decode(envelope["ciphertext"], validate=True)
         plaintext = self._unprotect(

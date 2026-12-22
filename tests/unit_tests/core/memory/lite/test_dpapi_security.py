@@ -114,6 +114,28 @@ def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def force_sql_dump_fallback(monkeypatch, *, block_native_methods: bool = False) -> None:
+    """Inject the CI capability gap even on a Windows build that has both APIs."""
+    monkeypatch.setattr(dpapi_storage, "_sqlite_serialize_api_available", lambda: False)
+    monkeypatch.setattr(dpapi_storage, "_sqlite_deserialize_api_available", lambda: False)
+    if block_native_methods:
+        def native_api_must_not_be_used(self, *args, **kwargs):
+            raise AssertionError("native SQLite binary API was used by the SQL fallback")
+
+        monkeypatch.setattr(
+            dpapi_storage.DpapiSQLiteConnection,
+            "serialize",
+            native_api_must_not_be_used,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            dpapi_storage.DpapiSQLiteConnection,
+            "deserialize",
+            native_api_must_not_be_used,
+            raising=False,
+        )
+
+
 def envelope_header(path: Path) -> dict:
     encrypted = path.read_bytes()
     assert encrypted.startswith(dpapi_storage._ENVELOPE_MAGIC)
@@ -306,6 +328,157 @@ def test_migration_covers_database_fts_nested_coding_and_idempotency(tmp_path):
     assert {item.status for item in second.items} == {"already_migrated"}
     for item in second.items:
         assert Path(item.protected_path).read_bytes() == protected_hashes[item.protected_path]
+
+
+def test_forced_sql_fallback_migration_commit_reopen_fts_embedding_and_format(tmp_path, monkeypatch):
+    force_sql_dump_fallback(monkeypatch, block_native_methods=True)
+    memory_root = tmp_path / "memory"
+    memory_root.mkdir()
+    database = memory_root / "memory.db"
+    create_legacy_database(database, "fallback-fts-secret")
+    original_database_hash = file_hash(database)
+
+    result = migrate_memory_lite_to_dpapi(memory_root=memory_root)
+
+    assert result.complete
+    encrypted_path = Path(protected_path(database))
+    plaintext_payload = dpapi_storage.read_protected_bytes(
+        database, memory_root, kind=dpapi_storage._DATABASE_KIND
+    )
+    assert plaintext_payload.startswith(dpapi_storage._SQL_DUMP_MAGIC)
+    assert not plaintext_payload.startswith(b"SQLite format 3\x00")
+    dump_header = json.loads(
+        plaintext_payload[len(dpapi_storage._SQL_DUMP_MAGIC):].split(b"\n", 1)[0]
+    )
+    assert dump_header == {"extensions": [], "version": 1}
+    assert b"fallback-fts-secret" not in encrypted_path.read_bytes()
+
+    connection = open_dpapi_database(str(database), str(memory_root))
+    try:
+        row = connection.execute("SELECT text, embedding, updated_at FROM chunks").fetchone()
+        assert tuple(row) == ("fallback-fts-secret", b"\x01\x02\x03\x04", 1234)
+        fts_row = connection.execute(
+            "SELECT id FROM chunks_fts WHERE chunks_fts MATCH ?", ('"fallback-fts-secret"',)
+        ).fetchone()
+        assert fts_row["id"] == "chunk-1"
+        connection.execute(
+            "UPDATE chunks SET text = ?, embedding = ? WHERE id = ?",
+            ("fallback-after-commit", b"\x00\xff\x00embedding", "chunk-1"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    reopened = open_dpapi_database(str(database), str(memory_root))
+    try:
+        row = reopened.execute("SELECT text, embedding FROM chunks WHERE id = 'chunk-1'").fetchone()
+        assert tuple(row) == ("fallback-after-commit", b"\x00\xff\x00embedding")
+        assert reopened.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        reopened.close()
+    assert file_hash(database) == original_database_hash
+    assert not Path(str(database) + "-wal").exists()
+    assert not Path(str(database) + "-shm").exists()
+    assert not Path(str(database) + "-journal").exists()
+
+
+@pytest.mark.asyncio
+async def test_forced_sql_fallback_new_manager_contentless_fts_reopen_and_no_plaintext(
+    tmp_path, monkeypatch
+):
+    force_sql_dump_fallback(monkeypatch, block_native_methods=True)
+    workspace = FakeWorkspace(tmp_path)
+    memory_dir = workspace.node_path
+    manager = MemoryIndexManager("fallback-new", workspace, make_settings(True))
+    await manager.initialize()
+    ctx = MemoryToolContext(workspace=workspace, settings=make_settings(True), manager=manager)
+    written = await write_memory_with_context(ctx, "new.md", "fallback-contentless-needle")
+    assert written["success"] is True
+    await manager.sync(reason="test")
+    await manager.close()
+
+    database = memory_dir / "memory.db"
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        assert not Path(str(database) + suffix).exists()
+    assert b"fallback-contentless-needle" not in Path(protected_path(database)).read_bytes()
+
+    reopened = MemoryIndexManager("fallback-reopened", workspace, make_settings(True))
+    await reopened.initialize()
+    results = await reopened.search("fallback-contentless-needle")
+    assert any("fallback-contentless-needle" in result["snippet"] for result in results)
+    assert reopened.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    await reopened.close()
+
+
+def test_tagged_sql_dump_reopens_with_native_support_without_calling_deserialize(
+    tmp_path, monkeypatch
+):
+    original_serialize_available = dpapi_storage._sqlite_serialize_api_available
+    original_deserialize_available = dpapi_storage._sqlite_deserialize_api_available
+    force_sql_dump_fallback(monkeypatch)
+    memory_root = tmp_path / "memory"
+    memory_root.mkdir()
+    database = memory_root / "memory.db"
+    connection = open_dpapi_database(str(database), str(memory_root))
+    try:
+        connection.execute("CREATE TABLE chunks (id TEXT, text TEXT)")
+        connection.execute("INSERT INTO chunks VALUES ('1', 'portable-sql')")
+        connection.commit()
+    finally:
+        connection.close()
+
+    monkeypatch.setattr(
+        dpapi_storage, "_sqlite_serialize_api_available", original_serialize_available
+    )
+    monkeypatch.setattr(
+        dpapi_storage, "_sqlite_deserialize_api_available", original_deserialize_available
+    )
+
+    def deserialize_must_not_receive_sql(self, *args, **kwargs):
+        raise AssertionError("tagged SQL was passed to SQLite binary deserialize")
+
+    monkeypatch.setattr(
+        dpapi_storage.DpapiSQLiteConnection,
+        "deserialize",
+        deserialize_must_not_receive_sql,
+        raising=False,
+    )
+    reopened = open_dpapi_database(str(database), str(memory_root))
+    try:
+        assert reopened.execute("SELECT text FROM chunks").fetchone()[0] == "portable-sql"
+        reopened.execute("UPDATE chunks SET text = 'native-binary-again' WHERE id = '1'")
+        reopened.commit()
+    finally:
+        reopened.close()
+    upgraded_payload = dpapi_storage.read_protected_bytes(
+        database, memory_root, kind=dpapi_storage._DATABASE_KIND
+    )
+    if original_serialize_available() and original_deserialize_available():
+        assert upgraded_payload.startswith(b"SQLite format 3\x00")
+
+
+def test_forced_sql_fallback_stale_writer_conflict_and_reload(tmp_path, monkeypatch):
+    force_sql_dump_fallback(monkeypatch, block_native_methods=True)
+    memory_root = tmp_path / "memory"
+    memory_root.mkdir()
+    database = memory_root / "memory.db"
+    first = open_dpapi_database(str(database), str(memory_root))
+    first.execute("CREATE TABLE chunks (id TEXT PRIMARY KEY, text TEXT)")
+    first.execute("INSERT INTO chunks VALUES ('1', 'initial')")
+    first.commit()
+    stale = open_dpapi_database(str(database), str(memory_root))
+    try:
+        first.execute("UPDATE chunks SET text = 'first-commit' WHERE id = '1'")
+        first.commit()
+        stale.execute("UPDATE chunks SET text = 'stale-write' WHERE id = '1'")
+        with pytest.raises(MemoryStorageConflictError):
+            stale.commit()
+        assert stale._state == "needs_reload"
+        stale.reload()
+        assert stale.execute("SELECT text FROM chunks").fetchone()[0] == "first-commit"
+    finally:
+        first.close()
+        stale.close()
 
 
 def test_migration_detects_new_secure_writes_as_conflicts_without_overwriting(tmp_path):

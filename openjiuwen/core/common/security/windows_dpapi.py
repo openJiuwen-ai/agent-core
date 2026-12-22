@@ -33,7 +33,7 @@ _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 _BYTE = ctypes.c_ubyte
 
 
-class _DATA_BLOB(ctypes.Structure):
+class _DataBlob(ctypes.Structure):
     _fields_ = [
         ("cbData", ctypes.c_uint32),
         ("pbData", ctypes.POINTER(_BYTE)),
@@ -50,10 +50,10 @@ def _validate_context(context: Optional[str]) -> None:
         raise TypeError("context must be str or None")
 
 
-def _blob_from_bytes(value: bytes) -> tuple[_DATA_BLOB, object]:
+def _blob_from_bytes(value: bytes) -> tuple[_DataBlob, object]:
     # Windows rejects a null pbData even when cbData is zero.
     buffer = (_BYTE * max(1, len(value))).from_buffer_copy(value or b"\x00")
-    blob = _DATA_BLOB(
+    blob = _DataBlob(
         cbData=len(value),
         pbData=ctypes.cast(buffer, ctypes.POINTER(_BYTE)),
     )
@@ -68,23 +68,23 @@ def _load_windows_api():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
     crypt32.CryptProtectData.argtypes = [
-        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(_DataBlob),
         ctypes.c_wchar_p,
-        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(_DataBlob),
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_uint32,
-        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(_DataBlob),
     ]
     crypt32.CryptProtectData.restype = ctypes.c_int
     crypt32.CryptUnprotectData.argtypes = [
-        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(_DataBlob),
         ctypes.POINTER(ctypes.c_wchar_p),
-        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(_DataBlob),
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_uint32,
-        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(_DataBlob),
     ]
     crypt32.CryptUnprotectData.restype = ctypes.c_int
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
@@ -123,7 +123,7 @@ def protect_data(
         entropy_blob, entropy_buffer = _blob_from_bytes(optional_entropy)
         entropy_pointer = ctypes.byref(entropy_blob)
 
-    output_blob = _DATA_BLOB()
+    output_blob = _DataBlob()
     ctypes.set_last_error(0)
     succeeded = crypt32.CryptProtectData(
         ctypes.byref(input_blob),
@@ -174,7 +174,7 @@ def unprotect_data(
         entropy_blob, entropy_buffer = _blob_from_bytes(optional_entropy)
         entropy_pointer = ctypes.byref(entropy_blob)
 
-    output_blob = _DATA_BLOB()
+    output_blob = _DataBlob()
     description = ctypes.c_wchar_p()
     ctypes.set_last_error(0)
     succeeded = crypt32.CryptUnprotectData(

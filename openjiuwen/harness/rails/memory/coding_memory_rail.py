@@ -570,12 +570,14 @@ class CodingMemoryRail(DeepAgentRail):
             if self._secure_storage_enabled():
                 if not os.path.isdir(memory_dir):
                     return 0
-                logical_names = {
-                    logical_name
-                    for filename in os.listdir(memory_dir)
-                    if (logical_name := protected_markdown_to_logical_path(filename))
-                    and logical_name.casefold() != "memory.md"
-                }
+                logical_names = set()
+                for filename in os.listdir(memory_dir):
+                    logical_name = protected_markdown_to_logical_path(filename)
+                    if not logical_name:
+                        continue
+                    if logical_name.casefold() == "memory.md":
+                        continue
+                    logical_names.add(logical_name)
                 return len(logical_names)
             result = await self.sys_operation.fs().list_files(
                 memory_dir,

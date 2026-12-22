@@ -80,8 +80,15 @@ def _storage_root(ctx: CodingMemoryToolContext, resolved_path: str) -> str:
 
 
 def _schedule_secure_sync(ctx: Optional[CodingMemoryToolContext], path: str) -> None:
-    if _secure_storage_enabled(ctx) and ctx and ctx.manager and not ctx.manager.closed:
-        ctx.manager.schedule_watch_sync(path, "write")
+    if not _secure_storage_enabled(ctx):
+        return
+    if not ctx:
+        return
+    if not ctx.manager:
+        return
+    if ctx.manager.closed:
+        return
+    ctx.manager.schedule_watch_sync(path, "write")
 
 
 async def _write_coding_content(ctx: CodingMemoryToolContext, resolved: str, content: str) -> None:
