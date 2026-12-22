@@ -889,8 +889,14 @@ def test_invoke_restore_rejection_only_recreates_on_next_call(monkeypatch, varia
     def invoke(eid):
         return provider._invoke(eid, "file.exists", {"path": "/workspace"}, timeout=30)
 
-    with pytest.raises(adx.AdxHttpError, match="cannot restore"):
+    with pytest.raises(adx.AdxHttpError) as raised:
         provider._call_with_recreate(invoke)
+    retired = variant in ("rejected", "same_id_recreated", "already_deleted")
+    expected_message = "cannot restore"
+    if retired:
+        expected_message += "。本次工具未执行，旧沙箱已退役。下次调用将重新获取沙箱。"
+    assert str(raised.value) == expected_message
+    assert raised.value.status == (503 if variant == "still_resuming" else 409)
     if variant == "still_resuming":
         assert calls == ["old", "old"]
         assert provider._shared_instances[key][0] == "old"

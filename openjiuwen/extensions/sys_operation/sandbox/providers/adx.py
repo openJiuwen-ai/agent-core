@@ -1021,31 +1021,32 @@ class _AdxProviderMixin:
 
     def _discard_paused_instance(
         self, environment_id: str, *, expected_cache: Optional[Tuple[str, str, Dict[str, str]]] = None,
-    ) -> None:
-        """Retire a paused instance after a rejected restore, without replaying work."""
+    ) -> bool:
+        """Return whether ADX confirmed retirement or absence of the paused instance."""
         key = self._shared_scope_key()
         with self._lifecycle_lock_for(key):
             with self._shared_lock:
                 cached = self._shared_instances.get(key)
             if expected_cache is not None and cached is not expected_cache:
-                return
+                return False
             if cached is not None and cached[0] != environment_id:
-                return
+                return False
             try:
                 if self._wait_for_stable_instance_state(environment_id) != "paused":
-                    return
+                    return False
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[adx] could not confirm paused environment %s: %s", environment_id, exc)
-                return
+                return False
             # This is a state recheck, not an atomic condition on ADX's DELETE.
             headers = cached[2] if cached is not None else self._auth_headers
             if not _delete_environment(self._base_url(), environment_id, headers):
-                return
+                return False
             with self._shared_lock:
                 if cached is not None and self._shared_instances.get(key) is cached:
                     self._shared_instances.pop(key)
                 if self._instance == environment_id:
                     self._instance = None
+            return True
 
     def _bind_instance(self, environment_id: str, executor: str) -> Tuple[str, str]:
         self._instance = environment_id
@@ -1154,9 +1155,13 @@ class _AdxProviderMixin:
                     expected_cache = self._shared_instances.get(shared_key)
             try:
                 return fn(environment_id)
-            except _AdxInvokeRestoreRejected:
-                if expected_cache is not None:
-                    self._discard_paused_instance(environment_id, expected_cache=expected_cache)
+            except _AdxInvokeRestoreRejected as exc:
+                if expected_cache is not None and self._discard_paused_instance(
+                    environment_id, expected_cache=expected_cache,
+                ):
+                    raise _AdxInvokeRestoreRejected(
+                        exc.status, f"{exc}。本次工具未执行，旧沙箱已退役。下次调用将重新获取沙箱。",
+                    ) from exc
                 raise
             except AdxHttpError as exc:
                 last_exc = exc
