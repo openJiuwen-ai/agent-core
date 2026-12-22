@@ -473,8 +473,6 @@ def _emit_agent_started(
         "label": opts.get("label"),
         "started_spent": rt.workflow_budget.spent,
     }
-    describe_identity = getattr(rt.backend, "describe_agent_identity", None)
-    expert_identity = describe_identity(opts) if callable(describe_identity) else None
     rt.progress_sink(
         WorkflowProgressEvent(
             kind=ProgressKind.AGENT_STARTED,
@@ -485,10 +483,6 @@ def _emit_agent_started(
             agent_type=_effective_agent_type(rt.backend, opts),
             agent_template=opts.get("agent_template"),
             display_name=_display_agent_template(rt, opts),
-            expert_name=expert_identity.get("expert_name") if expert_identity else None,
-            expert_group=expert_identity.get("expert_group") if expert_identity else None,
-            expert_origin=expert_identity.get("origin") if expert_identity else None,
-            expert_source=expert_identity.get("source") if expert_identity else None,
             agent_id=agent_id,
             node_type=node_type,
             parent_session_id=parent_session_id,

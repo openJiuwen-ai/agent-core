@@ -16,7 +16,6 @@ from openjiuwen.agent_teams.schema.events import WorkflowProgressTeamEvent
 from openjiuwen.agent_teams.workflow.backends.expert_specs import workflow_expert_loader
 from openjiuwen.agent_teams.workflow.backends.team_worker_backend import TeamWorkerBackend
 from openjiuwen.agent_teams.workflow.engine.errors import BackendError
-from openjiuwen.agent_teams.workflow.tool_swarmflow import expert_progress_fields
 from openjiuwen.agent_teams.tools.locales import make_translator
 
 
@@ -168,26 +167,14 @@ def test_swarmflow_instructions_describe_only_expert_resolution():
         assert "view_ai_colleagues" not in body and "colleague_id" not in body
 
 
-def test_progress_event_preserves_canonical_expert_provenance():
-    progress = SimpleNamespace(
-        expert_name="reviewer",
-        expert_group="security",
-        expert_origin="agent_group",
-        expert_source="local",
-    )
+def test_progress_event_keeps_existing_expert_identity_fields():
     event = WorkflowProgressTeamEvent(
-        team_name="team",
-        kind="agent_started",
-        **expert_progress_fields(progress),
+        team_name="team", kind="agent_started", agent_template="security/reviewer", display_name="Reviewer",
     )
-    assert {key: event.model_dump()[key] for key in (
-        "expert_name", "expert_group", "expert_origin", "expert_source"
-    )} == {
-        "expert_name": "reviewer",
-        "expert_group": "security",
-        "expert_origin": "agent_group",
-        "expert_source": "local",
-    }
+    payload = event.model_dump()
+    assert payload["agent_template"] == "security/reviewer"
+    assert payload["display_name"] == "Reviewer"
+    assert not {"expert_name", "expert_group", "expert_origin", "expert_source"}.intersection(payload)
 
 
 @pytest.mark.asyncio
@@ -290,12 +277,11 @@ async def test_workflow_catalog_target_executes_and_replays_without_starting_wor
     assert await run_workflow(str(script), backend=make_backend(), journal_path=str(journal),
                               run_id="expert-replay", progress_sink=events.append) == "reviewed"
     started = next(event for event in events if event.kind == "agent_started")
-    assert started.expert_name == "reviewer"
-    assert started.expert_group == ("coding" if "/" in target else None)
-    assert started.expert_origin == ("agent_group" if "/" in target else "standalone")
+    assert started.agent_template == target
+    assert not any(hasattr(started, name) for name in ("expert_name", "expert_group", "expert_origin", "expert_source"))
     record = next(json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()
                   if "worker_identity" in json.loads(line))
-    assert record["worker_identity"]["ref"] == {"name": "reviewer", "group": started.expert_group}
+    assert record["worker_identity"]["ref"] == {"name": "reviewer", "group": "coding" if "/" in target else None}
     assert await run_workflow(str(script), backend=make_backend(), resume=str(journal),
                               run_id="expert-replay") == "reviewed"
     assert len(calls) == 1

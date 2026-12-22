@@ -564,10 +564,6 @@ class WorkflowProgressTeamEvent(BaseEventMessage):
     display_name: Optional[str] = Field(
         default=None, description="Display name of that expert on agent_started; None when absent"
     )
-    expert_name: Optional[str] = Field(default=None, description="Canonical expert member name on agent_started")
-    expert_group: Optional[str] = Field(default=None, description="Expert AgentGroup name, when the source is a group")
-    expert_origin: Optional[str] = Field(default=None, description="Expert source kind: standalone or agent_group")
-    expert_source: Optional[str] = Field(default=None, description="Host catalog source for the expert package")
     outcome: Optional[str] = Field(default=None, description="Short result preview, on agent_completed")
     text: Optional[str] = Field(default=None, description="Free narration text, on all kinds")
     phases: Optional[list[PhasePlan]] = Field(

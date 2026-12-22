@@ -160,7 +160,7 @@ author_email: chengshuo5@huawei.com
 
    **执行**：模板选择原生或已启用的外部 Harness。原生沿用模板能力快照和 persona，清空具体 tools，由 Harness 挂载能力；工作区隔离规则不变。外部专家复用 external worker/session、配置与技能合并、预算和清理。启动前检查已启用 CLI、SDK、模型及 effort，失败不降级；模板不能放宽团队 Codex 审批/沙箱策略。人设与 worker 交付协议一起传入实际执行器。
 
-   **计划与事件**：backend `prepare_call` 返回计划，引擎将其放入 dict 子类的属性，不改原始 options 和 `call_signature`。`AGENT_STARTED` 携带 `agent_template`、展示名、实际 CLI 和 `expert_name/expert_group/expert_origin/expert_source`；团队事件转换保持字段。`origin` 明确区分 `standalone` 与 `agent_group`，不能从展示名推断来源。
+   **计划与事件**：backend `prepare_call` 返回计划，引擎将其放入 dict 子类的属性，不改原始 options 和 `call_signature`。`AGENT_STARTED` 沿用 `agent_template`、`display_name`、实际 CLI 等已有字段，前端沿用专家星标。不添加专家来源展示字段；来源与模板修订只供后端解析、会话锁定和 journal 恢复校验。
 
    **恢复与多轮**：journal 保存不含部署凭据的 `worker_identity`。缓存读取前按当前目录重新核验模板来源、绑定上下文、修订、CLI 与模型身份；不可验证的旧专家记录要求新 run，普通 worker 记录保持兼容。会话成功或已经提交的调用锁定身份，后续 send/notify 不得切换；同一会话串行发送。fork 继承引用、独立建锁，三方分支延迟到实际发送预检后物化，重试复用已确认的分支指针。尚无运行态的空会话允许先 fork，真实发送再校验。
 
