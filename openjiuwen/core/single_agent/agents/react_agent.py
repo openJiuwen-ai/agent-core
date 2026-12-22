@@ -413,6 +413,42 @@ def _soft_stop_abs_start(text: str, window: str, start_pos: int) -> Optional[int
     return abs_start
 
 
+_LITERAL_REPEAT_PROBE_CHARS = 200
+_LITERAL_REPEAT_MAX_UNIT_CHARS = 32_768
+_LITERAL_REPEAT_MAX_PROBES = 8
+
+
+def _literal_repeat_cut(text: str, abs_start: int) -> int:
+    """Move a literal-hit cut back to the first copy of a verbatim repeat.
+
+    L1/L2 evidence only points at the repetition inside the detector's last
+    rolling window, so earlier verbatim copies of the same block stay in the
+    partial. When the text right before ``abs_start`` is an exact copy of the
+    text starting there, walk backwards over further exact copies and keep
+    only the first one. Anything that is not an exact copy stops the walk, so
+    productive reasoning is never removed.
+    """
+    head, tail = text[:abs_start], text[abs_start:]
+    probe = tail[:_LITERAL_REPEAT_PROBE_CHARS]
+    if len(probe) < _LITERAL_REPEAT_PROBE_CHARS or not head:
+        return abs_start
+    end = len(head)
+    for _ in range(_LITERAL_REPEAT_MAX_PROBES):
+        idx = head.rfind(probe, 0, end)
+        if idx < 0:
+            return abs_start
+        unit = len(head) - idx
+        if unit <= _LITERAL_REPEAT_MAX_UNIT_CHARS and head[idx:] == tail[:unit]:
+            break
+        end = idx
+    else:
+        return abs_start
+    start = idx
+    while start - unit >= 0 and head[start - unit:start] == head[idx:]:
+        start -= unit
+    return start + unit
+
+
 def _truncate_soft_stop_tail(ai_message: AssistantMessage, exc: Termination) -> None:
     """Drop the repeated tail from an Agent RAS soft-stop partial (④).
 
@@ -423,7 +459,9 @@ def _truncate_soft_stop_tail(ai_message: AssistantMessage, exc: Termination) -> 
     window, i.e. the tail suffix of the stream text) against the end of the
     matching field and converting ``details.start_pos`` into an absolute
     position, so a task longer than the window keeps its productive head.
-    Missing/invalid evidence (older rails, non-RAS terminations) or an
+    Literal hits (``details.literal_repeat``) additionally drop verbatim
+    copies of the repeated block that precede the window, keeping the first
+    copy. Missing/invalid evidence (older rails, non-RAS terminations) or an
     unalignable window leaves the partial untouched.
     """
     details = getattr(exc, "details", None)
@@ -437,24 +475,27 @@ def _truncate_soft_stop_tail(ai_message: AssistantMessage, exc: Termination) -> 
     else:
         return
     text = getattr(ai_message, field, None) or ""
+    cut: Optional[int] = None
     abs_start = details.get("abs_start")
     if (
         isinstance(abs_start, int)
         and not isinstance(abs_start, bool)
         and 0 < abs_start < len(text)
     ):
-        setattr(ai_message, field, text[:abs_start])
+        cut = abs_start
+    else:
+        start_pos = details.get("start_pos")
+        if (
+            isinstance(start_pos, int)
+            and not isinstance(start_pos, bool)
+            and start_pos >= 0
+        ):
+            cut = _soft_stop_abs_start(text, details.get("scanned_text"), start_pos)
+    if cut is None:
         return
-    start_pos = details.get("start_pos")
-    if (
-        not isinstance(start_pos, int)
-        or isinstance(start_pos, bool)
-        or start_pos < 0
-    ):
-        return
-    abs_start = _soft_stop_abs_start(text, details.get("scanned_text"), start_pos)
-    if abs_start is not None:
-        setattr(ai_message, field, text[:abs_start])
+    if details.get("literal_repeat") is True:
+        cut = _literal_repeat_cut(text, cut)
+    setattr(ai_message, field, text[:cut])
 
 
 # Task-planning rail mirrors todo.json into session state under this key
@@ -1150,6 +1191,7 @@ class ReActAgent(BaseAgent):
     async def _update_skill_prompt_builder_section(
             self,
             rendered_system_prompt: str,
+            tools: List[ToolInfo],
     ) -> None:
         """Update skills section on prompt_builder in the invoke-stage flow."""
         if self._skill_util is None:
@@ -1159,7 +1201,7 @@ class ReActAgent(BaseAgent):
             self.prompt_builder.remove_section(_SKILLS_SECTION)
             return
 
-        await self._warn_missing_skill_read_file_tool()
+        await self._warn_missing_skill_read_file_tool(tools)
         self.add_prompt_builder_section(
             _SKILLS_SECTION,
             self._skill_util.get_skill_prompt(),
@@ -3116,13 +3158,11 @@ class ReActAgent(BaseAgent):
             return interactive_input
         return InteractiveInput(raw_inputs=str(user_query))
 
-    async def _warn_missing_skill_read_file_tool(self) -> None:
+    async def _warn_missing_skill_read_file_tool(self, tool_infos: List[ToolInfo]) -> None:
         """
         Log a warning when skill prompt is enabled but the required read_file tool
         is missing from ability_manager.
         """
-        tool_infos = await self.ability_manager.list_tool_info()
-
         has_read_file = False
         existing_tool_names: List[str] = []
 
@@ -3289,11 +3329,10 @@ class ReActAgent(BaseAgent):
                 )
                 system_prompt_ready_at = time.monotonic()
 
-                await self._update_skill_prompt_builder_section(rendered_system_prompt)
-                skills_ready_at = time.monotonic()
-
                 tools = await self.ability_manager.list_tool_info()
                 tools_ready_at = time.monotonic()
+                await self._update_skill_prompt_builder_section(rendered_system_prompt, tools)
+                skills_ready_at = time.monotonic()
 
                 ctx.extra["_active_system_messages"] = [
                     SystemMessage(content=rendered_system_prompt)
@@ -3308,7 +3347,7 @@ class ReActAgent(BaseAgent):
                         tools=ctx.extra.get("_active_tools") or [],
                     )
 
-                prep_elapsed = tools_ready_at - prep_started_at
+                prep_elapsed = skills_ready_at - prep_started_at
                 if prep_elapsed >= SLOW_INVOKE_PREP_SECONDS:
                     logger.info(
                         "[InvokePrep] slow invoke preparation, total_ms=%.1f "
@@ -3318,8 +3357,8 @@ class ReActAgent(BaseAgent):
                         (state_loaded_at - prep_started_at) * 1000,
                         (context_ready_at - state_loaded_at) * 1000,
                         (system_prompt_ready_at - context_ready_at) * 1000,
-                        (skills_ready_at - system_prompt_ready_at) * 1000,
-                        (tools_ready_at - skills_ready_at) * 1000,
+                        (skills_ready_at - tools_ready_at) * 1000,
+                        (tools_ready_at - system_prompt_ready_at) * 1000,
                     )
 
                 start_iteration = 0

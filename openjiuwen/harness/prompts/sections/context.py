@@ -3,6 +3,7 @@
 """Context prompt section for DeepAgent - reads stable workspace config files."""
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Optional
 import re
@@ -113,11 +114,11 @@ DAILY_MEMORY_GUIDANCE = {
 # inside the sandbox, so a same-named file on the host would stamp content that
 # was never read — the check below keeps that case on the uncached path rather
 # than serving a wrong answer.
-_CONTEXT_FILE_CACHE: dict[str, tuple[tuple[int, int], str | None]] = {}
+_CONTEXT_FILE_CACHE: dict[str, tuple[tuple[int, ...], str | None]] = {}
 _CONTEXT_FILE_CACHE_LOCK = threading.Lock()
 
 
-def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int] | None:
+def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, ...] | None:
     """Return the identity a cached read of this context file is keyed on.
 
     Args:
@@ -125,7 +126,7 @@ def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int]
         full_path: Absolute path of the context file.
 
     Returns:
-        ``(mtime_ns, size)`` for a local, stat-able file; None when the read is
+        File identity and timestamps for a local, stat-able file; None when the read is
         not local or the file cannot be stat'd, meaning it must not be cached.
     """
     if getattr(sys_operation, "mode", None) != OperationMode.LOCAL:
@@ -134,7 +135,9 @@ def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int]
         stat_result = full_path.stat()
     except OSError:
         return None
-    return stat_result.st_mtime_ns, stat_result.st_size
+    # A mounted workspace can replace the prewarm file at the same path with identical mtime and size.
+    return (stat_result.st_dev, stat_result.st_ino, stat_result.st_ctime_ns,
+            stat_result.st_mtime_ns, stat_result.st_size)
 
 
 async def _read_context_file(
@@ -169,7 +172,9 @@ async def _read_context_file(
     if full_path is None:
         return None
 
-    stamp = _local_context_file_stamp(sys_operation, full_path)
+    stamp = None
+    if getattr(sys_operation, "mode", None) == OperationMode.LOCAL:
+        stamp = await asyncio.to_thread(_local_context_file_stamp, sys_operation, full_path)
     cache_key = str(full_path)
     if stamp is not None:
         with _CONTEXT_FILE_CACHE_LOCK:
@@ -186,10 +191,24 @@ async def _read_context_file(
         elif content and not _is_unfilled_template(content):
             resolved = content
 
-    if stamp is not None:
+    if stamp is not None and result.code == 0 and result.data is not None:
         with _CONTEXT_FILE_CACHE_LOCK:
             _CONTEXT_FILE_CACHE[cache_key] = (stamp, resolved)
     return resolved
+
+
+async def _read_context_files(sys_operation, workspace, keys: list[str]) -> list[str | None]:
+    """Read the fixed workspace files concurrently, preserving prompt order and sandbox semantics."""
+    if getattr(sys_operation, "mode", None) != OperationMode.LOCAL:
+        return [await _read_context_file(sys_operation, workspace, key) for key in keys]
+    tasks = [asyncio.create_task(_read_context_file(sys_operation, workspace, key)) for key in keys]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def _build_context_content(
@@ -219,8 +238,8 @@ async def _build_context_content(
 
     parts = [header]
 
-    for file_key in CONTEXT_FILES:
-        content = await _read_context_file(sys_operation, workspace, file_key)
+    contents = await _read_context_files(sys_operation, workspace, CONTEXT_FILES)
+    for file_key, content in zip(CONTEXT_FILES, contents):
         if content is None:
             continue
         title = titles.get(file_key, f"## {file_key}")
@@ -303,13 +322,12 @@ async def build_context_file_sections(
 
     titles = CONTEXT_FILE_TITLES.get(language, CONTEXT_FILE_TITLES["cn"])
     sections: dict[str, PromptSection] = {}
-    for file_key in CONTEXT_FILES:
-        section_name = CONTEXT_SECTION_BY_FILE.get(file_key)
-        if not section_name:
-            continue
-        content = await _read_context_file(sys_operation, workspace, file_key)
+    keys = [key for key in CONTEXT_FILES if key in CONTEXT_SECTION_BY_FILE]
+    contents = await _read_context_files(sys_operation, workspace, keys)
+    for file_key, content in zip(keys, contents):
         if content is None:
             continue
+        section_name = CONTEXT_SECTION_BY_FILE[file_key]
         title = titles.get(file_key, f"## {file_key}")
         sections[section_name] = PromptSection(
             name=section_name,

@@ -29,6 +29,8 @@
 8. **ignored_tool_calls 豁免**：`ReasoningToolLoopCompactProcessor` 支持 `ignored_tool_calls`（异步轮询工具等）豁免，并可从 `AgentRASRail` 继承规则（`context_processor_rail.py` 的 `_maybe_inherit_ras_ignored_tool_calls`）；**exempt round 是墙，不是跳过**（`reasoning_tool_loop_compact_processor.py`）。
 9. **规则压缩尝试上限与高估口径**：规则压缩记录 `rule_compression_attempted_chars`；同预算或更松预算不重试，仅更紧预算允许再试。token 决策使用 `encode_guard.estimate_tokens` 高估口径（绝不少算），长文本超 `MAX_PIECE_CHARS` 时走估算而非编码。
 
+空窗口或仅有一条上下文消息时，先按各压缩器的切分规则判断是否有压缩目标。没有目标就跳过该压缩器的窗口计数。有目标时仍校验窗口与目标的 token 阈值，包括允许压缩当前轮的配置。
+
 ## 接口契约
 
 | 组件 | 契约 |

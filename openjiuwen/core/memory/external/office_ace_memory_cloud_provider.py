@@ -31,6 +31,8 @@ class OfficeAceMemoryCloudProvider(AgentArtsMemoryProvider):
     enforce certificate validation when targeting a real CA-signed endpoint.
     """
 
+    prefetch_on_invoke = True
+
     def __init__(self, **kwargs: Any) -> None:
         kwargs.setdefault("verify_ssl", False)
         super().__init__(**kwargs)

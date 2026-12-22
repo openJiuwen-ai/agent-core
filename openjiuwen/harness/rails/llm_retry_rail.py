@@ -211,6 +211,7 @@ class LLMRetryRail(DeepAgentRail):
                 f"{_REPEAT_ERROR_MARKER}: field={field_name}, "
                 f"unit={self._format_unit(repeated_unit)!r}, repeat_count={repeat_count}"
             ),
+            details={"code": "model_repeated_output"},
         )
 
     def _detect_repeated_suffix(self, text: str) -> Optional[Tuple[str, int]]:

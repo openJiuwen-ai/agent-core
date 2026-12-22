@@ -26,13 +26,19 @@ from openjiuwen.extensions.observability.span_context import (
     bind_request_root,
     clear_tool_span_context,
     get_bound_root_span,
+    get_current_request_id,
     pop_tool_span,
     push_tool_span,
 )
 from openjiuwen.harness.rails.memory import observability
 from openjiuwen.harness.rails.memory.external_memory_rail import ExternalMemoryRail, drain_external_memory
 from tests.unit_tests.harness.rails.test_external_memory_prefetch import make_context
-from tests.unit_tests.harness.rails.test_external_memory_rail import MockMemoryProvider
+from tests.unit_tests.harness.rails.test_external_memory_rail import (
+    MockMemoryProvider,
+    _invoke_ctx,
+    _model_ctx,
+    _wired_rail,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -477,3 +483,52 @@ async def test_exhausted_prefetch_ends_one_failed_span(traces):
     assert span.status.status_code == trace.StatusCode.ERROR
     assert len(span.events) == rail.PREFETCH_MAX_ATTEMPTS == plugin.prefetch.await_count
     assert all(e.attributes["jiuwen.memory.outcome"] == "timeout" for e in span.events)
+
+
+async def test_prepared_recall_shares_operation_with_first_wait(traces):
+    root, exporter, _, _ = traces
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    rail.prepare_recall("A", "hello")
+    ctx = _invoke_ctx(agent, "wrapped", "hello")
+    ctx.inputs.run_context.extra["request_id"] = "A"
+    await rail.before_invoke(ctx)
+    model = _model_ctx(agent, "wrapped", "hello")
+    assert await rail._get_prefetched_context(model) == "Memory context for: hello"
+    assert await rail._get_prefetched_context(model) == "Memory context for: hello"
+    assert [call["query"] for call in provider.prefetch_calls] == ["hello"]
+    (span,) = _spans(exporter, "search_memory")
+    assert span.parent == root.context
+    assert [(e.name, e.attributes["jiuwen.memory.attempt.number"]) for e in span.events] == [
+        ("jiuwen.memory.attempt", 1)
+    ]
+    (wait,) = root.events
+    assert wait.name == "jiuwen.memory.prefetch.wait"
+    assert wait.attributes["jiuwen.memory.operation_id"] == span.attributes["jiuwen.memory.operation_id"]
+    rail._finish_prefetch(ctx)
+
+
+@pytest.mark.parametrize("request_id", ["A", "B"])
+async def test_prepared_recall_isolates_explicit_request_from_inherited_root(traces, request_id):
+    root, exporter, *_ = traces
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    seen = []
+    search = provider.prefetch
+
+    async def prefetch(query, **kwargs):
+        seen.append((get_current_request_id(), get_bound_root_span()))
+        return await search(query, **kwargs)
+
+    provider.prefetch = prefetch
+    rail, agent = _wired_rail(provider)
+    with bind_request_root(None if request_id == "A" else root):
+        rail.prepare_recall(request_id, "hello")
+    ctx = _invoke_ctx(agent, "wrapped", "hello")
+    ctx.inputs.run_context.extra["request_id"] = request_id
+    await rail.before_invoke(ctx)
+    assert await rail._get_prefetched_context(_model_ctx(agent, "wrapped", "hello")) == "Memory context for: hello"
+    assert seen == [(request_id, None)]
+    assert not _spans(exporter, "search_memory") and not root.events
+    rail._finish_prefetch(ctx)

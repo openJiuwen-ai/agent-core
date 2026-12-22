@@ -39,8 +39,15 @@ def get_tracer(name: str):
     return get_runtime_tracer(name)
 
 
-def operation_context() -> tuple[trace.Span | None, str]:
+def operation_context(request_id: str | None = None) -> tuple[trace.Span | None, str]:
     root = get_bound_root_span()
+    if root is not None and request_id is not None:
+        # Cold recall can start before the caller has replaced an inherited root.
+        try:
+            if root.attributes.get(OJ_REQUEST_ID) != request_id:
+                root = None
+        except Exception:  # noqa: BLE001
+            root = None
     return root, uuid4().hex if root is not None else ""
 
 

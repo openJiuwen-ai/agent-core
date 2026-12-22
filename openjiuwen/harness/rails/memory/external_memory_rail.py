@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 from weakref import WeakSet
 
 from opentelemetry.trace import Span
@@ -20,6 +20,7 @@ from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
+from openjiuwen.extensions.observability.span_context import set_current_request_id
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
 )
@@ -60,10 +61,27 @@ class _PrefetchState:
     # Streaming model hooks run in a child task. Share this holder (not just a
     # ContextVar assignment) so the outer invoke can cancel the request too.
     task: Optional[asyncio.Task] = None
+    early_query: Optional[str] = None
+    recall_key: Optional[tuple[str, str, str]] = None
     closed: bool = False
     searched_at: float = 0.0
+    root: Optional[Span] = None
+    operation_id: str = ""
     # Set only when this invoke resumes an interrupted turn.
     turn: Optional[_InterruptedTurn] = None
+
+
+@dataclass
+class _PreparedRecall:
+    state: _PrefetchState
+    init: asyncio.Task
+    detach: Callable[[], None]
+
+    def cancel(self) -> None:
+        self.state.closed = True
+        self.init.cancel()
+        if self.state.task is not None:
+            self.state.task.cancel()
 
 
 def _finished_prefetch_result(task: Optional[asyncio.Task]) -> Optional[str]:
@@ -106,6 +124,8 @@ class ExternalMemoryRail(DeepAgentRail):
     PREFETCH_WAIT_BUDGET = 0.3
     PREFETCH_MAX_ATTEMPTS = 3
     PREFETCH_RETRY_DELAY = 1.0
+    # Bound unclaimed work even for hosts without a request-finally callback.
+    PREPARE_TIMEOUT = 60.0
 
     def __init__(
         self,
@@ -120,7 +140,6 @@ class ExternalMemoryRail(DeepAgentRail):
         self._provider = provider
         self._loop = None
         self._shutdown_task: asyncio.Task | None = None
-        self._init_lock = asyncio.Lock()
         self._pending_sync_tasks: set[asyncio.Task] = set()
         self._user_id = user_id
         self._scope_id = scope_id
@@ -129,6 +148,7 @@ class ExternalMemoryRail(DeepAgentRail):
         # pc-threads/{thread_id}/messages 用它。云端 provider 不消费。
         self._thread_id = thread_id
         self._initialized = False
+        self._init_lock = asyncio.Lock()
         # Abilities this rail actually registered, mapped from tool name to the
         # exact card that was stored. The name is the ability-manager key, while
         # the card identity tells uninit whether this rail is still the owner or
@@ -144,6 +164,12 @@ class ExternalMemoryRail(DeepAgentRail):
             default=None,
         )
         self._pending_prefetch_tasks: set[asyncio.Task] = set()
+        self._prepared: dict[str, _PreparedRecall] = {}
+        # Flash can run model callbacks in a task created before before_invoke.
+        # Its ContextVar snapshot cannot see the new invocation.
+        # The scheduler also copies RunContext. Keep invocation ownership
+        # distinct even when a parent request ID is shared by multiple runs.
+        self._active_recalls: dict[int, _PrefetchState] = {}
         # Session id -> interrupted turn
         self._interrupted_turns: OrderedDict[str, _InterruptedTurn] = OrderedDict()
         # Serialized sync_turn + circuit breaker
@@ -166,6 +192,11 @@ class ExternalMemoryRail(DeepAgentRail):
                     self.system_prompt_builder.add_section(section)
 
     def uninit(self, agent) -> None:
+        for prepared in self._prepared.values():
+            prepared.detach()
+            prepared.state.closed = True
+            self._pending_prefetch_tasks.add(prepared.init)
+        self._prepared.clear()
         for task in tuple(self._pending_prefetch_tasks):
             try:
                 task.cancel()
@@ -174,6 +205,7 @@ class ExternalMemoryRail(DeepAgentRail):
                 # teardown. Still release every other resource below.
                 logger.warning("[ExternalMemoryRail] cancel prefetch task failed: %s", exc)
         self._pending_prefetch_tasks.clear()
+        self._active_recalls.clear()
         self._interrupted_turns.clear()
         self._prefetch_state.set(None)
         # Unregister tools owned by this rail from the agent
@@ -235,20 +267,18 @@ class ExternalMemoryRail(DeepAgentRail):
             self._initialized = False
             _active_rails.discard(self)
 
-    async def before_invoke(self, ctx: AgentCallbackContext) -> None:
-        # Restore a parent's prefetch task after a nested invoke finishes.
-        tokens = ctx.extra.setdefault(_PREFETCH_TOKENS_KEY, {})
-        tokens[self] = self._prefetch_state.set(_PrefetchState(turn=self._take_interrupted_turn(ctx)))
-
+    async def _initialize(self, ctx=None, request_id=None) -> None:
+        if self._initialized:
+            return
+        # Warm agents can reuse a rail before its async uninit finishes.
+        if self._shutdown_task is not None:
+            await asyncio.shield(self._shutdown_task)
+            self._shutdown_task = None
         async with self._init_lock:
-            # Warm agents can reuse a rail before its async uninit finishes.
-            if self._shutdown_task is not None:
-                await asyncio.shield(self._shutdown_task)
-                self._shutdown_task = None
             if self._initialized:
                 return
             try:
-                emit_timing("memory_init_start", ctx=ctx, session_id=self._session_id)
+                emit_timing("memory_init_start", ctx=ctx, request_id=request_id, session_id=self._session_id)
                 # Existing providers serialize all kwargs to JSON. Plugins report
                 # through the native current span; no recorder is injected.
                 await self._provider.initialize(
@@ -260,10 +290,112 @@ class ExternalMemoryRail(DeepAgentRail):
                 self._initialized = True
                 self._loop = asyncio.get_running_loop()
                 _active_rails.add(self)
-                emit_timing("memory_init_end", ctx=ctx, session_id=self._session_id, provider=self._provider.name)
+                emit_timing(
+                    "memory_init_end",
+                    ctx=ctx,
+                    request_id=request_id,
+                    session_id=self._session_id,
+                    provider=self._provider.name,
+                )
                 logger.info(f"[ExternalMemoryRail] Provider '{self._provider.name}' initialized")
             except Exception as e:
                 logger.error(f"[ExternalMemoryRail] Provider initialize failed: {e}")
+
+    def prepare_recall(self, request_id: str, query: str) -> None:
+        """Start one cold search per request. Discard unused work when leaving the request scope."""
+        if not request_id or not query.strip() or request_id in self._prepared:
+            return
+        if getattr(self._provider, "prefetch_on_invoke", False) is not True:
+            return
+        state = _PrefetchState(early_query=query.strip())
+
+        async def prepare():
+            await self._initialize(request_id=request_id)
+            if self._initialized and not state.closed:
+                self._start_prefetch(None, state, state.early_query, request_id=request_id)
+
+        def expire():
+            current = self._prepared.get(request_id)
+            if current is not None and current.state is state:
+                self._prepared.pop(request_id)
+                current.detach()
+                current.cancel()
+
+        def owner_done(task):
+            if task.cancelled():
+                expire()
+
+        def detach():
+            timer.cancel()
+            if owner is not None:
+                owner.remove_done_callback(owner_done)
+
+        owner = asyncio.current_task()
+        timer = asyncio.get_running_loop().call_later(self.PREPARE_TIMEOUT, expire)
+        entry = _PreparedRecall(state, asyncio.create_task(prepare()), detach)
+        self._prepared[request_id] = entry
+        if owner is not None:
+            owner.add_done_callback(owner_done)
+
+    async def discard_prepared_recall(self, request_id: str) -> None:
+        entry = self._prepared.pop(request_id, None)
+        if entry is not None:
+            entry.detach()
+            entry.cancel()
+            await asyncio.gather(entry.init, return_exceptions=True)
+            if entry.state.task is not None:
+                await asyncio.gather(entry.state.task, return_exceptions=True)
+
+    async def before_invoke(self, ctx: AgentCallbackContext) -> None:
+        turn = self._take_interrupted_turn(ctx)
+        state = _PrefetchState(turn=turn)
+        tokens = ctx.extra.setdefault(_PREFETCH_TOKENS_KEY, {})
+        run = getattr(ctx.inputs, "run_context", None)
+        extra = getattr(run, "extra", None)
+        extra = extra if isinstance(extra, dict) else {}
+        raw = extra.get("raw_query")
+        resuming = turn is not None or isinstance(getattr(ctx.inputs, "query", None), InteractiveInput)
+        if resuming or not isinstance(raw, str) or self._is_background_run(ctx):
+            raw = ""
+        rid = extra.get("request_id")
+        # Claim before yielding. Other requests share initialization, never cancellation.
+        entry = self._prepared.pop(rid, None) if isinstance(rid, str) else None
+        if entry is not None:
+            entry.detach()
+            prepared = entry.state
+            if raw and prepared.early_query == raw.strip():
+                try:
+                    await entry.init
+                except asyncio.CancelledError:
+                    entry.cancel()
+                    raise
+                if prepared.task is not None:
+                    state = prepared
+            else:
+                entry.cancel()
+        tokens[self] = (self._prefetch_state.set(state), state)
+        cleanup = getattr(ctx, "_invoke_cleanup", None)
+        if cleanup is not None:
+            cleanup.callback(self._finish_prefetch, ctx)
+        await self._initialize(ctx)
+        if self._initialized and state.task is None:
+            query = raw.strip()
+            if query and getattr(self._provider, "prefetch_on_invoke", False) is True:
+                state.early_query = query
+                self._start_prefetch(ctx, state, query)
+        if state.early_query and isinstance(rid, str) and rid:
+            state.recall_key = (rid, self._session_key(ctx), state.early_query)
+            self._active_recalls[id(state)] = state
+
+    def _start_prefetch(self, ctx, state: _PrefetchState, query: str, request_id=None) -> None:
+        state.searched_at = time.monotonic()
+        emit_timing("memory_recall_start", ctx=ctx, request_id=request_id, session_id=self._session_id)
+        state.root, state.operation_id = operation_context(request_id=request_id)
+        state.task = asyncio.create_task(
+            self._prefetch_with_retry(query, state.root, state.operation_id, request_id=request_id)
+        )
+        self._pending_prefetch_tasks.add(state.task)
+        state.task.add_done_callback(self._pending_prefetch_tasks.discard)
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         if not self._initialized:
@@ -303,13 +435,30 @@ class ExternalMemoryRail(DeepAgentRail):
 
     async def _get_prefetched_context(self, ctx: AgentCallbackContext) -> Optional[str]:
         state = self._prefetch_state.get()
+        run = ctx.extra.get("run_context")
+        extra = getattr(run, "extra", None)
+        rid = extra.get("request_id") if isinstance(extra, dict) else None
+        key = None
+        match_by_request = state is None or state.recall_key is not None
+        if isinstance(rid, str) and rid and match_by_request:
+            key = (rid, self._session_key(ctx), self._resolve_user_text_for_memory(ctx))
+            if state is None or state.recall_key != key:
+                # The local invocation wins. A separate task may borrow only
+                # an unambiguous match, otherwise perform an independent lookup.
+                matches = [item for item in self._active_recalls.values() if item.recall_key == key]
+                state = matches[0] if len(matches) == 1 else None
         if state is None:
-            state = _PrefetchState()
+            state = _PrefetchState(recall_key=key)
             self._prefetch_state.set(state)
         if state.closed:
             return None
-        task = state.task
-        if task is None:
+        first_wait = state.task is None or state.early_query is not None
+        if state.early_query is not None:
+            if state.early_query != self._resolve_user_text_for_memory(ctx):
+                state.task.cancel()
+                state.task = None
+            state.early_query = None
+        if state.task is None:
             turn = state.turn
             if (
                 turn is not None
@@ -320,17 +469,16 @@ class ExternalMemoryRail(DeepAgentRail):
             query = turn.query if turn is not None else self._resolve_user_text_for_memory(ctx)
             if not query:
                 return None
-            state.searched_at = time.monotonic()
-            emit_timing("memory_recall_start", ctx=ctx, session_id=self._session_id)
-            root, operation_id = operation_context()
-            task = asyncio.create_task(self._prefetch_with_retry(query, root, operation_id))
-            state.task = task
-            self._pending_prefetch_tasks.add(task)
-            task.add_done_callback(self._pending_prefetch_tasks.discard)
+            self._start_prefetch(ctx, state, query)
+        task = state.task
+        root = state.root
+        operation_id = state.operation_id
+        if first_wait:
             try:
                 # wait() leaves the request running when the foreground budget
-                # expires. Only task creation pays this budget, never each round.
-                await asyncio.wait({task}, timeout=self.PREFETCH_WAIT_BUDGET)
+                # expires. Only the first consumer pays this budget.
+                if not task.done():
+                    await asyncio.wait({task}, timeout=self.PREFETCH_WAIT_BUDGET)
                 emit_timing("memory_wait_done", ctx=ctx, session_id=self._session_id)
             except asyncio.CancelledError:
                 task.cancel()
@@ -345,8 +493,18 @@ class ExternalMemoryRail(DeepAgentRail):
             return None
         return task.result()
 
-    async def _prefetch_with_retry(self, query: str, root: Optional[Span], operation_id: str) -> str | None:
+    async def _prefetch_with_retry(
+        self,
+        query: str,
+        root: Optional[Span] = None,
+        operation_id: str = "",
+        *,
+        request_id: Optional[str] = None,
+    ) -> str | None:
         with operation("search_memory", root, operation_id) as span:
+            if request_id:
+                # The cold task starts before the model routing hook binds the request.
+                set_current_request_id(request_id)
             return await self._attempt_prefetch(query, span)
 
     async def _attempt_prefetch(self, query: str, span: Optional[Span]) -> str | None:
@@ -370,17 +528,16 @@ class ExternalMemoryRail(DeepAgentRail):
         return None
 
     def _finish_prefetch(self, ctx: AgentCallbackContext) -> None:
-        state = self._prefetch_state.get()
-        if state is not None:
-            state.closed = True
-            if state.task is not None and not state.task.done():
-                state.task.cancel()
         tokens = ctx.extra.get(_PREFETCH_TOKENS_KEY, {})
-        token = tokens.pop(self, None)
-        if token is not None:
-            self._prefetch_state.reset(token)
-        else:
-            self._prefetch_state.set(None)
+        binding = tokens.pop(self, None)
+        if binding is None:
+            return
+        token, state = binding
+        self._active_recalls.pop(id(state), None)
+        state.closed = True
+        if state.task is not None and not state.task.done():
+            state.task.cancel()
+        self._prefetch_state.reset(token)
 
     def _session_key(self, ctx: AgentCallbackContext) -> str:
         session = getattr(ctx, "session", None)

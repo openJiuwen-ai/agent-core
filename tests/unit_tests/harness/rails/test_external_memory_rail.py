@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
+    AgentCallbackEvent,
     InvokeInputs,
     ModelCallInputs,
     RunContext,
@@ -557,6 +560,339 @@ def _wired_rail(provider):
     rail.system_prompt_builder = MockPromptBuilder()
     rail.attachment_manager = agent.prompt_attachment_manager
     return rail, agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rid,raw", [("r1", "hello"), ("r1", "changed"), ("r2", "hello")])
+async def test_cold_recall_matches_request_and_query(rid, raw):
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    rail._initialized = False
+    rail.prepare_recall("r1", "hello")
+    entry = rail._prepared["r1"]
+    prepared = entry.state
+    await entry.init
+    await prepared.task
+    assert provider.prefetch_calls[0]["query"] == "hello"
+    ctx = _invoke_ctx(agent, "wrapped", raw)
+    ctx.inputs.run_context.extra["request_id"] = rid
+    await rail.before_invoke(ctx)
+    for _ in range(2):
+        assert await rail._get_prefetched_context(_model_ctx(agent, "wrapped", raw)) == f"Memory context for: {raw}"
+    assert len(provider.prefetch_calls) == (1 if (rid, raw) == ("r1", "hello") else 2)
+    if rid != "r1":
+        # Only the original request's scope may discard its unused search.
+        assert rail._prepared["r1"].state is prepared
+        await rail.discard_prepared_recall("r1")
+    assert not rail._prepared
+    rail._finish_prefetch(ctx)
+    assert not rail._active_recalls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abandon", ["cancel", "rewrite", "expire"])
+async def test_unused_preparation_released_without_host_discard(abandon, monkeypatch):
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    started, stopped = asyncio.Event(), asyncio.Event()
+    search = provider.prefetch
+
+    async def prefetch(query, **kwargs):
+        if query != "old":
+            return await search(query, **kwargs)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def prepare():
+        rail.prepare_recall("r1", "old")
+        await asyncio.Event().wait()
+
+    if abandon == "expire":
+        monkeypatch.setattr(rail, "PREPARE_TIMEOUT", 0.1)
+    provider.prefetch = prefetch
+    owner = asyncio.create_task(prepare())
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if abandon == "cancel":
+            owner.cancel()
+        elif abandon == "rewrite":
+            ctx = _invoke_ctx(agent, "wrapped", "changed")
+            ctx.inputs.run_context.extra["request_id"] = "r1"
+            await rail.before_invoke(ctx)
+            await rail._prefetch_state.get().task
+            rail._finish_prefetch(ctx)
+        await asyncio.wait_for(stopped.wait(), 3)
+        assert not rail._prepared
+        rail.prepare_recall("r2", "new")
+        ctx = _invoke_ctx(agent, "wrapped", "new")
+        ctx.inputs.run_context.extra["request_id"] = "r2"
+        await rail.before_invoke(ctx)
+        assert await rail._prefetch_state.get().task == "Memory context for: new"
+        rail._finish_prefetch(ctx)
+        assert not rail._prepared
+    finally:
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+        await rail.discard_prepared_recall("r1")
+        await rail.discard_prepared_recall("r2")
+
+
+@pytest.mark.asyncio
+async def test_parallel_preparations_survive_unrelated_invoke():
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    rail.prepare_recall("first", "one")
+    rail.prepare_recall("second", "two")
+    await asyncio.gather(*(entry.init for entry in rail._prepared.values()))
+    await asyncio.gather(*(entry.state.task for entry in rail._prepared.values()))
+    assert sorted(call["query"] for call in provider.prefetch_calls) == ["one", "two"]
+    for rid, query in (("second", "two"), ("first", "one")):
+        ctx = _invoke_ctx(agent, "wrapped", query)
+        ctx.inputs.run_context.extra["request_id"] = rid
+        await rail.before_invoke(ctx)
+        assert await rail._prefetch_state.get().task == f"Memory context for: {query}"
+        rail._finish_prefetch(ctx)
+    assert len(provider.prefetch_calls) == 2 and not rail._prepared
+
+
+@pytest.mark.asyncio
+async def test_discard_during_init_cannot_resurrect_an_abandoned_search():
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail = ExternalMemoryRail(provider)
+    initializing = asyncio.Event()
+
+    async def initialize(**kwargs):
+        initializing.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Some providers finish their own teardown and return normally.
+            return
+
+    provider.initialize = initialize
+    rail.prepare_recall("aborted", "old")
+    await asyncio.wait_for(initializing.wait(), 3)
+    await rail.discard_prepared_recall("aborted")
+    assert not rail._pending_prefetch_tasks and not provider.prefetch_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["owner", "other"])
+@pytest.mark.parametrize("cancel", [None, "owner", "other"])
+async def test_cold_recall_is_owned_during_concurrent_initialization(first, cancel):
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    rail._initialized = False
+    started, release = asyncio.Event(), asyncio.Event()
+    entered = {rid: asyncio.Event() for rid in ("owner", "other")}
+    initializations = []
+
+    async def initialize(**kwargs):
+        initializations.append(kwargs)
+        started.set()
+        await asyncio.wait_for(release.wait(), 5)
+
+    async def invoke(rid):
+        ctx = _invoke_ctx(agent, "wrapped", rid)
+        ctx.inputs.run_context.extra["request_id"] = rid
+        entered[rid].set()
+        await rail.before_invoke(ctx)
+        try:
+            model = _model_ctx(agent, "wrapped", rid)
+            model.extra["run_context"] = ctx.inputs.run_context
+            return await rail._get_prefetched_context(model)
+        finally:
+            rail._finish_prefetch(ctx)
+
+    provider.initialize = initialize
+    rail.prepare_recall("owner", "owner")
+    await asyncio.wait_for(started.wait(), 5)
+    tasks = {}
+    for rid in (first, "other" if first == "owner" else "owner"):
+        tasks[rid] = asyncio.create_task(invoke(rid))
+        await asyncio.wait_for(entered[rid].wait(), 5)
+    if cancel:
+        tasks[cancel].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[cancel]
+    release.set()
+    for rid, task in tasks.items():
+        if rid != cancel:
+            assert await task == f"Memory context for: {rid}"
+    # Only cancellation of the owning task requires a fresh initialization.
+    assert len(initializations) == (2 if cancel == "owner" else 1)
+    queries = sorted(call["query"] for call in provider.prefetch_calls)
+    assert queries == sorted(set(tasks) - {cancel})
+    assert not rail._prepared and not rail._active_recalls and not rail._pending_prefetch_tasks
+
+
+@pytest.mark.asyncio
+async def test_completed_recall_is_consumed_without_waiting_on_a_timer(monkeypatch):
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    ctx = _invoke_ctx(agent, "wrapped", "hello")
+    await rail.before_invoke(ctx)
+    await rail._prefetch_state.get().task
+
+    async def unexpected_wait(*args, **kwargs):
+        pytest.fail("a completed lookup must not reschedule the model task")
+
+    monkeypatch.setattr(asyncio, "wait", unexpected_wait)
+    assert await rail._get_prefetched_context(_model_ctx(agent, "wrapped", "hello")) == "Memory context for: hello"
+    rail._finish_prefetch(ctx)
+
+
+@pytest.mark.asyncio
+async def test_separate_model_task_shares_only_the_matching_recall():
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    ready = asyncio.Event()
+
+    async def model(rid):
+        await ready.wait()
+        ctx = _model_ctx(agent, "wrapped", "same")
+        ctx.extra["run_context"].extra["request_id"] = rid
+        result = await rail._get_prefetched_context(ctx)
+        assert await rail._get_prefetched_context(ctx) == result
+        return result
+
+    tasks = [asyncio.create_task(model(rid)) for rid in ("current", "other")]
+    ctx = _invoke_ctx(agent, "wrapped", "same")
+    ctx.inputs.run_context.extra["request_id"] = "current"
+    await rail.before_invoke(ctx)
+    ready.set()
+    assert await asyncio.gather(*tasks) == ["Memory context for: same"] * 2
+    assert len(provider.prefetch_calls) == 2
+    rail._finish_prefetch(ctx)
+    assert not rail._active_recalls
+
+
+@pytest.mark.asyncio
+async def test_overlapping_invokes_with_same_request_id_keep_their_own_recall():
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def invoke(query):
+        ctx = _invoke_ctx(agent, "wrapped", query)
+        ctx.inputs.run_context.extra["request_id"] = "parent"
+        await rail.before_invoke(ctx)
+        model = _model_ctx(agent, "wrapped", query)
+        model.extra["run_context"] = ctx.inputs.run_context
+        try:
+            if query == "first":
+                await asyncio.wait_for(ready.wait(), 3)
+            result = await rail._get_prefetched_context(model)
+            if query == "second":
+                ready.set()
+                await asyncio.wait_for(release.wait(), 3)
+            return result
+        finally:
+            rail._finish_prefetch(ctx)
+            if query == "first":
+                release.set()
+
+    results = await asyncio.gather(invoke("first"), invoke("second"))
+    assert results == ["Memory context for: first", "Memory context for: second"]
+    assert len(provider.prefetch_calls) == 2
+    assert not rail._active_recalls
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_recall_in_an_independent_task_is_never_borrowed():
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    ready = asyncio.Event()
+
+    async def model():
+        await ready.wait()
+        ctx = _model_ctx(agent, "wrapped", "same")
+        ctx.extra["run_context"].extra["request_id"] = "same"
+        return await rail._get_prefetched_context(ctx)
+
+    other = asyncio.create_task(model())
+    first, second = (_invoke_ctx(agent, "wrapped", "same") for _ in range(2))
+    for ctx in (first, second):
+        ctx.inputs.run_context.extra["request_id"] = "same"
+        await rail.before_invoke(ctx)
+    ready.set()
+    assert await other == "Memory context for: same"
+    assert len(provider.prefetch_calls) == 3
+    rail._finish_prefetch(second)
+    rail._finish_prefetch(first)
+    assert not rail._active_recalls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_aborted_before_invoke_cleans_up_in_the_calling_task(cancel):
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def block(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def execute(event, ctx):
+        assert event == AgentCallbackEvent.BEFORE_INVOKE
+        await rail.before_invoke(ctx)
+        await asyncio.wait_for(started.wait(), 3)
+        if cancel:
+            raise asyncio.CancelledError()
+        raise RuntimeError("later hook failed")
+
+    provider.prefetch = block
+    agent.agent_callback_manager = MockInputs(execute=execute)
+    ctx = AgentCallbackContext(agent=agent, inputs=_invoke_ctx(agent, "wrapped", "hello").inputs)
+    ctx.inputs.run_context.extra["request_id"] = "aborted"
+    with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
+        async with ctx.lifecycle(AgentCallbackEvent.BEFORE_INVOKE, AgentCallbackEvent.AFTER_INVOKE):
+            pytest.fail("invoke body must not run")
+    assert not rail._active_recalls
+    assert rail._prefetch_state.get() is None
+    pending = tuple(rail._pending_prefetch_tasks)
+    await asyncio.gather(*pending, return_exceptions=True)
+    await asyncio.wait_for(stopped.wait(), 3)
+    assert not rail._pending_prefetch_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancel_unused_cold_recall_and_skip_approval():
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail, agent = _wired_rail(provider)
+    started = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    provider.prefetch = block
+    rail.prepare_recall("r1", "hello")
+    await asyncio.wait_for(started.wait(), 5)
+    await rail.discard_prepared_recall("r1")
+    assert not rail._prepared and not rail._pending_prefetch_tasks
+    ctx = _invoke_ctx(agent, InteractiveInput(), "approval")
+    await rail.before_invoke(ctx)
+    assert rail._prefetch_state.get().task is None
+    rail._finish_prefetch(ctx)
 
 
 _WRAPPED = '你收到一条消息：\n{"timestamp": "2026-12-02 15:57:07", "content": "what did we decide?"}'

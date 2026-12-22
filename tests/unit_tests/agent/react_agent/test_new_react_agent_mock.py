@@ -418,7 +418,9 @@ class TestNewReActAgentInvoke(unittest.IsolatedAsyncioTestCase):
         mock_skill_util.get_skill_prompt.return_value = "Skill prompt body."
         agent.set_skill_util_for_test(mock_skill_util)
 
-        with patch.object(agent, "_get_llm", return_value=mock_llm):
+        with patch.object(agent, "_get_llm", return_value=mock_llm), patch.object(
+            agent.ability_manager, "list_tool_info", AsyncMock(return_value=[])
+        ) as list_tools:
             with patch.object(agent, "_warn_missing_skill_read_file_tool", AsyncMock()) as mock_warn:
                 result = await agent.invoke(
                     {"conversation_id": "test_session", "query": "计算1+2"},
@@ -427,6 +429,8 @@ class TestNewReActAgentInvoke(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["result_type"], "answer")
         mock_warn.assert_awaited_once()
+        list_tools.assert_awaited_once()
+        self.assertIs(mock_warn.await_args.args[0], list_tools.return_value)
 
         final_system = mock_context.get_context_window.await_args.kwargs["system_messages"]
         self.assertEqual(len(final_system), 1)

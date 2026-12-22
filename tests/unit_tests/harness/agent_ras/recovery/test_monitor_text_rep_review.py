@@ -5,8 +5,9 @@
 Literal L1/L2 text-repetition pendings route through the Reviewer second
 opinion instead of hard-stopping: judge-confirmed abnormal commits the abort;
 judge-normal flushes and releases the literal latch; judge unavailable /
-invalid / failed falls back to the pre-② hard stop (never weaker than the
-status quo). Plan-execution keeps its legacy fail-open (treat as normal).
+invalid / failed fails open to normal — no judge confirmed the fault, so the
+hit is released and no user notice is emitted. Plan-execution keeps its
+legacy fail-open (treat as normal).
 """
 from __future__ import annotations
 
@@ -17,6 +18,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from openjiuwen.core.single_agent.agents.react_agent import (
+    AGENT_RAS_MAX_RECOVERY_ATTEMPTS_KEY,
+    SOFT_STOP_CONTINUE_COUNT_KEY,
+)
 from openjiuwen.harness.agent_ras.monitor import AgentRASMonitor
 from openjiuwen.harness.agent_ras.recovery.engine import RecoveryPolicy
 from openjiuwen.harness.agent_ras.recovery.state import (
@@ -86,7 +91,14 @@ def _make_monitor(agents, pending: PendingRecovery):
         agents=agents,
         executor=executor,
     )
-    ctx = SimpleNamespace(agent=None, session=None, extra={})
+    steering: list[str] = []
+    ctx = SimpleNamespace(
+        agent=None,
+        session=None,
+        extra={},
+        steering_queue=steering,
+        push_steering=steering.append,
+    )
     return monitor, suppress, detector, ctx, notices
 
 
@@ -152,20 +164,20 @@ class TestTextRepetitionL3Review:
         assert suppress.suppressed == {}
 
     @pytest.mark.asyncio
-    async def test_judge_unavailable_falls_back_to_hard_stop(self):
+    async def test_judge_unavailable_fails_open_normal(self):
         monitor, suppress, detector, ctx, notices = _make_monitor(
             None, _text_rep_pending(),
         )
         await monitor._dispatch_automatic_recovery(ctx)
         await _run_review(monitor)
 
-        assert suppress.resolved == "abnormal"
-        assert monitor.abnormal_committed is True
-        assert len(notices) == 1
-        detector.release_text_repetition_latch.assert_not_called()
+        assert suppress.resolved == "normal"
+        assert monitor.abnormal_committed is False
+        detector.release_text_repetition_latch.assert_called_once()
+        assert notices == []
 
     @pytest.mark.asyncio
-    async def test_judge_exception_falls_back_to_hard_stop(self):
+    async def test_judge_exception_fails_open_normal(self):
         agents = _StubAgents(error=RuntimeError("skill backend down"))
         monitor, suppress, detector, ctx, notices = _make_monitor(
             agents, _text_rep_pending(),
@@ -173,13 +185,15 @@ class TestTextRepetitionL3Review:
         await monitor._dispatch_automatic_recovery(ctx)
         await _run_review(monitor)
 
-        assert suppress.resolved == "abnormal"
-        assert monitor.abnormal_committed is True
+        assert suppress.resolved == "normal"
+        assert monitor.abnormal_committed is False
+        detector.release_text_repetition_latch.assert_called_once()
+        assert notices == []
 
     @pytest.mark.asyncio
-    async def test_invalid_verdict_falls_back_to_hard_stop(self):
+    async def test_invalid_verdict_fails_open_normal(self):
         # abnormal=True must agree with primary_fault; this payload does not,
-        # so the verdict stays fail-open and the literal hit falls back.
+        # so the verdict stays fail-open: no judge-confirmed fault, no notice.
         agents = _StubAgents(result={
             "abnormal": True,
             "primary_fault": "none",
@@ -190,18 +204,84 @@ class TestTextRepetitionL3Review:
         await monitor._dispatch_automatic_recovery(ctx)
         await _run_review(monitor)
 
-        assert suppress.resolved == "abnormal"
-        assert monitor.abnormal_committed is True
+        assert suppress.resolved == "normal"
+        assert monitor.abnormal_committed is False
+        detector.release_text_repetition_latch.assert_called_once()
+        assert notices == []
 
     @pytest.mark.asyncio
-    async def test_finalize_with_unresolved_text_rep_falls_back_to_hard_stop(self):
+    async def test_finalize_with_unresolved_text_rep_fails_open_normal(self):
         monitor, suppress, detector, ctx, notices = _make_monitor(
             None, _text_rep_pending(),
         )
         # No review task ever started; stream ends with pending undecided.
         await monitor.finalize_stream_recovery(ctx)
 
+        assert suppress.resolved == "normal"
+        assert monitor.abnormal_committed is False
+        detector.release_text_repetition_latch.assert_called_once()
+        assert notices == []
+
+    @pytest.mark.asyncio
+    async def test_abnormal_confirmed_without_steering_channel_no_notice(self):
+        # Reviewer confirmed the loop, but recovery steering could not be
+        # delivered: abort still commits while the user notice must not claim
+        # a recovery that never ran.
+        agents = _StubAgents(result={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "confidence": 0.9,
+        })
+        monitor, suppress, detector, ctx, notices = _make_monitor(
+            agents, _text_rep_pending(),
+        )
+        del ctx.steering_queue
+        del ctx.push_steering
+        await monitor._dispatch_automatic_recovery(ctx)
+        await _run_review(monitor)
+
         assert suppress.resolved == "abnormal"
+        assert monitor.abnormal_committed is True
+        assert monitor.should_abort_stream is True
+        assert notices == []
+
+    @pytest.mark.asyncio
+    async def test_abnormal_confirmed_without_recovery_budget_no_notice(self):
+        # Budget already spent: the agent loop fails the run right after this
+        # soft stop, so no continuation follows and the "recovery executed"
+        # notice must be withheld.
+        agents = _StubAgents(result={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "confidence": 0.9,
+        })
+        monitor, suppress, detector, ctx, notices = _make_monitor(
+            agents, _text_rep_pending(),
+        )
+        ctx.extra[SOFT_STOP_CONTINUE_COUNT_KEY] = 1
+        await monitor._dispatch_automatic_recovery(ctx)
+        await _run_review(monitor)
+
+        assert suppress.resolved == "abnormal"
+        assert monitor.abnormal_committed is True
+        assert len(ctx.steering_queue) == 1
+        assert notices == []
+
+    @pytest.mark.asyncio
+    async def test_abnormal_confirmed_with_budget_left_notices(self):
+        agents = _StubAgents(result={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "confidence": 0.9,
+        })
+        monitor, suppress, detector, ctx, notices = _make_monitor(
+            agents, _text_rep_pending(),
+        )
+        ctx.extra[AGENT_RAS_MAX_RECOVERY_ATTEMPTS_KEY] = 2
+        ctx.extra[SOFT_STOP_CONTINUE_COUNT_KEY] = 1
+        await monitor._dispatch_automatic_recovery(ctx)
+        await _run_review(monitor)
+
         assert monitor.abnormal_committed is True
         assert len(notices) == 1
 

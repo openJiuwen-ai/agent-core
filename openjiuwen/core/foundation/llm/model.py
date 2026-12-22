@@ -40,7 +40,8 @@ def _request_timeout(exc, *, model, timeout, started_at, call_id, chunk_count=0)
     )
     error.details = dict(stage=REQUEST, model=model, call_id=call_id, chunk_count=chunk_count,
                          timeout_seconds=timeout, elapsed_seconds=time.monotonic() - started_at,
-                         context_usage_percent=None, error_code=error.code)
+                         context_usage_percent=None, error_code=error.code,
+                         code="llm_request_timeout")
     return error
 
 
@@ -315,7 +316,8 @@ class Model:
                         details=dict(stage=stage, timeout_seconds=timeout_seconds, chunk_count=chunk_count,
                                      elapsed_seconds=total_elapsed_seconds, model=effective_model_name,
                                      call_id=scope.call_id, context_usage_percent=None,
-                                     error_code=StatusCode.MODEL_CALL_FAILED.code),
+                                     error_code=StatusCode.MODEL_CALL_FAILED.code,
+                                     code=f"llm_{stage}_timeout"),
                     ) from exc
 
                 chunk_count += 1
