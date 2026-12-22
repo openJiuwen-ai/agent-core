@@ -25,7 +25,7 @@ designs: [D-20261210-1020-telemetry-extension-events]
 
 ## 关联依据
 
-- 设计：[D-20261210-1020-telemetry-extension-events](../designs/active/D-20261210-1020-telemetry-extension-events/design.md)（公共契约、调用链、Logs 开关、来源字段与验收场景以设计为准）。
+- 设计：[D-20261210-1020-telemetry-extension-events](../designs/archive/D-20261210-1020-telemetry-extension-events/design.md)（公共契约、调用链、Logs 开关、来源字段与验收场景以设计为准）。
 - spec：无新增。Events 公共机制（注册、匹配、链执行、ops.build）未变化，`core/events` 模块本地 spec 不涉及；新事件契约由设计文档承载。
 - 日期：2026-12-12。
 - 实际实施范围：`telemetry.log` / `telemetry.mark` 两个内置事件与 CORE、`ops.telemetry` 命名空间、遥测发起入口（插件 Ops 与平台业务入口共用）、按总线的 sink/gate 绑定、`extensions/observability` 的 OTel Logs 后端（OTLP gRPC / OTLP HTTP / 每日 JSONL 文件 / console 四种导出）与双开关门控。设计第 1 节声明的平台具体上报点（如压缩降级 `mark`）按设计"逐项接入"，本期未接入。
