@@ -11,8 +11,10 @@ import asyncio
 import inspect
 import json
 import logging
+import threading
 import time
 from collections import (
+    OrderedDict,
     defaultdict,
     deque,
 )
@@ -57,7 +59,7 @@ from openjiuwen.core.runner.callback.filters import (
     CircuitBreakerFilter,
     EventFilter,
 )
-from openjiuwen.core.common.logging import runner_logger
+from openjiuwen.core.common.logging import get_session_id, runner_logger
 from openjiuwen.core.runner.callback.models import (
     CallbackInfo,
     CallbackMetrics,
@@ -110,6 +112,7 @@ def _log_callback_chain_breakdown(event: str, timings: List[tuple]) -> None:
         timings: ``(owner name, elapsed seconds)`` in execution order; an empty
             list logs nothing.
     """
+    _record_chain_for_invoke_summary(event, timings)
     if not timings:
         return
     total = sum(elapsed for _, elapsed in timings)
@@ -123,6 +126,89 @@ def _log_callback_chain_breakdown(event: str, timings: List[tuple]) -> None:
         total * 1000,
         breakdown,
     )
+
+
+_INVOKE_START_EVENT = "before_invoke"
+_INVOKE_END_EVENT = "after_invoke"
+_MAX_TRACKED_ROLLUPS = 256
+_MAX_SAMPLES_PER_EVENT = 2000
+_SUMMARY_TOP_CALLBACKS = 5
+
+_rollup_lock = threading.Lock()
+_rollups: "OrderedDict[tuple, Dict[str, Dict[str, Any]]]" = OrderedDict()
+
+
+def _split_event_name(event: str) -> tuple:
+    head, dot, name = event.rpartition(".")
+    if not dot:
+        return "", event
+    namespace = head.rsplit("_", 1)[0] if "_" in head else ""
+    return namespace, name
+
+
+def _percentile(sorted_values: List[float], fraction: float) -> float:
+    index = min(len(sorted_values) - 1, round(fraction * (len(sorted_values) - 1)))
+    return sorted_values[index]
+
+
+def _record_chain_for_invoke_summary(event: str, timings: List[tuple]) -> None:
+    namespace, name = _split_event_name(str(event))
+    key = (get_session_id(), namespace)
+    is_invoke_end = name.lower().endswith(_INVOKE_END_EVENT)
+    with _rollup_lock:
+        if name.lower().endswith(_INVOKE_START_EVENT):
+            # An invoke that never reached its end event must not leak into this one.
+            _rollups.pop(key, None)
+        rollup = _rollups.get(key)
+        if rollup is None:
+            if not timings:
+                return
+            rollup = {}
+            _rollups[key] = rollup
+            while len(_rollups) > _MAX_TRACKED_ROLLUPS:
+                _rollups.popitem(last=False)
+        if timings:
+            stats = rollup.setdefault(name, {"n": 0, "sum": 0.0, "max": 0.0, "samples": [], "callbacks": {}})
+            total = sum(elapsed for _, elapsed in timings)
+            stats["n"] += 1
+            stats["sum"] += total
+            stats["max"] = max(stats["max"], total)
+            if len(stats["samples"]) < _MAX_SAMPLES_PER_EVENT:
+                stats["samples"].append(total)
+            for owner, elapsed in timings:
+                entry = stats["callbacks"].setdefault(owner, [0.0, 0.0])
+                entry[0] += elapsed
+                entry[1] = max(entry[1], elapsed)
+        if not is_invoke_end:
+            return
+        _rollups.pop(key, None)
+    _log_invoke_summary(namespace, rollup)
+
+
+def _log_invoke_summary(namespace: str, rollup: Dict[str, Dict[str, Any]]) -> None:
+    parts = []
+    for name, stats in sorted(rollup.items(), key=lambda item: item[1]["sum"], reverse=True):
+        count = stats["n"]
+        samples = sorted(stats["samples"])
+        top = sorted(stats["callbacks"].items(), key=lambda item: item[1][0], reverse=True)
+        top_text = ",".join(
+            "%s=%.1f/%.1f" % (owner, total / count * 1000, peak * 1000)
+            for owner, (total, peak) in top[:_SUMMARY_TOP_CALLBACKS]
+        )
+        parts.append(
+            "%s(n=%d avg=%.1f p50=%.1f p95=%.1f max=%.1f top=%s)"
+            % (
+                name,
+                count,
+                stats["sum"] / count * 1000,
+                _percentile(samples, 0.5) * 1000,
+                _percentile(samples, 0.95) * 1000,
+                stats["max"] * 1000,
+                top_text,
+            )
+        )
+    if parts:
+        runner_logger.info("[RailChainSummary] %s %s", namespace or "-", " ".join(parts))
 
 
 @lru_cache(maxsize=4096)

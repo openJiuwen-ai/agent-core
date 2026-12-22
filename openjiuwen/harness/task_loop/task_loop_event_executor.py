@@ -18,6 +18,7 @@ from typing import (
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.security.user_config import UserConfig
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.controller.modules.task_scheduler import (
     TaskExecutor,
     TaskExecutorDependencies,
@@ -34,6 +35,7 @@ from openjiuwen.core.controller.schema.event import (
     EventType,
     InputEvent,
 )
+from openjiuwen.core.foundation.llm.timeout import get_timeout_details
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
@@ -176,6 +178,7 @@ class TaskLoopEventExecutor(TaskExecutor):
 
         # Fire BEFORE_TASK_ITERATION.
         # Rails may modify iter_inputs.query here.
+        emit_timing("task_iteration_start", ctx=ctx, session_id=cid, task_id=task_id, task_iteration=iteration)
         await ctx.fire(
             AgentCallbackEvent.BEFORE_TASK_ITERATION
         )
@@ -246,6 +249,7 @@ class TaskLoopEventExecutor(TaskExecutor):
                 AgentCallbackEvent
                 .AFTER_TASK_ITERATION
             )
+            emit_timing("task_iteration_end", ctx=ctx, session_id=cid, task_id=task_id, task_iteration=iteration)
 
             if is_interrupt and tasks:
                 core_task = tasks[0]
@@ -313,6 +317,9 @@ class TaskLoopEventExecutor(TaskExecutor):
                         AgentCallbackEvent
                         .AFTER_TASK_ITERATION
                     )
+                    emit_timing(
+                        "task_iteration_end", ctx=ctx, session_id=cid, task_id=task_id, task_iteration=iteration,
+                    )
                 except Exception:
                     logger.error(
                         "AFTER_TASK_ITERATION callback failed on the "
@@ -321,10 +328,14 @@ class TaskLoopEventExecutor(TaskExecutor):
                         exc_info=True,
                     )
 
+            metadata = {"task_id": task_id}
+            details = get_timeout_details(exc)
+            if details is not None:
+                metadata["error_details"] = details
             payload = ControllerOutputPayload(
                 type=EventType.TASK_FAILED,
                 data=[TextDataFrame(text=err_text)],
-                metadata={"task_id": task_id},
+                metadata=metadata,
             )
             yield ControllerOutputChunk(
                 index=0,

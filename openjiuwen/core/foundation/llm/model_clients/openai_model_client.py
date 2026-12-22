@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 import inspect
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -39,6 +40,10 @@ from openjiuwen.core.foundation.llm.schema.config import (
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage, UsageMetadata, UserMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.control_tokens import (
+    contains_model_control_token,
+    strip_model_control_tokens,
+)
 from openjiuwen.core.foundation.llm.utils.endpoint_profiles import (
     apply_message_transforms,
     apply_request_header_transforms,
@@ -280,17 +285,15 @@ def _should_omit_authorization(model_client_config: ModelClientConfig) -> bool:
 
 
 def _normalize_openai_base_url(api_base: str) -> str:
-    """Normalize host /v1 /chat/completions forms to an OpenAI SDK base_url.
-
-    An api_base already ending in a version segment (e.g. ``/v2``) is
-    kept as-is; only version-less host/root forms get ``/v1`` appended.
-    """
+    """Preserve custom base paths and default host-only URLs to /v1."""
     base = str(api_base or "").strip().rstrip("/")
     if not base:
         return base
     if base.endswith("/chat/completions"):
         base = base[: -len("/chat/completions")].rstrip("/")
-    if re.search(r"/v\d+$", base):
+    # Parse a bare host or host:port as an authority without changing the URL.
+    parsed_base = base if "://" in base or base.startswith("//") else f"//{base}"
+    if urlsplit(parsed_base).path:
         return base
     return f"{base}/v1"
 
@@ -322,6 +325,14 @@ def _gateway_nested_error_message(payload: Any) -> Optional[str]:
     if isinstance(message, str) and message:
         return message
     return None
+
+
+def _strip_logged_control_tokens(text: Optional[str], field: str, source: str = "stream") -> Optional[str]:
+    """Drop leaked end-of-turn tokens from one stream delta or response (see control_tokens)."""
+    if not contains_model_control_token(text):
+        return text
+    llm_logger.warning("[OpenAIModelClient] leaked model control token stripped from %s field=%s", source, field)
+    return strip_model_control_tokens(text)
 
 
 def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
@@ -365,9 +376,32 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
         or delta.get("reasoning_token_text")
     )
     finish_reason = choice.get("finish_reason") or "null"
+
+    # Parse tool_calls. The affinity gateway serves both streaming deltas and
+    # non-streaming single-shot responses through this one parser; tool_calls
+    # live under `delta` in the former and `message` in the latter. Previously
+    # only content/reasoning were surfaced, so any tool_call emitted by an
+    # affinity-routed model was silently dropped — the caller saw no tool call
+    # and no arguments.
+    tool_calls: list[ToolCall] = []
+    for source in (delta, message):
+        for tc in source.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            fn = fn if isinstance(fn, dict) else {}
+            tool_calls.append(ToolCall(
+                id=tc.get("id") or "",
+                type=tc.get("type") or "function",
+                name=fn.get("name") or "",
+                arguments=fn.get("arguments") or "",
+                index=tc.get("index"),
+            ))
+
     return AssistantMessageChunk(
-        content=content or "",
-        reasoning_content=reasoning_content,
+        content=_strip_logged_control_tokens(content, "content") or "",
+        reasoning_content=_strip_logged_control_tokens(reasoning_content, "reasoning_content") or None,
+        tool_calls=tool_calls if tool_calls else None,
         finish_reason=finish_reason,
     )
 
@@ -552,8 +586,10 @@ class OpenAIModelClient(BaseModelClient):
             base_headers: Optional[Mapping[str, Any]],
             request_headers: Optional[Mapping[str, Any]],
     ) -> dict[str, str]:
-        """Merge request-level headers with prebuilt config-level headers (request wins).
+        """Merge request-level headers with config-level headers (request wins).
 
+        ``base_headers`` is the per-request rebuild of the live
+        ``model_client_config.custom_headers`` (see ``_refresh_base_headers``).
         OpenRouter attribution headers are config-level only per the OpenRouter
         App Attribution spec, so request-level copies are dropped — but only for
         the openrouter profile; other endpoints pass request headers through.
@@ -1866,6 +1902,10 @@ class OpenAIModelClient(BaseModelClient):
         """
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
+        # Callback-only kwarg consumed by the observability handler before this call;
+        # drop it at the entry so provider paths (e.g. the Responses API mode) never
+        # forward it as a request parameter.
+        kwargs.pop("_dynamic_tool_names", None)
         params: Dict[str, Any] = {}
         async_client = None
         try:
@@ -1883,7 +1923,7 @@ class OpenAIModelClient(BaseModelClient):
             )
 
             effective_headers = self._build_request_headers(
-                self._base_headers,
+                self._refresh_base_headers(),
                 request_custom_headers,
             )
             if effective_headers:
@@ -2069,6 +2109,10 @@ class OpenAIModelClient(BaseModelClient):
         """
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
+        # Callback-only kwarg consumed by the observability handler before this call;
+        # drop it at the entry so provider paths (e.g. the Responses API mode) never
+        # forward it as a request parameter.
+        kwargs.pop("_dynamic_tool_names", None)
         params: Dict[str, Any] = {}
         async_client = None
         try:
@@ -2094,7 +2138,7 @@ class OpenAIModelClient(BaseModelClient):
                 params["stream_options"] = {"include_usage": True}
 
             effective_headers = self._build_request_headers(
-                self._base_headers,
+                self._refresh_base_headers(),
                 request_custom_headers,
             )
             if effective_headers:
@@ -2812,7 +2856,9 @@ class OpenAIModelClient(BaseModelClient):
                 )
                 tool_calls.append(tool_call)
 
-        reasoning_content = self._extract_reasoning_content(message)
+        reasoning_content = _strip_logged_control_tokens(
+            self._extract_reasoning_content(message), "reasoning_content", "response"
+        )
 
         # Build UsageMetadata, use returned data to populate UsageMetadata attribute fields as much as possible
         usage_metadata = None
@@ -2839,8 +2885,8 @@ class OpenAIModelClient(BaseModelClient):
                 total_cost=total_cost,
             )
 
-        # Get content
-        content = message.content or ""
+        # Get content (cleaned before the output parser sees it)
+        content = _strip_logged_control_tokens(message.content or "", "content", "response") or ""
 
         # Apply output parser (only parse content field)
         parser_content = None
@@ -3019,8 +3065,8 @@ class OpenAIModelClient(BaseModelClient):
         logprobs = self._normalize_logprobs(getattr(choice, 'logprobs', None))
 
         return AssistantMessageChunk(
-            content=content,
-            reasoning_content=reasoning_content,
+            content=_strip_logged_control_tokens(content, "content") or "",
+            reasoning_content=_strip_logged_control_tokens(reasoning_content, "reasoning_content") or None,
             tool_calls=tool_calls if tool_calls else None,
             usage_metadata=usage_metadata,
             finish_reason=choice.finish_reason or "null",

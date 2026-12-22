@@ -36,6 +36,7 @@ from openjiuwen.agent_teams.schema.team import (
     TeamRuntimeContext,
     TeamSpec,
 )
+from openjiuwen.agent_teams.team_workspace.access import team_workspace_access_path
 from openjiuwen.agent_teams.tools.team import TeamBackend
 from openjiuwen.agent_teams.workspace_layout import ensure_team_member_workspace_link
 from openjiuwen.core.common.logging import team_logger
@@ -433,6 +434,7 @@ class AgentConfigurator:
         ws_config = spec.workspace
         team_name = (ctx.team_spec.team_name if ctx.team_spec else None) or spec.team_name
         ws_path = ws_config.root_path or str(team_home(team_name) / "team-workspace")
+        ws_path = os.path.abspath(os.path.expanduser(ws_path))
         os.makedirs(ws_path, exist_ok=True)
         team_logger.info("Team workspace directory ensured at {}", ws_path)
         return TeamWorkspaceManager(
@@ -607,11 +609,12 @@ class AgentConfigurator:
         resolved_team_name = (ctx.team_spec.team_name if ctx.team_spec else None) or spec.team_name
         teammate_mode = str(spec.teammate_mode)
 
-        team_workspace_mount: str | None = None
-        team_workspace_path: str | None = None
-        if self.workspace_manager:
-            team_workspace_mount = ".team/"
-            team_workspace_path = self.workspace_manager.workspace_path
+        team_workspace_path = self.workspace_manager.workspace_path if self.workspace_manager else None
+        shared_access_path = (
+            team_workspace_access_path(team_workspace_path)
+            if team_workspace_path and sys_operation_spec.mode == OperationMode.LOCAL
+            else team_workspace_path
+        )
 
         # Decide which team rails this member gets, as declarative RailSpecs.
         # Live handles ride on the build context's extras (injected below); only
@@ -676,8 +679,7 @@ class AgentConfigurator:
                     "team_mode": _resolve_team_mode(spec),
                     "dispatch_mode": spec.dispatch_mode,
                     "base_prompt": agent_spec.system_prompt,
-                    "team_workspace_mount": team_workspace_mount,
-                    "team_workspace_path": team_workspace_path,
+                    "team_workspace_path": shared_access_path,
                     "expose_human_agents_to_teammates": spec.expose_human_agents_to_teammates,
                 },
             ),

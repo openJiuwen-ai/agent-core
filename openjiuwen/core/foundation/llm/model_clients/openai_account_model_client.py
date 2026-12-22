@@ -110,6 +110,7 @@ class OpenAIAccountModelClient(BaseModelClient):
         session_id = kwargs.pop("session_id", None)
         kwargs.pop("request_purpose", None)
         kwargs.pop("context_operation_id", None)
+        kwargs.pop("_dynamic_tool_names", None)
 
         body = self._build_openai_account_request_body(
             messages=messages,
@@ -187,6 +188,7 @@ class OpenAIAccountModelClient(BaseModelClient):
         session_id = kwargs.pop("session_id", None)
         kwargs.pop("request_purpose", None)
         kwargs.pop("context_operation_id", None)
+        kwargs.pop("_dynamic_tool_names", None)
 
         body = self._build_openai_account_request_body(
             messages=messages,
@@ -481,7 +483,7 @@ class OpenAIAccountModelClient(BaseModelClient):
         )
 
     def _request_headers(self, request_custom_headers: Optional[dict[str, Any]]) -> dict[str, str]:
-        return merge_request_headers(self._base_headers, request_custom_headers)
+        return merge_request_headers(self._refresh_base_headers(), request_custom_headers)
 
     async def _parse_content(self, content: str, output_parser: BaseOutputParser) -> Any:
         try:

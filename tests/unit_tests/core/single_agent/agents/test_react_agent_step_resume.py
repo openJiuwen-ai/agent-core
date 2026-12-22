@@ -112,7 +112,64 @@ async def test_resume_with_different_query_admits_new_message(monkeypatch):
     await agent.invoke({"query": "继续"}, session=session)
 
     assert any(_role(m) == "user" and _content(m) == "继续" for m in llm.call_history[0])
-    assert ("save", 1, "继续", True) in recorder.events
+    assert ("save", 0, "继续", True) in recorder.events
+
+
+@pytest.mark.asyncio
+async def test_resume_prefers_raw_query_over_volatile_wrapped_prompt(monkeypatch):
+    """Retry with a re-wrapped prompt (new timestamp) must not re-admit the user turn."""
+    import json
+
+    from openjiuwen.core.single_agent.rail.base import RunContext
+
+    llm = MockLLMModel()
+    llm.set_responses([create_text_response("ok")])
+    raw = "步骤1：echo step1\n步骤2：echo step2"
+    wrapped = "你收到一条消息：\n" + json.dumps(
+        {"timestamp": "2026-12-16 12:00:00", "content": raw},
+        ensure_ascii=False,
+    )
+    assert raw not in wrapped  # newlines are JSON-escaped in the host wrapper
+    agent, session, recorder = await _run(
+        monkeypatch, card_id="step-rawq", llm=llm, query=wrapped,
+        begin=lambda: StepResume(iteration=0, query=raw),
+    )
+
+    await agent.invoke(
+        {
+            "query": wrapped,
+            "run_context": RunContext(extra={"raw_query": raw}),
+        },
+        session=session,
+    )
+
+    assert not any(_role(m) == "user" for m in llm.call_history[0])
+    assert recorder.step_events() == [("save", 1, raw, True), ("end", False)]
+
+
+@pytest.mark.asyncio
+async def test_resume_ignores_stale_raw_query_not_in_current_input(monkeypatch):
+    """A stale raw_query on a reused RunContext must not hide a genuinely new query."""
+    from openjiuwen.core.single_agent.rail.base import RunContext
+
+    llm = MockLLMModel()
+    llm.set_responses([create_text_response("ok")])
+    wrapped_new = '你收到一条消息：\n{"timestamp": "2026-12-16 12:05:00", "content": "新问题"}'
+    agent, session, recorder = await _run(
+        monkeypatch, card_id="step-staleq", llm=llm, query=wrapped_new,
+        begin=lambda: StepResume(iteration=0, query="旧问题"),
+    )
+
+    await agent.invoke(
+        {
+            "query": wrapped_new,
+            "run_context": RunContext(extra={"raw_query": "旧问题"}),
+        },
+        session=session,
+    )
+
+    assert any(_role(m) == "user" and _content(m) == wrapped_new for m in llm.call_history[0])
+    assert recorder.step_events() == [("save", 0, wrapped_new, True), ("end", False)]
 
 
 @pytest.mark.asyncio
@@ -182,6 +239,38 @@ async def test_run_that_never_starts_does_not_close_steps(monkeypatch):
         await agent.invoke({"query": ""}, session=session)
 
     assert not any(isinstance(e, tuple) and e[0] == "end" for e in recorder.events)
+
+
+@pytest.mark.asyncio
+async def test_resume_with_different_query_starts_fresh(monkeypatch):
+    """A genuinely new question must not continue the old task's steps."""
+    llm = MockLLMModel()
+    llm.set_responses([create_text_response("ok")])
+    agent, session, recorder = await _run(
+        monkeypatch, llm=llm, query="继续", begin=lambda: StepResume(iteration=0, query="原问题")
+    )
+
+    await agent.invoke({"query": "继续"}, session=session)
+
+    assert any(_role(m) == "user" and _content(m) == "继续" for m in llm.call_history[0])
+    assert ("save", 0, "继续", True) in recorder.events
+    assert ("save", 1, "继续", True) not in recorder.events
+
+
+@pytest.mark.asyncio
+async def test_end_agent_steps_forwards_preserve_resume():
+    """Soft-stop exhaustion must reach the checkpointer as preserve_resume."""
+    calls = []
+
+    class _Session:
+        def end_agent_steps(self, interrupted, preserve_resume=False):
+            calls.append((interrupted, preserve_resume))
+
+    agent = make_step_agent("step-preserve")
+    await agent._end_agent_steps(
+        _Session(), interrupted=False, preserve_resume=True,
+    )
+    assert calls == [(False, True)]
 
 
 @pytest.mark.asyncio

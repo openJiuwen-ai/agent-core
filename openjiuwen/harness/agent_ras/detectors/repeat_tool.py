@@ -6,7 +6,11 @@ Algorithms and thresholds match jiuwenswarm_enterprise branch
 ``fix/circuit_breaker_recovery`` → ``circuit_breaker_rail.py``:
 
   - generic_repeat:      same tool+args repeat (WARNING≥5)
-  - unknown_tool_repeat: failing tool streak (WARNING≥threshold/2, CRITICAL≥threshold)
+  - unknown_tool_repeat: failing tool streak grouped by error signature
+    (WARNING≥threshold/2, CRITICAL≥threshold); a model rotating between
+    several bad strategies keeps changing the signature, so the total count
+    of non-recoverable failures is backstopped separately
+    (WARNING≥threshold/2 via hard_total, CRITICAL≥hard_failure_total)
   - recoverable_error_repeat: recoverable precondition failures (e.g.
     read-before-edit / externally-modified file) get their own higher soft
     threshold and never advance the hard failing streak
@@ -14,15 +18,19 @@ Algorithms and thresholds match jiuwenswarm_enterprise branch
   - ping_pong:           A↔B alternation (WARNING≥5, CRITICAL≥10 + no_progress)
 
 Default thresholds: warning=5, critical=10, global_breaker=10, unknown_tool=10,
-recoverable_error=20.
+recoverable_error=20, hard_failure_total=20.
 
 Streaks are counted per **LLM turn**, not per call: ``BEFORE_MODEL_CALL``
 signals delimit turns, and parallel tool calls emitted by the same model
 response share one ``batch_seq`` and collapse into a single unit. A single
 batch of same-turn failures therefore cannot reach a multi-turn threshold by
 itself. Records without a batch tag (legacy session stash) count one unit
-each, preserving the legacy per-call behavior. The hard failing streak only
-counts non-recoverable errors; on both CRITICAL and WARNING, tools resolvable
+each, preserving the legacy per-call behavior. The hard failing streak counts
+non-recoverable errors sharing the latest error signature (structured error
+code, else the normalized error text); the total non-recoverable count acts
+as the rotation backstop so gradual WARNING steering still fires while a
+model explores different failing strategies. On both CRITICAL and WARNING,
+tools resolvable
 through the AbilityManager / resource registry report ``tool_failure_repeat``
 (accurate wording), while unresolvable names keep ``unknown_tool_repeat``.
 """
@@ -47,12 +55,30 @@ from openjiuwen.harness.agent_ras.models import (
     Signal,
     SignalKind,
 )
+from openjiuwen.harness.agent_ras.window import stable_result_hash
 
 _TOOL_ARGUMENTS_MAX_LEN = 400
 # Session stash so streak survives AgentRASRail pop/rebuild across HITL ask/resume.
 _SESSION_HISTORIES_KEY = "__agent_ras_repeat_tool_histories__"
 # Must match openjiuwen.core.single_agent.interrupt.state.INTERRUPTION_KEY
 _INTERRUPTION_KEY = "__react_agent_interruption__"
+# 工具信封常用 "none" 表示"无此字段"，与 None 一样不算业务正文。
+_EMPTY_TEXT_PLACEHOLDERS = frozenset({"none"})
+
+
+def _business_text(value: Any) -> str:
+    """Canonical business text for a top-level result key.
+
+    ``None`` and the ``"none"`` placeholder count as absent: JSON tool
+    envelopes commonly carry ``content: null`` / ``error: null``, and
+    ``str(None)`` would otherwise look like real text and skip the payload
+    fallback.
+    """
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    text = text.strip()
+    return "" if text.lower() in _EMPTY_TEXT_PLACEHOLDERS else text
 
 
 @dataclass
@@ -68,6 +94,11 @@ class ToolCallRecord:
     # read-before-edit): excluded from the hard failing streak, counted
     # separately against recoverable_error_threshold.
     recoverable: bool = False
+    # Normalized identity of a failure (structured error code, else the
+    # normalized error text). The hard streak only counts consecutive failures
+    # sharing this signature, so a model that keeps changing its strategy is
+    # not mistaken for a loop.
+    error_signature: str = ""
     # LLM turn the call belongs to (incremented on each BEFORE_MODEL_CALL).
     # 0 = untagged (legacy stash / no model-call signal seen); untagged
     # records never collapse with each other.
@@ -81,6 +112,7 @@ class ToolCallRecord:
             "timestamp": self.timestamp,
             "has_error": self.has_error,
             "recoverable": self.recoverable,
+            "error_signature": self.error_signature,
             "batch_seq": self.batch_seq,
         }
 
@@ -108,6 +140,7 @@ class ToolCallRecord:
             timestamp=timestamp,
             has_error=bool(payload.get("has_error")),
             recoverable=bool(payload.get("recoverable")),
+            error_signature=str(payload.get("error_signature") or ""),
             batch_seq=max(0, batch_seq),
         )
 
@@ -136,6 +169,10 @@ class ToolResultErrorDetector:
     _RECOVERABLE_ERROR_CODES = frozenset({
         "read_before_edit",
         "file_modified_externally",
+        # PPT live tools: resending with a fresh requestId / revision recovers
+        # without changing strategy, so these must not consume the hard budget.
+        "pptx_request_id_conflict",
+        "stale_slide_revision",
     })
     # Substrings that mark a recoverable precondition failure inside free
     # error text (matched case-insensitively). Hosts may register more via
@@ -198,6 +235,27 @@ class ToolResultErrorDetector:
             if isinstance(code, str) and code.strip().lower() in ToolResultErrorDetector._RECOVERABLE_ERROR_CODES:
                 return True
         err = payload.get("error")
+        if isinstance(err, dict):
+            # Judge every code field independently: an or-chain short-circuits
+            # on the first present key and would miss a recoverable
+            # error_code behind a non-recoverable code. Keep the sources in
+            # sync with _structured_error_code, which reads the same fields.
+            for key in ("code", "error_code", "errorCode"):
+                code = err.get(key)
+                if isinstance(code, str) and code.strip().lower() in ToolResultErrorDetector._RECOVERABLE_ERROR_CODES:
+                    return True
+        # Batch results carry per-item errors; classify each entry with the
+        # same rules (nested error dicts / recoverable flags / text markers).
+        failures = payload.get("failures")
+        if isinstance(failures, list):
+            for failure in failures:
+                if isinstance(failure, dict) and ToolResultErrorDetector._payload_is_recoverable(failure):
+                    return True
+        # Top-level code form, e.g. {"success": false,
+        # "code": "PPTX_REQUEST_ID_CONFLICT", "message": "..."}.
+        top_code = payload.get("code")
+        if isinstance(top_code, str) and top_code.strip().lower() in ToolResultErrorDetector._RECOVERABLE_ERROR_CODES:
+            return True
         if isinstance(err, str) and err:
             lower = err.lower()
             return any(
@@ -564,6 +622,9 @@ class RepeatToolCallDetector:
             or ToolResultErrorDetector.is_recoverable(signal.tool_msg_content)
             or ToolResultErrorDetector.is_recoverable(signal.error)
         )
+        error_signature = (
+            RepeatToolCallDetector._error_signature(signal) if has_error else ""
+        )
 
         async with self._lock(sid):
             history = self._history(sid)
@@ -575,6 +636,7 @@ class RepeatToolCallDetector:
                     timestamp=time.time(),
                     has_error=has_error,
                     recoverable=recoverable,
+                    error_signature=error_signature,
                     batch_seq=self._batch_seq.get(sid, 0),
                 )
             )
@@ -608,6 +670,20 @@ class RepeatToolCallDetector:
             if self._last_emissions.get(sid) == signature:
                 return None
             self._last_emissions[sid] = signature
+            if anomaly.severity == Severity.CRITICAL:
+                # A CRITICAL force-finishes the turn, so the streak has served
+                # its purpose. Clear it immediately (memory + session stash) so
+                # a subsequent turn cannot hydrate and re-fire the same stale
+                # count — the session-poisoning guard. WARNING-level streaks are
+                # left intact so HITL ask/resume still preserves them.
+                self._histories.pop(sid, None)
+                # Do NOT drop the batch counter: the rest of this same model
+                # response may still arrive after the CRITICAL. Keeping the tag
+                # makes those parallel calls fold into one unit instead of
+                # degrading to untagged records (each counting separately) —
+                # otherwise a later hydrate can re-fire CRITICAL far too early.
+                self._last_emissions.pop(sid, None)
+                self._checkpoint()
             return anomaly
 
     def _filtered_args(self, tool_name: str, params: dict) -> dict[str, Any]:
@@ -719,12 +795,28 @@ class RepeatToolCallDetector:
     @staticmethod
     def _normalize_result(result: Any) -> dict:
         if isinstance(result, dict):
-            return {
-                "content": str(result.get("content", "")).strip(),
-                "output": str(result.get("output", "")).strip(),
-                "error": str(result.get("error", "")).strip(),
+            content = _business_text(result.get("content"))
+            output = _business_text(result.get("output"))
+            error = _business_text(result.get("error"))
+            normalized = {
+                "content": content,
+                "output": output,
+                "error": error,
                 "status": str(result.get("status", "")),
             }
+            # 代理信封（invoke_tool）与原生 MCP 把正文放在 result/data 等键里，
+            # 此时四键视图恒为空。若仍只用四键，内容各异的结果会被折叠成同一
+            # 常量，检测器就退化为"只看调用次数"。仅在业务视图为空时回落到完整
+            # 载荷；已提供 content/output/error 的工具行为保持不变。
+            if not (content or output or error):
+                try:
+                    normalized["payload_hash"] = stable_result_hash(result)
+                except Exception:
+                    logger.warning(
+                        "RepeatToolCallDetector payload hash failed",
+                        exc_info=True,
+                    )
+            return normalized
         return {"raw": str(result)}
 
     @staticmethod
@@ -735,6 +827,148 @@ class RepeatToolCallDetector:
         return hashlib.sha256(
             json.dumps(normalized, sort_keys=True, default=str).encode()
         ).hexdigest()
+
+    _ERROR_CODE_PATTERN = re.compile(r'"code"\s*:\s*"([A-Za-z][A-Za-z0-9_.-]+)"')
+
+    @staticmethod
+    def _structured_error_code(value: Any) -> str:
+        """Best-effort structured error code from a tool result / signal field."""
+        if isinstance(value, dict):
+            for key in ("error_code", "errorCode"):
+                raw = value.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip().upper()
+            error = value.get("error")
+            if isinstance(error, dict):
+                code = RepeatToolCallDetector._structured_error_code(error)
+                if code:
+                    return code
+            raw_code = value.get("code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                return raw_code.strip().upper()
+            for key in ("result", "content"):
+                raw = value.get(key)
+                if isinstance(raw, str):
+                    code = RepeatToolCallDetector._structured_error_code(raw)
+                    if code:
+                        return code
+            return ""
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return ""
+            if text[0] in "{[":
+                try:
+                    parsed = json.loads(text)
+                except (TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    return RepeatToolCallDetector._structured_error_code(parsed)
+            match = RepeatToolCallDetector._ERROR_CODE_PATTERN.search(text)
+            return match.group(1).upper() if match else ""
+        return ""
+
+    @staticmethod
+    def _normalize_error_text(value: Any) -> str:
+        """First error line with volatile digits collapsed, for grouping."""
+        if isinstance(value, dict):
+            failures = value.get("failures")
+            if isinstance(failures, list):
+                for failure in failures:
+                    if not isinstance(failure, dict):
+                        continue
+                    text = RepeatToolCallDetector._normalize_error_text(
+                        failure.get("error") or failure.get("message")
+                    )
+                    if text:
+                        return text
+            for key in ("error", "message", "detail"):
+                raw = value.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    return RepeatToolCallDetector._normalize_error_text(raw)
+            return ""
+        if not isinstance(value, str):
+            return ""
+        first = next((line.strip() for line in value.splitlines() if line.strip()), "")
+        # Fold only long digit runs (ids / timestamps / byte offsets); short
+        # numbers such as HTTP status codes carry distinct semantics and must
+        # keep different failures in different signatures.
+        first = re.sub(r"\d{4,}", "#", first)
+        first = re.sub(r"\s+", " ", first)
+        return first[:160]
+
+    @classmethod
+    def _error_signature(cls, signal: Signal) -> str:
+        """Identity of a failure: structured code, else the normalized text."""
+        code = (
+            cls._structured_error_code(signal.tool_result)
+            or cls._structured_error_code(signal.tool_msg_content)
+            or cls._structured_error_code(signal.error)
+        )
+        if code:
+            return f"code:{code}"
+        text = (
+            cls._normalize_error_text(signal.tool_msg_content)
+            or cls._normalize_error_text(signal.tool_result)
+            or cls._normalize_error_text(signal.error)
+        )
+        return f"text:{text}" if text else ""
+
+    @staticmethod
+    def _readable_last_error(history: list[ToolCallRecord]) -> str:
+        """Human-readable last failure for the CRITICAL message.
+
+        ``error_signature`` is ``code:*`` / ``text:*`` (normalized, truncated to
+        one line). ``code:*`` keeps the structured code (a meaningful datum);
+        ``text:*`` drops the ``text:`` prefix so the surfaced reason reads like
+        the underlying failure (e.g. ``'ls' is not recognized...``) instead of
+        a raw grouping key.
+        """
+        for record in reversed(history):
+            if not record.has_error or not record.error_signature:
+                continue
+            sig = record.error_signature
+            if sig.startswith("code:"):
+                return sig[len("code:"):]
+            if sig.startswith("text:"):
+                return sig[len("text:"):]
+            return sig
+        return ""
+
+    @classmethod
+    def _get_failing_tool_signature_streaks(
+        cls,
+        history: list[ToolCallRecord],
+        tool_name: str,
+    ) -> tuple[int, int, str]:
+        """Return (same-signature units, hard total units, latest signature).
+
+        The run is the tail of consecutive failing calls to ``tool_name``;
+        a success or a different tool ends it. Only failures sharing the latest
+        signature advance the primary streak. ``hard_total`` counts every
+        non-recoverable failure in the run and acts as the rotation backstop:
+        a model that alternates between several bad strategies keeps changing
+        the signature, so it needs the total cap rather than the signature cap.
+        """
+        run: list[ToolCallRecord] = []
+        for record in reversed(history):
+            if record.tool_name != tool_name:
+                break
+            if not record.has_error:
+                break
+            run.append(record)
+        run.reverse()
+        hard = [record for record in run if not record.recoverable]
+        if not hard:
+            return 0, 0, ""
+        latest = hard[-1].error_signature or ""
+        matched: list[ToolCallRecord] = []
+        for record in reversed(hard):
+            if (record.error_signature or "") != latest:
+                break
+            matched.append(record)
+        matched.reverse()
+        return cls._count_units(matched), cls._count_units(hard), latest
 
     def _detect(
         self,
@@ -762,14 +996,18 @@ class RepeatToolCallDetector:
                 },
             )
 
-        hard_units, recoverable_units, fail_count = self._get_failing_tool_streaks(
+        _, recoverable_units, fail_count = self._get_failing_tool_streaks(
             history, tool_name,
+        )
+        signature_units, hard_total_units, _signature = (
+            self._get_failing_tool_signature_streaks(history, tool_name)
         )
         unknown_critical = self._unknown_tool_critical_threshold(cfg)
         unknown_warning = self._unknown_tool_warning_threshold(cfg)
         recoverable_critical = max(1, cfg.recoverable_error_threshold)
         recoverable_warning = max(1, cfg.recoverable_error_threshold // 2)
-        if hard_units >= unknown_critical:
+        hard_total_critical = max(unknown_critical, cfg.hard_failure_total_threshold)
+        if signature_units >= unknown_critical or hard_total_units >= hard_total_critical:
             detector_kind, msg_key = self._failing_tool_msg_keys(tool_name)
             return self._build(
                 AnomalyKind.REPEAT_TOOL_CALL,
@@ -781,6 +1019,9 @@ class RepeatToolCallDetector:
                     "msg_key": msg_key,
                     "count": fail_count,
                     "tool_arguments": tool_arguments,
+                    # 前端展示底层原因：避免「模型重复调用工具」掩盖「本地
+                    # 文件故障 / cmd 缺命令」等真实诱因。取末次失败的可读文本。
+                    "last_error": self._readable_last_error(history),
                 },
             )
         if recoverable_units >= recoverable_critical:
@@ -796,7 +1037,11 @@ class RepeatToolCallDetector:
                     "tool_arguments": tool_arguments,
                 },
             )
-        if hard_units >= unknown_warning:
+        # WARNING must still fire under signature rotation: signature_units
+        # stays at 1 while a model alternates strategies, so the total
+        # non-recoverable count keeps the gradual LOW steering ladder alive
+        # instead of jumping straight to the CRITICAL backstop.
+        if signature_units >= unknown_warning or hard_total_units >= unknown_warning:
             detector_kind, msg_key = self._failing_tool_msg_keys(
                 tool_name, warning=True,
             )

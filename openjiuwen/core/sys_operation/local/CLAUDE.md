@@ -65,7 +65,7 @@ Lock acquisition happens in `_maybe_read_lock()`, `_file_lock()`, and `_ordered_
 `_resolve_path(path, create_parent=False)` resolves relative paths against `get_cwd()` (ContextVar) and enforces sandbox if configured:
 
 1. **Base resolution** — relative paths resolve from `get_cwd()`, absolute paths used as-is
-2. **Normalization** — `os.path.normpath()` + `Path.resolve(strict=False)` handles `..`, symlinks
+2. **Normalization** — `os.path.abspath()` + `os.path.normpath()` (lexical only; no `Path.resolve()` on the hot path). Symlinks are resolved only when the sandbox comparison needs them (`is_within_resolved`), and a resolution failure degrades to the lexical view instead of raising. `list_files` / `list_directories` therefore return lexical child paths; the skill walker canonicalizes a directory's identity itself when the backend is local.
 3. **Sandbox check** — if `restrict_to_sandbox=True`, path must be within one of:
    - `sandbox_root` (from config), or
    - `[get_workspace(), get_project_root()]` (from ContextVar defaults)

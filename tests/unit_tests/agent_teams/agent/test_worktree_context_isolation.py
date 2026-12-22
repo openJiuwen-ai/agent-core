@@ -95,8 +95,8 @@ def test_project_cwd_keeps_member_workspace_private(monkeypatch):
     assert "dev-writer" in agent_spec.workspace.root_path
 
 
-def test_team_policy_uses_flat_workspace_mount(monkeypatch):
-    """The policy prompt must match the flat filesystem mount contract."""
+def test_team_policy_advertises_absolute_workspace(monkeypatch, tmp_path):
+    """The handoff path in the policy is independent of the command cwd."""
     captured = {}
 
     def fake_build(**kwargs):
@@ -109,8 +109,9 @@ def test_team_policy_uses_flat_workspace_mount(monkeypatch):
     configurator = AgentConfigurator(
         card=AgentCard(id="team", name="team", description="team")
     )
+    physical_workspace = tmp_path / "team-workspace"
     configurator.workspace_manager = SimpleNamespace(
-        workspace_path="/shared/team-workspace",
+        workspace_path=str(physical_workspace),
         mount_into_workspace=lambda workspace_root: None,
     )
     spec = TeamAgentSpec(
@@ -137,4 +138,5 @@ def test_team_policy_uses_flat_workspace_mount(monkeypatch):
         for rail in captured["agent_spec"].rails
         if rail.type == "core.team.policy"
     )
-    assert policy_rail.params["team_workspace_mount"] == ".team/"
+    assert policy_rail.params["team_workspace_path"] == str(physical_workspace)
+    assert "team_workspace_mount" not in policy_rail.params

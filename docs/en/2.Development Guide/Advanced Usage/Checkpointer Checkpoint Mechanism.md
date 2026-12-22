@@ -166,6 +166,77 @@ config = CheckpointerConfig(
 checkpointer = await CheckpointerFactory.create(config)
 ```
 
+### 4. JsonlCheckpointer (JSONL Event-Log Checkpoint)
+
+Event-sourced JSONL checkpoint implementation that stores each session in its own append-only log file (`<root>/<session_id>.jsonl`). On write, it appends CRC32-protected semantic delta events; on recovery, it truncates any corrupted tail frame and replays events in order to reconstruct execution state.
+
+**Features**:
+
+- **Session-Level Independent Physical File Isolation**: Unlike default SQLite (where all sessions in a domain share a single `checkpoint.db` file and rely on logical key prefixes) or shared Redis (where sessions/tenants share the same physical instance and keyspace via logical key prefixes), `JsonlCheckpointer` assigns each session an independent physical file `<root>/<session_id>.jsonl` and lock file `<root>/<session_id>.lock`. This eliminates cross-session byte-lock contention and `sqlite3.OperationalError: disk I/O error` on cloud disks, NFS, and K8s PVCs. Multi-tenant deployments achieve physical isolation simply by assigning separate `root` directories per tenant
+- **Dual-Threshold Automatic Segment Rollover with `op="snapshot"` Baseline**: When net delta bytes appended after the segment's leading `op="snapshot"` event reach `max_segment_bytes` (default `1048576` = 1 MiB) OR the segment event count reaches `max_segment_events` (default `1000`), the active log is archived as `<session_id>.YYYYMMDD_HHMMSS.jsonl` (suffixing `_1`/`_2` on same-second collisions) and a fresh active file opens with a full-entity baseline snapshot event (`op="snapshot"`), keeping recovery bounded to the latest valid segment
+- **JSON-First with Typed Safe Fallback & Tail Self-Healing**: Regular context and state remain human-readable JSON while non-JSON leaf objects (such as `InteractiveInput`, `ToolInterruptionState`, or exceptions in `GraphState`) automatically use typed fallback encoding. On crash recovery, incomplete lines or CRC32 mismatches are automatically truncated via `os.truncate` to the end of the last valid frame
+- **Cross-Platform Single-Writer Protection & Idle Handle Pool**: Uses `<root>/<session_id>.lock` with non-blocking exclusive locks (POSIX `fcntl.flock` / Windows `msvcrt.locking`) to reject duplicate opens of the same active `session_id`; includes an LRU and idle-timeout handle pool that releases OS file descriptors and locks without deleting on-disk data
+- **Built-in Auto-Registration**: Automatically registered when calling `CheckpointerFactory.create()` or `Runner.start()` with `type="jsonl"`, requiring no manual provider import
+
+**Configuration Example**:
+
+```python
+from openjiuwen.core.session.checkpointer import (
+    CheckpointerFactory,
+    CheckpointerConfig,
+)
+
+# Basic configuration (uses default 1 MiB / 1000-event thresholds and fsync=True)
+config = CheckpointerConfig(
+    type="jsonl",
+    conf={
+        "root": ".checkpoint",
+    },
+)
+checkpointer = await CheckpointerFactory.create(config)
+
+# Full configuration
+config = CheckpointerConfig(
+    type="jsonl",
+    conf={
+        "root": ".checkpoint",
+        "max_segment_bytes": 1048576,    # 1 MiB (net delta bytes after segment snapshot)
+        "max_segment_events": 1000,      # 1000 events (OR-triggered with byte threshold)
+        "fsync": True,                   # Synchronous flush + os.fsync
+        "max_open_handles": 128,         # Max open session handles in pool
+        "idle_timeout_seconds": 300.0,   # Idle eviction timeout (<=0 or None disables timer)
+    },
+)
+checkpointer = await CheckpointerFactory.create(config)
+```
+
+**Optional Product YAML Snippet** (e.g., in JiuwenSwarm):
+
+```yaml
+checkpointer:
+  type: jsonl
+  conf:
+    root: ".checkpoint/"          # Can also be overridden by CHECKPOINT_JSONL_ROOT
+    max_segment_bytes: 1048576    # 1 MiB (net delta bytes after segment snapshot)
+    max_segment_events: 1000      # 1000 events (OR-triggered with byte threshold)
+    fsync: true
+    max_open_handles: 128
+    idle_timeout_seconds: 300.0
+```
+
+**Configuration Parameters** (`conf` enforces a strict whitelist; unknown keys raise `ValueError`):
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `root` | `str \| Path` | Required | Root directory for JSONL checkpoint files (must not point to an existing regular file) |
+| `max_segment_bytes` | `int` | `1048576` (1 MiB) | Segment rollover byte threshold (positive integer, measured by net bytes after the segment `op="snapshot"`) |
+| `max_segment_events` | `int` | `1000` | Segment rollover event-count threshold (positive integer, OR-triggered with `max_segment_bytes`) |
+| `fsync` | `bool` | `True` | Whether to execute `flush + os.fsync` on every persisted write |
+| `max_open_handles` | `int` | `128` | Maximum open session handles retained in the in-process pool (positive integer; LRU evicts idle handles) |
+| `idle_timeout_seconds` | `float \| None` | `300.0` | Idle handle eviction timeout in seconds (`<= 0` or `None` disables timed eviction) |
+
+> **Operational Constraint**: `JsonlCheckpointer` enforces single-writer protection (rejecting accidental duplicate opens of the same session) and **does not support concurrent multi-process writes to the same `session_id`**. Call `await checkpointer.close()` on graceful shutdown to release open file descriptors and `.lock` files.
+
 ## Checkpoint Lifecycle
 
 ### Agent Checkpoint Lifecycle
@@ -236,7 +307,7 @@ runner_config = RunnerConfig()
 
 # Configure checkpoint
 runner_config.checkpointer_config = CheckpointerConfig(
-    type="in_memory",  # or "persistence", "redis"
+    type="in_memory",  # or "persistence", "jsonl", "redis"
     conf={}
 )
 
@@ -368,6 +439,31 @@ Runner.set_config(runner_config)
 await Runner.start()
 ```
 
+#### Using JSONL Event-Log Checkpoint
+
+Suitable for cloud disk / NFS / K8s PVC deployments or workloads requiring session-level physical file isolation:
+
+```python
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.runner.runner_config import RunnerConfig
+from openjiuwen.core.session.checkpointer import CheckpointerConfig
+
+runner_config = RunnerConfig()
+runner_config.checkpointer_config = CheckpointerConfig(
+    type="jsonl",
+    conf={
+        "root": ".checkpoint",
+        "max_segment_bytes": 1048576,  # Default 1 MiB (net delta after snapshot)
+        "max_segment_events": 1000,    # Default 1000 events
+        "fsync": True,
+        "max_open_handles": 128,
+        "idle_timeout_seconds": 300.0,
+    },
+)
+Runner.set_config(runner_config)
+await Runner.start()
+```
+
 #### Runner Initialization Process
 
 Runner performs the following steps when starting:
@@ -472,7 +568,7 @@ You can also manually manage checkpoints. **Important**: If using extended check
 
 #### Using Built-in Checkpointer (Auto-registered)
 
-Providers of type `in_memory` and `persistence` are automatically registered when importing `openjiuwen.core.session.checkpointer`:
+Providers of type `in_memory`, `persistence`, and `jsonl` are automatically registered when calling `CheckpointerFactory.create()` or importing the corresponding modules:
 
 ```python
 from openjiuwen.core.session.checkpointer import (
@@ -494,6 +590,14 @@ CheckpointerFactory.set_default_checkpointer(checkpointer)
 config = CheckpointerConfig(
     type="persistence",
     conf={"db_type": "sqlite", "db_path": "checkpoint.db"}
+)
+checkpointer = await CheckpointerFactory.create(config)
+CheckpointerFactory.set_default_checkpointer(checkpointer)
+
+# Using JSONL event-log checkpoint (auto-registered)
+config = CheckpointerConfig(
+    type="jsonl",
+    conf={"root": ".checkpoint"}
 )
 checkpointer = await CheckpointerFactory.create(config)
 CheckpointerFactory.set_default_checkpointer(checkpointer)
@@ -523,7 +627,7 @@ CheckpointerFactory.set_default_checkpointer(checkpointer)
 
 **Provider Registration Mechanism**:
 
-- **Built-in Providers** (`in_memory`, `persistence`): Automatically registered when importing `openjiuwen.core.session.checkpointer`, no additional action needed
+- **Built-in Providers** (`in_memory`, `persistence`, `jsonl`): Automatically registered when calling `CheckpointerFactory.create()`, no manual import needed
 - **Extended Providers** (`redis`): Need to explicitly import the corresponding module to register
   - Import method: `from openjiuwen.extensions.checkpointer.redis import checkpointer`
   - When importing, the decorator `@CheckpointerFactory.register("redis")` executes, completing registration
@@ -588,9 +692,10 @@ Agents also support interruption recovery mechanism:
 
 ### 1. Choose Appropriate Checkpoint Type
 
-- **Development/Testing Environment**: Use `InMemoryCheckpointer`, simple and fast
-- **Single-Machine Production Environment**: Use `PersistenceCheckpointer` with SQLite or Shelve
-- **Distributed Production Environment**: Use `RedisCheckpointer`, supports cluster mode
+- **Development/Testing Environment**: Use `InMemoryCheckpointer`, simple and fast with automatic cleanup on process exit
+- **Single-Machine Local Disk Production**: Use `PersistenceCheckpointer` with SQLite or Shelve (all sessions in a domain share one `checkpoint.db` file, separated logically by key prefix)
+- **Cloud Disk / NFS / K8s PVC or Session-Level Physical Isolation**: Prefer `JsonlCheckpointer`. Each session persists to its own `<root>/<session_id>.jsonl` file, avoiding single-file byte-lock contention and `disk I/O error`, with dual-threshold segment rollover (`op="snapshot"` leading baseline) and automatic corrupted-tail truncation; designed for single-writer sessions (does not support concurrent multi-process writes to the same `session_id`)
+- **Multi-Node Distributed Production Environment**: Use `RedisCheckpointer`, supporting cluster mode and TTL expiration (shared Redis relies on logical key prefixes for partitioning)
 
 ### 2. Configure TTL (Redis Only)
 

@@ -5,11 +5,20 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
+import logging
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import Termination
+from openjiuwen.core.foundation.llm import AssistantMessage
+from openjiuwen.core.single_agent.agents.react_agent import (
+    _truncate_soft_stop_tail,
+)
 from openjiuwen.harness.agent_ras.config import LlmThinkingLoopConfig
 from openjiuwen.harness.agent_ras.detectors.llm_thinking_loop import (
     LlmThinkingLoopDetector,
@@ -161,9 +170,14 @@ def _stream_chunk(text: str, chunk_type: str = "llm_output", member: str = "m") 
 class _CaptureAgents:
     def __init__(self, *, response: dict | str | None = None):
         self.calls: list[tuple[str, str, str, float]] = []
+        # has_progress=False：完整死锁判决（判官确认无推进），不被
+        # 缺字段兜底（semantic_deadlock_missing_progress_observe_only）降级。
         self._response = response or {
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
+            "has_progress": False,
+            # 完整判决：契约要求 confidence 必填，缺失会降级 observe-only。
+            "confidence": 0.9,
         }
 
     async def invoke_skill(self, *, role: str, skill_name: str, payload: str, timeout: float):
@@ -199,6 +213,8 @@ class TestSuffixCycle:
         assert a.severity == Severity.LOW
         assert a.evidence.get("mode") == "suffix_cycle"
         assert a.evidence.get("channel") == "text_repetition"
+        assert a.evidence.get("detection_layer") == "L1"
+        assert a.evidence.get("hit_type") == "suffix_cycle"
         assert "start_pos" in a.evidence
         assert "threshold" in a.evidence
 
@@ -302,9 +318,9 @@ class TestSimilarClauses:
         assert result.detected is True
         assert result.mode == "similar_clauses"
 
-    def test_p_l2_paraphrase_loop_left_to_l3_judge(self):
-        """① two-tier edges: digit-free paraphrase cycles no longer trip L2 —
-        only byte-identical clauses count; gray shapes go to the L3 judge."""
+    def test_l2_paraphrase_cycle_detected_by_fuzzy_tier(self):
+        """L2 fuzzy tier: digit-free near-duplicate clauses covering the
+        window are detected after the exact tier misses."""
         text = "。".join([
             "我需要再确认一下当前磁盘空间和网络连接是否正常",
             "我需要再确认一下当前磁盘空间和网络是否正常",
@@ -314,7 +330,34 @@ class TestSimilarClauses:
         ])
         detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
         result = detector.detect(text, threshold=5)
-        assert result.detected is False
+        assert result.detected is True
+        assert result.mode == "similar_clauses"
+        assert result.count == 5
+
+    def test_l2_enum_only_variants_not_detected(self):
+        """Numbering-only variants are enumerated items, not a loop; the fuzzy
+        tier rejects such clusters and leaves them to the L3 judge."""
+        text = "。".join(
+            f"我需要再确认一下当前磁盘空间和网络连接是否正常并继续检查阶段{i}"
+            for i in range(1, 6)
+        )
+        detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
+        assert detector.detect(text, threshold=5).detected is False
+
+    def test_l2_fuzzy_cluster_low_coverage_not_detected(self):
+        """Fuzzy cluster must cover a meaningful share of the window clauses."""
+        text = "。".join([
+            "我需要再确认一下当前磁盘空间和网络连接是否正常",
+            "我需要再确认一下当前磁盘空间和网络是否正常",
+            "我需要再确认一下磁盘空间和网络连接是否正常",
+            "我需要再确认一下当前的磁盘空间和网络连接是否正常",
+            "我需要再确认一下磁盘空间与网络连接是否正常",
+        ] + [
+            f"第{i}项检查内容与网络配置和磁盘空间完全无关的独立记录编号{i}"
+            for i in range(1, 16)
+        ])
+        detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
+        assert detector.detect(text, threshold=5).detected is False
 
     def test_n_s3_research_p_list_not_detected(self):
         """Scenario 3: research-p2..p6 checklist must not false-positive after fix."""
@@ -841,7 +884,7 @@ class _SeqAgents:
 
 
 class TestOverthinkingProgressExemption:
-    """BUG20261116410047: overthinking verdicts with progress evidence must
+    """BUG20261116410047: semantic_deadlock verdicts with progress evidence must
     be exempted from soft-stop (observe-only), bounded by caps; deadlock and
     no-progress verdicts keep raising anomalies as before."""
 
@@ -863,12 +906,12 @@ class TestOverthinkingProgressExemption:
         return predicate()
 
     @pytest.mark.asyncio
-    async def test_exempt_with_progress_and_novelty(self):
+    async def test_exempt_with_progress(self):
         agents = _CaptureAgents(response={
             "abnormal": True,
-            "primary_fault": "overthinking",
+            "primary_fault": "semantic_deadlock",
             "has_progress": True,
-            "confidence": 0.75,
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -893,8 +936,9 @@ class TestOverthinkingProgressExemption:
     async def test_exempt_tolerates_string_true(self):
         agents = _CaptureAgents(response={
             "abnormal": True,
-            "primary_fault": "overthinking",
+            "primary_fault": "semantic_deadlock",
             "has_progress": "true",
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -915,7 +959,9 @@ class TestOverthinkingProgressExemption:
     async def test_no_exempt_without_has_progress(self):
         agents = _CaptureAgents(response={
             "abnormal": True,
-            "primary_fault": "overthinking",
+            "primary_fault": "semantic_deadlock",
+            "has_progress": False,
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -927,20 +973,21 @@ class TestOverthinkingProgressExemption:
         await det.observe(_stream_chunk("x" * 200))
         assert await self._wait_until(lambda: captured)
         anomaly = captured[0]
-        assert anomaly.evidence.get("primary_fault") == "overthinking"
-        assert anomaly.evidence.get("skill_has_progress") is None
+        assert anomaly.evidence.get("primary_fault") == "semantic_deadlock"
+        assert anomaly.evidence.get("skill_has_progress") is False
         assert det._plan_exec_channel("llm_output").detection_latched
 
     @pytest.mark.asyncio
     async def test_deadlock_with_progress_exempted(self):
-        # P1 豁免扩展：判官标 semantic_deadlock 但 has_progress + 首窗 novelty 高
+        # P1 豁免扩展：判官标 semantic_deadlock 但自述 has_progress
         # → 判定自相矛盾，按误判豁免（仅观察，不软停）。
-        # fixture 符合扩展后 SKILL.md 契约（overthinking 与 semantic_deadlock 均必填
-        # has_progress，判官如实输出推进观察，即使与死锁判定矛盾）。
+        # fixture 符合扩展后 SKILL.md 契约（semantic_deadlock 必填 has_progress，
+        # 判官如实输出推进观察，即使与死锁判定矛盾）。
         agents = _CaptureAgents(response={
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
             "has_progress": True,
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -964,6 +1011,7 @@ class TestOverthinkingProgressExemption:
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
             "has_progress": True,
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -979,12 +1027,97 @@ class TestOverthinkingProgressExemption:
         assert captured[0].evidence.get("primary_fault") == "semantic_deadlock"
 
     @pytest.mark.asyncio
-    async def test_deadlock_low_confidence_observe_only(self):
+    async def test_deadlock_low_confidence_observe_only(self, caplog):
         # P0-② 置信度门控：semantic_deadlock 置信度低于阈值 → 仅观察，不软停。
         agents = _CaptureAgents(response={
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
             "confidence": 0.6,
+        })
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+        with caplog.at_level(logging.WARNING):
+            await det.observe(_stream_chunk("x" * 200))
+            assert await self._wait_until(
+                lambda: agents.calls and not det.has_eval_in_flight()
+            )
+        await asyncio.sleep(0.05)
+        assert captured == []
+        assert not det._plan_exec_channel("llm_output").detection_latched
+        assert any(
+            "reason=low_confidence" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_deadlock_high_confidence_still_latches(self):
+        # 高置信度死锁（真死锁信号）不受门控影响，仍正常触发恢复。
+        # fixture 显式 has_progress=False（完整判决：判官确认无推进）——
+        # 显式无推进的死锁判决不被缺字段兜底降级。
+        agents = _CaptureAgents(response={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "has_progress": False,
+            "confidence": 0.95,
+        })
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+        await det.observe(_stream_chunk("x" * 200))
+        assert await self._wait_until(lambda: captured)
+        assert captured[0].evidence.get("primary_fault") == "semantic_deadlock"
+        assert captured[0].evidence.get("detection_layer") == "L3"
+        assert captured[0].evidence.get("hit_type") == "plan_execution_loop_lock"
+        assert "progress_novelty_baseline_windows" not in captured[0].evidence
+        assert det._plan_exec_channel("llm_output").detection_latched
+
+    @pytest.mark.asyncio
+    async def test_deadlock_confidence_missing_observe_only(self, caplog):
+        # 契约要求判官必须给出 confidence；缺失属于不完整判决 → 仅观察，
+        # 日志 reason=confidence_missing（与 low_confidence 区分）。
+        agents = _CaptureAgents(response={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "has_progress": False,
+        })
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+        with caplog.at_level(logging.WARNING):
+            await det.observe(_stream_chunk("x" * 200))
+            assert await self._wait_until(
+                lambda: agents.calls and not det.has_eval_in_flight()
+            )
+        await asyncio.sleep(0.05)
+        assert captured == []
+        assert not det._plan_exec_channel("llm_output").detection_latched
+        assert any(
+            "reason=confidence_missing" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_deadlock_missing_has_progress_observe_only(self):
+        # bf337187 契约缺口回归：高置信度（0.85-0.9，全 ≥0.8 绕过置信度门控）
+        # 死锁判决缺失必填 has_progress 字段 → 判决不完整，降级 observe-only
+        # 而非 fail-closed 必杀。健康会话不凭不完整判决被软停。
+        agents = _CaptureAgents(response={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -1000,23 +1133,28 @@ class TestOverthinkingProgressExemption:
         await asyncio.sleep(0.05)
         assert captured == []
         assert not det._plan_exec_channel("llm_output").detection_latched
+        # 缺字段降级不计入豁免计数（区别于 has_progress=true 的推进豁免）
+        assert det._plan_exec_channel("llm_output").progress_exempt_count == 0
 
     @pytest.mark.asyncio
-    async def test_deadlock_high_confidence_still_latches(self):
-        # 高置信度死锁（真死锁信号）不受门控影响，仍正常触发恢复。
-        # fixture 不带 has_progress —— 同时覆盖旧契约判官（deadlock 不输出该字段）
-        # 的 fail-safe 路径：豁免不生效，由置信度门控兜底。
+    async def test_deadlock_missing_has_progress_observe_only_disabled(self):
+        # 关闭兜底开关后回退旧行为：缺 has_progress 的死锁判决仍必杀。
         agents = _CaptureAgents(response={
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
-            "confidence": 0.95,
+            "confidence": 0.9,
         })
         captured: list = []
 
         async def handler(anomaly, chunk_type):
             captured.append(anomaly)
 
-        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det = LlmThinkingLoopDetector(
+            self._config(
+                semantic_deadlock_missing_progress_observe_only=False,
+            ),
+            agents=agents,
+        )
         det.set_async_recovery_handler(handler)
         await det.observe(_stream_chunk("x" * 200))
         assert await self._wait_until(lambda: captured)
@@ -1024,11 +1162,13 @@ class TestOverthinkingProgressExemption:
         assert det._plan_exec_channel("llm_output").detection_latched
 
     @pytest.mark.asyncio
-    async def test_deadlock_confidence_missing_not_gated(self):
-        # 判官未返回 confidence（老版契约）时不门控，保持既有行为。
+    async def test_deadlock_low_confidence_and_missing_progress_still_observe_only(self):
+        # 缺字段兜底与置信度门控叠加：低置信 + 缺 has_progress 双重降级信号，
+        # 仍为 observe-only（置信度门控先命中，无异常抛出）。
         agents = _CaptureAgents(response={
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
+            "confidence": 0.62,
         })
         captured: list = []
 
@@ -1038,8 +1178,12 @@ class TestOverthinkingProgressExemption:
         det = LlmThinkingLoopDetector(self._config(), agents=agents)
         det.set_async_recovery_handler(handler)
         await det.observe(_stream_chunk("x" * 200))
-        assert await self._wait_until(lambda: captured)
-        assert captured[0].evidence.get("primary_fault") == "semantic_deadlock"
+        assert await self._wait_until(
+            lambda: agents.calls and not det.has_eval_in_flight()
+        )
+        await asyncio.sleep(0.05)
+        assert captured == []
+        assert not det._plan_exec_channel("llm_output").detection_latched
 
     @pytest.mark.asyncio
     async def test_semantic_eval_circuit_breaker(self):
@@ -1087,8 +1231,10 @@ class TestOverthinkingProgressExemption:
     @pytest.mark.asyncio
     async def test_exempt_cap_exhausted_then_anomaly(self):
         agents = _SeqAgents([
-            {"abnormal": True, "primary_fault": "overthinking", "has_progress": True},
-            {"abnormal": True, "primary_fault": "overthinking", "has_progress": True},
+            {"abnormal": True, "primary_fault": "semantic_deadlock", "has_progress": True,
+             "confidence": 0.9},
+            {"abnormal": True, "primary_fault": "semantic_deadlock", "has_progress": True,
+             "confidence": 0.9},
         ])
         captured: list = []
 
@@ -1111,11 +1257,14 @@ class TestOverthinkingProgressExemption:
         assert det._plan_exec_channel("llm_output").detection_latched
 
     @pytest.mark.asyncio
-    async def test_no_exempt_on_low_novelty(self):
-        # Second window rehashes the same content → novelty 0 → no exemption.
+    async def test_exempt_applies_across_windows(self):
+        # novelty 已删除：同一内容在后续窗口重复送判，只要判官自述有推进
+        # 且未超豁免上限，仍按豁免处理（不再因「子句全见过」而收紧）。
         agents = _SeqAgents([
-            {"abnormal": True, "primary_fault": "overthinking", "has_progress": True},
-            {"abnormal": True, "primary_fault": "overthinking", "has_progress": True},
+            {"abnormal": True, "primary_fault": "semantic_deadlock", "has_progress": True,
+             "confidence": 0.9},
+            {"abnormal": True, "primary_fault": "semantic_deadlock", "has_progress": True,
+             "confidence": 0.9},
         ])
         captured: list = []
 
@@ -1130,16 +1279,21 @@ class TestOverthinkingProgressExemption:
         )
         assert det._plan_exec_channel("llm_output").progress_exempt_count == 1
         await det.observe(_stream_chunk("x" * 200))
-        assert await self._wait_until(lambda: len(agents.calls) >= 2 and captured)
-        assert captured[0].evidence.get("progress_novelty") == 0.0
-        assert det._plan_exec_channel("llm_output").detection_latched
+        assert await self._wait_until(
+            lambda: len(agents.calls) >= 2 and not det.has_eval_in_flight()
+        )
+        assert captured == []
+        ch = det._plan_exec_channel("llm_output")
+        assert ch.progress_exempt_count == 2
+        assert not ch.detection_latched
 
     @pytest.mark.asyncio
     async def test_no_exempt_beyond_char_cap(self):
         agents = _CaptureAgents(response={
             "abnormal": True,
-            "primary_fault": "overthinking",
+            "primary_fault": "semantic_deadlock",
             "has_progress": True,
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -1158,8 +1312,9 @@ class TestOverthinkingProgressExemption:
     async def test_exempt_disabled_by_config(self):
         agents = _CaptureAgents(response={
             "abnormal": True,
-            "primary_fault": "overthinking",
+            "primary_fault": "semantic_deadlock",
             "has_progress": True,
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -1178,8 +1333,9 @@ class TestOverthinkingProgressExemption:
     async def test_exempt_state_resets_per_model_call(self):
         agents = _CaptureAgents(response={
             "abnormal": True,
-            "primary_fault": "overthinking",
+            "primary_fault": "semantic_deadlock",
             "has_progress": True,
+            "confidence": 0.9,
         })
         captured: list = []
 
@@ -1198,3 +1354,430 @@ class TestOverthinkingProgressExemption:
         det.reset()
         assert det._plan_exec_channel("llm_output").progress_exempt_count == 0
         assert captured == []
+
+
+class TestUnsupportedFaultFailsOpen:
+    """overthinking 已下线：模型仍输出该值时按 none 处理（解析失败 → fail-open）。"""
+
+    @pytest.mark.asyncio
+    async def test_legacy_overthinking_treated_as_none(self):
+        agents = _CaptureAgents(response={
+            "abnormal": True,
+            "primary_fault": "overthinking",
+            "has_progress": False,
+            "confidence": 0.95,
+        })
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(
+            LlmThinkingLoopConfig(
+                semantic_eval_chars=200,
+                semantic_content_enabled=True,
+                detection_start_chars=1,
+                window_max_chars=100,
+            ),
+            agents=agents,
+        )
+        det.set_async_recovery_handler(handler)
+        await det.observe(_stream_chunk("x" * 200))
+        for _ in range(200):
+            if agents.calls and not det.has_eval_in_flight():
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        assert captured == []
+        ch = det._plan_exec_channel("llm_output")
+        assert not ch.detection_latched
+        assert ch.progress_exempt_count == 0
+
+
+class TestL1CancelsInflightL3:
+    """L1/L2 命中后取消在跑的 L3 评估，避免同一次异常重复处置。"""
+
+    @pytest.mark.asyncio
+    async def test_l1_hit_cancels_running_semantic_eval(self):
+        class _SlowAgents:
+            def __init__(self):
+                self.started = asyncio.Event()
+                self.cancelled = False
+                self.calls = 0
+
+            async def invoke_skill(
+                self, *, role, skill_name, payload, timeout,
+            ):
+                self.calls += 1
+                self.started.set()
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    self.cancelled = True
+                    raise
+                return {"abnormal": False, "primary_fault": "none"}
+
+        agents = _SlowAgents()
+        det = LlmThinkingLoopDetector(
+            LlmThinkingLoopConfig(
+                semantic_eval_chars=100,
+                semantic_content_enabled=True,
+                detection_start_chars=1,
+                window_max_chars=100,
+                loop_repeat_threshold=3,
+            ),
+            agents=agents,
+        )
+        ch = det._plan_exec_channel("llm_output")
+        unique = "".join(chr(0x4E00 + i) for i in range(100))
+        assert await det.observe(_stream_chunk(unique)) is None
+        assert await asyncio.wait_for(agents.started.wait(), timeout=1)
+        assert ch.eval_in_flight
+        anomaly = await det.observe(_stream_chunk("测试句子。" * 40))
+        assert anomaly is not None
+        assert anomaly.evidence.get("detection_layer") in ("L1", "L2")
+        assert ch.eval_in_flight is False
+        assert ch.eval_task is None
+        for _ in range(100):
+            if agents.cancelled:
+                break
+            await asyncio.sleep(0.01)
+        assert agents.cancelled is True
+
+
+class TestL3Prescan:
+    """L3 送审前对整段 excerpt 做无状态 L1/L2 预扫，补 4096/10K 节奏缺口。"""
+
+    def _config(self, **overrides):
+        params = dict(
+            semantic_eval_chars=200,
+            semantic_content_enabled=True,
+            detection_start_chars=1,
+            window_max_chars=100,
+        )
+        params.update(overrides)
+        return LlmThinkingLoopConfig(**params)
+
+    @pytest.mark.asyncio
+    async def test_prescan_returns_l2_without_calling_skill(self):
+        agents = _CaptureAgents(response={"abnormal": False, "primary_fault": "none"})
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+
+        # 常规窗口只扫到前 120 字符；随后 80 字符尾巴（10 句重复）未达
+        # window_max_chars 不被常规扫描覆盖，但累计增量已达送审门槛。
+        assert await det.observe(_stream_chunk("甲" * 120)) is None
+        anomaly = await det.observe(_stream_chunk("重复的测试句子。" * 10))
+        await asyncio.sleep(0.05)
+
+        assert anomaly is not None
+        assert anomaly.evidence.get("detection_layer") in ("L1", "L2")
+        assert anomaly.evidence.get("hit_type") in (
+            "suffix_cycle", "similar_clauses",
+        )
+        assert anomaly.evidence.get("abs_start") == 120
+        assert agents.calls == []
+        assert captured == []
+        ch = det._plan_exec_channel("llm_output")
+        assert ch.detection_latched
+        assert not ch.eval_in_flight
+        assert not det.has_eval_in_flight()
+        # 预扫只读：不推进送审游标，不消费常规扫描进度。
+        assert ch.last_evaluated_pos == 0
+
+    @pytest.mark.asyncio
+    async def test_prescan_miss_still_starts_l3(self):
+        agents = _CaptureAgents(response={"abnormal": False, "primary_fault": "none"})
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+
+        unique = "".join(chr(0x4E00 + i) for i in range(200))
+        assert await det.observe(_stream_chunk(unique)) is None
+        for _ in range(100):
+            if agents.calls and not det.has_eval_in_flight():
+                break
+            await asyncio.sleep(0.01)
+        assert agents.calls, "unique excerpt must fall through to the L3 skill"
+
+
+class TestWindowOverlap:
+    """L1/L2 扫描步长可重叠，避免重复片段跨窗口边界漏检。"""
+
+    def _config(self, **overrides):
+        params = dict(
+            semantic_content_enabled=False,
+            detection_start_chars=1,
+            window_max_chars=100,
+            loop_repeat_threshold=5,
+        )
+        params.update(overrides)
+        return LlmThinkingLoopConfig(**params)
+
+    @staticmethod
+    def _chunks():
+        # 填充串以句号收尾，避免与重复句粘连成同一子句；长度 130 保证
+        # 非重叠档先完成一次不含重复的扫描，使 last_scanned_pos 前进。
+        filler1 = "".join(chr(0x4E00 + i) for i in range(129)) + "。"
+        rep = "重复的测试句子。" * 5
+        filler_a = "".join(chr(0x4E00 + 0x200 + i) for i in range(20))
+        filler_b = "".join(chr(0x4E00 + 0x300 + i) for i in range(50))
+        return filler1, rep, filler_a, filler_b
+
+    @pytest.mark.asyncio
+    async def test_overlap_catches_boundary_straddling_repeat(self):
+        det = LlmThinkingLoopDetector(self._config(window_overlap_ratio=0.5))
+        filler1, rep, filler_a, filler_b = self._chunks()
+
+        # 重复片段位于 130~170：步长 100 时两次扫描各只看到 2~3 句（漏检）；
+        # 步长 50 时 total=190 的窗口 90~190 能看到完整 5 句。
+        assert await det.observe(_stream_chunk(filler1)) is None
+        assert await det.observe(_stream_chunk(rep)) is None
+        anomaly = await det.observe(_stream_chunk(filler_a))
+        assert anomaly is not None
+        assert anomaly.evidence["detection_layer"] in ("L1", "L2")
+        assert await det.observe(_stream_chunk(filler_b)) is None
+
+    @pytest.mark.asyncio
+    async def test_no_overlap_misses_boundary_straddling_repeat(self):
+        det = LlmThinkingLoopDetector(self._config(window_overlap_ratio=0.0))
+        filler1, rep, filler_a, filler_b = self._chunks()
+
+        assert await det.observe(_stream_chunk(filler1)) is None
+        assert await det.observe(_stream_chunk(rep)) is None
+        assert await det.observe(_stream_chunk(filler_a)) is None
+        # 非重叠时下一次扫描的窗口已越过重复片段，凑不够阈值。
+        assert await det.observe(_stream_chunk(filler_b)) is None
+
+
+class TestPlanExecutionRepeatStart:
+    """L3 首次死锁窗口起点（repeat_start_abs）的哨兵与释放语义。"""
+
+    @staticmethod
+    def _text(start: int, count: int) -> str:
+        # 唯一字符序列：避免 L1/L2 字面重复抢先命中。
+        return "".join(chr(0x4E00 + i) for i in range(start, start + count))
+
+    @staticmethod
+    def _config(**overrides):
+        params = dict(
+            semantic_eval_chars=200,
+            semantic_content_enabled=True,
+            detection_start_chars=1,
+            window_max_chars=100,
+        )
+        params.update(overrides)
+        return LlmThinkingLoopConfig(**params)
+
+    @staticmethod
+    async def _wait_until(predicate, attempts: int = 200):
+        for _ in range(attempts):
+            if predicate():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    @staticmethod
+    def _run(agents, captured: list):
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(TestPlanExecutionRepeatStart._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+        return det
+
+    @pytest.mark.asyncio
+    async def test_zero_start_is_recorded_and_cleared_on_release(self):
+        # 首窗从 0 起：0 是合法偏移，必须能与「未记录」区分，释放时清空。
+        agents = _CaptureAgents()
+        captured: list = []
+        det = self._run(agents, captured)
+
+        await det.observe(_stream_chunk(self._text(0, 200)))
+        assert await self._wait_until(lambda: captured)
+        assert det._plan_exec_channel("llm_output").repeat_start_abs == 0
+
+        det.release_plan_execution_latch()
+        assert det._plan_exec_channel("llm_output").repeat_start_abs is None
+
+        # 推翻后的下一次真死锁记录它自己的窗口起点，而不是沿用旧值。
+        captured.clear()
+        await det.observe(_stream_chunk(self._text(200, 200)))
+        assert await self._wait_until(lambda: captured)
+        assert det._plan_exec_channel("llm_output").repeat_start_abs == 200
+
+    @pytest.mark.asyncio
+    async def test_release_clears_start_and_new_deadlock_uses_new_window(self):
+        # 被推翻窗口的起点不能留给下一次真死锁，否则软停按旧起点裁剪。
+        agents = _CaptureAgents()
+        captured: list = []
+        det = self._run(agents, captured)
+
+        # 520 字符触发 buffer 裁剪，首窗起点为 120（>0）。
+        await det.observe(_stream_chunk(self._text(0, 520)))
+        assert await self._wait_until(lambda: captured)
+        first = det._plan_exec_channel("llm_output").repeat_start_abs
+        assert first == 120
+
+        det.release_plan_execution_latch()
+        assert det._plan_exec_channel("llm_output").repeat_start_abs is None
+
+        captured.clear()
+        await det.observe(_stream_chunk(self._text(520, 520)))
+        assert await self._wait_until(lambda: captured)
+        second = det._plan_exec_channel("llm_output").repeat_start_abs
+        assert second == 640
+
+
+class TestL1PatternConfig:
+    """L1 周期长度边界可配，默认值与历史常量一致。"""
+
+    @staticmethod
+    def _pattern_text() -> str:
+        pattern = "".join(chr(0x4E00 + i) for i in range(30))
+        return pattern * 5
+
+    def _config(self, **overrides):
+        params = dict(
+            semantic_content_enabled=False,
+            detection_start_chars=1,
+            window_max_chars=150,
+            loop_repeat_threshold=5,
+        )
+        params.update(overrides)
+        return LlmThinkingLoopConfig(**params)
+
+    @pytest.mark.asyncio
+    async def test_default_bounds_detect_long_period(self):
+        det = LlmThinkingLoopDetector(self._config())
+        anomaly = await det.observe(_stream_chunk(self._pattern_text()))
+        assert anomaly is not None
+        assert anomaly.evidence["hit_type"] == "suffix_cycle"
+
+    @pytest.mark.asyncio
+    async def test_narrowed_max_pattern_skips_long_period(self):
+        det = LlmThinkingLoopDetector(self._config(l1_max_pattern_chars=20))
+        assert await det.observe(_stream_chunk(self._pattern_text())) is None
+
+    def test_invalid_pattern_bounds_rejected(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            self._config(l1_min_pattern_chars=200, l1_max_pattern_chars=100)
+
+
+# 真实 L3 判决的判官原始输出（confidence 0.95、has_progress=False）。
+_L3_VERDICT = {
+    "abnormal": True,
+    "primary_fault": "semantic_deadlock",
+    "has_progress": False,
+    "confidence": 0.95,
+    "rationale": (
+        "反复在'grep file_list'与'read main function'、'直接写脚本'与"
+        "'先验证格式'之间换说法纠结，多次回到同一分析路径，无新信息、"
+        "无下一步结论，属原地打转"
+    ),
+}
+
+
+class TestL3VerdictExcerptReplay:
+    """回放真实 L3 判官送审 excerpt 与判决输出，锁定 L3 语义判决与 abs_start 软停裁剪链路。
+
+    输入为真实判官送审原文（逐字 20000 字符，见 fixtures/
+    l3_verdict_excerpt_20k.json）；判决 JSON 取自同一次调用的判官输出
+    （confidence 0.95、has_progress=False），因此该用例不依赖模型随机性。
+
+    该 excerpt 在新的 L1/L2 配置下已能被字面相似命中；这里用高重复阈值
+    隔离 L1/L2，锁定 L3 语义判决与 abs_start 软停裁剪这条修复链路。
+    """
+
+    FIXTURE = (
+        Path(__file__).parent
+        / "fixtures"
+        / "l3_verdict_excerpt_20k.json"
+    )
+    HEAD_CHARS = 12000
+
+    @staticmethod
+    def _config() -> LlmThinkingLoopConfig:
+        return LlmThinkingLoopConfig(
+            detection_start_chars=1,
+            semantic_eval_chars=11000,
+            semantic_content_enabled=True,
+            window_max_chars=4096,
+            # 隔离 L1/L2：该 excerpt 在默认阈值下会被字面检测先行命中。
+            loop_repeat_threshold=10000,
+        )
+
+    @staticmethod
+    async def _wait_until(predicate, attempts: int = 300) -> bool:
+        for _ in range(attempts):
+            if predicate():
+                return True
+            await asyncio.sleep(0.01)
+        return predicate()
+
+    @pytest.mark.asyncio
+    async def test_real_excerpt_replays_semantic_deadlock_and_trims_tail(self):
+        excerpt = json.loads(self.FIXTURE.read_text(encoding="utf-8"))["excerpt"]
+        assert len(excerpt) == 20000
+
+        head = "".join(chr(0x4E00 + i) for i in range(self.HEAD_CHARS))
+        agents = _SeqAgents([
+            {"abnormal": False, "primary_fault": "none"},
+            dict(_L3_VERDICT),
+        ])
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+
+        assert await det.observe(
+            _stream_chunk(head, chunk_type="llm_reasoning"),
+        ) is None
+        assert await self._wait_until(
+            lambda: len(agents.calls) == 1 and not det.has_eval_in_flight()
+        )
+
+        assert await det.observe(
+            _stream_chunk(excerpt, chunk_type="llm_reasoning"),
+        ) is None
+        assert await self._wait_until(lambda: captured)
+
+        # 真实 excerpt 原样送审（增量恰为该 20000 字符窗口）。
+        assert agents.calls[1] == excerpt
+
+        evidence = captured[0].evidence
+        assert evidence["detection_layer"] == "L3"
+        assert evidence["mode"] == "plan_execution_loop_lock"
+        assert evidence["primary_fault"] == "semantic_deadlock"
+        assert evidence["skill_confidence"] == 0.95
+        assert evidence["skill_has_progress"] is False
+        assert evidence["thinking_excerpt"] == excerpt
+        # 修复点：evidence 携带绝对起点，指向首次送审窗口的开始。
+        assert evidence["abs_start"] == self.HEAD_CHARS
+        assert evidence["excerpt_start_abs"] == self.HEAD_CHARS
+        assert (
+            det._plan_exec_channel("llm_reasoning").repeat_start_abs
+            == self.HEAD_CHARS
+        )
+
+        # 软停裁剪：从 abs_start 截断，保留有产出的头部、丢弃循环尾巴。
+        full_text = head + excerpt
+        message = AssistantMessage(content="", reasoning_content=full_text)
+        termination = Termination(
+            StatusCode.CALLBACK_EXECUTION_ABORTED,
+            msg="Agent RAS stream abort: thinking-loop",
+            details={
+                "chunk_type": "llm_reasoning",
+                "abs_start": evidence["abs_start"],
+            },
+        )
+        _truncate_soft_stop_tail(message, termination)
+        assert message.reasoning_content == head

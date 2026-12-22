@@ -158,17 +158,16 @@ class TaskLoopEventHandler(EventHandler):
         if self._current_future is None:
             return {"error": "no active round"}
         round_id = self._round_id
+        scope = None
         try:
             if timeout is not None:
-                with anyio.fail_after(timeout):
+                with anyio.fail_after(timeout) as scope:
                     result = await self._current_future
             else:
                 result = await self._current_future
-        except TimeoutError as exc:
-            if timeout is None:
-                raise RuntimeError(
-                    "TimeoutError caught but timeout is None"
-                ) from exc
+        except TimeoutError as error:
+            if scope is None or not scope.cancel_called:
+                raise error
             await self._cancel_timed_out_round(round_id)
             result = _error_result(
                 "completion_timeout",
@@ -586,15 +585,11 @@ class TaskLoopEventHandler(EventHandler):
             else self._round_id
         )
 
-        self._resolve_future(
-            {"error": str(error_msg)}, round_id,
-        )
-
-        return {
-            "status": "failed",
-            "task_id": task_id,
-            "error": str(error_msg),
-        }
+        failure = {"error": str(error_msg)}
+        if event.metadata and "error_details" in event.metadata:
+            failure["error_details"] = event.metadata["error_details"]
+        self._resolve_future(failure, round_id)
+        return {"status": "failed", "task_id": task_id, **failure}
 
     async def handle_follow_up(
         self,

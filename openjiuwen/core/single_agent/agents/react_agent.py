@@ -16,6 +16,7 @@ import inspect
 import json
 import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional, Tuple, Union
@@ -25,6 +26,7 @@ from pydantic import BaseModel, Field
 from openjiuwen.core.common.constants.constant import RESUME_SIGNAL
 from openjiuwen.core.common.exception.errors import BaseError, Termination
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.runner.callback.errors import AbortError
 from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.single_agent.schema.steering import SteeringInput
@@ -37,6 +39,7 @@ except Exception:  # pragma: no cover - browser runtime is optional here
     browser_agent_log_info = None
 from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig, ModelContext
+from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.context_engine.usage import (
     CacheAggregationKey,
     ContextCategory,
@@ -60,6 +63,10 @@ from openjiuwen.core.foundation.llm import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.utils.control_tokens import (
+    contains_model_control_token,
+    strip_model_control_tokens,
+)
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.session import with_session
@@ -187,17 +194,20 @@ def log_llm_response(log: Any, ai_message: Any) -> None:
             f", tokens={{input={getattr(usage, 'input_tokens', '?')}, "
             f"output={getattr(usage, 'output_tokens', '?')}}}"
         )
+    finish_reason = getattr(ai_message, "finish_reason", None)
     if UserConfig.is_sensitive():
         tc_count = len(ai_message.tool_calls) if ai_message.tool_calls else 0
         log.info(
             f"[LLM] <<< response: "
             f"content_len={len(ai_message.content or '')}, "
-            f"tool_call_count={tc_count}{usage_str}"
+            f"tool_call_count={tc_count}, "
+            f"finish_reason={finish_reason}{usage_str}"
         )
     else:
         log.info(
             f"[LLM] <<< response: "
-            f"content={ai_message.content or ''}{usage_str}"
+            f"content={ai_message.content or ''}, "
+            f"finish_reason={finish_reason}{usage_str}"
         )
         if ai_message.tool_calls:
             for tc in ai_message.tool_calls:
@@ -218,6 +228,27 @@ def log_llm_response(log: Any, ai_message: Any) -> None:
 # Mirrors the contentless probe in foundation/llm/model.py.
 _TOOLCALL_PROGRESS_GRACE_S = 15.0
 _TOOLCALL_PROGRESS_INTERVAL_S = 30.0
+
+# --- abort markers (context-integrity placeholders) --------------------------
+# A turn that ends by cancellation or by an unexpected exception must not leave
+# the context ending on a bare UserMessage: providers that require strict
+# role alternation reject such a request. ``_sanitize_cancelled_turn_messages``
+# closes the turn with a synthetic AssistantMessage instead.
+#
+# That placeholder is a *context-integrity device*, never an answer. It must not
+# reach the model as quotable assistant prose: a resumed turn that sees it in its
+# own history treats it as something it already said, and echoes the raw English
+# error text back to the user (observed as a visible
+# "[Request failed with unexpected error]" in a chat bubble after an ask_user
+# resume). The neutralised wording below is what the model actually reads; the
+# persisted placeholder text is kept byte-identical for history compatibility.
+ABORT_MARKER_CANCELLED = "[Request cancelled by user]"
+ABORT_MARKER_UNEXPECTED = "[Request failed with unexpected error]"
+ABORT_MARKER_TEXTS = frozenset({ABORT_MARKER_CANCELLED, ABORT_MARKER_UNEXPECTED})
+ABORT_MARKER_META_KEY = "openjiuwen.abort_marker"
+# Model-visible replacement. Deliberately short, neutral, and free of any English
+# error/HTTP vocabulary the model could mistake for a message worth repeating.
+ABORT_MARKER_NEUTRAL_TEXT = "（上一轮未完成，未产生有效回复）"
 
 # --- soft-stop (Termination) bounded continue --------------------------------
 # Rails (e.g. Agent RAS thinking-loop abort) raise Termination mid-stream and
@@ -247,6 +278,28 @@ EMPTY_RESPONSE_MSG = "模型未返回有效内容（空响应），请重试或�
 # own retry (2026-11-18 E-1118-0853-3c4f: the 3rd call's empty turn used the
 # budget and recovered, the 5th call's empty turn then hard-failed).
 EMPTY_RESPONSE_MAX_RETRIES = 1
+# The empty turn itself is never committed to context: it is often cut
+# mid-thought by a leaked end-of-turn token (2026-12-07 E-1207-0910-aafe), and
+# replaying it fed that broken reasoning back to the model. The retry instead
+# carries this notice for that one model call only (see
+# _attach_empty_response_notice), so neither a recovered nor a failed round
+# leaves it in context or persisted history.
+EMPTY_RESPONSE_NOTICE = (
+    "[EMPTY_RESPONSE] The previous attempt had no content and no tool_calls "
+    "and was discarded. Reply now with user-visible content or a tool call; "
+    "do not end the turn inside your reasoning."
+)
+# ctx.extra flag: the next model call is an empty-response retry.
+EMPTY_RESPONSE_RETRY_KEY = "_empty_response_retry_pending"
+
+
+def _has_semantic_text(text: object) -> bool:
+    """正文是否含可读内容：除标点、空白和控制字符外的字符均算内容。
+
+    空响应判定的不变量：只有不含任何可读字符（如只剩「:」）才按空响应处理，
+    不得以空结果静默收尾；emoji、数学符号等短答仍是有效终答。
+    """
+    return any(unicodedata.category(ch)[0] not in "PZC" for ch in str(text or ""))
 # Truncated streams (finish_reason == "length"): first a retry with a larger
 # budget, then persist-continuations across iterations. Real server-side
 # "length" cuts keep the historical unbounded-until-max_iterations behavior,
@@ -300,6 +353,49 @@ def _soft_stop_max_continues(ctx: AgentCallbackContext) -> int:
     return value if value >= 0 else SOFT_STOP_MAX_CONTINUES
 
 
+def _strip_leaked_control_tokens(ai_message: AssistantMessage, session_id: str, iteration: int) -> None:
+    """Remove leaked end-of-turn tokens before the message is judged or stored.
+
+    The model client already cleans each stream chunk and non-stream response;
+    this catches a token split across two stream chunks.
+    """
+    leaked = [
+        field for field in ("content", "reasoning_content")
+        if contains_model_control_token(getattr(ai_message, field, None))
+    ]
+    if not leaked:
+        return
+    for field in leaked:
+        setattr(ai_message, field, strip_model_control_tokens(getattr(ai_message, field)))
+    logger.warning(
+        "[ReActAgent] leaked model control token stripped session_id=%s iteration=%s "
+        "fields=%s finish_reason=%s has_tool_calls=%s content_empty=%s",
+        session_id,
+        iteration,
+        leaked,
+        getattr(ai_message, "finish_reason", "null"),
+        bool(ai_message.tool_calls),
+        not (ai_message.content or "").strip(),
+    )
+
+
+async def _attach_empty_response_notice(context: ModelContext, window: ContextWindow) -> ContextWindow:
+    """Window mutator: add EMPTY_RESPONSE_NOTICE to this model call only, never to context.
+
+    Folded into a trailing plain-text user message, because servers with strict
+    user/assistant alternation reject two user messages in a row; after a tool
+    result (or a multimodal user message) it goes in as its own user message.
+    """
+    del context
+    messages = list(window.context_messages)
+    last = messages[-1] if messages else None
+    if isinstance(last, UserMessage) and isinstance(last.content, str):
+        messages[-1] = last.model_copy(update={"content": f"{last.content}\n\n{EMPTY_RESPONSE_NOTICE}"})
+    else:
+        messages.append(UserMessage(content=EMPTY_RESPONSE_NOTICE))
+    return window.model_copy(update={"context_messages": messages})
+
+
 def _soft_stop_abs_start(text: str, window: str, start_pos: int) -> Optional[int]:
     """Convert a detector-window offset into an absolute offset in ``text``.
 
@@ -317,37 +413,89 @@ def _soft_stop_abs_start(text: str, window: str, start_pos: int) -> Optional[int
     return abs_start
 
 
+_LITERAL_REPEAT_PROBE_CHARS = 200
+_LITERAL_REPEAT_MAX_UNIT_CHARS = 32_768
+_LITERAL_REPEAT_MAX_PROBES = 8
+
+
+def _literal_repeat_cut(text: str, abs_start: int) -> int:
+    """Move a literal-hit cut back to the first copy of a verbatim repeat.
+
+    L1/L2 evidence only points at the repetition inside the detector's last
+    rolling window, so earlier verbatim copies of the same block stay in the
+    partial. When the text right before ``abs_start`` is an exact copy of the
+    text starting there, walk backwards over further exact copies and keep
+    only the first one. Anything that is not an exact copy stops the walk, so
+    productive reasoning is never removed.
+    """
+    head, tail = text[:abs_start], text[abs_start:]
+    probe = tail[:_LITERAL_REPEAT_PROBE_CHARS]
+    if len(probe) < _LITERAL_REPEAT_PROBE_CHARS or not head:
+        return abs_start
+    end = len(head)
+    for _ in range(_LITERAL_REPEAT_MAX_PROBES):
+        idx = head.rfind(probe, 0, end)
+        if idx < 0:
+            return abs_start
+        unit = len(head) - idx
+        if unit <= _LITERAL_REPEAT_MAX_UNIT_CHARS and head[idx:] == tail[:unit]:
+            break
+        end = idx
+    else:
+        return abs_start
+    start = idx
+    while start - unit >= 0 and head[start - unit:start] == head[idx:]:
+        start -= unit
+    return start + unit
+
+
 def _truncate_soft_stop_tail(ai_message: AssistantMessage, exc: Termination) -> None:
     """Drop the repeated tail from an Agent RAS soft-stop partial (④).
 
-    The rail tags its stream-abort Termination with ``details.start_pos`` /
-    ``details.chunk_type`` / ``details.scanned_text``: where the repetition
-    starts inside ``scanned_text`` — the detector's rolling window, i.e. the
-    tail suffix of this call's accumulated stream text. Align the window
-    against the end of the matching field and convert the offset to an
-    absolute position before truncating, so a task longer than the window
-    keeps its productive head instead of collapsing the partial to its first
-    ~window chars. Missing/invalid evidence (older rails, non-RAS
-    terminations) or an unalignable window leaves the partial untouched.
+    Prefers ``details.abs_start`` — the detector-reported absolute offset in
+    this call's accumulated stream text (L3 semantic hits carry no usable
+    chunk-local position) — and truncates there. Older evidence without it is
+    still handled by aligning ``details.scanned_text`` (the detector's rolling
+    window, i.e. the tail suffix of the stream text) against the end of the
+    matching field and converting ``details.start_pos`` into an absolute
+    position, so a task longer than the window keeps its productive head.
+    Literal hits (``details.literal_repeat``) additionally drop verbatim
+    copies of the repeated block that precede the window, keeping the first
+    copy. Missing/invalid evidence (older rails, non-RAS terminations) or an
+    unalignable window leaves the partial untouched.
     """
     details = getattr(exc, "details", None)
     if not isinstance(details, dict):
         return
-    start_pos = details.get("start_pos")
     chunk_type = details.get("chunk_type")
-    window = details.get("scanned_text")
-    if not isinstance(start_pos, int) or isinstance(start_pos, bool) or start_pos <= 0:
-        return
     if chunk_type == "llm_reasoning":
-        text = getattr(ai_message, "reasoning_content", None) or ""
-        abs_start = _soft_stop_abs_start(text, window, start_pos)
-        if abs_start is not None:
-            ai_message.reasoning_content = text[:abs_start]
+        field = "reasoning_content"
     elif chunk_type == "llm_output":
-        text = getattr(ai_message, "content", None) or ""
-        abs_start = _soft_stop_abs_start(text, window, start_pos)
-        if abs_start is not None:
-            ai_message.content = text[:abs_start]
+        field = "content"
+    else:
+        return
+    text = getattr(ai_message, field, None) or ""
+    cut: Optional[int] = None
+    abs_start = details.get("abs_start")
+    if (
+        isinstance(abs_start, int)
+        and not isinstance(abs_start, bool)
+        and 0 < abs_start < len(text)
+    ):
+        cut = abs_start
+    else:
+        start_pos = details.get("start_pos")
+        if (
+            isinstance(start_pos, int)
+            and not isinstance(start_pos, bool)
+            and start_pos >= 0
+        ):
+            cut = _soft_stop_abs_start(text, details.get("scanned_text"), start_pos)
+    if cut is None:
+        return
+    if details.get("literal_repeat") is True:
+        cut = _literal_repeat_cut(text, cut)
+    setattr(ai_message, field, text[:cut])
 
 
 # Task-planning rail mirrors todo.json into session state under this key
@@ -360,6 +508,10 @@ _SOFT_STOP_TODO_SNAPSHOT_KEY = "__step_todo_snapshot__"
 _TOOL_ARTIFACT_PATH_RE = re.compile(
     r"(?:[A-Za-z]:[\\/][^\s\"'`]+|[~/][\w.\-/]+)\.[A-Za-z][A-Za-z0-9]{1,4}"
 )
+# ⑤: keep the exhausted soft-stop output useful without dumping the whole
+# reply. Long-task answers (OCR/QR/question lists) live in assistant content,
+# not in tool artifact paths.
+_SOFT_STOP_PARTIAL_CONTENT_MAX_CHARS = 400
 
 
 def _soft_stop_partial_result_summary(
@@ -412,6 +564,25 @@ def _soft_stop_partial_result_summary(
         messages = context.get_messages() or []
     except Exception:
         messages = []
+    # ⑤: answers produced for a long task often live in assistant content,
+    # not in tool artifact paths (OCR/QR tasks list the answers in the reply).
+    # Without this the exhausted error is a bare apology even though the agent
+    # already produced user-visible results. Keep the last substantive reply
+    # only, truncated — never the reasoning stream.
+    last_content = ""
+    for message in reversed(messages):
+        if not isinstance(message, AssistantMessage):
+            continue
+        text = getattr(message, "content", None)
+        if isinstance(text, str) and _has_semantic_text(text):
+            last_content = text.strip()
+            break
+    if last_content:
+        if len(last_content) > _SOFT_STOP_PARTIAL_CONTENT_MAX_CHARS:
+            last_content = (
+                last_content[:_SOFT_STOP_PARTIAL_CONTENT_MAX_CHARS].rstrip() + "…"
+            )
+        lines.append("最近输出：" + last_content)
     for message in reversed(messages):
         if len(artifacts) >= max_tool_artifacts:
             break
@@ -1020,6 +1191,7 @@ class ReActAgent(BaseAgent):
     async def _update_skill_prompt_builder_section(
             self,
             rendered_system_prompt: str,
+            tools: List[ToolInfo],
     ) -> None:
         """Update skills section on prompt_builder in the invoke-stage flow."""
         if self._skill_util is None:
@@ -1029,7 +1201,7 @@ class ReActAgent(BaseAgent):
             self.prompt_builder.remove_section(_SKILLS_SECTION)
             return
 
-        await self._warn_missing_skill_read_file_tool()
+        await self._warn_missing_skill_read_file_tool(tools)
         self.add_prompt_builder_section(
             _SKILLS_SECTION,
             self._skill_util.get_skill_prompt(),
@@ -1169,10 +1341,22 @@ class ReActAgent(BaseAgent):
             react_iteration=int(ctx.extra.get("_react_iteration", 0) or 0),
         )
 
+        emit_timing("model_round_start", ctx=ctx, agent_id=self.card.id)
         ai_message = await self._railed_model_call(ctx)
+        emit_timing(
+            "model_round_end", ctx=ctx, agent_id=self.card.id,
+            context_usage_request_id=ctx.context_usage_request_id,
+        )
 
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
+
+        # Before truncation handling, judging or storing sees the message.
+        _strip_leaked_control_tokens(
+            ai_message,
+            ctx.session.get_session_id() if ctx.session is not None else ctx.context.session_id(),
+            int(ctx.extra.get("_react_iteration", 0) or 0),
+        )
 
         log_llm_response(logger, ai_message)
 
@@ -1189,6 +1373,9 @@ class ReActAgent(BaseAgent):
             "tools": ctx.inputs.tools if ctx.inputs.tools else None,
         }
 
+        window_mutators = []
+        if ctx.extra.get(EMPTY_RESPONSE_RETRY_KEY):
+            window_mutators.append(_attach_empty_response_notice)
         prompt_attachment_manager = getattr(self, "prompt_attachment_manager", None)
         make_window_mutator = getattr(prompt_attachment_manager, "make_window_mutator", None)
         if callable(make_window_mutator):
@@ -1197,9 +1384,9 @@ class ReActAgent(BaseAgent):
                 if ctx.session is not None
                 else ctx.context.session_id()
             )
-            context_window_kwargs["window_mutators"] = [
-                make_window_mutator(session_id)
-            ]
+            window_mutators.append(make_window_mutator(session_id))
+        if window_mutators:
+            context_window_kwargs["window_mutators"] = window_mutators
 
         return context_window_kwargs
 
@@ -1699,6 +1886,10 @@ class ReActAgent(BaseAgent):
         falls back to llm.invoke() otherwise.
         """
         self._begin_context_usage_request(ctx)
+        emit_timing(
+            "before_model_call_done", ctx=ctx, agent_id=self.card.id,
+            retry_attempt=ctx.retry_attempt, context_usage_request_id=ctx.context_usage_request_id,
+        )
         # --- Finalize system message and context window (post-rails) ---
         final_system = [SystemMessage(content=self.prompt_builder.build())]
         llm = self._get_llm()
@@ -1719,6 +1910,11 @@ class ReActAgent(BaseAgent):
         ctx.inputs.messages = context_window.get_messages()
         ctx.inputs.tools = context_window.get_tools()
         ctx.inputs.messages = self._apply_image_input_policy(ctx.inputs.messages)
+        # Abort placeholders keep the context valid for the provider but are not
+        # answers. Rewrite them to neutral text so a resumed turn cannot quote the
+        # raw error marker back to the user. Runs after every rail has had its say
+        # and before the request is logged, so logs match what the model sees.
+        ctx.inputs.messages = self._neutralize_abort_markers(ctx.inputs.messages)
         self._last_model_tools = list(ctx.inputs.tools or [])
 
         log_llm_request(logger, ctx.inputs.messages, ctx.inputs.tools)
@@ -1765,6 +1961,17 @@ class ReActAgent(BaseAgent):
         _max_tokens_override = ctx.extra.get("_max_tokens_override")
         if _max_tokens_override is not None:
             extra_kwargs["max_tokens"] = _max_tokens_override
+
+        # Observability: report registry abilities callable this round that the
+        # request's ``tools`` param does not declare (prompt-guided MCP
+        # connector tools / tools_search-invoke_tool flows). Callback-only
+        # kwarg; every model client filters it out of the provider request.
+        try:
+            extra_kwargs["_dynamic_tool_names"] = self.ability_manager.list_undeclared_tool_names(
+                ctx.inputs.tools,
+            )
+        except Exception:
+            logger.debug("Failed to collect undeclared registry tool names", exc_info=True)
 
         if not ctx.extra.get("_streaming"):
             try:
@@ -1905,6 +2112,11 @@ class ReActAgent(BaseAgent):
             if call_first_token_time is not None and call_last_token_time is not None and output_tokens > 1:
                 perf_metrics["tpot_ms"] = round(
                     (call_last_token_time - call_first_token_time) / (output_tokens - 1) * 1000, 2
+                )
+                emit_timing(
+                    "llm_tpot", ctx=ctx, agent_id=self.card.id,
+                    context_usage_request_id=ctx.context_usage_request_id, tpot_ms=perf_metrics["tpot_ms"],
+                    output_tokens=output_tokens,
                 )
 
             await session.write_stream(OutputSchema(
@@ -2946,13 +3158,11 @@ class ReActAgent(BaseAgent):
             return interactive_input
         return InteractiveInput(raw_inputs=str(user_query))
 
-    async def _warn_missing_skill_read_file_tool(self) -> None:
+    async def _warn_missing_skill_read_file_tool(self, tool_infos: List[ToolInfo]) -> None:
         """
         Log a warning when skill prompt is enabled but the required read_file tool
         is missing from ability_manager.
         """
-        tool_infos = await self.ability_manager.list_tool_info()
-
         has_read_file = False
         existing_tool_names: List[str] = []
 
@@ -3070,7 +3280,15 @@ class ReActAgent(BaseAgent):
         agent_interrupted = False
         steps_started = False
         try:
+            emit_timing(
+                "reactagent_invoke_start", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id, parent_session_id=invoke_inputs.parent_session_id,
+            )
             async with ctx.lifecycle(AgentCallbackEvent.BEFORE_INVOKE, AgentCallbackEvent.AFTER_INVOKE):
+                emit_timing(
+                    "reactagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
                 user_input = ctx.inputs.query
                 # A continuation round carries no new query: it picks the
                 # preserved context of a paused round back up in place.
@@ -3111,11 +3329,10 @@ class ReActAgent(BaseAgent):
                 )
                 system_prompt_ready_at = time.monotonic()
 
-                await self._update_skill_prompt_builder_section(rendered_system_prompt)
-                skills_ready_at = time.monotonic()
-
                 tools = await self.ability_manager.list_tool_info()
                 tools_ready_at = time.monotonic()
+                await self._update_skill_prompt_builder_section(rendered_system_prompt, tools)
+                skills_ready_at = time.monotonic()
 
                 ctx.extra["_active_system_messages"] = [
                     SystemMessage(content=rendered_system_prompt)
@@ -3130,7 +3347,7 @@ class ReActAgent(BaseAgent):
                         tools=ctx.extra.get("_active_tools") or [],
                     )
 
-                prep_elapsed = tools_ready_at - prep_started_at
+                prep_elapsed = skills_ready_at - prep_started_at
                 if prep_elapsed >= SLOW_INVOKE_PREP_SECONDS:
                     logger.info(
                         "[InvokePrep] slow invoke preparation, total_ms=%.1f "
@@ -3140,8 +3357,8 @@ class ReActAgent(BaseAgent):
                         (state_loaded_at - prep_started_at) * 1000,
                         (context_ready_at - state_loaded_at) * 1000,
                         (system_prompt_ready_at - context_ready_at) * 1000,
-                        (skills_ready_at - system_prompt_ready_at) * 1000,
-                        (tools_ready_at - skills_ready_at) * 1000,
+                        (skills_ready_at - tools_ready_at) * 1000,
+                        (tools_ready_at - system_prompt_ready_at) * 1000,
                     )
 
                 start_iteration = 0
@@ -3219,11 +3436,18 @@ class ReActAgent(BaseAgent):
                         else:
                             start_iteration = ctx.extra.pop(RESUME_START_ITERATION_KEY, 0)
                 elif step_resume is not None:
-                    # Crash resume: the recorded context already contains the
-                    # original question, so only a genuinely new query is added
-                    # as a user turn.
-                    start_iteration = step_resume.iteration + 1
-                    if not resume_continuation and self._step_query(ctx, user_input) != step_resume.query:
+                    # Crash/soft-stop resume: the recorded context already
+                    # contains the original question. Only the same task may
+                    # continue from ``iteration + 1``; a genuinely new query in
+                    # the same session must start fresh instead of appending to
+                    # the old task's steps (the resume point was consumed by
+                    # ``begin_agent_steps`` and is discarded).
+                    same_task = resume_continuation or (
+                        self._step_query(ctx, user_input) == step_resume.query
+                    )
+                    if same_task:
+                        start_iteration = step_resume.iteration + 1
+                    else:
                         await self._admit_user_message(
                             ctx,
                             context,
@@ -3247,7 +3471,7 @@ class ReActAgent(BaseAgent):
                         self._config.max_iterations_hard_limit or self._config.max_iterations,
                     )
                     for iteration in range(start_iteration, iteration_limit):
-                        logger.info(f"ReAct iteration {iteration + 1}/{self._config.max_iterations}")
+                        logger.info(f"ReAct iteration {iteration + 1}/{iteration_limit}")
                         ctx.extra["_react_iteration"] = iteration + 1
 
                         # Honor force_finish requests set at iteration boundary
@@ -3278,6 +3502,7 @@ class ReActAgent(BaseAgent):
                                 context,
                                 tools,
                             )
+                            ctx.extra.pop(EMPTY_RESPONSE_RETRY_KEY, None)
 
                             finish = ctx.consume_force_finish()
                             if finish:
@@ -3413,18 +3638,28 @@ class ReActAgent(BaseAgent):
                                     ))
                                     continue
 
-                            await context.add_messages(
-                                AssistantMessage(
-                                    content=ai_message.content,
-                                    metadata=ai_message.metadata,
-                                    tool_calls=ai_message.tool_calls,
-                                    reasoning_content=ai_message.reasoning_content,
-                                    usage_metadata=ai_message.usage_metadata,
-                                    finish_reason=ai_message.finish_reason,
-                                ),
-                                system_messages=ctx.extra.get("_active_system_messages") or [],
-                                tools=ctx.extra.get("_active_tools") or [],
+                            # An ordinary empty no-tool turn is not committed (see
+                            # EMPTY_RESPONSE_NOTICE); soft-stop partials still are.
+                            # "Empty" means no semantic text: punctuation-only output
+                            # (e.g. ":") is not a valid answer either.
+                            _discard_empty_turn = (
+                                not ai_message.tool_calls
+                                and not _has_semantic_text(ai_message.content)
+                                and not ctx.extra.get(SOFT_STOP_NEEDS_CONTINUE_KEY)
                             )
+                            if not _discard_empty_turn:
+                                await context.add_messages(
+                                    AssistantMessage(
+                                        content=ai_message.content,
+                                        metadata=ai_message.metadata,
+                                        tool_calls=ai_message.tool_calls,
+                                        reasoning_content=ai_message.reasoning_content,
+                                        usage_metadata=ai_message.usage_metadata,
+                                        finish_reason=ai_message.finish_reason,
+                                    ),
+                                    system_messages=ctx.extra.get("_active_system_messages") or [],
+                                    tools=ctx.extra.get("_active_tools") or [],
+                                )
 
                             if not ai_message.tool_calls:
                                 content = (getattr(ai_message, "content", None) or "").strip()
@@ -3472,6 +3707,15 @@ class ReActAgent(BaseAgent):
                                             ctx.has_pending_steering(),
                                         )
                                         continue
+                                    logger.warning(
+                                        "[ReActAgent] soft-stop recovery exhausted "
+                                        "session_id=%s iteration=%s budget=%s "
+                                        "reasoning_present=%s",
+                                        session.get_session_id(),
+                                        iteration + 1,
+                                        budget,
+                                        bool(reasoning),
+                                    )
                                     await context.add_messages(
                                         UserMessage(
                                             content=(
@@ -3525,45 +3769,50 @@ class ReActAgent(BaseAgent):
                                 # another for-loop iteration remains — otherwise continue
                                 # falls into for-else as "Max iterations reached" and
                                 # loses EMPTY_RESPONSE / finish_reason / reasoning_present.
-                                if not content:
-                                    await context.add_messages(
-                                        UserMessage(
-                                            content=(
-                                                "[EMPTY_RESPONSE] The previous turn had "
-                                                "no content and no tool_calls. Reply "
-                                                "with user-visible content or a tool "
-                                                "call."
-                                            ),
-                                        )
-                                    )
-                                    has_next_iteration = (
-                                        iteration + 1 < self._config.max_iterations
-                                    )
+                                # 空响应判定同样按「无语义字符」：纯标点终答
+                                # （如「:」）不得当作有效 answer 直接收尾。
+                                if not _has_semantic_text(content):
+                                    has_next_iteration = iteration + 1 < iteration_limit
                                     if (
                                         _empty_response_retry_count < EMPTY_RESPONSE_MAX_RETRIES
                                         and has_next_iteration
                                     ):
                                         _empty_response_retry_count += 1
+                                        ctx.extra[EMPTY_RESPONSE_RETRY_KEY] = True
                                         logger.info(
                                             "[ReActAgent] empty no-tool turn; "
                                             "same-round retry=%s/%s session_id=%s "
-                                            "iteration=%s reasoning_present=%s",
+                                            "iteration=%s finish_reason=%s reasoning_present=%s",
                                             _empty_response_retry_count,
                                             EMPTY_RESPONSE_MAX_RETRIES,
                                             session.get_session_id(),
                                             iteration + 1,
+                                            getattr(ai_message, "finish_reason", "null"),
                                             bool(reasoning),
                                         )
                                         continue
+                                    finish_reason = getattr(ai_message, "finish_reason", "null")
+                                    logger.warning(
+                                        "[ReActAgent] empty no-tool turn; retries exhausted "
+                                        "session_id=%s iteration=%s finish_reason=%s "
+                                        "reasoning_present=%s",
+                                        session.get_session_id(),
+                                        iteration + 1,
+                                        finish_reason,
+                                        bool(reasoning),
+                                    )
                                     await self.context_engine.save_contexts(session)
                                     result = {
                                         "output": EMPTY_RESPONSE_MSG,
                                         "result_type": "error",
-                                        "finish_reason": getattr(
-                                            ai_message, "finish_reason", "null"
-                                        ),
+                                        "finish_reason": finish_reason,
                                         "reasoning_present": bool(reasoning),
                                     }
+                                    if (
+                                        str(finish_reason or "").strip().lower()
+                                        not in {"sensitive", "content_filter"}
+                                    ):
+                                        result["code"] = "model_empty_response"
                                 else:
                                     await self.context_engine.save_contexts(session)
                                     result = {
@@ -3584,6 +3833,13 @@ class ReActAgent(BaseAgent):
                             # A tool-call turn means the model recovered; a later
                             # isolated empty turn gets a fresh retry budget.
                             _empty_response_retry_count = 0
+                            # Same for the soft-stop bounded-continue budget: it
+                            # bounds a *consecutive* soft-stop streak, not the
+                            # whole invocation. Without this reset one early
+                            # soft-stop in a long task would leave a later
+                            # isolated soft-stop (after productive tool work)
+                            # with no recovery budget and hard-fail the run.
+                            ctx.extra.pop(SOFT_STOP_CONTINUE_COUNT_KEY, None)
 
                             results = await self._execute_tool_call(ctx, ai_message.tool_calls, session, context)
 
@@ -3642,8 +3898,16 @@ class ReActAgent(BaseAgent):
                             if self._config.on_max_iterations == "return_observations":
                                 result["observations"] = self._iteration_observations_from_context(context)
                             invoke_inputs.result = result
+                emit_timing(
+                    "reactagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
 
             # after_invoke rails have fired; return result (possibly adapted by rails via ctx.extra)
+            emit_timing(
+                "reactagent_invoke_end", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id,
+            )
             return ctx.extra.get("invoke_result", invoke_inputs.result)
         except asyncio.CancelledError:
             if kwargs.get("_stream_lifecycle_owner"):
@@ -3701,6 +3965,13 @@ class ReActAgent(BaseAgent):
                     session,
                     interrupted=agent_interrupted
                     or (isinstance(step_result, dict) and step_result.get("result_type") == "interrupt"),
+                    # Soft-stop recovery exhaustion is a recoverable stop: keep
+                    # the last step record so a retry of the same task resumes
+                    # from iteration + 1 instead of restarting the whole task.
+                    preserve_resume=(
+                        isinstance(step_result, dict)
+                        and bool(step_result.get("soft_stop_recovery_exhausted"))
+                    ),
                 )
             if need_cleanup:
                 if not abort_persisted:
@@ -3752,6 +4023,8 @@ class ReActAgent(BaseAgent):
                 "result_type": result_type,
                 "finish_reason": result.get("finish_reason"),
             }
+            if result.get("code"):
+                payload["code"] = result["code"]
             if result.get("soft_stop_recovery_exhausted"):
                 payload["soft_stop_recovery_exhausted"] = True
             if result.get("error_origin_class"):
@@ -4026,13 +4299,23 @@ class ReActAgent(BaseAgent):
                 exc_info=True,
             )
 
-    async def _end_agent_steps(self, session, *, interrupted: bool) -> None:
+    async def _end_agent_steps(
+        self, session, *, interrupted: bool, preserve_resume: bool = False,
+    ) -> None:
         """Close step records without masking the exception that got us here."""
         end = getattr(session, "end_agent_steps", None)
         if not callable(end):
             return
         try:
-            result = end(interrupted)
+            try:
+                supports_resume = "preserve_resume" in inspect.signature(end).parameters
+            except (TypeError, ValueError):
+                supports_resume = False
+            result = (
+                end(interrupted, preserve_resume=preserve_resume)
+                if supports_resume
+                else end(interrupted)
+            )
             if inspect.isawaitable(result):
                 await asyncio.shield(result)
         except (Exception, asyncio.CancelledError):
@@ -4048,12 +4331,54 @@ class ReActAgent(BaseAgent):
         """Query the step records against.
 
         A HITL resume keeps the original question so the resumed rounds belong
-        to the same run; otherwise the current input is the run's query.
+        to the same run. Otherwise prefer the host-provided raw user query
+        (``RunContext.extra["raw_query"]``): hosts may wrap the prompt with
+        volatile per-request metadata (timestamps, dynamic supplementary
+        text), and comparing on the wrapped prompt would make an identical
+        retry look like a new question and re-admit the user turn. The raw
+        query is only trusted when the current input still carries it, so a
+        stale raw_query left on a reused RunContext cannot hide a new query.
         """
         original = ctx.extra.get("_original_query")
         if original:
             return original
+        raw_query = ReActAgent._raw_step_query(ctx, user_input)
+        if raw_query:
+            return raw_query
         return user_input if isinstance(user_input, str) else repr(user_input)
+
+    @staticmethod
+    def _raw_step_query(ctx, user_input) -> str:
+        if not isinstance(user_input, str):
+            return ""
+        run_context = ctx.extra.get("run_context")
+        if not run_context:
+            return ""
+        candidates = []
+        extra = getattr(run_context, "extra", None)
+        if isinstance(extra, dict):
+            candidates.append(extra.get("raw_query"))
+        if isinstance(run_context, dict):
+            candidates.append(run_context.get("raw_query"))
+            nested = run_context.get("extra")
+            if isinstance(nested, dict):
+                candidates.append(nested.get("raw_query"))
+        for raw in candidates:
+            if (
+                isinstance(raw, str)
+                and raw
+                and ReActAgent._raw_query_matches_user_input(raw, user_input)
+            ):
+                return raw
+        return ""
+
+    @staticmethod
+    def _raw_query_matches_user_input(raw: str, user_input: str) -> bool:
+        """Whether the current prompt still carries ``raw`` (plain or JSON-escaped)."""
+        if raw == user_input or raw in user_input:
+            return True
+        escaped = json.dumps(raw, ensure_ascii=False)[1:-1]
+        return bool(escaped) and escaped in user_input
 
     async def _save_contexts_on_cancel(self, session: Session) -> None:
         """Legacy compatibility helper; production aborts use _persist_context_after_abort."""
@@ -4116,10 +4441,67 @@ class ReActAgent(BaseAgent):
             i += 1
 
         if kept and isinstance(kept[-1], UserMessage):
+            # Tag the placeholder so _neutralize_abort_markers can identify it
+            # without inspecting the text, and so downstream consumers can tell
+            # a synthetic turn-closer from a real assistant reply.
             kept.append(
-                AssistantMessage(content=marker)
+                AssistantMessage(
+                    content=marker,
+                    metadata={ABORT_MARKER_META_KEY: True},
+                )
             )
         return kept
+
+    @staticmethod
+    def _neutralize_abort_markers(messages: List[Any]) -> List[Any]:
+        """Replace abort placeholders with neutral text before the model reads them.
+
+        The placeholder written by :meth:`_sanitize_cancelled_turn_messages` keeps
+        the context valid for providers that require strict role alternation, but
+        it is not an answer. Left verbatim it becomes quotable assistant prose: a
+        resumed turn sees the raw English error text in its own history and can
+        repeat it to the user.
+
+        This rewrites only the *model-visible* copy. Persisted history keeps the
+        original marker text, so existing snapshots stay readable and the tests
+        that assert on the persisted form remain valid.
+
+        Legacy messages written before the metadata tag existed are matched by
+        exact text, so already-polluted sessions are healed on their next call.
+        """
+        if not messages:
+            return messages
+        rewritten: List[Any] = []
+        neutralized = 0
+        for message in messages:
+            if not isinstance(message, AssistantMessage):
+                rewritten.append(message)
+                continue
+            metadata = getattr(message, "metadata", None)
+            tagged = isinstance(metadata, dict) and bool(metadata.get(ABORT_MARKER_META_KEY))
+            content = getattr(message, "content", None)
+            legacy = isinstance(content, str) and content.strip() in ABORT_MARKER_TEXTS
+            if not tagged and not legacy:
+                rewritten.append(message)
+                continue
+            # Rebuild rather than mutate: the caller may still hold the original
+            # list (preview paths, rails inspecting ctx.inputs.messages).
+            replacement_meta = dict(metadata) if isinstance(metadata, dict) else {}
+            replacement_meta[ABORT_MARKER_META_KEY] = True
+            rewritten.append(
+                AssistantMessage(
+                    content=ABORT_MARKER_NEUTRAL_TEXT,
+                    metadata=replacement_meta,
+                )
+            )
+            neutralized += 1
+        if not neutralized:
+            return messages
+        logger.debug(
+            "[ReActAgent] neutralized %d abort marker(s) before model call",
+            neutralized,
+        )
+        return rewritten
 
     @staticmethod
     def _iteration_observations_from_context(context: ModelContext) -> list[dict[str, Any]]:

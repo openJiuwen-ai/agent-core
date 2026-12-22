@@ -46,7 +46,7 @@ from openjiuwen.agent_teams.monitor import (
     TeamMonitor,
     create_monitor,
 )
-from openjiuwen.agent_teams.paths import team_home
+from openjiuwen.agent_teams.paths import team_home, team_workspace_dir
 from openjiuwen.agent_teams.runtime.dispatch import (
     RunAction,
     RunActionKind,
@@ -66,6 +66,7 @@ from openjiuwen.agent_teams.runtime.pool import (
 )
 from openjiuwen.agent_teams.kv_cache import kv_cache_hooks
 from openjiuwen.agent_teams.schema.status import MemberStatus
+from openjiuwen.agent_teams.team_workspace.access import remove_team_workspace_alias
 from openjiuwen.agent_teams.tools.database import DatabaseConfig
 from openjiuwen.agent_teams.worktree.session_cleanup import remove_session_worktrees
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -924,6 +925,7 @@ class TeamRuntimeManager:
 
         async def _remove_team_directory() -> None:
             """Best-effort removal shared by fresh and retried deletions."""
+            await asyncio.to_thread(remove_team_workspace_alias, team_workspace_dir(team_name))
             team_dir = team_home(team_name)
             if team_dir.is_dir():
                 try:

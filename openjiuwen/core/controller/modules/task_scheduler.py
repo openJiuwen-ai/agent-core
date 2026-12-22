@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import AsyncIterator, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 
 from openjiuwen.core.context_engine import ContextEngine
+from openjiuwen.core.foundation.llm.timeout import get_timeout_details
 from openjiuwen.core.controller.config import ControllerConfig
 from openjiuwen.core.controller.modules.event_queue import EventQueue
 from openjiuwen.core.controller.modules.task_manager import TaskManager, TaskFilter
@@ -313,7 +314,9 @@ class TaskScheduler:
         """
         self._submit_event.set()
 
-    async def _handle_task_execution_failure(self, task_id: str, session: Session, error_message: str):
+    async def _handle_task_execution_failure(
+        self, task_id: str, session: Session, error_message: str, *, metadata=None,
+    ):
         """Handle task failure by updating status and publishing failure event
 
         Args:
@@ -330,6 +333,7 @@ class TaskScheduler:
             type="controller_output",
             payload=ControllerOutputPayload(
                 type=EventType.TASK_FAILED,
+                metadata=metadata,
                 data=[TextDataFrame(type="text", text=error_message)]
             )
         )
@@ -365,7 +369,13 @@ class TaskScheduler:
         except Exception as e:
             error_msg = str(e).strip() or type(e).__name__
             logger.error(f"Task {task_id} execution failed: {error_msg}", exc_info=True)
-            await self._handle_task_execution_failure(task_id, session, error_msg)
+            details = get_timeout_details(e)
+            if details is not None:
+                await self._handle_task_execution_failure(
+                    task_id, session, error_msg, metadata={"error_details": details},
+                )
+            else:
+                await self._handle_task_execution_failure(task_id, session, error_msg)
 
         finally:
             # Cleanup: remove from running tasks (if not already removed by pause/cancel)

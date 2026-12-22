@@ -150,6 +150,44 @@ class TestTruncateSoftStopTail:
         }))
         assert msg.content == "x" * 200
 
+    def test_abs_start_takes_priority_over_window_alignment(self):
+        # L3 semantic hits carry an absolute offset (no usable chunk-local
+        # position); truncate exactly there without aligning a window.
+        head = "a" * 3000
+        tail = "b" * 2000
+        msg = AssistantMessage(content=head + tail, reasoning_content="y" * 200)
+        _truncate_soft_stop_tail(msg, _termination({
+            "soft_stop_needs_continue": True,
+            "chunk_type": "llm_output",
+            "abs_start": 2500,
+        }))
+        assert msg.content == "a" * 2500
+        assert msg.reasoning_content == "y" * 200
+
+    def test_zero_start_pos_with_trimmed_window_truncates(self):
+        # start_pos=0 but the window is only the tail suffix → the absolute
+        # repetition start is still > 0, so the productive head must be kept.
+        head = "a" * 3000
+        tail = "b" * 2000
+        msg = AssistantMessage(content=head + tail, reasoning_content="y" * 200)
+        _truncate_soft_stop_tail(msg, _termination({
+            "soft_stop_needs_continue": True,
+            "start_pos": 0,
+            "chunk_type": "llm_output",
+            "scanned_text": tail,
+        }))
+        assert msg.content == head
+
+    def test_abs_start_out_of_range_untouched(self):
+        for bad in (-1, 0, 200, 201, "50", True):
+            msg = _message()
+            _truncate_soft_stop_tail(msg, _termination({
+                "soft_stop_needs_continue": True,
+                "chunk_type": "llm_output",
+                "abs_start": bad,
+            }))
+            assert msg.content == "x" * 200, f"abs_start={bad!r} must not truncate"
+
     def test_unknown_chunk_type_untouched(self):
         msg = _message()
         _truncate_soft_stop_tail(msg, _termination({
@@ -159,6 +197,73 @@ class TestTruncateSoftStopTail:
         }))
         assert msg.content == "x" * 200
         assert msg.reasoning_content == "y" * 200
+
+
+class TestLiteralRepeatCut:
+    """Literal L1/L2 hits: verbatim copies before the detector window are
+    trimmed as well, keeping only the first copy of the repeated block."""
+
+    HEAD = "h" * 500
+    BLOCK = "".join(f"line {i} of the repeated analysis block.\n" for i in range(12))
+
+    def _cut(self, text, abs_start, literal=True, chunk_type="llm_output"):
+        msg = AssistantMessage(content=text, reasoning_content=text)
+        details = {
+            "soft_stop_needs_continue": True,
+            "chunk_type": chunk_type,
+            "abs_start": abs_start,
+        }
+        if literal:
+            details["literal_repeat"] = True
+        _truncate_soft_stop_tail(msg, _termination(details))
+        if chunk_type == "llm_reasoning":
+            assert msg.content == text
+            return msg.reasoning_content
+        assert msg.reasoning_content == text
+        return msg.content
+
+    def test_keeps_first_copy_of_verbatim_repeat(self):
+        text = self.HEAD + self.BLOCK * 5
+        # The detector window only sees the last copy.
+        abs_start = len(self.HEAD) + 4 * len(self.BLOCK)
+        assert self._cut(text, abs_start) == self.HEAD + self.BLOCK
+
+    def test_without_flag_only_the_window_tail_is_trimmed(self):
+        text = self.HEAD + self.BLOCK * 5
+        abs_start = len(self.HEAD) + 4 * len(self.BLOCK)
+        assert self._cut(text, abs_start, literal=False) == self.HEAD + self.BLOCK * 4
+
+    def test_similar_but_not_identical_text_keeps_window_cut(self):
+        altered = self.BLOCK[:-1] + "x"
+        text = self.HEAD + self.BLOCK + altered
+        abs_start = len(self.HEAD) + len(self.BLOCK)
+        assert self._cut(text, abs_start) == self.HEAD + self.BLOCK
+
+    def test_probe_inside_block_resolves_to_block_start(self):
+        part = "".join(f"same sentence number {i} repeated here.\n" for i in range(6))
+        block = part + "middle section that differs.\n" + part + "tail.\n"
+        text = self.HEAD + block * 3
+        abs_start = len(self.HEAD) + 2 * len(block)
+        assert self._cut(text, abs_start) == self.HEAD + block
+
+    def test_reasoning_field_extended(self):
+        text = self.HEAD + self.BLOCK * 3
+        abs_start = len(self.HEAD) + 2 * len(self.BLOCK)
+        assert self._cut(text, abs_start, chunk_type="llm_reasoning") == (
+            self.HEAD + self.BLOCK
+        )
+
+    def test_repeat_from_text_start_keeps_single_copy(self):
+        text = self.BLOCK * 4
+        abs_start = 3 * len(self.BLOCK)
+        assert self._cut(text, abs_start) == self.BLOCK
+
+    def test_short_tail_after_cut_not_extended(self):
+        # Less than a probe of repeated text after the cut: no evidence to
+        # extend on, so the window cut stands.
+        text = self.HEAD + self.BLOCK * 3
+        abs_start = len(text) - 50
+        assert self._cut(text, abs_start) == text[:abs_start]
 
 
 class TestSoftStopPartialResultSummary:

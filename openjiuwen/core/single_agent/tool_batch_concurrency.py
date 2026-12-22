@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.timing_log import emit_timing
 
 T = TypeVar("T")
 
@@ -132,8 +133,15 @@ class _BatchExecutionContext:
         limit = self.max_concurrent[tool_name]
         label = _tool_call_label(tool_call)
         t0 = time.monotonic()
+        emit_timing(
+            "tool_slot_wait_start", session_id=self.session_id, tool_name=tool_name, tool_label=label, limit=limit,
+        )
         await sem.acquire()
         try:
+            emit_timing(
+                "tool_slot_wait_end", session_id=self.session_id, tool_name=tool_name, tool_label=label,
+                limit=limit,
+            )
             async with self.lock:
                 self.in_flight[tool_name] = self.in_flight.get(tool_name, 0) + 1
                 cur = self.in_flight[tool_name]

@@ -92,6 +92,22 @@ class DebateRunState:
             self.reset_leader_round()
             return True
 
+    async def abandon_round(self) -> bool:
+        """Abandon the active Leader round: a misread, not a suspension.
+
+        Branch exclusivity is a hard boundary: the debate branch forbids
+        task creation, so a round that meets ``create_task`` — whether in
+        the same model response (``after_model_call`` runs before tools, so
+        it can slip past the enrollment guard) or later — was a misread or a
+        prompt violation. Abandon it so it can never re-arm as an invitee
+        nudge at task wrap-up. Returns True when a round was active.
+        """
+        async with self._lock:
+            if not self.round_id:
+                return False
+            self.reset_leader_round()
+            return True
+
     async def begin_round(self, invitation_calls: dict[str, set[str]]) -> str:
         """Replace Leader state with a newly enrolled invitation batch."""
         async with self._lock:

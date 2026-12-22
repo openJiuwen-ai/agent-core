@@ -103,6 +103,9 @@ OJ_TRACE_FORCED_CLOSE = "openjiuwen.trace.forced_close"
 OJ_SPAN_FORCED_CLOSE = "openjiuwen.span.forced_close"
 OJ_SPAN_FORCED_CLOSE_REASON = "openjiuwen.span.forced_close.reason"
 OJ_SESSION_ID = "openjiuwen.session.id"
+# Host session this session was spawned from (e.g. the main conversation id
+# behind a handoff team session). Absence means "not reported".
+OJ_SESSION_PARENT_ID = "openjiuwen.session.parent_id"
 OJ_REQUEST_ID = "openjiuwen.request.id"
 OJ_RUN_ID = "openjiuwen.run.id"
 OJ_TURN_ID = "openjiuwen.turn.id"
@@ -161,6 +164,11 @@ OJ_STREAM_TOOL_CALL_ARGUMENTS_DELTA = "openjiuwen.stream.tool_call.arguments_del
 OJ_TOOL_RESOURCE_ID = "openjiuwen.tool.resource_id"
 OJ_TOOL_TYPE = "openjiuwen.tool.type"
 OJ_TOOL_AUTHORITATIVE = "openjiuwen.tool.authoritative"
+# Registry abilities callable this round that the model request's ``tools``
+# param does not declare (prompt-guided MCP connector tools, meta-tool flows).
+# Only the assistant model-call path reports it; attribute absence means
+# "not reported" (e.g. compaction calls), never "empty registry".
+OJ_TOOL_DYNAMIC_DEFINITIONS = "openjiuwen.tool.dynamic_definitions"
 
 ERROR_TYPE = "error.type"
 

@@ -3,17 +3,19 @@
 
 import asyncio
 import codecs
+import errno
 import locale
 import os
 import platform
 import re
 import shlex
 import shutil
-from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Tuple
+from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Tuple, Sequence
 
 import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.local import _path_safety
 from openjiuwen.core.sys_operation.local.process_launcher import create_process
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
 from openjiuwen.core.common.exception.errors import build_error
@@ -189,6 +191,170 @@ _CMD_NON_NULL_PATTERNS = (
 _UNIX_ABS_PATH_PATTERN = re.compile(r"(?:^|[\s\"'(=,])(/[a-zA-Z0-9_.][^\s\"'|&;()*?]*)")
 
 
+# ── Windows `timeout /t N` stdin rewrite ──────────────────────────────────────
+# Subprocesses are spawned with ``stdin=DEVNULL`` (see _create_subprocess), so that
+# an interactive command can never block on a pipe nobody drains. The Windows
+# ``timeout`` utility refuses to run in that situation and exits immediately:
+#
+#     ERROR: Input redirection is not supported, exiting the process immediately.
+#
+# A command like `timeout /t 590 /nobreak >nul & <probe>` therefore returns in
+# ~0.2s instead of waiting 590s. Callers that use it to pace polling loops — the
+# common "wait then check the artifact again" pattern — spin at full speed, and
+# worse, conclude the watched process is hung because "10 minutes" elapsed in
+# under a minute. Rewrite the wait to `ping -n` (packet count, does not read
+# stdin) so the declared delay actually happens.
+_TIMEOUT_T_REDIRECT = re.compile(r"\s*/?(?:nobreak|nobrk)\b", re.IGNORECASE)
+
+# Merged redirects (`2>&1`) must be re-emitted: the replacement's null device
+# does not reproduce "send stderr into stdout". Plain `>nul` / `/dev/null` are
+# covered by the null device itself and are simply dropped.
+_TIMEOUT_STREAM_REDIRECT = re.compile(r"[12]?\s*>\s*&\s*[12]\b", re.IGNORECASE)
+# Plain null-device redirect (cmd `>nul`, posix `>/dev/null`), optionally fd-prefixed.
+_TIMEOUT_NULL_REDIRECT = re.compile(r"[12]?\s*>\s*(?:nul\b|/dev/null\b)", re.IGNORECASE)
+# The half of a merged redirect that survives after the separator stop: when
+# `_CMD_TIMEOUT_WAIT` ends at `2>`, the `&1` is still sitting in the source.
+_MERGED_REDIRECT_SPILL = re.compile(r"^&\s*[12]\b")
+# A redirection left truncated at the end of the matched tail (`2>` with its
+# target never consumed). Recognising it keeps the tail "understood".
+_TIMEOUT_TRUNCATED_REDIRECT = re.compile(r"^[12]?>$")
+# A bare fd number left over after a cut at `&` (the "2" of "2>&1").
+_TIMEOUT_BARE_FD = re.compile(r"^[12]$")
+
+# Anchored on a command boundary so a path fragment is not rewritten. The
+# argument list is consumed up to the next separator.
+_CMD_TIMEOUT_WAIT = re.compile(
+    r"""(^|[\s;&|(])timeout\s+/t\s+(\d+)(?P<rest>(?:[^;&|\n])*)""",
+    re.IGNORECASE,
+)
+# Verbs that only *print* their argument. `echo timeout /t 5` must stay literal;
+# turning it into a real 5s wait would corrupt output and test expectations.
+# A fixed-width lookbehind cannot express this (verb lengths differ), so the verb
+# is matched as part of the pattern and re-emitted verbatim.
+_PRINT_ONLY_VERB = re.compile(
+    r"""(?P<verb>\b(?:echo|type|rem|findstr|find)\s+)(?P<literal>timeout\s+/t\s+\d+[^;&|\n]*)""",
+    re.IGNORECASE,
+)
+
+
+def _timeout_tail_is_understood(rest: str) -> tuple[bool, list[str]]:
+    """Does *rest* consist only of known ``timeout`` arguments and redirections?
+
+    Returns ``(understood, surviving_redirections)``. Redirections are returned
+    so the caller can re-emit them after the replacement — dropping them would
+    change where the surrounding command's stdout/stderr go.
+
+    ``rest`` was cut at ``&`` by ``_CMD_TIMEOUT_WAIT``, so ``2>&1`` arrives as a
+    trailing ``" 2"``. The following ``>1`` lives *after* the cut, which is why
+    this reports the redirection as ``2>&1`` instead of trying to re-parse it:
+    the trailing bare fd number *is* the evidence of a split ``2>&1``.
+    """
+    remaining = rest.strip()
+    kept: list[str] = []
+    while remaining:
+        # Check the truncated form FIRST: `_CMD_TIMEOUT_WAIT` cuts at `&`, so a
+        # trailing `2>` is the surviving half of `2>&1`. Letting the full
+        # redirect pattern match it first would consume only `2>` and leave a
+        # stray `1` that the bare-fd rule then turns into a second `>&1`.
+        match = _TIMEOUT_TRUNCATED_REDIRECT.match(remaining)
+        if match:
+            kept.append(f"{remaining[0]}>&1")
+            remaining = ""
+            continue
+        match = _TIMEOUT_STREAM_REDIRECT.match(remaining)
+        if match:
+            kept.append(match.group(0).replace(" ", ""))
+            remaining = remaining[match.end():].strip()
+            continue
+        match = _TIMEOUT_NULL_REDIRECT.match(remaining)
+        if match:
+            remaining = remaining[match.end():].strip()
+            continue
+        match = _TIMEOUT_T_REDIRECT.match(remaining)
+        if match:
+            remaining = remaining[match.end():].strip()
+            continue
+        if _TIMEOUT_BARE_FD.match(remaining):
+            # Split "2>&1"/"1>&2": the fd number survived, the ">N" did not.
+            kept.append(f"{remaining}>&1")
+            remaining = ""
+            continue
+        return False, []
+    return True, kept
+
+
+def _rewrite_windows_stdin_waits(command: str, *, null_device: str = ">nul") -> tuple[str, list[int]]:
+    """Replace ``timeout /t N`` with a stdin-free wait so it really sleeps.
+
+    Returns the rewritten command and the list of delays (seconds) that were
+    substituted, so callers/tests can tell whether a rewrite happened.
+
+    ``null_device`` is the redirection used to silence ``ping``. It must match
+    the shell the command will actually run under: injecting a cmd ``>nul`` into
+    a command that ends up routed to bash would trip
+    ``_reject_cmd_null_redirect_for_bash`` and fail the whole command with an
+    error the user cannot act on (their own text had no ``>nul``).
+    """
+    if "timeout" not in command.lower():
+        return command, []
+    delays: list[int] = []
+
+    # Mask print-only occurrences with a placeholder so the rewrite below cannot
+    # see them, then restore verbatim. Placeholders carry no separators, so they
+    # never affect the command structure.
+    literals: list[str] = []
+
+    def mask(match: re.Match[str]) -> str:
+        literals.append(match.group(0))
+        return f"\x00{len(literals) - 1}\x00"
+
+    masked = _PRINT_ONLY_VERB.sub(mask, command)
+
+    rewritten_parts: list[str] = []
+    cursor = 0
+
+    for match in _CMD_TIMEOUT_WAIT.finditer(masked):
+        if match.start() < cursor:
+            continue
+        head, raw_seconds, rest = match.group(1), match.group(2), match.group(3) or ""
+        replacement = match.group(0)
+        # A merged redirect split by the separator stop leaves `&N` in the source
+        # right after the match (`2>` matched, `&1` still unread). Pull it into
+        # `rest` so the tail parser sees the whole `2>&1` and the rewritten text
+        # does not grow a stray `&1`.
+        consumed_end = match.end()
+        spill = _MERGED_REDIRECT_SPILL.match(masked[consumed_end:])
+        if spill:
+            rest += spill.group(0)
+            consumed_end = spill.end() + match.end()
+
+        understood, kept_redirects = _timeout_tail_is_understood(rest)
+        seconds = int(raw_seconds)
+        if understood and seconds > 0:
+            delays.append(seconds)
+            # ping sends N packets one second apart; N+1 packets ≈ N seconds.
+            #
+            # The replacement already silences itself with ``null_device``, so a
+            # plain ``>nul``/``/dev/null`` in the original tail is covered —
+            # re-emitting it would produce ``>nul >nul``. Only a *merged*
+            # redirect (``2>&1``) carries information the null device does not,
+            # so only those are re-emitted. The trailing space keeps
+            # `cmd & next` spacing intact.
+            merged = [r for r in kept_redirects if ">&" in r]
+            suffix = (" " + " ".join(merged)) if merged else ""
+            replacement = f"{head}ping -n {seconds + 1} 127.0.0.1 {null_device}{suffix} "
+
+        rewritten_parts.append(masked[cursor:match.start()])
+        rewritten_parts.append(replacement)
+        cursor = consumed_end
+
+    rewritten_parts.append(masked[cursor:])
+    rewritten = "".join(rewritten_parts)
+    for index, literal in enumerate(literals):
+        rewritten = rewritten.replace(f"\x00{index}\x00", literal)
+    return rewritten, delays
+
+
 def _track_shell_process(proc: asyncio.subprocess.Process) -> str | None:
     sid = resolve_shell_session_id()
     if sid:
@@ -279,6 +445,10 @@ def _available_bash(*, allow_wsl: bool = True) -> str | None:
     return None
 
 
+def _is_windows_host() -> bool:
+    return os.name == "nt"
+
+
 def _available_sh() -> str | None:
     if os.name == "nt":
         for bash_path in (_available_git_bash(),):
@@ -287,6 +457,160 @@ def _available_sh() -> str | None:
                 if sh_path.exists():
                     return str(sh_path)
     return shutil.which("sh")
+
+
+_POSIX_SHELL_FALLBACK_DIRS = ("/data/app/bin", "/usr/local/bin", "/usr/bin", "/bin")
+_POSIX_SHELL_METACHARACTERS = frozenset("|&;<>()$`\\*?[]{}~!\n\r")
+_POSIX_SHELL_BUILTINS = frozenset(
+    {
+        ".", "alias", "bg", "break", "cd", "continue", "eval", "exec", "exit",
+        "export", "fg", "for", "function", "if", "jobs", "return", "set",
+        "shift", "source", "then", "else", "elif", "fi", "do", "done", "case",
+        "esac", "trap", "ulimit", "umask", "unset", "until", "wait", "while",
+    }
+)
+_POSIX_SHELL_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _is_executable_file(path: str) -> bool:
+    try:
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _posix_shell_probe_paths(name: str) -> list[str]:
+    """Ordered probe list for a POSIX shell name; the env override applies to sh."""
+    paths: list[str] = []
+    if name == "sh":
+        override = (os.environ.get("JIUWEN_SHELL_PATH") or "").strip()
+        if override:
+            paths.append(override)
+    resolved = shutil.which(name)
+    if resolved:
+        paths.append(resolved)
+    for directory in _POSIX_SHELL_FALLBACK_DIRS:
+        paths.append(f"{directory.rstrip('/')}/{name}")
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for path in paths:
+        if path not in seen:
+            seen.add(path)
+            deduped.append(path)
+    return deduped
+
+
+def _posix_shell_candidates(name: str) -> list[str]:
+    return [path for path in _posix_shell_probe_paths(name) if _is_executable_file(path)]
+
+
+def _posix_shell_not_found_message(names: Sequence[str]) -> str:
+    probed: list[str] = []
+    for name in names:
+        for path in _posix_shell_probe_paths(name):
+            exists = os.path.exists(path)
+            executable = _is_executable_file(path)
+            probed.append(f"{path}(exists={str(exists).lower()}, executable={str(executable).lower()})")
+    return (
+        "No executable POSIX shell is available on this system. "
+        f"Probed: {', '.join(probed) or 'none'}. "
+        "Provide an executable shell in the app-executable tree (for OHOS, /data/app/bin) "
+        "or use a simple command that can run without a shell."
+    )
+
+
+def _has_unquoted_shell_metacharacter(command: str) -> bool:
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote is not None:
+            if char == "\\" and quote == '"':
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            elif quote == '"' and char in {"$", "`"}:
+                return True
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "\\":
+            # Unquoted backslash is shell escaping; direct exec would change semantics.
+            return True
+        if char in _POSIX_SHELL_METACHARACTERS:
+            return True
+        index += 1
+    return False
+
+
+def _direct_exec_argv(command: str) -> list[str] | None:
+    """Return argv for a conservative shell-free simple command, else None."""
+    if not command or _has_unquoted_shell_metacharacter(command):
+        return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    first = argv[0]
+    if _POSIX_SHELL_ASSIGNMENT_RE.match(first):
+        return None
+    base = first.rsplit("/", maxsplit=1)[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    if base in _POSIX_SHELL_BUILTINS:
+        return None
+    return argv
+
+
+def _posix_shell_plan(
+    command: str,
+    shell_type: ShellType,
+) -> tuple[tuple[list[str] | str, bool, str], ...]:
+    """Return ordered executable plans for POSIX auto/bash/sh without /bin/sh fallback."""
+    if shell_type == ShellType.AUTO:
+        plans: list[tuple[list[str] | str, bool, str]] = []
+        for name in ("sh", "bash"):
+            for candidate in _posix_shell_candidates(name):
+                plans.append(([candidate, "-c", command], False, name))
+        # Keep the direct argv plan as the last fallback: X_OK can pass while
+        # execve is still denied (OHOS sandbox EACCES/EPERM), so a present but
+        # unexecutable shell candidate must still rotate to direct argv.
+        argv = _direct_exec_argv(command)
+        if argv is not None:
+            plans.append((argv, False, "direct"))
+        if plans:
+            return tuple(plans)
+        raise build_error(
+            StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR,
+            execution="_resolve_execution_plan",
+            error_msg=_posix_shell_not_found_message(("sh", "bash")),
+        )
+    if shell_type == ShellType.SH:
+        plans = [([candidate, "-c", command], False, "sh") for candidate in _posix_shell_candidates("sh")]
+        if plans:
+            return tuple(plans)
+        raise build_error(
+            StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR,
+            execution="_resolve_execution_plan",
+            error_msg=_posix_shell_not_found_message(("sh",)),
+        )
+    if shell_type == ShellType.BASH:
+        plans = [([candidate, "-lc", command], False, "bash") for candidate in _posix_shell_candidates("bash")]
+        if plans:
+            return tuple(plans)
+        raise build_error(
+            StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR,
+            execution="_resolve_execution_plan",
+            error_msg=_posix_shell_not_found_message(("bash",)),
+        )
+    return ()
 
 
 def _strip_matching_quotes(value: str) -> str:
@@ -491,9 +815,26 @@ class ShellOperation(BaseShellOperation):
 
     _BUFFERING_WRAPPERS: Dict[str, Callable[[str], str]] = {
         "windows": lambda cmd: cmd,
-        "linux": lambda cmd: f"stdbuf -oL -eL /bin/sh -c {shlex.quote(cmd)}",
-        "darwin": lambda cmd: f"script -q /dev/null /bin/sh -c {shlex.quote(cmd)}",
+        "linux": lambda cmd: f"stdbuf -oL -eL sh -c {shlex.quote(cmd)}",
+        "darwin": lambda cmd: f"script -q /dev/null sh -c {shlex.quote(cmd)}",
     }
+
+    def _resolve_execution_plans(
+        self, command: str, shell_type: ShellType
+    ) -> tuple[tuple[list[str] | str, bool, str], ...]:
+        """Resolve ordered execution plans; a tuple lets launch rotate on EACCES."""
+        is_windows = _is_windows_host()
+
+        # Windows and non-POSIX request types keep the existing plan (and honor
+        # instance-level _resolve_execution_plan overrides used by tests/hosts).
+        if is_windows or shell_type in {ShellType.POWERSHELL, ShellType.CMD}:
+            return (self._resolve_execution_plan(command, shell_type),)
+
+        if shell_type in {ShellType.AUTO, ShellType.SH, ShellType.BASH}:
+            return _posix_shell_plan(command, shell_type)
+        raise build_error(StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR,
+                          execution="_resolve_execution_plan",
+                          error_msg=f"unsupported shell_type: {shell_type.value}")
 
     @staticmethod
     def _resolve_execution_plan(command: str, shell_type: ShellType) -> tuple[list[str] | str, bool, str]:
@@ -505,7 +846,7 @@ class ShellOperation(BaseShellOperation):
             - use_shell: True → create_subprocess_shell, False → create_subprocess_exec
             - resolved_shell_name: resolved shell name (for logging)
         """
-        is_windows = os.name == "nt"
+        is_windows = _is_windows_host()
 
         if is_windows:
             if shell_type == ShellType.AUTO:
@@ -562,12 +903,10 @@ class ShellOperation(BaseShellOperation):
                               execution="_resolve_execution_plan",
                               error_msg=f"unsupported shell_type for Windows: {shell_type.value}")
 
-        # Non-Windows: auto and sh both use create_subprocess_shell (OS default /bin/sh)
-        if shell_type in {ShellType.AUTO, ShellType.SH}:
-            return command, True, "sh"
-        if shell_type == ShellType.BASH:
-            exe = shutil.which("bash") or "/bin/bash"
-            return [exe, "-lc", command], False, "bash"
+        # Non-Windows: resolve the first executable plan; execution uses
+        # _resolve_execution_plans directly so shell candidates can rotate.
+        if shell_type in {ShellType.AUTO, ShellType.SH, ShellType.BASH}:
+            return _posix_shell_plan(command, shell_type)[0]
         if shell_type == ShellType.POWERSHELL:
             exe = shutil.which("pwsh") or shutil.which("powershell")
             if not exe:
@@ -613,45 +952,87 @@ class ShellOperation(BaseShellOperation):
             that actually ran the command, so callers can tell cmd-specific
             semantics apart from bash/sh/powershell ones.
         """
-        args, use_shell, resolved_shell = self._resolve_execution_plan(command, shell_type)
+        plans = self._resolve_execution_plans(command, shell_type)
+        # POSIX shell candidates are tried in order: X_OK can pass while execve
+        # is still denied by the sandbox (EACCES/EPERM), so rotate on launch
+        # failure. A direct argv plan is the last fallback for simple commands.
+        last_exec_error: OSError | None = None
+        for plan_index, (args, use_shell, resolved_shell) in enumerate(plans):
+            # Windows `timeout /t N` reads stdin, but this method always spawns with
+            # stdin=DEVNULL, so it exits after ~0.2s and silently breaks every
+            # "wait then re-check" polling loop.
+            #
+            # Rewrite AFTER routing on purpose. The replacement silences itself with a
+            # null-device redirect, and a hard-coded cmd `>nul` injected before
+            # `_resolve_execution_plan` would make a POSIX-routed command (one that
+            # merely mentions `tail`/`ls`/`/dev/null`/`$(...)`) trip
+            # `_reject_cmd_null_redirect_for_bash` and fail outright — with an error
+            # about a `>nul` the user never wrote. Routing the original text keeps the
+            # shell decision on what the caller actually asked for, and
+            # `null_device` then matches the shell that was chosen.
+            if _is_windows_host() and use_shell and "timeout" in command.lower():
+                null_device = ">/dev/null" if resolved_shell != "cmd" else ">nul"
+                command, rewritten_waits = _rewrite_windows_stdin_waits(command, null_device=null_device)
+                if rewritten_waits:
+                    sys_operation_logger.info(
+                        f"Rewrote Windows stdin-bound waits to stdin-free equivalents: "
+                        f"delays_seconds={rewritten_waits} shell={resolved_shell}"
+                    )
+                    args, use_shell, resolved_shell = self._resolve_execution_plan(command, shell_type)
 
-        # 进程组隔离：创建新 session，后续可用 os.killpg() 清理整棵进程树。
-        # 仅 POSIX 生效；Windows 通过 CREATE_NEW_PROCESS_GROUP 但语义不同，
-        # 此处保持 _kill_process_tree 的 fallback 路径。
-        subprocess_kw: dict[str, Any] = {}
-        if os.name != "nt":
-            _jw_start_new_session = os.getenv("JW_START_NEW_SESSION", "true").strip().lower()
-            if _jw_start_new_session not in ("0", "false", "no", "off"):
-                subprocess_kw["start_new_session"] = True
+            # 进程组隔离：创建新 session，后续可用 os.killpg() 清理整棵进程树。
+            # 仅 POSIX 生效；Windows 通过 CREATE_NEW_PROCESS_GROUP 但语义不同，
+            # 此处保持 _kill_process_tree 的 fallback 路径。
+            subprocess_kw: dict[str, Any] = {}
+            if not _is_windows_host():
+                _jw_start_new_session = os.getenv("JW_START_NEW_SESSION", "true").strip().lower()
+                if _jw_start_new_session not in ("0", "false", "no", "off"):
+                    subprocess_kw["start_new_session"] = True
 
-        stdout = asyncio.subprocess.PIPE
-        stderr = asyncio.subprocess.PIPE
-        stdin = asyncio.subprocess.DEVNULL
-
-        if use_shell:
-            cmd = self._wrap_command_with_buffering(args) if (stream and not background) else args
-            process = await create_process(
-                asyncio.create_subprocess_shell,
-                cmd,
-                cwd=str(cwd),
-                env=env,
-                stdin=stdin,
-                stdout=stdout,
-                stderr=stderr,
-                **subprocess_kw,
-            )
+            stdout = asyncio.subprocess.PIPE
+            stderr = asyncio.subprocess.PIPE
+            stdin = asyncio.subprocess.DEVNULL
+            try:
+                if use_shell:
+                    cmd = self._wrap_command_with_buffering(args) if (stream and not background) else args
+                    process = await create_process(
+                        asyncio.create_subprocess_shell,
+                        cmd,
+                        cwd=str(cwd),
+                        env=env,
+                        stdin=stdin,
+                        stdout=stdout,
+                        stderr=stderr,
+                        **subprocess_kw,
+                    )
+                else:
+                    exec_args = list(args)
+                    if stream and not background:
+                        exec_args = list(self._wrap_command_with_buffering(exec_args))
+                    process = await create_process(
+                        asyncio.create_subprocess_exec,
+                        *exec_args,
+                        cwd=str(cwd),
+                        env=env,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=stdout,
+                        stderr=stderr,
+                        **subprocess_kw,
+                    )
+            except OSError as exc:
+                last_exec_error = exc
+                if _is_windows_host() or exc.errno not in (errno.EACCES, errno.EPERM, errno.ENOENT):
+                    raise
+                if plan_index + 1 < len(plans):
+                    continue
+                break
             return process, resolved_shell
-        process = await create_process(
-            asyncio.create_subprocess_exec,
-            *args,
-            cwd=str(cwd),
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=stdout,
-            stderr=stderr,
-            **subprocess_kw,
+
+        raise build_error(
+            StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR,
+            execution="_create_subprocess",
+            error_msg=str(last_exec_error) if last_exec_error else "no executable shell candidate",
         )
-        return process, resolved_shell
 
     async def execute_cmd(
             self,
@@ -1127,7 +1508,12 @@ class ShellOperation(BaseShellOperation):
         target = pathlib.Path(cwd).expanduser()
         if not target.is_absolute():
             target = pathlib.Path(get_cwd()) / target
-        return target.resolve()
+        # Process cwd needs only lexical normalization: the canonical view for
+        # containment is derived by _check_shell_sandbox (is_within_resolved)
+        # from the candidate itself.  Keeping native resolution out of this
+        # per-command path removes one more place a filter-driver filesystem
+        # can block or raise WinError 998.
+        return _path_safety.lexical_path(target)
 
     def _detect_and_mitigate_tui(self, command: str, exec_env: Dict[str, str]) -> Tuple[bool, Optional[str]]:
         """检测 TUI/PTY 依赖命令并注入缓解环境变量。
@@ -1151,11 +1537,7 @@ class ShellOperation(BaseShellOperation):
     @staticmethod
     def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:
         """Return True when path is equal to or nested under root."""
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            return False
+        return _path_safety.is_within(path, root)
 
     def _get_sandbox_roots(self) -> list[pathlib.Path] | None:
         """Return resolved sandbox roots when restrict_to_sandbox is active, else None."""
@@ -1171,8 +1553,26 @@ class ShellOperation(BaseShellOperation):
             # member running in the project dir (or a worktree) with a private
             # workspace elsewhere would otherwise be locked out of its own cwd.
             raw_roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
-        resolved = [pathlib.Path(r).expanduser().resolve() for r in raw_roots]
+        resolved = [_path_safety.safe_resolve(r) for r in raw_roots]
         return resolved or None
+
+    def _get_lexical_sandbox_roots(self) -> list[pathlib.Path]:
+        """Return the configured sandbox roots as configured (unresolved).
+
+        Used only by the degraded containment branch: when the candidate could
+        not be resolved, a symlinked root (macOS ``/var``, a workspace
+        junction) must still accept its own lexical children.
+        """
+        if not getattr(self._run_config, "restrict_to_sandbox", False):
+            return []
+        from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
+
+        configured = getattr(self._run_config, "sandbox_root", None)
+        if configured:
+            raw_roots = list(configured)
+        else:
+            raw_roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
+        return [_path_safety.lexical_path(r) for r in raw_roots]
 
     def _extract_abs_paths(self, command: str) -> list[pathlib.PurePath]:
         """Extract absolute filesystem paths explicitly referenced in a shell command string.
@@ -1207,17 +1607,26 @@ class ShellOperation(BaseShellOperation):
         roots = self._get_sandbox_roots()
         if not roots:
             return None
+        lexical_roots = self._get_lexical_sandbox_roots()
 
-        cwd_resolved = pathlib.Path(os.path.normpath(actual_cwd)).resolve(strict=False)
-        if not any(self._is_within(cwd_resolved, root) for root in roots):
+        # Containment decides from the resolved view when available, and
+        # falls back to the lexical view only when resolution failed.  The
+        # two candidate views are never OR-ed: accepting either would let a
+        # symlink inside the sandbox reach a target outside it.  In the
+        # fallback the configured (lexical) roots are consulted too, so a
+        # symlinked root does not reject its own children.
+        if not _path_safety.is_within_resolved(
+            pathlib.Path(actual_cwd), roots, lexical_roots=lexical_roots
+        ):
             return (
                 f"shell workdir {actual_cwd} is outside sandbox "
                 f"{[str(r) for r in roots]}"
             )
 
         for abs_path in self._extract_abs_paths(command):
-            resolved = pathlib.Path(os.path.normpath(abs_path)).resolve(strict=False)
-            if not any(self._is_within(resolved, root) for root in roots):
+            if not _path_safety.is_within_resolved(
+                pathlib.Path(abs_path), roots, lexical_roots=lexical_roots
+            ):
                 return (
                     f"command references path {abs_path} outside sandbox "
                     f"{[str(r) for r in roots]}"
@@ -1225,11 +1634,26 @@ class ShellOperation(BaseShellOperation):
 
         return None
 
-    def _wrap_command_with_buffering(self, command: str) -> str:
-        """"Wraps a command string with OS-specific buffering wrapper if available."""
+    def _wrap_command_with_buffering(self, command: str | list[str]) -> str | list[str]:
+        """Wrap a command with OS-specific line-buffering, preserving argv form.
+
+        Exec-form argv cannot be passed through a shell string (that would
+        reintroduce the /bin/sh dependency this module is removing), so for
+        POSIX argv plans the buffering tool is prefixed as argv instead.
+        """
         os_name = platform.system().lower()
-        wrapper = self._BUFFERING_WRAPPERS.get(os_name)
-        return wrapper(command) if wrapper else command
+        if isinstance(command, str):
+            wrapper = self._BUFFERING_WRAPPERS.get(os_name)
+            return wrapper(command) if wrapper else command
+        if os_name == "linux":
+            stdbuf = shutil.which("stdbuf")
+            if stdbuf:
+                return [stdbuf, "-oL", "-eL", *command]
+        elif os_name == "darwin":
+            script = shutil.which("script")
+            if script:
+                return [script, "-q", "/dev/null", *command]
+        return command
 
     @staticmethod
     def _detect_shell_encoding() -> str:

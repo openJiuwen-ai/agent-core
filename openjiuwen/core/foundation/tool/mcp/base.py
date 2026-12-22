@@ -4,13 +4,14 @@ import inspect
 import uuid
 from typing import Any, AsyncIterator, Dict
 
-from pydantic import Field, BaseModel
+from pydantic import Field, BaseModel, model_validator
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 from openjiuwen.core.foundation.tool.base import Tool, ToolCard, Input, Output
 from openjiuwen.core.foundation.tool.schema import McpToolInfo
+from openjiuwen.core.foundation.tool.auth.huawei_cloud_iam import HuaweiCloudIamAuthConfig
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import ToolCallEvents
 
@@ -81,6 +82,21 @@ class McpServerConfig(BaseModel):
     params: Dict[str, Any] = Field(default_factory=dict)
     auth_headers: dict = Field(default_factory=dict)
     auth_query_params: Dict[str, str] = Field(default_factory=dict)
+    auth: HuaweiCloudIamAuthConfig | None = Field(default=None, repr=False)
+
+    @model_validator(mode="after")
+    def validate_mcp_auth(self):
+        if self.auth is not None:
+            if self.client_type != "sse":
+                raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason="IAM auth only supports SSE")
+            import httpx
+
+            try:
+                url = httpx.URL(self.server_path)
+            except httpx.InvalidURL:
+                raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason="invalid IAM target URL") from None
+            self.auth.ensure_target(url)
+        return self
 
 
 class McpToolCard(ToolCard):

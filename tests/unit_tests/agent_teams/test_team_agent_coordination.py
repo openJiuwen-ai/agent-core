@@ -993,6 +993,74 @@ def test_mailbox_approval_json_null_id_is_not_resumable():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_mailbox_scans_past_plain_to_admit_approval_under_interrupt():
+    """Plain send_message ahead of approval json must not permanently stick ASK.
+
+    Reproduces the timeout-deny miss: pending interrupt + verbal leader reply
+    ahead of protocol=json tool_approval_result previously broke the drain
+    before the approval could resume.
+    """
+    host = MagicMock()
+    host.has_pending_interrupt = MagicMock(side_effect=[True, True, False])
+    host.resume_interrupt = AsyncMock()
+    host.deliver_input = AsyncMock()
+    blueprint = MagicMock()
+    blueprint.role = TeamRole.TEAMMATE
+    blueprint.member_name = "worker-a"
+    mm = MagicMock()
+    mm.team_name = "team-t"
+    mm.mark_message_read = AsyncMock()
+    mm.mark_messages_read = AsyncMock()
+    backend = MagicMock()
+    backend.session_budget_state = None
+    backend.debate_state = None
+    backend.is_human_agent = AsyncMock(return_value=False)
+    infra = MagicMock()
+    infra.message_manager = mm
+    infra.team_backend = backend
+    handler = MessageHandler(host, blueprint, infra, SimpleNamespace())
+
+    plain = SimpleNamespace(
+        message_id="plain-1",
+        protocol="plain",
+        content="please wait",
+        from_member_name="leader",
+        broadcast=False,
+        timestamp=1,
+        coordination_meta=None,
+    )
+    approval = SimpleNamespace(
+        message_id="approve-1",
+        protocol="json",
+        content=json.dumps(
+            {
+                "type": "tool_approval_result",
+                "tool_call_id": "call-stuck",
+                "approved": False,
+                "feedback": "approval timed out; denied by system",
+                "auto_confirm": False,
+            }
+        ),
+        from_member_name="leader",
+        broadcast=False,
+        timestamp=2,
+        coordination_meta=None,
+    )
+    handler._read_all_unread = AsyncMock(side_effect=[[plain, approval], []])
+    handler._harness_input_blocked = AsyncMock(return_value=False)
+
+    await handler._process_unread_messages("worker-a")
+
+    host.resume_interrupt.assert_awaited_once()
+    interactive = host.resume_interrupt.await_args.args[0]
+    assert "call-stuck" in interactive.user_inputs
+    assert interactive.user_inputs["call-stuck"]["approved"] is False
+    host.deliver_input.assert_not_awaited()
+    mm.mark_message_read.assert_any_await("approve-1", "worker-a")
+
+
 def _interactive_input(tool_call_id: str) -> InteractiveInput:
     ii = InteractiveInput()
     ii.update(tool_call_id, {"approved": True, "feedback": "", "auto_confirm": False})

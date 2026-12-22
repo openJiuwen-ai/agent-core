@@ -277,8 +277,11 @@ loaded = fingerprints.read()
 ```
 
 `SkillFolderScanner("./skills")` 是显式根目录的扫描便利实现。它只将 `SKILL.md` 作为语义输入，完整资产只
-用于安全 hash；扫描不跟随 symlink，并排除凭据、版本控制和缓存目录。目录、文件、字节数及 manifest 深度
-都有显式上限，不支持安全 anchored no-follow open 的平台会 fail closed。
+用于安全 hash；调用方提供的扫描根目录被视为可信本地目录。支持 anchored no-follow open 的平台继续使用
+目录描述符锚定读取；Windows 等不支持目录描述符锚定的平台使用经过路径与文件类型检查的本地路径 I/O。
+回退检查是尽力而为，仅适用于可信本地目录，扫描期间应避免其他进程修改目录树。扫描跳过 symlink 和 junction。
+非链接型 reparse point（例如云占位文件）仍可能在读取时由系统下载。扫描排除凭据、版本控制和缓存目录，
+并对目录、文件、字节数及 manifest 深度设置显式上限。
 
 额外模型调用默认关闭。打开 `FingerprintSettings.enable_llm_extraction` 或
 `enable_llm_evaluation` 时，调用方必须显式注入实现 `SymphonyLLM.invoke(...)` 的对象；缺少模型时返回
@@ -292,6 +295,18 @@ loaded = fingerprints.read()
 
 每个 metric 保留 `status`、可选 `[0, 1]` score、reason、脱敏 evidence、failure 和 suggestion。
 默认不生成跨指标 composite score，也不固化准入阈值；没有目标值的时延只输出 raw observation。
+同一窗口内部分 evaluator 或 LLM 解析异常时，`EvaluationSuite` 只使用 `score is not None` 的可用评分样本
+计算均值和 pass/fail，异常样本不进入分母，但 `error_count` 与对应诊断仍会保留；只有所有样本都无法评分且
+存在异常时，聚合结果才为 `error`。没有评分且没有异常时，仍按原有 `observed`/`not_applicable` 规则返回。
+
+LLM judge 接受裸 JSON，或完整包裹整个响应的 Markdown 三反引号代码块；代码块语言标签可以省略或使用
+`json`、`arduino` 等任意标签，但块内仍须为标准 JSON 对象。外围说明文字、多个代码块、JSON5、单引号、
+尾逗号和不完整 JSON 不会被本地启发式修复。JSON 解析或 `score`/`reason` 字段校验失败时，evaluator 会将
+安全的具体校验原因与脱敏、限长的原始坏输出回传给同一个 LLM，并固定重做一次；重试成功后按正常评分返回，
+重试仍失败才返回 `error`。首次调用的网络、超时、限流或鉴权异常不会在 Evaluation 层再次重试，以免与模型
+传输层重试叠加。重试提示中的坏输出会转义尖括号。使用 `evaluate(metric_id, payload)` 或可调用适配器时，
+重试参数通过 `payload["response_repair"]` 提供 `validation_error` 和 `previous_invalid_output`。
+原始坏输出和完整异常文本不会写入最终评估结果。
 
 ### 指纹产物生命周期
 

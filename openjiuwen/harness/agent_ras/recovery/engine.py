@@ -196,6 +196,7 @@ class RecoveryPlan:
     recovery_notice: str | None = None
     terminate_message: str | None = None
     terminate_critical: bool = False
+    terminate_code: str | None = None
 
     @property
     def has_effect(self) -> bool:
@@ -283,10 +284,12 @@ def plan_recovery(
                 f"[agent_ras] {anomaly.kind.value} detected: {anomaly.summary}"
             )
             plan.terminate_critical = True
+            plan.terminate_code = "loop_guard_aborted"
         else:
             plan.terminate_message = (
                 f"[agent_ras] {anomaly.kind.value} detected: {anomaly.summary}"
             )
+            plan.terminate_code = "agent_ras_aborted"
 
     return plan
 
@@ -437,10 +440,24 @@ class RecoveryExecutor:
             await inject_steering(ctx, plan.steering_text)
 
         if plan.terminate_message and self._allowed(RecoveryAction.TERMINATE):
+            # 终止只经 session.write_stream 下发，不落日志；补一条带检测器上下文的
+            # warning，避免现场只能靠上层 error 日志反推熔断原因。
+            evidence = anomaly.evidence or {}
+            logger.warning(
+                "[RecoveryExecutor] terminate kind=%s severity=%s detector=%s "
+                "tool=%s count=%s msg=%s",
+                anomaly.kind.value,
+                anomaly.severity.value,
+                evidence.get("detector_kind", ""),
+                evidence.get("tool_name", ""),
+                evidence.get("count", ""),
+                plan.terminate_message,
+            )
             await terminate(
                 ctx,
                 plan.terminate_message,
                 write_error_stream=plan.terminate_critical,
+                code=plan.terminate_code or "loop_guard_aborted",
             )
 
     def _allowed(self, action: RecoveryAction) -> bool:

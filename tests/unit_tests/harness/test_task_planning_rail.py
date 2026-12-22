@@ -13,9 +13,11 @@ from unittest.mock import (
 import pytest
 
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
+from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.rail.base import (
+    InvokeInputs,
     ToolCallInputs,
 )
 from openjiuwen.core.single_agent.schema.agent_card import (
@@ -910,6 +912,247 @@ async def test_before_invoke_safe_without_session() -> None:
     ctx.session = None
 
     await rail.before_invoke(ctx)  # must not raise
+
+
+@pytest.mark.asyncio
+async def test_before_invoke_preserves_create_marker_on_interactive_input_resume() -> None:
+    """InteractiveInput HITL resume (raw_inputs is None) preserves marker; fresh inputs reset."""
+    rail = _make_rail()
+    agent = _make_agent(workspace="/tmp/ws")
+    rail.init(agent)
+
+    ctx = _make_ctx()
+    ctx.session = MagicMock()
+    ctx.session.get_session_id.return_value = "test-session-id"
+
+    create_tool = rail._find_todo_create_tool()
+    assert create_tool is not None
+    create_tool._created_in_invoke.add("test-session-id")
+    rail._todos_cache["test-session-id"] = [TodoItem(id="t1", content="task")]
+    rail._tool_call_counts["test-session-id"] = 3
+    rail._pending_progress_reminder["test-session-id"] = "progress"
+    rail._pending_advance_reminder["test-session-id"] = "advance"
+
+    # Real HITL resume binds an answer to a pending interaction id (raw_inputs is None).
+    resume_input = InteractiveInput()
+    resume_input.update("call_ask_1", "answer")
+    ctx.inputs = InvokeInputs(query=resume_input)
+    await rail.before_invoke(ctx)
+    assert "test-session-id" in create_tool._created_in_invoke
+    assert "test-session-id" in rail._todos_cache
+    assert rail._tool_call_counts["test-session-id"] == 3
+
+    # raw_inputs != None represents a fresh interactive query not bound to a pending card:
+    # it starts a new logical turn, resets _created_in_invoke, and drops abandoned caches.
+    ctx.inputs = InvokeInputs(query=InteractiveInput(raw_inputs="fresh interactive query"))
+    await rail.before_invoke(ctx)
+    assert "test-session-id" not in create_tool._created_in_invoke
+    assert "test-session-id" not in rail._todos_cache
+    assert "test-session-id" not in rail._tool_call_counts
+    assert "test-session-id" not in rail._pending_progress_reminder
+    assert "test-session-id" not in rail._pending_advance_reminder
+
+    create_tool._created_in_invoke.add("test-session-id")
+    ctx.inputs = InvokeInputs(query="new user message")
+    await rail.before_invoke(ctx)
+    assert "test-session-id" not in create_tool._created_in_invoke
+
+
+@pytest.mark.asyncio
+async def test_after_invoke_preserves_create_marker_on_interrupt_and_clears_on_finish() -> None:
+    """after_invoke keeps _created_in_invoke and rail caches on interrupt; clears on finish."""
+    rail = _make_rail()
+    agent = _make_agent(workspace="/tmp/ws")
+    rail.init(agent)
+
+    ctx = _make_ctx()
+    ctx.session = MagicMock()
+    ctx.session.get_session_id.return_value = "test-session-id"
+
+    create_tool = rail._find_todo_create_tool()
+    assert create_tool is not None
+    create_tool._created_in_invoke.add("test-session-id")
+    rail._todos_cache["test-session-id"] = [TodoItem(id="t1", content="task")]
+    rail._tool_call_counts["test-session-id"] = 4
+    rail._pending_progress_reminder["test-session-id"] = "progress"
+    rail._pending_advance_reminder["test-session-id"] = "advance"
+
+    ctx.inputs = InvokeInputs(query="q", result={"result_type": "interrupt"})
+    await rail.after_invoke(ctx)
+    assert "test-session-id" in create_tool._created_in_invoke
+    assert "test-session-id" in rail._todos_cache
+    assert rail._tool_call_counts["test-session-id"] == 4
+    assert "test-session-id" in rail._pending_progress_reminder
+    assert "test-session-id" in rail._pending_advance_reminder
+
+    ctx.inputs = InvokeInputs(query="q", result={"result_type": "answer"})
+    await rail.after_invoke(ctx)
+    assert "test-session-id" not in create_tool._created_in_invoke
+    assert "test-session-id" not in rail._todos_cache
+    assert "test-session-id" not in rail._tool_call_counts
+    assert "test-session-id" not in rail._pending_progress_reminder
+    assert "test-session-id" not in rail._pending_advance_reminder
+
+
+def test_result_from_stream_chunk_extracts_and_merges_interaction_chunks() -> None:
+    """DeepAgent._result_from_stream_chunk handles InteractionOutput and dict interaction chunks."""
+    from openjiuwen.core.session.interaction.interaction import InteractionOutput
+    from openjiuwen.core.session.stream.base import OutputSchema
+
+    parts: list[str] = []
+    schema_chunk = OutputSchema(
+        type="__interaction__",
+        index=0,
+        payload=InteractionOutput(id="call_ask_1", value={"question": "continue?"}),
+    )
+    res1 = DeepAgent._result_from_stream_chunk(schema_chunk, parts)
+    assert res1 == {
+        "result_type": "interrupt",
+        "state": [schema_chunk],
+        "interrupt_ids": ["call_ask_1"],
+    }
+
+    dict_chunk = {"type": "__interaction__", "payload": {"id": "call_ask_2", "value": "confirm"}}
+    res2 = DeepAgent._result_from_stream_chunk(dict_chunk, parts)
+    merged = DeepAgent._merge_stream_result(res1, res2)
+    assert merged == {
+        "result_type": "interrupt",
+        "state": [schema_chunk, dict_chunk],
+        "interrupt_ids": ["call_ask_1", "call_ask_2"],
+    }
+    assert parts == []
+
+
+@pytest.mark.asyncio
+async def test_deep_agent_stream_hitl_interrupt_preserves_todo_create_guard_on_resume(
+    tmp_path,
+) -> None:
+    """End-to-end DeepAgent.stream HITL interrupt -> InteractiveInput resume blocks second todo_create."""
+    from openjiuwen.core.session.interaction.interaction import InteractionOutput
+    from openjiuwen.core.session.stream.base import OutputSchema
+    from openjiuwen.core.single_agent.agents.react_agent import ReActAgentConfig
+
+    class FakeCallbackManager:
+        async def register_callback(self, *args, **kwargs):
+            return None
+
+    class StreamingHitlReactAgent:
+        def __init__(self, rail_ref: TaskPlanningRail) -> None:
+            self.agent_callback_manager = FakeCallbackManager()
+            self.config = ReActAgentConfig()
+            self.prompt_builder = None
+            self.system_prompt_builder = None
+            self._rail = rail_ref
+            self.resume_recreate_error: Exception | None = None
+
+        async def register_callback(self, *args, **kwargs) -> None:
+            return None
+
+        def configure(self, _config: ReActAgentConfig) -> None:
+            return None
+
+        async def stream(self, inputs, session=None, stream_modes=None):
+            _ = stream_modes
+            create_tool = self._rail._find_todo_create_tool()
+            assert create_tool is not None
+            query = inputs["query"]
+            if query == "开始两阶段规划":
+                # Turn 1: create todo list, emit pre-interrupt text, then emit __interaction__ chunk.
+                await create_tool.invoke(
+                    {
+                        "todos": [
+                            {"id": "step-1", "content": "阶段一任务", "activeForm": "执行阶段一"},
+                            {"id": "step-2", "content": "阶段二汇总", "activeForm": "汇总阶段一"},
+                        ]
+                    },
+                    session=session,
+                )
+                yield OutputSchema(
+                    type="llm_output",
+                    index=0,
+                    payload={"content": "准备向你确认是否继续深化"},
+                )
+                yield OutputSchema(
+                    type="__interaction__",
+                    index=0,
+                    payload=InteractionOutput(id="call_ask_1", value={"question": "是否继续？"}),
+                )
+            elif isinstance(query, InteractiveInput):
+                # Turn 2 (InteractiveInput resume): second todo_create must be rejected.
+                try:
+                    await create_tool.invoke(
+                        {
+                            "todos": [
+                                {"id": "new-1", "content": "重建新任务", "activeForm": "重建"}
+                            ]
+                        },
+                        session=session,
+                    )
+                except Exception as exc:
+                    self.resume_recreate_error = exc
+                yield OutputSchema(
+                    type="answer",
+                    index=0,
+                    payload={"output": "done", "result_type": "answer"},
+                )
+            else:
+                # Turn 3: fresh text turn resets guard and allows new todo_create.
+                await create_tool.invoke(
+                    {
+                        "todos": [
+                            {"id": "fresh-1", "content": "全新任务", "activeForm": "新任务"},
+                        ]
+                    },
+                    session=session,
+                )
+                yield OutputSchema(
+                    type="answer",
+                    index=0,
+                    payload={"output": "fresh-done", "result_type": "answer"},
+                )
+
+    op = _make_operation()
+    rail = TaskPlanningRail()
+    agent = DeepAgent(AgentCard(name="deep-stream-hitl", description="test"))
+    agent.configure(
+        DeepAgentConfig(
+            enable_task_loop=False,
+            workspace=Workspace(root_path=str(tmp_path)),
+            sys_operation=op,
+            auto_create_workspace=False,
+        )
+    )
+    fake_react = StreamingHitlReactAgent(rail)
+    agent.set_react_agent(fake_react, initialized=False)
+    agent.add_rail(rail)
+
+    session = Session(session_id="deep-stream-hitl-sess")
+
+    # Turn 1: stream ends with __interaction__ after pre-interrupt llm_output
+    turn1_chunks = [c async for c in agent.stream("开始两阶段规划", session=session)]
+    create_tool = rail._find_todo_create_tool()
+    assert create_tool is not None
+    assert [c.type for c in turn1_chunks] == ["llm_output", "__interaction__"]
+    assert "deep-stream-hitl-sess" in create_tool._created_in_invoke
+
+    # Turn 2: InteractiveInput(user_inputs=...) resume must reject second todo_create
+    resume_input = InteractiveInput()
+    resume_input.update("call_ask_1", "继续深化")
+    turn2_chunks = [c async for c in agent.stream(resume_input, session=session)]
+    assert [c.type for c in turn2_chunks] == ["answer"]
+    assert fake_react.resume_recreate_error is not None
+    assert "already rebuilt" in str(fake_react.resume_recreate_error)
+    assert "deep-stream-hitl-sess" not in create_tool._created_in_invoke
+
+    # Original todo list was not replaced on resume
+    todos = await rail._find_todo_tool().load_todos(session.get_session_id())
+    assert [t.id for t in todos] == ["step-1", "step-2"]
+
+    # Turn 3: fresh text query resets guard and allows a brand-new todo_create
+    turn3_chunks = [c async for c in agent.stream("开始全新一轮", session=session)]
+    assert [c.type for c in turn3_chunks] == ["answer"]
+    todos_after_fresh = await rail._find_todo_tool().load_todos(session.get_session_id())
+    assert [t.id for t in todos_after_fresh] == ["fresh-1"]
 
 
 # ================================================================

@@ -122,6 +122,36 @@ class TestFailureRepeatCriticalRender:
         assert "edit_file" in text
         assert "unknown" not in text
 
+    def test_registered_tool_critical_appends_last_error(self):
+        anomaly = _anomaly_with_msg_key(
+            "tool_failure_repeat", severity=Severity.CRITICAL,
+        )
+        anomaly.evidence["last_error"] = "'ls' 不是内部或外部命令"
+        text = critical_text_for(anomaly, locale="cn")
+        assert text.startswith(
+            "main_agent 的工具 edit_file 已连续 10 次调用失败，停止重试"
+        )
+        assert "最后一次错误：'ls' 不是内部或外部命令" in text
+
+    def test_critical_last_error_absent_keeps_exact_wording(self):
+        # 无 last_error（旧 anomaly / 其它检测器）时不追加任何后缀。
+        text = critical_text_for(
+            _anomaly_with_msg_key("tool_failure_repeat", severity=Severity.CRITICAL),
+            locale="cn",
+        )
+        assert "最后一次错误" not in text
+
+    def test_en_registered_tool_critical_localizes_last_error(self):
+        # 后缀是双语文案入口的一部分：en 会话不能拼出中文分号与中文标签。
+        anomaly = _anomaly_with_msg_key(
+            "tool_failure_repeat", severity=Severity.CRITICAL,
+        )
+        anomaly.evidence["last_error"] = "'ls' is not recognized"
+        text = critical_text_for(anomaly, locale="en")
+        assert text.endswith("; last error: 'ls' is not recognized")
+        assert "最后一次错误" not in text
+        assert "；" not in text
+
 
 class TestRecoverableRepeatRender:
     def test_user_notice_reports_precondition(self):
@@ -209,9 +239,9 @@ class TestRecoverySteeringTodoSummary:
         assert "Task state" in text
         assert "[pending] summarize results" in text
 
-    def test_plan_exec_steering_ignores_todo_summary(self):
-        # ④ scope: only the text-repetition template gains the state step;
-        # plan-exec steering keeps its dedicated template untouched.
+    def test_plan_exec_steering_appends_material_guidance_and_todo(self):
+        # bf337187：plan_exec steering 附加素材使用指引（勿重新抓取/复述）
+        # 与任务状态摘要，防止恢复后模型为找回已有素材烧掉续跑窗口。
         pending = PendingRecovery(
             source="plan_execution_loop_lock",
             recovery_profile="thinking_loop_plan_exec",
@@ -220,7 +250,34 @@ class TestRecoverySteeringTodoSummary:
             extra={"channel": "plan_execution"},
         )
         text = recovery_steering_on_abnormal(
-            pending, locale="cn", todo_summary="- [待办] 不应出现",
+            pending, locale="cn", todo_summary="- [待办] 输出下一章",
         )
+        assert "素材使用" in text
+        assert "已在上下文中" in text
+        assert "禁止重新抓取" in text
+        assert "任务状态" in text
+        assert "[待办] 输出下一章" in text
+
+    def test_plan_exec_steering_without_todo_keeps_material_guidance(self):
+        pending = PendingRecovery(
+            source="plan_execution_loop_lock",
+            recovery_profile="thinking_loop_plan_exec",
+            chunk_type="llm_reasoning",
+            mode="plan_execution_loop_lock",
+            extra={"channel": "plan_execution"},
+        )
+        text = recovery_steering_on_abnormal(pending, locale="cn")
+        assert "素材使用" in text
         assert "任务状态" not in text
-        assert "不应出现" not in text
+
+    def test_plan_exec_steering_en_locale_material_guidance(self):
+        pending = PendingRecovery(
+            source="plan_execution_loop_lock",
+            recovery_profile="thinking_loop_plan_exec",
+            chunk_type="llm_reasoning",
+            mode="plan_execution_loop_lock",
+            extra={"channel": "plan_execution"},
+        )
+        text = recovery_steering_on_abnormal(pending, locale="en")
+        assert "Use existing material" in text
+        assert "Do NOT re-fetch" in text

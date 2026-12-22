@@ -304,3 +304,53 @@ def test_mcp_server_expansion_sanitizes_dotted_names() -> None:
             am.remove("金山文档")
             await Runner.stop()
     asyncio.run(_run())
+
+
+def test_list_undeclared_tool_names_reports_registry_face() -> None:
+    """Observability registry face: names callable but not in ``tools``.
+
+    Bare-name MCP connector tools are callable via prompt guidance without
+    being declared in the request's ``tools`` param; a declared sanitized
+    alias must credit its raw registry key so it is not reported as
+    undeclared.
+    """
+
+    async def _run():
+        await Runner.start()
+        am = AbilityManager()
+        dotted = _make_tool("aippt.doc_beautify")
+        relay = _make_tool("request_team_recommendation")
+        declared = _make_tool("web_search")
+        try:
+            am.add_ability(dotted.card, dotted)
+            am.add_ability(relay.card, relay)
+            am.add_ability(declared.card, declared)
+            await am.list_tool_info()  # creates alias aippt_doc_beautify
+
+            # Declared alias credits its raw key; only the undeclared
+            # registry tool is reported (dict and ToolInfo forms both work).
+            result = am.list_undeclared_tool_names(
+                [
+                    {"type": "function", "function": {"name": "aippt_doc_beautify"}},
+                    ToolInfo(name="web_search", description="d", parameters={}),
+                ]
+            )
+            assert result == ["request_team_recommendation"]
+
+            # Nothing declared → the full registry face is reported, sorted.
+            assert am.list_undeclared_tool_names() == [
+                "aippt.doc_beautify",
+                "request_team_recommendation",
+                "web_search",
+            ]
+
+            # Declaring the bare registry key directly also suppresses it.
+            assert am.list_undeclared_tool_names(
+                [ToolInfo(name="request_team_recommendation", description="d", parameters={})]
+            ) == ["aippt.doc_beautify", "web_search"]
+        finally:
+            am.remove_ability("aippt.doc_beautify")
+            am.remove_ability("request_team_recommendation")
+            am.remove_ability("web_search")
+            await Runner.stop()
+    asyncio.run(_run())

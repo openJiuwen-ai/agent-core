@@ -16,7 +16,7 @@ AgentTeam 是一个多智能体协作编排框架，支持多个 AI Agent 以团
 - **持久化团队** —— 团队可跨 session 持久化，支持 pause / resume / 跨 session 切换
 - **多端点模型池** —— `ModelPoolEntry` 配合 `RoundRobin` / `ByModelName` / `Router` 三种分配策略将 LLM 请求分摊到多个端点
 - **Stream 跨成员 fan-out** —— inprocess 模式下，每个 teammate 产生的 `TeamOutputSchema` chunk 会带 `(source_member, role)` 标签转投到 leader 的 stream 队列
-- **Git Worktree 隔离 + 共享工作区** —— 每个非 leader 成员有独立 worktree；`.team/` 挂载点用于跨成员协同文件、锁与版本
+- **Git Worktree 隔离 + 共享工作区** —— 每个非 leader 成员有独立 worktree；共享工作区用于跨成员协同文件、锁与版本
 - **可观测性** —— `TeamMonitor` 提供运行态查询 + 事件流
 
 ---
@@ -213,7 +213,7 @@ openjiuwen/agent_teams/
 ├── team_workspace/                 # 团队共享工作区
 │   ├── models.py                   # TeamWorkspaceConfig / WorkspaceMode / ConflictStrategy
 │   ├── manager.py                  # TeamWorkspaceManager（mount / unmount / lock / version）
-│   ├── rails.py                    # TeamWorkspaceRail — 拦截 .team/ 文件操作
+│   ├── rails.py                    # TeamWorkspaceRail — 识别指向共享工作区的文件操作
 │   └── tools.py                    # workspace_meta 工具
 │
 ├── memory/                         # 团队 Memory（可选）
@@ -964,7 +964,7 @@ Worktree 工具（`enter_worktree` / `exit_worktree`）已下沉到 `openjiuwen.
 
 ### 13.3 TeamWorkspaceRail
 
-拦截 `.team/` 前缀的文件操作：
+识别共享工作区的绝对路径和旧 `.team/` 路径：
 - 读取前节流 pull（DISTRIBUTED）
 - 写入前检查文件锁
 - 写入后自动提交 + 发布 `WORKSPACE_ARTIFACT_UPDATED`

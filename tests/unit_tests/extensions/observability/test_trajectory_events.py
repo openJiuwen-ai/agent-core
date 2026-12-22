@@ -24,6 +24,7 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_EXECUTION_SUBJECT_PARENT_ID,
     OJ_EXECUTION_SUBJECT_SESSION_ID,
     GEN_AI_INPUT_MESSAGES,
+    GEN_AI_REQUEST_MODEL,
     GEN_AI_SYSTEM_INSTRUCTIONS,
     OJ_REQUEST_ID,
     OJ_RUN_ID,
@@ -206,6 +207,7 @@ async def test_canonical_request_and_v2_event_survive_legacy_attribute_pressure(
     assert attrs[OJ_TRACE_SCHEMA_VERSION] == "2"
     assert attrs[OJ_TRAJECTORY_SCHEMA_VERSION] == "2"
     assert attrs[OJ_TRAJECTORY_EVENT_KIND] == "context.window.commit"
+    assert attrs[GEN_AI_REQUEST_MODEL] == "fake"
     assert len(attrs[OJ_TRAJECTORY_SEQUENCE_EPOCH]) == 32
     assert attrs[OJ_TRAJECTORY_SESSION_ID] == "pressure-session"
     assert attrs[OJ_SESSION_ID] == "pressure-session"
@@ -604,3 +606,163 @@ def test_langfuse_only_span_is_not_a_native_v2_event() -> None:
     assert OJ_TRAJECTORY_SCHEMA_VERSION not in attrs
     assert OJ_TRAJECTORY_EVENT_KIND not in attrs
     assert OJ_TRAJECTORY_PAYLOAD not in attrs
+
+
+def test_context_window_commit_carries_model_without_parent_join() -> None:
+    """The provider LLM_INPUT model reaches the commit event without joining the parent llm.call.
+
+    The invoke hook can open llm.call before the model name is known, so the
+    event itself must be able to stamp gen_ai.request.model on the child span.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("trajectory-model-test")
+    parent = tracer.start_span(
+        "llm.call",
+        attributes={
+            OJ_SESSION_ID: "model-session",
+            OJ_EXECUTION_SUBJECT_ID: "model-subject",
+        },
+    )
+    try:
+        emit_context_window_commit(
+            tracer=tracer,
+            llm_span=parent,
+            messages=[{"message_id": "m1", "role": "user", "content": "hi"}],
+            request_purpose="assistant",
+            model="pangu-pro",
+        )
+    finally:
+        parent.end()
+        provider.shutdown()
+        reset_state()
+
+    event = next(span for span in exporter.get_finished_spans() if span.name == "context.window.commit")
+    assert _attrs(event)[GEN_AI_REQUEST_MODEL] == "pangu-pro"
+
+
+def test_context_window_commit_prefers_parent_model_over_event_model() -> None:
+    """Once llm.call already carries gen_ai.request.model the event argument yields.
+
+    Keeps the child span consistent with the parent instead of racing two writers.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("trajectory-model-precedence-test")
+    parent = tracer.start_span(
+        "llm.call",
+        attributes={
+            OJ_SESSION_ID: "precedence-session",
+            OJ_EXECUTION_SUBJECT_ID: "precedence-subject",
+            GEN_AI_REQUEST_MODEL: "span-model",
+        },
+    )
+    try:
+        emit_context_window_commit(
+            tracer=tracer,
+            llm_span=parent,
+            messages=[{"message_id": "m1", "role": "user", "content": "hi"}],
+            request_purpose="assistant",
+            model="event-model",
+        )
+        emit_context_window_commit(
+            tracer=tracer,
+            llm_span=parent,
+            messages=[{"message_id": "m1", "role": "user", "content": "hi"}],
+            request_purpose="assistant",
+            model="unknown",
+        )
+    finally:
+        parent.end()
+        provider.shutdown()
+        reset_state()
+
+    events = [span for span in exporter.get_finished_spans() if span.name == "context.window.commit"]
+    assert [_attrs(span)[GEN_AI_REQUEST_MODEL] for span in events] == ["span-model", "span-model"]
+
+
+def test_native_trajectory_event_copies_request_model_from_parent() -> None:
+    """Generic trajectory events inherit gen_ai.request.model from their parent span.
+
+    Covers every emit_native_trajectory_event caller whose parent already carries
+    the model (llm.call), including compaction.completed bridged from live spans.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("trajectory-model-copy-test")
+    parent = tracer.start_span(
+        "llm.call",
+        attributes={
+            OJ_SESSION_ID: "copy-session",
+            OJ_EXECUTION_SUBJECT_ID: "copy-subject",
+            GEN_AI_REQUEST_MODEL: "copied-model",
+        },
+    )
+    try:
+        emit_native_trajectory_event(
+            tracer=tracer,
+            parent_span=parent,
+            event_kind="test.model-copy",
+            payload={"index": 1},
+        )
+    finally:
+        parent.end()
+        provider.shutdown()
+        reset_state()
+
+    event = next(span for span in exporter.get_finished_spans() if span.name == "test.model-copy")
+    assert _attrs(event)[GEN_AI_REQUEST_MODEL] == "copied-model"
+
+
+@pytest.mark.asyncio
+async def test_provider_model_name_reaches_commit_when_invoke_lacks_model() -> None:
+    """End to end: llm.call opens before the model is known, and the provider's
+    LLM_INPUT model_name is backfilled onto the llm span and the commit event."""
+    exporter = InMemorySpanExporter()
+    runtime = ObservabilityRuntime()
+    runtime.initialize(
+        ObservabilityConfig(
+            enabled=True,
+            service_name="trajectory-provider-model-test",
+            backend="otlp",
+        ),
+        span_exporter_override=exporter,
+    )
+    framework = Runner.callback_framework
+    root = runtime.get_tracer("trajectory-provider-model-test").start_span(
+        "agent.root",
+        attributes={
+            OJ_SESSION_ID: "provider-model-session",
+            OJ_EXECUTION_SUBJECT_ID: "provider-model-subject",
+        },
+    )
+    set_root_span(root, session_id="provider-model-session")
+    messages = [{"role": "user", "content": "hello"}]
+    try:
+        await framework.trigger(LLMCallEvents.LLM_INVOKE_INPUT, messages=messages)
+        await framework.trigger(
+            LLMCallEvents.LLM_INPUT,
+            messages=messages,
+            model_name="pangu-pro",
+        )
+        await framework.trigger(
+            LLMCallEvents.LLM_INVOKE_OUTPUT,
+            result=AssistantMessage(content="done", finish_reason="stop"),
+        )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="provider-model-session", expected_span=root)
+        runtime.shutdown()
+        reset_state()
+
+    llm_span = next(span for span in exporter.get_finished_spans() if span.name == "llm.call")
+    # The provider-level model is now backfilled onto the llm span itself.
+    assert _attrs(llm_span)[GEN_AI_REQUEST_MODEL] == "pangu-pro"
+    event = next(
+        span for span in exporter.get_finished_spans() if span.name == "context.window.commit"
+    )
+    assert _attrs(event)[GEN_AI_REQUEST_MODEL] == "pangu-pro"

@@ -192,7 +192,8 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     已直接展示给用户，写入 user pseudo-recipient mailbox 会产生无人标记已读的消息。
     teammate / human_agent 发给 `user` 的既有语义保持不变。
     autonomous teammate 的 `SendMessageTool` schema 额外带可选 `final_report: boolean=false`；
-    autonomous leader、scheduled teammate/leader 与 human-agent 都不暴露该参数。该标记只声明
+    autonomous leader 额外带可选 `debate_invite: boolean=false`（思辨开轮 opt-in，见 S_09 18b /
+    F_73）；scheduled teammate/leader 与 human-agent 都不暴露这两参。`final_report` 只声明
     "这是发给 Leader 的本轮最终汇报"；收件人必须是名册中 Leader 的真实 `member_name` 字符串，`leader` 不作为角色别名（仅在它确实是该 `member_name` 时有效），数组和广播均不算最终汇报。
     普通发给 Leader 的消息不隐式视为完成；真正的
     `coordination_meta` 由 debate rail 在当前轮内注入，工具本身不构造协议元数据。
@@ -242,7 +243,7 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     一处覆盖两个形态与全部三条投递路径（unicast / multicast / broadcast），也覆盖不校验
     schema 的 MCP 客户端（`mcp/server.py` 直接 `invoke`）。**这是通道纪律的执法，不是防
     DoS**——提示词说"成型产物落盘、消息只传路径"，但只有拒绝才真正阻止 LLM 把整份报告塞进
-    消息；错误文案必须给出可执行的下一步（`write_file` → `.team/` → 重发路径 + 摘要），
+    消息；错误文案必须给出可执行的下一步（`write_file` → 团队共享工作区 → 重发路径 + 摘要），
     只说"太长"会让 LLM 原地重试或把正文拆成多条消息。
     **没有收件人豁免**——规则约束的是内容形态，不是收件人，`user` 也一样受限（用户经自己的
     助手 agent 读交接文件）。校验因此不看 `to`，是一条纯粹的长度判断。

@@ -4,8 +4,9 @@
 
 Called by :class:`AgentRASRail`. Owns detectors, optional anomaly reporter,
 recovery policy/executor, stream suppress state, and automatic stream recovery
-(L1/L2 immediate abort; L3 Reviewer second-opinion with fail-open). Atomic side
-effects live in ``recovery.operations``; kind→ops mapping in ``recovery.engine``.
+(L1/L2/L3 Reviewer second-opinion; undecided hits fail open to normal). Atomic
+side effects live in ``recovery.operations``; kind→ops mapping in
+``recovery.engine``.
 Monitor does not import ``robustness_prompt`` directly.
 """
 from __future__ import annotations
@@ -131,6 +132,29 @@ async def _await_async_recovery_detectors(
     return False
 
 
+def _soft_stop_continues_left(ctx: Any) -> int | None:
+    """Recovery continuations react_agent will still grant after this soft stop.
+
+    Mirrors the agent loop's own budget check (used count in ``ctx.extra`` vs
+    the bridged ``max_recovery_attempts``) so the monitor can tell whether a
+    recovery it commits will actually be followed by another model call.
+    ``None`` when the host tracks no budget.
+    """
+    extra = getattr(ctx, "extra", None)
+    if not isinstance(extra, dict):
+        return None
+    try:
+        from openjiuwen.core.single_agent.agents.react_agent import (
+            SOFT_STOP_CONTINUE_COUNT_KEY,
+            _soft_stop_max_continues,
+        )
+
+        used = int(extra.get(SOFT_STOP_CONTINUE_COUNT_KEY, 0) or 0)
+        return _soft_stop_max_continues(ctx) - used
+    except Exception:
+        return None
+
+
 class RingBuffer:
     """In-process anomaly event history (newest-first via ``recent``).
 
@@ -177,7 +201,8 @@ class AgentRASMonitor:
 
     Typical rail path: ``handle`` = ``detection`` then immediate ``recovery``.
     Stream path: ``on_stream_chunk`` may suppress output and arm automatic
-    recovery (L1/L2 abort immediately; L3 starts a Reviewer background task).
+    recovery; plan-execution / text-repetition hits start an L3 Reviewer
+    background task, other pendings recover immediately.
     """
 
     _EVENT_STREAM_END: Any = object()
@@ -478,10 +503,10 @@ class AgentRASMonitor:
     ) -> None:
         """Stream-phase path: buffer if suppressing, else detect and auto-recover.
 
-        L1/L2 (``text_repetition``) abort immediately via inspector raise
-        on the next stream chunk. L3 (``plan_execution``) keeps suppressing
-        while a Reviewer skill runs; confirmed abnormal then aborts,
-        otherwise fail-open flushes the buffer.
+        L1/L2 (``text_repetition``) and L3 (``plan_execution``) both keep
+        suppressing while a Reviewer skill runs; judge-confirmed abnormal then
+        aborts via inspector raise on the next stream chunk, otherwise the
+        hit is released and the buffer is flushed (fail-open normal).
         """
         self.bind_ctx(ctx)
         if self._executor is None:
@@ -600,7 +625,11 @@ class AgentRASMonitor:
             logger.debug("Agent RAS review task cancel wait failed", exc_info=True)
 
     async def _dispatch_automatic_recovery(self, ctx: AgentCallbackContext) -> None:
-        """Route armed suppress pending to L1/L2 abort or L3 Reviewer."""
+        """Route armed suppress pending to the L3 Reviewer or immediate recovery.
+
+        Plan-execution and text-repetition hits need a judge-confirmed verdict,
+        so they start an L3 Reviewer; other pendings recover immediately.
+        """
         if self._executor is None or self._abnormal_committed:
             return
         suppress = self._executor.suppress_state
@@ -654,9 +683,8 @@ class AgentRASMonitor:
         Tri-state handling (fix ②): an explicit Reviewer ``normal`` releases the
         matching detection latch and keeps the stream alive for plan-exec and
         text-repetition pendings alike. Fail-open (unavailable / invalid /
-        non-converging / exception) keeps the plan-exec fail-open contract, but
-        a text-repetition pending falls back to the pre-② immediate abort —
-        never weaker than the status quo.
+        non-converging / exception) also resolves to normal for both: without a
+        judge-confirmed fault there is no abort and no user notice.
         """
         t0 = time.monotonic()
         if self._executor is None or self._abnormal_committed:
@@ -712,15 +740,21 @@ class AgentRASMonitor:
             )
             return
         if pending.is_text_repetition:
+            # L1/L2 literal hits must not hard-stop on an undecided Reviewer:
+            # their fail-open used to abort, which turned slow Reviewer calls
+            # into user-visible "thinking loop" notices without any confirmed
+            # fault. Release the hit instead and wait for the next window.
             logger.warning(
                 "Agent RAS L3 recovery fail-open member=%s session=%s "
-                "source=%s total_ms=%d text_rep_fallback=abnormal",
+                "source=%s total_ms=%d text_rep_fallback=normal",
                 self._member,
                 self._session_id,
                 pending.source,
                 total_ms,
             )
-            await self._apply_abnormal_recovery(ctx, pending)
+            await self._apply_normal_recovery(
+                ctx, pending, release_text_repetition=True,
+            )
             return
         logger.info(
             "Agent RAS L3 recovery completed member=%s session=%s "
@@ -769,18 +803,42 @@ class AgentRASMonitor:
                 self._session_id,
             )
             return "fail_open"
+        # Programmatic progress evidence (bf337187): the reviewer must see the
+        # first judge's self-report — same-model same-excerpt review otherwise
+        # just re-confirms the first verdict (four 0.85-0.9 confirmations in
+        # the incident).
+        progress_evidence: dict[str, Any] = {}
+        if pending.is_plan_execution:
+            has_progress = pending.extra.get("skill_has_progress")
+            if has_progress is not None:
+                progress_evidence["first_verdict_has_progress"] = has_progress
+        detection_layer = pending.extra.get("detection_layer")
+        hit_type = pending.extra.get("hit_type") or pending.mode
+        first_fault = pending.extra.get("primary_fault")
+        if not first_fault:
+            # L1/L2 literal hits must not masquerade as semantic_deadlock.
+            # ``literal_repetition`` is input-only: the reviewer output enum
+            # stays none / semantic_deadlock / text_degradation.
+            first_fault = (
+                "literal_repetition"
+                if detection_layer in ("L1", "L2")
+                or hit_type in ("suffix_cycle", "similar_clauses")
+                else "semantic_deadlock"
+            )
         payload = json.dumps(
             {
                 "first_verdict": {
                     "abnormal": True,
-                    "primary_fault": pending.extra.get("primary_fault")
-                    or "semantic_deadlock",
+                    "primary_fault": first_fault,
                     "confidence": pending.extra.get("skill_confidence"),
                     "rationale": pending.extra.get("skill_rationale") or "",
                     "repetition_mode": pending.mode,
                     "repetition_count": pending.count,
                     "repetition_threshold": pending.extra.get("threshold"),
+                    "detection_layer": detection_layer,
+                    "hit_type": hit_type,
                 },
+                "progress_evidence": progress_evidence,
                 "thinking_excerpt": (
                     pending.thinking_excerpt or pending.scanned_text or ""
                 ),
@@ -842,6 +900,29 @@ class AgentRASMonitor:
                 invoke_ms,
             )
             return "normal"
+        # Reviewer-side progress gate (semantic_deadlock only): the reviewer
+        # independently judges whether the excerpt advances. A reviewer
+        # `has_progress: true` overturns the first verdict, even when the
+        # reviewer still flagged the fault (self-contradictory output).
+        review_has_progress = verdict.raw.get("has_progress")
+        review_has_progress = review_has_progress is True or (
+            isinstance(review_has_progress, str)
+            and review_has_progress.strip().lower() == "true"
+        )
+        if (
+            pending.is_plan_execution
+            and str(verdict.raw.get("primary_fault") or "") == "semantic_deadlock"
+            and review_has_progress
+        ):
+            logger.info(
+                "Agent RAS L3 recovery overturned member=%s session=%s "
+                "skill=%s reason=reviewer_has_progress invoke_ms=%d",
+                self._member,
+                self._session_id,
+                skill_name,
+                invoke_ms,
+            )
+            return "normal"
         logger.info(
             "Agent RAS L3 recovery confirmed abnormal member=%s session=%s "
             "skill=%s invoke_ms=%d",
@@ -866,25 +947,8 @@ class AgentRASMonitor:
         ctx = self._active_ctx or ctx
         suppress = self._executor.suppress_state
         try:
-            notice = await apply_recovery_abnormal(
+            notice, steering_applied = await apply_recovery_abnormal(
                 ctx, pending, locale=self._locale(),
-            )
-            # Emit immediately so the user sees the interrupt reason even if the
-            # next model call does not run; also schedule for before_model_call
-            # with dedup via consume_notice_for_emit.
-            await emit_user_notice(ctx, notice)
-            self._notice_emitted_immediate = notice
-            self._executor.schedule_recovery_notice(notice)
-            primary_fault = pending.extra.get("primary_fault") or ""
-            logger.warning(
-                "Agent RAS thinking-loop abort member=%s session=%s source=%s "
-                "profile=%s primary_fault=%s notice=%s",
-                self._member,
-                self._session_id,
-                pending.source,
-                pending.recovery_profile,
-                primary_fault,
-                notice,
             )
             suppress.clear()
             suppress.mark_resolved_abnormal()
@@ -894,6 +958,49 @@ class AgentRASMonitor:
             # from the partial before persisting it to the model context.
             self._last_abnormal_recovery = pending
             self.arm_stream_abort_raise()
+            primary_fault = pending.extra.get("primary_fault") or ""
+            logger.warning(
+                "Agent RAS thinking-loop abort member=%s session=%s source=%s "
+                "profile=%s primary_fault=%s steering_applied=%s notice=%s",
+                self._member,
+                self._session_id,
+                pending.source,
+                pending.recovery_profile,
+                primary_fault,
+                steering_applied,
+                notice,
+            )
+            if not steering_applied:
+                # Reviewer confirmed abnormal, but no steering channel was
+                # available: abort still stops the run, yet claiming
+                # "recovery executed" to the user would be false.
+                logger.warning(
+                    "Agent RAS thinking-loop notice suppressed member=%s "
+                    "session=%s source=%s reason=steering_not_applied",
+                    self._member,
+                    self._session_id,
+                    pending.source,
+                )
+                return
+            continues_left = _soft_stop_continues_left(ctx)
+            if continues_left is not None and continues_left <= 0:
+                # Recovery budget is spent: the agent loop fails the run right
+                # after this soft stop, so no continuation follows and a
+                # "recovery executed" notice would contradict the outcome.
+                logger.warning(
+                    "Agent RAS thinking-loop notice suppressed member=%s "
+                    "session=%s source=%s reason=recovery_budget_exhausted",
+                    self._member,
+                    self._session_id,
+                    pending.source,
+                )
+                return
+            # Emit immediately so the user sees the interrupt reason even if the
+            # next model call does not run; also schedule for before_model_call
+            # with dedup via consume_notice_for_emit.
+            await emit_user_notice(ctx, notice)
+            self._notice_emitted_immediate = notice
+            self._executor.schedule_recovery_notice(notice)
         except asyncio.CancelledError:
             logger.warning(
                 "Agent RAS abnormal recovery cancelled before commit "
@@ -980,11 +1087,10 @@ class AgentRASMonitor:
         """After model call: await/cancel Reviewer and fail-open if still pending.
 
         Preferred path resolves mid-stream. When the stream ends while Reviewer
-        is still running (or pending was never resolved): plan-execution and
-        other semantic pendings are treated as **normal** (flush buffers,
-        release the L3 latch); an unresolved text-repetition pending falls
-        back to the pre-review hard stop. Already-committed abnormal paths
-        are left untouched.
+        is still running (or pending was never resolved), every unresolved
+        pending — text-repetition included — is fail-open **normal**: flush
+        suppressed buffers and release the matching L3 latch, because no judge
+        confirmed a fault. Already-committed abnormal paths are left untouched.
         """
         if self._abnormal_committed or self._executor is None:
             return
@@ -1041,16 +1147,14 @@ class AgentRASMonitor:
             pending.source,
             fail_open_reason,
         )
-        if pending.is_text_repetition:
-            # Pre-② text repetition never survived to finalize (it aborted
-            # immediately); an undecided pending here falls back to abort —
-            # never weaker than the status quo (fix ②).
-            await self._apply_abnormal_recovery(ctx, pending)
-            return
+        # Undecided L1/L2 hits (Reviewer timeout / cancel) must not hard-stop:
+        # no judge has confirmed the fault, so release the hit and flush the
+        # suppressed text. Plan-execution keeps the same fail-open normal path.
         await self._apply_normal_recovery(
             ctx,
             pending,
             release_plan_execution=pending.is_plan_execution,
+            release_text_repetition=pending.is_text_repetition,
         )
 
     def take_notice(self) -> str | None:

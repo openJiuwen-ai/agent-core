@@ -116,6 +116,36 @@ class TeamHarness:
         """Return the assembly context this harness was built with."""
         return self._build_context
 
+    def refresh_agent_spec(self, agent_spec: "DeepAgentSpec") -> None:
+        """Merge the refreshed model into the next-rebuild blueprint.
+
+        The running native is deliberately left untouched (see F_84): a
+        capability overlay must not swap the model / rails under a live round.
+        ``start`` and ``run_once`` rebuild a fresh native once the previous one
+        is terminated, and that rebuild has to pick up the refreshed model
+        credentials from the runtime tip instead of the first-mount snapshot —
+        otherwise a resumed persistent team keeps sending a rotated
+        Authorization until the whole team is rebuilt.
+
+        Only ``model`` is merged. ``self._agent_spec`` is the setup-time
+        derived blueprint (resolved workspace / cwd / sys_operation /
+        ``enable_task_loop`` / merged team rails), NOT the raw per-member spec
+        the caller passes — replacing it wholesale would drop every derived
+        field on the next cycle rebuild (the leader would lose its team rails
+        and resolved workspace root). ``skills`` is intentionally not merged
+        either: the team skill rail bakes its bootstrap allow-list into the
+        rail spec at setup, and re-adding top-level skills would resurrect the
+        factory SkillUseRail next to it. A ``None`` model on the tip keeps the
+        current blueprint.
+
+        The merged ``model`` object is shared by reference with the mounted
+        tip spec (the overlay deep-copied it out of the runtime tip); callers
+        must not mutate it in place — refresh again via this method instead.
+        """
+        if agent_spec.model is None:
+            return
+        self._agent_spec = self._agent_spec.model_copy(update={"model": agent_spec.model})
+
     # ------------------------------------------------------------------
     # Lifecycle (HarnessProtocol-aligned, one cycle per coordination.start)
     # ------------------------------------------------------------------

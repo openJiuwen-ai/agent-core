@@ -118,6 +118,7 @@ Workflow-dimension OTel handler, inheriting from `TraceExtWorkflowHandler`. Conv
 - LLM component nodes use `SpanKind.CLIENT`; all other components use `SpanKind.INTERNAL`.
 - Parent-child relationships between workflow spans are built from `parent_node_id` plus the internal `_component_spans` / `_layer_root_spans` mappings, and support nested sub-workflows.
 - Every span receives `end_time` / `elapsed_time` attributes on both the `on_call_done` path and the `on_invoke` error path.
+- When node execution is cancelled, `on_call_cancel(invoke_id, workflow_id, session_id=None)` ends only the active span owned by that workflow and session. If the session ID is absent, it falls back to the Tracer-injected session ID used by `on_call_start`. The handler sets `OJ_STATUS=interrupted`, leaves the OTel status at `UNSET`, and clears the invocation buffers.
 
 **Parameters**:
 

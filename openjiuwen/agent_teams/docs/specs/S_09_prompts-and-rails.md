@@ -95,7 +95,7 @@
 17. **`uninit` 必须把自己写入 builder 的 section 全部清掉**：`TeamPolicyRail.uninit` 删除 `_static_sections` 里的每个 section（HITT 契约 / bridge 自契约都在其中）。团队状态写在成员自己的对话历史里，那是它的历史、不由 rail 清理。rail 卸载后 builder 不得残留团队 section。
 18. **`team_backend is None` 时状态通道退化**：单测可只关心 static 内容；缺 backend 时 `team_info` / 名册两条通道整体跳过，只剩恒定的 identity 通道（它不需要 backend）。
 
-18b. **`DebateRoundCapRail` 只在 autonomous 且 `max_debate_rounds` 有效时装配，并用显式最终汇报收束**（F_73）：成员发给 Leader 的普通消息不算完成；只有 autonomous teammate 传 `final_report=true`、`to` 是名册中 Leader 的真实 `member_name` 字符串（`leader` 不作为 scheduled 式角色别名，仅在它确实是该 `member_name` 时有效）、当前已有 invite 激活的 `round_id` 且工具调用成功时，rail 才注入 final-report 元数据并清除该成员轮次；数组和广播目标不算最终汇报。Leader 已 `finalized` 后，内部总结轮的 `after_model_call` 不得重新 `begin_round()`，rail 随 harness 重建也必须保留该状态；下一条实际投给 Leader 的外部输入由 coordination/runtime 边界负责重置。scheduled 模式不挂本 rail。
+18b. **`DebateRoundCapRail` 只在 autonomous 且 `max_debate_rounds` 有效时装配，思辨轮的两端都以显式声明定界**（F_73，2026-12 修订）：**开轮是 opt-in**——只有 autonomous leader 在 `send_message` 上携带 `debate_invite=true` 的调用才会 `begin_round()`（思辨协议与参数描述双面教学；"看板无开放任务"仅作负向卫兵，禁止单独构成登记条件——收口广播、任务通知等业务消息永不登记，2026-12 三起幻影登记事故的根因即以板面状态当正信号）；**闭轮靠显式最终汇报**——成员发给 Leader 的普通消息不算完成，只有 autonomous teammate 传 `final_report=true`、`to` 是名册中 Leader 的真实 `member_name` 字符串（`leader` 不作为 scheduled 式角色别名，仅在它确实是该 `member_name` 时有效）、当前已有 invite 激活的 `round_id` 且工具调用成功时，rail 才注入 final-report 元数据并清除该成员轮次；数组和广播目标不算最终汇报。**分支互斥自愈**：思辨分支禁止 `create_task`，Leader 侧 rail 在 `before_tool_call` 见到活跃轮内的 `create_task` 调用即 `abandon_round()`——同响应竞态（`after_model_call` 先于工具执行）与任务收尾时 invitee 触发的重新武装都被这一个问题点的自愈覆盖。Leader 已 `finalized` 后，内部总结轮的 `after_model_call` 不得重新 `begin_round()`，rail 随 harness 重建也必须保留该状态；下一条实际投给 Leader 的外部输入由 coordination/runtime 边界负责重置。scheduled 模式不挂本 rail（其派单经邮箱持久化，同理不暴露 `debate_invite`）。
 
 ### `FirstIterationGate`
 
@@ -477,8 +477,10 @@ class TeamPermissionRail(PermissionInterruptRail):
 ```
 
 - `TeamApprovalOrchestrator` 实现 `RequestPermissionConfirmationHook`，注入到 `ToolPermissionHost.request_permission_confirmation`。
-- `handle_approval_request` 用 `message_manager.send_message(content=..., protocol="plain")` 发送审批请求给 leader，返回 `"interrupt"`。
+- `handle_approval_request` 用 `message_manager.send_message(content=..., protocol="plain")` 发送审批请求给 leader（正文含 `REQUIRED: call approve_tool(...)`；`send_message` 不解挂），返回 `"interrupt"`。
 - leader `approve_tool` 写 `protocol="json"` DB message 作为 fallback delivery；`MessageHandler._try_parse_approval_payload` 识别并 `resume_interrupt`。
+- **审批等待超时（F_86）**：默认 `timeout_seconds=120`（须明显短于团队 stall 看门狗 ~300s）。超时且未 `mark_resolved` 时，orchestrator 注入与 `approve_tool(approved=false)` 同构的 resume（json DB + `ToolApprovalResultEvent`，feedback=`approval timed out; denied by system`），并 plain 通知 leader。`timeout_seconds <= 0` 关闭超时。mailbox / event 承认审批时必须 `TeamApprovalOrchestrator.mark_resolved`；无 pending interrupt 时丢弃迟到 approval json，不喂模型。
+- **超时 resume 投递**：teammate 进程自发布的 `ToolApprovalResultEvent` 必须 stamp `sender_id=leader`（否则 `kernel._filter_self` 丢弃）；mailbox 在 pending interrupt 下 defer plain 后须 **continue 扫完本批**，不得因队头 plain 而 break 掉后面的 approval json。
 - `TeamPermissionRail` 的 `parse_confirm_payload` 对所有分支自动注入 `decided_by="leader"`。
 
 ## 数据结构
@@ -517,6 +519,7 @@ class TeamPermissionRail(PermissionInterruptRail):
 |---|---|---|
 | `identity_emitted` | `bool` | 身份段是否已投递（恒定内容，一次性）|
 | `team_info_mtime` | `int` | 最后一次投递对应的 `get_team_updated_at()` 值 |
+| `team_workspace_reference` | `str \| None` | 最后一次公告的共享目录路径。旧会话恢复时，路径变化会触发重新公告 |
 | `roster_mtime` | `int` | 最后一次投递对应的 `get_members_max_updated_at()` 值 |
 | `roster` | `list[dict[str, str]]` | 最后一次告知该成员的 peer 名册；增量 diff 的 old 侧。**key 不存在**表示还没发过快照，与"存了一个空列表"语义不同 |
 

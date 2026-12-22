@@ -3213,3 +3213,100 @@ def test_team_span_carries_mode_and_team_identity_attributes(in_memory_exporter)
     assert attrs.get(OJ_TEAM_NAME) == "test_team"
     assert attrs.get(OJ_TEAM_SESSION_ID) == "session-1"
     assert attrs.get(OJ_SESSION_ID) == "session-1"
+
+
+def test_team_span_stamps_parent_session_lineage(in_memory_exporter):
+    """get_or_create_team_span(parent_session_id=...) 必须在 team 根 span 上
+    落 openjiuwen.session.parent_id（空白规整后上报），让 team trace 能回连
+    发起它的主会话 trace。"""
+    from openjiuwen.agent_teams.observability.span_context import (
+        finalize_trace,
+        get_or_create_team_span,
+    )
+    from openjiuwen.agent_teams.observability.setup import get_tracer
+    from openjiuwen.agent_teams.context import set_session_id, reset_session_id
+    from openjiuwen.extensions.observability.semconv import OJ_SESSION_PARENT_ID
+
+    token = set_session_id("lineage-team-sess")
+    try:
+        get_or_create_team_span(
+            "lineage_team",
+            get_tracer("openjiuwen.agent_teams.observability"),
+            parent_session_id="  sess-main  ",
+        )
+    finally:
+        reset_session_id(token)
+
+    finalize_trace("lineage_team")
+
+    spans = _spans_by_name(in_memory_exporter, "team.lineage_team")
+    assert len(spans) >= 1
+    attrs = dict(spans[-1].attributes)
+    assert attrs.get(OJ_SESSION_PARENT_ID) == "sess-main"
+
+
+def test_team_span_omits_parent_session_when_not_reported(in_memory_exporter):
+    """parent_session_id 为空 = 未上报：属性必须缺失，不写空串。"""
+    from openjiuwen.agent_teams.observability.span_context import (
+        finalize_trace,
+        get_or_create_team_span,
+    )
+    from openjiuwen.agent_teams.observability.setup import get_tracer
+    from openjiuwen.agent_teams.context import set_session_id, reset_session_id
+    from openjiuwen.extensions.observability.semconv import OJ_SESSION_PARENT_ID
+
+    token = set_session_id("lineage-omit-sess")
+    try:
+        get_or_create_team_span(
+            "lineage_omit_team",
+            get_tracer("openjiuwen.agent_teams.observability"),
+            parent_session_id="",
+        )
+    finally:
+        reset_session_id(token)
+
+    finalize_trace("lineage_omit_team")
+
+    spans = _spans_by_name(in_memory_exporter, "team.lineage_omit_team")
+    assert len(spans) >= 1
+    attrs = dict(spans[-1].attributes)
+    assert OJ_SESSION_PARENT_ID not in attrs
+
+
+def test_runner_attaches_parent_session_from_build_context_request_metadata(monkeypatch):
+    """评审 P2 回归：``BuildContext.request_metadata`` 是本仓 BuildContext 的
+    显式字段；runner 必须读取 spec.build_context.request_metadata['parent_session_id']
+    并传给 get_or_create_team_span，血缘不允许静默空转。"""
+    import openjiuwen.agent_teams.observability as team_observability_module
+    import openjiuwen.agent_teams.observability.setup as observability_setup_module
+    import openjiuwen.agent_teams.observability.span_context as span_context_module
+    from openjiuwen.core.runner.team_runner import _TeamRunnerMixin
+    from openjiuwen.harness.schema.build_context import BuildContext
+
+    captured: dict[str, Any] = {}
+
+    def fake_get_or_create_team_span(team_name, tracer, parent_session_id=""):
+        captured["team_name"] = team_name
+        captured["parent_session_id"] = parent_session_id
+        return None
+
+    monkeypatch.setattr(team_observability_module, "is_initialized", lambda: True)
+    monkeypatch.setattr(team_observability_module, "attach_to_team_agent", lambda agent: None)
+    monkeypatch.setattr(span_context_module, "get_team_span", lambda *args, **kwargs: None)
+    monkeypatch.setattr(span_context_module, "get_or_create_team_span", fake_get_or_create_team_span)
+    monkeypatch.setattr(observability_setup_module, "get_tracer", lambda instrumenting_name: None)
+
+    agent = SimpleNamespace(team_name="lineage_team")
+    spec = SimpleNamespace(
+        build_context=BuildContext(request_metadata={"parent_session_id": " sess-main "}),
+    )
+    _TeamRunnerMixin._maybe_attach_observability(agent, spec)
+
+    assert captured["team_name"] == "lineage_team"
+    assert captured["parent_session_id"] == "sess-main"
+
+    # 原生 BuildContext（未填 request_metadata）：传空串，属性按「未上报」省略。
+    captured.clear()
+    spec_plain = SimpleNamespace(build_context=BuildContext())
+    _TeamRunnerMixin._maybe_attach_observability(agent, spec_plain)
+    assert captured["parent_session_id"] == ""

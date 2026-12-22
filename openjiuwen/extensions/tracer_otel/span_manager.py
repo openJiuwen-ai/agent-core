@@ -25,6 +25,8 @@ class OtelSpanState:
     context_token: object
     invoke_id: str
     start_time: datetime | None = None  # cached start_time for elapsed calculation
+    workflow_id: str | None = None
+    session_id: str | None = None
 
 
 class OtelAgentSpanManager:

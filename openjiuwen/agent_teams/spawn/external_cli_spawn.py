@@ -20,9 +20,10 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from openjiuwen.agent_teams.external.cli_agent.backends import backend_for
 from openjiuwen.agent_teams.external.cli_agent.spawn import build_cli_runtime
-from openjiuwen.agent_teams.paths import team_home
+from openjiuwen.agent_teams.paths import team_workspace_dir
 from openjiuwen.agent_teams.prompts import build_team_member_system_prompt
 from openjiuwen.agent_teams.spawn.inprocess_handle import InProcessSpawnHandle
+from openjiuwen.agent_teams.team_workspace.access import team_workspace_access_path
 from openjiuwen.core.common.logging import team_logger
 
 if TYPE_CHECKING:
@@ -85,9 +86,7 @@ def _build_team_context_tracker(
     """Build the tracker feeding team state into this CLI member's messages.
 
     An external CLI has no rail, so the runtime folds the tracker's output into
-    the next message it sends. Unlike an in-process member, an external CLI has
-    no ``.team`` mount in its cwd because ``setup_agent`` returns before
-    ``mount_into_workspace``. Expose only the reachable absolute path.
+    the next message it sends. It uses the same absolute path as local members.
 
     Args:
         team_backend: The external member's own TeamBackend.
@@ -111,7 +110,9 @@ def _build_team_context_tracker(
         display_name=ctx.display_name or "",
         member_prompt=ctx.prompt or "",
         team_workspace_mount=None,
-        team_workspace_path=_team_workspace_path(spec, team_name) if workspace_enabled else None,
+        team_workspace_path=(
+            team_workspace_access_path(_team_workspace_path(spec, team_name)) if workspace_enabled else None
+        ),
         expose_human_agents_to_teammates=spec.expose_human_agents_to_teammates,
         language=language,
     )
@@ -140,9 +141,8 @@ def _append_extra_dir(result: list[str], path: str | None, *, cwd: str | None) -
 
 def _team_workspace_path(spec: "TeamAgentSpec", team_name: str) -> str:
     workspace = spec.workspace
-    if workspace is not None and workspace.root_path:
-        return workspace.root_path
-    return str(team_home(team_name) / "team-workspace")
+    root = workspace.root_path if workspace is not None else None
+    return os.path.abspath(os.path.expanduser(root or str(team_workspace_dir(team_name))))
 
 
 def _build_context_project_dir(spec: "TeamAgentSpec") -> str | None:
@@ -167,7 +167,8 @@ def _resolve_external_paths(
     cwd = explicit_cwd or worktree_path or project_dir or team_workspace
 
     extra_dirs: list[str] = []
-    for path in (explicit_cwd, worktree_path, project_dir, team_workspace):
+    access_path = team_workspace_access_path(team_workspace) if spec.workspace and spec.workspace.enabled else None
+    for path in (explicit_cwd, worktree_path, project_dir, team_workspace, access_path):
         _append_extra_dir(extra_dirs, path, cwd=cwd)
     return cwd, tuple(extra_dirs)
 

@@ -12,7 +12,7 @@
 
 ### **定位产物**
 
-从任务内容中获取产物路径，用 `list_files` 探索 `.team/` 目录，用 `read_file` 读取产物。若路径不明，用 `view_task(action=get)` 获取更多任务信息。
+从任务内容中获取产物路径，用 `list_files` 查看团队信息提供的共享目录绝对路径，用 `read_file` 读取产物。若路径不明，用 `view_task(action=get)` 获取更多任务信息。
 
 ### **全面验证**
 

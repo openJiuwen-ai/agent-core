@@ -23,6 +23,7 @@ import stat
 import subprocess
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from openjiuwen.agent_teams.schema.events import (
@@ -35,8 +36,9 @@ from openjiuwen.agent_teams.team_workspace.models import (
     WorkspaceFileLock,
     WorkspaceMode,
 )
-from openjiuwen.harness.tools.worktree.git import _run_git, rev_parse
 from openjiuwen.core.common.logging import team_logger
+from openjiuwen.core.sys_operation.cwd import get_cwd
+from openjiuwen.harness.tools.worktree.git import _run_git, rev_parse
 
 try:
     import winerror
@@ -104,6 +106,34 @@ class TeamWorkspaceManager:
     def attach_workspace_cache(self, cache: Any) -> None:
         """Attach the assembled evolvable-workspace cache (spawn-time, once)."""
         self._workspace_cache = cache
+
+    def resolve_target(self, path: object, *, allow_relative: bool = False) -> tuple[str, str] | None:
+        """Resolve a tool path to a native absolute path and a workspace-relative key."""
+        if not isinstance(path, str) or not path:
+            return None
+
+        normalized = path.replace("\\", "/").removeprefix("./")
+        candidate = Path(path)
+        team_prefix = ".team/"
+        try:
+            root = Path(self.workspace_path).resolve()
+            if normalized == ".team" or normalized.startswith(team_prefix):
+                cwd = Path(get_cwd())
+                mount = cwd / ".team"
+                if (mount.exists() or mount.is_symlink()) and mount.resolve() != root:
+                    candidate = cwd / candidate
+                else:
+                    _, _, relative = normalized.partition(team_prefix)
+                    legacy_prefix = f"{self.team_name}/"
+                    candidate = root / relative.removeprefix(legacy_prefix)
+            elif not candidate.is_absolute():
+                if not allow_relative:
+                    return None
+                candidate = root / candidate
+            candidate = candidate.resolve()
+            return str(candidate), candidate.relative_to(root).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            return None
 
     # ── Initialization ───────────────────────────────────────
 
@@ -231,7 +261,6 @@ class TeamWorkspaceManager:
             error_output = (result.stderr or result.stdout or "").strip()
             raise OSError(f"Failed to create junction {link_path} -> {target_path}: {error_output}")
 
-
     @staticmethod
     def _is_directory_link(path: str) -> bool:
         """Return True when ``path`` is a symlink or Windows junction."""
@@ -278,11 +307,7 @@ class TeamWorkspaceManager:
         if not os.path.isdir(link_path) or self._is_directory_link(link_path):
             return
         for root, dirs, files in os.walk(link_path):
-            dirs[:] = [
-                dirname
-                for dirname in dirs
-                if not self._is_directory_link(os.path.join(root, dirname))
-            ]
+            dirs[:] = [dirname for dirname in dirs if not self._is_directory_link(os.path.join(root, dirname))]
             rel_root = os.path.relpath(root, link_path)
             rel_parts = [] if rel_root == "." else rel_root.split(os.sep)
             if rel_parts and rel_parts[0] == self.team_name:

@@ -69,6 +69,7 @@ def build_run_span_name(*, mode: str, session_id: str) -> str:
 def open_agent_run_span(
     *,
     session_id: str = "",
+    parent_session_id: str = "",
     mode: str = "",
     request_id: str = "",
     run_id: str = "",
@@ -80,6 +81,9 @@ def open_agent_run_span(
 
     Args:
         session_id: Session the run belongs to; also keys the fallback registry.
+        parent_session_id: Host session this run was spawned from (e.g. the main
+            conversation id behind a handoff team session). Empty means "not
+            reported" and the attribute is omitted.
         mode: Request mode of the run, stamped on the span and used in its name.
         request_id: Optional host Web/RPC request identity.
         run_id: Optional stable identity for this root run.
@@ -109,6 +113,7 @@ def open_agent_run_span(
             OJ_REQUEST_ID,
             OJ_RUN_ID,
             OJ_SESSION_ID,
+            OJ_SESSION_PARENT_ID,
             OJ_TRACE_ROOT,
             OJ_TRACE_SCHEMA_VERSION,
             OJ_TRAJECTORY_RECORD_KIND,
@@ -153,6 +158,8 @@ def open_agent_run_span(
         if session_id:
             base_attributes[GEN_AI_CONVERSATION_ID] = session_id
             base_attributes[OJ_SESSION_ID] = session_id
+        if parent_session_id:
+            base_attributes[OJ_SESSION_PARENT_ID] = parent_session_id
         if request_id:
             base_attributes[OJ_REQUEST_ID] = request_id
         if run_id:

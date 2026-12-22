@@ -38,6 +38,7 @@ from openjiuwen.agent_teams.schema.status import (
 )
 from openjiuwen.agent_teams.schema.stream import TeamOutputSchema
 from openjiuwen.core.common.logging import set_member_id, team_logger
+from openjiuwen.core.foundation.llm.timeout import first_chunk_deadline_reached
 from openjiuwen.core.session.stream.base import OutputSchema
 
 if TYPE_CHECKING:
@@ -51,10 +52,9 @@ if TYPE_CHECKING:
 ChunkObserver = Callable[[OutputSchema], Awaitable[None]]
 
 # Transient DeepAgent round errors surface as a ``task_failed`` chunk carrying a
-# ``[code] ...`` prefix; code 181001 is retryable. The forwarder detects it,
-# swallows the failed round's remaining chunks, and re-drives the round with a
-# retry query. Exhausted / non-retryable failures are forwarded so the consumer
-# sees the error (the supervisor model removed the old raise-based exhaustion).
+# ``[code] ...`` prefix. A full first-frame timeout is terminal even for 181001.
+# For retryable failures, the forwarder swallows the remaining chunks and sends
+# a retry query. Otherwise the consumer receives the original failure.
 _MAX_RETRY_ATTEMPTS = 10
 _RETRYABLE_ERROR_CODES = {181001}
 _RETRY_QUERY = "刚才有异常状况，继续执行"
@@ -102,6 +102,7 @@ class StreamController:
         execution_updater: Callable[[ExecutionStatus], Any],
         wake_mailbox_callback: Optional[Callable[[], Any]] = None,
         request_completion_poll_callback: Optional[Callable[[], Awaitable[None]]] = None,
+        flush_pending_board_survey_callback: Optional[Callable[[], Awaitable[None]]] = None,
     ):
         self._get_blueprint = blueprint_getter
         self._state = state
@@ -113,6 +114,8 @@ class StreamController:
         # The leader wires it to enqueue a POLL_TASK so team completion is
         # re-evaluated immediately; teammates pass None.
         self._request_completion_poll = request_completion_poll_callback
+        # Teammate board surveys deferred while BUSY are flushed here (F_85).
+        self._flush_pending_board_survey = flush_pending_board_survey_callback
 
         self.stream_queue: Optional[asyncio.Queue] = None
         # Observers fan-out chunks to external consumers (e.g. leader's
@@ -129,6 +132,11 @@ class StreamController:
         self._interrupt_lock = asyncio.Lock()
         self._drain_task: Optional[asyncio.Task] = None
         self._drain_requested = False
+        # F_85 board flush + completion poll scheduled off the supervisor
+        # ``on_state`` path (same discipline as ``_drain_task``): never
+        # ``await harness.send`` inside the IDLE callback or the supervisor
+        # deadlocks waiting for its own ``_CmdSend`` ack.
+        self._idle_followup_task: Optional[asyncio.Task] = None
         self._interrupt_resume_cancel_depth = 0
         self._interrupt_resume_waiting_for_idle = False
         self._terminal_interrupt_resume_closed = False
@@ -218,7 +226,8 @@ class StreamController:
         """Stop the output forwarder. The runtime unregisters its own events."""
         self._terminal_interrupt_resume_closed = True
         drain = self._detach_pending_interrupt_resumes()
-        await self._await_detached_interrupt_drains([drain])
+        followup = self._detach_idle_followup_task()
+        await self._await_detached_interrupt_drains([drain, followup])
         task = self._forward_task
         self._forward_task = None
         if task is not None and not task.done():
@@ -242,6 +251,14 @@ class StreamController:
         if drain is not None and drain is not asyncio.current_task() and not drain.done():
             drain.cancel()
         return drain
+
+    def _detach_idle_followup_task(self) -> asyncio.Task | None:
+        """Cancel a deferred idle flush/completion worker if still running."""
+        followup = self._idle_followup_task
+        self._idle_followup_task = None
+        if followup is not None and followup is not asyncio.current_task() and not followup.done():
+            followup.cancel()
+        return followup
 
     @staticmethod
     async def _await_detached_interrupt_drains(drains: list[asyncio.Task | None]) -> None:
@@ -345,13 +362,11 @@ class StreamController:
             and "Error code: 400" in text
             and text == self._last_failed_text
         )
-        can_retry = (
-            harness is not None
-            and code in _RETRYABLE_ERROR_CODES
-            and self._retry_attempt < _MAX_RETRY_ATTEMPTS
-            and not identical_deterministic_400
-        )
-        if can_retry:
+        metadata = getattr(chunk.payload, "metadata", None)
+        details = metadata.get("error_details") if isinstance(metadata, dict) else None
+        terminal_failure = identical_deterministic_400 or first_chunk_deadline_reached(details)
+        can_retry = code in _RETRYABLE_ERROR_CODES and self._retry_attempt < _MAX_RETRY_ATTEMPTS
+        if harness is not None and can_retry and not terminal_failure:
             self._last_failed_text = text
             self._retry_attempt += 1
             team_logger.warning(
@@ -447,8 +462,46 @@ class StreamController:
             if self._drain_task is None or self._drain_task.done():
                 self._drain_task = asyncio.create_task(self._run_pending_interrupt_resumes())
         await self._wake_mailbox_if_interrupt_cleared()
-        if self._request_completion_poll is not None:
-            await self._request_completion_poll()
+        # Board flush + completion poll must leave the supervisor callback
+        # (F_85 deadlock fix). ``flush`` may ``await harness.send``; doing that
+        # inline in ``on_state(IDLE)`` blocks the supervisor from processing
+        # the ``_CmdSend`` ack. Same discipline as interrupt-resume drain:
+        # schedule a task, keep flush-before-completion order inside it.
+        needs_followup = (
+            self._flush_pending_board_survey is not None
+            or self._request_completion_poll is not None
+        )
+        if needs_followup and (self._idle_followup_task is None or self._idle_followup_task.done()):
+            self._idle_followup_task = asyncio.create_task(
+                self._run_idle_settled_followups(),
+                name=f"idle-followups:{self._member_name() or '?'}",
+            )
+
+    async def _run_idle_settled_followups(self) -> None:
+        """Flush a deferred board survey, then request completion poll.
+
+        Runs off the supervisor ``on_state`` path so ``harness.send`` can be
+        acked. Re-checks IDLE / cleaned before work: a concurrent abort or a
+        follow-up round started elsewhere must not race a stale settle.
+        """
+        try:
+            harness = self._resources.harness
+            if harness is None or harness.state is not HarnessState.IDLE:
+                return
+            if self._state.team_cleaned:
+                return
+            if self._flush_pending_board_survey is not None:
+                await self._flush_pending_board_survey()
+            if self._request_completion_poll is not None:
+                await self._request_completion_poll()
+        except Exception as exc:
+            # CancelledError is BaseException on 3.11+ and propagates past this
+            # handler; do not catch-and-reraise it (G.ERR.13 / codecheck).
+            team_logger.warning(
+                "[{}] idle settled follow-ups failed: {}",
+                self._member_name() or "?",
+                exc,
+            )
 
     async def _wake_mailbox_if_interrupt_cleared(self) -> None:
         """Notify owner so it can re-poll the mailbox after interrupt clears."""
@@ -526,7 +579,10 @@ class StreamController:
         self._interrupt_resume_waiting_for_idle = True
         if terminal:
             self._terminal_interrupt_resume_closed = True
-        drains = [self._detach_pending_interrupt_resumes()]
+        drains = [
+            self._detach_pending_interrupt_resumes(),
+            self._detach_idle_followup_task(),
+        ]
         try:
             if harness is not None:
                 # Lifecycle teardown may follow round-end harness.stop(). Keep
@@ -542,6 +598,7 @@ class StreamController:
                     self._terminal_drain_complete(harness)
         finally:
             drains.append(self._detach_pending_interrupt_resumes())
+            drains.append(self._detach_idle_followup_task())
             try:
                 await self._await_detached_interrupt_drains(drains)
             finally:

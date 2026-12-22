@@ -6,7 +6,7 @@
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/team_workspace/` |
-| 最近一次修订日期 | 2026-08-26 |
+| 最近一次修订日期 | 2026-12-07 |
 | 关联 feature | `F_69_cwd-workspace-project-root-separation.md` |
 
 ## 范围 / 边界
@@ -17,7 +17,7 @@
 ### 管什么
 
 - 每个 team 一份共享磁盘目录（默认 `team_home(team_name)/team-workspace/`）。
-- 该目录下的产物（文档、代码、报告、轨迹）被**所有成员通过扁平挂载点 `.team/`**读写。
+- 所有成员通过团队上下文公告的原生绝对路径读写共享产物。默认使用同一台机器上的短路径。
 - 该目录的版本（git auto-commit、history 查询、distributed pull / push）。
 - 该目录下文件的写锁（in-memory，按文件路径粒度，带 timeout）。
 - 通过事件总线发布 workspace 级事件（artifact 更新、冲突、lock 请求/响应）。
@@ -25,7 +25,7 @@
 ### 不管什么
 
 - **不管代码隔离**。每个成员各自的 git worktree 由 `WorktreeManager`（`openjiuwen.harness.tools.worktree`）独立负责；workspace 是产物协同区，worktree 是源码工作树，二者磁盘路径不相交。
-- **不管文件 I/O 实现**。`read_file` / `write_file` / `glob` 等读写动作走标准 SysOperation 工具，命中 `.team/` 前缀时被 `TeamWorkspaceRail` 拦截、加上锁与版本策略。manager 自身不做内容读写。
+- **不管文件 I/O 实现**。读写动作走标准 SysOperation 工具。`TeamWorkspaceRail` 根据解析后的目标应用锁与版本策略。
 - **不管成员私有 workspace**。成员私有目录是 `team_home(team_name)/workspaces/{member}_workspace/` 或 `independent_member_workspace(member)`，由 `agent_configurator.setup_agent` 处理；workspace manager 只把团队共享区**挂载**进成员 workspace。
 - **不管多 team 全局协调**。一份 `TeamWorkspaceManager` 只服务一个 team_name；跨 team 的状态在 runtime pool 层。
 
@@ -33,11 +33,11 @@
 
 1. **Workspace 与 worktree 路径不相交**。Workspace 路径由 `paths.team_home(team_name) / "team-workspace"` 派生（或 config 显式指定 `root_path`）；worktree 路径由 `WorktreeManager.config` 决定。两者不能互相覆盖也不能互为子目录。`.team` 符号链接挂在**成员 workspace** 里（`mount_into_workspace`）——worktree 隔离只移动 cwd、不移动 workspace（[[F_69]]），所以挂载点跟着 workspace 走。`mount_into_worktree` 目前无调用方。
 2. **`paths.py` 是路径布局唯一真相源**。Workspace 的默认根、artifact 子目录、挂载点都从 `team_home(team_name)` 推出；`agent_configurator.create_workspace_manager` 不绕开 `team_home`。Config 的 `root_path` 是用户覆盖入口，不是新增散落硬编码的理由。
-3. **挂载点统一为扁平 `.team/`**。成员 workspace 通过 `mount_into_workspace(workspace_root)` 在 `workspace_root/.team` 上建符号链接或 junction，指向共享 `team-workspace`。`TeamWorkspaceRail` 与 prompts 中宣告的挂载路径必须严格一致；rail 仍能解析旧 hub 路径（`.team/{team_name}/...`）以兼容已有数据，但新代码只生成扁平路径。
-4. **Windows 兜底用 junction，不静默忽略**。`os.symlink` 在 Windows 因权限失败时退到 `mklink /J`；junction 创建失败抛 `OSError`，不允许 catch-all 当成功处理。
+3. **本地成员使用短绝对路径**。`team_workspace_access_path` 从物理根派生同一台机器上稳定的文件系统链接。POSIX 在可信的系统或用户临时目录内创建当前用户专用的符号链接目录，Windows 在用户配置文件内的临时目录创建 junction，别名目录继承父目录 ACL。若系统临时目录位于用户配置文件外，尝试使用用户的 LocalAppData Temp。支持含空格和非 ASCII 字符的临时目录，在 shell 命令中按所用 shell 的规则引用路径。创建受限、链接冲突或路径没有缩短时记录原因并公告物理绝对路径。内置沙箱成员仍收到物理路径，实际可见性由沙箱挂载决定。宿主机上的外部 CLI 使用本地路径，跨执行环境交接需使用接收方可见的路径。成员工作区的 `.team` 挂载和旧参数仍受支持。清理团队时仅移除经目标校验的短链接。
+4. **成员工作区的 `.team` 挂载失败必须显式处理**。`os.symlink` 在 Windows 因权限失败时退到 `mklink /J`；junction 创建失败抛 `OSError`，不允许 catch-all 当成功处理。
 5. **文件锁是单一权威，按文件路径粒度**。LOCAL 模式：`TeamWorkspaceManager._locks` 是唯一权威。DISTRIBUTED 模式：leader 节点是唯一权威，远端通过 `WorkspaceLockRequestEvent` 走 messager 请求 leader 决议。同一文件不存在两个并发持锁人。
 6. **过期锁自动回收，可重入刷新**。`WorkspaceFileLock.is_expired()` 由 `acquired_at + timeout_seconds` 与当前时间判定。`acquire_lock` 遇到他人过期锁直接覆盖；遇到自己持的锁刷新时间，不算冲突。
-7. **锁失败必须显式表达**。`acquire_lock` 返回 `False` 而非抛异常；`release_lock` 释放他人锁返回 `False`。`TeamWorkspaceRail.before_tool_call` 把 lock 拒绝写到 `ctx.extra["workspace_lock_rejected"]`，下游决定是否阻断写入——manager 层不静默吞写请求。
+7. **锁失败必须显式表达**。`acquire_lock` 返回 `False` 而非抛异常；`release_lock` 释放他人锁返回 `False`。`LOCK` 策略下，`TeamWorkspaceRail.before_tool_call` 遇到其他成员的有效锁时跳过本次文件写入工具调用，并返回持锁人信息。
 8. **`version_control=False` 时所有 git 路径全是 no-op**。`auto_commit` 返回 `None`、`get_history` 返回 `[]`、`pull` 返回 `False`、`push` 返回 `True`（无事可做即成功）。disabled 状态下 manager 仍要保证目录与 artifact_dirs 创建到位。
 9. **`mode` 与 `messager` 是两个维度，不允许耦合误判**。`WorkspaceMode.DISTRIBUTED` 由 config 显式声明（或 blueprint 根据 `remote_url` 推断后注入）；leader/follower 关系由 `leader_id == node_id` 决定。这两个维度解耦——LOCAL + 单机多进程也合法（leader 持锁，远端经 messager 请求）。
 10. **冲突策略不变更已写文件的语义**。`ConflictStrategy` 决定**写之前**怎么裁决，不决定写之后怎么修复——`LOCK` 拒写、`MERGE` 让 git rebase 处理、`LAST_WRITE_WINS` 不检查。事件 `WORKSPACE_CONFLICT` 是观察口，不是回滚手段。
@@ -146,7 +146,6 @@ def handle_lock_response(self, response: WorkspaceLockResponseEvent) -> None
 
 ```python
 class TeamWorkspaceRail(DeepAgentRail):
-    TEAM_PREFIX = ".team/"
     WRITE_TOOLS = {"write_file", "edit_file"}
     READ_TOOLS = {"read_file", "glob", "grep", "list_files"}
 
@@ -156,9 +155,9 @@ class TeamWorkspaceRail(DeepAgentRail):
 ```
 
 - `init`：把 `workspace_path` 写进当前 agent 的 `CwdState.team_workspace`。**必须在 owning agent 的 asyncio Task 里跑**——`set_team_workspace` 用 ContextVar，串错 task 就丢值。
-- `before_tool_call`：路径不带 `.team/` 前缀直接放行；READ 工具按 `_pull_interval` 节流 pull；WRITE 工具节流 pull + `LOCK` 策略下查锁，被他人锁住时把拒绝原因写到 `ctx.extra["workspace_lock_rejected"]`。
-- `after_tool_call`：WRITE 工具命中 `.team/` 时调 `auto_commit` + 通过 `publish_event` 发 `WORKSPACE_ARTIFACT_UPDATED`。
-- 路径规范化：`_resolve_workspace_relative` 同时支持旧 hub 路径（`.team/{team_name}/...`）与扁平路径（`.team/...`），新代码使用扁平路径。
+- `before_tool_call` 解析共享目录下的绝对路径和旧 `.team/` 参数，按现有策略拉取更新，并为写操作检查文件锁。
+- `after_tool_call` 根据解析到的工作区相对路径自动提交成功的写入，并发出 `WORKSPACE_ARTIFACT_UPDATED`。
+- `TeamWorkspaceManager.resolve_target` 校验最终目标位于物理共享根目录内，短链接与物理路径使用同一个文件锁及版本键。
 
 ### Tool
 
@@ -170,7 +169,7 @@ class WorkspaceMetaTool(TeamTool):
 ```
 
 - 不做文件 I/O——读写继续走标准 `read_file` / `write_file`，由 rail 透明加策略。
-- 只暴露**没有文件系统等价物**的元数据动作：取锁、放锁、列锁、查历史。
+- 只暴露**没有文件系统等价物**的元数据动作：取锁、放锁、列锁、查历史。取锁、放锁和查历史与写入工具共用路径解析，支持绝对路径、共享根相对路径和旧 `.team/` 参数。解析越界时返回错误。
 - `kwargs` 里的 `member_name` / `display_name` 来自 caller context，不允许从 `inputs` 接管（caller 身份不能被 LLM 自报）。
 
 ### 事件契约

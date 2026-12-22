@@ -20,6 +20,7 @@ from openjiuwen.extensions.observability.config import ObservabilityConfig
 from openjiuwen.extensions.observability.runtime import ObservabilityRuntime
 from openjiuwen.extensions.observability.semconv import (
     GEN_AI_REQUEST_ID,
+    GEN_AI_REQUEST_MODEL,
     OJ_AGENT_MODE,
     OJ_CONTEXT_OPERATION_ID,
     OJ_EXECUTION_SUBJECT_ID,
@@ -189,6 +190,9 @@ async def test_real_recorder_completion_emits_correlated_native_v2_span(
         assert event.attributes[OJ_TURN_NUMBER] == 7
         assert event.attributes[OJ_STEP_NUMBER] == 3
         assert event.attributes[OJ_EXECUTION_SUBJECT_SESSION_ID] == "sub-session-1"
+        # The compression state carries the model it used; it must surface as a
+        # span attribute even though the live parent lacks one.
+        assert event.attributes[GEN_AI_REQUEST_MODEL] == "model-1"
         payload = json.loads(event.attributes[OJ_TRAJECTORY_PAYLOAD])
         assert payload["operation_id"] == "compression-operation-1"
         assert payload["status"] == "completed"
@@ -219,6 +223,60 @@ async def test_real_recorder_completion_emits_correlated_native_v2_span(
         assert "caused_by_operation_id" not in later_payload
         assert "input_window_id" not in later_payload
         assert "output_window_id" not in later_payload
+    finally:
+        runtime.shutdown()
+        reset_state()
+
+
+@pytest.mark.asyncio
+async def test_completed_compaction_keeps_parent_model_over_state_model() -> None:
+    reset_state()
+    exporter = InMemorySpanExporter()
+    runtime = ObservabilityRuntime()
+    runtime.initialize(
+        ObservabilityConfig(
+            enabled=True,
+            service_name="context-compression-parent-model-test",
+            sample_rate=1.0,
+        ),
+        span_exporter_override=exporter,
+    )
+    recorder = ContextProcessorStateRecorder(
+        session_id="sub-session-1",
+        context_id="context-1",
+        get_session_ref=lambda: None,
+    )
+    try:
+        tracer = runtime.get_tracer("context-compression-parent-model-test")
+        parent_attributes = {
+            OJ_SESSION_ID: "root-session-1",
+            OJ_REQUEST_ID: "request-1",
+            OJ_RUN_ID: "run-1",
+            OJ_TURN_ID: "turn-1",
+            OJ_TURN_NUMBER: 7,
+            OJ_STEP_ID: "step-1",
+            OJ_STEP_NUMBER: 3,
+            OJ_AGENT_MODE: "single_agent",
+            OJ_EXECUTION_SUBJECT_ID: "subagent:one",
+            OJ_EXECUTION_SUBJECT_KIND: "subagent",
+            OJ_EXECUTION_SUBJECT_PARENT_ID: "main",
+            OJ_EXECUTION_SUBJECT_SESSION_ID: "sub-session-1",
+            GEN_AI_REQUEST_MODEL: "pangu-pro",
+        }
+        with tracer.start_as_current_span("agent.step", attributes=parent_attributes) as parent:
+            await recorder.emit(object(), _state("started"))
+            await recorder.emit(object(), _state("completed"))
+
+        events = [span for span in exporter.get_finished_spans() if span.name == "compaction.completed"]
+        assert len(events) == 1
+        event = events[0]
+        assert event.parent is not None
+        assert event.parent.span_id == parent.context.span_id
+        # The live parent already carries the request model; the state model
+        # must not override it.
+        assert event.attributes[GEN_AI_REQUEST_MODEL] == "pangu-pro"
+        payload = json.loads(event.attributes[OJ_TRAJECTORY_PAYLOAD])
+        assert payload["status"] == "completed"
     finally:
         runtime.shutdown()
         reset_state()

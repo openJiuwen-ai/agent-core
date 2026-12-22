@@ -68,8 +68,13 @@ async def test_critical_tool_call_loop_force_finishes_current_round() -> None:
     request = ctx.consume_force_finish()
     assert request is not None
     assert request.result["result_type"] == "error"
+    assert request.result["code"] == "loop_guard_aborted"
     assert "view_task" in request.result["output"]
-    assert any(getattr(event, "type", None) == "error" for event in session.stream_events)
+    error_events = [
+        event for event in session.stream_events if getattr(event, "type", None) == "error"
+    ]
+    assert error_events
+    assert error_events[0].payload["code"] == "loop_guard_aborted"
 
 
 @pytest.mark.asyncio

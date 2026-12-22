@@ -371,6 +371,10 @@ class TeamBackend:
             if not target.is_dir():
                 continue
             try:
+                if self._workspace_manager is not None and raw == self._workspace_manager.workspace_path:
+                    from openjiuwen.agent_teams.team_workspace.access import remove_team_workspace_alias
+
+                    await asyncio.to_thread(remove_team_workspace_alias, target)
                 await asyncio.to_thread(shutil.rmtree, str(target))
                 team_logger.info(f"Removed team filesystem path: {target}")
             except Exception as e:

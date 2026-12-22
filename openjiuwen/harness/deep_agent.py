@@ -33,6 +33,7 @@ from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.context_engine import ContextEngine
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
@@ -1299,6 +1300,7 @@ class DeepAgent(BaseAgent):
         subsession_id: str,
         browser_capabilities: Optional[List[str]] = None,
         model: Optional[Model] = None,
+        parent_session_id: Optional[str] = None,
     ) -> "DeepAgent":
         """Create a subagent instance (shared by TaskTool and SessionSpawnExecutor).
 
@@ -1308,6 +1310,10 @@ class DeepAgent(BaseAgent):
             browser_capabilities: Task-scoped browser capability categories.
             model: Optional per-call model override. When set, takes priority over
                 ``spec.model`` and the parent ``deep_config.model``.
+            parent_session_id: Optional root session identity. Only forwarded to
+                ``browser_agent`` / ``browser_runtime`` factories, and never
+                overrides a non-empty ``parent_session_id`` already present in
+                ``spec.factory_kwargs``.
 
         Returns:
             Configured DeepAgent instance.
@@ -1463,6 +1469,10 @@ class DeepAgent(BaseAgent):
                 factory_kwargs = dict(spec.factory_kwargs or {})
                 if browser_capabilities is not None:
                     factory_kwargs["browser_capabilities"] = list(browser_capabilities)
+                if isinstance(parent_session_id, str) and parent_session_id.strip():
+                    host_identity = factory_kwargs.get("parent_session_id")
+                    if not (isinstance(host_identity, str) and host_identity.strip()):
+                        factory_kwargs["parent_session_id"] = parent_session_id.strip()
                 return self._bind_inherited_artifact_root(
                     create_browser_agent(
                         **{**create_kwargs, **factory_kwargs},
@@ -1664,6 +1674,16 @@ class DeepAgent(BaseAgent):
             chunk_type = chunk.get("type", chunk_type)
             payload = chunk.get("payload", payload)
 
+        if chunk_type == "__interaction__":
+            interrupt_id = payload.get("id") if isinstance(payload, dict) else getattr(payload, "id", None)
+            interrupt_result: Dict[str, Any] = {
+                "result_type": "interrupt",
+                "state": [chunk],
+            }
+            if interrupt_id is not None:
+                interrupt_result["interrupt_ids"] = [interrupt_id]
+            return interrupt_result
+
         if chunk_type == "controller_output" and payload is not None:
             event_type = payload.get("type") if isinstance(payload, dict) else getattr(payload, "type", None)
             if getattr(event_type, "value", event_type) != "task_failed":
@@ -1698,6 +1718,29 @@ class DeepAgent(BaseAgent):
                 else:
                     result = None
         return result
+
+    @staticmethod
+    def _merge_stream_result(
+        current: Optional[Dict[str, Any]],
+        chunk_result: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Merge stream chunk results while preserving parallel interrupt chunks."""
+        if chunk_result is None:
+            return current
+        if (
+            current is not None
+            and current.get("result_type") == "interrupt"
+            and chunk_result.get("result_type") == "interrupt"
+        ):
+            state = list(current.get("state") or [])
+            state.extend(chunk_result.get("state") or [])
+            current["state"] = state
+            if "interrupt_ids" in chunk_result:
+                ids = list(current.get("interrupt_ids") or [])
+                ids.extend(chunk_result["interrupt_ids"])
+                current["interrupt_ids"] = ids
+            return current
+        return chunk_result
 
     def add_rail(self, rail: AgentRail) -> "DeepAgent":
         """Synchronously queue a rail for registration.
@@ -2665,6 +2708,12 @@ class DeepAgent(BaseAgent):
         async def _stream_process() -> None:
             try:
                 async for result in self._run_task_loop(ctx, session):
+                    if (
+                        isinstance(result, dict)
+                        and result.get("result_type") == "interrupt"
+                        and isinstance(ctx.inputs, InvokeInputs)
+                    ):
+                        ctx.inputs.result = result
                     await self._write_round_result_to_stream(result, session)
             except Exception as e:
                 logger.error(f"Task loop stream error: {e}", exc_info=True)
@@ -2768,10 +2817,19 @@ class DeepAgent(BaseAgent):
         self._invoke_active = True
         try:
             result: Dict[str, Any]
+            emit_timing(
+                "deepagent_invoke_start", ctx=ctx,
+                agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id, parent_session_id=invoke_inputs.parent_session_id,
+            )
             async with ctx.lifecycle(
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                emit_timing(
+                    "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
                 if (
                     self._deep_config is not None
                     and self._deep_config.enable_task_loop
@@ -2781,6 +2839,14 @@ class DeepAgent(BaseAgent):
                 else:
                     result = await self._run_single_round_invoke(ctx, session)
                 invoke_inputs.result = result
+                emit_timing(
+                    "deepagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
+            emit_timing(
+                "deepagent_invoke_end", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id,
+            )
 
             if session is not None:
                 self.save_state(session)
@@ -2812,10 +2878,19 @@ class DeepAgent(BaseAgent):
         try:
             stream_result: Optional[Dict[str, Any]] = None
             stream_output_parts: List[str] = []
+            emit_timing(
+                "deepagent_invoke_start", ctx=ctx,
+                agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id, parent_session_id=invoke_inputs.parent_session_id,
+            )
             async with ctx.lifecycle(
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                emit_timing(
+                    "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
                 if (
                     self._deep_config is not None
                     and self._deep_config.enable_task_loop
@@ -2827,8 +2902,9 @@ class DeepAgent(BaseAgent):
                         chunk_result = self._result_from_stream_chunk(
                             chunk, stream_output_parts
                         )
-                        if chunk_result is not None:
-                            stream_result = chunk_result
+                        stream_result = self._merge_stream_result(
+                            stream_result, chunk_result
+                        )
                         yield chunk
                 else:
                     async for chunk in self._run_single_round_stream(
@@ -2837,17 +2913,30 @@ class DeepAgent(BaseAgent):
                         chunk_result = self._result_from_stream_chunk(
                             chunk, stream_output_parts
                         )
-                        if chunk_result is not None:
-                            stream_result = chunk_result
+                        stream_result = self._merge_stream_result(
+                            stream_result, chunk_result
+                        )
                         yield chunk
 
-                if stream_result is None and stream_output_parts:
-                    stream_result = {
-                        "output": "".join(stream_output_parts),
-                        "result_type": "answer",
-                    }
+                if stream_result is None:
+                    existing_result = invoke_inputs.result
+                    if isinstance(existing_result, dict) and existing_result.get("result_type") == "interrupt":
+                        stream_result = existing_result
+                    elif stream_output_parts:
+                        stream_result = {
+                            "output": "".join(stream_output_parts),
+                            "result_type": "answer",
+                        }
                 if stream_result is not None:
                     invoke_inputs.result = stream_result
+                emit_timing(
+                    "deepagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
+            emit_timing(
+                "deepagent_invoke_end", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id,
+            )
 
             if session is not None:
                 self.save_state(session)
@@ -3048,10 +3137,19 @@ class DeepAgent(BaseAgent):
             ctx = AgentCallbackContext(
                 agent=self, inputs=invoke_inputs, session=session
             )
+            emit_timing(
+                "deepagent_invoke_start", ctx=ctx,
+                agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id, parent_session_id=invoke_inputs.parent_session_id,
+            )
             async with ctx.lifecycle(
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                emit_timing(
+                    "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
                 if is_resume_input:
                     result = await self._run_single_round_invoke(
                         ctx,
@@ -3086,6 +3184,14 @@ class DeepAgent(BaseAgent):
                         controller=controller,
                     )
                 )
+                emit_timing(
+                    "deepagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                    conversation_id=invoke_inputs.conversation_id,
+                )
+            emit_timing(
+                "deepagent_invoke_end", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
+                conversation_id=invoke_inputs.conversation_id,
+            )
 
             self.save_state(session)
             self.clear_state(session)

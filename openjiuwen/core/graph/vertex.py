@@ -383,6 +383,9 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
                 outputs=node_output)
 
             return {"source_node_id": [self._node_id]}
+        except CancelledError:
+            await self.__trace_component_cancelled__()
+            raise
         except Exception as e:
             if self._session.tracer() is not None:
                 await self.__trace_error__(e)
@@ -693,7 +696,7 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
                     self._stream_done,
                     timeout=stream_timeout
                 )
-                if isinstance(result, Exception):
+                if isinstance(result, (Exception, CancelledError)):
                     raise result
             except asyncio.TimeoutError:
                 raise build_error(StatusCode.GRAPH_VERTEX_STREAM_CALL_TIMEOUT, timeout=stream_timeout,
@@ -745,25 +748,28 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
             event.set()
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for result in results:
-                if isinstance(result, Exception):
+                if isinstance(result, (Exception, CancelledError)):
                     raise result
             logger.info(f"Succeed to call stream-in node [{self._node_id}]",
                         event_type=LogEventType.GRAPH_VERTEX_STREAM_CALL_END,
                         **self._log_message)
-        except asyncio.CancelledError:
+        except CancelledError as exc:
+            error = exc
             cancelled_tasks = []
             finished_tasks = []
             error_tasks = {}
 
             for idx, task in enumerate(tasks):
                 ability_name = call_ability[idx].name if idx < len(call_ability) else f"task_{idx}"
-                if task.done():
-                    if task.exception():
-                        error_tasks[ability_name] = str(task.exception())
-                    else:
-                        finished_tasks.append(ability_name)
-                else:
+                if task.cancelled() or not task.done():
                     cancelled_tasks.append(ability_name)
+                    continue
+
+                task_error = task.exception()
+                if task_error is not None:
+                    error_tasks[ability_name] = str(task_error)
+                else:
+                    finished_tasks.append(ability_name)
 
             pending_tasks = []
             for task in tasks:
@@ -773,6 +779,7 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
 
             if pending_tasks:
                 await asyncio.gather(*pending_tasks, return_exceptions=True)
+            await self.__trace_component_cancelled__()
 
             logger.warning(
                 f"Cancel to call stream-in node [{self._node_id}]",
@@ -784,6 +791,7 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
                 },
                 **self._log_message
             )
+            raise
         except Exception as e:
             logger.error(
                 f"Failed to call stream-in node [{self._node_id}]",
@@ -794,7 +802,8 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
             error_callback(e)
             error = e
         finally:
-            self._stream_done.set_result(error if error else True)
+            if not self._stream_done.done():
+                self._stream_done.set_result(error if error is not None else True)
             await self.__trace_component_stream_input_send__()
 
     def _stream_abilities(self) -> list[Literal[ComponentAbility.COLLECT, ComponentAbility.TRANSFORM]]:
@@ -840,6 +849,19 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
         if not self._trace_enable():
             return
         await TracerWorkflowUtils.trace_component_stream_output(self._session, chunk)
+
+    async def __trace_component_cancelled__(self) -> None:
+        if not self._trace_enable():
+            return
+        try:
+            await TracerWorkflowUtils.trace_component_cancelled(self._session)
+        except Exception as exc:
+            logger.warning(
+                f"Failed to trace cancellation for node [{self._node_id}]",
+                event_type=LogEventType.GRAPH_VERTEX_CALL_ERROR,
+                exception=exc,
+                **self._log_message,
+            )
 
     async def __trace_error__(self, error: Exception) -> None:
         if not self._trace_enable():

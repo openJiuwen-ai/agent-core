@@ -24,6 +24,7 @@ from openjiuwen.core.common.logging import (
     llm_logger,
 )
 from openjiuwen.core.common.security.user_config import UserConfig
+from openjiuwen.core.foundation.llm.headers_helper import build_base_headers
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.schema.config import (
     LLMAuthMode,
@@ -42,6 +43,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.utils.control_tokens import strip_model_control_tokens
 from openjiuwen.core.foundation.llm.utf8_sanitize import (
     sanitize_utf8_text,
     sanitize_utf8_tree,
@@ -427,6 +429,24 @@ class BaseModelClient(ABC):
         # like api.openai.com work out of the box); a user-provided ssl_cert is
         # loaded additively on top of the default store for self-signed endpoints.
 
+    def _refresh_base_headers(self) -> dict[str, str]:
+        """Rebuild config-level headers from the current ``custom_headers``.
+
+        ``custom_headers`` may be updated after construction — hosts refresh a
+        rotated Authorization snapshot on cached model instances (scheduled
+        tasks / team runtimes reuse clients across days). Serving requests from
+        the construction-time copy would keep sending stale credentials, so the
+        cached headers are rebuilt per call from the live config. Reassigning
+        ``_base_headers`` also keeps external readers (and hosts that patch it
+        directly) consistent. Every client that merges request headers onto
+        ``_base_headers`` must call this instead of reading the cached copy, so
+        credential rotation behaves identically across providers.
+        """
+        self._base_headers = build_base_headers(
+            custom_headers=self.model_client_config.custom_headers,
+        )
+        return self._base_headers
+
     @staticmethod
     def _convert_messages_to_dict(messages: Union[str, List[BaseMessage], List[dict]]) -> List[dict]:
         """Convert messages to specific API format
@@ -461,8 +481,14 @@ class BaseModelClient(ABC):
             normalized_messages: List[dict] = []
             for msg_dict in messages:
                 msg_copy = dict(msg_dict)
-                if msg_copy.get("role") == "assistant" and msg_copy.get("reasoning_content") is None:
-                    msg_copy["reasoning_content"] = ""
+                if msg_copy.get("role") == "assistant":
+                    if msg_copy.get("reasoning_content") is None:
+                        msg_copy["reasoning_content"] = ""
+                    # History persisted before leaks were stripped at generation
+                    # time may still carry end-of-turn tokens; never replay them.
+                    for key in ("content", "reasoning_content"):
+                        if key in msg_copy:
+                            msg_copy[key] = strip_model_control_tokens(msg_copy[key])
                 normalized_messages.append(msg_copy)
             return normalized_messages
 
@@ -507,7 +533,8 @@ class BaseModelClient(ABC):
             # payload (some OpenAI-compatible APIs require it even without tool_calls).
             if isinstance(msg, AssistantMessage):
                 rc = getattr(msg, "reasoning_content", None)
-                msg_dict["reasoning_content"] = "" if rc is None else rc
+                msg_dict["reasoning_content"] = "" if rc is None else strip_model_control_tokens(rc)
+                msg_dict["content"] = strip_model_control_tokens(msg_dict["content"])
 
             # Handle tool_call_id for ToolMessage
             if isinstance(msg, ToolMessage):
@@ -641,6 +668,7 @@ class BaseModelClient(ABC):
             "output_parser",
             "request_purpose",
             "context_operation_id",
+            "_dynamic_tool_names",
         }
 
         # Get all fields from model_config (including extra fields)

@@ -118,6 +118,7 @@ class openjiuwen.extensions.tracer_otel.OtelWorkflowHandler(
 - LLM 组件节点使用 `SpanKind.CLIENT`；其余组件使用 `SpanKind.INTERNAL`。
 - 通过 `parent_node_id` + 内部 `_component_spans` / `_layer_root_spans` 映射构建工作流 span 的父子链，支持嵌套子工作流。
 - 每个 span 在 `on_call_done` 与 `on_invoke` 错误路径都会写入 `end_time` / `elapsed_time`。
+- 节点执行被取消时，`on_call_cancel(invoke_id, workflow_id, session_id=None)` 仅结束属于该工作流和会话的活动 span。缺少会话 ID 时，使用与 `on_call_start` 一致的 Tracer 注入会话 ID。结束时写入 `OJ_STATUS=interrupted`，OTel 状态保持 `UNSET`，并清理该调用的缓冲。
 
 **参数**：
 

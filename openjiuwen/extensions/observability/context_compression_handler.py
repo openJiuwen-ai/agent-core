@@ -15,6 +15,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine.schema.context_state import ContextCompressionState
 from openjiuwen.extensions.observability.semconv import (
     GEN_AI_REQUEST_ID,
+    GEN_AI_REQUEST_MODEL,
     OJ_CONTEXT_OPERATION_ID,
     OJ_EXECUTION_SUBJECT_ID,
     OJ_INFERENCE_ID,
@@ -84,11 +85,25 @@ class ContextCompressionObservabilityBridge:
             payload["context_id"] = str(kwargs.get("context_id") or "")
             payload["context_session_id"] = str(kwargs.get("session_id") or "")
             payload["model_requests"] = model_requests
+            # The compression engine reports the model it actually used; expose
+            # it as a first-class span attribute because APM consumers cannot
+            # query inside the JSON payload. The live parent's model still
+            # wins when both are present.
+            parent_model = str(parent_span.attributes.get(GEN_AI_REQUEST_MODEL) or "")
+            state_model = str(getattr(state, "model", "") or "")
+            extra_attributes = (
+                {GEN_AI_REQUEST_MODEL: state_model}
+                if state_model
+                and state_model.lower() != "unknown"
+                and not parent_model
+                else None
+            )
             event = emit_native_trajectory_event(
                 tracer=self._tracer,
                 parent_span=parent_span,
                 event_kind="compaction.completed",
                 payload=payload,
+                extra_attributes=extra_attributes,
             )
             if event is not None:
                 queue_context_window_compaction(

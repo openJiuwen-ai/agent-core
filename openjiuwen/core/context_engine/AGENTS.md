@@ -49,15 +49,15 @@ context_engine/
 ├── __init__.py              # 公开 export 聚合
 ├── context_engine.py        # ContextEngine：create_context、processor 注册、get_context_window 路径
 ├── base.py                  # ContextWindow / ModelContext 协议面
-├── content_sanitize.py      # 内容清洗（文本估算、base64 图片载荷占位）
+├── content_sanitize.py      # 内容清洗（摘要序列化/归档/未知非文本块的 base64 图片占位；不用于纯文本计价）
 ├── schema/                  # config.py（ContextEngineConfig / CompressionRecallConfig）、
 │                            # context_state.py、messages.py
 ├── context/                 # SessionModelContext、context_utils、message_buffer、
 │                            # session_memory_manager、compression_scope、processor 状态记录
 ├── processor/               # 稳定 processor 实现 + compressor/offloader 子树
 │   └── forked/              # harness preset 默认链（activate 后覆盖 registry 解析）
-├── token/                   # 计数与 tokenizer 选择（tiktoken_counter、image_tokens、
-│                            # encode_guard、tokenizer_registry 等）
+├── token/                   # 计数与 tokenizer 选择（tiktoken_counter、content_pricing、
+│                            # image_tokens、encode_guard、tokenizer_registry 等）
 ├── usage/                   # 用量分析
 └── docs/                    # 本模块设计归档（specs / features / designs）
 ```
@@ -106,7 +106,7 @@ openjiuwen/harness/prompts/sections/compression_recall.py | reload.py
 5. **Loop bailout 必须 AbortError** — `ReasoningToolLoopCompactProcessor` 超阈值时 rail 抛 `AbortError(build_error(..., StatusCode.CONTEXT_EXECUTION_ERROR))`，让 callback 框架传播 cause。[[S_03]]
 6. **Recall 与 offload 保护** — 启用 compression recall 时 `recall_compressed_context` 须注册且进入 offloader `protected_tool_names`；marker `[[COMPRESSION_RECALL: id=...]]` 协议稳定。[[S_05]]
 7. **CompressionRecallConfig 校验** — `chunk_overlap_tokens < chunk_size_tokens`（Pydantic validator）；违反即配置错误，不在运行时静默夹断。[[S_05]]
-8. **Token 计数可插拔** — `create_context(..., token_counter=)` **默认不创建** `TiktokenCounter`：`enable_tiktoken_counter=True` 时才创建并后台 warm-up，否则用字符估算；改默认或计数语义须覆盖 usage/窗口测试。[[S_02]]
+8. **Token 计数可插拔** — `create_context(..., token_counter=)` **默认不创建** `TiktokenCounter`：`enable_tiktoken_counter=True` 时才创建并后台 warm-up，否则用字符估算；改默认或计数语义须覆盖 usage/窗口测试。所有计数器的内容计价口径统一走 `token/content_pricing.py`：纯文本与 `text` 块按原文计价（与发送口径一致），结构化图片块按像素计价，未知非文本块按消毒后的紧凑 JSON 计价。[[S_02]]
 9. **Rail priority 85 成对** — `ContextAssembleRail` 与 `ContextProcessorRail` 同为 `priority = 85`；调整 relative 顺序须读 harness callback 排序规则并跑 rail 单测。[[S_06]]
 10. **双仓不混写** — 产品 `context_engine_config`、overflow recovery、read patch 只在 jiuwenswarm 改；core 只提供能力与 rail，不在此 archive 写产品默认值表。[[S_01]]
 

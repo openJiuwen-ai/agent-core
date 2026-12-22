@@ -32,6 +32,7 @@ from .grant_store import (
 )
 from .manifest import (
     load_skill_manifest,
+    load_skill_manifest_from_contents,
 )
 from .models import (
     GrantDecision,
@@ -59,6 +60,8 @@ from .subagent_approval_registry import (
     SubagentApprovalKind,
     SubagentApprovalRegistry,
     SubagentApprovalRequest,
+    SubagentApprovalDispatchTimeout,
+    SubagentApprovalQueueTimeout,
     SubagentApprovalTimeout,
     get_subagent_approval_registry,
 )
@@ -95,9 +98,12 @@ __all__ = [
     "SubagentApprovalRegistry",
     "SubagentApprovalRequest",
     "SubagentApprovalTimeout",
+    "SubagentApprovalQueueTimeout",
+    "SubagentApprovalDispatchTimeout",
     "get_subagent_approval_registry",
     # Manifest
     "load_skill_manifest",
+    "load_skill_manifest_from_contents",
     # Grant store
     "SkillGrantStore",
     "get_skill_authorization_generation",

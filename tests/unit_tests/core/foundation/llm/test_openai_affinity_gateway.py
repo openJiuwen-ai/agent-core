@@ -38,11 +38,19 @@ def _affinity_client(api_base: str = "https://example.test") -> OpenAIModelClien
     ("api_base", "expected"),
     [
         ("http://host:8000", "http://host:8000/v1"),
+        ("http://host:8000/", "http://host:8000/v1"),
+        ("localhost", "localhost/v1"),
+        ("localhost:8000", "localhost:8000/v1"),
+        ("localhost:8000/llm", "localhost:8000/llm"),
         ("http://host:8000/v1", "http://host:8000/v1"),
         ("http://host:8000/v1/chat/completions", "http://host:8000/v1"),
         ("http://host:8000/chat/completions", "http://host:8000/v1"),
         ("http://host:8000/v2", "http://host:8000/v2"),
         ("http://host:8000/v2/chat/completions", "http://host:8000/v2"),
+        ("https://gw.internal/llm/", "https://gw.internal/llm"),
+        ("https://gw.internal/llm/v1", "https://gw.internal/llm/v1"),
+        ("https://gw.internal/llm/chat/completions", "https://gw.internal/llm"),
+        ("https://host/v1/infers/xxx", "https://host/v1/infers/xxx"),
     ],
 )
 def test_normalize_openai_base_url(api_base, expected):
@@ -162,6 +170,26 @@ def test_gateway_parser_accepts_token_text_and_reasoning():
     assert chunk is not None
     assert chunk.content == "answer-token"
     assert chunk.reasoning_content == "thinking-token"
+
+
+def test_gateway_parser_strips_leaked_message_end_token():
+    line = json.dumps({
+        "choices": [{"delta": {"reasoning_content": "step 3.<|message_end|>"}, "finish_reason": "stop"}]
+    })
+    chunk = _parse_gateway_stream_line(line)
+    assert chunk is not None
+    assert chunk.reasoning_content == "step 3."
+    assert chunk.finish_reason == "stop"
+
+
+def test_gateway_parser_drops_token_only_reasoning_delta():
+    line = json.dumps({
+        "choices": [{"delta": {"reasoning_content": "<|message_end|>"}, "finish_reason": "stop"}]
+    })
+    chunk = _parse_gateway_stream_line(line)
+    assert chunk is not None
+    assert chunk.reasoning_content is None
+    assert chunk.content == ""
 
 
 def test_gateway_parser_accepts_data_without_space():

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.llm.timeout import STREAM_TIMEOUT_STAGES, first_chunk_deadline_reached
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.rails.base import DeepAgentRail
 
@@ -29,6 +30,10 @@ _TRANSIENT_TYPE_MARKERS = (
     "remotedisconnected",
     "connectionreseterror",
     "brokenpipeerror",
+    # 流式响应中途对端断连（httpx/httpcore RemoteProtocolError）。注意只收
+    # "remote" 前缀的完整类型名，不收裸 "protocolerror"——h11 LocalProtocolError
+    # （本地构造的畸形请求）是确定性错误，不能进重试。
+    "remoteprotocolerror",
 )
 _TRANSIENT_MESSAGE_MARKERS = (
     "connection error",
@@ -38,6 +43,11 @@ _TRANSIENT_MESSAGE_MARKERS = (
     "read timeout",
     "connect timeout",
     "timed out while awaiting",
+    # MaaS 网关/模型实例把长思考流的 chunked 响应中途掐断时的 httpx 固定措辞。
+    # 此前两类标记都不命中，整轮任务不做任何重试直接终态中止
+    # （OA.05000010，2026-12-16）。
+    "peer closed connection",
+    "incomplete chunked read",
 )
 _NON_RETRYABLE_MESSAGE_MARKERS = (
     "too many requests",
@@ -174,6 +184,13 @@ class LLMRetryRail(DeepAgentRail):
             return
 
         if self._is_stream_timeout_exception(ctx.exception):
+            details = getattr(ctx.exception, "details", None)
+            if isinstance(details, dict):
+                details["retry_count"] = self.stream_timeout_retry_count
+                if first_chunk_deadline_reached(details):
+                    # Model.stream has already waited the full first-frame deadline.
+                    self.stream_timeout_retry_count = 0
+                    return
             self._request_retry_or_reset(ctx, "stream_timeout")
             return
 
@@ -194,6 +211,7 @@ class LLMRetryRail(DeepAgentRail):
                 f"{_REPEAT_ERROR_MARKER}: field={field_name}, "
                 f"unit={self._format_unit(repeated_unit)!r}, repeat_count={repeat_count}"
             ),
+            details={"code": "model_repeated_output"},
         )
 
     def _detect_repeated_suffix(self, text: str) -> Optional[Tuple[str, int]]:
@@ -296,8 +314,10 @@ class LLMRetryRail(DeepAgentRail):
     def _is_stream_timeout_exception(exc: Optional[BaseException]) -> bool:
         if exc is None:
             return False
-        message = str(exc)
-        return any(marker in message for marker in _STREAM_TIMEOUT_MARKERS)
+        details = getattr(exc, "details", None)
+        if isinstance(details, dict) and details.get("stage") in STREAM_TIMEOUT_STAGES:
+            return True
+        return any(marker in str(exc) for marker in _STREAM_TIMEOUT_MARKERS)
 
     @staticmethod
     def _is_transient_invoke_exception(exc: Optional[BaseException]) -> bool:

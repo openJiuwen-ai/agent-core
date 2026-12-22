@@ -358,6 +358,9 @@ class TraceExtWorkflowHandler(ABC):
     async def on_call_done(self, invoke_id: str, outputs: Any = None, **kwargs):
         ...
 
+    async def on_call_cancel(self, invoke_id: str, workflow_id: str, session_id: str | None = None, **kwargs):
+        """Optionally handle cancellation of a workflow component."""
+
     # --- Input/output events ---
     @abstractmethod
     async def on_pre_invoke(self, invoke_id: str, inputs: Any, component_metadata: dict,
