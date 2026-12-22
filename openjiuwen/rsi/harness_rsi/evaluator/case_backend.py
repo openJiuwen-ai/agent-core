@@ -93,6 +93,28 @@ class CaseExecutionBackend(Protocol):
         ...
 
 
+async def _run_blocking(function, /, *args, **kwargs):
+    """Run blocking case work without leaving an orphan thread on cancel.
+
+    If the awaiting coroutine is cancelled, wait for the worker to finish
+    before propagating CancelledError so callers can release resources.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if task.done() and not task.cancelled():
+            task.exception()
+        raise
+
+
 @dataclass(slots=True)
 class SingleHarnessExecutionBackend:
     """Run an evaluation case through one DeepAgent bound to one ExpertHarness."""
@@ -162,23 +184,39 @@ class SingleHarnessExecutionBackend:
             sys_operation = None
             if isinstance(swebench, dict):
                 timeout_sec = int(float(swebench.get("timeout_sec") or 1800))
-                image = prepare_swebench_workspace(
+                image = await _run_blocking(
+                    prepare_swebench_workspace,
                     case=case,
                     workspace_dir=workspace_dir,
                     timeout_sec=timeout_sec,
                 )
                 command_recorder = TerminalBenchCommandRecorder()
-                solver_container_name = start_terminal_bench_solver_container(
-                    docker_image=image,
-                    case_id=str(case.get("case_id") or session_id),
-                    workspace_dir=workspace_dir,
-                    timeout_sec=timeout_sec,
-                    container_workspace_dir="/testbed",
-                    mount_workspace=False,
-                )
-                await asyncio.to_thread(
-                    _stage_case_assets, case, workspace_dir, solver_container_name,
-                )
+                started_containers: list[str] = []
+
+                def start_solver() -> str:
+                    name = start_terminal_bench_solver_container(
+                        docker_image=image,
+                        case_id=str(case.get("case_id") or session_id),
+                        workspace_dir=workspace_dir,
+                        timeout_sec=timeout_sec,
+                        container_workspace_dir="/testbed",
+                        mount_workspace=False,
+                    )
+                    started_containers.append(name)
+                    return name
+
+                try:
+                    solver_container_name = await _run_blocking(start_solver)
+                except asyncio.CancelledError:
+                    if started_containers:
+                        try:
+                            await _run_blocking(
+                                remove_terminal_bench_container, started_containers[0],
+                            )
+                        except asyncio.CancelledError:
+                            pass
+                    raise
+                await _run_blocking(_stage_case_assets, case, workspace_dir, solver_container_name)
                 sys_operation = build_terminal_bench_sys_operation(
                     sys_operation_id=f"sweb_single_{session_id}",
                     container_name=solver_container_name,
@@ -190,9 +228,9 @@ class SingleHarnessExecutionBackend:
                     enforce_in_container_timeout=True,
                 )
             else:
-                await asyncio.to_thread(_prepare_single_harness_workspace, case, workspace_dir)
-                await asyncio.to_thread(_stage_case_assets, case, workspace_dir)
-            workspace_before = await asyncio.to_thread(_snapshot_workspace, workspace_dir)
+                await _run_blocking(_prepare_single_harness_workspace, case, workspace_dir)
+                await _run_blocking(_stage_case_assets, case, workspace_dir)
+            workspace_before = await _run_blocking(_snapshot_workspace, workspace_dir)
             model = load_member_optimizer_model(self.config.model_config_ref)
             agent_rails = _single_harness_rails(
                 team_skill_ref_path,
@@ -301,20 +339,24 @@ class SingleHarnessExecutionBackend:
                 except Exception as exc:
                     status = "failed"
                     error = f"failed to sync SWE-bench solver workspace: {exc}"
-            workspace_after = await asyncio.to_thread(_snapshot_workspace, workspace_dir)
             try:
-                if agent is not None:
-                    # Runner is process-global: another case or Judge may still
-                    # be using it. Release only this execution's owned resources.
-                    try:
-                        await agent.cleanup_task_resources()
-                    finally:
-                        agent.ability_manager.teardown_tools()
-                        if sys_operation is None:
-                            Runner.resource_mgr.remove_sys_operation(f"{agent.card.name}_{agent.card.id}")
+                workspace_after = await _run_blocking(_snapshot_workspace, workspace_dir)
             finally:
-                if solver_container_name:
-                    remove_terminal_bench_container(solver_container_name)
+                try:
+                    if agent is not None:
+                        # Runner is process-global: another case or Judge may still
+                        # be using it. Release only this execution's owned resources.
+                        try:
+                            await agent.cleanup_task_resources()
+                        finally:
+                            agent.ability_manager.teardown_tools()
+                            if sys_operation is None:
+                                Runner.resource_mgr.remove_sys_operation(
+                                    f"{agent.card.name}_{agent.card.id}",
+                                )
+                finally:
+                    if solver_container_name:
+                        remove_terminal_bench_container(solver_container_name)
 
         logger.info("[SingleHarnessExecutionBackend] end to execute case: {}".format(case.get("case_id", "")))
         result_data = response if isinstance(response, dict) else {}
