@@ -56,10 +56,13 @@ _DEFAULT_ALLOWED_ROOT_KEYS = {
     "performance_output",
     "log_file_pattern",
     "backup_file_pattern",
+    "lock_path",
     "propagate",
     "loggers",
 }
-_DEFAULT_ALLOWED_LOGGER_KEYS = {"level"}
+# A category may also carry its own ``log_file`` and ``output``; they override the
+# shared settings from the root of the configuration.
+_DEFAULT_ALLOWED_LOGGER_KEYS = {"level", "log_file", "output"}
 
 
 def normalize_default_logging_config(logging_config: Any, default_level: int = WARNING) -> dict[str, Any]:
@@ -126,6 +129,20 @@ def validate_default_backend_config(logging_config: Dict[str, Any]) -> None:
                 error_msg=f"default logger '{logger_name}' has unsupported keys: {sorted(unknown_logger_keys)}"
             )
 
+        log_file = logger_config.get("log_file")
+        if log_file is not None and not isinstance(log_file, str):
+            raise build_error(
+                StatusCode.COMMON_LOG_CONFIG_INVALID,
+                error_msg=f"default logger '{logger_name}' has an invalid 'log_file': expected a path string"
+            )
+
+        output = logger_config.get("output")
+        if output is not None and (not isinstance(output, list) or not all(isinstance(item, str) for item in output)):
+            raise build_error(
+                StatusCode.COMMON_LOG_CONFIG_INVALID,
+                error_msg=f"default logger '{logger_name}' has an invalid 'output': expected a list of strings"
+            )
+
 
 def load_default_backend_config(logging_config: Dict[str, Any]) -> Dict[str, Any]:
     normalized_config = normalize_default_logging_config(logging_config)
@@ -149,6 +166,7 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
         "backend": "default",
         "log_file": _resolve_log_file(log_path, configured_log_file),
         "output": copy.deepcopy(configured_output),
+        "lock_path": _get_lock_path(logging_config),
         "level": normalize_log_level(
             logging_config.get("level", DEFAULT_INNER_LOG_CONFIG.get("level", WARNING)), WARNING
         ),
@@ -162,7 +180,7 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
             "format",
             DEFAULT_INNER_LOG_CONFIG.get(
                 "format",
-                "%(asctime)s | %(log_type)s | %(trace_id)s | %(levelname)s | %(message)s",
+                "%(asctime)s.%(msecs)03d | %(levelname)s | %(log_type)s | %(correlation)s | %(message)s",
             ),
         ),
         "log_file_pattern": logging_config.get("log_file_pattern", DEFAULT_INNER_LOG_CONFIG.get("log_file_pattern")),
@@ -172,12 +190,33 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
         ),
     }
 
+    logger_config = _get_logger_config(logging_config, log_type)
+    if logger_config:
+        # The category's own file and outputs are more specific than the shared ones.
+        # A value left empty (``None`` in YAML) counts as not written.
+        if logger_config.get("log_file") is not None:
+            config["log_file"] = _resolve_log_file(log_path, logger_config["log_file"])
+        if logger_config.get("output") is not None:
+            config["output"] = copy.deepcopy(logger_config["output"])
+
     level_override = _get_logger_level_override(logging_config, log_type)
     if level_override is not None:
         config["level"] = level_override
 
     config["level"] = normalize_log_level(config["level"], WARNING)
     return config
+
+
+def _get_lock_path(logging_config: Dict[str, Any]) -> Optional[str]:
+    """Return the validated directory for rotation lock files, or ``None``.
+
+    Without it, each lock file is placed next to the log file it protects.
+    """
+    lock_path = logging_config.get("lock_path")
+    if not lock_path:
+        return None
+    normalize_and_validate_log_path(lock_path)
+    return lock_path
 
 
 def _get_log_path(logging_config: Dict[str, Any]) -> str:
@@ -196,13 +235,20 @@ def _resolve_log_file(log_path: str, log_file: str) -> str:
     return full_log_file
 
 
-def _get_logger_level_override(logging_config: Dict[str, Any], log_type: str) -> Optional[int]:
+def _get_logger_config(logging_config: Dict[str, Any], log_type: str) -> Optional[Dict[str, Any]]:
     loggers_config = logging_config.get("loggers")
     if not isinstance(loggers_config, dict):
         return None
 
     logger_config = loggers_config.get(log_type)
-    if not isinstance(logger_config, dict) or "level" not in logger_config:
+    if not isinstance(logger_config, dict):
+        return None
+    return logger_config
+
+
+def _get_logger_level_override(logging_config: Dict[str, Any], log_type: str) -> Optional[int]:
+    logger_config = _get_logger_config(logging_config, log_type)
+    if logger_config is None or "level" not in logger_config:
         return None
 
     return normalize_log_level(logger_config["level"], WARNING)

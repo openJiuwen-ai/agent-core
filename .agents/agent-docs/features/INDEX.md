@@ -24,11 +24,13 @@ generated: true
 | [agent_teams/security](#module-agent_teams-security) |
 | [core.runner.resources_manager](#module-core-runner-resources_manager) |
 | [core.session.tracer](#module-core-session-tracer) |
+| [core/common/logging](#module-core-common-logging) |
 | [core/context_engine](#module-core-context_engine) |
 | [core/events](#module-core-events) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/tool](#module-core-foundation-tool) |
 | [core/foundation/tool/mcp](#module-core-foundation-tool-mcp) |
+| [core/runner](#module-core-runner) |
 | [core/session](#module-core-session) |
 | [core/session/checkpointer](#module-core-session-checkpointer) |
 | [core/single_agent](#module-core-single_agent) |
@@ -48,6 +50,7 @@ generated: true
 | [harness/security](#module-harness-security) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/tools/browser_move](#module-harness-tools-browser_move) |
+| [harness/tools/shell](#module-harness-tools-shell) |
 | [harness/tools/browser_move/playwright_runtime](#module-harness-tools-browser_move-playwright_runtime) |
 | [harness/tools/shell/bash](#module-harness-tools-shell-bash) |
 | [harness_providers](#module-harness_providers) |
@@ -55,6 +58,7 @@ generated: true
 | [jiuwenswarm/extensions_v2/management](#module-jiuwenswarm-extensions_v2-management) |
 | [jiuwenswarm/server/runtime/agent_adapter](#module-jiuwenswarm-server-runtime-agent_adapter) |
 | [rsi/harness_rsi/evaluator](#module-rsi-harness_rsi-evaluator) |
+| [symphony](#module-symphony) |
 
 <a id="module-agent_evolving-trajectory"></a>
 
@@ -150,6 +154,7 @@ generated: true
 | [F_20261125_1927_team-create-harness-event](F_20261125_1927_team-create-harness-event.md) | F | Team 成员 Harness 创建事件 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) |
 | [F_20261203_2023_external-leader-native-fork](F_20261203_2023_external-leader-native-fork.md) | F | 外部 Leader 下从原生队友 fork | alan_cheng | [D-20261110-1839-leader-external-harness](../designs/active/D_20261110_1839_leader-external-harness/design.md) |
 | [F_20261205_1806_spawn-cli-agent-enum](F_20261205_1806_spawn-cli-agent-enum.md) | F | spawn_teammate 与内联成员的 cli_agent 枚举 | zhanglongmin | 无独立 D：设计在本特性对话内定稿（enum vs 动态描述行 vs STRINGS 插值的取舍见拒绝方案），动机源于 F_20261125_1927 的插件供给场景，无独立设计文档。 |
+| [F_20261221_1706_team-session-model-switch](F_20261221_1706_team-session-model-switch.md) | F | 团队跟随本次请求的会话模型：重建时换模型、原地替换、失败告警不再循环 | hh0205 | 无独立 D：方案已在工作区外的设计文档中由需求方逐项确认（集群模式切换模型 设计方案，2026-12-14），未在本仓库登记独立设计；本记录归档 agent-core 侧的实际实施与决策。 |
 | [F_20_human-agent-mailbox-unread-flip](agent_teams/F_20_human-agent-mailbox-unread-flip.md) | F | Human-Agent Mailbox: Flip Auto-Read Off | alan_cheng | 待核实 |
 | [F_21_external-agent-access](agent_teams/F_21_external-agent-access.md) | F | External Agent Access: skill+cli / mcp Wrappers | alan_cheng | 待核实 |
 | [F_21_team-completion-auto-pause](agent_teams/F_21_team-completion-auto-pause.md) | F | Team Completion Auto-Pause | alan_cheng | 待核实 |
@@ -301,6 +306,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261105_1405_otel-decorator-llm-telemetry](F_20261105_1405_otel-decorator-llm-telemetry.md) | F | 装饰器 llm span 遥测纯新增（弃外保内） | yidaaichixia | 无独立 D：方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。 |
 
+<a id="module-core-common-logging"></a>
+
+## core/common/logging
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261208_0105_log-category-file-and-multi-process-rotation](F_20261208_0105_log-category-file-and-multi-process-rotation.md) | F | 日志类别独立文件、多进程安全写入与统一行格式 | hh0205 | 无独立 D：按 JiuwenSwarm 仓库的《日志整改方案-第一二步》实施（用户已确认的方案，未在本仓登记设计文档），无独立设计。 |
+
 <a id="module-core-context_engine"></a>
 
 ## core/context_engine
@@ -317,6 +330,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D_20261125_1725_team-prompt-event-identity/design.md) |
 | [F_20261209_1010_subagent-compose-extension](F_20261209_1010_subagent-compose-extension.md) | F | 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 | 聪 | [D-20261204-1106-subagent-catalog-extension](../designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
+| [F_20261212_1818_telemetry-extension-events](F_20261212_1818_telemetry-extension-events.md) | F | 遥测 Event 与 Ops 扩展实施 | zhanglongmin | [D-20261210-1020-telemetry-extension-events](../designs/active/D-20261210-1020-telemetry-extension-events/design.md) |
 
 <a id="module-core-foundation-llm"></a>
 
@@ -336,6 +350,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
+| [F_20261208_0936_background-tool-execution](F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
 | [F_20261209_1900_browser-query-deadlines](F_20261209_1900_browser-query-deadlines.md) | F | 浏览器 Query 的分档与共享截止时间 | ShowHsiang | 无独立 D：两仓按已确认方案直接实施，无独立设计文档。 |
 
 <a id="module-core-foundation-tool-mcp"></a>
@@ -345,6 +360,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1654_mcp-server-tls](F_20261204_1654_mcp-server-tls.md) | F | MCP 传输按服务校验证书 | hemxzp | 无独立 D：按公仓 issue 7795 确认的范围直接实施。 |
+
+<a id="module-core-runner"></a>
+
+## core/runner
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261221_1706_team-session-model-switch](F_20261221_1706_team-session-model-switch.md) | F | 团队跟随本次请求的会话模型：重建时换模型、原地替换、失败告警不再循环 | hh0205 | 无独立 D：方案已在工作区外的设计文档中由需求方逐项确认（集群模式切换模型 设计方案，2026-12-14），未在本仓库登记独立设计；本记录归档 agent-core 侧的实际实施与决策。 |
 
 <a id="module-core-session"></a>
 
@@ -371,6 +394,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261125_1828_team-prompt-event-identity](F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](../designs/active/D_20261125_1725_team-prompt-event-identity/design.md) |
 | [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
+| [F_20261208_0936_background-tool-execution](F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
 | [F_20261215_1306_responses-separate-connector](F_20261215_1306_responses-separate-connector.md) | F | Responses phase 1: a separate ResponsesModelClient | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
 | [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
 
@@ -389,6 +413,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261104_1720_tool-execution-environment](F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
+| [F_20261208_0936_background-tool-execution](F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
 
 <a id="module-extension-management"></a>
 
@@ -417,6 +442,7 @@ generated: true
 | [F_20261112_1120_goal-assessment-isolation](F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](../designs/active/D_20261112_1120_goal-assessment-isolation/design.md) |
 | [F_20261123_1139_trajectory-sequence-store](F_20261123_1139_trajectory-sequence-store.md) | F | 演进轨迹消息序列共享 | zhangzhongteng | 无独立 D：依据用户在本次任务中提供并要求执行的方案，无独立 D 文件。 |
 | [F_20261123_1804_observability-export-gate](F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
+| [F_20261212_1818_telemetry-extension-events](F_20261212_1818_telemetry-extension-events.md) | F | 遥测 Event 与 Ops 扩展实施 | zhanglongmin | [D-20261210-1020-telemetry-extension-events](../designs/active/D-20261210-1020-telemetry-extension-events/design.md) |
 | [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
 
 <a id="module-extensions-tracer_otel"></a>
@@ -576,6 +602,13 @@ generated: true
 |---|---|---|---|---|
 | [F_20261029_1852_optional-handoff-and-resume](F_20261029_1852_optional-handoff-and-resume.md) | F | Optional browser handoff recovery and invocation-exit lifecycle | ShowHsiang | 无独立 D：Implements the approved consolidated multiversion report section 22 using existing browser contracts. |
 
+<a id="module-harness-tools-shell"></a>
+
+## harness/tools/shell
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261208_0936_background-tool-execution](F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
 <a id="module-harness-tools-browser_move-playwright_runtime"></a>
 
 ## harness/tools/browser_move/playwright_runtime
@@ -631,3 +664,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_0218_permission-rail-shield-cutover](F_20261204_0218_permission-rail-shield-cutover.md) | F | core 权限判定面切换 agent_shield manager（P2 第二批） | GYHHelloworld | 无独立 D：无独立 D：方案与裁决以外部文档《shield整合-任务规划.md》第 6/8 章硬约束与《P1-shield整合设计.md》§0/§4.2（P1-4 小设计，2026-12-03 评审通过）为依据，属 P2 阶段既定方案实施。 |
+
+<a id="module-symphony"></a>
+
+## symphony
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261221_1520_compose-experience](F_20261221_1520_compose-experience.md) | F | 编排经验与普通策略共用一次路由 | lin-xiaoyu | [D-20261221-1454-compose-experience](../designs/active/D-20261221-1454-compose-experience/design.md) |

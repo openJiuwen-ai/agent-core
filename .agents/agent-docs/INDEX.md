@@ -64,6 +64,8 @@ legacy_module_anchors:
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams/agent/agent_configurator.py`（files）<br>`openjiuwen/agent_teams/agent/team_agent.py`（files）<br>`openjiuwen/agent_teams/reliability/pending_rail.py`（files）<br>`openjiuwen/agent_teams/extensions/events.py`（files）<br>`openjiuwen/agent_teams/extensions/models.py`（files）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261207_1449_reliability-deferred-build-defects](bugfix/agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams/tools/models.py`（files）<br>`tests/unit_tests/agent_teams/test_database.py`（files）<br>`tests/unit_tests/agent_teams/test_meeting_publication_ids.py`（files）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261211_1651_meeting-mysql-longtext](bugfix/agent_teams/B_20261211_1651_meeting-mysql-longtext.md) | B | Widen meeting text columns on MySQL and MariaDB | Chu Phan Hien | 无独立 D：Targeted storage fix covered by the existing agent teams schema spec. |
 | <a id="module-harness"></a><a id="module-symphony"></a>`agent-teams`<br>`harness`<br>`symphony` | `openjiuwen/agent_teams/_member_io.py`（files）<br>`openjiuwen/agent_teams/agent/agent_configurator.py`（files）<br>`openjiuwen/agent_teams/agent/team_agent.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/agent_teams/harness/team_harness.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/agent_teams/schema/blueprint.py`（files）<br>`openjiuwen/agent_teams/spawn/inprocess_spawn.py`（files）<br>`openjiuwen/agent_teams/tools/team.py`（files）<br>`openjiuwen/harness/rails/skills/skill_use_rail.py`（files）<br>`openjiuwen/harness/schema/deep_agent_spec.py`（files）<br>`openjiuwen/symphony/discovery/directory_toolkit.py`（files）<br>`openjiuwen/symphony/discovery/skillfs.py`（files）<br>`openjiuwen/symphony/inventory.py`（files）<br>`openjiuwen/symphony/tree_engine.py`（files）<br>`tests/unit_tests/agent_teams/extensions/test_inprocess_member_wiring.py`（files）<br>`tests/unit_tests/agent_teams/test_team.py`（files）<br>`tests/unit_tests/harness/test_skill_mount.py`（files）<br>`tests/unit_tests/symphony/test_runtime_config_integration.py`（files） | [B_20261216_1145_skill-retrieval-loop](bugfix/agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
+| `agent-teams` | `openjiuwen/agent_teams/tools/task_manager.py`（files）<br>`openjiuwen/agent_teams/tools/database/task_dao.py`（files）<br>`openjiuwen/agent_teams/tools/tool_task.py`（files）<br>`tests/unit_tests/agent_teams/agent/test_directed_assignment_notice.py`（files）<br>`tests/unit_tests/agent_teams/agent/test_team_scheduler.py`（files）<br>`tests/unit_tests/agent_teams/test_task_manager.py`（files）<br>`tests/unit_tests/agent_teams/test_hitt.py`（files） | [B_20261220_1542_reassigned-work-claimable](bugfix/agent_teams/B_20261220_1542_reassigned-work-claimable.md) | B | 执行中任务改派后替补未开工 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
+| `agent-teams` | `openjiuwen/agent_teams/agent/coordination/kernel.py`（files）<br>`openjiuwen/agent_teams/agent/coordination/handlers/task_board.py`（files）<br>`openjiuwen/agent_teams/i18n.py`（files）<br>`openjiuwen/agent_teams/tools/task_manager.py`（files）<br>`tests/unit_tests/agent_teams/agent/test_directed_assignment_notice.py`（files） | [B_20261220_1541_resume-owned-team-work](bugfix/agent_teams/B_20261220_1541_resume-owned-team-work.md) | B | 团队暂停恢复后原成员未续跑在手任务 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
 | <a id="module-context-engine"></a>`agent-foundation/context-engine` | `openjiuwen/core/context_engine/context/context_utils.py`（files）<br>`openjiuwen/core/context_engine/processor/offloader/message_offloader.py`（files）<br>`tests/unit_tests/core/context_engine/test_message_offloader.py`（files） | [B_20261215_2030_interrupted-round-offload](bugfix/context-engine/B_20261215_2030_interrupted-round-offload.md) | B | 中断历史缺少最终回复时的旧轮卸载 | alan_cheng | 无独立 D：修复 keep_last_round 既有约束，无新增公开契约。 |
 | <a id="module-core-session"></a><a id="module-core-context_engine"></a><a id="module-core-controller"></a><a id="module-core-runner-drunner-dmessage_queue"></a><a id="module-extensions-a2a"></a>`agent-foundation/session`（历史登记映射）<br>`agent-foundation/context-engine`（历史登记映射）<br>`agent-foundation/controller`（历史登记映射）<br>`agent-foundation/message-queue`（历史登记映射）<br>`a2a`（历史登记映射） | `openjiuwen/core/session/session_controller/scope.py`（files）<br>`openjiuwen/core/session/session_controller/chain_session.py`（files）<br>`openjiuwen/core/session/vcs/models.py`（files）<br>`openjiuwen/core/session/vcs/delta.py`（files）<br>`openjiuwen/core/session/vcs/adapter.py`（files）<br>`openjiuwen/core/context_engine/context_engine.py`（files）<br>`openjiuwen/core/controller/modules/intent_recognizer.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_serializer.py`（files）<br>`openjiuwen/core/runner/runner_config.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_queue_factory.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_queue_fake.py`（files）<br>`openjiuwen/extensions/message_queue/message_queue_pulsar.py`（files）<br>`openjiuwen/extensions/a2a/a2a_agent_executor.py`（files）<br>`openjiuwen/core/session`（历史模块声明）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/core/controller`（历史模块声明）<br>`openjiuwen/core/runner/drunner/dmessage_queue`（历史模块声明）<br>`openjiuwen/extensions/a2a`（历史模块声明） | [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
 | `agent-foundation/context-engine`（历史登记映射）<br>`harness`（历史登记映射）<br>`agent-teams`（历史登记映射） | `openjiuwen/core/context_engine/context/cancellation.py`（files）<br>`openjiuwen/core/context_engine/context/context.py`（files）<br>`openjiuwen/core/context_engine/context/processor_state_recorder.py`（files）<br>`openjiuwen/core/context_engine/context/context_state.py`（files）<br>`openjiuwen/core/context_engine/context_engine/__init__.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/extensions/observability/runtime.py`（files）<br>`tests/unit_tests/core/context_engine/test_cancellation_cause.py`（files）<br>`tests/unit_tests/core/context_engine/test_context_compression_state_stream.py`（files）<br>`tests/unit_tests/harness/test_deep_agent_abort_cancellation_cause.py`（files）<br>`tests/unit_tests/agent_teams/runtime/test_manager.py`（files）<br>`tests/unit_tests/agent_teams/harness/test_abort.py`（files）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/harness`（历史模块声明）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261104_2030_cancellation-cause-lifecycle](bugfix/core_runtime/B_20261104_2030_cancellation-cause-lifecycle.md) | B | 压缩取消一律误报 failed 及标记生命周期残留窗口缺陷 | CharlesWang2030 | 无独立 D：c4e52b7c 引入 cancellation cause 注册表属于常规缺陷修复，未归档独立设计；本次为对该提交检视发现的标记生命周期缺陷的后续修复，沿用注册表现有契约（TTL、非消费式 resolve、前缀继承）。 |
@@ -74,6 +76,7 @@ legacy_module_anchors:
 | `agent-foundation/llm`（历史登记映射） | `openjiuwen/core/foundation/llm/reasoning_profiles.py`（files）<br>`openjiuwen/core/foundation/llm/reasoning.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_reasoning_profiles.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_reasoning_resolver.py`（files）<br>`core/foundation/llm`（历史模块声明） | [B_20261116_1636_glm53-flash-reasoning-levels](bugfix/core_runtime/B_20261116_1636_glm53-flash-reasoning-levels.md) | B | GLM-5.3-Flash 推理强度与禁用编码修复 | lizhiyuan | 无独立 D：用户已确认继续采用端点/模型族静态能力表；本次仅补齐既有 Zhipu 配置的一个模型族，无独立设计。 |
 | `agent-foundation/llm`（历史登记映射） | `openjiuwen/core/foundation/llm/request_context.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/anthropic_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_account_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/utils/request_parameter_fallback.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_transport.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_utils.py`（files）<br>`openjiuwen/symphony/README.md`（files）<br>`tests/unit_tests/symphony/test_model_temperature_fallback.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明） | [B_20261116_1708_symphony-temperature-fallback](bugfix/core_runtime/B_20261116_1708_symphony-temperature-fallback.md) | B | Symphony 构图在模型拒绝温度参数后恢复 | lin-xiaoyu | 无独立 D：按已确认的发布线补丁方案扩展已有请求参数回退。 |
 | <a id="module-core-workflow"></a>`workflow`（文档级关联） | `openjiuwen/core/workflow/workflow.py`（files）<br>`tests/unit_tests/core/component/test_sub_workflow_comp.py`（files）<br>`openjiuwen/core/workflow`（历史模块声明） | [B_20261116_2246_subworkflow-stream-batch-mode](bugfix/core_runtime/B_20261116_2246_subworkflow-stream-batch-mode.md) | B | 子工作流默认批式配置被流式边调用时 _sub_stream 必崩的缩进缺陷 | CharlesWang2030 | 无独立 D：常规缺陷修复，未归档独立设计；修复方案在 CORE-02 问题分析归档中确认（缩进修正 + 批式回退），沿用 _sub_invoke 既有批式返回契约，无新增公开 API。 |
+| <a id="module-core-foundation-tool"></a>待映射（原声明：`openjiuwen/core/foundation/tool`） | `openjiuwen/core/foundation/tool/utils/callable_schema_extractor.py`（files）<br>`tests/unit_tests/core/foundation/tool/test_enum_schema.py`（files）<br>`openjiuwen/core/foundation/tool`（历史模块声明） | [B_20261118_1133_tool-enum-schema](bugfix/core_runtime/B_20261118_1133_tool-enum-schema.md) | B | 工具枚举参数的 JSON 类型推断修复 | liaojunzhuo-sefonsoft | 无独立 D：单模块修复既有 Enum 类型注解的 Schema 生成错误，不新增公开接口或改变枚举合法值契约。 |
 | <a id="module-tests-unit_tests-agent-react_agent"></a>不适用（辅助/治理范围） | `tests/unit_tests/agent/react_agent/test_turn_step_event_integration.py`（files）<br>`tests/unit_tests/agent/react_agent`（历史模块声明） | [B_20261118_1219_turn-step-runtime-cleanup](bugfix/core_runtime/B_20261118_1219_turn-step-runtime-cleanup.md) | B | turn.step 测试会话绑定泄漏导致 PR 门禁偶发失败 | liaojunzhuo-sefonsoft | 无独立 D：修复既有测试的资源清理与隔离，不改变生产代码或公开契约，无需独立设计。 |
 | <a id="module-core"></a>`workflow`（文档级关联） | `openjiuwen/core/workflow/_workflow.py`（files）<br>`tests/unit_tests/core/workflow/test_workflow.py`（files）<br>`openjiuwen/core`（历史模块声明） | [B_20261126_2110_single-component-exception-config](bugfix/core_runtime/B_20261126_2110_single-component-exception-config.md) | B | 单组件直调错误路径被 AttributeError 掩盖原始组件异常 | linghb | 无独立 D：对单组件直调路径的对齐性修复,不改变任何契约,无需独立设计。 |
 | `retrieval`（文档级关联） | `openjiuwen/core/retrieval/embedding/dashscope_embedding.py`（files）<br>`tests/unit_tests/core/retrieval/embedding/test_dashscope_embedding.py`（files）<br>`openjiuwen/core`（历史模块声明） | [B_20261126_2185_dashscope-connector-ownership](bugfix/core_runtime/B_20261126_2185_dashscope-connector-ownership.md) | B | DashscopeEmbedding 共享 TCPConnector 被首个 ClientSession 关闭 | linghb | 无独立 D：单参数修复,不改变契约与公开接口,无需独立设计。 |
@@ -81,12 +84,14 @@ legacy_module_anchors:
 | <a id="module-core-session-checkpointer"></a>`agent-foundation/session`（历史登记映射） | `openjiuwen/core/session/checkpointer/inmemory.py`（files）<br>`openjiuwen/core/session/checkpointer`（历史模块声明） | [B_20261127_1537_pymilvus-dead-import](bugfix/core_runtime/B_20261127_1537_pymilvus-dead-import.md) | B | 删除 inmemory checkpointer 的未使用 pymilvus 导入 | Huazijiayou | 无独立 D：单行未使用导入删除，无独立设计文档。 |
 | <a id="module-core-single_agent"></a>`single-agent`（文档级关联） | `openjiuwen/core/single_agent/ability_manager.py`（files）<br>`tests/unit_tests/core/single_agent/test_ability_call_timeout.py`（files）<br>`openjiuwen/core/single_agent`（历史模块声明） | [B_20261127_1737_traced-tool-timeout](bugfix/core_runtime/B_20261127_1737_traced-tool-timeout.md) | B | 调用追踪导致 Bash 自定义超时失效 | MengHan18 | 无独立 D：修复已有工具调用预算契约，无新增 API 或独立设计。 |
 | <a id="module-core-common-security"></a><a id="module-harness-security"></a><a id="module-harness-tools-worktree"></a>`agent-foundation/common-security`（文档级关联）<br>`agent-foundation/session`（历史登记映射）<br>`harness`（历史登记映射） | `tests/unit_tests/core/common/security/test_security_url_utils.py`（files）<br>`tests/unit_tests/core/session/checkpointer/test_inmemory_checkpointer.py`（files）<br>`tests/unit_tests/harness/security/test_literal_shell_permissions.py`（files）<br>`tests/unit_tests/harness/tools/worktree/test_backend.py`（files）<br>`tests/unit_tests/harness/tools/worktree/test_manager.py`（files）<br>`openjiuwen/harness/tools/worktree/git.py`（files）<br>`openjiuwen/core/common/security`（历史模块声明）<br>`openjiuwen/core/session/checkpointer`（历史模块声明）<br>`openjiuwen/harness/security`（历史模块声明）<br>`openjiuwen/harness/tools/worktree`（历史模块声明） | [B_20261203_0012_windows-test-env-platform-gating](bugfix/core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
-| <a id="module-core-foundation-tool"></a>`agent-foundation/llm`（历史登记映射）<br>`agent-foundation/tooling`（文档级关联）<br>`single-agent`（文档级关联） | `openjiuwen/core/foundation/llm/utils/request_sanitizer.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_utils.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/anthropic_model_client.py`（files）<br>`openjiuwen/core/foundation/tool/base.py`（files）<br>`openjiuwen/core/foundation/tool/mcp/base.py`（files）<br>`openjiuwen/core/single_agent/ability_manager.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明）<br>`openjiuwen/core/foundation/tool`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明） | [B_20261203_1653_empty-text-provider-boundary](bugfix/core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
+| `agent-foundation/llm`（历史登记映射）<br>`agent-foundation/tooling`（文档级关联）<br>`single-agent`（文档级关联） | `openjiuwen/core/foundation/llm/utils/request_sanitizer.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_utils.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/anthropic_model_client.py`（files）<br>`openjiuwen/core/foundation/tool/base.py`（files）<br>`openjiuwen/core/foundation/tool/mcp/base.py`（files）<br>`openjiuwen/core/single_agent/ability_manager.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明）<br>`openjiuwen/core/foundation/tool`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明） | [B_20261203_1653_empty-text-provider-boundary](bugfix/core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
 | `agent-foundation/llm`（历史登记映射）<br>`single-agent`（文档级关联） | `openjiuwen/core/foundation/llm/model_clients/base_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`tests/unit_tests/core/foundation/llm/test_openai_affinity_gateway.py`（files）<br>`tests/unit_tests/core/single_agent/test_context_usage_events.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明） | [B_20261204_1124_affinity-stream-usage](bugfix/core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
 | <a id="module-core-foundation-store-kv"></a>待映射（原声明：`openjiuwen/core/foundation/store/kv`） | `openjiuwen/core/foundation/store/kv/db_based_kv_store.py`（files）<br>`tests/unit_tests/core/foundation/store/kv/test_db_based_kv_store.py`（files）<br>`openjiuwen/core/foundation/store/kv`（历史模块声明） | [B_20261211_1635_kv-exclusive-set-plain-json-payload](bugfix/core_runtime/B_20261211_1635_kv-exclusive-set-plain-json-payload.md) | B | exclusive_set 在键持有普通 JSON 值时崩溃或错误接管 | chenghui0417 | 无独立 D：对既有 exclusive_set 契约的防御性修复，与同仓 get() / ShelveStore 的既有口径对齐，无独立设计。 |
+| <a id="module-graph-store"></a>待映射（原声明：`graph/store`） | `openjiuwen/core/graph/store/serde.py`（files）<br>`openjiuwen/core/graph/store/__init__.py`（files）<br>`openjiuwen/core/session/checkpointer/persistence.py`（files）<br>`openjiuwen/core/session/checkpointer/step_storage.py`（files）<br>`openjiuwen/core/session/checkpointer/inmemory.py`（files）<br>`openjiuwen/extensions/checkpointer/redis/storage.py`（files）<br>`tests/unit_tests/core/graph/test_serde.py`（files）<br>`tests/unit_tests/core/session/checkpointer/test_restricted_unpickling_recovery.py`（files）<br>`graph/store`（历史模块声明） | [B_20261217_2218_pickle-rce](bugfix/graph-store/B_20261217_2218_pickle-rce.md) | B | Checkpoint 状态反序列化任意代码执行修复记录 | zhangzj | 无独立 D：明确的安全缺陷修复，无独立设计文档。 |
 | <a id="module-core-graph"></a>待映射（原声明：`openjiuwen/core/graph`） | `openjiuwen/core/graph/vertex.py`（files）<br>`tests/unit_tests/core/graph/test_vertex_retry.py`（files）<br>`docs/zh/2.开发指南/工作流/构建工作流.md`（files）<br>`openjiuwen/core/graph`（历史模块声明） | [B_20261215_1459_vertex-zero-timeout-contract](bugfix/core_runtime/B_20261215_1459_vertex-zero-timeout-contract.md) | B | 节点 timeout=0 被判为立即超时，与零值及负值表示不限制超时的契约不一致 | huangyuzhe | 无独立 D：实现向已文档化契约对齐的局部修复，不改变公开契约，无需独立设计。 |
 | 待映射（原声明：`openjiuwen/core/single_agent`）<br>`agent-foundation/llm`（历史登记映射） | `openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/__init__.py`（files）<br>`tests/unit_tests/agent/react_agent/test_react_agent_session_header.py`（files）<br>`openjiuwen/core/single_agent`（历史模块声明）<br>`openjiuwen/core/foundation/llm`（历史模块声明） | [B_20261216_1309_responses-session-header](bugfix/core_runtime/B_20261216_1309_responses-session-header.md) | B | Agent runs in Responses mode never sent the session id | AlbertYulius | 无独立 D：No design covers this fix. The bug was found while working on the Responses API (issue #2898), and this fix is separate from that work. |
 | 待映射（原声明：`openjiuwen/core/sys_operation`） | `openjiuwen/core/sys_operation/_process_owner.py`（files）<br>`tests/unit_tests/core/sys_operation/test_process_owner.py`（files）<br>`openjiuwen/core/sys_operation`（历史模块声明） | [B_20261221_0939_posix-guardian-reaping-sandbox-procfs](bugfix/core_runtime/B_20261221_0939_posix-guardian-reaping-sandbox-procfs.md) | B | OHOS 平台串未走 procfs 分支致 shell guardian 永不回收、进程配额耗尽 | dufengyang | 无独立 D：针对 _posix_members 平台路由的定向修复（平台串枚举加入 ohos），不改条目级 fail-safe 契约，日常明确修复，无独立设计。 |
+| <a id="module-system-operations"></a>`agent-foundation/system-operations` | `openjiuwen/core/sys_operation/local/shell_operation.py`（files）<br>`tests/unit_tests/core/sys_operation/test_shell_ownership.py`（files）<br>`tests/unit_tests/harness/tools/test_bash_background_runtime.py`（files） | [B_20261221_1957_windows-managed-shell-launcher](bugfix/core_runtime/B_20261221_1957_windows-managed-shell-launcher.md) | B | Windows 宿主启动器下受管 Shell 无法启动 | Asker9527 | 无独立 D：恢复现有受管 Shell 的进程树回收契约，无独立设计。 |
 | <a id="module-harness-subagents"></a><a id="module-harness-tools-subagent"></a><a id="module-harness-tools-browser_move-decision"></a>`harness/subagents`（历史登记映射）<br>`harness/browser-automation`（历史登记映射） | `openjiuwen/harness/subagents/browser_agent.py`（files）<br>`openjiuwen/harness/tools/subagent/task_tool.py`（files）<br>`tests/unit_tests/harness/test_deep_agent_terminal_stream.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_fact_handoff.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_shared_state_delivery.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_local_intent_readers.py`（files）<br>`openjiuwen/harness/subagents`（历史模块声明）<br>`openjiuwen/harness/tools/subagent`（历史模块声明）<br>`openjiuwen/harness/tools/browser_move/decision`（历史模块声明） | [B_20261102_1733_browser-pr-contract-review](bugfix/harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
 | `harness`（历史登记映射） | `openjiuwen/core/sys_operation/sys_operation.py`（files）<br>`openjiuwen/harness/tools/shell/_output_directory.py`（files）<br>`openjiuwen/harness/tools/shell/bash/_output.py`（files）<br>`openjiuwen/harness/tools/shell/bash/_tool.py`（files）<br>`openjiuwen/harness/tools/shell/powershell/_output.py`（files）<br>`openjiuwen/harness/tools/shell/powershell/_tool.py`（files）<br>`tests/unit_tests/harness/tools/test_shell_output_sandbox.py`（files）<br>`tests/unit_tests/harness/tools/test_bash/test_output.py`（files）<br>`tests/unit_tests/harness/tools/test_powershell/test_output.py`（files）<br>`tests/unit_tests/core/sys_operation/test_sys_operation.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261111_2006_sandbox-shell-output](bugfix/harness/B_20261111_2006_sandbox-shell-output.md) | B | 本地沙箱内回读 Shell 超长输出 | 羿寒 王 | 无独立 D：按已确认的沙箱内存储方案修复现有工具结果回读契约。 |
 | `harness`（历史登记映射） | `openjiuwen/harness/rails/memory/jiuwen_memory_rail.py`（files）<br>`tests/unit_tests/harness/rails/test_jiuwen_memory_rail.py`（files）<br>`tests/unit_tests/harness/rails/test_jiuwen_memory_interrupts.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261114_1107_interactive-memory-turn](bugfix/harness/B_20261114_1107_interactive-memory-turn.md) | B | 交互式中断恢复后记忆丢失修复 | robin1217 | 无独立 D：本次按对话中确认的 D3 收敛方案修复，未建立独立 D 文档；外部 F08 的 D3 是决策编号，不是设计资产标识。 |
@@ -128,6 +133,7 @@ legacy_module_anchors:
 | `harness`（历史登记映射） | `openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/harness/manifest/meta_elements.py`（files）<br>`openjiuwen/harness/subagent_compose.py`（files）<br>`openjiuwen/harness/schema/config.py`（files）<br>`openjiuwen/harness/schema/deep_agent_spec.py`（files）<br>`openjiuwen/harness/rails/sys_operation_rail.py`（files）<br>`tests/unit_tests/harness/test_subagent_compose.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261214_1722_subagent-hot-reload](bugfix/harness/B_20261214_1722_subagent-hot-reload.md) | B | 子智能体热重载残留旧配置、能力绑定和待登记项 | 聪 | [D-20261204-1106-subagent-catalog-extension](designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
 | `harness`（历史登记映射） | `openjiuwen/harness/tools/filesystem.py`（files）<br>`tests/unit_tests/harness/tools/test_rg_binary.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261215_0954_powershell-grep-rg](bugfix/harness/B_20261215_0954_powershell-grep-rg.md) | B | Windows PowerShell 下 GrepTool 调用 ripgrep 失败 | yangzequ | 无独立 D：明确的 Windows PowerShell 兼容性修复，属于现有 GrepTool 工具契约内的失败语义修正，未建立独立 D 文档。 |
 | `harness`（历史登记映射） | `openjiuwen/harness/resources/builtin_rules.yaml`（files）<br>`tests/unit_tests/harness/security/test_builtin_rules.py`（files）<br>`openjiuwen/harness/security`（历史模块声明） | [B_20261216_1530_registry-regex-backtracking](bugfix/harness/B_20261216_1530_registry-regex-backtracking.md) | B | shell_registry_delete 正则嵌套量词导致指数回溯，阻塞权限判定 | liangfuqi | 无独立 D：只修正内置命令行规则的写法，不改权限三态、规则集合、严重度或判定优先级，无独立设计。 |
+| `harness`（历史登记映射） | `openjiuwen/harness/skills/mount.py`（files）<br>`openjiuwen/harness/rails/skills/skill_use_rail.py`（files）<br>`tests/unit_tests/harness/test_skill_mount.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [B_20261220_1349_skill-frontmatter-fences](bugfix/harness/B_20261220_1349_skill-frontmatter-fences.md) | B | 已安装的Skill在Harness校验或目录展示中丢失元数据 | yangchunwanwusheng | 无独立 D：修正Harness读取现有SKILL.md格式时的边界判断，沿用安装、校验和目录读取契约。 |
 | <a id="module-observability"></a>`observability` | `openjiuwen/extensions/observability/otlp_codec.py`（files）<br>`tests/unit_tests/extensions/observability/test_import_boundary.py`（files） | [B_20261212_1248_optional-otlp-exporter](bugfix/observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
 | <a id="module-extensions"></a>`agent-foundation/sandbox`（文档级关联） | `openjiuwen/extensions/sys_operation/sandbox/providers/aio.py`（files）<br>`tests/unit_tests/core/sys_operation/sandbox/test_aio_provider_contract.py`（files）<br>`openjiuwen/extensions`（历史模块声明） | [B_20261126_2140_aio-provider-contract](bugfix/openjiuwen/B_20261126_2140_aio-provider-contract.md) | B | AIO sandbox provider 忽略 overwrite 与 cwd 契约并用 chunk_size 截断读取 | linghb | 无独立 D：对 AIO provider 与兄弟 provider 契约对齐的修复,不改变公共接口,无需独立设计。 |
 | `agent-foundation/sandbox`（文档级关联） | `openjiuwen/extensions/sys_operation/sandbox/providers/jiuwenbox.py`（files）<br>`tests/unit_tests/extensions/sys_operation/sandbox/test_jiuwenbox_kill_process_group.py`（files）<br>`openjiuwen/extensions`（历史模块声明） | [B_20261126_2165_jiuwenbox-windows-killpg](bugfix/openjiuwen/B_20261126_2165_jiuwenbox-windows-killpg.md) | B | jiuwenbox 本地超时清理在 Windows 上因 AttributeError 失效留下孤儿进程 | linghb | 无独立 D：单点异常类型修正,不改变任何契约,无需独立设计。 |
@@ -144,6 +150,7 @@ legacy_module_anchors:
 | <a id="module-workflow"></a>`workflow` | `openjiuwen/core/graph/pregel/task.py`（files）<br>`openjiuwen/core/graph/pregel/engine.py`（files）<br>`openjiuwen/core/graph/graph.py`（files）<br>`tests/unit_tests/core/graph/test_task.py`（files）<br>`tests/unit_tests/core/graph/test_pregel.py`（files） | [B_20261218_1133_pregel-node-cancellation](bugfix/workflow/B_20261218_1133_pregel-node-cancellation.md) | B | Pregel节点取消后并行任务继续运行且无法恢复 | yangchunwanwusheng | 无独立 D：沿用图执行器的失败收尾与检查点恢复机制，区分节点取消和调用方取消整张图。 |
 | `harness` | —（未声明） | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) | D | 工具操作撤销清单设计方案 | Song Haoran | — |
 | <a id="module-core-events"></a><a id="module-jiuwenswarm-server-runtime"></a><a id="module-jiuwenswarm-agents-swarm"></a>待映射（原声明：`core/events`）<br>待映射（原声明：`core/extension`）<br>`harness`<br>待映射（原声明：`jiuwenswarm/server/runtime`）<br>待映射（原声明：`jiuwenswarm/agents/swarm`） | `core/events`（历史模块声明）<br>`core/extension`（历史模块声明）<br>`jiuwenswarm/server/runtime`（历史模块声明）<br>`jiuwenswarm/agents/swarm`（历史模块声明） | [D-20261204-1106-subagent-catalog-extension](designs/active/D-20261204-1106-subagent-catalog-extension/design.md) | D | 扩展包增删 SubAgent 的事件扩展方案 | 聪 | — |
+| `symphony` | `openjiuwen/symphony/graph_engine.py`（files）<br>`openjiuwen/symphony/orchestration/contracts.py`（files）<br>`openjiuwen/symphony/orchestration/routing.py`（files）<br>`openjiuwen/symphony/orchestration/service.py`（files） | [D-20261221-1454-compose-experience](designs/active/D-20261221-1454-compose-experience/design.md) | D | Symphony 编排经验统一路由 | lin-xiaoyu | — |
 | `agent-teams/swarmflow`（历史登记映射） | `agent_teams/workflow`（历史模块声明） | [SDD-0014](designs/active/D_20260817_swarmflow-session-fork/design.md) | D | SwarmFlow 有状态会话 fork（agent_session 上下文继承） | @sodawlh | — |
 | `agent-teams`（历史登记映射）<br>`harness`（文档级关联）<br>`external-harness`（文档级关联） | `agent_teams`（历史模块声明）<br>`harness_providers`（历史模块声明） | [D-20261110-1839-leader-external-harness](designs/active/D_20261110_1839_leader-external-harness/design.md) | D | Leader 三方 Harness 插拔设计方案 | alan_cheng | — |
 | `agent-teams`（历史登记映射）<br>`harness` | `agent_teams`（历史模块声明） | [D-20261110-1903-team-goal-mode](designs/active/D_20261110_1903_team-goal-mode/design.md) | D | Team Leader 与成员 Goal 模式设计方案 | alan_cheng | — |
@@ -264,6 +271,8 @@ legacy_module_anchors:
 | `harness`（历史登记映射）<br>待映射（原声明：`openjiuwen/harness/rails/security`） | `openjiuwen/harness/security/ask_presentation.py`（files）<br>`openjiuwen/harness/security/__init__.py`（files）<br>`openjiuwen/harness/security/patterns.py`（files）<br>`openjiuwen/harness/security/host.py`（files）<br>`openjiuwen/harness/rails/security/tool_security_rail.py`（files）<br>`openjiuwen/harness/security`（历史模块声明）<br>`openjiuwen/harness/rails/security`（历史模块声明） | [F_20261204_1224_permission-engine-p4-final-removal](features/F_20261204_1224_permission-engine-p4-final-removal.md) | F | P4 第二批收尾：ask_presentation 宿主化与 permission_engine 整目录删除 | GYHHelloworld | 无独立 D：无独立 D：主 agent 裁决走方案 a（ask_presentation 原样迁宿主侧换 shield 数据源），延续 F_20261204_1005 的既定删除清单。 |
 | <a id="module-core-foundation-tool-mcp"></a>`agent-foundation/tooling/mcp`（文档级关联） | `openjiuwen/core/foundation/tool/mcp/client/mcp_client.py`（files）<br>`openjiuwen/core/foundation/tool/mcp`（历史模块声明） | [F_20261204_1654_mcp-server-tls](features/F_20261204_1654_mcp-server-tls.md) | F | MCP 传输按服务校验证书 | hemxzp | 无独立 D：按公仓 issue 7795 确认的范围直接实施。 |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams/tools/tool_member.py`（files）<br>`openjiuwen/agent_teams/tools/tool_task.py`（files）<br>`openjiuwen/agent_teams`（历史模块声明） | [F_20261205_1806_spawn-cli-agent-enum](features/F_20261205_1806_spawn-cli-agent-enum.md) | F | spawn_teammate 与内联成员的 cli_agent 枚举 | zhanglongmin | 无独立 D：设计在本特性对话内定稿（enum vs 动态描述行 vs STRINGS 插值的取舍见拒绝方案），动机源于 F_20261125_1927 的插件供给场景，无独立设计文档。 |
+| 待映射（原声明：`openjiuwen/core/foundation/tool`）<br>待映射（原声明：`openjiuwen/core/single_agent`）<br>待映射（原声明：`openjiuwen/core/sys_operation`）<br>待映射（原声明：`openjiuwen/harness/tools/shell`） | `openjiuwen/core/single_agent/tool_registry.py`（files）<br>`openjiuwen/core/single_agent/tool_runtime.py`（files）<br>`openjiuwen/core/single_agent/ability_manager.py`（files）<br>`openjiuwen/core/single_agent/background_notices.py`（files）<br>`openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/harness/schema/config.py`（files）<br>`openjiuwen/harness/schema/interaction.py`（files）<br>`openjiuwen/core/sys_operation/managed_shell.py`（files）<br>`openjiuwen/core/sys_operation/local/shell_operation.py`（files）<br>`openjiuwen/harness/tools/shell/bash/_tool.py`（files）<br>`openjiuwen/harness/prompts/tools/bash.py`（files）<br>`openjiuwen/harness/tools/shell/powershell/_tool.py`（files）<br>`openjiuwen/harness/prompts/tools/powershell.py`（files）<br>`openjiuwen/core/foundation/tool`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明）<br>`openjiuwen/core/sys_operation`（历史模块声明）<br>`openjiuwen/harness/tools/shell`（历史模块声明） | [F_20261208_0936_background-tool-execution](features/F_20261208_0936_background-tool-execution.md) | F | 后台工具执行实施记录 | dingchi | 无独立 D：依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。 |
+| <a id="module-core-common-logging"></a>待映射（原声明：`openjiuwen/core/common/logging`） | `openjiuwen/core/common/logging/default/config_provider.py`（files）<br>`openjiuwen/core/common/logging/default/default_impl.py`（files）<br>`openjiuwen/core/common/logging/default/constant.py`（files）<br>`openjiuwen/core/common/logging/CLAUDE.md`（files）<br>`tests/unit_tests/core/common/log/test_logger.py`（files）<br>`tests/unit_tests/core/common/log/test_safe_rotating_handler.py`（files）<br>`tests/unit_tests/core/common/log/test_log_line_format.py`（files）<br>`tests/unit_tests/core/common/log/test_multi_process_rotation.py`（files）<br>`openjiuwen/core/common/logging`（历史模块声明） | [F_20261208_0105_log-category-file-and-multi-process-rotation](features/F_20261208_0105_log-category-file-and-multi-process-rotation.md) | F | 日志类别独立文件、多进程安全写入与统一行格式 | hh0205 | 无独立 D：按 JiuwenSwarm 仓库的《日志整改方案-第一二步》实施（用户已确认的方案，未在本仓登记设计文档），无独立设计。 |
 | `harness/subagents`（历史登记映射）<br>`harness/browser-automation`（历史登记映射） | `openjiuwen/harness/subagents/browser_agent.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/runtime.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_jev_integration.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_tool_ownership.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_create_browser_agent.py`（files）<br>`openjiuwen/harness/subagents`（历史模块声明）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime`（历史模块声明） | [F_20261208_1357_browser-tool-ownership](features/F_20261208_1357_browser-tool-ownership.md) | F | 并发浏览器子代理工具所有权隔离 | ShowHsiang | 无独立 D：按用户确认的 jiuwenswarm issue 14233 现场分析修复现有所有权与任务清理契约，无独立设计。 |
 | `harness`（历史登记映射） | `openjiuwen/harness/revert/manager.py`（files）<br>`openjiuwen/harness/revert/store.py`（files）<br>`tests/unit_tests/harness/revert/test_session_purge.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [F_20261208_1655_revert-session-purge](features/F_20261208_1655_revert-session-purge.md) | F | 按会话持有和回收撤销数据 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
 | <a id="module-jiuwenswarm-agents-harness"></a><a id="module-jiuwenswarm-server-runtime-agent_adapter"></a><a id="module-jiuwenswarm-extensions_v2-management"></a>待映射（原声明：`openjiuwen/core/events`）<br>`harness`（历史登记映射）<br>待映射（原声明：`jiuwenswarm/agents/harness`）<br>待映射（原声明：`jiuwenswarm/server/runtime/agent_adapter`）<br>待映射（原声明：`jiuwenswarm/extensions_v2/management`） | `openjiuwen/core/events/builtins/event_types/subagent_events.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/harness/rails/sys_operation_rail.py`（files）<br>`openjiuwen/harness/subagent_compose.py`（files）<br>`openjiuwen/harness/schema/deep_agent_spec.py`（files）<br>`openjiuwen/harness/schema/config.py`（files）<br>`openjiuwen/harness/extension_binder.py`（files）<br>`openjiuwen/harness/resources/extension_resolver.py`（files）<br>`openjiuwen/harness/resources/extension_loader.py`（files）<br>`openjiuwen/harness/manifest/meta_elements.py`（files）<br>`openjiuwen/harness/manifest/builtin_elements.py`（files）<br>`openjiuwen/harness/rails/skills/package_skill_rail.py`（files）<br>`tests/unit_tests/harness/test_subagent_compose.py`（files）<br>`openjiuwen/core/events`（历史模块声明）<br>`openjiuwen/harness`（历史模块声明）<br>`jiuwenswarm/agents/harness`（历史模块声明）<br>`jiuwenswarm/server/runtime/agent_adapter`（历史模块声明）<br>`jiuwenswarm/extensions_v2/management`（历史模块声明） | [F_20261209_1010_subagent-compose-extension](features/F_20261209_1010_subagent-compose-extension.md) | F | 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 | 聪 | [D-20261204-1106-subagent-catalog-extension](designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
@@ -272,6 +281,8 @@ legacy_module_anchors:
 | `agent-foundation/llm`（历史登记映射）<br>待映射（原声明：`openjiuwen/core/single_agent`） | `openjiuwen/core/foundation/llm/__init__.py`（files）<br>`openjiuwen/core/foundation/llm/model.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/__init__.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/base_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/dashscope_media.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/intelli_router_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_account_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/responses_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/utils/openai_urls.py`（files）<br>`openjiuwen/core/foundation/llm/utils/provider_utils.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_transport.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_utils.py`（files）<br>`openjiuwen/core/foundation/llm/utils/stream_closing.py`（files）<br>`openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`tests/unit_tests/fixtures/fake_llm_servers.py`（files）<br>`tests/unit_tests/conftest.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明） | [F_20261215_1306_responses-separate-connector](features/F_20261215_1306_responses-separate-connector.md) | F | Responses phase 1: a separate ResponsesModelClient | AlbertYulius | [D-20261127-1102-responses-native-support](designs/active/D_20261127_1102_responses-native-support/design.md) |
 | <a id="module-extension-management"></a>`agent-foundation/extension-management` | `openjiuwen/core/extension/__init__.py`（files）<br>`openjiuwen/core/extension/conflicts.py`（files）<br>`openjiuwen/core/extension/docs/specs/S_01_package-loading.md`（files）<br>`openjiuwen/core/extension/docs/specs/S_02_registry-and-bus.md`（files）<br>`openjiuwen/core/extension/install_report.py`（files）<br>`openjiuwen/core/extension/install_state.py`（files）<br>`openjiuwen/core/extension/management/handlers.py`（files）<br>`openjiuwen/core/extension/management/types.py`（files）<br>`openjiuwen/core/extension/package_manager.py`（files）<br>`tests/unit_tests/core/extension/test_install_state.py`（files） | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | 系统插件开关与只读安装目录 | lizhiyuan | 无独立 D：依据已确认的仓外《内置系统插件设计》，本仓没有单独的设计编号。 |
 | `agent-foundation/llm`（历史登记映射）<br>待映射（原声明：`openjiuwen/core/single_agent`）<br>`agent-foundation/context-engine`（历史登记映射）<br>`agent-foundation/session`（历史登记映射）<br>`observability`（历史登记映射）<br>`harness`（历史登记映射）<br>待映射（原声明：`openjiuwen/harness/moa`） | `openjiuwen/core/foundation/llm/model_clients/base_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_account_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/openai_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/model_clients/responses_model_client.py`（files）<br>`openjiuwen/core/foundation/llm/reasoning.py`（files）<br>`openjiuwen/core/foundation/llm/reasoning_profiles.py`（files）<br>`openjiuwen/core/foundation/llm/schema/config.py`（files）<br>`openjiuwen/core/foundation/llm/schema/message_chunk.py`（files）<br>`openjiuwen/core/foundation/llm/utils/__init__.py`（files）<br>`openjiuwen/core/foundation/llm/utils/endpoint_profiles.py`（files）<br>`openjiuwen/core/foundation/llm/utils/request_parameter_fallback.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_items.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_plan.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_settings.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_transport.py`（files）<br>`openjiuwen/core/foundation/llm/utils/responses_utils.py`（files）<br>`openjiuwen/core/single_agent/agents/react_agent.py`（files）<br>`openjiuwen/core/context_engine/processor/compressor/current_round_compressor.py`（files）<br>`openjiuwen/core/session/tracer/handler.py`（files）<br>`openjiuwen/extensions/observability/callback_handler.py`（files）<br>`openjiuwen/harness/rails/model_anomaly_detection_rail.py`（files）<br>`openjiuwen/harness/moa/proposal.py`（files）<br>`openjiuwen/core/foundation/llm`（历史模块声明）<br>`openjiuwen/core/single_agent`（历史模块声明）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/core/session`（历史模块声明）<br>`openjiuwen/extensions/observability`（历史模块声明）<br>`openjiuwen/harness/rails`（历史模块声明）<br>`openjiuwen/harness/moa`（历史模块声明） | [F_20261217_0952_responses-shared-building-blocks](features/F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](designs/active/D_20261127_1102_responses-native-support/design.md) |
+| `symphony` | `openjiuwen/symphony/__init__.py`（files）<br>`openjiuwen/symphony/graph_engine.py`（files）<br>`openjiuwen/symphony/orchestration/__init__.py`（files）<br>`openjiuwen/symphony/orchestration/contracts.py`（files）<br>`openjiuwen/symphony/orchestration/routing.py`（files）<br>`openjiuwen/symphony/orchestration/service.py`（files）<br>`tests/unit_tests/symphony/test_task_tier_routing.py`（files）<br>`openjiuwen/symphony/README.md`（files） | [F_20261221_1520_compose-experience](features/F_20261221_1520_compose-experience.md) | F | 编排经验与普通策略共用一次路由 | lin-xiaoyu | [D-20261221-1454-compose-experience](designs/active/D-20261221-1454-compose-experience/design.md) |
+| `agent-teams`（历史登记映射）<br>待映射（原声明：`openjiuwen/core/runner`） | `openjiuwen/agent_teams/agent/team_agent.py`（files）<br>`openjiuwen/agent_teams/agent/recovery_manager.py`（files）<br>`openjiuwen/agent_teams/agent/coordination/kernel.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/agent_teams/runtime/metadata.py`（files）<br>`openjiuwen/agent_teams/harness/team_harness.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/agent_teams/reliability/rail.py`（files）<br>`openjiuwen/agent_teams/tools/member_options.py`（files）<br>`openjiuwen/agent_teams/tools/database/member_dao.py`（files）<br>`openjiuwen/core/runner/team_runner.py`（files）<br>`tests/unit_tests/agent_teams/test_session_model_switch.py`（files）<br>`tests/unit_tests/agent_teams/harness/test_replace_model.py`（files）<br>`tests/unit_tests/agent_teams/reliability/test_rail_lifecycle.py`（files）<br>`openjiuwen/agent_teams`（历史模块声明）<br>`openjiuwen/core/runner`（历史模块声明） | [F_20261221_1706_team-session-model-switch](features/F_20261221_1706_team-session-model-switch.md) | F | 团队跟随本次请求的会话模型：重建时换模型、原地替换、失败告警不再循环 | hh0205 | 无独立 D：方案已在工作区外的设计文档中由需求方逐项确认（集群模式切换模型 设计方案，2026-12-14），未在本仓库登记独立设计；本记录归档 agent-core 侧的实际实施与决策。 |
 | `harness`（历史登记映射） | `openjiuwen/harness/subagents/browser_agent.py`（files）<br>`openjiuwen/harness/tools/browser_move/decision/policy_model.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/runtime.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/phase_contract.py`（files）<br>`openjiuwen/harness/tools/browser_move/playwright_runtime/policy_page_action.py`（files）<br>`tests/unit_tests/harness/tools/browser_move/test_browser_contract_compatibility.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [F_30_browser-output-and-dispatch-contracts](features/F_30_browser-output-and-dispatch-contracts.md) | F | Browser output limits and local dispatch contracts | ShowHsiang | 无独立 D：Implements the approved multiversion analysis section 19 using existing browser contracts. |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams`（历史模块声明） | [F_01_coordination-protocol-cleanup](features/agent_teams/F_01_coordination-protocol-cleanup.md) | F | Coordination Protocol Cleanup | alan_cheng | 待核实 |
 | `agent-teams`（历史登记映射） | `openjiuwen/agent_teams`（历史模块声明） | [F_02_member-attributed-streaming](features/agent_teams/F_02_member-attributed-streaming.md) | F | Member-Attributed Streaming | alan_cheng | 待核实 |
@@ -523,6 +534,7 @@ legacy_module_anchors:
 | `harness`（历史登记映射） | `openjiuwen/harness`（历史模块声明） | [S_19_harness-providers](specs/harness/S_19_harness-providers.md) | S | S_19 Harness Providers（协议实现、IO Adapter 与 Manifest 工厂） | alan_cheng | — |
 | `harness`（历史登记映射） | `openjiuwen/harness/revert/manager.py`（files）<br>`openjiuwen/harness/revert/rail.py`（files）<br>`openjiuwen/harness/revert/planning.py`（files）<br>`openjiuwen/harness/revert/models.py`（files）<br>`openjiuwen/harness/revert/store.py`（files）<br>`openjiuwen/harness/revert/tool.py`（files）<br>`openjiuwen/harness/revert/dependencies.py`（files）<br>`openjiuwen/harness/revert/workspace.py`（files）<br>`openjiuwen/harness/revert/external.py`（files）<br>`openjiuwen/harness/revert/manifest.py`（files）<br>`openjiuwen/harness/revert/objects.py`（files）<br>`openjiuwen/harness/revert/effects.py`（files）<br>`openjiuwen/harness/revert/lock.py`（files）<br>`openjiuwen/harness/revert/presentation.py`（files）<br>`openjiuwen/harness/revert/reasons.py`（files）<br>`openjiuwen/harness`（历史模块声明） | [S_20_tool-undo](specs/harness/S_20_tool-undo.md) | S | S_20 工具操作撤销（记录、撤销单与确认后执行） | Song Haoran | — |
 | `symphony` | `openjiuwen/symphony/tree_engine.py`（files）<br>`openjiuwen/symphony/discovery/skillfs.py`（files） | [S_01_taxonomy-build-budget](specs/symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |
+| `symphony` | `openjiuwen/symphony/__init__.py`（files）<br>`openjiuwen/symphony/graph_engine.py`（files）<br>`openjiuwen/symphony/orchestration/__init__.py`（files）<br>`openjiuwen/symphony/orchestration/contracts.py`（files）<br>`openjiuwen/symphony/orchestration/routing.py`（files）<br>`openjiuwen/symphony/orchestration/service.py`（files）<br>`tests/unit_tests/symphony/test_task_tier_routing.py`（files）<br>`openjiuwen/symphony/README.md`（files） | [S_02_compose-experience](specs/symphony/S_02_compose-experience.md) | S | 自动路由中的编排经验与请求内续规划 | lin-xiaoyu | — |
 
 [模块概览与架构](architecture/INDEX.md)
 # D/F/B/S 文档总索引
@@ -554,6 +566,35 @@ legacy_module_anchors:
 | [core/single_agent](#module-core-single_agent) |
 | [core/sys_operation](#module-core-sys_operation) |
 | [core/workflow](#module-core-workflow) |
+| [agent_teams/extensions](#module-agent_teams-extensions) |
+| [agent_teams/group_chat](#module-agent_teams-group_chat) |
+| [agent_teams/harness](#module-agent_teams-harness) |
+| [agent_teams/memory](#module-agent_teams-memory) |
+| [agent_teams/observability](#module-agent_teams-observability) |
+| [agent_teams/tools](#module-agent_teams-tools) |
+| [agent_teams/workflow](#module-agent_teams-workflow) |
+| [core](#module-core) |
+| [core.extension](#module-core-extension) |
+| [core.runner.resources_manager](#module-core-runner-resources_manager) |
+| [core.session.tracer](#module-core-session-tracer) |
+| [core/common/security](#module-core-common-security) |
+| [core/context_engine](#module-core-context_engine) |
+| [core/controller](#module-core-controller) |
+| [core/events](#module-core-events) |
+| [core/foundation/llm](#module-core-foundation-llm) |
+| [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/foundation/tool](#module-core-foundation-tool) |
+| [core/foundation/tool/mcp](#module-core-foundation-tool-mcp) |
+| [core/runner/callback](#module-core-runner-callback) |
+| [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
+| [core/session](#module-core-session) |
+| [core/session/checkpointer](#module-core-session-checkpointer) |
+| [core/session/tracer](#module-core-session-tracer) |
+| [core/single_agent](#module-core-single_agent) |
+| [core/single_agent/agents](#module-core-single_agent-agents) |
+| [core/sys_operation](#module-core-sys_operation) |
+| [core/workflow](#module-core-workflow) |
+| [extensions](#module-extensions) |
 | [extensions.tracer_otel](#module-extensions-tracer_otel) |
 | [extensions/a2a](#module-extensions-a2a) |
 | [extensions/observability](#module-extensions-observability) |
@@ -572,6 +613,22 @@ legacy_module_anchors:
 | [harness/tools/subagent](#module-harness-tools-subagent) |
 | [harness_providers](#module-harness_providers) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
+| [harness/observability](#module-harness-observability) |
+| [harness/rails](#module-harness-rails) |
+| [harness/rails/evolution](#module-harness-rails-evolution) |
+| [harness/rails/memory](#module-harness-rails-memory) |
+| [harness/security](#module-harness-security) |
+| [harness/subagents](#module-harness-subagents) |
+| [harness/task_loop](#module-harness-task_loop) |
+| [harness/tools/browser_move](#module-harness-tools-browser_move) |
+| [harness/tools/browser_move/decision](#module-harness-tools-browser_move-decision) |
+| [harness/tools/browser_move/playwright_runtime](#module-harness-tools-browser_move-playwright_runtime) |
+| [harness/tools/subagent](#module-harness-tools-subagent) |
+| [harness/tools/worktree](#module-harness-tools-worktree) |
+| [harness_providers](#module-harness_providers) |
+| [symphony](#module-symphony) |
+| [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
+| [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
 | [未分类](#module-unclassified) |
 
 <a id="module-agent-teams"></a>
@@ -598,6 +655,7 @@ legacy_module_anchors:
 |---|---|---|---|---|
 | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
 | [F_20261112_1120_goal-assessment-isolation](features/F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+| [F_20261123_1139_trajectory-sequence-store](features/F_20261123_1139_trajectory-sequence-store.md) | F | 演进轨迹消息序列共享 | zhangzhongteng | 无独立 D：依据用户在本次任务中提供并要求执行的方案，无独立 D 文件。 |
 
 <a id="module-agent_evolving-ttse"></a>
 
@@ -645,6 +703,7 @@ legacy_module_anchors:
 | [F_100_harness-system-prompt-modes](features/agent_teams/F_100_harness-system-prompt-modes.md) | F | Codex / DSH 系统提示词保留与替换模式 | alan_cheng | 待核实 |
 | [F_100_swarmflow-verify-fork-progress-events](features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md) | F | Swarmflow verify/fork 结构化进度事件（VERIFY_STARTED/COMPLETED + fork 父标识） | hwxiajing | 待核实 |
 | [F_100_team-extension-wiring](features/agent_teams/F_100_team-extension-wiring.md) | F | Team 扩展机制接入（契约层 + 成员侧接线） | zhanglongmin | 待核实 |
+| [F_100_team-extension-wiring](features/agent_teams/F_100_team-extension-wiring.md) | F | Team 扩展机制接入（契约层 + 成员侧接线） | zhanglongmin | [D-20261125-1951-team-extension-mechanism](designs/archive/D-20261125-1951-team-extension-mechanism/design.md) |
 | [F_101_portable-skills-for-external-harnesses](features/agent_teams/F_101_portable-skills-for-external-harnesses.md) | F | 三方 Harness 的 Portable Skills | alan_cheng | 待核实 |
 | [F_109_send-message-recipient-parameter-split](features/agent_teams/F_109_send-message-recipient-parameter-split.md) | F | `send_message` 收件参数分离 | alan_cheng | 待核实 |
 | [F_10_temporary-leader-clean-team-stream-end](features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md) | F | 临时团队 leader clean_team 后确定性结束自身 stream | alan_cheng | 待核实 |
@@ -815,6 +874,10 @@ legacy_module_anchors:
 | [B_20261117_1240_swarmflow-fork-round-boundary-attachment](bugfix/agent_teams/B_20261117_1240_swarmflow-fork-round-boundary-attachment.md) | B | Swarmflow fork 轮数边界被运行时附件消息整体前移一轮 | chenchunzhou | [SDD-0014](designs/active/SDD-0014-swarmflow-session-fork/design.md) |
 | [B_20261117_1626_directed-assignment-notice-dropped](bugfix/agent_teams/B_20261117_1626_directed-assignment-notice-dropped.md) | B | 定向指派/改派的通知被接收端 pending 判据丢弃，新 owner 永不唤醒 | xiajing | 无独立 D：缺陷修复只改消费端投递判据，不新增契约与机制；依据见 S_03（TASK_CLAIMED 定向投递）与 jiuwenswarm 问题 |
 | [B_20261118_1142_shared-templates-name-leader-only-tools](bugfix/agent_teams/B_20261118_1142_shared-templates-name-leader-only-tools.md) | B | 全员共享提示词模板点名 leader 专属工具误导 teammate | zhanglongmin | 无独立 D：日常文案修复，无独立设计文档；行为依据 F_76（提示词分层与渐进式披露）、F_122（framework 建队的 <team-policy> 投递）与 prompts/AGENTS.md 编辑规则 2。 |
+| [B_20261109_1731_preassigned-submit-plan-cas](bugfix/agent_teams/B_20261109_1731_preassigned-submit-plan-cas.md) | B | 预派 PENDING 任务提交计划被 claim_task 的 CAS 拒绝，任务永久 pending | mulderlover | 无独立 D：缺陷修复，无独立设计；按现有 plan gate 状态机补齐已分配 PENDING 分支。 |
+| [B_20261117_1240_swarmflow-fork-round-boundary-attachment](bugfix/agent_teams/B_20261117_1240_swarmflow-fork-round-boundary-attachment.md) | B | Swarmflow fork 轮数边界被运行时附件消息整体前移一轮 | chenchunzhou | [SDD-0014](designs/active/SDD-0014-swarmflow-session-fork/design.md) |
+| [B_20261117_1626_directed-assignment-notice-dropped](bugfix/agent_teams/B_20261117_1626_directed-assignment-notice-dropped.md) | B | 定向指派/改派的通知被接收端 pending 判据丢弃，新 owner 永不唤醒 | xiajing | 无独立 D：缺陷修复只改消费端投递判据，不新增契约与机制；依据见 S_03（TASK_CLAIMED 定向投递）与 jiuwenswarm 问题 |
+| [B_20261118_1142_shared-templates-name-leader-only-tools](bugfix/agent_teams/B_20261118_1142_shared-templates-name-leader-only-tools.md) | B | 全员共享提示词模板点名 leader 专属工具误导 teammate | zhanglongmin | 无独立 D：日常文案修复，无独立设计文档；行为依据 F_76（提示词分层与渐进式披露）、F_122（framework 建队的 <team-policy> 投递）与 prompts/AGENTS.md 编辑规则 2。 |
 | [B_20261125_1733_team_stopped_approval_mail](bugfix/agent_teams/B_20261125_1733_team_stopped_approval_mail.md) | B | 停止成员的审批回执阻塞持久化 Team 完成 | MaxMadMax | [D-20261125-1414-team-stopped-approval-recovery](designs/active/D-20261125-1414-team-stopped-approval-recovery/design.md)<br>[D-20261126-1704-team-lifecycle-boundaries](designs/active/D-20261126-1704-team-lifecycle-boundaries/design.md) |
 | [B_20261128_1130_framework-team-created-event](bugfix/agent_teams/B_20261128_1130_framework-team-created-event.md) | B | framework 建队事件在订阅前发布被总线丢弃，插件漏收 team_created | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（三类事件一起补、顺序保持 spawned→created、持留仅由 framework 调用点激活），无独立 D。机制契约依据见 S_05（注册与拉起分离）、tools/AGENTS.md（TeamBackend 事件发布路径）与 extensions/AGENTS.md（监控桥 best-effort、不重放）。关联 issue：#2440。 |
 | [B_20261130_2058_leader-row-role-teammate](bugfix/agent_teams/B_20261130_2058_leader-row-role-teammate.md) | B | build_team 注册 leader 行漏传 role，落库恒为 teammate，查询链全员误标 | zhanglongmin | 无独立 D：方案经对话逐点确认（定性为漏参 bug 而非设计约定、宿主侧消费面核实后再动手），无独立 D。机制契约依据见 tools/AGENTS.md（build_team 注册语义）、monitor/models.py 的 MemberInfo 契约。宿主侧（jiuwenswarm）已核实无需配套改动。关联 issue：#2459。 |
@@ -862,6 +925,55 @@ legacy_module_anchors:
 | [S_28_group-conversation-and-delegation](specs/agent_teams/S_28_group-conversation-and-delegation.md) | S | S_28 群聊输入与文件归档 | openJiuwen-bot | — |
 | [S_29_team-organization](specs/agent_teams/S_29_team-organization.md) | S | Team Organization | ZezeChang | — |
 
+<a id="module-agent_teams-extensions"></a>
+
+## agent_teams/extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261125-1951-team-extension-mechanism](designs/archive/D-20261125-1951-team-extension-mechanism/design.md) | D | Team 扩展机制设计（事件 + Ops + 成员接入） | zhanglongmin | — |
+
+<a id="module-agent_teams-group_chat"></a>
+
+## agent_teams/group_chat
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261130_1717_group-mentions-reject-leader](bugfix/agent_teams/B_20261130_1717_group-mentions-reject-leader.md) | B | 群聊 mentions 与 notify_group_member 禁止唤醒内部 team-leader | weichenhao | 无独立 D：无独立 D：日常明确缺陷修复，遵循群聊模式下 team-leader 为内部宿主协调者、不作为可见群成员被公开 @ 或通知唤醒的既有契约。 |
+
+<a id="module-agent_teams-harness"></a>
+
+## agent_teams/harness
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F-20261118-1150-team-document-memory](features/F_20261118_1150_team-document-memory.md) | F | Team 接入 Jiuwen 文档记忆 | Wang Tao | 无独立 D：依据 D-20261113-2017-jiuwen-memory-team-upgrade 及已确认的跨仓 Team 方案。 |
+| [B_20261201_1222_steer-settle-race](bugfix/agent_teams/B_20261201_1222_steer-settle-race.md) | B | steer 晚到撞上回合收尾被滞留共享队列，报数团队永久静止（#7296） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（交接复用 follow-up 准入、pause 不动、PAUSING 一律排队、abort 对称丢弃），无独立 D。队列语义依据见 openjiuwen/agent_teams/harness/AGENTS.md「输入队列」段与 S_18。关联 issue：jiuwenswarm#7296（<https://gitcode.com/openJiuwen/jiuwenswarm/issues/7296>），分析归档于 D:\issues\jiiuwenswarm\7296\analysis.md。 |
+
+<a id="module-agent_teams-memory"></a>
+
+## agent_teams/memory
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F-20261118-1150-team-document-memory](features/F_20261118_1150_team-document-memory.md) | F | Team 接入 Jiuwen 文档记忆 | Wang Tao | 无独立 D：依据 D-20261113-2017-jiuwen-memory-team-upgrade 及已确认的跨仓 Team 方案。 |
+
+<a id="module-agent_teams-observability"></a>
+
+## agent_teams/observability
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261123_1804_observability-export-gate](features/F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
+
+<a id="module-agent_teams-tools"></a>
+
+## agent_teams/tools
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261130_1717_group-mentions-reject-leader](bugfix/agent_teams/B_20261130_1717_group-mentions-reject-leader.md) | B | 群聊 mentions 与 notify_group_member 禁止唤醒内部 team-leader | weichenhao | 无独立 D：无独立 D：日常明确缺陷修复，遵循群聊模式下 team-leader 为内部宿主协调者、不作为可见群成员被公开 @ 或通知唤醒的既有契约。 |
+
 <a id="module-agent_teams-workflow"></a>
 
 ## agent_teams/workflow
@@ -886,6 +998,24 @@ legacy_module_anchors:
 | [SDD-0031](designs/proposals/SDD-0031-teammate-swarmflow-orchestration/design.md) | D | 集群模式teammate支持swarmflow工具 | @xiajing | — |
 | [B_20261102_1120_avatar-child-session-trace-root](bugfix/agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
 
+<a id="module-core"></a>
+
+## core
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261126_2110_single-component-exception-config](bugfix/core_runtime/B_20261126_2110_single-component-exception-config.md) | B | 单组件直调错误路径被 AttributeError 掩盖原始组件异常 | linghb | 无独立 D：对单组件直调路径的对齐性修复,不改变任何契约,无需独立设计。 |
+| [B_20261126_2185_dashscope-connector-ownership](bugfix/core_runtime/B_20261126_2185_dashscope-connector-ownership.md) | B | DashscopeEmbedding 共享 TCPConnector 被首个 ClientSession 关闭 | linghb | 无独立 D：单参数修复,不改变契约与公开接口,无需独立设计。 |
+| [B_20261126_2215_log-rollover-truncate-guard](bugfix/core_runtime/B_20261126_2215_log-rollover-truncate-guard.md) | B | 日志滚动备份复制失败仍截断活动文件造成日志段丢失 | linghb | 无独立 D：单点数据安全修复,不改变契约与公开接口,无需独立设计。 |
+
+<a id="module-core-extension"></a>
+
+## core.extension
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261125_1733_team_stopped_approval_mail](bugfix/agent_teams/B_20261125_1733_team_stopped_approval_mail.md) | B | 停止成员的审批回执阻塞持久化 Team 完成 | MaxMadMax | [D-20261125-1414-team-stopped-approval-recovery](designs/active/D-20261125-1414-team-stopped-approval-recovery/design.md)<br>[D-20261126-1704-team-lifecycle-boundaries](designs/active/D-20261126-1704-team-lifecycle-boundaries/design.md) |
+
 <a id="module-core-runner-resources_manager"></a>
 
 ## core.runner.resources_manager
@@ -901,6 +1031,14 @@ legacy_module_anchors:
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261105_1405_otel-decorator-llm-telemetry](features/F_20261105_1405_otel-decorator-llm-telemetry.md) | F | 装饰器 llm span 遥测纯新增（弃外保内） | yidaaichixia | 无独立 D：方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。 |
+
+<a id="module-core-common-security"></a>
+
+## core/common/security
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261203_0012_windows-test-env-platform-gating](bugfix/core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
 
 <a id="module-core-context_engine"></a>
 
@@ -931,6 +1069,9 @@ legacy_module_anchors:
 | [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) | D | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | yangzequ | — |
 | [F_20261125_1828_team-prompt-event-identity](features/F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
 | [B_20261214_1715_turn-start-tool-context](bugfix/harness/B_20261214_1715_turn-start-tool-context.md) | B | turn.start 中的工具直调遗漏本轮 RunContext | zhangyaomaggie | 无独立 D：修复已有 Ops 执行入口的上下文传递，沿用 Events S_01 第 8 节的权限检查契约。 |
+| [D-20261210-1020-telemetry-extension-events](designs/active/D-20261210-1020-telemetry-extension-events/design.md) | D | 遥测 Event 与 Ops 扩展设计 | zhanglongmin | — |
+| [F_20261125_1828_team-prompt-event-identity](features/F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
+| [F_20261212_1818_telemetry-extension-events](features/F_20261212_1818_telemetry-extension-events.md) | F | 遥测 Event 与 Ops 扩展实施 | zhanglongmin | [D-20261210-1020-telemetry-extension-events](designs/active/D-20261210-1020-telemetry-extension-events/design.md) |
 
 <a id="module-core-foundation-llm"></a>
 
@@ -984,6 +1125,25 @@ legacy_module_anchors:
 | [B_20261127_2030_trigger-parallel-session-injection](bugfix/openjiuwen/core/B_20261127_2030_trigger-parallel-session-injection.md) | B | trigger_parallel 回调会话注入串用修复 | zhangzj | 无独立 D：对既有 AsyncCallbackFramework 契约的小范围实现缺陷修复，未形成独立设计文档。 |
 | [B_20261203_0832_signature-cache-pins-rails](bugfix/agent_rl/B_20261203_0832_signature-cache-pins-rails.md) | B | 回调签名缓存以 bound method 为 key，钉住 rail 导致长跑 OOM | TronZhang | 无独立 D：迁移期定位到的宿主内存泄漏，与 verl 版本无关，随离线 RL 迁移一并修复。 |
 | [B_20261118_1133_tool-enum-schema](bugfix/core_runtime/B_20261118_1133_tool-enum-schema.md) | B | 工具枚举参数的 JSON 类型推断修复 | liaojunzhuo-sefonsoft | 无独立 D：单模块修复既有 Enum 类型注解的 Schema 生成错误，不新增公开接口或改变枚举合法值契约。 |
+| [F_20261204_1150_tool-call-timeout](features/F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
+| [B_20261203_1653_empty-text-provider-boundary](bugfix/core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
+
+<a id="module-core-foundation-tool-mcp"></a>
+
+## core/foundation/tool/mcp
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261204_1654_mcp-server-tls](features/F_20261204_1654_mcp-server-tls.md) | F | MCP 传输按服务校验证书 | hemxzp | 无独立 D：按公仓 issue 7795 确认的范围直接实施。 |
+
+<a id="module-core-runner-callback"></a>
+
+## core/runner/callback
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261127_2030_trigger-parallel-session-injection](bugfix/openjiuwen/core/B_20261127_2030_trigger-parallel-session-injection.md) | B | trigger_parallel 回调会话注入串用修复 | zhangzj | 无独立 D：对既有 AsyncCallbackFramework 契约的小范围实现缺陷修复，未形成独立设计文档。 |
+| [B_20261203_0832_signature-cache-pins-rails](bugfix/agent_rl/B_20261203_0832_signature-cache-pins-rails.md) | B | 回调签名缓存以 bound method 为 key，钉住 rail 导致长跑 OOM | TronZhang | 无独立 D：迁移期定位到的宿主内存泄漏，与 verl 版本无关，随离线 RL 迁移一并修复。 |
 
 <a id="module-core-runner-drunner-dmessage_queue"></a>
 
@@ -1004,6 +1164,22 @@ legacy_module_anchors:
 | [F_20261124_1707_checkpoint-step-resume-develop](features/F_20261124_1707_checkpoint-step-resume-develop.md) | F | 单 Agent 按 Step 断点续跑移植到 develop | n993577028 | 无独立 D：core 侧正式落地的方案先在 dev-stable 实现并评审（agent-core |
 | [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
 | [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+| [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) | D | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | yangzequ | — |
+| [F_20261124_1707_checkpoint-step-resume-develop](features/F_20261124_1707_checkpoint-step-resume-develop.md) | F | 单 Agent 按 Step 断点续跑移植到 develop | n993577028 | 无独立 D：core 侧正式落地的方案先在 dev-stable 实现并评审（agent-core |
+| [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
+| [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+| [S_02_session-step-checkpoints](specs/core_runtime/S_02_session-step-checkpoints.md) | S | S_02 单 Agent 按 Step 断点续跑 | n993577028 | — |
+
+<a id="module-core-session-checkpointer"></a>
+
+## core/session/checkpointer
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261124_1707_checkpoint-step-resume-develop](features/F_20261124_1707_checkpoint-step-resume-develop.md) | F | 单 Agent 按 Step 断点续跑移植到 develop | n993577028 | 无独立 D：core 侧正式落地的方案先在 dev-stable 实现并评审（agent-core |
+| [B_20261127_1537_pymilvus-dead-import](bugfix/core_runtime/B_20261127_1537_pymilvus-dead-import.md) | B | 删除 inmemory checkpointer 的未使用 pymilvus 导入 | Huazijiayou | 无独立 D：单行未使用导入删除，无独立设计文档。 |
+| [B_20261203_0012_windows-test-env-platform-gating](bugfix/core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
+| [S_02_session-step-checkpoints](specs/core_runtime/S_02_session-step-checkpoints.md) | S | S_02 单 Agent 按 Step 断点续跑 | n993577028 | — |
 
 <a id="module-core-session-tracer"></a>
 
@@ -1023,6 +1199,22 @@ legacy_module_anchors:
 | [F_20261125_1828_team-prompt-event-identity](features/F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
 | [F_20261204_1150_tool-call-timeout](features/F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
 | [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+| [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) | D | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | yangzequ | — |
+| [F_20261125_1828_team-prompt-event-identity](features/F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
+| [F_20261204_1150_tool-call-timeout](features/F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
+| [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+| [B_20261127_1737_traced-tool-timeout](bugfix/core_runtime/B_20261127_1737_traced-tool-timeout.md) | B | 调用追踪导致 Bash 自定义超时失效 | MengHan18 | 无独立 D：修复已有工具调用预算契约，无新增 API 或独立设计。 |
+| [B_20261203_1653_empty-text-provider-boundary](bugfix/core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
+| [B_20261204_1124_affinity-stream-usage](bugfix/core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
+
+<a id="module-core-single_agent-agents"></a>
+
+## core/single_agent/agents
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261124_1707_checkpoint-step-resume-develop](features/F_20261124_1707_checkpoint-step-resume-develop.md) | F | 单 Agent 按 Step 断点续跑移植到 develop | n993577028 | 无独立 D：core 侧正式落地的方案先在 dev-stable 实现并评审（agent-core |
+| [S_02_session-step-checkpoints](specs/core_runtime/S_02_session-step-checkpoints.md) | S | S_02 单 Agent 按 Step 断点续跑 | n993577028 | — |
 
 <a id="module-core-sys_operation"></a>
 
@@ -1041,6 +1233,15 @@ legacy_module_anchors:
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261116_2246_subworkflow-stream-batch-mode](bugfix/core_runtime/B_20261116_2246_subworkflow-stream-batch-mode.md) | B | 子工作流默认批式配置被流式边调用时 _sub_stream 必崩的缩进缺陷 | CharlesWang2030 | 无独立 D：常规缺陷修复，未归档独立设计；修复方案在 CORE-02 问题分析归档中确认（缩进修正 + 批式回退），沿用 _sub_invoke 既有批式返回契约，无新增公开 API。 |
+
+<a id="module-extensions"></a>
+
+## extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261126_2140_aio-provider-contract](bugfix/openjiuwen/B_20261126_2140_aio-provider-contract.md) | B | AIO sandbox provider 忽略 overwrite 与 cwd 契约并用 chunk_size 截断读取 | linghb | 无独立 D：对 AIO provider 与兄弟 provider 契约对齐的修复,不改变公共接口,无需独立设计。 |
+| [B_20261126_2165_jiuwenbox-windows-killpg](bugfix/openjiuwen/B_20261126_2165_jiuwenbox-windows-killpg.md) | B | jiuwenbox 本地超时清理在 Windows 上因 AttributeError 失效留下孤儿进程 | linghb | 无独立 D：单点异常类型修正,不改变任何契约,无需独立设计。 |
 
 <a id="module-extensions-tracer_otel"></a>
 
@@ -1066,11 +1267,15 @@ legacy_module_anchors:
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
+| [D-20261210-1020-telemetry-extension-events](designs/active/D-20261210-1020-telemetry-extension-events/design.md) | D | 遥测 Event 与 Ops 扩展设计 | zhanglongmin | — |
 | [SDD-0022](designs/proposals/SDD-0022-trajectory-observability-framework/design.md) | D | 轨迹观测框架：基于 OTel GenAI 语义约定的 Harness 与 Team 轨迹采集和处理 | @alan_cheng | — |
 | [SDD-0023](designs/proposals/SDD-0023-trajectory-export-langfuse-otel/design.md) | D | 轨迹导出：Langfuse 适配与 OTel 兼容平台上报（含文件 WAL 与离线导入） | @alan_cheng | — |
 | [F_20261103_0928_model-group-routed-model](features/F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
 | [F_20261104_1638_drop-llm-span-cost-attrs](features/F_20261104_1638_drop-llm-span-cost-attrs.md) | F | LLM span 去掉 usage cost 属性（openjiuwen.gen_ai.usage.*_cost） | weixin_39960157 | 无独立 D：纯删减类变更（去掉一处已定属性的发射），无方案级取舍需要独立设计；键的引入背景与命名迁移见 |
 | [F_20261112_1120_goal-assessment-isolation](features/F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+| [F_20261123_1139_trajectory-sequence-store](features/F_20261123_1139_trajectory-sequence-store.md) | F | 演进轨迹消息序列共享 | zhangzhongteng | 无独立 D：依据用户在本次任务中提供并要求执行的方案，无独立 D 文件。 |
+| [F_20261123_1804_observability-export-gate](features/F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
+| [F_20261212_1818_telemetry-extension-events](features/F_20261212_1818_telemetry-extension-events.md) | F | 遥测 Event 与 Ops 扩展实施 | zhanglongmin | [D-20261210-1020-telemetry-extension-events](designs/active/D-20261210-1020-telemetry-extension-events/design.md) |
 | [B_20261102_1120_avatar-child-session-trace-root](bugfix/agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
 
 <a id="module-extensions-tracer_otel"></a>
@@ -1091,6 +1296,7 @@ legacy_module_anchors:
 |---|---|---|---|---|
 | [D-20261110-1903-team-goal-mode](designs/active/D-20261110-1903-team-goal-mode/design.md) | D | Team Leader 与成员 Goal 模式设计方案 | alan_cheng | — |
 | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
+| [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) | D | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | yangzequ | — |
 | [SDD-0006](designs/archive/SDD-0006-native-harness-async-tool-control-and-spill/design.md) | D | 原生 Harness 异步工具管控框架与磁盘溢写 | @alan_cheng | — |
 | [SDD-0022](designs/proposals/SDD-0022-trajectory-observability-framework/design.md) | D | 轨迹观测框架：基于 OTel GenAI 语义约定的 Harness 与 Team 轨迹采集和处理 | @alan_cheng | — |
 | [SDD-0024](designs/proposals/SDD-0024-trajectory-projection-evolution-rl/design.md) | D | 轨迹投影：把 OTel 标准轨迹投影为自演进与在线 AgentRL 输入 | @alan_cheng | — |
@@ -1151,6 +1357,8 @@ legacy_module_anchors:
 | [F_29_browser-shared-state-and-source-delivery](features/harness/F_29_browser-shared-state-and-source-delivery.md) | F | Browser shared-state lifecycle and complete retained-source delivery | ShowHsiang | 待核实 |
 | [F_30_browser-output-and-dispatch-contracts](features/F_30_browser-output-and-dispatch-contracts.md) | F | Browser output limits and local dispatch contracts | ShowHsiang | 无独立 D：Implements the approved multiversion analysis section 19 using existing browser contracts. |
 | [B_20261104_2030_cancellation-cause-lifecycle](bugfix/core_runtime/B_20261104_2030_cancellation-cause-lifecycle.md) | B | 压缩取消一律误报 failed 及标记生命周期残留窗口缺陷 | CharlesWang2030 | 无独立 D：c4e52b7c 引入 cancellation cause 注册表属于常规缺陷修复，未归档独立设计；本次为对该提交检视发现的标记生命周期缺陷的后续修复，沿用注册表现有契约（TTL、非消费式 resolve、前缀继承）。 |
+| [B_20261114_1107_interactive-memory-turn](bugfix/harness/B_20261114_1107_interactive-memory-turn.md) | B | 交互式中断恢复后记忆丢失修复 | robin1217 | 无独立 D：本次按对话中确认的 D3 收敛方案修复，未建立独立 D 文档；外部 F08 的 D3 是决策编号，不是设计资产标识。 |
+| [B_20261111_2006_sandbox-shell-output](bugfix/harness/B_20261111_2006_sandbox-shell-output.md) | B | 本地沙箱内回读 Shell 超长输出 | 羿寒 王 | 无独立 D：按已确认的沙箱内存储方案修复现有工具结果回读契约。 |
 | [B_20261114_1107_interactive-memory-turn](bugfix/harness/B_20261114_1107_interactive-memory-turn.md) | B | 交互式中断恢复后记忆丢失修复 | robin1217 | 无独立 D：本次按对话中确认的 D3 收敛方案修复，未建立独立 D 文档；外部 F08 的 D3 是决策编号，不是设计资产标识。 |
 | [B_20261117_2130_subagent-type-name-variants](bugfix/harness/B_20261117_2130_subagent-type-name-variants.md) | B | subagent_type 名称机械变体导致子代理委派失败 | mulderlover | 无独立 D：确定性名称归一化缺陷修复，无独立设计；只映射到已注册/已允许名称，不做模糊匹配 |
 | [B_20261126_2055_lsp-client-crash-reporting](bugfix/harness/B_20261126_2055_lsp-client-crash-reporting.md) | B | LSP 客户端 EOF 崩溃不上报、超时请求条目泄漏与 Windows 文件 URI 未编码 | linghb | 无独立 D：对 LSP 客户端通信层的三处确定性缺陷修复，不改变对外契约，无需独立设计。 |
@@ -1256,6 +1464,9 @@ legacy_module_anchors:
 | [F_20261029_1852_optional-handoff-and-resume](features/F_20261029_1852_optional-handoff-and-resume.md) | F | Optional browser handoff recovery and invocation-exit lifecycle | ShowHsiang | 无独立 D：Implements the approved consolidated multiversion report section 22 using existing browser contracts. |
 | [B_20261102_1733_browser-pr-contract-review](bugfix/harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
 
+| [F_20261208_1357_browser-tool-ownership](features/F_20261208_1357_browser-tool-ownership.md) | F | 并发浏览器子代理工具所有权隔离 | ShowHsiang | 无独立 D：按用户确认的 jiuwenswarm issue 14233 现场分析修复现有所有权与任务清理契约，无独立设计。 |
+| [B_20261102_1733_browser-pr-contract-review](bugfix/harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
+
 <a id="module-harness-task_loop"></a>
 
 ## harness/task_loop
@@ -1305,6 +1516,14 @@ legacy_module_anchors:
 |---|---|---|---|---|
 | [B_20261102_1733_browser-pr-contract-review](bugfix/harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
 
+<a id="module-harness-tools-worktree"></a>
+
+## harness/tools/worktree
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261203_0012_windows-test-env-platform-gating](bugfix/core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
+
 <a id="module-harness_providers"></a>
 
 ## harness_providers
@@ -1334,6 +1553,14 @@ legacy_module_anchors:
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261109_1721_symphony-hidden-skill-scan](bugfix/openjiuwen/symphony/B_20261109_1721_symphony-hidden-skill-scan.md) | B | Symphony 忽略技能归档和隐藏资产 | lin-xiaoyu | 无独立 D：技能文件夹扫描的局部修复。 |
+
+<a id="module-tests-unit_tests-agent-react_agent"></a>
+
+## tests/unit_tests/agent/react_agent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261118_1219_turn-step-runtime-cleanup](bugfix/core_runtime/B_20261118_1219_turn-step-runtime-cleanup.md) | B | turn.step 测试会话绑定泄漏导致 PR 门禁偶发失败 | liaojunzhuo-sefonsoft | 无独立 D：修复既有测试的资源清理与隔离，不改变生产代码或公开契约，无需独立设计。 |
 
 <a id="module-unclassified"></a>
 

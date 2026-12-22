@@ -217,6 +217,7 @@ class CoordinationKernel:
                 # teams. Disbanding is an explicit act: the temporary leader's
                 # clean_team tool, or the operator's delete_agent_team.
                 team_row_present = True
+                await self._migrate_member_models(backend)
                 await host.recover_team()
                 recovering_team = True
             elif blueprint is not None and blueprint.spec.bootstrap_mode == "framework":
@@ -600,6 +601,36 @@ class CoordinationKernel:
                 e,
             )
 
+    async def _migrate_member_models(self, backend: Any) -> None:
+        """Move members off a session model that was switched while the team was stopped.
+
+        Runs before any member is restarted, so a restarted member resolves its
+        model from the migrated row. The marker is cleared only after the
+        migration, which makes an interrupted migration repeat on the next start.
+        """
+        host = self._host
+        session = host.session_manager.team_session
+        team_name = host.team_name
+        if session is None or team_name is None:
+            return
+        from openjiuwen.agent_teams.runtime.metadata import (
+            clear_pending_model_remap,
+            read_pending_model_remap,
+        )
+
+        old_name = read_pending_model_remap(session, team_name)
+        if old_name is None:
+            return
+        changed = await backend.db.member.clear_member_model_refs_for_model(team_name, old_name)
+        clear_pending_model_remap(session, team_name)
+        if changed:
+            team_logger.info(
+                "[{}] members {} follow the team's default model again; the session model {!r} was switched",
+                host.member_name or "?",
+                changed,
+                old_name,
+            )
+
     def _read_pending_resume(self) -> dict | None:
         """Return the persisted cold-resume marker, if any."""
         host = self._host
@@ -844,7 +875,8 @@ class CoordinationKernel:
 
         The counterpart of ``enqueue_initial_mailbox_poll``: the mailbox
         sweep picks up messages sent while the member was down, this one
-        picks up *work* assigned while it was down. A task assigned at
+        picks up work assigned while it was down and work left active by the
+        previous runtime. A task assigned at
         creation time is announced only by a transient ``TASK_CLAIMED``
         event, which a member that has not started yet — ``spawn_member``
         leaves it ``UNSTARTED`` — can never receive.
@@ -863,6 +895,25 @@ class CoordinationKernel:
         await self._event_bus.enqueue(
             InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK),
         )
+
+    async def pause_polls(self) -> bool:
+        """Stop the periodic mailbox and task-board polling until ``resume_polls()``.
+
+        Used while a team's model is replaced: a poll must not wake an agent
+        in the middle of it. Returns whether this call paused the polling;
+        polling that was already paused belongs to whoever paused it and is
+        left alone.
+        """
+        bus = self._event_bus
+        if bus is None or bus.polls_paused:
+            return False
+        await bus.pause_polls()
+        return True
+
+    async def resume_polls(self) -> None:
+        """Restart periodic polling stopped by ``pause_polls()``."""
+        if self._event_bus is not None:
+            await self._event_bus.resume_polls()
 
     async def drain_agent_task(self) -> None:
         """Hard-cancel the in-flight round. Stop / teardown paths only."""

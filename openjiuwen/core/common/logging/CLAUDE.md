@@ -94,7 +94,28 @@ logging/
 
 ### 7. 路径校验是安全边界
 
-日志相关的所有路径（`LogConfig._load_config` / `DefaultLogger` 创建文件）都走 `normalize_and_validate_log_path` → `is_sensitive_path`。新增 backend 的 file sink 配置同样走这条。**禁止**在 backend 里裸用 `open(path)` / `os.makedirs(path)`。
+日志相关的所有路径（`LogConfig._load_config` / `DefaultLogger` 创建文件，以及轮转锁文件所在的目录 `lock_path`）都走 `normalize_and_validate_log_path` → `is_sensitive_path`。新增 backend 的 file sink 配置同样走这条。**禁止**在 backend 里裸用 `open(path)` / `os.makedirs(path)`。轮转的锁文件是唯一例外：它所在的目录已经过校验，建这个目录时带 `mode=0o750`。
+
+### 8. 同一个日志文件可以被多个进程同时写
+
+`default` backend 的文件 handler（`SafeRotatingFileHandler`）被多个进程共用一个文件时：
+
+- **平时写入不加锁。** Windows 上以追加方式打开的文件用 `FILE_APPEND_DATA` 打开，由系统保证每次写入都接在文件末尾；其他平台沿用 `O_APPEND`。
+- **只在轮转时加锁。** 锁文件是 `<日志文件名>.lock`，默认放在日志文件旁边；配置了根键 `lock_path` 时统一放到该目录。等锁最多 1 秒，等不到就先不轮转，过 1 秒再试，这期间写出的日志不再等锁。锁库把“锁被别的进程占用”有时报成普通的 `LockException`，按错误号认出来后同样等待；只有文件系统不支持文件锁的错误才按没有锁的方式轮转。拿到锁后发现文件已经变小（比发现它写满的时候小，或者比拿锁前小），说明别的进程刚轮转过，本次不再轮转。
+- **复制期间别的进程写入的行会补进新归档**，再清空当前文件。从补完末尾到清空之间不做别的事，重新打开文件和设置文件权限都放在清空之后；这段时间越短，别的进程恰好在这时追加的行越不容易丢。
+- 当前文件系统不支持文件锁时，按没有锁的方式轮转。
+
+### 9. 每个类别可以有自己的文件
+
+`loggers:` 下每个类别除了 `level`，还可以写 `log_file`（绝对路径原样使用，相对路径接在 `log_path` 后面）和 `output`，它们优先于配置根部的同名设置。内置的四个类别同样适用。
+
+### 10. 默认的每行格式
+
+```
+时间.毫秒 | 级别 | 类别名 | 关联键 | 消息
+```
+
+`ContextFilter` 为每条记录补上 `log_type`、`trace_id`、`member_id` 和 `correlation`。`correlation` 是关联键一列：上下文里绑定了 trace id 时为 `session_id=<trace id>`，否则为空；占位值 `default_trace_id` 不写进日志。用户在配置里自定义的 `format` 仍然可以使用这些字段。
 
 ## 与项目其它模块的边界
 

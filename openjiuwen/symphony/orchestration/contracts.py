@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from openjiuwen.symphony.orchestration.routing import PreparedRoute
 
 
 class PlanningInput(BaseModel):
@@ -101,8 +104,9 @@ class CapabilityGraph(dict[str, Any]):
 class OrchestrationPlan(dict[str, Any]):
     """Public, mapping-compatible online orchestration result."""
 
-    def __init__(self, payload: Mapping[str, Any]) -> None:
+    def __init__(self, payload: Mapping[str, Any], *, prepared_route: PreparedRoute | None = None) -> None:
         super().__init__(payload)
+        self.prepared_route = prepared_route
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self)

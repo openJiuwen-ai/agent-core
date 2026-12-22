@@ -1872,13 +1872,9 @@ class UpdateTaskTool(TeamTool):
                 updated.append("content")
             revision_info = await self._revision_info(task, result.data or {})
 
-        # Assign task to member. When the task is already owned by a
-        # different member, treat this as a leader-driven reassignment: live
-        # owners keep status; departed owners with an IN_PROGRESS task take
-        # the directed-pending path (pending + new assignee) so a not-yet-
-        # ready replacement still sees the work on startup survey and idle
-        # teammates cannot race the claimable pool. The former assignee is
-        # told via TASK_REVOKED; same-member is idempotent.
+        # Reassignment of executing work writes directed pending atomically.
+        # Only the replacement can start it, even if it misses the claim event.
+        # The former owner receives TASK_REVOKED. Same-owner assignment is idempotent.
         if assignee:
             # One active task per member: reject before any state change so a
             # rejected assign never disturbs the current owner or this task.

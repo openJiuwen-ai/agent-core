@@ -34,6 +34,7 @@ from openjiuwen.core.common.logging import LogEventType, session_logger
 from openjiuwen.core.graph.store import (
     JsonSerializer,
     PickleSerializer,
+    RestrictedUnpicklingError,
     Serializer,
     create_serializer,
 )
@@ -142,6 +143,8 @@ def loads_typed_with_fallback(
         if not is_builtin_serializer(configured):
             try:
                 loaded = configured.loads_typed((dump_type_str, blob_bytes))
+            except RestrictedUnpicklingError:
+                raise
             except Exception:
                 loaded = None
             if loaded is not None:
@@ -395,6 +398,16 @@ class AgentStepStorage:
         for index, store_key in enumerate(exact):
             try:
                 records.append((self._seq_of(store_key, prefix), self._deserialize(raw[store_key])))
+            except RestrictedUnpicklingError as exc:
+                session_logger.error(
+                    "Agent step record rejected by restricted unpickler; preserving stored records",
+                    event_type=LogEventType.CHECKPOINT_ERROR,
+                    session_id=sid,
+                    agent_id=aid,
+                    error_message=str(exc),
+                    metadata={"storage_type": "persistence", "key": store_key, "fail_closed": True},
+                )
+                raise
             except _StepSerializerMismatchError as exc:
                 session_logger.error(
                     "Agent step record serializer mismatch on %s; keeping records intact",

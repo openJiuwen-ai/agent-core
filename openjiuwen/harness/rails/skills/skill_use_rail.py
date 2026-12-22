@@ -55,7 +55,8 @@ from openjiuwen.harness.rails.skills.skill_lifecycle_events import (
     is_skill_complete_call,
     normalize_relative_file_path,
 )
-from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter
+from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
+from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter, starts_skill_front_matter
 from openjiuwen.harness.tools import BashTool, ReadFileTool, ListSkillTool, SkillTool
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.tool_discovery.tool_call import RelayedToolOutput, ToolCallTool
@@ -3284,7 +3285,7 @@ class SkillUseRail(DeepAgentRail):
         parsed = self._split_front_matter(head_text)
         if parsed is not None:
             return parsed[0]
-        if not head_text.startswith("---"):
+        if not starts_skill_front_matter(head_text):
             return None
         yaml_data, _ = await self._load_yaml(path)
         return yaml_data

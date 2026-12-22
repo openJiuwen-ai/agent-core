@@ -12,9 +12,13 @@ import shutil
 from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Tuple
 
 import pathlib
+
+import anyio
+
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
-from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.local.utils import InvokeData, OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.managed_shell import current_managed_shell, wait_for_cleanup
 from openjiuwen.core.sys_operation.local.windows_elevation import observed_launch
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
@@ -27,6 +31,7 @@ from openjiuwen.core.sys_operation.result import (
 )
 from openjiuwen.core.sys_operation.shell_process_registry import (
     SHELL_PROCESS_REGISTRY,
+    ProcessHandle,
     adopt_shell_process,
     finish_shell_spawn,
     register_shell_process,
@@ -433,15 +438,27 @@ class ShellOperation(BaseShellOperation):
             stderr = asyncio.subprocess.PIPE
             stdin = asyncio.subprocess.DEVNULL
 
-        ticket = reserve_shell_spawn()
+        managed = current_managed_shell(self) if not background and not stream else None
+        ticket = None if managed is not None else reserve_shell_spawn()
         owner = None
         creation = None
         process = None
         try:
             from openjiuwen.core.sys_operation.local.process_launcher import get_process_launcher
 
-            launcher = get_process_launcher()
-            if launcher is not None and os.name == "nt":
+            launcher = get_process_launcher() if os.name == "nt" else None
+            if launcher is None or managed is not None:
+                owner = create_process_owner()
+            if managed is not None and owner is None:
+                raise RuntimeError("Background execution requires local process-tree ownership")
+
+            def register_process(child: ProcessHandle) -> None:
+                if owner is not None:
+                    owner.attach(child.pid)
+                if ticket is not None:
+                    adopt_shell_process(ticket, child, owner)
+
+            if launcher is not None:
                 async def spawn_before_resume(*_argv, **options):
                     nonlocal creation, process
                     if use_shell:
@@ -450,16 +467,18 @@ class ShellOperation(BaseShellOperation):
                         spawn = asyncio.create_subprocess_exec(*args, **options)
                     creation = asyncio.create_task(spawn)
                     process = await asyncio.shield(creation)
-                    # The launcher owns the Job and resumes the suspended child.
-                    # Register it before returning control to the launcher.
-                    adopt_shell_process(ticket, process, None)
+                    # Attach while suspended. Only the host may resume the child after its checks.
+                    register_process(process)
                     return process
 
                 argv = ("cmd.exe", "/c", args) if use_shell else args
-                return await launcher(
+                launched = await launcher(
                     spawn_before_resume, *argv, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr,
                 )
-            owner = create_process_owner()
+                if managed is not None:
+                    managed.owner = owner
+                return launched
+
             subprocess_kw = owner.spawn_options() if owner is not None else {}
             if use_shell:
                 args = self._wrap_command_with_buffering(args) if (stream and not background) else args
@@ -493,36 +512,39 @@ class ShellOperation(BaseShellOperation):
                 # Close the uvloop-only race: do not treat the spawn as owned
                 # until group membership is established or confirmed.
                 await await_posix_process_group(process.pid, pending_process_group)
-            if owner is not None:
-                owner.attach(process.pid)
-            adopt_shell_process(ticket, process, owner)
+            register_process(process)
+            if managed is not None:
+                owner.start()
+                managed.owner = owner
             return process
         except BaseException:
-            if creation is not None and process is None:
-                while not creation.done():
-                    try:
-                        await asyncio.shield(creation)
-                    except asyncio.CancelledError:
-                        continue  # Complete ownership cleanup even after repeated cancellation.
-                    except Exception:
-                        break  # The original spawn error is re-raised below.
-                if not creation.cancelled() and creation.exception() is None:
-                    process = creation.result()
-            try:
-                if owner is not None:
-                    owner.close()
-            finally:
-                # An unassigned Windows child is suspended, so closing an empty
-                # Job alone cannot stop it after an assignment failure.
-                if process is not None:
-                    terminate_shell_process(process)
-                    # Reap even under repeated cancellation, so a child spawned
-                    # before ownership (e.g. during the uvloop group handoff)
-                    # is fully cleaned up before the error propagates.
-                    await _reap_despite_cancellation(process)
+            with anyio.CancelScope(shield=True):
+                if creation is not None and process is None:
+                    while not creation.done():
+                        try:
+                            await asyncio.shield(creation)
+                        except asyncio.CancelledError:
+                            continue  # Complete ownership cleanup even after repeated cancellation.
+                        except Exception:
+                            break  # The original spawn error is re-raised below.
+                    if not creation.cancelled() and creation.exception() is None:
+                        process = creation.result()
+                try:
+                    if owner is not None:
+                        owner.close()
+                finally:
+                    # An unassigned Windows child is suspended, so closing an empty
+                    # Job alone cannot stop it after an assignment failure.
+                    if process is not None:
+                        terminate_shell_process(process)
+                        # Reap even under repeated cancellation, so a child spawned
+                        # before ownership (e.g. during the uvloop group handoff)
+                        # is fully cleaned up before the error propagates.
+                        await _reap_despite_cancellation(process)
             raise
         finally:
-            finish_shell_spawn(ticket)
+            if ticket is not None:
+                finish_shell_spawn(ticket)
 
     async def execute_cmd(
             self,
@@ -630,17 +652,30 @@ class ShellOperation(BaseShellOperation):
                 shell_type_enum = ShellType.POWERSHELL
                 # The observation script writes UTF-8 JSON, not the console code page.
                 encoding = "utf-8"
+            managed = current_managed_shell(self)
             proc = await self._create_subprocess(launch, actual_cwd, exec_env, shell_type=shell_type_enum)
-            track_sid = _track_shell_process(proc)
-
-            process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
-            try:
-                invoke_data = await process_handler.invoke()
-            except BaseException:
-                terminate_shell_process(proc)
-                raise
-            finally:
-                _untrack_shell_process(track_sid, proc)
+            if managed is not None:
+                try:
+                    await managed.collect(proc, encoding)
+                finally:
+                    if managed.owner is not None:
+                        await wait_for_cleanup(managed.close(proc))
+                stdout, stderr = managed.result_output()
+                invoke_data = InvokeData(
+                    stdout=stdout,
+                    stderr=stderr,
+                    exit_code=managed.exit_code if managed.exit_code is not None else -1,
+                )
+            else:
+                track_sid = _track_shell_process(proc)
+                try:
+                    process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
+                    invoke_data = await process_handler.invoke()
+                except BaseException:
+                    terminate_shell_process(proc)
+                    raise
+                finally:
+                    _untrack_shell_process(track_sid, proc)
             invoke_exception = getattr(invoke_data, "exception", None)
             if isinstance(invoke_exception, asyncio.TimeoutError):
                 return _create_exec_cmd_err(f"execution timeout after {timeout} seconds",

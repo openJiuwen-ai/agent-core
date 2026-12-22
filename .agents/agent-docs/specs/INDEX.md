@@ -172,3 +172,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_taxonomy-build-budget](symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |
+| [S_02_compose-experience](symphony/S_02_compose-experience.md) | S | 自动路由中的编排经验与请求内续规划 | lin-xiaoyu | — |

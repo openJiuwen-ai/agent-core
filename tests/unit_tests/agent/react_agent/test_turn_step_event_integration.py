@@ -199,6 +199,47 @@ async def test_turn_step_handler_can_invoke_ops_tool_call_before_model_step() ->
 
 
 @pytest.mark.asyncio
+async def test_nested_tool_call_failure_is_not_replayed_as_a_turn_step() -> None:
+    """A failed Ops tool call must not make the enclosing turn.step retry CORE."""
+    agent, ctx, context = _rig()
+    session = ctx.session
+    tool = _echo_tool()
+    agent.ability_manager.add_ability(tool.card, tool)
+    deep = MagicMock(spec=DeepAgent)
+    deep.card = agent.card
+    deep.react_agent = agent
+    deep.find_rails_by_type.return_value = []
+    get_agent_runtime().bind(session.get_session_id(), deep)
+
+    async def call_tool_before_model(
+        event: Event,
+        ops: EventHandlerOps | None,
+        event_next: EventNext,
+    ) -> object:
+        assert ops is not None
+        await ops.tool.call("echo", {1, 2})
+        return await event_next(event)
+
+    bus = await _built_bus()
+    bus.register_event_handler(TURN_STEP, call_tool_before_model, {}, HandlerLevel.USER)
+    execute = AsyncMock(return_value=AssistantMessage(content="must not retry"))
+
+    await Runner.start()
+    Runner.set_extension_bus(bus)
+    try:
+        with patch.object(agent, "_execute_model_step", execute):
+            with pytest.raises(BaseError, match="tool.call arguments must be JSON serializable"):
+                await agent._call_model(ctx, context, None)
+    finally:
+        Runner.set_extension_bus(None)
+        get_agent_runtime().unbind(session.get_session_id(), deep)
+        agent.ability_manager.teardown_tools()
+        await Runner.stop()
+
+    execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_turn_step_core_receives_user_forwarded_input_after_ops_prefetch() -> None:
     """``event_next(modified)`` reaches CORE; AgentLoop still rejects non-host ``TurnStepInput``."""
     agent, ctx, context = _rig()

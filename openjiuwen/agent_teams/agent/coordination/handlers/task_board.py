@@ -615,15 +615,40 @@ class TaskBoardHandler(BaseCoordinationHandler):
         that had not started yet never sees it and would otherwise sit idle
         until the stale-claim window elapses.
 
-        Surfaces the same board slice as any other nudge — claimable work
-        plus tasks assigned to this member — and inherits its silence on an
-        empty slice, so a member starting into a board with nothing for it
-        never burns a round.
+        Check for unfinished work owned by a rebuilt member before surveying
+        pending assignments. An empty slice keeps startup silent.
         """
         member_name = self._blueprint.member_name
         if not member_name or self._infra.task_manager is None:
             return
+        await self._resume_owned_task(member_name)
         await self._nudge_idle_agent(member_name)
+
+    async def _resume_owned_task(self, member_name: str) -> None:
+        """Wake an idle teammate to continue executing or preparing a plan."""
+        task_manager = self._infra.task_manager
+        if task_manager is None or self._blueprint.role != TeamRole.TEAMMATE:
+            return
+        tasks = await task_manager.get_tasks_by_assignee(member_name, status=TaskStatus.IN_PROGRESS.value)
+        prompt = "dispatcher.resume_owned_task"
+        if not tasks:
+            tasks = await task_manager.get_tasks_by_assignee(member_name, status=TaskStatus.PLANNING.value)
+            if not tasks or task_manager.is_plan_pending_approval(tasks[0].task_id, member_name):
+                return
+            prompt = "dispatcher.resume_owned_plan"
+        if self._round.has_in_flight_round() or self._round.has_pending_interrupt():
+            return
+
+        task = tasks[0]
+        await self._round.deliver_input(
+            render_event(
+                kind="task-resume",
+                task_id=task.task_id,
+                body=t(prompt, task_id=task.task_id, title=task.title or ""),
+            ),
+            use_steer=False,
+        )
+        team_logger.info("[{}] resumed work on task {} at startup", member_name, task.task_id)
 
     async def _nudge_idle_agent(
         self,
@@ -792,22 +817,10 @@ class ScheduledTaskBoardHandler(TaskBoardHandler):
         return False
 
     async def on_initial_task_poll(self, event: InnerEventMessage) -> None:
-        """No startup board survey under scheduled dispatch (F_69).
-
-        The autonomous survey exists because a member that was down when
-        work was assigned to it has no other way to learn of it. Under
-        scheduled dispatch it does: the scheduler's start scan runs on every
-        wake, and its handoff lands in the mailbox as a durable row that the
-        startup mailbox sweep drains. Surveying the board here would deliver
-        the same task a second time, next to the scheduler's mail. That
-        covers a task handed over while already active, too: the scheduler's
-        handoff scan mails the new owner its start when the mailbox holds
-        none for it.
-        """
-        team_logger.debug(
-            "[{}] scheduled dispatch: startup board survey skipped",
-            self._blueprint.member_name,
-        )
+        """Reconcile owned work after the mailbox sweep, leaving pending work to the scheduler."""
+        member_name = self._blueprint.member_name
+        if member_name:
+            await self._resume_owned_task(member_name)
 
     async def on_task_board_event(self, event: EventMessage) -> None:
         """Board churn in scheduled dispatch: keep polling alive, wake nobody.

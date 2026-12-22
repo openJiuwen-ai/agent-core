@@ -66,7 +66,9 @@ from openjiuwen.symphony.orchestration import (
     PlanningContext,
     PlanningInput,
     PrepareArtifactHook,
+    PreparedRoute,
     RoutingCapability,
+    RoutingExperience,
 )
 from openjiuwen.symphony.orchestration.artifacts import GraphArtifactStore
 from openjiuwen.symphony.runtime import EvolutionSubmitResult, SymphonyRuntime
@@ -97,7 +99,9 @@ _LAZY_MODULES = frozenset({"agent", "discovery", "flow", "retrieval", "shared"})
 
 __all__ = [
     "PlanningContext",
+    "PreparedRoute",
     "RoutingCapability",
+    "RoutingExperience",
     "FINGERPRINT_ARTIFACT_FILENAME",
     "FINGERPRINT_SCHEMA_VERSION",
     "GRAPH_EVOLUTION_INPUT_SCHEMA",
