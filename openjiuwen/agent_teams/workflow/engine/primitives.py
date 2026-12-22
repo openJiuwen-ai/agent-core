@@ -1669,11 +1669,14 @@ class AgentSession:
             current = plan.identity if plan else {}
             if any(current.get(k) != self._identity.get(k) for k in ("model", "supply", "effort")):
                 raise EngineError("agent session is locked to model and effort; use a new session")
-            if any(current.get(k) != self._identity.get(k) for k in (
+            identity_fields = (
                 "ref", "bound", "revision", "cli", "source", "expert_name", "expert_group", "origin",
-            )):
+            )
+            if any(current.get(key) != self._identity.get(key) for key in identity_fields):
                 raise EngineError("agent session is locked to its original expert; use a new session")
-        if plan and not self._identity and (self._sid is not None or (self._history and not self._parent_session_id)):
+        has_unparented_history = bool(self._history) and not self._parent_session_id
+        has_worker_context = self._sid is not None or has_unparented_history
+        if plan and not self._identity and has_worker_context:
             raise EngineError("agent session cannot switch from a generic worker to an expert")
 
         correlation_id = self._correlation_id(opts)
@@ -1794,11 +1797,20 @@ class AgentSession:
     ) -> "AgentSession":
         async with self._turn_lock:
             return await self._fork(
-                fork_mode=fork_mode, keep_rounds=keep_rounds, label=label, phase=phase,
+                fork_mode=fork_mode, keep_rounds=keep_rounds, label=label, phase_override=phase,
                 instructions=instructions, options=options,
             )
 
-    async def _fork(self, *, fork_mode, keep_rounds, label, phase, instructions, options):
+    async def _fork(
+        self,
+        *,
+        fork_mode: str,
+        keep_rounds: int | None,
+        label: str | None,
+        phase_override: str | None,
+        instructions: str | None,
+        options: dict | None,
+    ) -> "AgentSession":
         """Fork this session into a fresh, independent session (context inherited).
 
         The five ``fork_mode`` values mirror the team fork modes (``full`` /
@@ -1849,7 +1861,7 @@ class AgentSession:
             )
         return AgentSession(
             label=label if label is not None else self._label,
-            phase=phase if phase is not None else self._phase,
+            phase=phase_override if phase_override is not None else self._phase,
             instructions=instructions if instructions is not None else self._instructions,
             options=merged,
             _human=False,

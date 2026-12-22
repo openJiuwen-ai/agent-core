@@ -72,3 +72,14 @@ design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次
 用户要求前端沿用原有专家星标，取消本次为详细悬浮说明新增的四个展示字段。删除 engine progress、团队事件 schema、转换器中的 `expert_name/expert_group/expert_origin/expert_source`，同时删除仅供这些字段使用的 `describe_agent_identity` 与 `expert_progress_fields`。本条替代上文关于额外来源事件的实现描述；已有 `agent_template` / `display_name` 继续驱动前端标识。
 
 内部运行计划和 journal 的来源身份仍用于同名专家隔离、会话锁定及恢复校验，保留这些实际执行数据，不再投影到消息。同步清理 JiuwenSwarm 的宿主透传、状态缓存、压缩摘要和本地安装包/overlay，core 不导入宿主代码。清理后重跑同一组源码回归：662 项通过（37.73 秒，2 条既有警告）；JiuwenSwarm 宿主及本地补丁 196 项通过（16.21 秒）。测试断言已有专家标识仍传递，四个展示字段不再出现在事件中；目录解析与 journal 重放覆盖继续通过。
+
+
+## 2026-12-22 CodeCheck 导出问题修复
+
+用户提供 `openJiuwen_agent-core_全量导出（未解决）_20261222192403.xlsx`，其中 9 条均来自本次新增实现：G.FMT.02 一条、G.CTL.03 三条、G.CLS.11 三条、G.EXP.04 一条、G.VAR.03 一条。
+
+将 `discard_unsubmitted_session` 的会话查找、关闭和 provider 保留信息清理移至 `AvatarSessionManager`；`TeamWorkerBackend` 只通过公开方法委派，不访问另一类的受保护成员。已有会话管理器的正常关闭仍保留 fork 身份，只有明确未提交的丢弃路径清除此身份。
+
+拆分模型显示返回分支、缓存来源匹配和恢复条件；专家身份字段名单先赋给局部 tuple，再用于单行生成器。内部 `_fork` 参数改为 `phase_override` 并补类型，公开 `fork(phase=...)` 契约保持不变。不增加忽略标记，不关闭规则，不用三元表达式或改名掩盖跨类访问。
+
+定向行为回归首次 180 项通过，新增用例覆盖未提交外部会话清理、幂等清理、已提交会话和原生会话保留、backend 委派。相关函数同步至 JiuwenSwarm `.venv` 和 overlay。最终回归：core 666 项通过（40.06 秒，2 条既有警告），JiuwenSwarm 宿主与本地补丁 196 项通过（18.21 秒）。文档只读检查仍为既有 44 项索引/历史引用问题，本记录无新增诊断。依仓库禁止静态检查的约束，未在本地运行 CodeCheck/格式化器，服务端扫描结果需重跑确认。

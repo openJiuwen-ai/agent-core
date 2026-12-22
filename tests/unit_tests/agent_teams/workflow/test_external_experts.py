@@ -288,3 +288,20 @@ def test_agent_template_is_not_a_top_level_keyword():
 
     with pytest.raises(TypeError, match="unexpected keyword argument 'agent_template'"):
         agent("write", agent_template="writer")
+
+
+def test_backend_delegates_unused_expert_session_cleanup(monkeypatch):
+    backend, _ = make_backend(monkeypatch)
+
+    async def scenario():
+        assert await backend.discard_unsubmitted_session("unknown") is False
+        session_id = await backend.open_session(
+            kind="agent", instructions=None, opts={"agent_template": "writer"},
+        )
+        assert await backend.discard_unsubmitted_session(session_id) is True
+        assert await backend.discard_unsubmitted_session(session_id) is False
+        with pytest.raises(BackendError, match="unknown session"):
+            await backend.send_turn(session_id, "unused", {}, None)
+        await backend.aclose()
+
+    asyncio.run(scenario())
