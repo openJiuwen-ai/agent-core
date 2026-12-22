@@ -55,7 +55,6 @@ from openjiuwen.harness.rails.skills.skill_lifecycle_events import (
     is_skill_complete_call,
     normalize_relative_file_path,
 )
-from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter
 from openjiuwen.harness.tools import BashTool, ReadFileTool, ListSkillTool, SkillTool
 from openjiuwen.harness.tools.base_tool import ToolOutput
@@ -953,23 +952,17 @@ class SkillUseRail(DeepAgentRail):
         )
 
         if self.include_tools:
-            tools.append(
-                ReadFileTool(
-                    self.sys_operation,
-                    language=lang,
-                    agent_id=agent_id,
-                    enable_image_multimodal=enable_read_image_multimodal,
-                )
+            tools.extend(
+                [
+                    ReadFileTool(
+                        self.sys_operation,
+                        language=lang,
+                        agent_id=agent_id,
+                        enable_image_multimodal=enable_read_image_multimodal,
+                    ),
+                    BashTool(self.sys_operation, language=lang, agent_id=agent_id),
+                ]
             )
-            if getattr(agent, SysOperationRail.SHELL_DISABLED_ATTR, False):
-                logger.debug(
-                    "[SkillUseRail] shell is explicitly disabled on this agent; "
-                    "skip the fallback bash tool registration"
-                )
-            else:
-                tools.append(
-                    BashTool(self.sys_operation, language=lang, agent_id=agent_id)
-                )
 
         if self.skill_mode == self.SKILL_MODE_AUTO_LIST:
             tools.append(
@@ -1051,17 +1044,44 @@ class SkillUseRail(DeepAgentRail):
         # stays executable, and let ``_filter_undisclosed_skill_tools`` keep
         # it hidden from the model until the listing skill is activated.
         # Instances already registered by another rail are left to that owner.
-        for skill_tool_instance in self._skill_tool_instances:
+        # Iterate over a copy: a name conflict with a *different* instance
+        # drops the entry from governance below, which must not disturb the
+        # loop.
+        for skill_tool_instance in list(self._skill_tool_instances):
             tool_card = getattr(skill_tool_instance, "card", None)
             tool_name = str(getattr(tool_card, "name", "") or "")
             if not tool_name:
                 continue
-            if ability_manager.get(tool_name) is not None:
-                logger.debug(
-                    "[SkillUseRail] skill tool '%s' is already registered by "
-                    "another owner; skip the fallback registration",
+            existing_card = ability_manager.get(tool_name)
+            if existing_card is not None:
+                if existing_card is tool_card or str(getattr(existing_card, "id", "")) == str(
+                    getattr(tool_card, "id", "")
+                ):
+                    # The same instance (registered here or at agent level):
+                    # gating it is an explicit request, and schema/execution
+                    # agree because there is only one tool.
+                    logger.debug(
+                        "[SkillUseRail] skill tool '%s' is already registered with "
+                        "this instance; keeping it governed",
+                        tool_name,
+                    )
+                    continue
+                # A *different* tool already owns the name. Governing it
+                # would show the model this instance's schema (the appendix
+                # and the governed-name checks derive from
+                # ``_skill_tool_instances``) while the relay dispatches the
+                # existing ability — the model would call one tool with
+                # another's contract. Drop the name from governance; the
+                # existing owner keeps its unconditional visibility.
+                logger.warning(
+                    "[SkillUseRail] skill_tools instance '%s' conflicts with a "
+                    "different registered tool of the same name; leaving it "
+                    "ungoverned (the schema this instance declares would not "
+                    "match the tool that actually executes)",
                     tool_name,
                 )
+                self._skill_tool_instances.remove(skill_tool_instance)
+                self._skill_tool_instance_names.discard(tool_name)
                 continue
             try:
                 result = ability_manager.add_ability(tool_card, skill_tool_instance)

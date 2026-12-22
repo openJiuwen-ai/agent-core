@@ -2305,3 +2305,46 @@ async def test_agent_level_tool_overlapping_skill_tools_stays_gated():
     # uninit must not remove the agent-level registration it does not own.
     rail.uninit(_fake_agent(am))
     assert am.get("shared_tool") is not None
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_name_conflicting_foreign_instance_is_not_governed():
+    """A different tool already owning the name must not be governed.
+
+    Governing it would show the model the passed-in instance's schema (the
+    activation appendix and the governed sets derive from
+    ``_skill_tool_instances``) while the relay dispatches the existing
+    ability — the model would call one tool with another's contract, and
+    direct calls would be blocked in favor of that mismatch. The name is
+    dropped from governance instead: the existing owner keeps its
+    unconditional visibility, schema and execution stay consistent."""
+    mine = _LocalTool("shared_tool")       # schema A, never executes
+    foreign = _LocalTool("shared_tool")     # registered first, different card
+    am = AbilityManager(owner_id="test-agent")
+    am.add_ability(foreign.card, foreign)   # simulate an agent-level tool
+
+    rail = SkillUseRail(skills_dir="./nowhere", skill_mode="all", skill_tools=[mine])
+    rail.init(_fake_agent(am))
+
+    # The conflicting name is dropped from every governed surface.
+    assert rail._skill_tool_instance_names == set()
+    assert mine not in rail._skill_tool_instances
+
+    # Not governed: the filter leaves it in the model-facing array.
+    session = _SessionState("s1")
+    ctx = _tools_ctx(["shared_tool", "skill_tool"], session)
+    await rail.before_model_call(ctx)
+    assert [t.name for t in ctx.inputs.tools] == ["shared_tool", "skill_tool"]
+
+    # Not relay-gated either: even a forged disclosure map entry gains
+    # nothing, and the relay would execute the *foreign* tool — which is
+    # exactly the mismatch the drop prevents.
+    session.update_state(
+        {_DISCLOSED_SKILL_TOOLS_KEY: json.dumps({"alpha": ["shared_tool"]})}
+    )
+    denied = await _relay(rail, "shared_tool", session, cards={"shared_tool": foreign.card})
+    assert denied.success is False
+
+    # The existing owner's registration is untouched.
+    assert am.get("shared_tool") is foreign.card
