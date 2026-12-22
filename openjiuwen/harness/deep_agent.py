@@ -163,6 +163,8 @@ from openjiuwen.harness.task_loop.loop_coordinator import (
     LoopCoordinator,
 )
 from openjiuwen.harness.task_loop.loop_queues import (
+    FOLLOW_UP_ROUND_BOUNDARY_EVENT,
+    FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
     LoopQueues,
 )
 from openjiuwen.harness.task_loop.task_loop_controller import (
@@ -3897,29 +3899,51 @@ class DeepAgent(BaseAgent):
 
                 from openjiuwen.harness.moa.state import active_moa_input_origin
 
-                origin_token = active_moa_input_origin.set("internal") if outer_round > 1 else None
-                try:
-                    await controller.submit_round(
-                        session, current_query,
-                        is_follow_up=is_follow_up,
-                        run_kind=modified.run_kind,
-                        run_context=round_run_context,
-                        turn_number=modified.turn_number,
-                        trajectory_key=self._trajectory_subject_key(session),
+                follow_up_source = (
+                    self._resolve_follow_up_source(
+                        current_query,
+                        controller=controller,
                     )
-                finally:
-                    if origin_token is not None:
-                        active_moa_input_origin.reset(origin_token)
-                result = await controller.wait_round_completion(timeout=timeout)
-
-                result_type = result.get("result_type", "N/A")
-                output_preview = str(result.get("output", ""))[:200]
-                self._log_loop(
-                    f"round={outer_round} completed, result_type={result_type}",
-                    f", output={output_preview}",
+                    if is_follow_up
+                    else None
                 )
+                if follow_up_source:
+                    await self._write_follow_up_round_boundary(
+                        session,
+                        phase="start",
+                        source=follow_up_source,
+                    )
+                try:
+                    origin_token = active_moa_input_origin.set("internal") if outer_round > 1 else None
+                    try:
+                        await controller.submit_round(
+                            session, current_query,
+                            is_follow_up=is_follow_up,
+                            run_kind=modified.run_kind,
+                            run_context=round_run_context,
+                            turn_number=modified.turn_number,
+                            trajectory_key=self._trajectory_subject_key(session),
+                        )
+                    finally:
+                        if origin_token is not None:
+                            active_moa_input_origin.reset(origin_token)
+                    result = await controller.wait_round_completion(timeout=timeout)
 
-                yield result
+                    result_type = result.get("result_type", "N/A")
+                    output_preview = str(result.get("output", ""))[:200]
+                    self._log_loop(
+                        f"round={outer_round} completed, result_type={result_type}",
+                        f", output={output_preview}",
+                    )
+
+                    yield result
+                finally:
+                    if follow_up_source:
+                        await self._write_follow_up_round_boundary(
+                            session,
+                            phase="end",
+                            source=follow_up_source,
+                        )
 
                 coordinator.increment_iteration()
                 coordinator.set_last_result(result)
@@ -4122,6 +4146,52 @@ class DeepAgent(BaseAgent):
                     )
             if self._stream_process_task is task:
                 self._stream_process_task = None
+
+    @staticmethod
+    def _resolve_follow_up_source(
+        query: Any,
+        *,
+        controller: Any = None,
+    ) -> Optional[str]:
+        """Resolve an optional producer tag for a follow-up round."""
+        if isinstance(query, str):
+            consumer = getattr(controller, "consume_follow_up_source", None)
+            if callable(consumer):
+                source = consumer(query)
+                if source:
+                    return str(source)
+            if "unified_evolution_self_check_followup" in query:
+                return FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+        return None
+
+    @staticmethod
+    async def _write_follow_up_round_boundary(
+        session: Optional[Session],
+        *,
+        phase: str,
+        source: str,
+    ) -> None:
+        """Emit an ordered in-band marker bracketing a tagged follow-up round."""
+        if session is None:
+            return
+        write_stream = getattr(session, "write_stream", None)
+        if not callable(write_stream):
+            return
+        try:
+            await write_stream(
+                OutputSchema(
+                    type=FOLLOW_UP_ROUND_BOUNDARY_EVENT,
+                    index=0,
+                    payload={"phase": phase, "source": source},
+                )
+            )
+        except Exception:
+            logger.debug(
+                "[DeepAgent] unable to write follow_up_round_boundary phase=%s source=%s",
+                phase,
+                source,
+                exc_info=True,
+            )
 
     async def _write_round_result_to_stream(
         self,
@@ -4766,34 +4836,53 @@ class DeepAgent(BaseAgent):
                 await self._bind_turn_state(ctx, session, is_resume_input)
                 binding_new_turn = False
                 await self._sync_expert_role_attachment(invoke_inputs, session)
-                if is_resume_input:
-                    result = await self._run_single_round_invoke(
-                        ctx,
+                follow_up_source = (
+                    self._resolve_follow_up_source(work.query, controller=controller)
+                    if (work.is_follow_up and not is_resume_input)
+                    else None
+                )
+                if follow_up_source:
+                    await self._write_follow_up_round_boundary(
                         session,
-                        streaming=True,
+                        phase="start",
+                        source=follow_up_source,
                     )
-                else:
-                    await controller.submit_round(
-                        session,
-                        str(work.query),
-                        is_follow_up=work.is_follow_up,
-                        run_kind=invoke_inputs.run_kind,
-                        run_context=invoke_inputs.run_context,
-                        task_id=task_id,
-                        turn_number=invoke_inputs.turn_number,
-                        resume_continuation=work.kind == "background",
-                        trajectory_key=self._trajectory_subject_key(session),
-                    )
-                    timeout = (
-                        self._deep_config.completion_timeout
-                        if self._deep_config
-                        else 600.0
-                    )
-                    result = await controller.wait_round_completion(timeout=timeout)
-                # The round has resolved its input state even if output delivery later fails.
-                waiting_for_input = result.get("result_type") == "interrupt"
-                result = await self._trigger_turn_complete(ctx, session, result)
-                await self._write_round_result_to_stream(result, session)
+                try:
+                    if is_resume_input:
+                        result = await self._run_single_round_invoke(
+                            ctx,
+                            session,
+                            streaming=True,
+                        )
+                    else:
+                        await controller.submit_round(
+                            session,
+                            str(work.query),
+                            is_follow_up=work.is_follow_up,
+                            run_kind=invoke_inputs.run_kind,
+                            run_context=invoke_inputs.run_context,
+                            task_id=task_id,
+                            turn_number=invoke_inputs.turn_number,
+                            resume_continuation=work.kind == "background",
+                            trajectory_key=self._trajectory_subject_key(session),
+                        )
+                        timeout = (
+                            self._deep_config.completion_timeout
+                            if self._deep_config
+                            else 600.0
+                        )
+                        result = await controller.wait_round_completion(timeout=timeout)
+                    # The round has resolved its input state even if output delivery later fails.
+                    waiting_for_input = result.get("result_type") == "interrupt"
+                    result = await self._trigger_turn_complete(ctx, session, result)
+                    await self._write_round_result_to_stream(result, session)
+                finally:
+                    if follow_up_source:
+                        await self._write_follow_up_round_boundary(
+                            session,
+                            phase="end",
+                            source=follow_up_source,
+                        )
                 invoke_inputs.result = result
                 proposal_result = result
                 next_work = (

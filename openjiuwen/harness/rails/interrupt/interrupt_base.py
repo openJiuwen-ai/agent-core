@@ -91,6 +91,14 @@ class BaseInterruptRail(InterruptOwnerMixin, AgentRail):
         """Register multiple tool names to intercept."""
         self._tool_names.update(tool_names)
 
+    def remove_tool(self, tool_name: str) -> None:
+        """Unregister a tool name from interception."""
+        self._tool_names.discard(tool_name)
+
+    def remove_tools(self, tool_names: Iterable[str]) -> None:
+        """Unregister multiple tool names from interception."""
+        self._tool_names.difference_update(tool_names)
+
     def add_policy(self, tool_name: str, _policy=None) -> None:
         """Deprecated alias of add_tool (policy ignored)."""
         self.add_tool(tool_name)

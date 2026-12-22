@@ -183,7 +183,7 @@ class TaskLoopController(Controller):
             return queues.drain_steering()
         return []
 
-    def enqueue_follow_up(self, msg: str) -> None:
+    def enqueue_follow_up(self, msg: str, *, source: Optional[str] = None) -> None:
         """Enqueue a follow-up message for the next outer round.
 
         Rails can use this to request a continuation or confirmation
@@ -191,7 +191,14 @@ class TaskLoopController(Controller):
         """
         queues = self._get_interaction_queues()
         if queues is not None:
-            queues.push_follow_up(msg)
+            queues.push_follow_up(msg, source=source)
+
+    def consume_follow_up_source(self, msg: str) -> Optional[str]:
+        """Consume the optional source tag attached to a queued follow-up message."""
+        queues = self._get_interaction_queues()
+        if queues is not None and hasattr(queues, "consume_follow_up_source"):
+            return queues.consume_follow_up_source(msg)
+        return None
 
     def enqueue_steer(self, msg: str) -> None:
         """Push a steering message into the current round's steering queue.
