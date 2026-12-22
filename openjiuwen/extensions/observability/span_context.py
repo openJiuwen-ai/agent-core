@@ -20,6 +20,8 @@ from opentelemetry.trace import Span
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.call_scope import get_current_llm_call_id
 from openjiuwen.extensions.observability.semconv import (
+    OJ_REQUEST_ID,
+    OJ_SESSION_ID,
     OJ_SPAN_FORCED_CLOSE,
     OJ_SPAN_FORCED_CLOSE_REASON,
     OJ_TRACE_FORCED_CLOSE,
@@ -762,6 +764,26 @@ def bind_root_span_context(span: Span | None, *, session_id: str) -> Iterator[No
     try:
         yield
     finally:
+        _root_session_ctx.reset(session_token)
+        _root_span_ctx.reset(span_token)
+
+
+@contextmanager
+def bind_request_root(root: Span | None) -> Iterator[None]:
+    """Bind one round's root for this task only; None cuts off an inherited root.
+
+    Only the native span crosses a queue, never a whole context: a resident
+    worker drops the previous round's root and request identity here and gets
+    exactly its own bindings back on exit.
+    """
+    attributes = getattr(root, "attributes", None) or {}
+    span_token = _root_span_ctx.set(root)
+    session_token = _root_session_ctx.set(str(attributes.get(OJ_SESSION_ID) or ""))
+    request_token = _current_request_ctx.set(str(attributes.get(OJ_REQUEST_ID) or ""))
+    try:
+        yield
+    finally:
+        _current_request_ctx.reset(request_token)
         _root_session_ctx.reset(session_token)
         _root_span_ctx.reset(span_token)
 

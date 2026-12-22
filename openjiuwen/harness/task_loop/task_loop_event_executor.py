@@ -82,7 +82,7 @@ class TaskLoopEventExecutor(TaskExecutor):
         Yields:
             ControllerOutputChunk for each output.
         """
-        from openjiuwen.extensions.observability.request_context import use_request
+        from openjiuwen.extensions.observability.span_context import bind_request_root
 
         agent = self._deep_agent
         if agent.react_agent is None:
@@ -97,9 +97,9 @@ class TaskLoopEventExecutor(TaskExecutor):
         )
         round_id = (tasks[0].metadata or {}).get("_handler_round_id") if tasks else None
         handler = agent.event_handler
-        snapshot = handler.request_for_round(round_id) if handler is not None else None
+        root = handler.request_for_round(round_id) if handler is not None else None
         # Restore the scheduler's context before yielding control to the consumer.
-        with use_request(snapshot):
+        with bind_request_root(root):
             chunk = await self._execute_iteration(task_id, session, tasks)
         yield chunk
 

@@ -217,9 +217,11 @@ class AgentSpanScope:
         is_outermost: bool,
         config: Any,
         output_attribute_keys: tuple[str, ...] = (),
+        otel_token: Any = None,
     ) -> None:
         self.span = span
         self.kind = kind
+        self._otel_token = otel_token
         # The agent span that was current when this scope opened — restored
         # as _current_agent_span on close. None when nested directly under
         # the run root (no agent-tier parent).
@@ -679,7 +681,7 @@ class AgentObservabilityRail(DeepAgentRail):
 
             set_current_agent_span(span)
             agent_ctx = set_span_in_context(span, otel_context.get_current())
-            otel_context.attach(agent_ctx)
+            otel_token = otel_context.attach(agent_ctx)
 
             # parent_agent_span is the live agent span we nested under (so
             # close can restore it), or None when we fell back to the run root.
@@ -691,6 +693,7 @@ class AgentObservabilityRail(DeepAgentRail):
                 is_outermost=is_outermost,
                 config=config,
                 output_attribute_keys=decoration.output_attribute_keys,
+                otel_token=otel_token,
             ).attach(ctx)
             # Published for ``before_task_iteration``: an agent that gets both
             # hooks nests its iterations under this span.
@@ -708,9 +711,9 @@ class AgentObservabilityRail(DeepAgentRail):
             logger.warning("[AgentObservability] before_invoke failed: %s", exc)
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
+        scope = AgentSpanScope.detach(ctx)
         try:
             self._close_react_step(exception=ctx.exception)
-            scope: AgentSpanScope | None = AgentSpanScope.detach(ctx)
             if scope is None or scope.kind != AgentSpanScope.KIND_INVOKE:
                 # before_invoke skipped (multi-round path) — nothing to close.
                 return
@@ -729,6 +732,13 @@ class AgentObservabilityRail(DeepAgentRail):
             )
         except Exception as exc:
             logger.warning("[AgentObservability] after_invoke failed: %s", exc)
+        finally:
+            if (
+                scope is not None
+                and scope.kind == AgentSpanScope.KIND_INVOKE
+                and scope._otel_token is not None
+            ):
+                otel_context.detach(scope._otel_token)
 
     # ------------------------------------------------------------------
     # Inner ReAct step lifecycle

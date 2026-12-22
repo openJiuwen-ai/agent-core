@@ -7,63 +7,70 @@ import asyncio
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
-from uuid import uuid4
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 
-from openjiuwen.extensions.observability.request_context import current_request, use_request
 from openjiuwen.extensions.observability.semconv import (
     GEN_AI_OPERATION_NAME,
     GEN_AI_TOOL_CALL_ID,
     GEN_AI_TOOL_NAME,
+    OJ_AGENT_MODE,
     OJ_REQUEST_ID,
+    OJ_SESSION_ID,
 )
-from openjiuwen.extensions.observability.span_context import MEMORY_TRACER_NAME, get_current_tool_span
+from openjiuwen.extensions.observability.span_context import (
+    MEMORY_TRACER_NAME,
+    bind_request_root,
+    get_bound_root_span,
+    get_current_request_id,
+    get_current_tool_span,
+)
 
 _OPERATION_ID = "jiuwen.memory.operation_id"
 _OUTCOME = "jiuwen.memory.outcome"
+_ATTEMPT = "jiuwen.memory.attempt"
 
 
 def get_tracer(name: str):
-    # Exporters are optional for installations without tracing.
     from openjiuwen.extensions.observability.setup import get_tracer as get_runtime_tracer
 
     return get_runtime_tracer(name)
 
 
 def _is_recording(span: trace.Span | None) -> bool:
-    """Only a live operation may become the plugin's current span."""
     try:
         return span is not None and span.is_recording()
-    except Exception:  # noqa: BLE001 - a third-party span may already be disposed
+    except Exception:  # noqa: BLE001
         return False
+
+
+def _request_attributes(root: trace.Span) -> dict[str, str]:
+    with suppress(Exception):
+        attrs = root.attributes
+        return {
+            OJ_SESSION_ID: attrs.get(OJ_SESSION_ID, ""),
+            OJ_REQUEST_ID: attrs.get(OJ_REQUEST_ID) or get_current_request_id(),
+            OJ_AGENT_MODE: attrs.get(OJ_AGENT_MODE, ""),
+        }
+    return {}
 
 
 @contextmanager
 def activate(span: trace.Span | None) -> Iterator[None]:
-    """Never let an unobserved plugin call write to an inherited outer operation."""
     with ExitStack() as stack:
         if _is_recording(span):
             try:
                 stack.enter_context(
-                    trace.use_span(
-                        span,
-                        end_on_exit=False,
-                        record_exception=False,
-                        set_status_on_exception=False,
-                    )
+                    trace.use_span(span, end_on_exit=False, record_exception=False, set_status_on_exception=False)
                 )
-            except Exception:  # noqa: BLE001 - only activation can fail here
+            except Exception:  # noqa: BLE001
                 span = None
         else:
             span = None
         if span is None:
-            # Mask both identities for this scope only: the request snapshot and
-            # the native current span. The stack restores the outer binding when
-            # the plugin returns, and the business call still runs exactly once.
             with suppress(Exception):
-                stack.enter_context(use_request(None))
+                stack.enter_context(bind_request_root(None))
             with suppress(Exception):
                 token = otel_context.attach(trace.set_span_in_context(trace.INVALID_SPAN))
                 stack.callback(otel_context.detach, token)
@@ -73,105 +80,108 @@ def activate(span: trace.Span | None) -> Iterator[None]:
 def tool_span(name: str, call_id: str | None) -> trace.Span | None:
     """Match the SDK invocation ID, not just the name of the newest open tool."""
     with suppress(Exception):
-        request = current_request()
+        root = get_bound_root_span()
         span = get_current_tool_span()
-        if not call_id or request is None or span is None or not span.is_recording():
+        if not call_id or root is None or span is None or not span.is_recording():
             return None
         attrs = span.attributes
+        root_attrs = _request_attributes(root)
         if (
-            span.get_span_context().trace_id == request.root_context.trace_id
+            span.get_span_context().trace_id == root.get_span_context().trace_id
             and attrs.get(GEN_AI_TOOL_NAME) == name
             and getattr(span, "otel_tool_call_id", attrs.get(GEN_AI_TOOL_CALL_ID)) == call_id
-            and (not attrs.get(OJ_REQUEST_ID) or attrs[OJ_REQUEST_ID] == request.request_id)
+            and (not attrs.get(OJ_REQUEST_ID) or attrs[OJ_REQUEST_ID] == root_attrs.get(OJ_REQUEST_ID))
         ):
-            # Team tool callbacks can omit the host mode and request ID. Only
-            # enrich after matching the invocation; preserve team-specific IDs.
-            for key, value in request.attributes().items():
+            for key, value in root_attrs.items():
                 if value and not attrs.get(key):
                     span.set_attribute(key, value)
             return span
     return None
 
 
-class MemoryOperation:
-    """Capture ownership when scheduling. Start the clock only inside the task."""
+def tool_call(name: str, call_id: str | None):
+    return activate(tool_span(name, call_id))
 
-    def __init__(self, name: str) -> None:
-        self.name = name
-        self.request = current_request()
-        self.operation_id = uuid4().hex if self.request is not None else ""
-        self.span = None
-        self.outcome = "returned"
 
-    def root_event(self, name: str, fields: dict | None = None) -> None:
-        with suppress(Exception):
-            root = self.request.live_root() if self.request is not None else None
-            if root is not None:
-                root.add_event(name, {_OPERATION_ID: self.operation_id, **(fields or {})})
+def root_event(root: trace.Span | None, name: str, operation_id: str, fields: dict | None = None) -> None:
+    with suppress(Exception):
+        if _is_recording(root):
+            root.add_event(name, {_OPERATION_ID: operation_id, **(fields or {})})
 
-    def _start(self) -> trace.Span | None:
-        with suppress(Exception):
-            if self.request is None or not self.request.root_context.is_valid:
-                return None
-            attrs = self.request.attributes()
-            attrs[_OPERATION_ID] = self.operation_id
-            if self.name == "search_memory":
-                attrs[GEN_AI_OPERATION_NAME] = self.name
-            parent = trace.NonRecordingSpan(self.request.root_context)
-            span = get_tracer(MEMORY_TRACER_NAME).start_span(
-                self.name,
-                context=trace.set_span_in_context(parent),
-                attributes=attrs,
-            )
-            if span.is_recording():
-                return span
-        return None
 
-    @contextmanager
-    def run(self) -> Iterator[None]:
-        self.span = self._start()
-        try:
-            with use_request(self.request), activate(self.span):
-                yield
-        except asyncio.CancelledError:
-            self.outcome = "cancelled"
-            raise
-        except Exception:
-            self.outcome = "error"
-            raise
-        finally:
-            if self.span is not None:
-                with suppress(Exception):
-                    self.span.set_attribute(_OUTCOME, self.outcome)
-                    if self.outcome != "returned":
-                        self.span.set_status(trace.StatusCode.ERROR)
-                with suppress(Exception):
-                    self.span.end()
+def _start(name: str, root: trace.Span | None, operation_id: str) -> trace.Span | None:
+    with suppress(Exception):
+        context = root.get_span_context() if root is not None else None
+        if context is None or not context.is_valid:
+            return None
+        attrs = _request_attributes(root)
+        attrs[_OPERATION_ID] = operation_id
+        attrs[_OUTCOME] = "returned"
+        if name == "search_memory":
+            attrs[GEN_AI_OPERATION_NAME] = name
+        span = get_tracer(MEMORY_TRACER_NAME).start_span(
+            name,
+            context=trace.set_span_in_context(root),
+            attributes=attrs,
+        )
+        if span.is_recording():
+            return span
+    return None
 
-    @contextmanager
-    def attempt(self, number: int) -> Iterator[None]:
-        start = time.monotonic()
-        outcome = "returned"
-        try:
-            yield
-        except TimeoutError:
-            outcome = "timeout"
-            raise
-        except asyncio.CancelledError:
-            outcome = "cancelled"
-            raise
-        except Exception:
-            outcome = "error"
-            raise
-        finally:
-            self.outcome = outcome
-            if self.span is not None:
-                with suppress(Exception):
-                    self.span.add_event(
-                        "jiuwen.memory.attempt",
-                        {
-                            "jiuwen.memory.attempt.number": number,
-                            "jiuwen.memory.duration_ms": (time.monotonic() - start) * 1000,
-                            _OUTCOME: outcome,
-                        },
-                    )
+
+def _end(span: trace.Span | None, outcome: str | None) -> None:
+    if span is None:
+        return
+    with suppress(Exception):
+        if outcome is not None:
+            span.set_attribute(_OUTCOME, outcome)
+        if span.attributes.get(_OUTCOME, "returned") != "returned":
+            span.set_status(trace.StatusCode.ERROR)
+    with suppress(Exception):
+        span.end()
+
+
+@contextmanager
+def operation(name: str, root: trace.Span | None, operation_id: str) -> Iterator[trace.Span | None]:
+    span = _start(name, root, operation_id)
+    outcome = None
+    try:
+        with activate(span):
+            yield span
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        _end(span, outcome)
+
+
+@contextmanager
+def attempt(span: trace.Span | None, number: int) -> Iterator[None]:
+    start = time.monotonic()
+    outcome = "returned"
+    try:
+        yield
+    except TimeoutError:
+        outcome = "timeout"
+        raise
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        if span is not None:
+            with suppress(Exception):
+                span.set_attribute(_OUTCOME, outcome)
+                span.add_event(
+                    _ATTEMPT,
+                    {
+                        "jiuwen.memory.attempt.number": number,
+                        "jiuwen.memory.duration_ms": (time.monotonic() - start) * 1000,
+                        _OUTCOME: outcome,
+                    },
+                )

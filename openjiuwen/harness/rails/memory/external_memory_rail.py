@@ -9,7 +9,10 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Dict, Optional
+from uuid import uuid4
 from weakref import WeakSet
+
+from opentelemetry.trace import Span
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.timing_log import emit_timing
@@ -18,6 +21,7 @@ from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
+from openjiuwen.extensions.observability.span_context import get_bound_root_span
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
 )
@@ -26,7 +30,7 @@ from openjiuwen.harness.prompts.sections.external_memory import (
     build_external_memory_section,
 )
 from openjiuwen.harness.rails.base import DeepAgentRail
-from openjiuwen.harness.rails.memory.observability import MemoryOperation, activate, tool_span
+from openjiuwen.harness.rails.memory.observability import attempt, operation, root_event, tool_call
 
 EXTERNAL_MEMORY_PREFETCH_SECTION = "external_memory_prefetch"
 _PREFETCH_TOKENS_KEY = "_external_memory_prefetch_tokens"
@@ -63,14 +67,6 @@ def _finished_prefetch_result(task: Optional[asyncio.Task]) -> Optional[str]:
     if task is None or not task.done() or task.cancelled():
         return None
     return task.result()
-
-
-class _MemoryTool(LocalFunction):
-    async def invoke(self, inputs, **kwargs):
-        # The Tool metaclass has already fired TOOL_CALL_STARTED here. The
-        # SDK call id is deliberately not forwarded to the plugin as input.
-        with activate(tool_span(self.card.name, kwargs.get("tool_call_id"))):
-            return await super().invoke(inputs, **kwargs)
 
 
 _active_rails: WeakSet = WeakSet()
@@ -322,8 +318,9 @@ class ExternalMemoryRail(DeepAgentRail):
                 return None
             state.searched_at = time.monotonic()
             emit_timing("memory_recall_start", ctx=ctx, session_id=self._session_id)
-            operation = MemoryOperation("search_memory")
-            task = asyncio.create_task(self._prefetch_with_retry(query, operation))
+            root = get_bound_root_span()
+            operation_id = uuid4().hex if root is not None else ""
+            task = asyncio.create_task(self._prefetch_with_retry(query, root, operation_id))
             state.task = task
             self._pending_prefetch_tasks.add(task)
             task.add_done_callback(self._pending_prefetch_tasks.discard)
@@ -334,10 +331,10 @@ class ExternalMemoryRail(DeepAgentRail):
                 emit_timing("memory_wait_done", ctx=ctx, session_id=self._session_id)
             except asyncio.CancelledError:
                 task.cancel()
-                operation.root_event("jiuwen.memory.prefetch.wait", {"jiuwen.memory.wait": "cancelled"})
+                root_event(root, "jiuwen.memory.prefetch.wait", operation_id, {"jiuwen.memory.wait": "cancelled"})
                 raise
             state_name = "cancelled" if task.cancelled() else ("done" if task.done() else "pending")
-            operation.root_event("jiuwen.memory.prefetch.wait", {"jiuwen.memory.wait": state_name})
+            root_event(root, "jiuwen.memory.prefetch.wait", operation_id, {"jiuwen.memory.wait": state_name})
             if not task.done():
                 emit_timing("memory_wait_pending", ctx=ctx, session_id=self._session_id)
                 logger.debug("[ExternalMemoryRail] prefetch continuing in background")
@@ -345,27 +342,27 @@ class ExternalMemoryRail(DeepAgentRail):
             return None
         return task.result()
 
-    async def _prefetch_with_retry(self, query: str, operation: MemoryOperation) -> str | None:
-        with operation.run():
-            return await self._attempt_prefetch(query, operation)
+    async def _prefetch_with_retry(self, query: str, root: Optional[Span], operation_id: str) -> str | None:
+        with operation("search_memory", root, operation_id) as span:
+            return await self._attempt_prefetch(query, span)
 
-    async def _attempt_prefetch(self, query: str, operation: MemoryOperation) -> str | None:
-        for attempt in range(self.PREFETCH_MAX_ATTEMPTS):
-            if attempt:
-                await asyncio.sleep(self.PREFETCH_RETRY_DELAY * (2 ** (attempt - 1)))
+    async def _attempt_prefetch(self, query: str, span: Optional[Span]) -> str | None:
+        for index in range(self.PREFETCH_MAX_ATTEMPTS):
+            if index:
+                await asyncio.sleep(self.PREFETCH_RETRY_DELAY * (2 ** (index - 1)))
             try:
-                with operation.attempt(attempt + 1):
+                with attempt(span, index + 1):
                     return await asyncio.wait_for(
                         self._provider.prefetch(query, user_id=self._user_id, scope_id=self._scope_id),
                         timeout=self.PREFETCH_TIMEOUT,
                     )
             except asyncio.TimeoutError:
                 logger.warning(
-                    "[ExternalMemoryRail] prefetch timeout (attempt %s/%s)", attempt + 1, self.PREFETCH_MAX_ATTEMPTS
+                    "[ExternalMemoryRail] prefetch timeout (attempt %s/%s)", index + 1, self.PREFETCH_MAX_ATTEMPTS
                 )
             except Exception:
                 logger.exception(
-                    "[ExternalMemoryRail] prefetch failed (attempt %s/%s)", attempt + 1, self.PREFETCH_MAX_ATTEMPTS
+                    "[ExternalMemoryRail] prefetch failed (attempt %s/%s)", index + 1, self.PREFETCH_MAX_ATTEMPTS
                 )
         return None
 
@@ -457,12 +454,13 @@ class ExternalMemoryRail(DeepAgentRail):
             except Exception as exc:
                 logger.warning(f"[ExternalMemoryRail] Error waiting for sync task: {exc}")
 
-        operation = MemoryOperation("jiuwen.memory.sync_turn")
+        root = get_bound_root_span()
+        operation_id = uuid4().hex if root is not None else ""
 
         async def _serialized_sync():
             try:
                 emit_timing("memory_sync_start", session_id=self._session_id, provider=self._provider.name)
-                with operation.run():
+                with operation("jiuwen.memory.sync_turn", root, operation_id):
                     await self._provider.sync_turn(
                         query,
                         output,
@@ -487,7 +485,7 @@ class ExternalMemoryRail(DeepAgentRail):
         self._sync_task = asyncio.create_task(_serialized_sync())
         self._pending_sync_tasks.add(self._sync_task)
         self._sync_task.add_done_callback(self._pending_sync_tasks.discard)
-        operation.root_event("jiuwen.memory.sync.scheduled")
+        root_event(root, "jiuwen.memory.sync.scheduled", operation_id)
 
     # ---- Tool registration ----
 
@@ -519,7 +517,9 @@ class ExternalMemoryRail(DeepAgentRail):
                     except json.JSONDecodeError:
                         return {"result": result_str}
 
-                local_func = _MemoryTool(card=tool_card, func=_tool_func)
+                # The Tool metaclass has already fired TOOL_CALL_STARTED before
+                # the scope opens. The SDK call id is not forwarded as input.
+                local_func = LocalFunction(card=tool_card, func=_tool_func, invoke_scope=tool_call)
 
                 result = agent.ability_manager.add_ability(tool_card, local_func)
                 if result.added:
