@@ -25,7 +25,7 @@ Asynchronously execute code.
 
 * **code** (str): Source code string to execute.
 * **language** (Literal['python', 'javascript'], optional): Programming language. Default value: `"python"`.
-* **timeout** (int, optional): Maximum execution time. Unit: seconds. Default value: `300`.
+* **timeout** (int, optional): Maximum execution time. Unit: seconds. Default value: `300`. In local mode, processes started by the code are also stopped on timeout or cancellation.
 * **environment** (Dict[str, str], optional): Custom environment variables.
 * **options** (Dict[str, Any], optional): Extended configuration options. Supports the following keys:
     * **encoding** (str, optional): Character encoding for the output stream. Default value: `"utf-8"`.
@@ -54,7 +54,7 @@ Asynchronously execute code in streaming mode.
 
 * **code** (str): Source code string to execute.
 * **language** (Literal['python', 'javascript'], optional): Programming language. Default value: `"python"`.
-* **timeout** (int, optional): Maximum execution time. Unit: seconds. Default value: `300`.
+* **timeout** (int, optional): Maximum execution time. Unit: seconds. Default value: `300`. In local mode, processes started by the code are also stopped on timeout or cancellation.
 * **environment** (Dict[str, str], optional): Custom environment variables.
 * **options** (Dict[str, Any], optional): Extended configuration options. Supports the following keys:
     * **encoding** (str, optional): Character encoding for the output stream. Default value: `"utf-8"`.

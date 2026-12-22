@@ -25,7 +25,7 @@ abstractmethod async execute_code(
 
 * **code**(str)：要执行的源代码字符串。
 * **language**(Literal['python', 'javascript'], 可选)：编程语言。默认值：`"python"`。
-* **timeout**(int, 可选)：最大执行时间。单位：秒。默认值：`300`。
+* **timeout**(int, 可选)：最大执行时间。单位：秒。默认值：`300`。超时或取消时，本地模式会同时终止代码启动的子进程。
 * **environment**(Dict[str, str], 可选)：自定义环境变量。
 * **options**(Dict[str, Any], 可选)：扩展配置选项。支持以下键值：
     * **encoding**(str, 可选)：输出流的字符编码。默认值：`"utf-8"`。
@@ -54,7 +54,7 @@ abstractmethod async execute_code_stream(
 
 * **code**(str)：要执行的源代码字符串。
 * **language**(Literal['python', 'javascript'], 可选)：编程语言。默认值：`"python"`。
-* **timeout**(int, 可选)：最大执行时间。单位：秒。默认值：`300`。
+* **timeout**(int, 可选)：最大执行时间。单位：秒。默认值：`300`。超时或取消时，本地模式会同时终止代码启动的子进程。
 * **environment**(Dict[str, str], 可选)：自定义环境变量。
 * **options**(Dict[str, Any], 可选)：扩展配置选项。支持以下键值：
     * **encoding**(str, 可选)：输出流的字符编码。默认值：`"utf-8"`。

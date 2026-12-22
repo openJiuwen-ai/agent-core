@@ -1,13 +1,23 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import asyncio
+import contextlib
+import os
 import platform
-from typing import Optional, Dict, Any, Literal, AsyncIterator, Callable, Tuple
+import shutil
+from typing import Optional, Dict, Any, Literal, AsyncIterator, Callable, Tuple, List
 import sys
 
 from openjiuwen.core.common.logging import sys_operation_logger, LogEventType
-from openjiuwen.core.sys_operation.local.process_launcher import create_process
+from openjiuwen.core.sys_operation._process_owner import (
+    await_posix_process_group,
+    create_process_owner,
+    loop_supports_process_group_kwarg,
+    wrap_posix_command,
+)
+from openjiuwen.core.sys_operation.local.process_launcher import create_process, get_process_launcher
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.managed_shell import wait_for_cleanup
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.result.code_operation_result import ExecuteCodeChunkData
 
@@ -15,6 +25,12 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.sys_operation.code import BaseCodeOperation
 from openjiuwen.core.sys_operation.base import OperationMode
 from openjiuwen.core.sys_operation.registry import operation
+from openjiuwen.core.sys_operation.shell_process_registry import (
+    adopt_shell_process,
+    finish_shell_spawn,
+    reserve_shell_spawn,
+    terminate_shell_process,
+)
 from openjiuwen.core.sys_operation.result import (
     ExecuteCodeResult,
     ExecuteCodeStreamResult,
@@ -76,6 +92,64 @@ class CodeOperation(BaseCodeOperation):
         if temp_path is None:
             return None, None
         return lang_config["exec_file"](temp_path), temp_path
+
+    @staticmethod
+    async def _spawn_process(cmd: List[str], env: Dict[str, str], cwd: Optional[str]) -> asyncio.subprocess.Process:
+        """Start the interpreter in an owned process tree.
+
+        Timeout and cancellation then also stop the processes the code started.
+        Ownership is the same one shell commands use: a Job Object on Windows and a
+        process group on POSIX. A bound host launcher keeps owning process startup.
+        """
+        pipes = {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE}
+        if get_process_launcher() is not None:
+            return await create_process(asyncio.create_subprocess_exec, *cmd, env=env, cwd=cwd, **pipes)
+
+        ticket = reserve_shell_spawn()
+        owner = creation = process = None
+        try:
+            owner = create_process_owner()
+            options = owner.spawn_options() if owner is not None else {}
+            process_group = options.get("process_group")
+            if process_group is not None:
+                # The helper execs without a PATH lookup, so resolve names such as "node" here.
+                executable = shutil.which(cmd[0], path=env.get("PATH", os.defpath))
+                if executable is None:
+                    raise FileNotFoundError(cmd[0])
+                cmd = wrap_posix_command([executable, *cmd[1:]], process_group=process_group)
+                if not loop_supports_process_group_kwarg():
+                    options = {}
+            # Shielded so that cancellation cannot lose a process before it has an owner.
+            creation = asyncio.create_task(
+                asyncio.create_subprocess_exec(*cmd, env=env, cwd=cwd, **pipes, **options)
+            )
+            process = await asyncio.shield(creation)
+            if owner is not None:
+                if process_group is not None and not options:
+                    await await_posix_process_group(process.pid, process_group)
+                owner.attach(process.pid)
+                # Also resumes the command, which is created suspended on Windows.
+                adopt_shell_process(ticket, process, owner)
+            return process
+        except BaseException:
+            # A second cancellation would end a bare await and skip the rest; wait_for_cleanup outlasts it.
+            if creation is not None and process is None:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await wait_for_cleanup(creation)
+                if not creation.cancelled() and creation.exception() is None:
+                    process = creation.result()
+            try:
+                if owner is not None:
+                    owner.close()
+            finally:
+                if process is not None:
+                    # Closing the owner misses a process it was never attached to.
+                    terminate_shell_process(process)
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await wait_for_cleanup(asyncio.wait_for(process.wait(), timeout=5))
+            raise
+        finally:
+            finish_shell_spawn(ticket)
 
     async def execute_code(
             self,
@@ -153,14 +227,7 @@ class CodeOperation(BaseCodeOperation):
             elif language == "python":
                 env["PYTHONIOENCODING"] = "utf-8"
                 env["PYTHONUTF8"] = "1"
-            process = await create_process(
-                asyncio.create_subprocess_exec,
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                cwd=cwd,
-            )
+            process = await self._spawn_process(cmd, env, cwd)
 
             encoding = (options or {}).get("encoding", "utf-8")
             process_handler = OperationUtils.create_handler(process=process, encoding=encoding, timeout=timeout)
@@ -297,14 +364,7 @@ class CodeOperation(BaseCodeOperation):
             elif language == "python":
                 env["PYTHONIOENCODING"] = "utf-8"
                 env["PYTHONUTF8"] = "1"
-            process = await create_process(
-                asyncio.create_subprocess_exec,
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                cwd=cwd,
-            )
+            process = await self._spawn_process(cmd, env, cwd)
             chunk_size = (options or {}).get("chunk_size", 1024)
             encoding = (options or {}).get("encoding", "utf-8")
             process_handler = OperationUtils.create_handler(process=process, chunk_size=chunk_size, encoding=encoding,
