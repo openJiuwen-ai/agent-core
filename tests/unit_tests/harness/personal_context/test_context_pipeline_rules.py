@@ -635,3 +635,98 @@ async def test_idle_index_is_read_only_and_retries_after_failure(tmp_path, monke
         await service._warm_publication_index(lambda: True)
     assert calls == [service._derived, service._derived]
     assert page.read_text(encoding="utf-8") == "# Original"
+
+
+def test_only_changed_endpoints_are_scored_until_full_correction(tmp_path, monkeypatch):
+    pipeline = context_pipeline
+    fields = {name: {"shared": 1.0, name: 1.0} for name in ("a", "b", "c", "d")}
+    fields["a"]["a"] = 3.0  # Unequal lengths expose the change in BM25 normalization.
+    monkeypatch.setattr(pipeline, "_related_context_pages", lambda root: [root / name for name in fields])
+    monkeypatch.setattr(pipeline, "_related_page_fields", lambda page: fields[page.name])
+    monkeypatch.setattr(pipeline, "_managed_pages_by_source", lambda root: {n: root / n for n in fields})
+    monkeypatch.setattr(pipeline, "_RELATED_LIMIT", 1)
+    monkeypatch.setattr(pipeline, "_SPARSE_SHORTLIST_LIMIT", 1)
+    scored = []
+    rank = pipeline._rank_postings
+
+    def counted(path, query, targets, *args):
+        scored.extend((path, other) for other in targets)
+        return rank(path, query, targets, *args)
+
+    monkeypatch.setattr(pipeline, "_rank_postings", counted)
+
+    def run(previous=None):
+        scored.clear()
+        with pipeline._ranking_session(previous) as session:
+            result, _ = pipeline._related_rankings(tmp_path, hybrid=False)
+            return session["next"], result
+
+    initial, original = run()
+    assert len(scored) == 12
+    fields["d"]["long"] = 99.0
+    updated, result = run(initial)
+    assert len(scored) == 6 and all("d" in pair for pair in scored)
+    assert original["a"] == result["a"]
+    assert initial["rows"]["a"][0] is not updated["rows"]["a"][0]
+    corrected, exact = run()
+    assert len(scored) == 12 and exact["a"] != result["a"]
+    names = ["b", "c", "d"]
+    expected = pipeline._sparse_semantic_scores(fields["a"], [fields[n] for n in names])
+    assert exact["a"] == [("b", expected[0])]
+    del fields["b"]
+    updated, result = run(corrected)
+    assert not scored and result["a"][0][0] == "c"
+    fields["e"] = {"shared": 1.0}
+    updated, _ = run(updated)
+    assert len(scored) == 6 and all("e" in pair for pair in scored)
+    fields["e"] = {"isolated": 1.0}
+    _, result = run(updated)
+    assert not scored and result["e"] == []
+    assert all(name != "e" for items in result.values() for name, _ in items)
+
+
+@pytest.mark.asyncio
+async def test_stale_correction_does_not_replace_live_index(tmp_path, monkeypatch):
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    root = tmp_path / "workspace/context"
+    root.mkdir(parents=True)
+    page = root / "note.md"
+    page.write_text("# Before", encoding="utf-8")
+    service._accepting = True
+    previous = service._related_baseline = {}
+    original = context_pipeline._related_rankings
+
+    def change_live(*args, **kwargs):
+        result = original(*args, **kwargs)
+        page.write_text("# Newer", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(context_pipeline, "_related_rankings", change_live)
+    await service._warm_publication_index(lambda: True)
+    assert service._related_baseline is previous
+    assert service._index_day is None
+    assert page.read_text(encoding="utf-8") == "# Newer"
+
+
+@pytest.mark.asyncio
+async def test_hybrid_reuses_only_unchanged_text_pairs(tmp_path, monkeypatch):
+    pipeline = context_pipeline
+    pages = {name: name for name in ("a", "b", "c")}
+    monkeypatch.setattr(pipeline, "_related_context_pages", lambda root: [root / name for name in pages])
+    monkeypatch.setattr(pipeline, "_related_page_semantics", lambda page: ({"same": 1.0}, pages[page.name]))
+    monkeypatch.setattr(pipeline, "_managed_pages_by_source", lambda root: {n: root / n for n in pages})
+    monkeypatch.setattr(pipeline, "_render_related_document_selections", lambda *args, **kwargs: set())
+    pairs = []
+
+    async def embed(texts):
+        pairs.extend((texts[0], text) for text in texts[1:])
+        return [[1.0, 0.0] for _ in texts]
+
+    with pipeline._ranking_session(None) as first:
+        await pipeline._refresh_related_documents_hybrid(tmp_path, embed_texts=embed)
+    assert len(pairs) == 6
+    pairs.clear()
+    pages["c"] = "updated"
+    with pipeline._ranking_session(first["next"]):
+        await pipeline._refresh_related_documents_hybrid(tmp_path, embed_texts=embed)
+    assert len(pairs) == 4 and all("updated" in pair for pair in pairs)
