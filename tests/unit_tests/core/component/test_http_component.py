@@ -17,6 +17,7 @@ from openjiuwen.core.workflow import (
     HttpAdvancedOptionsConfig,
     HttpRequestBodyConfig,
     HttpRetryConfig,
+    HttpResponseFormat,
     HttpContentType,
     Workflow,
     Start,
@@ -419,3 +420,33 @@ async def test_process_inputs_resolves_body_template_on_every_call():
     assert first["body"].json_data == {"query": "first"}
     assert second["body"].json_data == {"query": "second"}
     assert config.request_params.body.json_data == '{"query": "{{query}}"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["Content-Type", "CONTENT-TYPE", "content-type", "cOnTeNt-TyPe"])
+async def test_autodetect_json_ignores_header_case_and_preserves_headers(header):
+    params = HttpRequestParamConfig(url="https://example.test/data")
+    params.response_handling.response_data_property = "items"
+    executable = HTTPRequestExecutable(HttpComponentConfig(request_params=params))
+    response = {
+        "status_code": 200,
+        "headers": {header: "Application/JSON; charset=utf-8", "X-Extra": "kept"},
+        "content": '{"items": [1, 2]}',
+    }
+
+    result = await executable.process_response(response)
+
+    assert result["body"] == [1, 2]
+    assert result["headers"] == {header: "Application/JSON; charset=utf-8", "X-Extra": "kept"}
+
+
+@pytest.mark.asyncio
+async def test_explicit_text_format_overrides_json_content_type():
+    params = HttpRequestParamConfig(url="https://example.test/data")
+    params.response_handling.response_format = HttpResponseFormat.TEXT
+    executable = HTTPRequestExecutable(HttpComponentConfig(request_params=params))
+    response = {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": b'{"id": 1}'}
+
+    result = await executable.process_response(response)
+
+    assert result["body"] == '{"id": 1}'
