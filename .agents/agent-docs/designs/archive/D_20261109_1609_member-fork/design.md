@@ -133,9 +133,9 @@ Leader 可以创建一个拥有独立角色和会话的新成员，并让它接�
 
 ### 直接实施
 
-- [F_75 · F_20261107_1732_agent-teams-fork-context-inheritance](../../../features/agent_teams/F_75_fork-context-inheritance.md)。对应 Team 成员 Fork 的上下文捕获、按命名位置裁剪及进程内注入。
-- [F_76 · F_20261107_1732_agent-teams-fork-checkpoint-persistence](../../../features/agent_teams/F_76_fork-checkpoint-persistence.md)。对应团队命名检查点的 Leader 写入、轮次持久化与冷恢复。
-- [F_80 · F_20261107_1732_agent-teams-fork-identity-conversion](../../../features/agent_teams/F_80_fork-identity-conversion.md)。对应目标成员的身份转换提示及 fork_source 装配。
+- [F_75 · F_20261107_1732_agent-teams-fork-context-inheritance](../../../feature-impl/F_20260806_fork-context-inheritance.md)。对应 Team 成员 Fork 的上下文捕获、按命名位置裁剪及进程内注入。
+- [F_76 · F_20261107_1732_agent-teams-fork-checkpoint-persistence](../../../feature-impl/F_20260810_fork-checkpoint-persistence.md)。对应团队命名检查点的 Leader 写入、轮次持久化与冷恢复。
+- [F_80 · F_20261107_1732_agent-teams-fork-identity-conversion](../../../feature-impl/F_20260813_fork-identity-conversion.md)。对应目标成员的身份转换提示及 fork_source 装配。
 
 ### 背景引用
 

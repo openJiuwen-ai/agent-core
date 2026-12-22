@@ -8,8 +8,8 @@
 | 编号 / slug | S_09 / group-chat-and-knowledge |
 | 关联模块 | [ports.py](../../ports.py)、[schema/context.py](../../schema/context.py)、[GroupMessageReader 接入](../../execution/seams.py) |
 | 最近一次修订日期 | 2026-10-30 |
-| 关联 feature | [F_02](../features/F_02_execution-protocol.md)、[F_04](../features/F_04_contract-convergence.md)、[F_07](../features/F_07_group-participation.md)、[F_23](../features/F_23_group-chat-history-retrieval.md)；实际读取接入见[开发计划](../designs/persistent-agent-development-plan.md) PA-13、PA-23 |
-| 设计依据 | PA-23 群聊历史检索以 [F_23](../features/F_23_group-chat-history-retrieval.md) 为依据；[办公空间与知识](../designs/persistent-agent-architecture.md#47-办公空间与知识)、[权限](../designs/persistent-agent-architecture.md#91-身份与权限检查) |
+| 关联 feature | [F_02](../../../../../.agents/agent-docs/feature-impl/F_20260929_persistent-agent-construction-and-isolation_execution-protocol.md)、[F_04](../../../../../.agents/agent-docs/feature-impl/F_20261007_persistent-agent-construction-and-isolation_contract-convergence.md)、[F_07](../../../../../.agents/agent-docs/feature-impl/F_20261009_persistent-agent-group-participation_group-participation.md)、[F_23](../../../../../.agents/agent-docs/feature-impl/F_20261016_persistent-agent-group-search-and-share_group-chat-history-retrieval.md)；实际读取接入见[开发计划](../designs/persistent-agent-development-plan.md) PA-13、PA-23 |
+| 设计依据 | PA-23 群聊历史检索以 [F_23](../../../../../.agents/agent-docs/feature-impl/F_20261016_persistent-agent-group-search-and-share_group-chat-history-retrieval.md) 为依据；[办公空间与知识](../designs/persistent-agent-architecture.md#47-办公空间与知识)、[权限](../designs/persistent-agent-architecture.md#91-身份与权限检查) |
 
 本规约从 S_03 分离，唯一维护 GroupChatPort、KnowledgePort、授权资料 DTO 与群消息读取接入，不维护窗口、文件读取或知识采集发布。
 
@@ -48,7 +48,7 @@ MaterialReadResult 包含 status、items（最多 500）、next_cursor、query_c
 ToolInterruptException，使用固定安全提示、owner `persistent_agent.group_share`、kind `confirm` 和
 metadata `{kind: group_share, approval_id: ...}`。有 group_chat 端口时 Spec 始终装配业务 rail，
 包括 full_access；原有工具权限守卫仍先执行。批准后仍须宿主重新授权，拒绝不重新搜索。
-候选快照、所有者鉴权和投递复核由 JiuwenClaw 负责；Core 机制与验证见 [F_25](../features/F_25_group-sharing-confirmation.md)。
+候选快照、所有者鉴权和投递复核由 JiuwenClaw 负责；Core 机制与验证见 [F_25](../../../../../.agents/agent-docs/feature-impl/F_20261028_persistent-agent-group-search-and-share_group-sharing-confirmation.md)。
 
 ## 3. 不变量
 
@@ -155,7 +155,7 @@ PA-23 的 agent-core 端口、工具及窗口读取已实现；不声明已具�
 
 ## 7. 关联规约与验证索引
 
-S_07 校验端口形状与共同归属；S_01 消费参与判断背景；S_03 消费 Execution 级资料与游标；S_04 单独维护文件读取，避免把材料引用和文件访问权混为一谈。PA-23 的实现与验收要求见 [F_23](../features/F_23_group-chat-history-retrieval.md)；架构设计 §3.5、§4.6、§9.1 已按本规约同步，宿主 Provider 仍待适配。
+S_07 校验端口形状与共同归属；S_01 消费参与判断背景；S_03 消费 Execution 级资料与游标；S_04 单独维护文件读取，避免把材料引用和文件访问权混为一谈。PA-23 的实现与验收要求见 [F_23](../../../../../.agents/agent-docs/feature-impl/F_20261016_persistent-agent-group-search-and-share_group-chat-history-retrieval.md)；架构设计 §3.5、§4.6、§9.1 已按本规约同步，宿主 Provider 仍待适配。
 
 - 群消息、查询、材料状态与归属：[test_protocol.py](../../../../../tests/unit_tests/harness/persistent_agent/test_protocol.py)。
 - 群背景排除触发消息、incomplete 不当空、判断预算与事件：[test_entries.py](../../../../../tests/unit_tests/harness/persistent_agent/test_entries.py)。

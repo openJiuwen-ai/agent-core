@@ -8,7 +8,7 @@
 | 编号 / slug | `S_01 / events-contract` |
 | 关联模块 | `openjiuwen/core/events/`；消费方包括 Core 业务模块、扩展运行时和 JiuwenSwarm 宿主 |
 | 最近一次修订日期 | 2026-11-30 |
-| 关联 feature | [F_01 公共契约](../features/F_01_ev01-public-contract.md)、[F_06 包信息能力](../features/F_06_ops-package.md)、[F_11 tool.register](../features/F_11_ev11-tool-register-ops.md)、[F_14 store 持久化](../features/F_14_ops-store.md)、[F_16 prompt.attachment Agent Loop 事件](../features/F_16_prompt-attachment-event.md)、[F_17 prompt.section](../features/F_17_prompt-section-event.md)、[F_18 prompt.compose](../features/F_18_prompt-compose-event.md)；已撤回的限定派发提案见 [F_09](../features/F_09_handler-selection.md)，进度见[开发计划](../designs/events-development-plan.md) |
+| 关联 feature | [F_01 公共契约](../../../../../.agents/agent-docs/feature-impl/F_20261019_events_ev01-public-contract.md)、[F_06 包信息能力](../../../../../.agents/agent-docs/feature-impl/F_20261030_events_ops-package.md)、[F_11 tool.register](../../../../../.agents/agent-docs/feature-impl/F_events_ev11-tool-register-ops.md)、[F_14 store 持久化](../../../../../.agents/agent-docs/feature-impl/F_20261102_events_ops-store.md)、[F_16 prompt.attachment Agent Loop 事件](../../../../../.agents/agent-docs/feature-impl/F_events_prompt-attachment-event.md)、[F_17 prompt.section](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-section-event.md)、[F_18 prompt.compose](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-compose-event.md)；已撤回的限定派发提案见 [F_09](../../../../../.agents/agent-docs/feature-impl/F_events_handler-selection.md)，进度见[开发计划](../designs/events-development-plan.md) |
 | 设计依据 | [设计概览](../designs/events-overview.md)、[详细架构](../designs/events-architecture.md) |
 
 本规约是 Events 公共模型、接口协议、错误码和调用语义的唯一维护位置。公共模型、EventBus、Builder/Ops 已有实现与测试；具体方案和验证范围见关联 feature 与开发计划。`trigger` 由事件类型的 matcher 选择 Handler，不接受调用级 Handler ID 白名单。
@@ -161,7 +161,7 @@ EventType 使用字符串，不使用枚举。业务平台可以在自己的仓�
 - 宿主包生命周期：`HostPackageInstallRequest`、`PackageInstallOutcome`、`register_host_package_lifecycle`（见 4.4.1）。
 
 事件专属 DTO 不提升到顶层公共导出；例如 `prompt.attachment` 的输入、输出和 matcher
-从其内置事件模块直接导入，具体业务契约见 [F_16](../features/F_16_prompt-attachment-event.md)。
+从其内置事件模块直接导入，具体业务契约见 [F_16](../../../../../.agents/agent-docs/feature-impl/F_events_prompt-attachment-event.md)。
 
 不公开 `EventDefinition`、生命周期状态枚举、Handler 注册记录或注册表内部结构。Events 不导出专属异常类型。
 
@@ -394,11 +394,11 @@ handler 按普通事件的既有 USER → BUILTIN → CORE 顺序运行，handle
 该事件不使用 Ops，不接收或暴露 `PromptAttachment` 实例、DeepAgent 或 ContextVar。异常、
 取消和普通 handler 的 skip 继续遵循本规约 4.7 节；history 写入前的批量并发、原始 hash/state
 和无 bus 兼容语义由 Harness [S_06](../../../../../.agents/agent-docs/specs/harness/S_06_prompts-and-l10n.md)
-与 [F_16](../features/F_16_prompt-attachment-event.md) 共同定义。
+与 [F_16](../../../../../.agents/agent-docs/feature-impl/F_events_prompt-attachment-event.md) 共同定义。
 
 ### 4.6.4 Prompt section 与 compose 事件
 
-Core 预置 `prompt.section` 和 `prompt.compose` 两个提示词事件，详细字段表、示例和 Agent Loop 接入边界分别见 [F_17](../features/F_17_prompt-section-event.md) 与 [F_18](../features/F_18_prompt-compose-event.md)。本节只维护公共契约的不变量：
+Core 预置 `prompt.section` 和 `prompt.compose` 两个提示词事件，详细字段表、示例和 Agent Loop 接入边界分别见 [F_17](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-section-event.md) 与 [F_18](../../../../../.agents/agent-docs/feature-impl/F_20261107_events_prompt-compose-event.md)。本节只维护公共契约的不变量：
 
 - `prompt.section` 的输入为 `PromptSectionInput(name, text, detail)`，输出为 `PromptSectionOutput(text)`。它只允许影响当前 section 的可见文本；`None`/空白文本表示本次省略。CORE 透传，不访问 builder 或 ContextWindow；本事件没有同名 Ops。
 - `prompt.compose` 的输入为不包含 `sections` 的 `PromptComposeInput(model, prompt_model, surfaces, tools, output_style, traits, detail)`，输出为有序的 `PromptComposeOutput(sections)`，其中每项是 `PromptSectionSpec(id, text, priority, category, carrier, detail)`。输出 `id` 在一次结果中必须唯一，renderer 必须保留返回顺序，不得再次按 priority 重排。

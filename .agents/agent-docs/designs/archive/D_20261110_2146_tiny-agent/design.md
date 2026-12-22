@@ -124,6 +124,6 @@ flowchart LR
 
 ## 11. 参考与交接
 
-- 直接实施与历史验证见 [F_45 Tiny Agent（F_20261107_1732_agent-teams-tiny-agent）](../../../features/agent_teams/F_45_tiny-agent.md)。
+- 直接实施与历史验证见 [F_45 Tiny Agent（F_20261107_1732_agent-teams-tiny-agent）](../../../feature-impl/F_20260624_tiny-agent.md)。
 - SwarmFlow 意图识别仅作背景。它用已经解析的模型配置直接构造 Tiny Agent，调用 `run()` 获取结构化分类结果。分类与降级由 [SwarmFlow 运行态控制意图](../D_20260815_swarmflow-runtime-control-intents/design.md#51-early-return-触发tinyagent-独立-intent-分类)维护。[分类调用点](../../../../../openjiuwen/agent_teams/workflow/backends/avatar_session_backend.py)
 - 后续调整入口、重试或清理时，按第 8 节检查对应边界，将实施经过和验证结果保留在实施记录。

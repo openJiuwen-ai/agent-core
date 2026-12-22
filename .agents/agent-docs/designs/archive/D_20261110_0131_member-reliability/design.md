@@ -117,9 +117,9 @@ F_29 中仅默认监控 Teammate 的描述保留为初版行为，F_30 引入 Le
 
 直接实施记录和历史验证证据
 
-- [F_29 成员可靠性框架](../../../features/agent_teams/F_29_reliability-framework.md)
-- [F_30 Leader 自监控与结果感知重复检测](../../../features/agent_teams/F_30_reliability-self-monitor-and-result-aware-repeat.md)
+- [F_29 成员可靠性框架](../../../feature-impl/F_20260602_reliability-framework.md)
+- [F_30 Leader 自监控与结果感知重复检测](../../../feature-impl/F_20260603_reliability-self-monitor-and-result-aware-repeat.md)
 
-模型组切换通知仅参考 [模型组路由 F 的「决策归属与关系」](../../../features/F_20261103_0928_model-group-routed-model.md#决策归属与关系)，说明共享 handler 内模型通知的投递时机，保留该 F 的原归属。
+模型组切换通知仅参考 [模型组路由 F 的「决策归属与关系」](../../../feature-impl/F_20261103_0928_model-group-routed-model.md#决策归属与关系)，说明共享 handler 内模型通知的投递时机，保留该 F 的原归属。
 
 后续调整信号、分级、预算或结果判定时，按第 6 节的责任和第 8 节的通过条件验证。实际执行证据留在对应 F。

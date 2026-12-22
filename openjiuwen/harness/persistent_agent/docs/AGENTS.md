@@ -1,5 +1,7 @@
 # persistent_agent/docs
 
+F 路径：新记录与存量记录统一放在仓库根 `.agents/agent-docs/feature-impl/`；新文件使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）。下文旧 F 编号及局部目录说明仅保留历史语境，现行建档按仓库根 `AGENTS.md` 执行。
+
 本目录维护 Persistent Agent 的通用执行契约、整体设计、特性记录和开发计划。
 本文按 [Harness 公共文档规范](../../docs/AGENTS.md)的章节组织，通用要求引用相应章节，
 并保留本模块的目录、职责、架构确认和具体计划入口；代码行为以实现和测试为准。
@@ -27,7 +29,7 @@
 | [AGENTS.md](AGENTS.md) | 本目录入口、公共规范引用与模块专属要求 | 模块职责、规则或维护入口变化时 |
 | [designs/](designs/) | 概览、详细架构、开发计划、备选方案和待确认问题 | 整体方案、范围或开发安排变化时 |
 | [specs/](specs/) 中的 `S_NN_*.md` | 按主题维护接口、状态、边界和不变量 | 新契约形成或关联契约变化时 |
-| [features/](features/) 中的 `F_NN_*.md` | 具体特性或重构的方案、决策、实施影响和验证记录 | 实现前建档，开发中补充，落地后保留历史 |
+| [features/](../../../../.agents/agent-docs/feature-impl/INDEX.md) 中的 `F_NN_*.md` | 具体特性或重构的方案、决策、实施影响和验证记录 | 实现前建档，开发中补充，落地后保留历史 |
 
 ### 主要设计文件
 
