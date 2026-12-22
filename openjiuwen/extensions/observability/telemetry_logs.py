@@ -32,8 +32,8 @@ from opentelemetry.sdk._logs import LoggerProvider, ReadableLogRecord
 from opentelemetry.sdk._logs.export import (
     BatchLogRecordProcessor,
     ConsoleLogRecordExporter,
-    LogExportResult,
     LogRecordExporter,
+    LogRecordExportResult,
 )
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.trace import get_current_span
@@ -237,7 +237,7 @@ class TelemetryLogFileExporter(LogRecordExporter):
         except Exception as exc:
             logger.warning("telemetry file exporter: cannot create logs_dir={} - {}", self.root_dir, exc)
 
-    def export(self, batch: Sequence[ReadableLogRecord]) -> LogExportResult:
+    def export(self, batch: Sequence[ReadableLogRecord]) -> LogRecordExportResult:
         """Append every log record (one JSON line each) to today's file.
 
         The file is opened lazily after the first encodable line: an empty
@@ -265,7 +265,7 @@ class TelemetryLogFileExporter(LogRecordExporter):
         except OSError as exc:
             logger.warning("telemetry file exporter: append failed to {} - {}", file_path, exc)
         self._maybe_cleanup()
-        return LogExportResult.SUCCESS
+        return LogRecordExportResult.SUCCESS
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         """No-op: export() writes straight to disk, nothing buffered to flush."""

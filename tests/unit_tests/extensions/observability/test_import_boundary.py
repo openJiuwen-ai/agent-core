@@ -86,6 +86,32 @@ assert not [name for name in sys.modules if name.startswith("opentelemetry.expor
     assert result.returncode == 0, result.stderr
 
 
+def test_telemetry_logs_import_without_deprecated_log_export_result() -> None:
+    """opentelemetry-sdk 1.46 removed the deprecated ``LogExportResult`` alias."""
+    project_root = Path(__file__).resolve().parents[4]
+    script = """
+import sys
+import opentelemetry.sdk._logs.export
+
+sys.modules["opentelemetry.sdk._logs.export"].__dict__.pop("LogExportResult", None)
+from openjiuwen.extensions.observability.setup import init_observability
+from openjiuwen.extensions.observability.telemetry_logs import TelemetryLogFileExporter
+
+assert callable(init_observability)
+"""
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project_root,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_semconv_import_does_not_load_agent_teams() -> None:
     project_root = Path(__file__).resolve().parents[4]
     script = """
