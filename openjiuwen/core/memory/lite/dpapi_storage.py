@@ -13,6 +13,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import sqlite3
@@ -40,6 +41,8 @@ _SQL_DUMP_MAGIC = b"OPENJIUWEN-MEMORY-LITE-SQL-DUMP\x00"
 _SQL_DUMP_VERSION = 1
 _SQLITE_VEC_EXTENSION = "sqlite_vec"
 _VEC0_MODULE_PATTERN = re.compile(r"\bUSING\s+vec0\s*\(", re.IGNORECASE)
+_VIRTUAL_TABLE_PATTERN = re.compile(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", re.IGNORECASE)
+_MOUNT_ESCAPE_PATTERN = re.compile(r"\\([0-7]{3})")
 
 
 class MemoryLiteSecurityError(RuntimeError):
@@ -437,15 +440,18 @@ def _sqlite_deserialize_api_available() -> bool:
 
 
 def _virtual_table_schemas(connection: sqlite3.Connection) -> list[tuple[str, str]]:
-    rows = sqlite3.Connection.execute(
-        connection,
-        "SELECT name, sql FROM sqlite_master "
-        "WHERE type = 'table' AND sql IS NOT NULL ORDER BY name"
-    ).fetchall()
+    cursor = connection.cursor()
+    try:
+        rows = cursor.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'table' AND sql IS NOT NULL ORDER BY name"
+        ).fetchall()
+    finally:
+        cursor.close()
     return [
         (row[0], row[1])
         for row in rows
-        if row[1].startswith("CREATE VIRTUAL TABLE")
+        if _VIRTUAL_TABLE_PATTERN.match(row[1])
     ]
 
 
@@ -471,6 +477,118 @@ def _load_sql_dump_extensions(connection: sqlite3.Connection, extensions: list[s
             raise MemoryEnvelopeError("sqlite-vec is required to restore this memory database") from exc
 
 
+def _quote_sql_identifier(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _sql_value_literal(value: object) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, str):
+        if "\x00" in value:
+            encoded = value.encode("utf-8").hex()
+            return f"CAST(X'{encoded}' AS TEXT)"
+        return "'" + value.replace("'", "''") + "'"
+    if isinstance(value, bytes):
+        return f"X'{value.hex()}'"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NULL"
+        if math.isinf(value):
+            return "9e999" if value > 0 else "-9e999"
+        return repr(value)
+    raise MemoryEnvelopeError(f"Unsupported SQLite value type: {type(value).__name__}")
+
+
+def _iter_table_inserts(schema_cursor, data_cursor, table_name: str, has_rowid: bool):
+    quoted_name = _quote_sql_identifier(table_name)
+    columns = schema_cursor.execute(f"PRAGMA table_info({quoted_name})").fetchall()
+    column_names = [row[1] for row in columns]
+    if not column_names:
+        return
+    select_names = list(column_names)
+    if has_rowid:
+        lower_names = {name.lower() for name in column_names}
+        rowid_name = None
+        for candidate in ("_rowid_", "rowid", "oid"):
+            if candidate not in lower_names:
+                rowid_name = candidate
+                break
+        if rowid_name is None:
+            raise MemoryEnvelopeError(f"Cannot access the SQLite rowid for table: {table_name}")
+        select_names.insert(0, rowid_name)
+    quoted_columns = ", ".join(_quote_sql_identifier(name) for name in select_names)
+    prefix = f"INSERT INTO {quoted_name} ({quoted_columns}) VALUES ("
+    query = f"SELECT {quoted_columns} FROM {quoted_name}"
+    for row in data_cursor.execute(query):
+        values = ", ".join(_sql_value_literal(value) for value in row)
+        yield prefix + values + ");"
+
+
+def _iter_sql_dump(connection: sqlite3.Connection):
+    """Generate a lossless SQL dump using only DB-API cursor operations."""
+    schema_cursor = connection.cursor()
+    data_cursor = connection.cursor()
+    try:
+        yield "BEGIN TRANSACTION;"
+        tables = schema_cursor.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'table' AND sql IS NOT NULL ORDER BY name"
+        ).fetchall()
+        table_names = {row[0] for row in tables}
+        rowid_tables = {
+            row[0]: row[1] == 0
+            for row in schema_cursor.execute(
+                "SELECT name, wr FROM pragma_table_list WHERE schema = 'main'"
+            )
+        }
+        for table_name, sql in tables:
+            if table_name in {"sqlite_sequence", "sqlite_stat1", "sqlite_stat4"}:
+                continue
+            if _VIRTUAL_TABLE_PATTERN.match(sql):
+                # The caller replaces this portable marker with the actual DDL.
+                yield "PRAGMA writable_schema=ON;"
+                yield "INSERT INTO sqlite_master VALUES('table', 'virtual', 'virtual', 0, 'virtual');"
+                continue
+            yield sql + ";"
+            yield from _iter_table_inserts(
+                schema_cursor,
+                data_cursor,
+                table_name,
+                rowid_tables[table_name],
+            )
+
+        if "sqlite_sequence" in table_names:
+            has_sequence_rows = data_cursor.execute(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_sequence)"
+            ).fetchone()[0]
+            if has_sequence_rows:
+                yield "DELETE FROM sqlite_sequence;"
+                yield from _iter_table_inserts(
+                    schema_cursor,
+                    data_cursor,
+                    "sqlite_sequence",
+                    rowid_tables["sqlite_sequence"],
+                )
+
+        schema_objects = schema_cursor.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type IN ('view', 'index', 'trigger') AND sql IS NOT NULL ORDER BY name"
+        ).fetchall()
+        for row in schema_objects:
+            yield row[0] + ";"
+        if "sqlite_stat1" in table_names or "sqlite_stat4" in table_names:
+            # Statistics are derived data. Rebuild them for the destination
+            # driver instead of restoring stat4 where SQLite does not support it.
+            yield "ANALYZE;"
+        yield "COMMIT;"
+    finally:
+        schema_cursor.close()
+        data_cursor.close()
+
+
 def _serialize_sql_dump(connection: sqlite3.Connection) -> bytes:
     """Serialize committed state as portable SQL, including virtual-table shadow data."""
     virtual_schemas = _virtual_table_schemas(connection)
@@ -481,7 +599,7 @@ def _serialize_sql_dump(connection: sqlite3.Connection) -> bytes:
         for name, _ in virtual_schemas
     )
     statements = []
-    for statement in connection.iterdump():
+    for statement in _iter_sql_dump(connection):
         # stdlib iterdump writes virtual tables through sqlite_master. That only
         # becomes usable after reopening a file, which an in-memory database
         # cannot do. Instantiate the module instead and restore its shadow rows.
@@ -526,7 +644,7 @@ def _parse_sql_dump(database_image: bytes) -> tuple[list[str], str]:
         encoded_header, encoded_script = database_image[len(_SQL_DUMP_MAGIC):].split(b"\n", 1)
         header = json.loads(encoded_header.decode("utf-8"))
         script = encoded_script.decode("utf-8")
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except ValueError as exc:
         raise MemoryEnvelopeError("Invalid lite-memory SQL dump header or encoding") from exc
     if not isinstance(header, dict) or header.get("version") != _SQL_DUMP_VERSION:
         raise MemoryEnvelopeError("Unsupported lite-memory SQL dump version")
@@ -550,29 +668,65 @@ def _restore_sql_dump(connection: sqlite3.Connection, database_image: bytes) -> 
         restored.close()
 
 
+def _is_tmpfs_mount(path: str) -> bool:
+    """Verify the nearest mount of a Linux path is RAM-only tmpfs."""
+    target = os.path.realpath(path)
+    nearest_length = -1
+    nearest_type = None
+    with open("/proc/self/mounts", encoding="utf-8") as mounts:
+        for line in mounts:
+            fields = line.split()
+            if len(fields) < 3:
+                continue
+            mount_point = _MOUNT_ESCAPE_PATTERN.sub(
+                lambda match: chr(int(match.group(1), 8)),
+                fields[1],
+            )
+            try:
+                contained = os.path.commonpath([target, mount_point]) == mount_point
+            except ValueError:
+                continue
+            if contained and len(mount_point) > nearest_length:
+                nearest_length = len(mount_point)
+                nearest_type = fields[2]
+    return nearest_type == "tmpfs"
+
+
 def _restore_binary_without_deserialize(connection: sqlite3.Connection, database_image: bytes) -> None:
-    """Read legacy images through an anonymous RAM file on Linux, never a disk file."""
-    memfd_create = getattr(os, "memfd_create", None)
-    if not callable(memfd_create) or not os.path.isdir("/proc/self/fd"):
+    """Read legacy images through RAM-only Linux storage, never a disk file."""
+    if not os.path.isdir("/dev/shm") or not _is_tmpfs_mount("/dev/shm"):
         raise MemoryEnvelopeError(
             "This SQLite build cannot restore a legacy binary envelope without deserialize; "
-            "an anonymous Linux memory file is required"
+            "a verified Linux tmpfs at /dev/shm is required"
         )
-    file_descriptor = memfd_create("openjiuwen-memory-lite", flags=getattr(os, "MFD_CLOEXEC", 0))
+    file_descriptor, temporary_path = tempfile.mkstemp(
+        prefix=".openjiuwen-memory-lite-",
+        dir="/dev/shm",
+    )
     source = None
+    unlinked = False
     try:
         remaining = memoryview(database_image)
         while remaining:
             written = os.write(file_descriptor, remaining)
             remaining = remaining[written:]
         os.lseek(file_descriptor, 0, os.SEEK_SET)
-        uri = f"file:/proc/self/fd/{file_descriptor}?mode=ro&immutable=1"
+        uri = f"file:{temporary_path}?mode=ro&immutable=1"
         source = sqlite3.connect(uri, uri=True)
+        # mkstemp enforces owner-only access. Unlink immediately after SQLite
+        # opens the RAM inode so no named plaintext copy remains available.
+        os.unlink(temporary_path)
+        unlinked = True
         source.execute("PRAGMA query_only=ON")
         source.backup(connection)
     finally:
         if source is not None:
             source.close()
+        if not unlinked:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
         os.close(file_descriptor)
 
 
@@ -589,9 +743,7 @@ def _deserialize_sqlite_image(connection: sqlite3.Connection, database_image: by
             connection.deserialize(normalized)
         else:
             _restore_binary_without_deserialize(connection, normalized)
-    except MemoryEnvelopeError:
-        raise
-    except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise MemoryEnvelopeError("Could not restore the decrypted lite-memory database") from exc
 
 

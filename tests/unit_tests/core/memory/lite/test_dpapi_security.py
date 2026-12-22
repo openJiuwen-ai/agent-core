@@ -119,21 +119,28 @@ def force_sql_dump_fallback(monkeypatch, *, block_native_methods: bool = False) 
     monkeypatch.setattr(dpapi_storage, "_sqlite_serialize_api_available", lambda: False)
     monkeypatch.setattr(dpapi_storage, "_sqlite_deserialize_api_available", lambda: False)
     if block_native_methods:
-        def native_api_must_not_be_used(self, *args, **kwargs):
-            raise AssertionError("native SQLite binary API was used by the SQL fallback")
+        def unavailable_api_must_not_be_used(self, *args, **kwargs):
+            raise AssertionError("an unavailable SQLite API was used by the SQL fallback")
 
-        monkeypatch.setattr(
-            dpapi_storage.DpapiSQLiteConnection,
-            "serialize",
-            native_api_must_not_be_used,
-            raising=False,
-        )
-        monkeypatch.setattr(
-            dpapi_storage.DpapiSQLiteConnection,
-            "deserialize",
-            native_api_must_not_be_used,
-            raising=False,
-        )
+        for method_name in ("serialize", "deserialize", "iterdump"):
+            monkeypatch.setattr(
+                dpapi_storage.DpapiSQLiteConnection,
+                method_name,
+                unavailable_api_must_not_be_used,
+                raising=False,
+            )
+
+        original_connect = sqlite3.connect
+
+        class ConnectionWithoutIterdump(sqlite3.Connection):
+            def iterdump(self, *args, **kwargs):
+                raise AssertionError("the SQL fallback called the unavailable iterdump API")
+
+        def connect_without_iterdump(*args, **kwargs):
+            kwargs["factory"] = ConnectionWithoutIterdump
+            return original_connect(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", connect_without_iterdump)
 
 
 def envelope_header(path: Path) -> dict:
@@ -336,6 +343,43 @@ def test_forced_sql_fallback_migration_commit_reopen_fts_embedding_and_format(tm
     memory_root.mkdir()
     database = memory_root / "memory.db"
     create_legacy_database(database, "fallback-fts-secret")
+    special_text = "quote' newline\nunicode 记忆\x00tail"
+    special_blob = b"\x00\xff\x10binary"
+    source = sqlite3.connect(database)
+    try:
+        source.execute(
+            "CREATE TABLE roundtrip ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, nullable, integer_value INTEGER, "
+            "real_value REAL, text_value TEXT, blob_value BLOB)"
+        )
+        source.execute(
+            "INSERT INTO roundtrip ("
+            "nullable, integer_value, real_value, text_value, blob_value) VALUES (?, ?, ?, ?, ?)",
+            (None, -9223372036854775808, 1.2345678901234567, special_text, special_blob),
+        )
+        source.execute("CREATE TABLE rowid_options (v TEXT DEFAULT 'WITHOUT ROWID')")
+        source.execute("INSERT INTO rowid_options(rowid) VALUES (7)")
+        source.execute("INSERT INTO rowid_options(rowid) VALUES (42)")
+        source.execute(
+            "CREATE TABLE without_rowid (id TEXT PRIMARY KEY, v TEXT) WITHOUT /* comment */ ROWID"
+        )
+        source.execute("INSERT INTO without_rowid VALUES ('key-1', 'without-rowid-value')")
+        source.execute("CREATE UNIQUE INDEX roundtrip_text_idx ON roundtrip(text_value)")
+        source.execute("CREATE VIEW roundtrip_view AS SELECT id, text_value FROM roundtrip")
+        source.execute("CREATE TABLE audit (row_id INTEGER)")
+        source.execute(
+            "CREATE TRIGGER roundtrip_audit AFTER INSERT ON roundtrip BEGIN "
+            "INSERT INTO audit(row_id) VALUES (NEW.id); END"
+        )
+        source.execute("ANALYZE")
+        expected_stat = [
+            tuple(row)
+            for row in source.execute("SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx")
+        ]
+        assert any(row[1] == "roundtrip_text_idx" for row in expected_stat)
+        source.commit()
+    finally:
+        source.close()
     original_database_hash = file_hash(database)
 
     result = migrate_memory_lite_to_dpapi(memory_root=memory_root)
@@ -351,6 +395,10 @@ def test_forced_sql_fallback_migration_commit_reopen_fts_embedding_and_format(tm
         plaintext_payload[len(dpapi_storage._SQL_DUMP_MAGIC):].split(b"\n", 1)[0]
     )
     assert dump_header == {"extensions": [], "version": 1}
+    dump_script = plaintext_payload[len(dpapi_storage._SQL_DUMP_MAGIC):].split(b"\n", 1)[1].decode("utf-8")
+    assert 'INSERT INTO "sqlite_stat1"' not in dump_script
+    assert 'INSERT INTO "sqlite_stat4"' not in dump_script
+    assert dump_script.rfind("ANALYZE;") > dump_script.index("roundtrip_text_idx")
     assert b"fallback-fts-secret" not in encrypted_path.read_bytes()
 
     connection = open_dpapi_database(str(database), str(memory_root))
@@ -373,13 +421,88 @@ def test_forced_sql_fallback_migration_commit_reopen_fts_embedding_and_format(tm
     try:
         row = reopened.execute("SELECT text, embedding FROM chunks WHERE id = 'chunk-1'").fetchone()
         assert tuple(row) == ("fallback-after-commit", b"\x00\xff\x00embedding")
+        roundtrip = reopened.execute("SELECT * FROM roundtrip").fetchone()
+        assert tuple(roundtrip) == (
+            1,
+            None,
+            -9223372036854775808,
+            1.2345678901234567,
+            special_text,
+            special_blob,
+        )
+        value_types = reopened.execute(
+            "SELECT typeof(id), typeof(nullable), typeof(integer_value), "
+            "typeof(real_value), typeof(text_value), typeof(blob_value) FROM roundtrip"
+        ).fetchone()
+        assert tuple(value_types) == ("integer", "null", "integer", "real", "text", "blob")
+        preserved_rowids = reopened.execute("SELECT rowid FROM rowid_options ORDER BY rowid").fetchall()
+        assert [row[0] for row in preserved_rowids] == [7, 42]
+        assert reopened.execute("SELECT v FROM without_rowid WHERE id = 'key-1'").fetchone()[0] == "without-rowid-value"
+        assert reopened.execute("SELECT text_value FROM roundtrip_view").fetchone()[0] == special_text
+        assert reopened.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'roundtrip_text_idx'"
+        ).fetchone() is not None
+        restored_stat = [
+            tuple(row)
+            for row in reopened.execute("SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx")
+        ]
+        assert restored_stat == expected_stat
+        assert reopened.execute("SELECT COUNT(*) FROM audit").fetchone()[0] == 0
+        reopened.execute(
+            "INSERT INTO roundtrip ("
+            "nullable, integer_value, real_value, text_value, blob_value) "
+            "VALUES (NULL, 2, 2.5, 'after-reopen', X'00ff')"
+        )
+        assert reopened.execute("SELECT MAX(id) FROM roundtrip").fetchone()[0] == 2
+        assert reopened.execute("SELECT row_id FROM audit").fetchone()[0] == 2
+        reopened.commit()
         assert reopened.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         reopened.close()
+
+    final_check = open_dpapi_database(str(database), str(memory_root))
+    try:
+        assert final_check.execute("SELECT row_id FROM audit").fetchone()[0] == 2
+        assert final_check.execute("SELECT text_value FROM roundtrip WHERE id = 1").fetchone()[0] == special_text
+    finally:
+        final_check.close()
     assert file_hash(database) == original_database_hash
     assert not Path(str(database) + "-wal").exists()
     assert not Path(str(database) + "-shm").exists()
     assert not Path(str(database) + "-journal").exists()
+
+
+def test_forced_sql_fallback_orphaned_empty_sqlite_sequence_reopens(tmp_path, monkeypatch):
+    force_sql_dump_fallback(monkeypatch, block_native_methods=True)
+    memory_root = tmp_path / "memory"
+    memory_root.mkdir()
+    database = memory_root / "memory.db"
+    source = sqlite3.connect(database)
+    try:
+        source.execute("CREATE TABLE removed (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        source.execute("INSERT INTO removed DEFAULT VALUES")
+        source.execute("DROP TABLE removed")
+        source.execute("CREATE TABLE ordinary (value TEXT)")
+        source.commit()
+        assert source.execute("SELECT COUNT(*) FROM sqlite_sequence").fetchone()[0] == 0
+    finally:
+        source.close()
+
+    result = migrate_memory_lite_to_dpapi(memory_root=memory_root)
+    assert result.complete
+    connection = open_dpapi_database(str(database), str(memory_root))
+    try:
+        connection.execute("INSERT INTO ordinary VALUES ('after-reopen')")
+        connection.commit()
+    finally:
+        connection.close()
+
+    reopened = open_dpapi_database(str(database), str(memory_root))
+    try:
+        assert reopened.execute("SELECT value FROM ordinary").fetchone()[0] == "after-reopen"
+        assert reopened.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        reopened.close()
 
 
 @pytest.mark.asyncio
@@ -700,7 +823,18 @@ async def test_new_secure_database_has_no_plaintext_database_or_sidecars(tmp_pat
     await reopened.close()
 
 
-def test_v1_database_and_markdown_are_read_but_rewritten_as_v2(tmp_path):
+def test_binary_restore_rejects_unverified_ram_storage_before_writing(tmp_path, monkeypatch):
+    monkeypatch.setattr(dpapi_storage, "_is_tmpfs_mount", lambda path: False)
+
+    def mkstemp_must_not_be_called(*args, **kwargs):
+        raise AssertionError("plaintext temporary storage was created before tmpfs verification")
+
+    monkeypatch.setattr(dpapi_storage.tempfile, "mkstemp", mkstemp_must_not_be_called)
+    with pytest.raises(MemoryEnvelopeError, match="verified Linux tmpfs"):
+        dpapi_storage._restore_binary_without_deserialize(object(), b"SQLite format 3\x00")
+
+
+def test_v1_database_and_markdown_are_read_but_rewritten_as_v2(tmp_path, monkeypatch):
     memory_root = tmp_path / "memory"
     memory_root.mkdir()
     database = memory_root / "memory.db"
@@ -711,8 +845,34 @@ def test_v1_database_and_markdown_are_read_but_rewritten_as_v2(tmp_path):
     write_v1_envelope(markdown, memory_root, markdown.read_bytes(), "markdown")
     original_database_hash = file_hash(database)
     original_markdown_hash = file_hash(markdown)
+    ram_paths = []
+    original_connect = dpapi_storage.sqlite3.connect
 
+    class RamConnection(dpapi_storage.sqlite3.Connection):
+        def backup(self, *args, **kwargs):
+            assert ram_paths
+            assert all(not path.exists() for path in ram_paths)
+            return super().backup(*args, **kwargs)
+
+    def track_ram_connection(*args, **kwargs):
+        filename = args[0] if args else kwargs.get("database", "")
+        is_ram = str(filename).startswith("file:/dev/shm/.openjiuwen-memory-lite-")
+        ram_path = None
+        if is_ram:
+            ram_path = Path(str(filename)[len("file:"):].split("?", 1)[0])
+            ram_paths.append(ram_path)
+            kwargs["factory"] = RamConnection
+        connection = original_connect(*args, **kwargs)
+        if ram_path is not None:
+            assert ram_path.exists()
+            assert ram_path.stat().st_mode & 0o777 == 0o600
+        return connection
+
+    monkeypatch.setattr(dpapi_storage.sqlite3, "connect", track_ram_connection)
     connection = open_dpapi_database(str(database), str(memory_root))
+    if not dpapi_storage._sqlite_deserialize_api_available():
+        assert ram_paths
+        assert all(not path.exists() for path in ram_paths)
     try:
         assert connection.execute("SELECT text FROM chunks WHERE id = 'chunk-1'").fetchone()["text"] == "v1-database-secret"
         connection.execute("UPDATE chunks SET text = 'upgraded-v2-database' WHERE id = 'chunk-1'")
