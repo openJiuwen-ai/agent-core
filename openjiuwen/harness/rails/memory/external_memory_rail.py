@@ -16,7 +16,6 @@ from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
-from openjiuwen.core.memory.external.recorder import NoopRecorder, Recorder
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
@@ -116,11 +115,9 @@ class ExternalMemoryRail(DeepAgentRail):
         scope_id: str = "__default__",
         session_id: str = "__default__",
         thread_id: Optional[str] = None,
-        recorder: Recorder | None = None,
     ):
         super().__init__()
         self._provider = provider
-        self._recorder = recorder if recorder is not None else NoopRecorder()
         self._loop = None
         self._shutdown_task: asyncio.Task | None = None
         self._init_lock = asyncio.Lock()
@@ -252,15 +249,9 @@ class ExternalMemoryRail(DeepAgentRail):
                 return
             try:
                 emit_timing("memory_init_start", ctx=ctx, session_id=self._session_id)
-                # Existing providers serialize all kwargs to JSON.
-                extra = {}
-                try:
-                    if getattr(self._provider, "supports_memory_observability", False) is True:
-                        extra["recorder"] = self._recorder
-                except Exception:  # noqa: BLE001 - fall back to legacy initialization
-                    logger.debug("[ExternalMemoryRail] provider observability unavailable")
+                # Existing providers serialize all kwargs to JSON. Plugins report
+                # through the native current span; no recorder is injected.
                 await self._provider.initialize(
-                    **extra,
                     user_id=self._user_id,
                     scope_id=self._scope_id,
                     session_id=self._session_id,

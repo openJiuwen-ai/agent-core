@@ -8,14 +8,6 @@ from typing import Any
 
 
 class MemoryProvider(ABC):
-    supports_memory_observability: bool = False
-    """Declare True to opt into memory observability.
-
-    The rail passes a Recorder to initialize only for an explicit True.
-    Consume it as a keyword-only argument before serializing the remaining
-    configuration. Never retain a per-call span on the provider instance.
-    """
-
     @property
     @abstractmethod
     def name(self) -> str: 

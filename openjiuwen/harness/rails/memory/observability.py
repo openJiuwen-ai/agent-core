@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from uuid import uuid4
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 
 from openjiuwen.extensions.observability.request_context import current_request, use_request
@@ -31,11 +32,19 @@ def get_tracer(name: str):
     return get_runtime_tracer(name)
 
 
+def _is_recording(span: trace.Span | None) -> bool:
+    """Only a live operation may become the plugin's current span."""
+    try:
+        return span is not None and span.is_recording()
+    except Exception:  # noqa: BLE001 - a third-party span may already be disposed
+        return False
+
+
 @contextmanager
 def activate(span: trace.Span | None) -> Iterator[None]:
     """Never let an unobserved plugin call write to an inherited outer operation."""
     with ExitStack() as stack:
-        if span is not None:
+        if _is_recording(span):
             try:
                 stack.enter_context(
                     trace.use_span(
@@ -47,8 +56,17 @@ def activate(span: trace.Span | None) -> Iterator[None]:
                 )
             except Exception:  # noqa: BLE001 - only activation can fail here
                 span = None
+        else:
+            span = None
         if span is None:
-            stack.enter_context(use_request(None))
+            # Mask both identities for this scope only: the request snapshot and
+            # the native current span. The stack restores the outer binding when
+            # the plugin returns, and the business call still runs exactly once.
+            with suppress(Exception):
+                stack.enter_context(use_request(None))
+            with suppress(Exception):
+                token = otel_context.attach(trace.set_span_in_context(trace.INVALID_SPAN))
+                stack.callback(otel_context.detach, token)
         yield
 
 
