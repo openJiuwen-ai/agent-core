@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
+from contextvars import ContextVar
+from threading import Lock
 from urllib.parse import urlsplit
 
 _DEFINITION = re.compile(
@@ -369,7 +373,46 @@ def _html_block_comment_ranges(markdown: str, begin: int, finish: int) -> list[t
         cursor = match.end()
 
 
+_Ranges = list[tuple[int, int, str]]
+# Budget in range records, charging even empty results for digest and container overhead.
+_RANGE_BUDGET = 131072
+_ENTRY_COST = 16
+range_cache: ContextVar[Callable[[str], _Ranges] | None] = ContextVar("pcs_markdown_ranges", default=None)
+
+
+def make_range_cache() -> Callable[[str], _Ranges]:
+    """Reuse syntax only. Path, source, alias and graph checks always use current state."""
+    entries: OrderedDict[bytes, tuple[tuple[int, int, str], ...]] = OrderedDict()
+    size = 0
+    lock = Lock()
+
+    def ranges(markdown: str) -> _Ranges:
+        nonlocal size
+        key = hashlib.sha256(markdown.encode("utf-8", "surrogatepass")).digest()
+        with lock:
+            if key in entries:
+                entries.move_to_end(key)
+                return list(entries[key])
+        result = _parse_protected_ranges(markdown)
+        cost = _ENTRY_COST + len(result)
+        if cost <= _RANGE_BUDGET:
+            with lock:
+                if key not in entries:
+                    while size + cost > _RANGE_BUDGET:
+                        size -= _ENTRY_COST + len(entries.popitem(last=False)[1])
+                    entries[key] = tuple(result)
+                    size += cost
+        return result
+
+    return ranges
+
+
 def markdown_protected_ranges(markdown: str) -> list[tuple[int, int, str]]:
+    cache = range_cache.get()
+    return cache(markdown) if cache is not None else _parse_protected_ranges(markdown)
+
+
+def _parse_protected_ranges(markdown: str) -> list[tuple[int, int, str]]:
     """Return the raw ranges CommonMark reads as code or as an HTML comment.
 
     One parse decides both, so a backtick or a fence marker inside a comment
