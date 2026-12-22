@@ -38,6 +38,7 @@ from openjiuwen.harness.personal_context.status_codes import StatusCode, build_e
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 _SUPPORTED_EXTENSIONS = {".md", ".txt", ".json", ".pdf", ".docx"} | _MARKDOWN_EXTENSIONS | _IMAGE_EXTENSIONS
 _SKIPPED_DIRECTORIES = {".git", ".venv", "node_modules", "__pycache__", ".personal_context"}
+FILE_CONVERSION_INVALID = "PCS_LOCAL_FILE_CONVERSION_INVALID"
 _BATCH_SIZE = 20
 _DEFAULT_MAX_ITEMS = 100
 _TEXT_MAX_SIZE = 1 * 1024 * 1024
@@ -224,7 +225,12 @@ class LocalFilesFetchService(ContextFetchService):
                     try:
                         item = _change_item(root, materialized)
                     except ValidationError:
-                        failures.append(_file_failure(offset, item_ref))
+                        failures.append({
+                            "offset": offset,
+                            "item_ref": safe_file_item_ref(item_ref) or f"item-{start + offset + 1}",
+                            "code": StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code,
+                            "message": FILE_CONVERSION_INVALID,
+                        })
                         continue
                     items.append(item)
                     success_offsets.append(offset)
@@ -287,6 +293,18 @@ def _validate_selection_cursor(cursor: dict[str, object] | None) -> None:
 def _integer(value: object, *, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"cursor {name} is invalid")
+    return value
+
+
+def safe_file_item_ref(value: object) -> str | None:
+    """Return an exact, display-safe path relative to an already-validated source root."""
+
+    if not isinstance(value, str) or not value.strip() or len(value) > 256:
+        return None
+    if re.search(r'[\\:\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', value):
+        return None
+    if any(part in {"", ".", ".."} for part in value.split("/")):
+        return None
     return value
 
 
