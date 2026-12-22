@@ -60,6 +60,7 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 8. **检视回合补充（2026-12-01 检视意见，2026-12-02 处理）**：HITL 中断的 abort 收尾透传 `interrupted`，不再落 `final`；abort 已提交并清理后 `invoke` 的 `finally` 跳过二次收尾。宿主传入的 SQLite `db_client` 也挂 `PRAGMA synchronous=FULL`。blob 写成功后 step 清理失败只告警，不让已完成任务报错。总索引按 `sync_documents.py` 重新生成，移除手工插入的重复段。
 9. **总结检视补充（2026-12-02）**：PostgreSQL `synchronous_commit` 仅 `on` / `local` 视为本地持久，`remote_write` / `remote_apply` 也告警。`state_full` 回退在同一 track 首次触发时告警。快照编码抽为不拷贝的 `encode_step_snapshot`，`append` 与 `build_step_snapshot` 共用。S_02 明确同一 `(session_id, agent_id)` 单写者、预算用尽后的续跑行为，以及单测未覆盖真实重启/外部 engine/多写者。
 10. **宿主联调补充（2026-12-07）**：jiuwenswarm develop 新增的 `ContextCheckpointer` 包装层未转发五个 step 方法，导致 core 的 step 调用落到 `Checkpointer` 基类空实现，宿主验证时 SQLite 没有 `agent-step` 键。core 侧在 `Session._step_checkpointer()` 中沿一层 `delegate` 找到真实 checkpointer，五个 step 方法统一走该 helper；宿主无需改动即可恢复落盘。新增包装层转发单测；宿主原样回归验证：崩溃前出现 step 键，同 session 再拉起从下一轮继续，请求结束后 step 键清空。包装层正式的 delegation 仍建议由 jiuwenswarm 后续补齐，避免以后新增 Checkpointer 方法再次被吞。
+11. **Redis 后端支持（2026-12-22）**：`RedisCheckpointer` 挂接 `AgentStepStorage(self._redis_store, serializer="pickle")`，实现 `save_agent_step / begin_agent_steps / peek_agent_step_resume / end_agent_steps / settle_agent_steps / forget_agent_steps` 六个方法（薄委托，与 `PersistenceCheckpointer` 一致）；`pre_agent_execute` 在 blob 恢复后补 `_step_storage.recover`，`interrupt_agent_execute` 从写全量 blob 改为 `end(interrupted=True)`，`post_agent_execute` 按 `has_records/status` 分流（active/resume_pending → flush_state；interrupted/idle → 写 blob 后 clear step），`release` 的 per-agent 分支补 step clear 与 `forget_session`。与 persistence 的差异：Redis `_agent_storage.save` 返回 `None` 且失败时 raise（故不依赖返回 bool 判成功）；step 键不设 TTL（长任务进行中不随 blob 的 `default_ttl` 过期），靠 request 结束 clear 与 release 前缀删除兜底，「blob 过期 + step 残留」为已知边界。本地无 Redis，用 `fakeredis` 起 `RedisStore` 验证；真 Redis 行为待 CI。
 
 ## 与设计的偏差
 
@@ -76,6 +77,7 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 | 2026-12-02 检视修改与索引重生成 | 合并 `upstream/develop` 后的工作区，Windows 11 / Python 3.11 | `pytest tests/unit_tests/core/session/checkpointer/test_persistence_step_checkpoint.py tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py tests/unit_tests/agent/react_agent/test_react_agent_cancel_context.py` | 59 passed | 另跑 checkpointer 目录时上游新增的导入隔离用例在本机因 Windows 子进程缺 `SystemRoot` 失败，非本分支代码问题 |
 | 2026-12-02 总结检视补充 | 同上 | `pytest tests/unit_tests/core/session/checkpointer tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py tests/unit_tests/agent/react_agent/test_react_agent_cancel_context.py` | 110 passed，2 failed | 2 条失败仍为上游导入隔离子进程缺 `SystemRoot` 的 Windows 环境问题 |
 | 2026-12-07 宿主包装层兼容修复 | `upstream/develop` 工作区，Windows 11 / Python 3.11；jiuwenswarm develop 验证 worktree | `pytest tests/unit_tests/core/session/checkpointer/test_session_checkpointer_injection.py`、`pytest tests/unit_tests/core/session tests/unit_tests/core/single_agent`；jiuwenswarm 服务 + SQLite 崩溃续跑 | 定向 52 passed；core 回归 809 passed，3 failed（已知 Windows 环境问题）；宿主原样：崩溃前出现 `agent-step` 键，同 session 再拉起从下一轮继续，结束后 step 键清空 | 未做真实 OS kill -9/容器重启；宿主 `ContextCheckpointer` 的正式 delegation 仍建议后续补齐 |
+| 2026-12-22 Redis 后端 step 续跑 | `feat/redis-checkpointer-step-resume` 工作区，Windows 11 / Python 3.11，fakeredis | `pytest tests/unit_tests/core/session/checkpointer/test_redis_step_checkpoint.py` | 6 passed（save 写 step 键且无 TTL、六方法委托、pre 恢复续跑点、post 合并 blob 清 step、interrupt 只写 step 不写 blob、release 清 step） | 本地无真 Redis，未跑 `tests/unit_tests/extensions/checkpointer`（CI 有真 Redis）；cluster/AOF 持久性未覆盖 |
 
 ### 可见行为、副作用与证据有效范围
 
@@ -86,5 +88,5 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 ## 验证结论
 
 - 已证明范围：单 Agent 崩溃续跑、增量格式、损坏截断、无 card 会话 no-op、todo 快照与滚回、abort 顺序。
-- 未覆盖或未通过的承诺：真实进程被杀后的跨进程续跑只在 SQLite 单测中模拟（`test_step_resume_e2e`），未做真实平台重启联调；多写者并发写同一 `(session_id, agent_id)`、外部 engine 的持久性未覆盖；单测基于内存 KV 与 SQLite 单写者。宿主侧续跑首帧的 todo 刷新不在本仓范围。
+- 未覆盖或未通过的承诺：真实进程被杀后的跨进程续跑只在 SQLite 单测中模拟（`test_step_resume_e2e`），未做真实平台重启联调；多写者并发写同一 `(session_id, agent_id)`、外部 engine 的持久性未覆盖；单测基于内存 KV、SQLite 与 fakeredis 单写者（真 Redis 待 CI）。宿主侧续跑首帧的 todo 刷新不在本仓范围。
 - 可支持的交付判断：满足 core 侧验收范围，可进入检视；宿主联动需另行确认。
