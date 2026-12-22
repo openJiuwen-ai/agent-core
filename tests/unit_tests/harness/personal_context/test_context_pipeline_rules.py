@@ -564,3 +564,74 @@ async def test_start_rejects_uncontrolled_stale_sandbox_entry(tmp_path: Path) ->
 
     assert marker.is_file()
     assert not service.is_running()
+
+
+def test_incremental_related_rankings_match_full_corpus(tmp_path, monkeypatch):
+    pipeline = context_pipeline
+    fields = {
+        "a.md": {"中文": 2.0, "123": 1.0, "alpha": 4.0},
+        "B.md": {"中文": 1.0, "123": 2.0},
+        "c.md": {"中文": 1.0, "123": 2.0},
+        "d.md": {"other": 1.0},
+    }
+    monkeypatch.setattr(pipeline, "_related_context_pages", lambda root: [root / name for name in fields])
+    monkeypatch.setattr(pipeline, "_related_page_fields", lambda page: fields[page.name])
+    monkeypatch.setattr(pipeline, "_managed_pages_by_source", lambda root: {"one": root / "a.md"})
+    calls = []
+    rank = pipeline._rank_postings
+
+    def counted(*args):
+        calls.append(args[0])
+        return rank(*args)
+
+    def check():
+        actual, _ = pipeline._related_rankings(tmp_path, hybrid=False)
+        query = fields["a.md"]
+        names = sorted((name for name in fields if name != "a.md" and query.keys() & fields[name].keys()),
+                       key=lambda name: (name.casefold(), name))
+        scores = pipeline._sparse_semantic_scores(query, [fields[name] for name in names])
+        expected = sorted(zip(names, scores, strict=True), key=lambda item: -item[1])
+        assert actual["a.md"] == expected
+
+    monkeypatch.setattr(pipeline, "_rank_postings", counted)
+    token = pipeline.publication_cache.set(pipeline.make_publication_cache())
+    try:
+        check()
+        fields["d.md"]["other"] += 1
+        check()
+        assert len(calls) == 1
+        fields["d.md"]["alpha"] = 1.0
+        check()
+        fields["new.md"] = fields.pop("B.md")
+        check()
+        del fields["c.md"]
+        check()
+        assert len(calls) == 4
+    finally:
+        pipeline.publication_cache.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_idle_index_is_read_only_and_retries_after_failure(tmp_path, monkeypatch):
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    root = tmp_path / "workspace/context"
+    root.mkdir(parents=True)
+    page = root / "note.md"
+    page.write_text("# Original", encoding="utf-8")
+    calls = []
+    original = context_pipeline._related_rankings
+
+    def inspect(*args, **kwargs):
+        calls.append(context_pipeline.publication_cache.get())
+        if len(calls) == 1:
+            raise OSError("unavailable")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(context_pipeline, "_related_rankings", inspect)
+    service._accepting = True
+    await service._warm_publication_index(lambda: False)
+    assert not calls
+    for _ in range(3):
+        await service._warm_publication_index(lambda: True)
+    assert calls == [service._derived, service._derived]
+    assert page.read_text(encoding="utf-8") == "# Original"

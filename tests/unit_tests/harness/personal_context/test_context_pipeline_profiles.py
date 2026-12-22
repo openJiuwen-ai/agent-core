@@ -7157,7 +7157,7 @@ async def test_publication_allows_loop_progress(
         monkeypatch.setattr(module, name, checked)
 
     checks = {
-        context_pipeline: ("_related_page_fields", "_render_context_navigation",
+        context_pipeline: ("_related_page_fields", "_related_rankings", "_render_context_navigation",
                            "_validate_candidate", "_validate_reference_graph"),
         context_guidance: ("try_refresh_guidance",),
         _publication: ("commit_publication",),
