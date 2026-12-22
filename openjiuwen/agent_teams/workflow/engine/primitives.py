@@ -413,11 +413,47 @@ def _effective_agent_type(backend, opts: dict) -> str | None:
     return describe(opts) if callable(describe) else opts.get("agent_type")
 
 
-async def _prepare_backend_call(rt, opts: dict) -> None:
-    """Resolve backend-owned identities before validation, events and cache reads."""
+class _PreparedOptions(dict):
+    """Keep the execution plan out of script arguments, signatures and JSON."""
+
+    def __init__(self, opts: dict, plan: Any) -> None:
+        super().__init__(opts)
+        self.plan = plan
+
+
+def _node_options(opts: dict, key: str) -> dict:
+    copy = {**opts, "agent_id": key}
+    return _PreparedOptions(copy, opts.plan) if isinstance(opts, _PreparedOptions) else copy
+
+
+async def _prepare_backend_call(rt, opts: dict, cached: dict | None) -> dict:
+    """Resolve a live plan or revalidate the persisted worker identity."""
+    replay = getattr(rt.backend, "replay_call", None)
     prepare = getattr(rt.backend, "prepare_call", None)
-    if callable(prepare):
-        await prepare(opts)
+    if cached is not None and callable(replay):
+        plan = replay(opts, cached)
+        if inspect.isawaitable(plan):
+            plan = await plan
+    else:
+        if opts.get("agent_template"):
+            _check_abort(rt)
+            _check_budget(rt)
+        plan = await prepare(opts) if callable(prepare) else None
+    if plan is not None:
+        opts = _PreparedOptions(opts, plan)
+    if cached is None or plan is None:
+        _validate_model_hint(rt, opts)
+    return opts
+
+
+_TARGET_FIELDS = ("agent_template", "agent_type")
+_IDENTITY_FIELDS = (*_TARGET_FIELDS, "model", "builtin_model", "effort")
+
+
+def _check_targets(opts: dict) -> None:
+    selected = [key for key in _TARGET_FIELDS if opts.get(key) is not None]
+    if len(selected) > 1:
+        raise EngineError(" and ".join(selected) + " are mutually exclusive")
 
 
 def _emit_agent_started(
@@ -437,6 +473,8 @@ def _emit_agent_started(
         "label": opts.get("label"),
         "started_spent": rt.workflow_budget.spent,
     }
+    describe_identity = getattr(rt.backend, "describe_agent_identity", None)
+    expert_identity = describe_identity(opts) if callable(describe_identity) else None
     rt.progress_sink(
         WorkflowProgressEvent(
             kind=ProgressKind.AGENT_STARTED,
@@ -447,6 +485,10 @@ def _emit_agent_started(
             agent_type=_effective_agent_type(rt.backend, opts),
             agent_template=opts.get("agent_template"),
             display_name=_display_agent_template(rt, opts),
+            expert_name=expert_identity.get("expert_name") if expert_identity else None,
+            expert_group=expert_identity.get("expert_group") if expert_identity else None,
+            expert_origin=expert_identity.get("origin") if expert_identity else None,
+            expert_source=expert_identity.get("source") if expert_identity else None,
             agent_id=agent_id,
             node_type=node_type,
             parent_session_id=parent_session_id,
@@ -572,6 +614,7 @@ def _build_opts(rt, explicit: dict, options: dict | None = None) -> dict:
         raise EngineError(
             f"agent_template must be a member name string, got {type(template).__name__}"
         )
+    _check_targets(merged)
     return merged
 
 
@@ -658,16 +701,14 @@ async def agent(
     opts = _build_opts(rt, {"label": label, "phase": phase, "schema": schema}, options)
     if opts.get("isolation") not in (None, "worktree"):
         raise EngineError("agent(options={'isolation': ...}) only supports 'worktree'")
-    await _prepare_backend_call(rt, opts)
-    _validate_model_hint(rt, opts)
     json_schema, model_cls = resolve_schema(opts.get("schema"))
 
     ks = key_str(_path.get() + (("call", _next_ordinal()),))
     sig = call_signature(prompt, opts, json_schema)
 
-    _emit_agent_started(rt, opts, prompt, node_type="agent", agent_id=ks)
-
     cached = rt.journal.get_cached(ks, sig, rt.run_id)
+    opts = await _prepare_backend_call(rt, opts, cached)
+    _emit_agent_started(rt, opts, prompt, node_type="agent", agent_id=ks)
     if cached is not None:  # resume hit — no semaphore, no backend
         rt.log_sink(f"[wf] agent {opts.get('label') or 'agent'!r} key={ks} CACHE_HIT sig={sig[:12]}")
         await rt.journal.use(ks, cached)
@@ -800,7 +841,7 @@ async def _call_backend(rt, spec: _BackendCallSpec) -> _BackendCallResult:
     """
     opts = spec.opts
     if spec.agent_id:
-        opts = {**opts, "agent_id": spec.agent_id}
+        opts = _node_options(opts, spec.agent_id)
     return await _attempt_calls(
         rt, opts, spec.json_schema, spec.model,
         lambda feedback=None: rt.backend.run(
@@ -1017,6 +1058,7 @@ def _make_record(spec: _JournalRecordInput) -> dict:
         "kind": kind,
         "result": payload,
         "raw_text": spec.raw_text,
+        **({"worker_identity": spec.opts.plan.identity} if isinstance(spec.opts, _PreparedOptions) else {}),
     }
 
 
@@ -1411,6 +1453,10 @@ def _session_model_identity(opts: dict, backend: Any = None) -> _ModelIdentity:
     the launch backend rejects invalid combos anyway.
     """
     agent_type = _effective_agent_type(backend, opts)
+    plan = getattr(opts, "plan", None)
+    if plan and agent_type:
+        identity = plan.identity
+        return _ModelIdentity("external", agent_type, identity["model"], identity["effort"], identity["supply"])
     if not agent_type:
         return _ModelIdentity("native", model=opts.get("model"))
     model_hint = opts.get("model")
@@ -1496,6 +1542,7 @@ class AgentSession:
         "_label", "_phase", "_instructions", "_options", "_human", "_node_type",
         "_history", "_sid", "_member_name", "_in_flight", "_fork_data",
         "_parent_session_id", "_opened_model", "_opened_template", "_completed_turns",
+        "_turn_lock", "_identity", "_inherited",
     )
 
     def __init__(
@@ -1532,6 +1579,15 @@ class AgentSession:
         # the first live turn runs, so it only means "used" once a turn landed;
         # a failed first turn may re-lock (see _ensure_open).
         self._completed_turns = 0
+        self._turn_lock = asyncio.Lock()
+        self._identity: dict | None = None
+        self._inherited: dict = {}
+
+    def _remember(self, opts: dict) -> None:
+        plan = getattr(opts, "plan", None)
+        if plan:
+            self._identity = plan.identity
+            self._inherited = {key: opts[key] for key in _IDENTITY_FIELDS if key in opts}
 
     @overload
     async def send(self, prompt: str, *, notify: Literal[True], options: dict | None = ...) -> None:
@@ -1554,6 +1610,10 @@ class AgentSession:
         ...
 
     async def send(self, prompt, *, schema=None, notify=False, options=None):
+        async with self._turn_lock:
+            return await self._send(prompt, schema=schema, notify=notify, options=options)
+
+    async def _send(self, prompt, *, schema=None, notify=False, options=None):
         """Advance the conversation one turn (or push a one-way ``notify``).
 
         With ``schema`` the reply is validated/coerced to it (``MyModel | None``
@@ -1567,17 +1627,30 @@ class AgentSession:
             raise EngineError("send(notify=True) is text-only; don't also pass a schema")
         # Per-task current phase; fall back to the session's own default.
         phase_val = _current_phase.get() if _current_phase.get() is not None else self._phase
-        opts = _build_opts(
-            rt,
-            {"label": self._label, "phase": phase_val, "schema": schema},
-            {**self._options, **(options or {})},
+        raw = _build_opts(
+            rt, {"label": self._label, "phase": phase_val, "schema": schema},
+            {**self._options, **{k: v for k, v in (options or {}).items() if v is not None}},
         )
-        await _prepare_backend_call(rt, opts)
-        _validate_model_hint(rt, opts)
+        opts = {**self._inherited, **raw}
+        _check_targets(opts)
+        if self._human and any(opts.get(k) is not None for k in _TARGET_FIELDS):
+            raise EngineError("A human session cannot select a worker")
         json_schema, model_cls = resolve_schema(opts.get("schema"))
-
         ks = key_str(_path.get() + (("call", _next_ordinal()),))
-        sig = call_signature(prompt, opts, json_schema, history=self._history)
+        sig = call_signature(prompt, raw, json_schema, history=self._history)
+        cached = rt.journal.get_cached(ks, sig, rt.run_id)
+        opts = await _prepare_backend_call(rt, opts, cached)
+        plan = getattr(opts, "plan", None)
+        if self._identity is not None:
+            current = plan.identity if plan else {}
+            if any(current.get(k) != self._identity.get(k) for k in ("model", "supply", "effort")):
+                raise EngineError("agent session is locked to model and effort; use a new session")
+            if any(current.get(k) != self._identity.get(k) for k in (
+                "ref", "bound", "revision", "cli", "source", "expert_name", "expert_group", "origin",
+            )):
+                raise EngineError("agent session is locked to its original expert; use a new session")
+        if plan and not self._identity and (self._sid is not None or (self._history and not self._parent_session_id)):
+            raise EngineError("agent session cannot switch from a generic worker to an expert")
 
         correlation_id = self._correlation_id(opts)
 
@@ -1602,8 +1675,8 @@ class AgentSession:
                 member_name=self._member_name,
             )
 
-            cached = rt.journal.get_cached(ks, sig, rt.run_id)
-            if cached is not None:  # resume hit — no backend, no harness, no person
+            if cached is not None:
+                self._remember(opts)
                 rt.log_sink(f"[wf] session {opts.get('label') or 'session'!r} key={ks} CACHE_HIT sig={sig[:12]}")
                 await rt.journal.use(ks, cached)
                 result = _rehydrate(cached, model_cls)
@@ -1636,12 +1709,21 @@ class AgentSession:
                 # The copy (never the journaled original — ``opts`` below stays
                 # raw for ``_make_record`` / the emits) is what open_session /
                 # send_turn see.
-                opts={**opts, "agent_id": ks},
+                opts=_node_options(opts, ks),
                 json_schema=json_schema,
                 model_cls=model_cls,
                 correlation_id=correlation_id,
             )
             call_result = await self._drive(rt, req)
+            if self._sid is not None and plan:
+                can_discard = getattr(rt.backend, "discard_unsubmitted_session", None)
+                if not call_result.succeeded and callable(can_discard) and await can_discard(self._sid):
+                    self._sid = None
+                    self._opened_template = None
+                    self._opened_model = _NOT_LOCKED
+                    rt.spawn_count -= 1
+                else:
+                    self._remember(opts)
             if not call_result.succeeded:
                 who = "human" if self._human else "agent"
                 label = opts.get("label") or who
@@ -1710,6 +1792,13 @@ class AgentSession:
         instructions: str | None = None,
         options: dict | None = None,
     ) -> "AgentSession":
+        async with self._turn_lock:
+            return await self._fork(
+                fork_mode=fork_mode, keep_rounds=keep_rounds, label=label, phase=phase,
+                instructions=instructions, options=options,
+            )
+
+    async def _fork(self, *, fork_mode, keep_rounds, label, phase, instructions, options):
         """Fork this session into a fresh, independent session (context inherited).
 
         The five ``fork_mode`` values mirror the team fork modes (``full`` /
@@ -1742,8 +1831,16 @@ class AgentSession:
                 "fork() requires keep_rounds unless fork_mode='full'"
                 f" (fork_mode={fork_mode!r} has no split point without it)"
             )
+        merged = {**self._inherited, **self._options, **(options or {})}
+        _check_targets(merged)
+        rt = _rt.get(None)
+        if rt is not None:
+            merged = _build_opts(rt, {}, merged)
+            validate = getattr(rt.backend, "validate_target", None)
+            if callable(validate):
+                validate(merged)
         fork_data = None
-        if self._member_name is not None:
+        if self._member_name is not None and self._history:
             rt = _rt.get()
             fork_data = await rt.backend.capture_fork(
                 self._member_name,
@@ -1754,7 +1851,7 @@ class AgentSession:
             label=label if label is not None else self._label,
             phase=phase if phase is not None else self._phase,
             instructions=instructions if instructions is not None else self._instructions,
-            options={**self._options, **(options or {})},
+            options=merged,
             _human=False,
             _node_type="agent_session_fork" if self._history else "agent_session",
             _history=[dict(m) for m in self._history],
@@ -1837,7 +1934,7 @@ class AgentSession:
         # locked yet — the first live turn records, later live turns compare.
         identity = _session_model_identity(opts, rt.backend) if not self._human else _NOT_LOCKED
         if self._sid is not None:
-            template = opts.get("agent_template")
+            template = self._opened_template if self._identity else opts.get("agent_template")
             if not self._human and template != self._opened_template:
                 if self._completed_turns == 0:
                     self._opened_template = template

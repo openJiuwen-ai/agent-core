@@ -205,6 +205,10 @@ class WorkflowProgressEvent:
     agent_type: str | None = None
     agent_template: str | None = None
     display_name: str | None = None
+    expert_name: str | None = None
+    expert_group: str | None = None
+    expert_origin: str | None = None
+    expert_source: str | None = None
     activity_type: str | None = None
     tool_call_id: str | None = None
     tool_name: str | None = None
