@@ -369,8 +369,8 @@ class HTTPRequestExecutable(ComponentExecutable):
         success_codes = self.request_params.response_handling.response_code_success_codes
         failure_codes = self.request_params.response_handling.response_code_failure_codes
         
-        is_success = status_code in success_codes or (not failure_codes and 200 <= status_code < 300)
-        is_failure = status_code in failure_codes or status_code >= 400
+        matches_success = status_code in success_codes or (not failure_codes and 200 <= status_code < 300)
+        is_success = matches_success and status_code not in failure_codes and status_code < 400
         
         # Determine response format
         response_format = self.request_params.response_handling.response_format
@@ -411,7 +411,7 @@ class HTTPRequestExecutable(ComponentExecutable):
             'headers': headers,
             'body': parsed_content,
             'url': response.get('url', ''),
-            'ok': is_success and not is_failure
+            'ok': is_success
         }
         
         if response_mode == "on-success" and not is_success:

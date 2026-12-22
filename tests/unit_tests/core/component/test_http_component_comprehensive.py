@@ -152,6 +152,27 @@ def test_response_handling():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, success_codes, failure_codes, expected_ok",
+    [(200, [200], [200], False), (503, [503], [], False), (200, [200], [], True), (503, [200], [], False)],
+)
+async def test_response_mode_follows_final_success_status(status, success_codes, failure_codes, expected_ok):
+    handling = HttpResponseHandlingConfig(
+        response_code_success_codes=success_codes, response_code_failure_codes=failure_codes
+    )
+    params = HttpRequestParamConfig(url="https://example.test/data", response_handling=handling)
+    executable = HTTPRequestComponent(config=HttpComponentConfig(request_params=params)).executable
+    response = {"status_code": status, "headers": {}, "content": b"payload"}
+
+    full = await executable.process_response(response)
+    assert full["ok"] is expected_ok
+    handling.response_mode = "on-success"
+    assert await executable.process_response(response) == (full if expected_ok else {})
+    handling.response_mode = "on-error"
+    assert await executable.process_response(response) == ({} if expected_ok else full)
+
+
+@pytest.mark.asyncio
 async def test_executable_methods():
     """Test that executable has required methods"""
     logger.info("Testing executable methods...")
