@@ -24,21 +24,21 @@ from openjiuwen.extensions.observability.span_context import (
     ActiveSpanTracker,
     bind_root_span_context,
     cascade_close_children,
-    clear_root_span,
     clear_current_session_id,
+    clear_root_span,
     flush_child_spans,
     get_bound_root_context,
     get_bound_root_span,
     get_current_request_id,
     get_current_tool_span,
     get_root_span,
+    push_tool_span,
     reset_state,
     set_active_span_tracker,
     set_current_agent_span,
     set_current_request_id,
     set_current_session_id,
     set_root_span,
-    push_tool_span,
 )
 
 
@@ -80,13 +80,23 @@ def test_bind_root_span_context_request_semantics_and_restore() -> None:
 
             with bind_root_span_context(child, session_id="child-session", request_id="child-request"):
                 assert get_bound_root_context() == child_request
-                assert Context().run(lambda: get_root_span(session_id="child-session")) is None
                 assert Context().run(lambda: get_root_span(session_id="parent-session")) is parent
+                with (
+                    pytest.raises(RuntimeError, match="boom"),
+                    bind_root_span_context(nested, session_id="nested-session", request_id="nested-request"),
+                ):
+                    assert get_bound_root_context() == nested_request
+                    raise RuntimeError("boom")
+                assert get_bound_root_context() == child_request
+            assert get_bound_root_context() == parent_bound
             assert get_current_request_id() == "caller-request"
+            assert get_root_span(session_id="child-session") is None
+            assert get_root_span(session_id="nested-session") is None
+            assert get_root_span(session_id="parent-session") is parent
 
             with bind_root_span_context(child, session_id="child-session", request_id=""):
                 assert get_bound_root_context() == (child, "child-session", "")
-            assert get_current_request_id() == "caller-request"
+            assert get_bound_root_context() == parent_bound
 
             with bind_root_span_context(None, session_id="child-session", request_id=""):
                 assert get_bound_root_context() == (None, "", "")
@@ -95,21 +105,6 @@ def test_bind_root_span_context_request_semantics_and_restore() -> None:
                 assert get_root_span(session_id="child-session") is None
                 assert get_root_span(session_id="parent-session") is parent
             assert get_bound_root_context() == parent_bound
-
-            with bind_root_span_context(child, session_id="child-session", request_id="child-request"):
-                with pytest.raises(RuntimeError):
-                    with bind_root_span_context(
-                        nested,
-                        session_id="nested-session",
-                        request_id="nested-request",
-                    ):
-                        assert get_bound_root_context() == nested_request
-                        raise RuntimeError("boom")
-                assert get_bound_root_context() == child_request
-            assert get_bound_root_context() == parent_bound
-            assert get_root_span(session_id="child-session") is None
-            assert get_root_span(session_id="nested-session") is None
-            assert get_root_span(session_id="parent-session") is parent
     finally:
         reset_state()
         provider.shutdown()

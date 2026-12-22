@@ -316,16 +316,13 @@ async def test_multi_round_agent_gets_no_invoke_span(tracing):
 
 @pytest.mark.asyncio
 async def test_consecutive_single_round_invokes_restore_upstream_otel_context(tracing):
-    from opentelemetry import context as otel_context
     from opentelemetry.trace import get_current_span, set_span_in_context
 
     rail = AgentObservabilityRail(tracer=tracing.tracer)
-    upstream = tracing.tracer.start_span(
+    with tracing.tracer.start_as_current_span(
         "upstream.current",
         context=set_span_in_context(tracing.root),
-    )
-    upstream_token = otel_context.attach(set_span_in_context(upstream))
-    try:
+    ) as upstream:
         for index, result in enumerate(("first", "second")):
             ctx = AgentCallbackContext(
                 agent=_agent("explore_agent", enable_task_loop=False),
@@ -337,9 +334,6 @@ async def test_consecutive_single_round_invokes_restore_upstream_otel_context(tr
                 ctx.exception = RuntimeError("boom")
             await rail.after_invoke(ctx)
             assert get_current_span() is upstream
-    finally:
-        otel_context.detach(upstream_token)
-        upstream.end()
 
     spans = _finished(tracing.exporter, "agent.explore_agent.invoke")
     assert len(spans) == 2
