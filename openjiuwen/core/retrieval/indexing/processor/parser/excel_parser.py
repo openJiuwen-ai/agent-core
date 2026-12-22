@@ -107,6 +107,31 @@ def _rows_to_documents(
     return docs
 
 
+def _extract_non_empty_rows(sheet: "Worksheet") -> List[tuple]:
+    """Extract non-empty rows from a worksheet without trusting bloated sheet dimensions."""
+    if hasattr(sheet, "reset_dimensions"):
+        sheet.reset_dimensions()
+
+    rows: List[tuple] = []
+    max_width = 0
+    for row in sheet.iter_rows(values_only=True):
+        last_non_empty = -1
+        for idx in range(len(row) - 1, -1, -1):
+            if _cell_str(row[idx]):
+                last_non_empty = idx
+                break
+        if last_non_empty < 0:
+            continue
+        trimmed = tuple(row[: last_non_empty + 1])
+        rows.append(trimmed)
+        if len(trimmed) > max_width:
+            max_width = len(trimmed)
+
+    if rows and len(rows[0]) < max_width:
+        rows[0] = rows[0] + (None,) * (max_width - len(rows[0]))
+    return rows
+
+
 def _sheet_to_documents(
     sheet: "Worksheet",
     sheet_name: str,
@@ -116,7 +141,7 @@ def _sheet_to_documents(
     include_header: bool = True,
 ) -> List[Document]:
     """Produce row docs and column docs for one Excel sheet."""
-    rows_iter = list(sheet.iter_rows(values_only=True))
+    rows_iter = _extract_non_empty_rows(sheet)
     return _rows_to_documents(
         rows_iter, sheet_name, base_id, sheet_index, include_header=include_header
     )

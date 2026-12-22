@@ -320,6 +320,118 @@ class TestExcelParserXlsx:
         with pytest.raises(BaseError, match="does not exist"):
             await parser.parse("/nonexistent/file.xlsx", doc_id="x")
 
+    @pytest.mark.asyncio
+    async def test_parse_bloated_dimension_xlsx(self):
+        """Bloated sheet <dimension> (e.g. A1:XFD1048576) should not hang or emit phantom columns."""
+        import re
+        import zipfile
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            _make_sample_xlsx(path)
+            patched = path + ".patched"
+            with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(patched, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "xl/worksheets/sheet1.xml":
+                        text = data.decode("utf-8")
+                        text = re.sub(
+                            r'<dimension ref="[^"]*"\s*/>',
+                            '<dimension ref="A1:XFD1048576"/>',
+                            text,
+                        )
+                        data = text.encode("utf-8")
+                    zout.writestr(item, data)
+            os.replace(patched, path)
+
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="bloated")
+            row_docs = [d for d in docs if d.metadata.get("source_type") == "row"]
+            col_docs = [d for d in docs if d.metadata.get("source_type") == "column"]
+            assert len(row_docs) == 2
+            assert len(col_docs) == 3
+            assert {d.metadata["column_name"] for d in col_docs} == {"Name", "Dept", "Sales"}
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.asyncio
+    async def test_parse_bloated_dimension_with_far_empty_styled_cells(self):
+        """Empty styled cells far from real data should be trimmed without phantom rows/columns."""
+        import re
+        import zipfile
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            _make_sample_xlsx(path)
+            patched = path + ".patched"
+            with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(patched, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "xl/worksheets/sheet1.xml":
+                        text = data.decode("utf-8")
+                        text = re.sub(
+                            r'<dimension ref="[^"]*"\s*/>',
+                            '<dimension ref="A1:XFD1048576"/>',
+                            text,
+                        )
+                        text = text.replace("</row>", '<c r="XFD1" s="1"/></row>', 1)
+                        extra_row = '<row r="10000"><c r="XFD10000" s="1"/></row>'
+                        text = text.replace("</sheetData>", extra_row + "</sheetData>")
+                        data = text.encode("utf-8")
+                    zout.writestr(item, data)
+            os.replace(patched, path)
+
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="styled")
+            row_docs = [d for d in docs if d.metadata.get("source_type") == "row"]
+            col_docs = [d for d in docs if d.metadata.get("source_type") == "column"]
+            assert len(row_docs) == 2
+            assert len(col_docs) == 3
+            assert {d.metadata["column_name"] for d in col_docs} == {"Name", "Dept", "Sales"}
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.asyncio
+    async def test_parse_empty_sheet_returns_empty_list(self):
+        """Sheet containing only empty/whitespace cells should produce no documents."""
+        from openpyxl import Workbook
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Blank"
+            ws.append([None, "   ", ""])
+            wb.save(path)
+            wb.close()
+
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="blank")
+            assert docs == []
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.asyncio
+    async def test_parse_trailing_empty_header_preserves_data_column(self):
+        """Trimming trailing empty cells must keep columns populated in later data rows."""
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            _make_empty_header_xlsx(path)
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="eh_data")
+            col_docs = [d for d in docs if d.metadata["source_type"] == "column"]
+            assert len(col_docs) == 3
+            col_map = {d.metadata["column_name"]: d.text for d in col_docs}
+            assert "Alice" in col_map["Column 1"]
+            assert "90" in col_map["Score"]
+            assert "pass" in col_map["Column 3"]
+        finally:
+            os.unlink(path)
+
 
 # ---------------------------------------------------------------------------
 # ExcelParser.parse — csv
