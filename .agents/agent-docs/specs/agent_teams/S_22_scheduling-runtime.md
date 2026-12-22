@@ -20,7 +20,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/agent/scheduling/` |
-| 最近一次修订日期 | 2026-10-28 |
+| 最近一次修订日期 | 2026-12-22 |
 | 关联 feature | `F_62_scheduled-dispatch-runtime-and-review-voting.md`、`F_63_scheduler-message-templating-and-delivery-render.md`（交接消息的两阶段渲染）、`F_65_runtime-idle-clock-stall-nudge.md`（自主模式改用 idle 时钟后，本模式 stale 计时的钉住策略与遗留）、`F_73_reviewer-feedback-skill-evolution-boundaries.md`（失败 feedback 与团队终态的可选宿主 callback）、`F_118_task-scoped-member-lifetime.md`（第三个幂等扫描：任务内联成员的退场请求；交接消息的上下游简述）、`F_119_scheduled-completion-handoff-via-note.md`（完成交接改走任务行 `summary` / `note`、leader 摘要带完成摘要、验收通过延迟告知）、`F_122_framework-bootstrapped-generic-team.md`（框架建队：第三个激活来源）、`F_128_scheduled-member-subtasks.md`（成员子任务：父任务恢复交接与开工优先、子任务不发 leader 终态摘要）；bugfix `B_06_scheduled-reassign-active-task-handoff-gap.md`（第四个幂等扫描：改派活跃任务后给新 owner 补发开工交接）、`B_09_all-done-prompt-stalls-remaining-work.md`（收尾文案不再暗示工作已结束；看板重新出现未终结任务时复位 `_all_done_announced`）、`F_129_task-revision-and-staleness.md`（第五个幂等扫描：把修改后的最新内容推给没看到的执行者、挂起父任务的子任务复核；调度模式编辑不再走事件 steer）、`B_10_task-assigned-to-retired-member-stalls.md`（开工 / 交接补发扫描跳过已退役负责人；任务级负责人的搁浅任务升级 leader） |
 
 ## 范围 / 边界
@@ -130,7 +130,8 @@ author_email: chengshuo5@huawei.com
     绝大多数情况）；`_stranded_escalated` 每次扫描结束时只保留本次仍遇到的搁浅对，改派或结束的任务自然出局。`IN_REVIEW` 不在两个扫描的遍历范围内——验收由 reviewer 推进，返工
     回到 `IN_PROGRESS` 后再接住。`DORMANT` 不算退役：交接经 `auto_start_member` 唤醒它（不变量 17）。源头
     另有一道闸：`create_task` / `update_task` 的指派校验拒绝 `SHUTDOWN` 与正在退出的 `SHUTDOWN_REQUESTED`
-    负责人（`S_08` 不变量 23）。
+    负责人（`S_08` 不变量 23）；成员拆分子任务的 `create_task` 同样拒绝（`S_08` 不变量 30，
+    `B_20261222_1651_subtask-to-retired-member-blocks-parent.md`），否则父任务会挂起在一个没人能执行的子任务上。
 
 ## 接口契约
 

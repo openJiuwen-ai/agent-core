@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import update
 
 from openjiuwen.agent_teams.agent.coordination.event_bus import InnerEventMessage, InnerEventType
 from openjiuwen.agent_teams.agent.infra import TeamInfra
@@ -31,7 +32,7 @@ from openjiuwen.agent_teams.prompts.sections import (
 )
 from openjiuwen.agent_teams.schema.blueprint import LeaderSpec, TeamAgentSpec
 from openjiuwen.agent_teams.schema.events import TeamEvent
-from openjiuwen.agent_teams.schema.status import MemberMode, TaskStatus
+from openjiuwen.agent_teams.schema.status import MemberMode, MemberStatus, TaskStatus
 from openjiuwen.agent_teams.schema.task import TaskGraphSpec
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.agent_teams.tools.database import DatabaseConfig, DatabaseType, TeamDatabase
@@ -173,6 +174,22 @@ def _subtask(task_id: str, assignee: str, **extra) -> dict:
     return {"task_id": task_id, "title": task_id, "content": f"do {task_id}", "assignee": assignee, **extra}
 
 
+async def _set_member_status(db: TeamDatabase, member_name: str, status: MemberStatus) -> None:
+    """Write ``status`` on ``member_name`` directly, as a shutdown that already happened.
+
+    The fixture seeds the non-canonical "READY", so no CAS transition applies.
+    """
+    from openjiuwen.agent_teams.tools.models import TeamMember
+
+    async with db.session_local() as session:
+        await session.execute(
+            update(TeamMember)
+            .where(TeamMember.team_name == TEAM, TeamMember.member_name == member_name)
+            .values(status=status.value)
+        )
+        await session.commit()
+
+
 # ---------------------------------------------------------------------------
 # Tool surface and gating
 # ---------------------------------------------------------------------------
@@ -286,6 +303,86 @@ async def test_split_rejects_invalid_owners(db, bus, assignee):
 
     assert not result.success
     assert (await tm.get("parent")).status == TaskStatus.IN_PROGRESS.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_split_rejects_subtask_for_a_shut_down_member(db, bus):
+    """A SHUTDOWN member can never be started again: the parent must not be parked on its subtask."""
+    scheduler, _host, _mm, tm = _scheduler(db, bus)
+    await _start_parent(db, bus, scheduler)
+    await _set_member_status(db, DEV_2, MemberStatus.SHUTDOWN)
+
+    result = await _create_tool(db, bus).invoke({"tasks": [_subtask("s1", DEV_2)]})
+
+    assert not result.success
+    assert DEV_2 in result.error and "shut down" in result.error
+    assert (await tm.get("parent")).status == TaskStatus.IN_PROGRESS.value
+    assert await tm.get("s1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_split_rejects_subtask_for_a_member_still_shutting_down(db, bus):
+    """A member still shutting down may end in SHUTDOWN: refuse it until it has settled."""
+    scheduler, _host, _mm, tm = _scheduler(db, bus)
+    await _start_parent(db, bus, scheduler)
+    await _set_member_status(db, DEV_2, MemberStatus.SHUTDOWN_REQUESTED)
+
+    result = await _create_tool(db, bus).invoke({"tasks": [_subtask("s1", DEV_2)]})
+
+    assert not result.success
+    assert DEV_2 in result.error and "shutting down" in result.error
+    assert (await tm.get("parent")).status == TaskStatus.IN_PROGRESS.value
+    assert await tm.get("s1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_split_rejects_subtask_kept_by_a_caller_that_is_shutting_down(db, bus):
+    """The caller is an owner like any other: a member on its way out cannot keep a subtask either."""
+    scheduler, _host, _mm, tm = _scheduler(db, bus)
+    await _start_parent(db, bus, scheduler)
+    await _set_member_status(db, DEV_1, MemberStatus.SHUTDOWN_REQUESTED)
+
+    result = await _create_tool(db, bus).invoke({"tasks": [_subtask("s1", DEV_1)]})
+
+    assert not result.success
+    assert DEV_1 in result.error and "shutting down" in result.error
+    assert (await tm.get("parent")).status == TaskStatus.IN_PROGRESS.value
+    assert await tm.get("s1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_split_rejects_the_whole_batch_when_one_owner_is_retired(db, bus):
+    """Owners are checked before the single graph write, so a live sibling subtask does not land either."""
+    scheduler, _host, _mm, tm = _scheduler(db, bus)
+    await _start_parent(db, bus, scheduler)
+    await _set_member_status(db, DEV_2, MemberStatus.SHUTDOWN)
+
+    result = await _create_tool(db, bus).invoke({"tasks": [_subtask("s1", DEV_1), _subtask("s2", DEV_2)]})
+
+    assert not result.success
+    assert DEV_2 in result.error
+    assert (await tm.get("parent")).status == TaskStatus.IN_PROGRESS.value
+    assert await tm.get("s1") is None and await tm.get("s2") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_split_accepts_dormant_and_live_owners(db, bus):
+    """DORMANT is not retired — the start handoff wakes it — and a live caller may keep a subtask."""
+    scheduler, _host, _mm, tm = _scheduler(db, bus)
+    await _start_parent(db, bus, scheduler)
+    await _set_member_status(db, DEV_2, MemberStatus.DORMANT)
+
+    result = await _create_tool(db, bus).invoke({"tasks": [_subtask("s1", DEV_2), _subtask("s2", DEV_1)]})
+
+    assert result.success, result.error
+    assert (await tm.get("parent")).status == TaskStatus.BLOCKED.value
+    assert (await tm.get("s1")).assignee == DEV_2
+    assert (await tm.get("s2")).assignee == DEV_1
 
 
 @pytest.mark.asyncio

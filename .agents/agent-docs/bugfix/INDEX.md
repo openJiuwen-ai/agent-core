@@ -89,6 +89,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 | [B_20261220_1542_reassigned-work-claimable](agent_teams/B_20261220_1542_reassigned-work-claimable.md) | B | 执行中任务改派后替补未开工 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
+| [B_20261222_1651_subtask-to-retired-member-blocks-parent](agent_teams/B_20261222_1651_subtask-to-retired-member-blocks-parent.md) | B | 成员拆分子任务时指派给已关停成员，父任务永久 blocked | 待确认 | 无独立 D：本次缺陷修复没有独立设计文档，依据现有 S_08 团队工具契约与 S_22 调度运行时规约。 |
 | [B_20261220_1541_resume-owned-team-work](agent_teams/B_20261220_1541_resume-owned-team-work.md) | B | 团队暂停恢复后原成员未续跑在手任务 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
 
 <a id="module-agent-teams"></a>

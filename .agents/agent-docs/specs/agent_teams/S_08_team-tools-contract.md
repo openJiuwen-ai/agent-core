@@ -37,7 +37,7 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/tools/` |
-| 最近一次修订日期 | 2026-12-04 |
+| 最近一次修订日期 | 2026-12-22 |
 | 关联 feature | F_10_temporary-leader-clean-team-stream-end.md、F_13_human-agent-send-message.md、F_24_agent-time-awareness.md、F_38_team-teammate-worktree-isolation-agenttool.md、F_55_create-task-atomic-graph-and-depended-by-contract.md、F_57_tool-variants-and-templated-descriptions.md、F_59_condition-named-task-state-machine-with-verify-gate.md、F_62_scheduled-dispatch-runtime-and-review-voting.md、F_64_message-channel-policy-and-content-size-guard.md、F_75_fork-context-inheritance.md、F_76_leader-progressive-policy-disclosure.md、F_82_reassign-before-a-task-starts.md、F_109_send-message-recipient-parameter-split.md、F_113_external-harness-builtin-model-selection.md、F_118_task-scoped-member-lifetime.md、F_119_scheduled-completion-handoff-via-note.md、F_120_autonomous-completion-summary-and-note.md、F_123_team-tools-direct-under-progressive-exposure.md、F_125_team-expert-catalog-and-spawn.md、F_20261022_2319_inline-member-worktree-isolation.md、F_128_scheduled-member-subtasks.md、F_129_task-revision-and-staleness.md |
 
 ## 范围 / 边界
@@ -519,10 +519,14 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     - **父任务由工具推出，不是参数**：调用者必须恰好持有一个 `IN_PROGRESS` 任务（`PLANNING` / `IN_REVIEW` 不能拆），
       它就是父任务；`depth(父) + 1 <= subtask_depth_limit()`，否则拒绝。
     - schema 每项 `title` / `content` / `task_id?` / `depends_on?` / `assignee`（必填）。`assignee` 必须是已存在的非
-      leader 成员，可以是调用者自己，**不能是在队人类成员**（leader 取消不了人类的任务，与取消级联冲突）。**不提供**
+      leader 成员，可以是调用者自己，**不能是在队人类成员**（leader 取消不了人类的任务，与取消级联冲突），也**不能是已退役
+      成员**：`shut_down` / `shutdown_requested` 与 leader 的指派路径共用 `_retired_assignee_error` 拒绝（不变量 23；否则父任务
+      会挂起在一个没人能执行的子任务上，调度器对 leader 主动关停的成员只跳过、不升级，见
+      `B_20261222_1651_subtask-to-retired-member-blocks-parent.md`），`dormant` 仍可指派。**不提供**
       `member`、`reviewer`、`max_review_rounds`、`depended_by`、`parent_task_id`、`created_by`；偷传任一（按键是否给了值判断，
-      只有显式 `null` 视为没传，`{}` / `False` 同样拒绝）在写库前报错拒绝。承担者校验整批三次读取（leader 名、名册投影、
-      `live_human_agent_names`），不逐个子任务查库。
+      只有显式 `null` 视为没传，`{}` / `False` 同样拒绝）在写库前报错拒绝。承担者校验整批三次读取（leader 名、带 `status` 的
+      名册投影、`live_human_agent_names`），不逐个子任务查库；名册投影不含调用者，只在某个子任务点名调用者时额外读一次
+      它自己的状态。
     - 一次 `add_graph(..., suspend_parent=父)` = 一次 `mutate_dependency_graph`：子任务落库（`parent_task_id` /
       `created_by` 由工具写）、父任务 `depends_on` 每个子任务、父任务 CAS `IN_PROGRESS → BLOCKED` 并置 `resume_pending`；
       任何一步失败整批回滚。

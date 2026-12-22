@@ -1190,16 +1190,25 @@ class MemberSubtaskCreateTool(TeamTool):
         }
 
     async def _validate_owners(self, tasks: list[dict]) -> str | None:
-        """Existing non-leader owners, and no live human — the leader cannot cancel their tasks.
+        """Existing non-leader owners still on the team, and no live human — the leader cannot cancel their tasks.
 
         Three reads for the whole batch (leader name, roster, live humans)
-        instead of two per subtask; the roster projection leaves out the
-        caller, who is a valid owner of its own subtasks.
+        instead of two per subtask. The roster projection carries each
+        member's status but leaves out the caller, who is a valid owner of
+        its own subtasks; the caller's status is read only when a subtask
+        names it. A departed owner is refused exactly as on the leader's
+        assignment path (``_retired_assignee_error``): no startup path
+        brings it back, so the parent would be parked on a subtask nobody
+        runs.
         """
+        member_name = self.agent_team.member_name
         leader_member_name = await self.agent_team.resolve_leader_member_name()
-        roster = {entry.member_name for entry in await self.agent_team.list_member_roster()}
-        roster.add(self.agent_team.member_name)
+        status_by_name: dict[str, str | None] = {
+            entry.member_name: entry.status for entry in await self.agent_team.list_member_roster()
+        }
         humans = await self.agent_team.live_human_agent_names()
+        if any((spec.get("assignee") or "").strip() == member_name for spec in tasks):
+            status_by_name[member_name] = await self.agent_team.get_member_status(member_name)
         for spec in tasks:
             assignee = (spec.get("assignee") or "").strip()
             if not assignee:
@@ -1212,13 +1221,16 @@ class MemberSubtaskCreateTool(TeamTool):
                     f"Task {_spec_label(spec)!r}: assignee {assignee!r} is the team leader; "
                     f"assign the task to a non-leader member"
                 )
-            if assignee not in roster:
+            if assignee not in status_by_name:
                 return f"Task {_spec_label(spec)!r}: member {assignee!r} not found in the team"
             if assignee in humans:
                 return (
                     f"Task {_spec_label(spec)!r}: {assignee!r} is a human member; subtasks go to "
                     f"agent members only — ask the leader to involve a human"
                 )
+            error = _retired_assignee_error(_spec_label(spec), assignee, status_by_name[assignee])
+            if error:
+                return error
         return None
 
     async def invoke(self, inputs: dict[str, Any], **kwargs) -> ToolOutput:
