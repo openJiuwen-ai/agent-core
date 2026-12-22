@@ -18,7 +18,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Dict, Literal, Optional
 
 from openjiuwen.core.session.stream import OutputSchema
-from openjiuwen.extensions.observability.span_context import get_bound_root_span
+from openjiuwen.extensions.observability.span_context import get_bound_root_context
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -69,7 +69,11 @@ class RoundWorkItem:
     context: Dict[str, object] = field(default_factory=dict)
     is_follow_up: bool = False
     # In-process only. Neither inputs nor run_context carries tracing state.
-    root_span: Span | None = field(default=None, repr=False, compare=False)
+    root_context: tuple[Span | None, str, str] = field(
+        default=(None, "", ""),
+        repr=False,
+        compare=False,
+    )
 
     @classmethod
     def user(
@@ -88,7 +92,11 @@ class RoundWorkItem:
             context={"reset_loop": reset_loop},
             is_follow_up=is_follow_up,
             # Internal follow-ups have no submitter and must not inherit the supervisor's root.
-            root_span=get_bound_root_span() if request_id is not None else None,
+            root_context=(
+                get_bound_root_context()
+                if request_id is not None
+                else (None, "", "")
+            ),
         )
 
     @classmethod

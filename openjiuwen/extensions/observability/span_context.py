@@ -20,8 +20,6 @@ from opentelemetry.trace import Span
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.call_scope import get_current_llm_call_id
 from openjiuwen.extensions.observability.semconv import (
-    OJ_REQUEST_ID,
-    OJ_SESSION_ID,
     OJ_SPAN_FORCED_CLOSE,
     OJ_SPAN_FORCED_CLOSE_REASON,
     OJ_TRACE_FORCED_CLOSE,
@@ -747,43 +745,37 @@ def set_root_span(span: Span, *, session_id: str | None = None) -> None:
 
 
 @contextmanager
-def bind_root_span_context(span: Span | None, *, session_id: str) -> Iterator[None]:
+def bind_root_span_context(
+    span: Span | None,
+    *,
+    session_id: str,
+    request_id: str | None = None,
+) -> Iterator[None]:
     """Temporarily bind a root span to a session in this execution context only.
 
-    Unlike :func:`set_root_span`, this does not add an entry to the shared
-    session registry. It is for child executions whose callback session differs
-    from the session that owns the root span.
+    Omitting *request_id* or passing None keeps the original behavior: a
+    missing span or empty session is a no-op and the current request binding
+    is left untouched. An explicit request id binds the root, its session, and
+    the request together; a None span clears all three for this context.
+    Everything bound here is reset on exit.
     """
     sid = _normalize_session_id(session_id)
-    if span is None or not sid:
+    if request_id is None and (span is None or not sid):
         yield
         return
 
+    if span is None:
+        sid = ""
+        request_id = ""
+
     span_token = _root_span_ctx.set(span)
     session_token = _root_session_ctx.set(sid)
+    request_token = _current_request_ctx.set(request_id) if request_id is not None else None
     try:
         yield
     finally:
-        _root_session_ctx.reset(session_token)
-        _root_span_ctx.reset(span_token)
-
-
-@contextmanager
-def bind_request_root(root: Span | None) -> Iterator[None]:
-    """Bind one round's root for this task only; None cuts off an inherited root.
-
-    Only the native span crosses a queue, never a whole context: a resident
-    worker drops the previous round's root and request identity here and gets
-    exactly its own bindings back on exit.
-    """
-    attributes = getattr(root, "attributes", None) or {}
-    span_token = _root_span_ctx.set(root)
-    session_token = _root_session_ctx.set(str(attributes.get(OJ_SESSION_ID) or ""))
-    request_token = _current_request_ctx.set(str(attributes.get(OJ_REQUEST_ID) or ""))
-    try:
-        yield
-    finally:
-        _current_request_ctx.reset(request_token)
+        if request_token is not None:
+            _current_request_ctx.reset(request_token)
         _root_session_ctx.reset(session_token)
         _root_span_ctx.reset(span_token)
 
@@ -834,6 +826,19 @@ def get_bound_root_span() -> Span | None:
     if span is not None and span.is_recording():
         return span
     return None
+
+
+def get_bound_root_context() -> tuple[Span | None, str, str]:
+    """Return the live bound root, its bound session id, and request id.
+
+    Only what is actually bound in this execution context is captured: a
+    child session or request is never derived from parent root attributes,
+    and the generic current session and session registry are never touched.
+    """
+    span = get_bound_root_span()
+    if span is None:
+        return None, "", ""
+    return span, _root_session_ctx.get(), _current_request_ctx.get()
 
 
 def clear_root_span(

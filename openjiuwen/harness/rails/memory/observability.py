@@ -14,17 +14,15 @@ from opentelemetry import trace
 
 from openjiuwen.extensions.observability.semconv import (
     GEN_AI_OPERATION_NAME,
-    GEN_AI_TOOL_NAME,
     OJ_AGENT_MODE,
     OJ_REQUEST_ID,
     OJ_SESSION_ID,
 )
 from openjiuwen.extensions.observability.span_context import (
     MEMORY_TRACER_NAME,
-    bind_request_root,
+    bind_root_span_context,
     get_bound_root_span,
     get_current_request_id,
-    get_current_tool_span,
 )
 
 _OPERATION_ID = "jiuwen.memory.operation_id"
@@ -82,36 +80,13 @@ def activate(span: trace.Span | None) -> Iterator[None]:
             span = None
         if span is None:
             with suppress(Exception):
-                stack.enter_context(bind_request_root(None))
+                stack.enter_context(
+                    bind_root_span_context(None, session_id="", request_id="")
+                )
             with suppress(Exception):
                 token = otel_context.attach(trace.set_span_in_context(trace.INVALID_SPAN))
                 stack.callback(otel_context.detach, token)
         yield
-
-
-def tool_span(name: str) -> trace.Span | None:
-    """Match the currently executing tool by name and request ownership."""
-    with suppress(Exception):
-        root = get_bound_root_span()
-        span = get_current_tool_span()
-        if root is None or span is None or not span.is_recording():
-            return None
-        attrs = span.attributes
-        root_attrs = _request_attributes(root)
-        if (
-            span.get_span_context().trace_id == root.get_span_context().trace_id
-            and attrs.get(GEN_AI_TOOL_NAME) == name
-            and (not attrs.get(OJ_REQUEST_ID) or attrs[OJ_REQUEST_ID] == root_attrs.get(OJ_REQUEST_ID))
-        ):
-            for key, value in root_attrs.items():
-                if value and not attrs.get(key):
-                    span.set_attribute(key, value)
-            return span
-    return None
-
-
-def tool_call(name: str):
-    return activate(tool_span(name))
 
 
 def root_event(root: trace.Span | None, name: str, operation_id: str, fields: dict | None = None) -> None:

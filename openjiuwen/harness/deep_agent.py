@@ -63,7 +63,7 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
-from openjiuwen.extensions.observability.span_context import bind_request_root
+from openjiuwen.extensions.observability.span_context import bind_root_span_context
 from openjiuwen.harness.image_modality_probe import (
     get_cached_image_support,
     get_declared_image_support,
@@ -3883,7 +3883,10 @@ class DeepAgent(BaseAgent):
 
                 # The supervisor outlives requests. Spawn each round under its
                 # submitter's binding, including an explicitly empty one.
-                with bind_request_root(work.root_span):
+                root, root_session_id, request_id = work.root_context
+                with bind_root_span_context(
+                    root, session_id=root_session_id, request_id=request_id
+                ):
                     self._interaction_round_task = asyncio.create_task(self._execute_round(work))
                 await asyncio.wait({self._interaction_round_task})
                 if self._interaction_round_forwarded is not None:

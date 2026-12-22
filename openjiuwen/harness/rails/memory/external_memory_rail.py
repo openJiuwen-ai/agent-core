@@ -34,7 +34,6 @@ from openjiuwen.harness.rails.memory.observability import (
     operation,
     operation_context,
     root_event,
-    tool_call,
 )
 
 EXTERNAL_MEMORY_PREFETCH_SECTION = "external_memory_prefetch"
@@ -670,8 +669,7 @@ class ExternalMemoryRail(DeepAgentRail):
                 captured_name = tool_name
 
                 async def _tool_func(captured_name=captured_name, captured_provider=captured_provider, **kwargs):
-                    with tool_call(captured_name):
-                        result_str = await captured_provider.handle_tool_call(captured_name, kwargs)
+                    result_str = await captured_provider.handle_tool_call(captured_name, kwargs)
                     try:
                         return json.loads(result_str)
                     except json.JSONDecodeError:
