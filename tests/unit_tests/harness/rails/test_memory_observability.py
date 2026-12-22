@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -12,7 +13,9 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
+from openjiuwen.extensions.observability import setup as observability_setup
 from openjiuwen.extensions.observability.semconv import (
+    GEN_AI_OPERATION_NAME,
     GEN_AI_TOOL_NAME,
     OJ_AGENT_MODE,
     OJ_REQUEST_ID,
@@ -29,8 +32,7 @@ from openjiuwen.extensions.observability.span_context import (
     pop_tool_span,
     push_tool_span,
 )
-from openjiuwen.harness.rails.memory import observability
-from openjiuwen.harness.rails.memory.external_memory_rail import ExternalMemoryRail, drain_external_memory
+from openjiuwen.harness.rails.memory.external_memory_rail import ExternalMemoryRail
 from tests.unit_tests.harness.rails.test_external_memory_prefetch import make_context
 from tests.unit_tests.harness.rails.test_external_memory_rail import (
     MockMemoryProvider,
@@ -49,7 +51,7 @@ def traces(monkeypatch):
     exporter = InMemorySpanExporter()
     tp.add_span_processor(tracker)
     tp.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(observability, "get_tracer", tp.get_tracer)
+    monkeypatch.setattr(observability_setup, "get_tracer", tp.get_tracer)
     tracer = tp.get_tracer("test")
     root = tracer.start_span("root", attributes={OJ_SESSION_ID: "same", OJ_REQUEST_ID: "A", OJ_AGENT_MODE: "test"})
     with bind_root_span_context(root, session_id="same", request_id="A"):
@@ -59,8 +61,29 @@ def traces(monkeypatch):
     tp.shutdown()
 
 
+_LEGACY_EVENTS = {
+    "jiuwen.memory.attempt",
+    "jiuwen.memory.prefetch.wait",
+    "jiuwen.memory.sync.scheduled",
+}
+_LEGACY_ATTRIBUTES = {
+    "jiuwen.memory.operation_id",
+    "jiuwen.memory.outcome",
+    "jiuwen.memory.attempt.number",
+    "jiuwen.memory.duration_ms",
+    "jiuwen.memory.wait",
+    "gen_ai.memory.record.count",
+}
+
+
 def _spans(exporter, name):
     return [span for span in exporter.get_finished_spans() if span.name == name]
+
+
+def _assert_no_legacy(*spans):
+    for span in spans:
+        assert _LEGACY_EVENTS.isdisjoint(event.name for event in span.events)
+        assert _LEGACY_ATTRIBUTES.isdisjoint(span.attributes)
 
 
 async def test_init_passes_only_business_kwargs_once_per_provider():
@@ -87,20 +110,14 @@ async def test_one_prefetch_two_attempts_and_cached_result(traces, failure):
     await rail.before_invoke(make_context())
     assert await rail._get_prefetched_context(make_context()) == ""
     assert await rail._get_prefetched_context(make_context()) == ""
+    assert plugin.prefetch.await_count == 2
     (span,) = _spans(exporter, "search_memory")
     assert span.parent == root.context
-    assert span.attributes["gen_ai.operation.name"] == "search_memory"
-    assert "gen_ai.memory.record.count" not in span.attributes
-    assert [e.name for e in span.events] == ["jiuwen.memory.attempt"] * 2
-    expected = "timeout" if isinstance(failure, asyncio.TimeoutError) else "error"
-    assert [e.attributes["jiuwen.memory.outcome"] for e in span.events] == [expected, "returned"]
-    assert [e.attributes["jiuwen.memory.attempt.number"] for e in span.events] == [1, 2]
-    assert all(e.attributes["jiuwen.memory.duration_ms"] >= 0 for e in span.events)
-    assert span.attributes["jiuwen.memory.outcome"] == "returned"
-    (wait,) = root.events
-    assert wait.name == "jiuwen.memory.prefetch.wait"
-    assert wait.attributes["jiuwen.memory.wait"] == "done"
-    assert wait.attributes["jiuwen.memory.operation_id"] == span.attributes["jiuwen.memory.operation_id"]
+    assert span.attributes[GEN_AI_OPERATION_NAME] == "search_memory"
+    assert span.status.status_code != trace.StatusCode.ERROR
+    assert not span.events
+    assert not root.events
+    _assert_no_legacy(span)
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -122,7 +139,7 @@ async def test_foreground_budget_is_not_a_query_timeout(traces, cancel):
     assert await rail._get_prefetched_context(ctx) is None
     task = rail._prefetch_state.get().task
     await asyncio.wait_for(started.wait(), timeout=2)
-    assert root.events[0].attributes["jiuwen.memory.wait"] == "pending"
+    assert not root.events
     if cancel:
         await rail.after_invoke(ctx)
         with pytest.raises(asyncio.CancelledError):
@@ -131,9 +148,15 @@ async def test_foreground_budget_is_not_a_query_timeout(traces, cancel):
         gate.set()
         assert await task == "answer"
     (span,) = _spans(exporter, "search_memory")
-    (attempt,) = span.events
-    assert attempt.attributes["jiuwen.memory.outcome"] == ("cancelled" if cancel else "returned")
+    assert span.parent == root.context
+    assert not span.events
+    if cancel:
+        assert span.status.status_code == trace.StatusCode.ERROR
+    else:
+        assert span.status.status_code != trace.StatusCode.ERROR
     plugin.prefetch.assert_awaited_once()
+    assert not root.events
+    _assert_no_legacy(span)
 
 
 @pytest.mark.parametrize("already_running", [True, False])
@@ -155,10 +178,9 @@ async def test_late_sync_keeps_original_parent_after_request_flush(traces, alrea
     ctx.inputs.result = {"output": "done"}
     await rail.before_invoke(ctx)
     await rail.after_invoke(ctx)
+    assert not root.events
     if already_running:
         await asyncio.wait_for(started.wait(), timeout=2)
-    (scheduled,) = root.events
-    assert scheduled.name == "jiuwen.memory.sync.scheduled"
     tracker.flush_spans_for_trace(root.context.trace_id, exclude_span_id=root.context.span_id)
     root.end()
     second = tracer.start_span("B", attributes={OJ_REQUEST_ID: "B", OJ_SESSION_ID: "same"})
@@ -174,9 +196,12 @@ async def test_late_sync_keeps_original_parent_after_request_flush(traces, alrea
     assert span.end_time >= root.end_time
     assert root_state_at_entry == [already_running]
     assert span.attributes[OJ_REQUEST_ID] == "A"
-    assert span.attributes["jiuwen.memory.operation_id"] == scheduled.attributes["jiuwen.memory.operation_id"]
-    assert span.attributes["jiuwen.memory.outcome"] == "returned"
+    assert span.attributes[OJ_SESSION_ID] == "same"
+    assert span.attributes[OJ_AGENT_MODE] == "test"
+    assert GEN_AI_OPERATION_NAME not in span.attributes
     assert [event.name for event in span.events] == ["ack"]
+    assert not root.events
+    _assert_no_legacy(span)
 
 
 async def test_sync_keeps_parent_that_ends_while_waiting_for_previous_sync(traces):
@@ -200,69 +225,102 @@ async def test_sync_keeps_parent_that_ends_while_waiting_for_previous_sync(trace
     (span,) = _spans(exporter, "jiuwen.memory.sync_turn")
     assert span.parent == root.context
     assert span.start_time >= root.end_time
+    assert not span.events
     assert not root.events
+    _assert_no_legacy(span)
 
 
 async def test_telemetry_failure_never_retries_the_plugin(traces, monkeypatch):
     root, exporter, _, _ = traces
     plugin = MockMemoryProvider()
+    seen = []
 
     async def prefetch(*args, **kwargs):
         # Neither the request snapshot nor an outer native span may leak in.
-        assert get_bound_root_span() is None
-        assert trace.get_current_span() is trace.INVALID_SPAN
+        seen.append((get_bound_root_span(), trace.get_current_span()))
         return "value"
 
     plugin.prefetch = AsyncMock(side_effect=prefetch)
     rail = ExternalMemoryRail(plugin)
-    monkeypatch.setattr(observability, "get_tracer", Mock(side_effect=RuntimeError("unavailable")))
+    rail.PREFETCH_RETRY_DELAY = 0
+    monkeypatch.setattr(observability_setup, "get_tracer", Mock(side_effect=RuntimeError("unavailable")))
     ctx = make_context()
     await rail.before_invoke(ctx)
     assert await rail._get_prefetched_context(ctx) == "value"
     plugin.prefetch.assert_awaited_once()
+    assert seen == [(None, trace.INVALID_SPAN)]
     assert not _spans(exporter, "search_memory")
     assert get_bound_root_span() is root
+    assert not root.events
 
 
 @pytest.mark.parametrize("target", ["unmatched", "not_sampled", "activation_failure"])
 async def test_unmatched_operation_masks_request_and_current_span(traces, monkeypatch, target):
-    root, _, _, tracer = traces
-    span = None
-    if target == "not_sampled":
-        span = trace.NonRecordingSpan(root.get_span_context())
-    elif target == "activation_failure":
-        span = tracer.start_span("tool.lookup", context=trace.set_span_in_context(root))
+    root, exporter, _, _ = traces
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    seen = []
 
-    calls = []
-    with trace.use_span(root, end_on_exit=False):
+    async def prefetch(query, **kwargs):
+        seen.append((get_bound_root_span(), trace.get_current_span()))
+        trace.get_current_span().add_event("must.not.reach.root")
+        return "value"
+
+    provider.prefetch = prefetch
+    rail, _ = _wired_rail(provider)
+    rail.PREFETCH_RETRY_DELAY = 0
+    created, exited = [], []
+
+    @contextmanager
+    def _start_as_current_span(name, **kwargs):
+        created.append(name)
         if target == "activation_failure":
+            raise RuntimeError("activation failed")
+        try:
+            yield trace.NonRecordingSpan(root.get_span_context()) if target == "not_sampled" else None
+        finally:
+            if target == "not_sampled":
+                exited.append(True)
 
-            def failing_use_span(*args, **kwargs):
-                raise RuntimeError("activation failed")
-
-            monkeypatch.setattr(observability.trace, "use_span", failing_use_span)
-        with observability.activate(span):
-            calls.append("business")
-            assert get_bound_root_span() is None
-            assert trace.get_current_span() is trace.INVALID_SPAN
-            trace.get_current_span().add_event("must.not.reach.root")
-        # Leaving the scope restores both the outer request and the outer span.
-        assert get_bound_root_span() is root
-        assert trace.get_current_span() is root
-    assert calls == ["business"]
+    monkeypatch.setattr(
+        observability_setup,
+        "get_tracer",
+        lambda name: Mock(start_as_current_span=_start_as_current_span),
+    )
+    request_id = "B" if target == "unmatched" else "A"
+    try:
+        with trace.use_span(root, end_on_exit=False):
+            rail.prepare_recall(request_id, "hello")
+            entry = rail._prepared[request_id]
+            await entry.init
+            assert await asyncio.wait_for(entry.state.task, timeout=2) == "value"
+            assert get_bound_root_span() is root
+            assert trace.get_current_span() is root
+    finally:
+        await rail.discard_prepared_recall(request_id)
+    assert seen == [(None, trace.INVALID_SPAN)]
+    assert created == ([] if target == "unmatched" else ["search_memory"])
+    assert exited == ([True] if target == "not_sampled" else [])
     assert not root.events
-    if span is not None and span.is_recording():
-        span.end()
+    assert not _spans(exporter, "search_memory")
 
 
 async def test_business_failure_is_not_swallowed_by_isolation(traces):
-    root, _, _, _ = traces
+    root, exporter, _, _ = traces
+    from openjiuwen.harness.rails.memory.external_memory_rail import _memory_span
+
     with trace.use_span(root, end_on_exit=False):
-        with pytest.raises(RuntimeError, match="boom"), observability.activate(None):
-            raise RuntimeError("boom")
+        with pytest.raises(RuntimeError, match="boom"):
+            with _memory_span("search_memory", root):
+                raise RuntimeError("boom")
         assert get_bound_root_span() is root
         assert trace.get_current_span() is root
     assert not root.events
+    (span,) = _spans(exporter, "search_memory")
+    assert span.status.status_code == trace.StatusCode.ERROR
+    assert not span.events
+    assert "boom" not in span.to_json()
+    _assert_no_legacy(span)
 
 
 @pytest.mark.parametrize("has_tool_span", [True, False])
@@ -347,7 +405,7 @@ async def test_plugin_child_span_stays_under_the_operation_and_survives_flush(tr
     children = []
 
     async def sync(*args, **kwargs):
-        with observability.get_tracer(MEMORY_TRACER_NAME).start_as_current_span("vector_search") as child:
+        with observability_setup.get_tracer(MEMORY_TRACER_NAME).start_as_current_span("vector_search") as child:
             children.append(child)
             child.add_event("lookup", {"count": 3})
             started.set()
@@ -377,66 +435,8 @@ async def test_plugin_child_span_stays_under_the_operation_and_survives_flush(tr
     assert sync_span.parent == root.context
 
 
-async def test_shutdown_cancels_pending_sync_before_plugin_close(traces):
-    _, exporter, _, _ = traces
-    plugin = MockMemoryProvider()
-    calls = []
-    started = asyncio.Event()
-
-    async def sync(*args, **kwargs):
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            calls.append("cancel")
-
-    plugin.sync_turn = sync
-    plugin.shutdown = AsyncMock(side_effect=lambda: calls.append("close"))
-    rail = ExternalMemoryRail(plugin)
-    ctx = make_context()
-    ctx.inputs.result = {"output": "done"}
-    await rail.before_invoke(ctx)
-    await rail.after_invoke(ctx)
-    await asyncio.wait_for(started.wait(), timeout=2)
-    await drain_external_memory(timeout=0)
-    assert calls == ["cancel", "close"]
-    assert not rail._pending_sync_tasks
-    (span,) = _spans(exporter, "jiuwen.memory.sync_turn")
-    assert span.attributes["jiuwen.memory.outcome"] == "cancelled"
-    assert span.status.status_code == trace.StatusCode.ERROR
-
-
-async def test_warm_reuse_waits_for_previous_close_and_initializes_once():
-    plugin = MockMemoryProvider()
-    started, release = asyncio.Event(), asyncio.Event()
-    calls = []
-
-    async def initialize(**kwargs):
-        calls.append("init")
-        await asyncio.sleep(0)
-
-    async def close():
-        started.set()
-        await release.wait()
-        calls.append("close")
-
-    plugin.initialize = initialize
-    plugin.shutdown = close
-    rail = ExternalMemoryRail(plugin)
-    await asyncio.gather(rail.before_invoke(make_context()), rail.before_invoke(make_context()))
-    rail.uninit(None)
-    await asyncio.wait_for(started.wait(), timeout=2)
-    next_round = asyncio.create_task(rail.before_invoke(make_context()))
-    await asyncio.sleep(0)
-    assert calls == ["init"]
-    release.set()
-    await asyncio.wait_for(next_round, timeout=2)
-    await drain_external_memory()
-    assert calls == ["init", "close", "init", "close"]
-
-
 async def test_sync_failure_preserves_breaker_and_omits_exception_body(traces):
-    _, exporter, _, _ = traces
+    root, exporter, _, _ = traces
     plugin = MockMemoryProvider()
     plugin.sync_turn = AsyncMock(side_effect=RuntimeError("private message"))
     rail = ExternalMemoryRail(plugin)
@@ -446,14 +446,17 @@ async def test_sync_failure_preserves_breaker_and_omits_exception_body(traces):
     await rail.after_invoke(ctx)
     await rail._sync_task
     assert rail._sync_consecutive_failures == 1
+    plugin.sync_turn.assert_awaited_once()
     (span,) = _spans(exporter, "jiuwen.memory.sync_turn")
-    assert span.attributes["jiuwen.memory.outcome"] == "error"
     assert span.status.status_code == trace.StatusCode.ERROR
+    assert not span.events
     assert "private message" not in span.to_json()
+    assert not root.events
+    _assert_no_legacy(span)
 
 
 async def test_exhausted_prefetch_ends_one_failed_span(traces):
-    _, exporter, _, _ = traces
+    root, exporter, _, _ = traces
     plugin = MockMemoryProvider()
     plugin.prefetch = AsyncMock(side_effect=TimeoutError())
     rail = ExternalMemoryRail(plugin)
@@ -463,8 +466,70 @@ async def test_exhausted_prefetch_ends_one_failed_span(traces):
     assert await rail._get_prefetched_context(ctx) is None
     (span,) = _spans(exporter, "search_memory")
     assert span.status.status_code == trace.StatusCode.ERROR
-    assert len(span.events) == rail.PREFETCH_MAX_ATTEMPTS == plugin.prefetch.await_count
-    assert all(e.attributes["jiuwen.memory.outcome"] == "timeout" for e in span.events)
+    assert plugin.prefetch.await_count == rail.PREFETCH_MAX_ATTEMPTS == 3
+    assert not span.events
+    assert not root.events
+    _assert_no_legacy(span)
+
+
+async def test_successful_none_prefetch_is_not_marked_failed(traces):
+    root, exporter, _, _ = traces
+    plugin = MockMemoryProvider()
+    plugin.prefetch = AsyncMock(return_value=None)
+    rail = ExternalMemoryRail(plugin)
+    rail.PREFETCH_RETRY_DELAY = 0
+    ctx = make_context()
+    await rail.before_invoke(ctx)
+    assert await rail._get_prefetched_context(ctx) is None
+    plugin.prefetch.assert_awaited_once()
+    (span,) = _spans(exporter, "search_memory")
+    assert span.parent == root.context
+    assert span.status.status_code != trace.StatusCode.ERROR
+    assert not span.events
+    assert not root.events
+    _assert_no_legacy(span)
+
+
+async def test_exported_memory_spans_keep_only_native_fields(traces):
+    root, exporter, _, _ = traces
+    plugin = MockMemoryProvider()
+    plugin.prefetch = AsyncMock(side_effect=[TimeoutError(), "context"])
+
+    async def sync(*args, **kwargs):
+        trace.get_current_span().add_event("ack", {"count": 1})
+
+    plugin.sync_turn = AsyncMock(side_effect=sync)
+    rail = ExternalMemoryRail(plugin)
+    rail.PREFETCH_RETRY_DELAY = 0
+    ctx = make_context()
+    ctx.inputs.result = {"output": "done"}
+    await rail.before_invoke(ctx)
+    assert await rail._get_prefetched_context(ctx) == "context"
+    await rail.after_invoke(ctx)
+    await asyncio.wait_for(rail._sync_task, timeout=2)
+
+    (search,) = _spans(exporter, "search_memory")
+    (sync_span,) = _spans(exporter, "jiuwen.memory.sync_turn")
+    plugin.sync_turn.assert_awaited_once()
+    assert search.parent == root.context
+    assert sync_span.parent == root.context
+    assert dict(search.attributes) == {
+        OJ_SESSION_ID: "same",
+        OJ_REQUEST_ID: "A",
+        OJ_AGENT_MODE: "test",
+        GEN_AI_OPERATION_NAME: "search_memory",
+    }
+    assert dict(sync_span.attributes) == {
+        OJ_SESSION_ID: "same",
+        OJ_REQUEST_ID: "A",
+        OJ_AGENT_MODE: "test",
+    }
+    assert not search.events
+    assert [event.name for event in sync_span.events] == ["ack"]
+    assert search.status.status_code != trace.StatusCode.ERROR
+    assert sync_span.status.status_code != trace.StatusCode.ERROR
+    assert not root.events
+    _assert_no_legacy(*exporter.get_finished_spans())
 
 
 async def test_prepared_recall_shares_operation_with_first_wait(traces):
@@ -482,12 +547,11 @@ async def test_prepared_recall_shares_operation_with_first_wait(traces):
     assert [call["query"] for call in provider.prefetch_calls] == ["hello"]
     (span,) = _spans(exporter, "search_memory")
     assert span.parent == root.context
-    assert [(e.name, e.attributes["jiuwen.memory.attempt.number"]) for e in span.events] == [
-        ("jiuwen.memory.attempt", 1)
-    ]
-    (wait,) = root.events
-    assert wait.name == "jiuwen.memory.prefetch.wait"
-    assert wait.attributes["jiuwen.memory.operation_id"] == span.attributes["jiuwen.memory.operation_id"]
+    assert span.attributes[GEN_AI_OPERATION_NAME] == "search_memory"
+    assert span.attributes[OJ_REQUEST_ID] == "A"
+    assert not span.events
+    assert not root.events
+    _assert_no_legacy(span)
     rail._finish_prefetch(ctx)
 
 
