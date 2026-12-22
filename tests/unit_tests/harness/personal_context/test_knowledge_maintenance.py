@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -55,8 +57,21 @@ async def test_same_version_conflict_discards_whole_batch_without_overwriting_co
     monkeypatch.setattr(maintenance, "run_personal_context_agent", writer)
     config = _config()
     directory = maintenance.scan(tmp_path, config)[0]
+    owner = threading.get_ident()
+    loop = asyncio.get_running_loop()
+    callback_ran = threading.Event()
+    statements = maintenance._statements
+
+    def checked_statements(text):
+        assert threading.get_ident() != owner
+        loop.call_soon_threadsafe(callback_ran.set)
+        callback_ran.wait()
+        return statements(text)
+
+    monkeypatch.setattr(maintenance, "_statements", checked_statements)
     result = await maintenance.run_batch(home=tmp_path, config=config, pipeline=_pipeline(tmp_path, config),
                                          directory=directory, documents=directory["documents"], structure=False)
+    assert callback_ran.is_set()
     assert result["status"] == "conflict" and not result.get("saved")
     assert context_levels.read_levels(tmp_path)["研发/资料1.md"] == "rules"
     assert (root / "研发/资料0.md").read_text(encoding="utf-8").startswith("# 采集新版本")
@@ -149,3 +164,126 @@ def test_local_scope_does_not_include_unrelated_ancestor_documents(tmp_path):
     scope, blocked = maintenance.local_scope(tmp_path, {"source_ids": [source_id]})
     assert scope == ["研发"] and not blocked
     assert [directory["path"] for directory in maintenance.scan(tmp_path, _config(), scope=scope, local=True)] == ["研发"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["acquire", "validate", "publish"])
+async def test_cancellation_waits_for_owned_batch_io_before_releasing_sandbox(tmp_path, monkeypatch, stage):
+    root = _library(tmp_path)
+    path = "研发/资料0.md"
+    config = _config()
+    directory = maintenance.scan(tmp_path, config)[0]
+    gate, finished = threading.Event(), threading.Event()
+    owner = threading.get_ident()
+    loop = asyncio.get_running_loop()
+    boundary = {"acquire": "create_run_sandbox", "validate": "_validation", "publish": "commit_publication"}[stage]
+    original = getattr(maintenance, boundary)
+    release = maintenance.release_sandbox
+    released = []
+
+    def cancel():
+        task.cancel()
+        gate.set()
+
+    def block_then_finish(*args, **kwargs):
+        assert threading.get_ident() != owner
+        loop.call_soon_threadsafe(cancel)
+        gate.wait()
+        value = original(*args, **kwargs)
+        finished.set()
+        return value
+
+    def checked_release(lease):
+        assert finished.is_set()
+        released.append(lease)
+        release(lease)
+
+    async def writer(**kwargs):
+        output = json.dumps({"completed": True, "reviewed": [path]})
+        assert await kwargs["validate_result"](output, kwargs["sandbox_path"]) == []
+
+    monkeypatch.setattr(maintenance, boundary, block_then_finish)
+    monkeypatch.setattr(maintenance, "release_sandbox", checked_release)
+    monkeypatch.setattr(maintenance, "run_personal_context_agent", writer)
+    task = asyncio.create_task(maintenance.run_batch(
+        home=tmp_path, config=config, pipeline=_pipeline(tmp_path, config), directory=directory,
+        documents=directory["documents"], structure=False, round_id="cancelled-round"))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(released) == 1
+    assert not list((tmp_path / "workspace/sandboxes/knowledge-maintenance").glob("*"))
+    assert "仅管理员可批量导入。" in (root / path).read_text(encoding="utf-8")
+    receipt = maintenance.read_state(tmp_path).get("last_committed_result")
+    if stage == "publish":
+        assert receipt["round_id"] == "cancelled-round" and receipt["saved"]
+        assert context_levels.read_levels(tmp_path)[path] == "agent"
+    else:
+        assert receipt is None and context_levels.read_levels(tmp_path)[path] == "rules"
+
+
+@pytest.mark.asyncio
+async def test_repair_reloads_witness_from_current_candidate(tmp_path, monkeypatch):
+    root = _library(tmp_path)
+    path = "研发/资料0.md"
+    config = _config()
+    directory = maintenance.scan(tmp_path, config)[0]
+    original = (root / path).read_text(encoding="utf-8")
+    fact = "仅管理员可批量导入。"
+    first, second = "批量导入只对管理员开放。", "批量导入的权限仅授予管理员。"
+    checks, diff_scopes = [], []
+    baseline_scans = []
+    index = fs._managed_pages_by_source
+    build_diff = maintenance.context_diff
+
+    def checked_diff(before, after, *, changed_paths):
+        diff_scopes.append(set(changed_paths))
+        return build_diff(before, after, changed_paths=changed_paths)
+
+    monkeypatch.setattr(maintenance, "context_diff", checked_diff)
+
+    def count_baseline(tree, *args, **kwargs):
+        if tree.name == "context" and tree.parent.name == "baseline":
+            baseline_scans.append(tree)
+        return index(tree, *args, **kwargs)
+
+    monkeypatch.setattr(fs, "_managed_pages_by_source", count_baseline)
+
+    @asynccontextmanager
+    async def reviewer(**_):
+        async def check(_query):
+            idx = len(checks)
+            checks.append(idx)
+            return json.dumps({"checks": [{"id": witness_id, "passed": False, "score": 8,
+                                          "reason": "condition checked", "path": path,
+                                          "quote": first if idx == 0 else second}]})
+        yield check
+
+    witness_id = None
+    async def writer(**kwargs):
+        nonlocal witness_id
+        sandbox = kwargs["sandbox_path"]
+        page = fs._extended_path(sandbox / "context" / path)
+        response = {"completed": True, "reviewed": [path]}
+        async def validate():
+            return await kwargs["validate_result"](json.dumps(response), sandbox)
+        page.write_text(original.replace(fact, first), encoding="utf-8")
+        errors = await validate()
+        missing = json.loads(errors[0].split("witness. ", 1)[1])
+        witness_id, = [key for key, value in missing.items() if value == fact]
+        witness = {"id": witness_id, "path": path, "quote": first, "reason": "permission retained"}
+        response["witnesses"] = [witness]
+        assert "Independent semantic review" in (await validate())[0]
+        page.write_text(original.replace(fact, second), encoding="utf-8")
+        assert "not in final visible content" in (await validate())[0]
+        witness["quote"] = second
+        assert await validate() == []
+
+    monkeypatch.setattr(maintenance, "readonly_knowledge_review", reviewer)
+    monkeypatch.setattr(maintenance, "run_personal_context_agent", writer)
+    result = await maintenance.run_batch(home=tmp_path, config=config, pipeline=_pipeline(tmp_path, config),
+                                         directory=directory, documents=directory["documents"], structure=False)
+    assert checks == [0, 1] and len(baseline_scans) == 1
+    # Navigation is regenerated when the ordinary page changes.
+    assert len(diff_scopes) == 2
+    assert all(path in scope and scope <= {path, "description.md", "研发/description.md"} for scope in diff_scopes)
+    assert result["status"] == "completed" and result["saved"]
+    assert second in (root / path).read_text(encoding="utf-8")

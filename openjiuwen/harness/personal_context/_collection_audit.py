@@ -41,8 +41,16 @@ def _files(root: Path) -> dict[str, Path]:
     return result
 
 
-def context_diff(before: Path, after: Path) -> dict[str, str]:
-    old, new = _files(before), _files(after)
+def _diff_files(root: Path, changed_paths: set[str] | None) -> dict[str, Path]:
+    if changed_paths is None:
+        return _files(root)
+    paths = {name: _path(root, name) for name in changed_paths}
+    return {name: path for name, path in paths.items() if _extended_path(path).is_file()}
+
+
+def context_diff(before: Path, after: Path, *, changed_paths: set[str] | None = None) -> dict[str, str]:
+    """Use a validated maintenance delta when available; collection still inventories both trees."""
+    old, new = _diff_files(before, changed_paths), _diff_files(after, changed_paths)
     changes = {}
     for name in sorted(old.keys() | new.keys()):
         left = _extended_path(old[name]).read_bytes() if name in old else b""
@@ -101,8 +109,8 @@ def inspection_tools(sandbox: Path, baseline: Path, changes: dict[str, str],
                 "next_char_offset": column + len(chunk) if column + len(chunk) < len(content) else None}
 
     async def inspect_files(**arguments: Any) -> dict[str, Any]:
-        import asyncio
-        return await asyncio.to_thread(inspect, **arguments)
+        from .agent_support import _cancel_safe_to_thread
+        return await _cancel_safe_to_thread(inspect, **arguments)
 
     return [LocalFunction(card=ToolCard(
         id="personal_context_review_inspect", name="inspect_files",

@@ -170,3 +170,22 @@ async def test_review_diff_runs_off_loop_and_allows_callbacks(tmp_path, monkeypa
     finally:
         release.set()
         await task
+
+def test_validated_delta_matches_full_diff_without_reading_unchanged_files(tmp_path, monkeypatch):
+    old, new = tmp_path / "before", tmp_path / "after"
+    old.mkdir()
+    new.mkdir()
+    for root, values in ((old, {"keep.md": "keep", "edit.md": "old", "drop.md": "gone"}),
+                         (new, {"keep.md": "keep", "edit.md": "new", "add.md": "more", "empty.md": ""})):
+        for name, value in values.items():
+            (root / name).write_text(value, encoding="utf-8")
+    full = context_diff(old, new)
+    assert set(full) == {"diff:edit.md", "diff:add.md", "diff:drop.md"}
+    read = type(old).read_bytes
+
+    def read_changed(path):
+        assert path.name != "keep.md", "unchanged data must not be read for a validated delta"
+        return read(path)
+
+    monkeypatch.setattr(type(old), "read_bytes", read_changed)
+    assert context_diff(old, new, changed_paths={"edit.md", "add.md", "drop.md", "empty.md"}) == full
