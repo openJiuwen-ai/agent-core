@@ -74,6 +74,12 @@ OJ_REQUEST_RETRY_COUNT = "openjiuwen.request.retry_count"
 # these name the group and the route that served the request.
 OJ_MODEL_GROUP_ID = "openjiuwen.model_group.id"
 OJ_MODEL_GROUP_ROUTE_ID = "openjiuwen.model_group.route_id"
+OJ_MODEL_REQUEST_BODY = "openjiuwen.model_request.body"
+OJ_MODEL_REQUEST_DISPATCH_SEQUENCE = "openjiuwen.model_request.dispatch_sequence"
+OJ_MODEL_REQUEST_INPUT_REF = "openjiuwen.model_request.input_ref"
+OJ_MODEL_REQUEST_MANAGEMENT = "openjiuwen.model_request.management"
+OJ_MODEL_REQUEST_OPERATION_STATUS = "openjiuwen.model_request.operation_status"
+OJ_MODEL_REQUEST_FAILURE_REASON = "openjiuwen.model_request.failure_reason"
 OJ_CONTEXT_OPERATION_ID = "openjiuwen.context.operation.id"
 # Which compaction this is for its subject, counting operations rather than
 # model calls: a compaction the provider throttles is retried, and all of its
@@ -227,7 +233,16 @@ DA_TASK_LOOP_EVENT = "deepagent.task.loop_event"
 # Closed set of ``OJ_TRAJECTORY_RECORD_KIND`` values. Readers generated from this
 # module (the web trajectory viewer) reject anything outside it, so a new record
 # kind is added here first.
-TRAJECTORY_RECORD_KINDS = ("turn", "step", "inference", "reasoning", "tool", "agent", "event")
+TRAJECTORY_RECORD_KINDS = (
+    "turn",
+    "step",
+    "inference",
+    "reasoning",
+    "tool",
+    "agent",
+    "event",
+    "model_request",
+)
 
 # Closed set of ``OJ_TRAJECTORY_EVENT_KIND`` values a v2 event may state.
 TRAJECTORY_EVENT_KINDS = (

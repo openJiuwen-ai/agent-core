@@ -365,6 +365,8 @@ class ObservabilityRuntime:
                 context_compression_handler.on_llm_request_input,
             ),
             (LLMCallEvents.LLM_INPUT, handler.on_llm_input),
+            (LLMCallEvents.LLM_REQUEST_DISPATCHED, handler.on_llm_request_dispatched),
+            (LLMCallEvents.LLM_REQUEST_COMPLETED, handler.on_llm_request_completed),
             (LLMCallEvents.LLM_RESPONSE_STARTED, handler.on_llm_response_started),
             (LLMCallEvents.LLM_ROUTE, handler.on_llm_route),
             (LLMCallEvents.LLM_ROUTE_ATTEMPT, handler.on_llm_route),

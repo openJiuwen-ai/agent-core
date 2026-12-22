@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,21 @@ def test_busy_publication_lock_skips_commit_without_waiting(tmp_path):
     assert result["reason"] == "publication_busy"
     assert (root / "old.md").exists()
     assert "[Old]" in (root / "description.md").read_text(encoding="utf-8")
+
+
+def test_retired_cleanup_does_not_signal_publication_to_watchdog(tmp_path, monkeypatch):
+    _tree(tmp_path)
+    retirement.retire_page(tmp_path, "old.md")
+
+    @contextmanager
+    def observed_lock(path, **kwargs):
+        with FileLock(path, **kwargs):
+            # Run the watchdog probe while cleanup holds each lock, without relying on scheduling.
+            assert not commit_worker._publication_waiting(tmp_path / "state")
+            yield
+
+    monkeypatch.setattr(retirement, "FileLock", observed_lock)
+    assert retirement.cleanup_retired(tmp_path, seconds=float("inf")) == 1
 
 
 def test_stale_candidate_cannot_replace_new_publication(tmp_path):
