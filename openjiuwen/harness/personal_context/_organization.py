@@ -27,6 +27,8 @@ _MESSAGES = {
     "directory_navigation": "PCS_ORGANIZATION_DIRECTORY_NAVIGATION",
     "directory_capacity": "PCS_ORGANIZATION_DIRECTORY_CAPACITY",
     "missing_page_target": "PCS_ORGANIZATION_MISSING_PAGE_TARGET",
+    "invalid_reference": "PCS_ORGANIZATION_INVALID_REFERENCE",
+    "invalid_source_reference": "PCS_ORGANIZATION_INVALID_SOURCE_REFERENCE",
     "balanced_response": "PCS_ORGANIZATION_BALANCED_RESPONSE",
     "timeout": "PCS_ORGANIZATION_TIMEOUT",
     "request": "PCS_ORGANIZATION_REQUEST_FAILED",
@@ -152,6 +154,34 @@ def exhausted_quality(error: BaseException) -> BaseError:
     )
 
 
+_REFERENCE_FAILURES = frozenset({"invalid_reference", "invalid_source_reference"})
+
+
+def reference_validation_error(message: str, *, logical_id: str | None = None) -> BaseError:
+    """Tag a real reference failure without sharing content or sandbox paths."""
+
+    details = {"organization_reason": "invalid_reference"}
+    if logical_id is not None:
+        details = {
+            "organization_reason": "invalid_source_reference",
+            "reference_source_logical_id": logical_id,
+        }
+    return build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg=message, details=details)
+
+
+def reference_failure_info(error: BaseError) -> tuple[str, str | None] | None:
+    """Return a stable run reason and, when proven, the private source identity."""
+
+    details = error.details
+    if not isinstance(details, Mapping):
+        return None
+    reason = details.get("organization_reason")
+    if not isinstance(reason, str) or reason not in _REFERENCE_FAILURES:
+        return None
+    logical_id = details.get("reference_source_logical_id")
+    return f"[{error.code}] {_MESSAGES['invalid_reference']}", logical_id if isinstance(logical_id, str) else None
+
+
 def organization_diagnostic(error: BaseException, *, item_ref: str, failed_at: str) -> dict[str, Any]:
     """Project a failure without exposing arbitrary exception text."""
     details = getattr(error, "details", None)
@@ -161,7 +191,10 @@ def organization_diagnostic(error: BaseException, *, item_ref: str, failed_at: s
     )
     chain: BaseException | None = error
     seen: set[int] = set()
-    while reason not in QUALITY_REASONS and reason != "unassigned" and chain is not None and id(chain) not in seen:
+    while (
+        reason not in QUALITY_REASONS and reason not in _REFERENCE_FAILURES
+        and reason != "unassigned" and chain is not None and id(chain) not in seen
+    ):
         seen.add(id(chain))
         if (isinstance(chain, TimeoutError) or "timeout" in type(chain).__name__.casefold()
                 or re.search(r"\b(?:timed?\s*out|timeout)\b", str(chain), re.IGNORECASE)):

@@ -34,6 +34,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import Model
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory
+from openjiuwen.harness.personal_context._organization import organization_diagnostic, reference_failure_info
 from openjiuwen.harness.personal_context._run_token_usage import RunUsage, run_usage_scope, summarize_run_usage
 from openjiuwen.harness.personal_context._run_token_usage_store import (
     delete_run_usage,
@@ -71,7 +72,11 @@ from openjiuwen.harness.personal_context.fetch.feishu import (
 )
 from openjiuwen.harness.personal_context.fetch.gitcode import GitCodeFetchService
 from openjiuwen.harness.personal_context.fetch.github import GitHubFetchService
-from openjiuwen.harness.personal_context.fetch.local_files import LocalFilesFetchService
+from openjiuwen.harness.personal_context.fetch.local_files import (
+    FILE_CONVERSION_INVALID,
+    LocalFilesFetchService,
+    safe_file_item_ref,
+)
 from openjiuwen.harness.personal_context.fetch.rss_feed import RssFeedFetchService
 from openjiuwen.harness.personal_context.fetch.toutiao_reader import ToutiaoReaderFetchService
 from openjiuwen.harness.personal_context.fetch.bilibili_reader import BilibiliReaderFetchService
@@ -2531,6 +2536,38 @@ class PersonalContext:
                                  for value in state.get("pending", {}).values() if not value.get("organization_only"))
             return resources
 
+        def reference_failure_status(error: BaseError) -> dict[str, object]:
+            failure = reference_failure_info(error)
+            if failure is None:
+                return {"last_error": _describe_error(error)}
+            message, logical_id = failure
+            item_diagnostics: list[dict[str, object]] = []
+            proven_bad_items = 0
+            versions = organization_candidates.get(logical_id, []) if logical_id is not None else []
+            if len(versions) == 1 and config.provider == "local_files":
+                item_ref = safe_file_item_ref(versions[0].get("relative_path"))
+                if item_ref is not None:
+                    item_diagnostics.append(organization_diagnostic(error, item_ref=item_ref, failed_at=failed_at))
+                    proven_bad_items = 1
+            if config.provider == "local_files":
+                for candidate in failed_candidates:
+                    item_ref = safe_file_item_ref(candidate.get("item_ref"))
+                    if item_ref is not None:
+                        item_diagnostics.append({
+                            "item_ref": item_ref, "code": candidate["code"], "failed_at": failed_at,
+                            "message": "PCS_LOCAL_FILE_RUN_CONVERSION_INVALID"
+                            if candidate.get("message") == FILE_CONVERSION_INVALID else "PCS_LOCAL_FILE_RUN_READ_FAILED",
+                        })
+            # The run is aborted, not committed: these are observations, not cursor quarantine entries.
+            combined_errors = (item_diagnostics + organization_errors)[:_MAX_ITEM_DIAGNOSTICS]
+            return {
+                "last_error": message,
+                "failed_items": failed_items + proven_bad_items,
+                "item_errors": combined_errors,
+                "quarantined_items": 0,
+                "omitted_item_errors": len(organization_errors) + len(item_diagnostics) - len(combined_errors),
+            }
+
         def build_committed_cursor(
             cursor: dict[str, object] | None,
             successful_or_skipped: tuple[dict[str, object], ...],
@@ -2579,8 +2616,6 @@ class PersonalContext:
 
         def accept_organization_outcome(outcome: dict[str, object] | None) -> None:
             nonlocal completed_items, failed_items, auxiliary_error, organization_accounted
-            from ._organization import organization_diagnostic
-
             if organization_accounted:
                 return
             completed_ids = (
@@ -2997,6 +3032,7 @@ class PersonalContext:
                 type(exc).__name__,
                 _describe_error(exc),
             )
+            diagnostics = reference_failure_status(exc)
             await abort_run()
             self._fetch_run_progress[service_id] = _terminal_fetch_run_status(
                 service_id,
@@ -3004,7 +3040,7 @@ class PersonalContext:
                 run_state="failed",
                 total_items=total_items,
                 completed_items=completed_items,
-                last_error=_describe_error(exc),
+                **diagnostics,
             )
             raise
         except Exception as exc:
