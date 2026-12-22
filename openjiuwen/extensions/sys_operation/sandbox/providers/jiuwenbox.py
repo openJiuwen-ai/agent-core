@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import fnmatch
+import inspect
 import json
 import logging
 import os
@@ -369,6 +370,53 @@ def build_jiuwenbox_http_client(
     )
 
 
+class _JiuwenBoxAsyncTransport(httpx.AsyncBaseTransport):
+    """Async analogue of ``_JiuwenBoxTransport``.
+
+    The ``/exec`` request must run through an async transport so that cancelling
+    the awaiting task aborts the in-flight HTTP request (a detached sync thread
+    cannot be cancelled and would keep the sandbox command running until its
+    server-side timeout). Routing parity is kept: managed-origin requests go
+    direct (no proxy), everything else goes through the environment-proxied
+    external client.
+    """
+
+    def __init__(self) -> None:
+        self._external = httpx.AsyncClient()
+        self._direct = httpx.AsyncHTTPTransport(proxy=None)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        managed_origin = request.extensions.get(_MANAGED_BOX_ORIGIN)
+        if managed_origin is not None:
+            if _origin(request.url) == managed_origin:
+                return await self._direct.handle_async_request(request)
+            # Redirects can carry request extensions and headers to a new origin.
+            request.extensions.pop(_MANAGED_BOX_ORIGIN)
+            request.headers.pop("Authorization", None)
+        return await self._external.send(request, stream=True, follow_redirects=False)
+
+    async def aclose(self) -> None:
+        try:
+            await self._direct.aclose()
+        finally:
+            await self._external.aclose()
+
+
+def build_jiuwenbox_async_http_client(
+    base_url: str,
+    timeout_seconds: float = 30.0,
+    api_token: str | None = None,
+) -> httpx.AsyncClient:
+    """Build a cancellable async httpx client for the jiuwenbox HTTP API."""
+    endpoint = base_url.rstrip("/")
+    return httpx.AsyncClient(
+        base_url=endpoint,
+        timeout=timeout_seconds,
+        auth=_JiuwenBoxAuth(endpoint, api_token),
+        transport=_JiuwenBoxAsyncTransport() if api_token is None else None,
+    )
+
+
 class _JiuwenBoxClient:
     def __init__(
         self,
@@ -376,6 +424,8 @@ class _JiuwenBoxClient:
         timeout_seconds: float = 30.0,
         api_token: str | None = None,
     ) -> None:
+        self._base_url = base_url
+        self._api_token = api_token
         self._client = build_jiuwenbox_http_client(
             base_url,
             timeout_seconds=timeout_seconds,
@@ -448,6 +498,43 @@ class _JiuwenBoxClient:
             json=body,
             timeout=max(timeout_seconds or 30, 30),
         )
+        _raise_for_status(response)
+        return dict(response.json())
+
+    async def exec_async(
+        self,
+        sandbox_id: str,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        timeout: int | None = None,
+        environment: Dict[str, str] | None = None,
+        stdin: str | None = None,
+    ) -> dict[str, Any]:
+        """POST ``/exec`` on an async client so cancellation aborts the request.
+
+        Unlike the sync :meth:`exec`, the underlying HTTP request is awaited in
+        the caller's task; cancelling that task closes the connection instead of
+        leaving a detached worker thread waiting for the server's full timeout.
+        """
+        timeout_seconds = _normalize_exec_timeout(timeout)
+        body: dict[str, Any] = {
+            "command": command,
+            "workdir": cwd,
+            "env": environment,
+            "stdin": stdin,
+            "timeout_seconds": timeout_seconds,
+        }
+        body = {key: value for key, value in body.items() if value is not None}
+        async with build_jiuwenbox_async_http_client(
+            self._base_url,
+            timeout_seconds=max(timeout_seconds or 30, 30),
+            api_token=self._api_token,
+        ) as client:
+            response = await client.post(
+                f"/api/v1/sandboxes/{sandbox_id}/exec",
+                json=body,
+            )
         _raise_for_status(response)
         return dict(response.json())
 
@@ -975,7 +1062,7 @@ class _JiuwenBoxProviderMixin:
     async def _run_exec_pipeline(
         self,
         *,
-        sandbox_op: Callable[[str], dict[str, Any]],
+        sandbox_op: Callable[[str], dict[str, Any] | Awaitable[dict[str, Any]]],
         local_op: Callable[[], Awaitable[dict[str, Any]]],
         fallback_on_failure: bool,
     ) -> Tuple[dict[str, Any], Optional[str]]:
@@ -1014,7 +1101,12 @@ class _JiuwenBoxProviderMixin:
                     continue
 
             try:
-                result = await asyncio.to_thread(sandbox_op, sandbox_id)
+                if inspect.iscoroutinefunction(sandbox_op):
+                    # Await the async op in place so cancelling this task aborts
+                    # the in-flight HTTP request (CancelledError propagates).
+                    result = await sandbox_op(sandbox_id)
+                else:
+                    result = await asyncio.to_thread(sandbox_op, sandbox_id)
                 if _is_sandbox_exec_delivered(result, sandbox_id=sandbox_id):
                     return result, None
                 last_error = str(result.get("stderr") or "sandbox exec not delivered")
@@ -1939,16 +2031,19 @@ class JiuwenBoxShellProvider(_JiuwenBoxProviderMixin, BaseShellProvider):
             )
             return self._wrap_shell_local_result(command, cwd, timeout, local_result)
 
-        result, pipeline_error = await self._run_exec_pipeline(
-            sandbox_op=lambda sid: self._get_client().exec(
+        async def _sandbox_exec(sid: str) -> dict[str, Any]:
+            # 沙箱 daemon 继承 jiuwenbox-server 的 PATH（sudo env 启动会重置 PATH，
+            # 可能不含 /bin），用绝对路径避免 `bash` 按名字找不到。
+            return await self._get_client().exec_async(
                 sid,
-                # 沙箱 daemon 继承 jiuwenbox-server 的 PATH（sudo env 启动会重置 PATH，
-                # 可能不含 /bin），用绝对路径避免 `bash` 按名字找不到。
                 ["/bin/bash", "-lc", command],
                 cwd=workdir,
                 timeout=exec_timeout,
                 environment=environment,
-            ),
+            )
+
+        result, pipeline_error = await self._run_exec_pipeline(
+            sandbox_op=_sandbox_exec,
             local_op=lambda: _run_local_subprocess(
                 ["bash", "-lc", command],
                 cwd=workdir,
@@ -2127,14 +2222,17 @@ class JiuwenBoxCodeProvider(_JiuwenBoxProviderMixin, BaseCodeProvider):
             )
             return self._wrap_code_local_result(code, language, timeout, local_result)
 
-        result, pipeline_error = await self._run_exec_pipeline(
-            sandbox_op=lambda sid: self._get_client().exec(
+        async def _sandbox_exec(sid: str) -> dict[str, Any]:
+            return await self._get_client().exec_async(
                 sid,
                 command,
                 cwd="/tmp",
                 timeout=exec_timeout,
                 environment=merged_env,
-            ),
+            )
+
+        result, pipeline_error = await self._run_exec_pipeline(
+            sandbox_op=_sandbox_exec,
             local_op=lambda: _run_local_subprocess(
                 command,
                 cwd="/tmp",
