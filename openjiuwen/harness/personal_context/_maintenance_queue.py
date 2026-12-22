@@ -1,0 +1,302 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Private maintenance lane owned by the existing PersonalContext runtime."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import uuid
+from functools import partial
+from types import SimpleNamespace
+from datetime import datetime, timedelta
+
+from openjiuwen.core.common.logging import logger
+
+from . import knowledge_maintenance as work
+from .context_pipeline import _cancel_safe_to_thread
+from .context_usage import context_update_lock
+
+
+def _include_committed_batch(result, state):
+    item = state.get("last_committed_result")
+    if not isinstance(item, dict) or not item.get("saved") or item.get("round_id") != result.get("id"):
+        return
+    batches = result.setdefault("batches", [])
+    if not any(batch.get("id") == item.get("id") for batch in batches):
+        batches.append(copy.deepcopy(item))
+    completed = [batch for batch in batches if batch.get("work_completed")]
+    result["directory_count"] = len({batch["directory"] for batch in completed})
+    result["document_count"] = len({path for batch in completed for path in batch.get("reviewed", [])})
+
+
+def create_lane(owner):
+    """One serial lane per PersonalContext, sharing its collection slots."""
+    return SimpleNamespace(
+        owner=owner, queue=[], current=None, task=None, enabled=False,
+        automatic=lambda: False, foreground_busy=lambda: False, stop_requested=False,
+        loaded=False, initializing=asyncio.Lock(), persisting=asyncio.Lock(),
+        history=[], admission_generation=0,
+    )
+
+
+
+async def load(lane):
+    async with lane.initializing:
+        if lane.loaded:
+            return
+        # Settle the publication journal before trusting its batch receipt.
+        async with context_update_lock(lane.owner._home):
+            state = await _cancel_safe_to_thread(work.read_state, lane.owner._home)
+        lane.history = state.get("history", [])[-20:]
+        for record in lane.history:
+            _include_committed_batch(record, state)
+        lane.queue = state.get("queue", [])
+        for request in lane.queue:
+            request["context_rebuilt"] = request["kind"] == "local"
+        running = state.get("running")
+        if isinstance(running, dict):
+            if running.get("status") == "queued":
+                running["context_rebuilt"] = running["kind"] == "local"
+                lane.queue.insert(0, running)
+                running = None
+        if isinstance(running, dict):
+            # Publication's own journal settles whether the last batch was
+            # committed. Never replay a running model or its sandbox.
+            result = {**running, "status": "interrupted", "ended_at": work.now().isoformat(),
+                      "reason": "service_restarted"}
+            _include_committed_batch(result, state)
+            lane.history.append(result)
+        lane.loaded = True
+        await persist(lane)
+
+
+async def persist(lane):
+    async with lane.persisting:
+        pending = [{key: value for key, value in item.items() if key != "history"} for item in lane.queue]
+        current = copy.deepcopy(lane.current)
+        history = copy.deepcopy(lane.history[-20:])
+        def change(state):
+            state.update(queue=pending, running=current, history=history)
+        try:
+            await _cancel_safe_to_thread(work.update_state, lane.owner._home, change)
+        except Exception as exc:
+            logger.warning("PersonalContext optional maintenance state write failed (%s)", type(exc).__name__)
+
+
+async def request(lane, kind, *, scope=None, history=None, collection=None):
+    await load(lane)
+    if not lane.enabled or (kind != "manual" and not lane.automatic()):
+        return
+    if kind != "local" and any(item["kind"] == kind for item in lane.queue):
+        return
+    request = {"id": uuid.uuid4().hex, "kind": kind, "registered_at": work.now().isoformat()}
+    if scope is not None:
+        request["scope"] = list(scope)
+    if collection is not None:
+        request["collection"] = collection
+    if history:
+        request["history"] = history
+    elif kind == "local":
+        request["context_rebuilt"] = True
+    if kind == "manual":
+        lane.queue.insert(0, request)
+    else:
+        lane.queue.append(request)
+    await persist(lane)
+    kick(lane)
+
+
+def kick(lane):
+    if lane.enabled and lane.queue and (lane.task is None or lane.task.done()):
+        lane.task = asyncio.create_task(drive(lane), name="personal-context-maintenance-lane")
+        lane.task.add_done_callback(partial(_settled, lane))
+
+
+def _settled(lane, task):
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        logger.warning("PersonalContext optional maintenance lane failed (%s)", type(exc).__name__)
+    # A failure only settles this request. A subsequent independent request
+    # must still be able to start; no occupied collection slot is retained.
+    if lane.task is task:
+        lane.task = None
+    kick(lane)
+
+
+async def options_changed(lane):
+    await load(lane)
+    if not lane.automatic():
+        lane.admission_generation += 1
+        lane.queue = [item for item in lane.queue if item["kind"] == "manual"]
+        if lane.current and lane.current["kind"] != "manual":
+            lane.stop_requested = True
+    if not lane.enabled:
+        lane.admission_generation += 1
+        lane.queue.clear()
+        lane.stop_requested = True
+    if lane.current and lane.current.get("status") == "queued" and (
+        not lane.enabled or (lane.current["kind"] != "manual" and not lane.automatic())
+    ):
+        lane.current = None
+        if lane.task is not None:
+            lane.task.cancel()
+    await persist(lane)
+    kick(lane)
+
+
+async def due(lane):
+    await load(lane)
+    if not lane.enabled or not lane.automatic() or lane.foreground_busy():
+        return False
+    state = await _cancel_safe_to_thread(work.read_state, lane.owner._home)
+    if state.get("last_auto_day") == work.now().date().isoformat():
+        return False
+    check = state.get("next_auto_check_at")
+    if check and datetime.fromisoformat(check) > work.now():
+        return False
+    return not any(not task.done() for task in lane.owner._active_fetch_run_tasks.values())
+
+
+def snapshot(lane):
+    local_wait = None
+    if lane.current is None and lane.queue and lane.queue[0]["kind"] == "local":
+        local_wait = {key: value for key, value in lane.queue[0].items() if key != "history"}
+        local_wait["status"] = "queued"
+    manual_wait = next(({"id": item["id"], "kind": "manual", "status": "queued"}
+                        for item in lane.queue if item["kind"] == "manual"), None)
+    return {"supported": True, "enabled": lane.enabled, "automatic": lane.automatic(),
+            "running": copy.deepcopy(lane.current), "local": local_wait,
+            "manual": manual_wait, "history": copy.deepcopy(lane.history[-20:])}
+
+
+async def drive(lane):
+    while lane.enabled and lane.queue:
+        request = lane.queue[0]
+        generation = lane.admission_generation
+        if request["kind"] != "manual" and not lane.automatic():
+            lane.queue.pop(0)
+            await persist(lane)
+            continue
+        if request["kind"] == "periodic" and not await due(lane):
+            # No formal task has begun. A later host tick may register it
+            # again; a busy collection must not be delayed by this lane.
+            lane.queue.pop(0)
+            await persist(lane)
+            continue
+        if lane.foreground_busy():
+            await asyncio.sleep(1)
+            continue
+        try:
+            config = lane.owner._config
+            if config is None:
+                continue
+            await work.initialize_legacy_levels(lane.owner._home)
+            if request["kind"] != "manual" and generation != lane.admission_generation:
+                continue
+            if request["kind"] == "local" and request.get("collection"):
+                scope, blocked = await _cancel_safe_to_thread(work.local_scope, lane.owner._home, request["collection"])
+                request.update(scope=scope, blocked_paths=blocked)
+            todo = await _cancel_safe_to_thread(work.scan, lane.owner._home, config,
+                                               scope=request.get("scope"), local=request["kind"] == "local")
+            if not todo:
+                continue
+            if request["kind"] != "manual" and generation != lane.admission_generation:
+                continue
+            # Waiters don't own a slot. The current request is visible only
+            # after discovery; later local requests remain just requests.
+            lane.current = {key: value for key, value in request.items() if key != "history"}
+            lane.current.update(status="queued", directory_count=0, document_count=0)
+            if lane.queue and lane.queue[0] is request:
+                lane.queue.pop(0)
+            await persist(lane)
+            async with lane.owner._work_slots:
+                if request["kind"] != "manual" and any(item["kind"] == "manual" for item in lane.queue):
+                    lane.queue.insert(1, request)
+                    continue
+                if not lane.enabled or (request["kind"] != "manual" and
+                                        (not lane.automatic() or generation != lane.admission_generation)):
+                    continue
+                # Preflight is part of admission and uses only the model's
+                # existing retry rail. It never makes a collection wait.
+                try:
+                    await work.probe(config, lane.owner._model_factory, lane.owner._model_retry_factory)
+                except Exception:
+                    if request["kind"] == "periodic":
+                        next_check = (work.now() + timedelta(minutes=work.MODEL_RECHECK_MINUTES)).isoformat()
+                        await _cancel_safe_to_thread(work.update_state, lane.owner._home,
+                                                     lambda state: state.update(next_auto_check_at=next_check))
+                    elif request["kind"] == "manual":
+                        lane.history.append({**lane.current, "status": "model_unavailable", "ended_at": work.now().isoformat()})
+                    continue
+                if not lane.enabled or (request["kind"] != "manual" and
+                                        (not lane.automatic() or generation != lane.admission_generation)):
+                    continue
+                if request["kind"] == "periodic" and not await due(lane):
+                    continue
+                # Re-read after waiting for both slot and preflight. A prior
+                # collection/maintenance may already have solved the work.
+                todo = await _cancel_safe_to_thread(work.scan, lane.owner._home, config,
+                                                   scope=request.get("scope"), local=request["kind"] == "local")
+                if not todo:
+                    continue
+                if request["kind"] != "manual" and generation != lane.admission_generation:
+                    continue
+                if request["kind"] == "periodic" and not await due(lane):
+                    continue
+                if request["kind"] != "manual" and any(item["kind"] == "manual" for item in lane.queue):
+                    lane.queue.insert(1, request)
+                    continue
+                lane.stop_requested = False
+                lane.current.update(status="running", started_at=work.now().isoformat())
+                if request["kind"] == "periodic":
+                    await _cancel_safe_to_thread(work.update_state, lane.owner._home,
+                                                 lambda state: state.update(last_auto_day=work.now().date().isoformat(), next_auto_check_at=None))
+                await persist(lane)
+                async def progress(report):
+                    lane.current = copy.deepcopy(report)
+                    await persist(lane)
+                result = await work.run_round(
+                    home=lane.owner._home, config=config, pipeline=lane.owner._pipeline_service,
+                    request=request, should_stop=lambda: lane.stop_requested or not lane.enabled or
+                    (request["kind"] != "manual" and not lane.automatic()), report=lane.current,
+                    progress=progress, model_factory=lane.owner._model_factory,
+                    model_retry_factory=lane.owner._model_retry_factory,
+                )
+                lane.history.append(result)
+        except asyncio.CancelledError:
+            if lane.current and lane.current.get("status") in {"running", "stopping"}:
+                result = {**lane.current, "status": "interrupted", "ended_at": work.now().isoformat()}
+                try:
+                    async with context_update_lock(lane.owner._home):
+                        state = await _cancel_safe_to_thread(work.read_state, lane.owner._home)
+                    _include_committed_batch(result, state)
+                except Exception as exc:
+                    logger.warning("PersonalContext maintenance receipt deferred (%s)", type(exc).__name__)
+                lane.history.append(result)
+            raise
+        except Exception as exc:
+            if lane.current and lane.current.get("status") in {"running", "stopping"}:
+                lane.history.append({**lane.current, "status": "failed", "reason": type(exc).__name__, "ended_at": work.now().isoformat()})
+            logger.warning("PersonalContext optional maintenance request failed (%s)", type(exc).__name__)
+        finally:
+            if lane.queue and lane.queue[0] is request:
+                lane.queue.pop(0)
+            lane.current = None
+            await persist(lane)
+
+
+def stop(lane):
+    if lane.current and lane.current.get("status") == "running":
+        lane.stop_requested = True
+        lane.current["status"] = "stopping"
+
+
+async def close(lane):
+    lane.enabled = False
+    task = lane.task
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

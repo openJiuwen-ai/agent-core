@@ -33,6 +33,7 @@ from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import Model
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
+from openjiuwen.harness.personal_context import _maintenance_queue as maintenance_queue
 from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory
 from openjiuwen.harness.personal_context._organization import organization_diagnostic, reference_failure_info
 from openjiuwen.harness.personal_context._run_token_usage import RunUsage, run_usage_scope, summarize_run_usage
@@ -273,7 +274,7 @@ def _fetch_run_status(
         percent = 5 + min(15, (completed_items + failed_items) * 15 // total_items)
     else:
         percent = 0
-    return {
+    result = {
         "service_id": service_id,
         "run_state": run_state,
         "progress_percent": percent,
@@ -285,6 +286,9 @@ def _fetch_run_status(
         "omitted_item_errors": omitted_item_errors,
         "last_error": last_error,
     }
+    if phase in {"queued", "reviewing", "repairing_1", "reviewing_1", "repairing_2", "reviewing_2"}:
+        result["phase"] = phase
+    return result
 
 
 def _terminal_fetch_run_status(
@@ -533,6 +537,9 @@ class PersonalContext:
         self._pipeline_service: ContextPipelineService | None = None
 
         self._fetch_lock = asyncio.Lock()
+        self._work_slots = asyncio.Semaphore(5)
+        self._knowledge_maintenance = maintenance_queue.create_lane(self)
+        self._local_maintenance_inputs: dict[tuple[str, str], dict] = {}
         self._history_write_tasks: dict[str, asyncio.Task[None]] = {}
         self._fetch_tasks: dict[str, asyncio.Task[None]] = {}
         self._fetch_stop_events: dict[str, asyncio.Event] = {}
@@ -604,6 +611,11 @@ class PersonalContext:
                     self._state = "CONFIGURED"
                 return
             previous_config = self._config
+        try:
+            from .knowledge_maintenance import initialize_legacy_levels
+            await initialize_legacy_levels(self._home)
+        except Exception as exc:
+            logger.warning("PersonalContext optional legacy level initialization failed (%s)", type(exc).__name__)
         # Slow history reads and authorization cleanup do not own the state lock.
         history = {
             service.service_id: await self._run_query(self._read_run_history, service.service_id)
@@ -1092,7 +1104,11 @@ class PersonalContext:
         def report_pipeline_result(service_id: str, run_id: str, result: dict[str, object]) -> None:
             identity = self._fetch_run_identity.get(service_id)
             if identity is not None and identity.get("run_id") == run_id:
-                self._fetch_run_results.setdefault(service_id, {}).update(result)
+                ordinary = dict(result)
+                continuation = ordinary.pop("_local_maintenance", None)
+                if isinstance(continuation, dict):
+                    self._local_maintenance_inputs[(service_id, run_id)] = continuation
+                self._fetch_run_results.setdefault(service_id, {}).update(ordinary)
 
         try:
             # A stopped runtime never reuses its old queue.  The previous
@@ -1702,6 +1718,59 @@ class PersonalContext:
         if task_error is not None:
             raise task_error
 
+    def _set_knowledge_maintenance_access(self, enabled: bool, *, automatic=None, foreground_busy=None) -> None:
+        lane = self._knowledge_maintenance
+        lane.enabled = enabled
+        lane.automatic = automatic or (lambda: bool(self._config and self._config.maintenance_enabled))
+        if foreground_busy is not None:
+            lane.foreground_busy = foreground_busy
+        task = asyncio.create_task(maintenance_queue.options_changed(lane), name="personal-context-maintenance-options")
+        task.add_done_callback(_consume_authorization_task)
+
+    async def _automatic_knowledge_maintenance_due(self) -> bool:
+        lane = self._knowledge_maintenance
+        if await maintenance_queue.due(lane):
+            return True
+
+        def idle():
+            return (lane.enabled and lane.automatic() and not lane.foreground_busy()
+                    and lane.current is None and not lane.queue
+                    and not any(not task.done() for task in self._active_fetch_run_tasks.values()))
+
+        # Older pipelines have no local publication index. Never gate maintenance on it.
+        warm = getattr(self._pipeline_service, "_warm_publication_index", None)
+        if callable(warm) and idle():
+            await warm(idle)
+        return False
+
+    async def _knowledge_maintenance_status(self) -> dict:
+        await maintenance_queue.load(self._knowledge_maintenance)
+        maintenance_queue.kick(self._knowledge_maintenance)
+        return maintenance_queue.snapshot(self._knowledge_maintenance)
+
+    async def _start_knowledge_maintenance(self, *, max_directories: int = 5, max_documents: int = 50,
+                                           automatic: bool = False, foreground_busy=None,
+                                           automation_enabled=None) -> dict:
+        config = self._config
+        if config is None:
+            raise _state_error("PersonalContext has not been configured")
+        # Validate workload through the same typed contract without restarting
+        # collection or changing its selected strategy/model.
+        updated = config.model_dump()
+        updated.update(maintenance_max_directories=max_directories, maintenance_max_documents=max_documents)
+        self._config = PersonalContext.Config.model_validate(updated)
+        lane = self._knowledge_maintenance
+        if foreground_busy is not None:
+            lane.foreground_busy = foreground_busy
+        if automation_enabled is not None:
+            lane.automatic = automation_enabled
+        await maintenance_queue.request(lane, "periodic" if automatic else "manual")
+        return maintenance_queue.snapshot(lane)
+
+    async def _stop_knowledge_maintenance(self) -> dict:
+        maintenance_queue.stop(self._knowledge_maintenance)
+        return maintenance_queue.snapshot(self._knowledge_maintenance)
+
     async def snapshot(self) -> PersonalContextStatus:
         """Return a bounded, credential-free runtime snapshot."""
         async with _control_lock(self._state_lock):
@@ -1751,6 +1820,7 @@ class PersonalContext:
     async def deactivate_runtime(self, *, timeout_seconds: float = 30.0) -> None:
         """Stop the complete Core runtime, including a pending authorization task."""
 
+        await maintenance_queue.close(self._knowledge_maintenance)
         await self._deactivate_runtime(
             timeout_seconds=timeout_seconds,
             cancel_authorization=True,
@@ -2160,7 +2230,7 @@ class PersonalContext:
                 result_fields = {"created_node_count", "updated_node_count", "no_new_content"}
                 if not isinstance(record, dict):
                     raise ValueError("invalid history fields")
-                if set(record) - {"capacity_maintenance", "vision_processing", "collection_coverage"} not in (
+                if set(record) - {"capacity_maintenance", "vision_processing", "collection_coverage", "phase", "collection_audit"} not in (
                     required_fields,
                     required_fields | {"actual_profile"},
                     required_fields | result_fields,
@@ -2175,7 +2245,7 @@ class PersonalContext:
                 }:
                     raise ValueError("invalid history profile")
                 record_progress_fields = progress_fields | (
-                    (result_fields | {"capacity_maintenance", "vision_processing", "collection_coverage"})
+                    (result_fields | {"capacity_maintenance", "vision_processing", "collection_coverage", "phase", "collection_audit"})
                     & record.keys()
                 )
                 PersonalContextStatus.validate_fetch_run_progress(
@@ -2299,6 +2369,61 @@ class PersonalContext:
         submit_usage_io(functools.partial(delete_run_usage, self._home, service_id), cleanup=True)
 
     async def _run_fetch_once(
+        self, service_id: str, provider: ContextFetchService, *,
+        stop_event: asyncio.Event | None = None, run_id: str | None = None,
+        retry_quarantined: bool = False,
+    ) -> None:
+        """Share five running slots with the independent serial maintenance lane."""
+        run_id = run_id or uuid4().hex
+        self._fetch_run_progress[service_id] = _fetch_run_status(service_id, run_state="running", phase="queued")
+        acquired = False
+        started = False
+        acquire = asyncio.create_task(self._work_slots.acquire())
+        stopping = asyncio.create_task(stop_event.wait()) if stop_event is not None else None
+        try:
+            waiters = {acquire} | ({stopping} if stopping is not None else set())
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            if stopping is not None and stopping.done():
+                return
+            acquired = await acquire
+            started = True
+            await self._execute_fetch_run(service_id, provider, stop_event=stop_event, run_id=run_id,
+                                          retry_quarantined=retry_quarantined)
+        finally:
+            if not acquire.done():
+                acquire.cancel()
+            await asyncio.gather(acquire, return_exceptions=True)
+            if stopping is not None:
+                stopping.cancel()
+                await asyncio.gather(stopping, return_exceptions=True)
+            if acquired or (acquire.done() and not acquire.cancelled() and acquire.exception() is None and acquire.result()):
+                self._work_slots.release()
+            if not started:
+                current = self._fetch_run_progress[service_id]
+                self._fetch_run_progress[service_id] = _terminal_fetch_run_status(
+                    service_id, current, run_state="cancelled", total_items=0, completed_items=0)
+                await self._retain_fetch_run(service_id)
+            continuation = self._local_maintenance_inputs.pop((service_id, run_id), None)
+            progress = self._fetch_run_progress.get(service_id, {})
+            if continuation and progress.get("run_state") in {"succeeded", "partial_succeeded"}:
+                # This detached optional handoff does not delay collection
+                # results, history, cursor commit or releasing the run slot.
+                async def register():
+                    try:
+                        await maintenance_queue.request(
+                            self._knowledge_maintenance,
+                            "local", history=continuation.get("history"),
+                            collection={"service_id": service_id, "run_id": run_id,
+                                        "finished_at": progress.get("finished_at"),
+                                        "source_ids": continuation.get("source_ids", []),
+                                        "failed_source_ids": continuation.get("failed_source_ids", [])},
+                        )
+                    except Exception as exc:
+                        logger.warning("PersonalContext optional local maintenance handoff failed (%s)", type(exc).__name__)
+                task = asyncio.create_task(register(), name="personal-context-local-maintenance-handoff")
+                task.add_done_callback(_consume_authorization_task)
+
+    async def _execute_fetch_run(
         self,
         service_id: str,
         provider: ContextFetchService,
@@ -2642,6 +2767,9 @@ class PersonalContext:
                     text_image_failures.get(logical_id, 0) for logical_id in completed_ids
                 )
             errors = outcome.get("errors", {}) if isinstance(outcome, dict) else {}
+            audit_status = outcome.get("collection_audit") if isinstance(outcome, dict) else None
+            if audit_status is not None:
+                self._fetch_run_results.setdefault(service_id, {})["collection_audit"] = audit_status
             for logical_id, versions in organization_candidates.items():
                 if logical_id in completed_ids:
                     completed_candidates.extend(versions)

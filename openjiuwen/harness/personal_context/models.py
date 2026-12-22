@@ -163,13 +163,20 @@ class PersonalContextStatus(BaseModel):
         cls,
         value: dict[str, dict[str, object]],
     ) -> dict[str, dict[str, object]]:
-        optional_fields = {"capacity_maintenance", "token_usage", "vision_processing", "collection_coverage"}
+        optional_fields = {"capacity_maintenance", "token_usage", "vision_processing", "collection_coverage", "phase", "collection_audit"}
         for service_id, progress in value.items():
             if not service_id or set(progress) - optional_fields not in (
                 _FETCH_RUN_PROGRESS_FIELDS,
                 _FETCH_RUN_PROGRESS_FIELDS | _FETCH_RUN_RESULT_FIELDS,
             ):
                 raise ValueError("fetch run progress has an invalid shape")
+            if "phase" in progress and progress["phase"] not in {
+                "queued", "processing", "organizing", "validating", "committing", "reviewing",
+                "repairing_1", "reviewing_1", "repairing_2", "reviewing_2",
+            }:
+                raise ValueError("fetch run progress has an invalid phase")
+            if "collection_audit" in progress and progress["collection_audit"] not in {"completed", "incomplete"}:
+                raise ValueError("fetch run progress has an invalid collection audit status")
             if "capacity_maintenance" in progress:
                 _validate_capacity_maintenance(progress["capacity_maintenance"])
             if "collection_coverage" in progress:
