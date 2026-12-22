@@ -12,7 +12,11 @@ from typing import Any, Callable, Optional
 import anyio
 
 from openjiuwen.core.common.logging import runner_logger as logger
-from openjiuwen.core.common.background_tasks import BackgroundTask, create_background_task
+from openjiuwen.core.common.background_tasks import (
+    BackgroundTask,
+    create_background_task,
+    start_background_task,
+)
 from openjiuwen.core.runner.spawn.protocol import (
     Message,
     MessageType,
@@ -38,6 +42,13 @@ class SpawnedProcessHandle:
     Provides async methods for communication, health checking, and shutdown.
     When consecutive health check failures reach ``max_health_failures``,
     the optional ``on_unhealthy`` callback is invoked once.
+
+    The child's stdout is owned by a single background reader task. Every
+    message it reads is routed to exactly one consumer: protocol replies
+    (``HEALTH_CHECK_RESPONSE``, ``SHUTDOWN_ACK``) go to the coroutine that
+    issued the request, and everything else is queued for
+    :meth:`receive_message`. Business callers therefore never compete with
+    health checks for the stream and never observe protocol replies.
     """
 
     process_id: str
@@ -50,6 +61,13 @@ class SpawnedProcessHandle:
     _shutdown_requested: bool = field(default=False, repr=False)
     _consecutive_failures: int = field(default=0, repr=False)
     _unhealthy_fired: bool = field(default=False, repr=False)
+    _stdout_reader_task: Optional[BackgroundTask] = field(default=None, repr=False)
+    _business_messages: asyncio.Queue[Message] = field(default_factory=asyncio.Queue, repr=False)
+    _receive_waiters: list[asyncio.Future] = field(default_factory=list, repr=False)
+    _stdout_eof: bool = field(default=False, repr=False)
+    _health_check_waiter: Optional[asyncio.Future] = field(default=None, repr=False)
+    _health_check_waiter_id: Optional[str] = field(default=None, repr=False)
+    _shutdown_ack_waiter: Optional[asyncio.Future] = field(default=None, repr=False)
 
     @property
     def is_alive(self) -> bool:
@@ -96,27 +114,145 @@ class SpawnedProcessHandle:
 
     async def receive_message(self) -> Optional[Message]:
         """
-        Receive a message from the child process via stdout.
+        Receive the next business message from the child process.
+
+        Protocol replies to health checks and shutdown requests are consumed
+        internally and are never returned here.
 
         Returns:
-            The received message, or None if EOF
+            The received message, or None once the child's stdout reaches EOF
+            and all queued messages have been consumed
 
         Raises:
             RuntimeError: If process stdout is not available
         """
+        self._require_stdout()
+        self._ensure_stdout_reader()
+
+        while True:
+            if not self._business_messages.empty():
+                message = self._business_messages.get_nowait()
+                logger.debug(
+                    f"Received message from process {self.process_id}",
+                    message_type=message.type.value,
+                    process_id=self.process_id,
+                )
+                return message
+
+            if self._stdout_eof:
+                return None
+
+            # Wait until the reader queues a message or closes stdout. Each
+            # caller owns its waiter, so EOF can release every pending caller.
+            waiter = asyncio.get_running_loop().create_future()
+            self._receive_waiters.append(waiter)
+            try:
+                await waiter
+            finally:
+                if waiter in self._receive_waiters:
+                    self._receive_waiters.remove(waiter)
+
+    def _require_stdout(self) -> None:
+        """Raise when the child was spawned without a stdout pipe."""
         if self.process.stdout is None:
             raise RuntimeError(f"Process {self.process_id} stdout is not available")
 
-        message = await deserialize_message_from_stream(self.process.stdout)
-
-        if message is not None:
-            logger.debug(
-                f"Received message from process {self.process_id}",
-                message_type=message.type.value,
-                process_id=self.process_id,
+    def _ensure_stdout_reader(self) -> None:
+        """Start the single stdout reader task on first use."""
+        stdout = self.process.stdout
+        if self._stdout_reader_task is None and stdout is not None:
+            self._stdout_reader_task = start_background_task(
+                self._stdout_reader_loop(stdout),
+                name=f"spawn_stdout_reader:{self.process_id}",
+                group="runner.spawn",
             )
 
-        return message
+    async def _stdout_reader_loop(self, stdout: asyncio.StreamReader) -> None:
+        """Read child stdout until EOF and route every message to its consumer."""
+        try:
+            while True:
+                message = await deserialize_message_from_stream(stdout)
+                if message is None:
+                    break
+                self._route_message(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(
+                f"Error reading stdout of process {self.process_id}",
+                process_id=self.process_id,
+                exception=e,
+            )
+        finally:
+            self._close_stdout()
+
+    def _route_message(self, message: Message) -> None:
+        """Hand one message from the child to exactly one consumer."""
+        if message.type == MessageType.HEALTH_CHECK_RESPONSE:
+            self._resolve_health_check_response(message)
+            return
+
+        if message.type == MessageType.SHUTDOWN_ACK and self._resolve_shutdown_ack():
+            return
+
+        if message.type == MessageType.DONE:
+            # A finished child also counts as an acknowledged shutdown, while
+            # the message itself stays available to business callers.
+            self._resolve_shutdown_ack()
+
+        self._business_messages.put_nowait(message)
+        self._wake_receivers()
+
+    def _resolve_health_check_response(self, message: Message) -> None:
+        """Deliver a health check response to the pending check it belongs to."""
+        waiter = self._health_check_waiter
+        if waiter is None or waiter.done():
+            logger.debug(
+                "Dropping health check response without a pending check",
+                process_id=self.process_id,
+            )
+            return
+
+        if message.message_id is not None and message.message_id != self._health_check_waiter_id:
+            logger.debug(
+                "Dropping stale health check response",
+                process_id=self.process_id,
+                expected_message_id=self._health_check_waiter_id,
+                message_id=message.message_id,
+            )
+            return
+
+        waiter.set_result(message)
+
+    def _resolve_shutdown_ack(self) -> bool:
+        """Release a pending shutdown wait. Returns True when a waiter consumed it."""
+        waiter = self._shutdown_ack_waiter
+        if waiter is None or waiter.done():
+            return False
+        waiter.set_result(True)
+        return True
+
+    def _wake_receivers(self) -> None:
+        """Release pending receive_message callers to re-check the queue and EOF state.
+
+        Every caller is woken; each one either takes a queued message or goes
+        back to sleep, so a cancelled caller can never strand a queued message.
+        """
+        waiters, self._receive_waiters = self._receive_waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    def _close_stdout(self) -> None:
+        """Mark stdout closed and release every pending consumer."""
+        self._stdout_eof = True
+        for waiter, result in (
+            (self._health_check_waiter, None),
+            (self._shutdown_ack_waiter, False),
+        ):
+            if waiter is not None and not waiter.done():
+                waiter.set_result(result)
+        self._wake_receivers()
 
     async def start_health_check(self, interval: Optional[float] = None) -> None:
         """
@@ -370,55 +506,52 @@ class SpawnedProcessHandle:
 
     async def _wait_for_health_check_response(self, message_id: str) -> Optional[Message]:
         """
-        Wait for health check response with matching message ID.
+        Wait for the health check response with the matching message ID.
+
+        The response is routed here by the stdout reader, so it is never
+        observed by business callers of :meth:`receive_message`.
 
         Args:
             message_id: The message ID to match
 
         Returns:
-            The health check response message, or None
+            The health check response message, or None if stdout reaches EOF first
         """
-        while self.is_alive:
-            message = await self.receive_message()
-            if message is None:
-                return None
+        self._require_stdout()
+        self._ensure_stdout_reader()
 
-            if message.type == MessageType.HEALTH_CHECK_RESPONSE:
-                return message
+        if self._stdout_eof:
+            return None
 
-            logger.debug(
-                "Received non-health-check message during health check wait",
-                message_type=message.type.value,
-                process_id=self.process_id,
-            )
-
-        return None
+        waiter = asyncio.get_running_loop().create_future()
+        self._health_check_waiter = waiter
+        self._health_check_waiter_id = message_id
+        try:
+            return await waiter
+        finally:
+            if self._health_check_waiter is waiter:
+                self._health_check_waiter = None
 
     async def _wait_for_shutdown_ack(self) -> bool:
         """
         Wait for shutdown acknowledgment from the child process.
 
         Returns:
-            True if shutdown ack received, False otherwise
+            True if a shutdown ack (or a final DONE message) was received, False otherwise
         """
-        while self.is_alive:
-            message = await self.receive_message()
-            if message is None:
-                return False
+        self._require_stdout()
+        self._ensure_stdout_reader()
 
-            if message.type == MessageType.SHUTDOWN_ACK:
-                return True
+        if self._stdout_eof:
+            return False
 
-            if message.type == MessageType.DONE:
-                return True
-
-            logger.debug(
-                "Received non-shutdown message during shutdown wait",
-                message_type=message.type.value,
-                process_id=self.process_id,
-            )
-
-        return False
+        waiter = asyncio.get_running_loop().create_future()
+        self._shutdown_ack_waiter = waiter
+        try:
+            return await waiter
+        finally:
+            if self._shutdown_ack_waiter is waiter:
+                self._shutdown_ack_waiter = None
 
     async def _force_terminate(self) -> bool:
         """
