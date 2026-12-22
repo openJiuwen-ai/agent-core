@@ -504,8 +504,8 @@ class TestLogConfig:
         assert common_config["level"] == logging.INFO
         assert interface_config["level"] == logging.DEBUG
 
-    def test_default_backend_rejects_non_level_logger_overrides(self, temp_config_dir):
-        """Default backend should reject per-logger keys other than level."""
+    def test_default_backend_rejects_unsupported_logger_overrides(self, temp_config_dir):
+        """Default backend should reject per-logger keys other than level, log_file and output."""
         from openjiuwen.core.common.logging.log_config import LogConfig
 
         config_file_path = os.path.join(temp_config_dir.name, "dynamic_logger_override.yaml")
@@ -518,7 +518,7 @@ class TestLogConfig:
                 "loggers": {
                     "foo": {
                         "level": "DEBUG",
-                        "output": ["console"],
+                        "format": "%(message)s",
                     }
                 },
             }
@@ -527,6 +527,140 @@ class TestLogConfig:
 
         with pytest.raises(BaseError):
             LogConfig(config_file_path)
+
+    def test_logger_file_and_output_override_shared_settings(self, temp_config_dir):
+        """A logger's own log_file and output take precedence over the shared ones."""
+        from openjiuwen.core.common.logging.log_config import LogConfig
+
+        own_dir = os.path.join(temp_config_dir.name, "own")
+        config_file_path = os.path.join(temp_config_dir.name, "logger_file_override.yaml")
+        config_content = {
+            "logging": {
+                "level": "INFO",
+                "output": ["console", "file"],
+                "log_path": temp_config_dir.name,
+                "loggers": {
+                    "foo": {
+                        "level": "DEBUG",
+                        "log_file": os.path.join(own_dir, "named.log"),
+                        "output": ["file"],
+                    }
+                },
+            }
+        }
+        write_yaml_config(config_file_path, config_content)
+
+        test_log_config = LogConfig(config_file_path)
+
+        foo_config = test_log_config.get_custom_config("foo")
+        assert foo_config["level"] == logging.DEBUG
+        assert foo_config["output"] == ["file"]
+        assert os.path.normpath(foo_config["log_file"]) == os.path.normpath(os.path.join(own_dir, "named.log"))
+
+        common_config = test_log_config.get_common_config()
+        assert common_config["output"] == ["console", "file"]
+        assert os.path.normpath(common_config["log_file"]) == os.path.normpath(
+            os.path.join(temp_config_dir.name, "run", "jiuwen.log")
+        )
+
+    def test_logger_relative_log_file_is_joined_to_shared_log_path(self, temp_config_dir):
+        """A relative per-logger log_file is resolved against the shared log_path."""
+        from openjiuwen.core.common.logging.log_config import LogConfig
+
+        config_file_path = os.path.join(temp_config_dir.name, "logger_relative_file.yaml")
+        write_yaml_config(
+            config_file_path,
+            {
+                "logging": {
+                    "level": "INFO",
+                    "log_path": temp_config_dir.name,
+                    "loggers": {"foo": {"log_file": "team/nested.log"}},
+                }
+            },
+        )
+
+        foo_config = LogConfig(config_file_path).get_custom_config("foo")
+
+        assert os.path.normpath(foo_config["log_file"]) == os.path.normpath(
+            os.path.join(temp_config_dir.name, "team", "nested.log")
+        )
+
+    def test_logger_file_and_output_written_as_null_use_shared_settings(self, temp_config_dir):
+        """A logger's log_file or output left empty counts as not written.
+
+        It then falls back to the shared setting instead of failing when the logger is built.
+        """
+        from openjiuwen.core.common.logging.log_config import LogConfig
+
+        config_file_path = os.path.join(temp_config_dir.name, "logger_null_file.yaml")
+        write_yaml_config(
+            config_file_path,
+            {
+                "logging": {
+                    "level": "INFO",
+                    "log_path": temp_config_dir.name,
+                    "output": ["console", "file"],
+                    "loggers": {"foo": {"log_file": None, "output": None}},
+                }
+            },
+        )
+
+        foo_config = LogConfig(config_file_path).get_custom_config("foo")
+
+        assert foo_config["output"] == ["console", "file"]
+        assert os.path.normpath(foo_config["log_file"]) == os.path.normpath(
+            os.path.join(temp_config_dir.name, "foo.log")
+        )
+
+    @pytest.mark.parametrize(
+        "logger_config",
+        [
+            {"log_file": 3},
+            {"output": "console"},
+            {"output": [None]},
+        ],
+    )
+    def test_default_backend_rejects_invalid_logger_file_and_output(self, temp_config_dir, logger_config):
+        """A logger's log_file must be a path string and its output a list of strings."""
+        from openjiuwen.core.common.logging.log_config import LogConfig
+
+        config_file_path = os.path.join(temp_config_dir.name, "invalid_logger_file.yaml")
+        write_yaml_config(
+            config_file_path,
+            {
+                "logging": {
+                    "level": "INFO",
+                    "log_path": temp_config_dir.name,
+                    "loggers": {"foo": logger_config},
+                }
+            },
+        )
+
+        with pytest.raises(BaseError):
+            LogConfig(config_file_path)
+
+    def test_lock_path_is_passed_to_every_logger(self, temp_config_dir):
+        """A configured lock_path directory is shared by all loggers of the configuration."""
+        from openjiuwen.core.common.logging.log_config import LogConfig
+
+        lock_dir = os.path.join(temp_config_dir.name, "run")
+        config_file_path = os.path.join(temp_config_dir.name, "lock_path.yaml")
+        write_yaml_config(
+            config_file_path,
+            {
+                "logging": {
+                    "level": "INFO",
+                    "log_path": temp_config_dir.name,
+                    "lock_path": lock_dir,
+                }
+            },
+        )
+
+        test_log_config = LogConfig(config_file_path)
+
+        assert test_log_config.get_common_config()["lock_path"] == lock_dir
+        assert test_log_config.get_custom_config("llm")["lock_path"] == lock_dir
+        assert LogConfig(os.path.join(temp_config_dir.name, "missing.yaml")).get_common_config()["lock_path"] is None
 
     def test_default_backend_rejects_loguru_specific_root_keys(self, temp_config_dir):
         """Default backend should reject loguru-only root keys."""
@@ -1057,3 +1191,26 @@ class TestLogDirectoryCreation:
 
         assert exc_info.value.code == StatusCode.COMMON_LOG_PATH_INVALID.code
         assert "common log_path is invalid" in exc_info.value.message.lower()
+
+    @staticmethod
+    def test_lock_path_validation(temp_config_dir):
+        """The directory of the rotation lock files is checked like the log file."""
+        from openjiuwen.core.common.exception.codes import StatusCode
+
+        if sys.platform == "win32":
+            sensitive_path = "C:\\Windows\\System32"
+        else:
+            sensitive_path = "/etc/ssh"
+
+        config = {
+            "log_file": os.path.join(temp_config_dir.name, "app.log"),
+            "output": ["file"],
+            "level": logging.INFO,
+            "lock_path": sensitive_path,
+        }
+
+        with pytest.raises(BaseError) as exc_info:
+            DefaultLogger("test_sensitive_lock_path", config)
+
+        assert exc_info.value.code == StatusCode.COMMON_LOG_PATH_INVALID.code
+        assert not os.path.exists(os.path.join(sensitive_path, "app.log.lock"))
