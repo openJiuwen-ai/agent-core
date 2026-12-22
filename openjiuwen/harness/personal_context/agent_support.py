@@ -1324,8 +1324,18 @@ async def run_personal_context_agent(
     except BaseError:
         history_closed = False
 
-    try:
+    baseline = None
+
+    def snapshot() -> None:
+        nonlocal baseline
         baseline = _snapshot_sandbox(sandbox)
+
+    try:
+        await _cancel_safe_to_thread(snapshot)
+    except asyncio.CancelledError:
+        if baseline is not None:
+            await _cancel_safe_to_thread(_discard_baseline, baseline)
+        raise
     except Exception as exc:
         raise _agent_error("agent sandbox baseline failed", fallback_allowed=False) from exc
     agent: object | None = None
@@ -1431,7 +1441,7 @@ async def run_personal_context_agent(
         callbacks = []
         callback_state = None
         try:
-            _restore_sandbox(sandbox, baseline)
+            await _cancel_safe_to_thread(_restore_sandbox, sandbox, baseline)
             if relocations is not None:
                 relocations.clear()
                 relocations.update(initial_relocations)
@@ -1493,12 +1503,16 @@ async def run_personal_context_agent(
         raise _agent_error() from exc
     finally:
         await _cleanup_runtime(agent, rails, session_id, callbacks, callback_state)
-        try:
-            _make_tree_writable(baseline)
-        except OSError:
-            # Cleanup must not replace the Agent result or its real failure.
-            pass
-        _remove_tree(baseline, ignore_errors=True)
+        await _cancel_safe_to_thread(_discard_baseline, baseline)
+
+
+def _discard_baseline(baseline: Path) -> None:
+    try:
+        _make_tree_writable(baseline)
+    except OSError:
+        # Cleanup must not replace the Agent result or its real failure.
+        pass
+    _remove_tree(baseline, ignore_errors=True)
 
 
 __all__ = ["run_personal_context_agent", "trim_personal_context_messages", "validate_personal_context_messages"]
