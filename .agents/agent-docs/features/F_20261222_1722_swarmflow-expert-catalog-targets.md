@@ -1,0 +1,67 @@
+---
+id: F_20261222_1722_swarmflow-expert-catalog-targets
+title: SwarmFlow 运行时专家目录与来源身份
+type: F
+author: wangcan103
+author_email: wangcan103@huawei.com
+modules:
+  - swarmflow
+  - agent-teams
+files:
+  - openjiuwen/agent_teams/agent/agent_configurator.py
+  - openjiuwen/agent_teams/rails/team_context.py
+  - openjiuwen/agent_teams/schema/events.py
+  - openjiuwen/agent_teams/tools/tool_expert.py
+  - openjiuwen/agent_teams/tools/locales/descs/cn/workflow/swarmflow.md
+  - openjiuwen/agent_teams/tools/locales/descs/en/workflow/swarmflow.md
+  - openjiuwen/agent_teams/workflow/
+  - tests/unit_tests/agent_teams/workflow/test_expert_targets.py
+  - tests/unit_tests/agent_teams/workflow/test_worker_backend.py
+designs: []
+design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次方案移植；本仓未跟踪的旧方案草稿不作为本次有效契约，也不随本次提交。
+---
+
+# SwarmFlow 运行时专家目录与来源身份
+
+## 范围与依据
+
+日期：2026-12-22。Refs: #2829。
+
+本次将 JiuwenSwarm 本地 `.venv/Lib/site-packages/openjiuwen` 中与专家解析、执行计划和来源事件有关的改动移植到 core 源码。以本次确认的引用规则为准；旧版只支持绑定团裸成员名的限制由本记录替代。有效契约维护于 [S_18](../specs/agent_teams/S_18_swarmflow-engine-and-worker.md)。已有三方执行链的历史实现和证据见 [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md)，其中仅绑定团的范围说明不再适用。
+
+不移植安装包中无关的可靠性扩展、任务校验、会议事件等版本差异。AI 同事委派与三方 Harness 实际响应模型展示问题不在本次范围。
+
+## 实际决策
+
+- `agent_template` 仍仅通过 `options` 传入。绑定团时裸名只查本团，未绑定时裸名查独立专家。`*/reviewer` 始终选独立专家，`security/reviewer` 始终选指定团成员，显式引用不随绑定变化。裸名未命中不回退其他来源。
+- 模板解析复用 `ExpertTemplateResolver`，通过宿主 `ExpertCatalog` 按需读取，不反向依赖 JiuwenSwarm；团成员无需另装成独立包。预装成员声明团来源，避免将同名团成员误判为独立专家。成功结果在 run 内按来源缓存，并发读取共享一次加载；失败不缓存。
+- 运行计划与脚本 options 分离，包含来源身份、模板修订、人设及运行时/模型计划。模板选择原生或已启用的三方 Harness，三方继续复用既有执行器、技能合并、预算和清理；缺 SDK、未启用或互斥参数在执行前失败。模板不能扩大团队的 Codex 审批/沙箱策略。
+- journal 增加 `worker_identity`，恢复时重新解析当前目录并比较来源、绑定上下文、修订、运行时和模型身份。不以同名替换旧目标；旧专家记录无法证明身份时要求新 run，普通 worker 的旧记录维持原语义。
+- 多轮发送串行化，首个成功或已提交的调用锁定专家身份；后续 send/notify 不能切换来源或模型。fork 独立建锁，延迟物化三方分支，并保存分支凭据以供失败重试。尚无运行态的空会话仍可先 fork，实际发送时再校验。
+- 专家规范名、团名、来源类型与来源标识从 engine progress 透传到 `WorkflowProgressTeamEvent`；中英文工具正文告诉 Leader 使用现有 `view_experts` / `view_expert_groups` 查名称。
+
+## 拒绝的方案
+
+不整目录覆盖源码，因为安装包和仓库存在无关版本差异；不恢复旧版的“绑定后只能选本团”作为本次方案。保留现有并行取消和可靠性行为。
+
+不把执行计划写进 options 或签名，也不通过显示名猜来源，否则同名独立专家与团成员会互相覆盖。失败不自动换专家，不为了执行节点创建真实团队队友。
+
+不在 core 导入 JiuwenSwarm，不接入尚未交付的 AI 同事查询、创建或调度。
+
+## 验证
+
+当前源码定向行为回归：`662 passed, 2 warnings in 28.27s`。使用目标仓库 `.venv/Scripts/python.exe`，Windows/Python 3.11，从仓库源码导入；未运行格式化或静态检查。
+
+```powershell
+.venv/Scripts/python.exe -B -m pytest tests/unit_tests/agent_teams/workflow tests/unit_tests/agent_teams/tools/test_swarmflow_locales.py tests/unit_tests/agent_teams/tools/test_tool_expert.py tests/unit_tests/agent_teams/agent/test_agent_configurator.py tests/unit_tests/agent_teams/agent/test_swarmflow_infra.py tests/unit_tests/agent_teams/test_team_context_inject.py -q --override-ini addopts= -p no:cacheprovider -o log_cli=false --tb=short
+```
+
+覆盖裸名与显式来源、绑定/未绑定 × 原生/Codex/Claude 模板、同名来源隔离、团成员来源事件、并发一次加载、失败后重查、模板修订核验、真实脚本入口执行与 journal 重放不再派单，以及原有会话/fork/取消/预算/权限接线。空会话 fork 的运行态回归曾失败，已修正后纳入上述通过结果；新增 fixture 目录名与 manifest 名不一致的测试问题也已修正。两条警告来自既有 anyio/pytest 兼容及旧测试字符串转义。
+
+文档同步已运行 `sync_documents.py --document`，本次索引新增行来自生成器；同步器同时试图删除旧目录区块和去重旧条目，这些无关删除已撤回，仅保留本次新增行。不修改未跟踪的旧设计稿，也不宣称全仓索引完全等同生成结果。后续全仓 `--check` 返回 1，报告 44 项，包括保留旧索引造成的生成差异及旧跨仓链接缺失；未自动扩大范围清理这些资料。
+
+按 `jw-review` 对当前工作区自检：核对宿主目录仅注入 Leader、共享 infra 传递团名、预装来源、engine 无业务导入、三方模型计划/恢复、事件 schema 与中英文说明。无独立代理检视或线上验收结论。安装包旧测试结果不作为当前候选通过证据。
+
+## 遗留与重验条件
+
+离线测试使用真实临时专家包与可控执行器，不能证明 Codex/Claude 的登录、真实 CLI 或前端端到端联调通过。模型展示修复继续按用户要求暂缓。源码、目录授权、模板格式或 provider 协议变化后重验相关场景。
