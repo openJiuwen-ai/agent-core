@@ -1263,8 +1263,8 @@ def test_agent_template_absent_keeps_legacy_call_shape():
 @pytest.mark.parametrize(
     ("opts", "needle"),
     [
-        ({"label": "x", "agent_template": "designer/clip"}, "bare member name"),
-        ({"label": "x", "agent_template": 123}, "bare member name"),
+        ({"label": "x", "agent_template": "designer/clip"}, "requested AgentGroup"),
+        ({"label": "x", "agent_template": 123}, "bare expert name"),
         ({"label": "x", "agent_template": "scene"}, "available members: ['clip']"),
         # the Leader is never in the expert table; say so instead of "not a member"
         ({"label": "x", "agent_template": "leader"}, "Team Leader"),
@@ -1280,9 +1280,9 @@ def test_agent_template_validation_rejects_before_launch(opts, needle):
     assert backend.calls == []
 
 
-def test_agent_template_without_bound_group_explains_binding():
+def test_agent_template_without_catalog_explains_missing_loader():
     backend = _expert_backend()
-    with pytest.raises(BackendError, match="no AgentGroup is bound"):
+    with pytest.raises(BackendError, match="no host ExpertCatalog"):
         asyncio.run(backend.run("p", {"label": "x", "agent_template": "clip"}, None, call_key="k"))
 
 
@@ -1292,7 +1292,9 @@ class _FakeExpertLoader:
     group = "designer"
 
     def __init__(self, entries=None, error=None):
-        self.entries = dict(entries or {})
+        from dataclasses import replace
+
+        self.entries = {name: replace(entry, group=self.group) for name, entry in (entries or {}).items()}
         self.error = error
         self.loads: list[str] = []
 
@@ -1304,10 +1306,13 @@ class _FakeExpertLoader:
 
 
 def _loader_backend(loader, **experts):
+    from dataclasses import replace
+
     from openjiuwen.agent_teams.schema.deep_agent_spec import DeepAgentSpec
 
     return _RecordingBackend(
-        model=None, worker_base_spec=DeepAgentSpec(tools=[]), run_id="r1", expert_specs=experts, expert_loader=loader
+        model=None, worker_base_spec=DeepAgentSpec(tools=[]), run_id="r1",
+        expert_specs={name: replace(entry, group=loader.group) for name, entry in experts.items()}, expert_loader=loader
     )
 
 
@@ -1331,12 +1336,12 @@ def test_agent_template_prefers_the_table_over_the_loader():
 
 def test_agent_template_loader_failures_reject_before_launch():
     unknown = _loader_backend(_FakeExpertLoader())
-    with pytest.raises(BackendError, match="not a member of the bound AgentGroup 'designer'") as exc:
+    with pytest.raises(BackendError, match="not a member of the requested AgentGroup 'designer'") as exc:
         asyncio.run(unknown.run("p", {"label": "x", "agent_template": "scene"}, None, call_key="k"))
     assert exc.value.retryable is False
 
     broken = _loader_backend(_FakeExpertLoader(error=ValueError("agent_group package not installed: designer")))
-    with pytest.raises(BackendError, match="cannot be loaded: agent_group package not installed") as exc:
+    with pytest.raises(BackendError, match="agent_group package not installed") as exc:
         asyncio.run(broken.run("p", {"label": "x", "agent_template": "clip"}, None, call_key="k"))
     assert exc.value.retryable is False
     assert unknown.calls == [] and broken.calls == []
