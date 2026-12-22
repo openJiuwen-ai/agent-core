@@ -38,7 +38,7 @@ def prune_guidance(markdown: str, directory: Path, root: Path) -> str:
     if bounds is None:
         return markdown
     rows = []
-    for line in markdown[bounds[0]:bounds[1]].splitlines():
+    for line in markdown[bounds[0]:bounds[1]].splitlines(keepends=True):
         valid = True
         for match in _MARKDOWN_LINK_TOKEN.finditer(line):
             split = _split_markdown_destination(match.group(1))
@@ -56,7 +56,7 @@ def prune_guidance(markdown: str, directory: Path, root: Path) -> str:
                 break
         if valid:
             rows.append(line)
-    return markdown[:bounds[0]] + "\n".join(rows) + markdown[bounds[1]:]
+    return markdown[:bounds[0]] + "".join(rows) + markdown[bounds[1]:]
 
 
 def _excerpt(text: str, budget: int) -> str:

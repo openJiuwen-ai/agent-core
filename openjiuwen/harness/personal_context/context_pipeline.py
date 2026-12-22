@@ -144,8 +144,15 @@ _MANAGED_SOURCE_MARKER = re.compile(r"(?m)^<!-- personal-context-managed-source:
 _MANAGED_SOURCE_MARKER_LIKE = re.compile(r"(?i)<!--\s*personal-context-managed-source\b[^>]*-->")
 _RELATED_START = "<!-- personal-context-related:start -->"
 _RELATED_END = "<!-- personal-context-related:end -->"
+_GUIDANCE_BLOCK = ("<!-- personal-context:guidance:start -->", "<!-- personal-context:guidance:end -->")
+_DESCRIPTION_BLOCKS = (
+    _GUIDANCE_BLOCK,
+    (_DIRECTORY_DESCRIPTION_START, _DIRECTORY_DESCRIPTION_END),
+    (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END),
+    (_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
+)
 CONTEXT_MERGE_BLOCKS = (
-    ("<!-- personal-context:guidance:start -->", "<!-- personal-context:guidance:end -->"),
+    _GUIDANCE_BLOCK,
     (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END),
     (_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
     (_DIRECTORY_DESCRIPTION_START, _DIRECTORY_DESCRIPTION_END),
@@ -660,10 +667,14 @@ def _capacity_constrained_clusters(
         for identifier in identifiers
     }
 
+    checkpoint = _background_turn.get()
+
     def similarity_vectors(
         left: tuple[Mapping[str, float], Sequence[float] | None, _SourceDistribution],
         right: tuple[Mapping[str, float], Sequence[float] | None, _SourceDistribution],
     ) -> float:
+        if checkpoint is not None:
+            checkpoint()
         left_sparse, left_dense, left_source = left
         right_sparse, right_dense, right_source = right
         cosine = None
@@ -1568,6 +1579,17 @@ def _managed_structure_view(markdown: str) -> str:
 def _managed_source_ids(markdown: str) -> list[str]:
     """Read program source identities, ignoring literal code examples."""
 
+    if "<!-- personal-context-managed-source: " not in markdown:
+        return []
+    # With no possible code opener, a standalone comment after a blank line
+    # cannot become inline code because of later text. Parse through the last
+    # identity, including earlier HTML comments that may hide it.
+    last = markdown.rfind("<!-- personal-context-managed-source: ")
+    marker = _MANAGED_SOURCE_MARKER.match(markdown, last)
+    prefix = markdown[:last]
+    if marker and (not prefix or prefix.endswith(("\n\n", "\r\n\r\n"))):
+        if not any(char in prefix for char in ("~", "`", "\t", "    ")):
+            markdown = markdown[:marker.end()]
     key = ("markers", hashlib.sha256(markdown.encode("utf-8", "surrogatepass")).digest())
     return list(derived(key, lambda: tuple(_MANAGED_SOURCE_MARKER.findall(_managed_structure_view(markdown)))))
 
@@ -2889,12 +2911,7 @@ def _program_only_navigation_description(markdown: str) -> bool:
     if topic_marker_count == 1:
         managed_evidence = True
         remaining = _without_managed_topic_markers(remaining)
-    for start, end in (
-        ("<!-- personal-context:guidance:start -->", "<!-- personal-context:guidance:end -->"),
-        (_DIRECTORY_DESCRIPTION_START, _DIRECTORY_DESCRIPTION_END),
-        (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END),
-        (_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
-    ):
+    for start, end in _DESCRIPTION_BLOCKS:
         bounds = _managed_block_bounds(remaining, start=start, end=end)
         if bounds is not None:
             managed_evidence = True
@@ -6002,20 +6019,20 @@ def _recluster_description_mapping(
     return result
 
 
-def _unmanaged_description_body(markdown: str) -> str:
-    if _program_only_navigation_description(markdown):
-        return ""
+def _without_description_blocks(markdown: str) -> str:
     remaining = markdown
-    for start, end in (
-        (_DIRECTORY_DESCRIPTION_START, _DIRECTORY_DESCRIPTION_END),
-        (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END),
-        (_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
-    ):
+    for start, end in _DESCRIPTION_BLOCKS:
         bounds = _managed_block_bounds(remaining, start=start, end=end)
         if bounds is not None:
             begin, finish = bounds
             remaining = remaining[:begin] + remaining[finish:]
-    lines = remaining.splitlines(keepends=True)
+    return remaining
+
+
+def _unmanaged_description_body(markdown: str) -> str:
+    if _program_only_navigation_description(markdown):
+        return ""
+    lines = _without_description_blocks(markdown).splitlines(keepends=True)
     if lines and re.fullmatch(r"# [^\r\n]+(?:\r?\n)?", lines[0]) is not None:
         lines = lines[1:]
     return "".join(lines).strip("\r\n")
@@ -8286,6 +8303,8 @@ def _source_ids_reachable_from_page(
     cancel_requested: Callable[[], bool] | None = None,
     allow_missing_body: bool = False,
     result_pages: Collection[str] | None = None,
+    description_body_only: bool = False,
+    navigation_pages: set[str] | None = None,
 ) -> set[str]:
     """Return atomic sources reachable from a physical or candidate Context page.
 
@@ -8311,6 +8330,8 @@ def _source_ids_reachable_from_page(
             if missing_descendant and isinstance(exc, FileNotFoundError) and _missing_context_body(page):
                 continue
             raise _pipeline_error("existing Context reference graph could not be read") from exc
+        if description_body_only and relative == page_relative:
+            markdown = _without_description_blocks(markdown)
         markers = _managed_source_ids(markdown)
         if len(markers) > 1:
             raise _pipeline_error("managed source identity is duplicated in one Context page")
@@ -8328,8 +8349,15 @@ def _source_ids_reachable_from_page(
                 for token in _SHORT_REFERENCE.finditer(reference_text)
                 if token.group(0) in alias_targets
             )
-        for raw_target in _MARKDOWN_LINK.findall(reference_text):
+        navigation = []
+        if navigation_pages is not None and relative == page_relative:
+            for start, end in _DESCRIPTION_BLOCKS:
+                bounds = _managed_block_bounds(markdown, start=start, end=end)
+                if bounds is not None:
+                    navigation.append(bounds)
+        for match in _MARKDOWN_LINK.finditer(reference_text):
             _raise_if_thread_cancelled(cancel_requested)
+            raw_target = match.group(1)
             classified = _classify_reference_target(
                 raw_target,
                 page_relative=PurePosixPath(relative),
@@ -8345,7 +8373,11 @@ def _source_ids_reachable_from_page(
             if kind == "source":
                 sources.add(target)
                 continue
-            if PurePosixPath(target).name.casefold() == "description.md" or target in visited:
+            if _is_program_description(target):
+                continue
+            if navigation_pages is not None and any(a <= match.start() and match.end() <= b for a, b in navigation):
+                navigation_pages.add(target)
+            if target in visited:
                 continue
             if result_pages is None or target in result_pages:
                 pending.append(target)
@@ -8438,6 +8470,35 @@ def _managed_source_ids_for_processed(
             raise _pipeline_error("processed document managed source ID is invalid")
         result[logical_id] = source_id
     return result
+
+
+_background_turn: ContextVar[Callable[[], None] | None] = ContextVar("pcs_background_turn", default=None)
+
+
+def _make_background_turn() -> Callable[[], None]:
+    """Give the host loop a turn between CPU-heavy parsing and clustering batches.
+
+    A background parser can repeatedly reacquire the GIL while the loop is
+    importing modules or reading session metadata. Never wait on the loop
+    thread itself, or hold a cache lock while waiting for a turn.
+    """
+    loop = asyncio.get_running_loop()
+    owner = threading.get_ident()
+    state = threading.local()
+
+    def checkpoint() -> None:
+        if threading.get_ident() != owner and loop.time() >= getattr(state, "next_turn", 0):
+            turn = getattr(state, "turn", None)
+            if turn is None or turn.is_set():
+                turn = state.turn = threading.Event()
+                try:
+                    loop.call_soon_threadsafe(turn.set)
+                except RuntimeError:  # The loop has already closed.
+                    return
+            turn.wait(0.05)
+            state.next_turn = loop.time() + 0.025
+
+    return checkpoint
 
 
 class ContextPipelineService:
@@ -8668,7 +8729,8 @@ class ContextPipelineService:
             return
 
         self._index_busy = True
-        syntax = range_cache.set(self._syntax)
+        turn = _background_turn.set(_make_background_turn())
+        syntax = range_cache.set(self._syntax_with_turn)
         cache = publication_cache.set(self._derived)
         try:
             task = asyncio.create_task(self._correct_related_index(available))
@@ -8688,6 +8750,7 @@ class ContextPipelineService:
         finally:
             publication_cache.reset(cache)
             range_cache.reset(syntax)
+            _background_turn.reset(turn)
             self._index_busy = False
 
     async def _correct_related_index(self, available: Callable[[], bool]) -> bool:
@@ -8743,9 +8806,16 @@ class ContextPipelineService:
         finally:
             await _cancel_safe_to_thread(temporary.cleanup)
 
+    def _syntax_with_turn(self, markdown: str) -> list[tuple[int, int, str]]:
+        checkpoint = _background_turn.get()
+        if checkpoint is not None:
+            checkpoint()
+        return self._syntax(markdown)
+
     async def _consume(self) -> None:
         # Each consumer owns its cache. Event tasks and to_thread inherit this context.
-        range_cache.set(self._syntax)
+        _background_turn.set(_make_background_turn())
+        range_cache.set(self._syntax_with_turn)
         publication_cache.set(self._derived)
         while True:
             item = await self._input_queue.get()
@@ -11859,6 +11929,7 @@ def _agent_move_keeps_sources(
     target: str,
     alias_targets: Mapping[str, str] | None = None,
     deleted_source_ids: set[str] | None = None,
+    moves: Mapping[str, str] | None = None,
 ) -> bool:
     """Return whether one recorded move kept every source its baseline page owed.
 
@@ -11868,18 +11939,52 @@ def _agent_move_keeps_sources(
     be read is never treated as preserved.
     """
 
+    links: set[str] = set()
     try:
         before = _source_ids_reachable_from_page(
             baseline_root, final_context_root=final_context_root, source_root=source_root,
             page_relative=original_relative, alias_targets=alias_targets,
+            navigation_pages=links if moves and _is_program_description(original_relative) else None,
         )
         after = _source_ids_reachable_from_page(
             context_root, final_context_root=final_context_root, source_root=source_root,
             page_relative=target, alias_targets=alias_targets, allow_missing_body=True,
         )
+        missing = before - (deleted_source_ids or set()) - after
+        if not missing:
+            return True
+        if not moves or not _is_program_description(original_relative) or not _is_program_description(target):
+            return False
+        # Generated navigation changes when a directory splits. Evidence from
+        # author text must remain on the destination itself. Only navigation
+        # evidence may follow the original linked pages to their new locations.
+        owned = _source_ids_reachable_from_page(
+            baseline_root, final_context_root=final_context_root, source_root=source_root,
+            page_relative=original_relative, alias_targets=alias_targets, description_body_only=True,
+        )
+        if missing & owned:
+            return False
+        for link in sorted(links):
+            moved = moves.get(link)
+            if not moved or moved == link or _is_program_description(moved):
+                continue
+            if not _baseline_page_exists(context_root, moved):
+                continue
+            original_ids = _source_ids_reachable_from_page(
+                baseline_root, final_context_root=final_context_root, source_root=source_root,
+                page_relative=link, alias_targets=alias_targets,
+            )
+            if original_ids & missing:
+                retained = _source_ids_reachable_from_page(
+                    context_root, final_context_root=final_context_root, source_root=source_root,
+                    page_relative=moved, alias_targets=alias_targets, allow_missing_body=True,
+                )
+                missing -= original_ids & retained
+                if not missing:
+                    return True
+        return False
     except (BaseError, OSError, UnicodeError):
         return False
-    return (before - (deleted_source_ids or set())).issubset(after)
 
 
 def _baseline_page_exists(baseline_root: Path, original_relative: str) -> bool:
@@ -11947,7 +12052,7 @@ def _agent_description_move_keeps_original(
 
     return _agent_move_keeps_sources(
         baseline_root=baseline_root, context_root=context_root, final_context_root=final_context_root,
-        source_root=source_root, original_relative=original, target=target,
+        source_root=source_root, original_relative=original, target=target, moves=moves,
         alias_targets=alias_targets, deleted_source_ids=deleted_source_ids,
     ) and _agent_description_body_kept(
         baseline_root=baseline_root, context_root=context_root, final_context_root=final_context_root,
@@ -12050,7 +12155,7 @@ def _agent_merged_description_moves(
             if not _agent_move_keeps_sources(
                 baseline_root=baseline_root, context_root=context_root,
                 final_context_root=final_context_root, source_root=source_root,
-                original_relative=existing_origin, target=target,
+                original_relative=existing_origin, target=target, moves=group_moves,
                 alias_targets=alias_targets, deleted_source_ids=deleted_source_ids,
             ):
                 raise _attributable_integrity_error(
@@ -13697,7 +13802,7 @@ def _validate_agent_candidate(
             )
         if not _agent_move_keeps_sources(
             baseline_root=baseline_root, context_root=context_root, final_context_root=final_context_root,
-            source_root=source_root, original_relative=original, target=target,
+            source_root=source_root, original_relative=original, target=target, moves=reliable_moves,
             alias_targets=alias_targets, deleted_source_ids=deleted_source_ids,
         ):
             raise _attributable_integrity_error(
