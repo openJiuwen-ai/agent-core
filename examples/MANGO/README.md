@@ -1,7 +1,9 @@
-# MANGO: Multi-Agent Network Gradient Optimization
+# Reinforced Collaboration in Multi-Agent Flow Networks
 
 <!-- Reinforced Collaboration in Multi-Agent Flow Networks -->
-This is the implementation of our paper "[Reinforced Collaboration in Multi-Agent Flow Networks](http://arxiv.org/abs/2605.12943)".
+
+## Demo
+Demo of MANGO in real-world financial applications (`demo.mp4`).
 
 ## Datasets
 
@@ -65,11 +67,11 @@ dataset
 If you find this repo useful, please consider citing our paper as follows:
 
 ```bibtex
-@article{wang2026mango,
+@inproceedings{wang2027mango,
   title={Reinforced Collaboration in Multi-Agent Flow Networks},
   author={Wang, Zheng and Liu, Yuang and Ding, Yangkai},
-  journal={arXiv preprint arXiv:2605.12943},
-  year={2026}
+  booktitle={Findings of the International Conference on Autonomous Agents and Multiagent Systems (AAMAS)},
+  year={2027}
 }
 ```
 
