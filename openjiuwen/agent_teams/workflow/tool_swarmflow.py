@@ -869,6 +869,17 @@ class SwarmflowTool(AsyncTool):
                 )
                 msg = self._format_stopped(run_id=run_id)
                 raise BackendError(msg) from exc
+            if exc.reason == "cancel":
+                # Explicit async_task_cancel: terminal stop on the Monitor card
+                # (WORKFLOW_STOPPED) without injecting a follow-up failure turn
+                # back to the caller (silent CancelledError).
+                await _publish_terminal(
+                    WorkflowProgressEvent(
+                        kind=ProgressKind.WORKFLOW_STOPPED,
+                        message="workflow stopped",
+                    )
+                )
+                raise asyncio.CancelledError() from exc
             # reason == "pause" (default): silent cancel, controller relaunches on resume.
             # Announce the pause on the team topic first, so the Monitor can flip
             # the workflow card to paused; then re-raise as CancelledError so the
@@ -895,13 +906,24 @@ class SwarmflowTool(AsyncTool):
                         )
                     )
                     raise BackendError(self._format_stopped(run_id=run_id)) from exc
-                # pause (default reason): silent cancel, controller relaunches on resume.
-                await _publish_terminal(
-                    WorkflowProgressEvent(
-                        kind=ProgressKind.WORKFLOW_PAUSED,
-                        message="workflow paused",
+                if abort_event.reason == "cancel":
+                    # Explicit async_task_cancel: publish WORKFLOW_STOPPED so the
+                    # Monitor and idle guard converge, then re-raise silently so
+                    # the async-tool runtime does not inject a failure turn.
+                    await _publish_terminal(
+                        WorkflowProgressEvent(
+                            kind=ProgressKind.WORKFLOW_STOPPED,
+                            message="workflow stopped",
+                        )
                     )
-                )
+                else:
+                    # pause (default reason): silent cancel, controller relaunches on resume.
+                    await _publish_terminal(
+                        WorkflowProgressEvent(
+                            kind=ProgressKind.WORKFLOW_PAUSED,
+                            message="workflow paused",
+                        )
+                    )
             raise
         finally:
             if controller is not None:
