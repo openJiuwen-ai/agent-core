@@ -39,7 +39,6 @@ def create_lane(owner):
     )
 
 
-
 async def load(lane):
     async with lane.initializing:
         if lane.loaded:
@@ -51,8 +50,8 @@ async def load(lane):
         for record in lane.history:
             _include_committed_batch(record, state)
         lane.queue = state.get("queue", [])
-        for request in lane.queue:
-            request["context_rebuilt"] = request["kind"] == "local"
+        for queued_item in lane.queue:
+            queued_item["context_rebuilt"] = queued_item["kind"] == "local"
         running = state.get("running")
         if isinstance(running, dict):
             if running.get("status") == "queued":
@@ -75,8 +74,10 @@ async def persist(lane):
         pending = [{key: value for key, value in item.items() if key != "history"} for item in lane.queue]
         current = copy.deepcopy(lane.current)
         history = copy.deepcopy(lane.history[-20:])
+
         def change(state):
             state.update(queue=pending, running=current, history=history)
+
         try:
             await _cancel_safe_to_thread(work.update_state, lane.owner._home, change)
         except Exception as exc:
@@ -89,25 +90,27 @@ async def request(lane, kind, *, scope=None, history=None, collection=None):
         return
     if kind != "local" and any(item["kind"] == kind for item in lane.queue):
         return
-    request = {"id": uuid.uuid4().hex, "kind": kind, "registered_at": work.now().isoformat()}
+    queued_item = {"id": uuid.uuid4().hex, "kind": kind, "registered_at": work.now().isoformat()}
     if scope is not None:
-        request["scope"] = list(scope)
+        queued_item["scope"] = list(scope)
     if collection is not None:
-        request["collection"] = collection
+        queued_item["collection"] = collection
     if history:
-        request["history"] = history
+        queued_item["history"] = history
     elif kind == "local":
-        request["context_rebuilt"] = True
+        queued_item["context_rebuilt"] = True
     if kind == "manual":
-        lane.queue.insert(0, request)
+        lane.queue.insert(0, queued_item)
     else:
-        lane.queue.append(request)
+        lane.queue.append(queued_item)
     await persist(lane)
     kick(lane)
 
 
 def kick(lane):
-    if lane.enabled and lane.queue and (lane.task is None or lane.task.done()):
+    if not lane.enabled or not lane.queue:
+        return
+    if lane.task is None or lane.task.done():
         lane.task = asyncio.create_task(drive(lane), name="personal-context-maintenance-lane")
         lane.task.add_done_callback(partial(_settled, lane))
 
@@ -172,15 +175,19 @@ def snapshot(lane):
             "manual": manual_wait, "history": copy.deepcopy(lane.history[-20:])}
 
 
+def _should_stop(lane, item):
+    return lane.stop_requested or not lane.enabled or (item["kind"] != "manual" and not lane.automatic())
+
+
 async def drive(lane):
     while lane.enabled and lane.queue:
-        request = lane.queue[0]
+        queued_item = lane.queue[0]
         generation = lane.admission_generation
-        if request["kind"] != "manual" and not lane.automatic():
+        if queued_item["kind"] != "manual" and not lane.automatic():
             lane.queue.pop(0)
             await persist(lane)
             continue
-        if request["kind"] == "periodic" and not await due(lane):
+        if queued_item["kind"] == "periodic" and not await due(lane):
             # No formal task has begun. A later host tick may register it
             # again; a busy collection must not be delayed by this lane.
             lane.queue.pop(0)
@@ -194,29 +201,31 @@ async def drive(lane):
             if config is None:
                 continue
             await work.initialize_legacy_levels(lane.owner._home)
-            if request["kind"] != "manual" and generation != lane.admission_generation:
+            if queued_item["kind"] != "manual" and generation != lane.admission_generation:
                 continue
-            if request["kind"] == "local" and request.get("collection"):
-                scope, blocked = await _cancel_safe_to_thread(work.local_scope, lane.owner._home, request["collection"])
-                request.update(scope=scope, blocked_paths=blocked)
+            if queued_item["kind"] == "local" and queued_item.get("collection"):
+                scope, blocked = await _cancel_safe_to_thread(
+                    work.local_scope, lane.owner._home, queued_item["collection"],
+                )
+                queued_item.update(scope=scope, blocked_paths=blocked)
             todo = await _cancel_safe_to_thread(work.scan, lane.owner._home, config,
-                                               scope=request.get("scope"), local=request["kind"] == "local")
+                                               scope=queued_item.get("scope"), local=queued_item["kind"] == "local")
             if not todo:
                 continue
-            if request["kind"] != "manual" and generation != lane.admission_generation:
+            if queued_item["kind"] != "manual" and generation != lane.admission_generation:
                 continue
             # Waiters don't own a slot. The current request is visible only
             # after discovery; later local requests remain just requests.
-            lane.current = {key: value for key, value in request.items() if key != "history"}
+            lane.current = {key: value for key, value in queued_item.items() if key != "history"}
             lane.current.update(status="queued", directory_count=0, document_count=0)
-            if lane.queue and lane.queue[0] is request:
+            if lane.queue and lane.queue[0] is queued_item:
                 lane.queue.pop(0)
             await persist(lane)
             async with lane.owner._work_slots:
-                if request["kind"] != "manual" and any(item["kind"] == "manual" for item in lane.queue):
-                    lane.queue.insert(1, request)
+                if queued_item["kind"] != "manual" and any(item["kind"] == "manual" for item in lane.queue):
+                    lane.queue.insert(1, queued_item)
                     continue
-                if not lane.enabled or (request["kind"] != "manual" and
+                if not lane.enabled or (queued_item["kind"] != "manual" and
                                         (not lane.automatic() or generation != lane.admission_generation)):
                     continue
                 # Preflight is part of admission and uses only the model's
@@ -224,44 +233,51 @@ async def drive(lane):
                 try:
                     await work.probe(config, lane.owner._model_factory, lane.owner._model_retry_factory)
                 except Exception:
-                    if request["kind"] == "periodic":
+                    if queued_item["kind"] == "periodic":
                         next_check = (work.now() + timedelta(minutes=work.MODEL_RECHECK_MINUTES)).isoformat()
-                        await _cancel_safe_to_thread(work.update_state, lane.owner._home,
-                                                     lambda state: state.update(next_auto_check_at=next_check))
-                    elif request["kind"] == "manual":
-                        lane.history.append({**lane.current, "status": "model_unavailable", "ended_at": work.now().isoformat()})
+                        await _cancel_safe_to_thread(
+                            work.update_state, lane.owner._home,
+                            lambda state, when=next_check: state.update(next_auto_check_at=when),
+                        )
+                    elif queued_item["kind"] == "manual":
+                        lane.history.append({
+                            **lane.current, "status": "model_unavailable", "ended_at": work.now().isoformat(),
+                        })
                     continue
-                if not lane.enabled or (request["kind"] != "manual" and
+                if not lane.enabled or (queued_item["kind"] != "manual" and
                                         (not lane.automatic() or generation != lane.admission_generation)):
                     continue
-                if request["kind"] == "periodic" and not await due(lane):
+                if queued_item["kind"] == "periodic" and not await due(lane):
                     continue
                 # Re-read after waiting for both slot and preflight. A prior
                 # collection/maintenance may already have solved the work.
                 todo = await _cancel_safe_to_thread(work.scan, lane.owner._home, config,
-                                                   scope=request.get("scope"), local=request["kind"] == "local")
+                                                   scope=queued_item.get("scope"), local=queued_item["kind"] == "local")
                 if not todo:
                     continue
-                if request["kind"] != "manual" and generation != lane.admission_generation:
+                if queued_item["kind"] != "manual" and generation != lane.admission_generation:
                     continue
-                if request["kind"] == "periodic" and not await due(lane):
+                if queued_item["kind"] == "periodic" and not await due(lane):
                     continue
-                if request["kind"] != "manual" and any(item["kind"] == "manual" for item in lane.queue):
-                    lane.queue.insert(1, request)
+                if queued_item["kind"] != "manual" and any(item["kind"] == "manual" for item in lane.queue):
+                    lane.queue.insert(1, queued_item)
                     continue
                 lane.stop_requested = False
                 lane.current.update(status="running", started_at=work.now().isoformat())
-                if request["kind"] == "periodic":
-                    await _cancel_safe_to_thread(work.update_state, lane.owner._home,
-                                                 lambda state: state.update(last_auto_day=work.now().date().isoformat(), next_auto_check_at=None))
+                if queued_item["kind"] == "periodic":
+                    await _cancel_safe_to_thread(
+                        work.update_state, lane.owner._home,
+                        lambda state: state.update(last_auto_day=work.now().date().isoformat(), next_auto_check_at=None),
+                    )
                 await persist(lane)
+
                 async def progress(report):
                     lane.current = copy.deepcopy(report)
                     await persist(lane)
+
                 result = await work.run_round(
                     home=lane.owner._home, config=config, pipeline=lane.owner._pipeline_service,
-                    request=request, should_stop=lambda: lane.stop_requested or not lane.enabled or
-                    (request["kind"] != "manual" and not lane.automatic()), report=lane.current,
+                    request=queued_item, should_stop=partial(_should_stop, lane, queued_item), report=lane.current,
                     progress=progress, model_factory=lane.owner._model_factory,
                     model_retry_factory=lane.owner._model_retry_factory,
                 )
@@ -279,10 +295,12 @@ async def drive(lane):
             raise
         except Exception as exc:
             if lane.current and lane.current.get("status") in {"running", "stopping"}:
-                lane.history.append({**lane.current, "status": "failed", "reason": type(exc).__name__, "ended_at": work.now().isoformat()})
+                lane.history.append({
+                    **lane.current, "status": "failed", "reason": type(exc).__name__, "ended_at": work.now().isoformat(),
+                })
             logger.warning("PersonalContext optional maintenance request failed (%s)", type(exc).__name__)
         finally:
-            if lane.queue and lane.queue[0] is request:
+            if lane.queue and lane.queue[0] is queued_item:
                 lane.queue.pop(0)
             lane.current = None
             await persist(lane)

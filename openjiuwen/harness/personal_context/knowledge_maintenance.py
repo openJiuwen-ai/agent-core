@@ -17,7 +17,7 @@ import shutil
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from functools import partial
@@ -51,7 +51,7 @@ STATE_NAME = "knowledge_maintenance.json"
 
 
 def now() -> datetime:
-    return datetime.now().astimezone()
+    return datetime.now(timezone.utc).astimezone()
 
 
 def read_state(home: Path) -> dict:

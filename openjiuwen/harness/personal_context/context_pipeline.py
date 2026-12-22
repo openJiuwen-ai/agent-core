@@ -10156,11 +10156,6 @@ class ContextPipelineService:
                     profile,
                 )
 
-        def original_page_paths() -> Mapping[str, str]:
-            if not relocations:
-                return baseline_path_by_candidate
-            return {**baseline_path_by_candidate, **{new: old for old, new in relocations.items()}}
-
         async def prepare_context_baseline(
             candidate_context: Path,
             *,
@@ -10267,7 +10262,15 @@ class ContextPipelineService:
             await _cancel_safe_to_thread(_snapshot_managed_files, sandbox / "materialized-source")
             if materialized_path is not None else None
         )
-        for candidate in profiles:
+
+        async def attempt_profile(candidate: str) -> str | None:
+            """Run one profile with its own validator, recovery and cleanup state."""
+
+            def original_page_paths() -> Mapping[str, str]:
+                if not relocations:
+                    return baseline_path_by_candidate
+                return {**baseline_path_by_candidate, **{new: old for old, new in relocations.items()}}
+
             processed.pop("_collection_audit", None)
             processed.pop("_agent_history", None)
             processed.pop("_first_overflow_check", None)
@@ -10884,7 +10887,7 @@ class ContextPipelineService:
                     ]
                     if retry_documents:
                         processed["documents"] = retry_documents
-                        continue
+                        return None
                     raise error
                 if candidate == "balanced" and processed.get("_balanced_no_new_success"):
                     if isinstance(failures, dict) and failures:
@@ -10895,7 +10898,7 @@ class ContextPipelineService:
                                 retry_documents.append(document)
                         if retry_documents:
                             processed["documents"] = retry_documents
-                            continue
+                            return None
                 if not _profile_fallback_allowed(error):
                     raise error
                 for document in stage_documents:
@@ -10906,7 +10909,7 @@ class ContextPipelineService:
                     type(error).__name__,
                     str(error),
                 )
-                continue
+                return None
             finally:
                 if completed_candidate is not None:
                     await _cancel_safe_to_thread(_remove_tree_entry, completed_candidate)
@@ -10916,6 +10919,11 @@ class ContextPipelineService:
                 if rollback_candidate is not None:
                     await _cancel_safe_to_thread(_remove_tree_entry, rollback_candidate)
                     rollback_candidate = None
+
+        for profile in profiles:
+            result = await attempt_profile(profile)
+            if result is not None:
+                return result
         report_progress(88)
         return "rules"
 
