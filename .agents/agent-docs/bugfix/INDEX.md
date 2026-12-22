@@ -481,6 +481,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261210_1429_capacity-worker-cancellation](harness/B_20261210_1429_capacity-worker-cancellation.md) | B | PersonalContext 容量维护须向调用方传播取消 | ShowHsiang | 无独立 D：恢复现有取消与子进程回收契约，不改变维护策略或浏览器任务时限。 |
+| [B_20261223_0101_personal-context-fetch-limit](harness/B_20261223_0101_personal-context-fetch-limit.md) | B | PersonalContext 无法区分服务数超限和其他配置错误 | Rio Yu | 无独立 D：沿用现有服务数上限与配置错误类型，修复诊断信息丢失。 |
 
 <a id="module-harness-prompts-tools"></a>
 
