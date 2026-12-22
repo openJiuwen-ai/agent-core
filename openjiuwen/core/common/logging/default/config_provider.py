@@ -189,6 +189,8 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
             DEFAULT_INNER_LOG_CONFIG.get("backup_file_pattern"),
         ),
     }
+    if isinstance(logging_config.get("propagate"), bool):
+        config["propagate"] = logging_config["propagate"]
 
     logger_config = _get_logger_config(logging_config, log_type)
     if logger_config:
