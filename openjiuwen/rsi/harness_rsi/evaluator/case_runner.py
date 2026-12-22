@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import getpass
 import hashlib
 import json
@@ -98,7 +99,7 @@ class CaseRunner:
         case_id = _case_id(case)
         session_id = f"eval_{case_id}_{uuid4().hex}"
         case_dir = Path(output_dir).expanduser().resolve()
-        _prepare_case_dir(case_dir)
+        await asyncio.to_thread(_prepare_case_dir, case_dir)
         # Bind task-local home so team_home() and stable_base path derivation
         # resolve under a case-scoped runtime home for this case only.
         runtime_home_dir = _runtime_home_dir(case_dir, session_id)
@@ -125,13 +126,15 @@ class CaseRunner:
 
             runtime_workspace_dir = _execution_workspace_dir(execution_result, case_dir)
             expected_artifact_files = _expected_artifact_files(case)
-            artifact_refs = _harvest_artifacts(
+            artifact_refs = await asyncio.to_thread(
+                _harvest_artifacts,
                 workspace_dir=runtime_workspace_dir,
                 dest_dir=case_dir / "artifacts",
                 expected_files=expected_artifact_files,
             )
             if execution_result.workspace_dir and not artifact_refs["harvested"]:
-                artifact_refs = _harvest_changed_workspace_files(
+                artifact_refs = await asyncio.to_thread(
+                    _harvest_changed_workspace_files,
                     workspace_dir=runtime_workspace_dir,
                     dest_dir=case_dir / "artifacts",
                     workspace_changes=execution_result.metadata.get("workspace_changes"),
