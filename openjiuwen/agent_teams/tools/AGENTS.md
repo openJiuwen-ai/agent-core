@@ -48,6 +48,9 @@ SQLite 同一时刻只允许一个写者（数据库级锁）。DB 层围绕 SQL
   避免结束读取时回滚共享连接上尚未提交的事务。文件 SQLite 与服务端数据库的读取独立运行。
   锁**不可重入**，同一事务中的 helper 应复用调用方的 session。当一个公开写委托给另一个（`verify_and_fix_task_consistency` →
   `_verify_and_fix_blocked_tasks`）时，只有最内层的 session opener 取锁。
+  **跨多行的不变量在 `write()` 内先探测再更新**（如成员至多一个活跃任务）：锁外读会话上的探测
+  只是快速路径，两个并发写者可以在任一方落库前同时读到「无冲突」——`TaskDao.start_task`
+  把一活跃探测与状态 CAS 放在同一个 `write()` 块内即此模式（B_20261222_1701）。
   **bind-time 动态表 DDL 同样在 `write()` 内执行**（
   `create_cur_session_tables(sessions)` 收 `DbSessions` 不收 engine）——DDL 与
   DAO 写同锁串行；经 `engine.begin()` 直连会绕过锁、并发 bind 占满写池（F_83）。
