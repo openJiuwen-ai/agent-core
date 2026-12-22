@@ -1031,13 +1031,9 @@ class TaskDao:
     ) -> bool:
         """Hand a working task to a new owner as directed ``PENDING``.
 
-        Used when the former owner is already gone (shutdown / departed): a
-        status-preserving ``reassign`` would leave ``IN_PROGRESS`` on a member
-        that never started the work, and a bare ``reset`` would open a
-        claimable-pool window other idle teammates can race into. This CAS
-        keeps an assignee the whole time (``to_assignee``) while bouncing the
-        status to ``PENDING`` so the new owner's startup board survey can see
-        it, and so others cannot ``claim`` it.
+        A status-preserving swap would leave IN_PROGRESS on a member that
+        has not started the task. Keep the new assignee in the same update so
+        startup can find the work without exposing it to the claimable pool.
 
         Only ``IN_PROGRESS`` is accepted: the plan / verify gates bind an
         artifact to the current owner and stay non-reassignable.

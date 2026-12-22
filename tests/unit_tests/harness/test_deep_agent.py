@@ -1351,6 +1351,81 @@ async def test_create_deep_agent_rejects_conflicting_registered_mcp_config() -> 
             await agent.invoke("factory_call")
 
 
+@pytest.mark.asyncio
+async def test_create_deep_agent_allows_registered_mcp_differing_only_in_allowed_tools() -> None:
+    """``allowed_tools`` is agent policy, not connection identity.
+
+    The registry stores a stripped config (ToolMgr strips the field), so an
+    agent mounting the same server_id with its own allowlist must reuse the
+    registered server instead of tripping the config-consistency check, and
+    the allowlist must land on this agent's ability manager.
+    """
+    mcp_config = McpServerConfig(
+        server_name="test_mcp_server",
+        server_id="mcp_server_001",
+        server_path="http://127.0.0.1:8930/mcp",
+        client_type="streamable-http",
+        allowed_tools=["mcp_lookup"],
+    )
+    # What ToolMgr hands back via get_mcp_server_config: connection identity only.
+    stored_config = mcp_config.model_copy(update={"allowed_tools": None})
+    mcp_tool = ToolInfo(
+        name="mcp_lookup",
+        description="lookup through mcp",
+        parameters={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    )
+    mcp_tool_id = f"{mcp_config.server_id}.{mcp_config.server_name}.{mcp_tool.name}"
+
+    with (
+        patch.object(
+            Runner.resource_mgr,
+            "get_mcp_server_config",
+            return_value=stored_config,
+        ),
+        patch.object(
+            Runner.resource_mgr,
+            "add_mcp_server",
+            new=AsyncMock(),
+        ) as mock_add_mcp_server,
+        patch.object(
+            Runner.resource_mgr,
+            "get_mcp_tool_ids",
+            return_value=[mcp_tool_id],
+        ),
+        patch.object(
+            Runner.resource_mgr,
+            "add_resource_tag",
+            return_value=Ok(["deep_agent_id"]),
+        ),
+        patch.object(
+            Runner.resource_mgr,
+            "get_mcp_tool_infos",
+            new=AsyncMock(return_value=[mcp_tool]),
+        ),
+    ):
+        agent = create_deep_agent(
+            model=_create_dummy_model(),
+            mcps=[mcp_config],
+            auto_create_workspace=False,
+            enable_task_loop=False,
+        )
+        agent.set_react_agent(FakeReactAgent(), initialized=False)
+
+        result = await agent.invoke("factory_call")
+
+        assert result["output"] == "echo:factory_call"
+        mock_add_mcp_server.assert_not_awaited()
+        assert agent.ability_manager.get(mcp_config.server_name) is mcp_config
+        assert (
+            agent.ability_manager._mcp_tool_allowlists.get(mcp_config.server_id)
+            == frozenset({"mcp_lookup"})
+        )
+
+
 def test_create_deep_agent_with_custom_card() -> None:
     custom_card = AgentCard(name="custom_deep", description="custom")
     agent = create_deep_agent(

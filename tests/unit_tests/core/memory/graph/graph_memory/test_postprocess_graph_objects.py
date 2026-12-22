@@ -432,7 +432,8 @@ class TestParseRelationUuidsToRemove:
 
     @pytest.mark.asyncio
     async def test_parse_relation_uuids_to_remove_extends_to_remove(self, sample_state):
-        """Successful dedupe response extends state.to_remove with parsed uuids"""
+        """Successful dedupe response routes uuids to mem_update.removed_relation
+        and the matched entries to state.to_remove"""
         rel = Relation(
             name="R",
             content="c",
@@ -453,7 +454,8 @@ class TestParseRelationUuidsToRemove:
         fut = asyncio.ensure_future(coro())
         tasks = [(rel, current_relations, fut)]
         await parse_relation_uuids_to_remove(tasks, sample_state)
-        assert "old-r1" in sample_state.to_remove
+        assert sample_state.mem_update.removed_relation == {"old-r1"}
+        assert sample_state.to_remove == [{"uuid": "old-r1"}]
 
     @pytest.mark.asyncio
     async def test_parse_relation_uuids_to_remove_exception_logged(self, sample_state):

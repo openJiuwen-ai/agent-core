@@ -3,12 +3,14 @@ from unittest.mock import patch, MagicMock, Mock
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import ContextEngineConfig, ContextEngine
 from openjiuwen.core.session import WorkflowSession, NodeSession
 from openjiuwen.core.session.node import Session
 from openjiuwen.core.single_agent import create_agent_session
 from openjiuwen.core.workflow import create_workflow_session
-from openjiuwen.core.foundation.tool import RestfulApi, ToolCard, RestfulApiCard
+from openjiuwen.core.foundation.tool import LocalFunction, RestfulApi, ToolCard, RestfulApiCard
 from openjiuwen.core.foundation.tool import tool
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.workflow import WorkflowCard
@@ -84,6 +86,27 @@ def mock_tool_kwargs(mock_tool, mock_tool_config):
 )
 def test_local_function(a, b):
     return dict(res=a, info=b)
+
+
+@pytest.mark.asyncio
+async def test_tool_comp_preserves_required_empty_list(fake_ctx):
+    def count_items(items: list[str]) -> int:
+        return len(items)
+
+    card = ToolCard(
+        id="count_items",
+        name="count_items",
+        description="Count items",
+        input_params={
+            "type": "object",
+            "properties": {"items": {"type": "array", "items": {"type": "string"}}},
+            "required": ["items"],
+        },
+    )
+    component = ToolExecutable(ToolComponentConfig(tool_id=card.id)).set_tool(LocalFunction(card, count_items))
+    result = await component.invoke({"items": []}, fake_ctx, context=Mock())
+    assert result["error_code"] == 0
+    assert result["data"] == 0
 
 
 @patch('requests.request')
@@ -285,3 +308,10 @@ class TestToolComponent:
         # Additional validation: ensure the weather data is complete
         assert "temperature" in str(response)
         assert "rainy" in str(response)
+
+    def test_to_executable_without_tool_id_raises_component_init_error(self):
+        """ToolComponent without tool_id or bind_tool must raise COMPONENT_TOOL_INIT_FAILED."""
+        tool_component = ToolComponent(ToolComponentConfig())
+        with pytest.raises(BaseError) as exc_info:
+            tool_component.to_executable()
+        assert exc_info.value.code == StatusCode.COMPONENT_TOOL_INIT_FAILED.code

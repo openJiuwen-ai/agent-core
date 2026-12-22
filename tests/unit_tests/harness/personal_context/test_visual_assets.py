@@ -105,14 +105,6 @@ async def test_three_images_without_vision_skip_without_assets(tmp_path):
     assert not (tmp_path / "state" / "vision-inputs").exists()
 
 
-
-
-
-
-
-
-
-
 @pytest.mark.parametrize("graphical_pages,expected_pages,truncated", [
     ((), [], False),
     ((9,), [9], False),
@@ -134,10 +126,6 @@ def test_pdf_image_limit_counts_graphical_pages(monkeypatch, graphical_pages, ex
     assert result["conversion_metadata"]["visual_truncated"] is truncated
 
 
-
-
-
-
 @pytest.mark.asyncio
 async def test_no_vision_preserves_source_markup_but_supplies_text_for_processing(tmp_path):
     source = tmp_path / "source"
@@ -152,8 +140,6 @@ async def test_no_vision_preserves_source_markup_but_supplies_text_for_processin
     assert item.images == ()
 
 
-
-
 @pytest.mark.parametrize("content", [
     'Write `![chart](chart.png)` in Markdown.',
     'Use ``![chart](chart.png)`` as code.',
@@ -164,10 +150,6 @@ async def test_no_vision_preserves_source_markup_but_supplies_text_for_processin
 def test_markdown_code_and_escaped_image_text_are_preserved(content):
     assert assets.image_references(content) == []
     assert assets.text_without_images(content) == content.strip()
-
-
-
-
 
 
 def test_startup_cleanup_removes_only_managed_files(tmp_path):

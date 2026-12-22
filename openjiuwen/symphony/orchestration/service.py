@@ -79,7 +79,8 @@ from openjiuwen.symphony.orchestration.planning.beam import BidirectionalBeamPla
 from openjiuwen.symphony.orchestration.planning.expert_tasks import build_expert_task_plan
 from openjiuwen.symphony.orchestration.planning.fast import FastOneShotPlanner
 from openjiuwen.symphony.orchestration.routing import (
-    ExecutionRoute, PlanningContext, RoutingUpgradeRequired, inventory_context, route_task,
+    ExecutionRoute, PlanningContext, PreparedRoute, RoutingUpgradeRequired,
+    eligible_experience_context, inventory_context, route_task,
 )
 from openjiuwen.symphony.shared.fingerprint import (
     Fingerprint, FingerprintArtifactStore, FingerprintService, coerce_fingerprint,
@@ -347,11 +348,17 @@ class OrchestrationService:
         mode: str | None = None,
         inputs: Sequence[PlanningInput | Mapping[str, Any]] = (),
         context: PlanningContext | Mapping[str, Any] | None = None,
+        defer_planning: bool = False,
+        prepared_route: PreparedRoute | None = None,
         _prepare_context: Callable[[ExecutionRoute], Awaitable[dict[str, Any]]] | None = None,
     ) -> OrchestrationPlan:
         """Dispatch Skill workflows and expert task graphs through one public entrypoint."""
         if type not in {"auto", "skill", "expert"}:
             raise ValueError(f"Unsupported orchestration type: {type}")
+        if type != "auto" and (defer_planning or prepared_route is not None):
+            raise ValueError("Deferred routing requires type=auto")
+        if prepared_route is not None and not isinstance(prepared_route, PreparedRoute):
+            raise ValueError("prepared_route must be a PreparedRoute from a deferred plan")
         callback = _resolve_progress_callback(progress, progress_callback)
         if type == "auto":
             graph_options = (dynamic_overlay, graph_revision, graph_snapshot, task_cluster_id)
@@ -363,6 +370,7 @@ class OrchestrationService:
                 expert_manifest_paths=expert_manifest_paths, disabled_capability_ids=disabled_capability_ids,
                 prepare_context=_prepare_context,
                 candidate_ids=candidate_ids,
+                defer_planning=defer_planning, prepared_route=prepared_route,
             )
         if type == "expert":
             skill_graph_context = (dynamic_overlay, graph_revision, graph_snapshot, task_cluster_id)
@@ -398,6 +406,7 @@ class OrchestrationService:
         disabled_capability_ids: Sequence[str] | None,
         prepare_context: Callable[[ExecutionRoute], Awaitable[dict[str, Any]]] | None,
         candidate_ids: Sequence[str] | None,
+        defer_planning: bool, prepared_route: PreparedRoute | None,
     ) -> OrchestrationPlan:
         if not query.strip():
             raise ValueError("query is required")
@@ -417,8 +426,9 @@ class OrchestrationService:
             view = view.model_copy(update={"experts": [item for item in view.experts if item.id in visible_experts]})
         if not view.allow_experts:
             view = view.model_copy(update={"experts": []})
-        if candidate_ids is not None:
-            candidates = set(candidate_ids)
+        candidates = set(candidate_ids) if candidate_ids is not None else None
+        view = eligible_experience_context(view, candidates, disabled)
+        if candidates is not None:
             view = view.model_copy(update={
                 kind: [item for item in getattr(view, kind) if item.id in candidates]
                 for kind in ("skills", "experts", "tools")
@@ -437,18 +447,29 @@ class OrchestrationService:
                 "required_skill_ids": view.required_skill_ids, "required_expert_ids": view.required_expert_ids,
             }, ensure_ascii=False)))
         feedback = ""
+        resumed = prepared_route.resolve(query, view, planning_inputs) if prepared_route is not None else None
+        if resumed is not None and prepared_route is not None:
+            used = max(view.reconsiderations, prepared_route.reconsiderations)
+            view = view.model_copy(update={"reconsiderations": used})
         for attempt in range(2 - view.reconsiderations):
-            await _emit(progress, "route_started", request_id=view.request_id)
-            route = await route_task(
-                query, model=self.model, context=view, inputs=planning_inputs,
-                observer=self.model_response_observer, feedback=feedback,
-                language=language,
-            )
-            await _emit(progress, "route_completed", execution_route=route.model_dump())
-            if not route.requires_planning:
-                return OrchestrationPlan({"execution_route": {
-                    **route.model_dump(), "reconsiderations": view.reconsiderations + attempt,
-                }})
+            if resumed is not None and not attempt:
+                route = resumed
+                await _emit(progress, "route_reused", execution_route=route.model_dump(exclude_none=True))
+            else:
+                await _emit(progress, "route_started", request_id=view.request_id)
+                route = await route_task(
+                    query, model=self.model, context=view, inputs=planning_inputs,
+                    observer=self.model_response_observer, feedback=feedback,
+                    language=language,
+                )
+                await _emit(progress, "route_completed", execution_route=route.model_dump(exclude_none=True))
+            summary = route.model_dump(exclude_none=True)
+            summary["reconsiderations"] = view.reconsiderations + attempt
+            if defer_planning or not route.requires_planning:
+                snapshot = None
+                if defer_planning and view.request_id and route.strategy != "compose_experience":
+                    snapshot = PreparedRoute.capture(query, view, route, planning_inputs)
+                return OrchestrationPlan({"execution_route": summary}, prepared_route=snapshot)
             options = await prepare_context(route) if prepare_context is not None else {}
             skill_workflow = route.strategy == "capability_workflow"
             try:
@@ -473,8 +494,6 @@ class OrchestrationService:
                 feedback = str(exc)
                 await _emit(progress, "route_reconsidered", reason=feedback)
                 continue
-            summary = route.model_dump()
-            summary["reconsiderations"] = view.reconsiderations + attempt
             graph = planned["planned_graph"]["graph"]
             if graph["metadata"]["status"] == "no_plan" and not attempt and not view.reconsiderations:
                 feedback = graph["metadata"].get("reason") or "The selected capabilities did not produce a viable plan"

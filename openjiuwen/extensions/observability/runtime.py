@@ -46,11 +46,13 @@ from openjiuwen.extensions.observability.instrumentation import (
     ensure_global_http_instrumentation,
     resolve_global_instrument_flag,
 )
+from openjiuwen.extensions.observability.semconv import OJ_TRAJECTORY_EVENT_KIND
 from openjiuwen.extensions.observability.span_context import (
     ActiveSpanTracker,
     get_active_span_tracker,
     set_active_span_tracker,
 )
+from openjiuwen.extensions.observability.telemetry_logs import TelemetryLogsBackend
 
 
 class SafeSpanProcessor(SpanProcessor):
@@ -106,7 +108,7 @@ class SafeSpanProcessor(SpanProcessor):
 
 
 class _ExportGate(SpanProcessor):
-    """Forward spans to the config-built exporter only while export is wanted.
+    """Keep local window commits out of exporters and honor configured demand.
 
     A provider keeps the exporter it was created with (OTel allows no
     processor removal), so a runtime that needs the provider only for span
@@ -117,15 +119,18 @@ class _ExportGate(SpanProcessor):
     gate.
     """
 
-    def __init__(self, inner: SpanProcessor) -> None:
+    def __init__(self, inner: SpanProcessor, *, check_demand: bool = True) -> None:
         self._inner = inner
+        self._check_demand = check_demand
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
         self._inner.on_start(span, parent_context=parent_context)
 
     def on_end(self, span: Any) -> None:
+        if (span.attributes or {}).get(OJ_TRAJECTORY_EVENT_KIND) == "context.window.commit":
+            return
         try:
-            if is_export_enabled():
+            if not self._check_demand or is_export_enabled():
                 self._inner.on_end(span)
         except Exception as exc:
             # Fail open: a runtime that explicitly enabled observability must
@@ -145,13 +150,19 @@ class _ExportGate(SpanProcessor):
 
 
 class ObservabilityRuntime:
-    """Own one configured ``TracerProvider`` and its processor lifecycle."""
+    """Own one configured ``TracerProvider`` and its processor lifecycle.
+
+    Also owns the telemetry Logs backend (an independent OTel
+    ``LoggerProvider``) when the config enables the logs signal; see
+    :mod:`openjiuwen.extensions.observability.telemetry_logs`.
+    """
 
     def __init__(self) -> None:
         self._provider: TracerProvider | None = None
         self._config: ObservabilityConfig | None = None
         self._additional_processors: list[SpanProcessor] = []
         self._tracker: ActiveSpanTracker | None = None
+        self._telemetry_logs: TelemetryLogsBackend | None = None
         self._callback_handler: OtelCallbackHandler | None = None
         self._context_compression_handler: ContextCompressionObservabilityBridge | None = None
         self._registered_callbacks: list[tuple[str, Any]] = []
@@ -180,11 +191,36 @@ class ObservabilityRuntime:
                 # resolve references for it exactly as the first-init path does.
                 if span_exporter_override is not None:
                     self._provider.add_span_processor(
-                        SimpleSpanProcessor(
-                            TransformingSpanExporter(span_exporter_override, materialize_span_references)
+                        _ExportGate(
+                            SimpleSpanProcessor(
+                                TransformingSpanExporter(span_exporter_override, materialize_span_references)
+                            ),
+                            check_demand=False,
                         )
                     )
                 self.add_span_processors(additional_span_processors)
+                # The trace provider keeps the first initializer's exporter and
+                # privacy settings; only the telemetry logs switches follow the
+                # latest caller. The logs gate reads the stored config on every
+                # submission, so a first-init without logs must not pin
+                # ``telemetry_logs`` off when a later tier opens the signal —
+                # but replacing the whole config would silently drop the first
+                # initializer's redaction policy on the live span path
+                # (run_span / rail read get_config() per record), so the update
+                # is merged onto the stored snapshot, field by field, for the
+                # logs sub-config only.
+                if self._config is not None and self._config.telemetry_logs != config.telemetry_logs:
+                    self._config = self._config.model_copy(
+                        update={"telemetry_logs": config.telemetry_logs},
+                    )
+                if config.telemetry_logs.enabled and self._telemetry_logs is None:
+                    # The logs backend owns its own LoggerProvider, so a later
+                    # tier can still open the logs signal even though the trace
+                    # provider keeps the first initializer's exporter.
+                    self._telemetry_logs = TelemetryLogsBackend(
+                        config.telemetry_logs,
+                        service_name=config.service_name,
+                    )
                 return
             if self._initializing:
                 raise RuntimeError("observability initialization is already in progress")
@@ -192,6 +228,7 @@ class ObservabilityRuntime:
             self._initializing = True
             provider: TracerProvider | None = None
             additional_processors: list[SpanProcessor] = []
+            telemetry_logs: TelemetryLogsBackend | None = None
             try:
                 tracker = ActiveSpanTracker()
                 provider = TracerProvider(
@@ -211,9 +248,9 @@ class ObservabilityRuntime:
                     # fit, including off-process, so references are resolved for
                     # it the same way the built-in exporters are (see
                     # build_span_exporter); it is an explicit intent to export
-                    # and is never gated.
+                    # and is independent of the configured export demand.
                     exporter = TransformingSpanExporter(exporter, materialize_span_references)
-                    provider.add_span_processor(SimpleSpanProcessor(exporter))
+                    provider.add_span_processor(_ExportGate(SimpleSpanProcessor(exporter), check_demand=False))
                 else:
                     # The config-built exporter goes through the export gate so
                     # capture-only consumers (for example a trajectory store)
@@ -236,6 +273,11 @@ class ObservabilityRuntime:
                 self._tracker = tracker
                 set_active_span_tracker(tracker)
                 self._additional_processors.extend(additional_processors)
+                if config.telemetry_logs.enabled:
+                    telemetry_logs = TelemetryLogsBackend(
+                        config.telemetry_logs,
+                        service_name=config.service_name,
+                    )
 
                 callback_handler = OtelCallbackHandler(
                     config,
@@ -259,8 +301,12 @@ class ObservabilityRuntime:
                 # tracer to the process-global provider at instrument() time.
                 if resolve_global_instrument_flag(config.global_instrument_enable):
                     ensure_global_http_instrumentation()
+                self._telemetry_logs = telemetry_logs
             except Exception:
                 self._unregister_callbacks()
+                if telemetry_logs is not None:
+                    with suppress(Exception):
+                        telemetry_logs.shutdown()
                 if provider is not None:
                     try:
                         provider.shutdown()
@@ -269,6 +315,7 @@ class ObservabilityRuntime:
                 self._provider = None
                 self._config = None
                 self._tracker = None
+                self._telemetry_logs = None
                 self._callback_handler = None
                 self._context_compression_handler = None
                 set_active_span_tracker(None)
@@ -296,6 +343,11 @@ class ObservabilityRuntime:
         with self._lock:
             return self._config
 
+    def get_telemetry_logs_backend(self) -> TelemetryLogsBackend | None:
+        """Return the telemetry logs backend, if the logs signal is enabled."""
+        with self._lock:
+            return self._telemetry_logs
+
     def is_initialized(self) -> bool:
         """Return whether this runtime owns an active provider."""
         with self._lock:
@@ -310,12 +362,15 @@ class ObservabilityRuntime:
                 self._provider.force_flush(timeout_millis=timeout_millis)
             except Exception as exc:
                 logger.warning("otel: force_flush failed - {}", exc)
+            if self._telemetry_logs is not None:
+                self._telemetry_logs.force_flush(timeout_millis)
 
     def shutdown(self, timeout_millis: int = 5000) -> None:
         """Flush and shut down the provider, then clear runtime state."""
         with self._lock:
             provider = self._provider
             tracker = self._tracker
+            telemetry_logs = self._telemetry_logs
             try:
                 self._unregister_callbacks()
                 if tracker is not None:
@@ -332,10 +387,13 @@ class ObservabilityRuntime:
                         provider.shutdown()
                     except Exception as exc:
                         logger.warning("otel: provider shutdown failed - {}", exc)
+                if telemetry_logs is not None:
+                    telemetry_logs.shutdown()
             finally:
                 self._provider = None
                 self._config = None
                 self._tracker = None
+                self._telemetry_logs = None
                 self._callback_handler = None
                 self._context_compression_handler = None
                 if get_active_span_tracker() is tracker:
@@ -365,6 +423,8 @@ class ObservabilityRuntime:
                 context_compression_handler.on_llm_request_input,
             ),
             (LLMCallEvents.LLM_INPUT, handler.on_llm_input),
+            (LLMCallEvents.LLM_REQUEST_DISPATCHED, handler.on_llm_request_dispatched),
+            (LLMCallEvents.LLM_REQUEST_COMPLETED, handler.on_llm_request_completed),
             (LLMCallEvents.LLM_RESPONSE_STARTED, handler.on_llm_response_started),
             (LLMCallEvents.LLM_ROUTE, handler.on_llm_route),
             (LLMCallEvents.LLM_ROUTE_ATTEMPT, handler.on_llm_route),

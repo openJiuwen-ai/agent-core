@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from openjiuwen.core.foundation.llm import init_model
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     build_request_body,
@@ -73,11 +74,11 @@ def test_build_request_body_places_thinking_at_root() -> None:
 
 
 def test_openai_responses_request_body_flattens_config_extra_body() -> None:
-    client = OpenAIModelClient(
+    client = ResponsesModelClient(
         ModelRequestConfig(
             model="gpt-test",
-            extra_body={"thinking": {"type": "enabled"}},
-            reasoning_effort="max",
+            extra_body={"top_k": 20},
+            service_tier="flex",
         ),
         ModelClientConfig(
             client_provider="OpenAI",
@@ -95,8 +96,8 @@ def test_openai_responses_request_body_flattens_config_extra_body() -> None:
         max_tokens=None,
         stop=None,
     )
-    assert body["thinking"] == {"type": "enabled"}
-    assert body["reasoning_effort"] == "max"
+    assert body["top_k"] == 20
+    assert body["service_tier"] == "flex"
     assert "extra_body" not in body
 
 

@@ -4774,6 +4774,58 @@ async def test_owner_can_dissolve_organization_and_recreate_it(active_organizati
     assert agents["team-a"].spec.metadata["organization_id"] == "org-dissolve"
 
 
+@pytest.mark.asyncio
+async def test_dissolve_from_own_leader_turn_completes_teardown(active_organization_runtime):
+    """The owner leader dissolving mid-turn must not cancel its own turn task."""
+    runtime, agents, session_id = active_organization_runtime
+    await runtime.create_organization(
+        organization_id="org-dissolve-turn",
+        owner_team_id="team-a",
+        session_id=session_id,
+    )
+    await runtime.invite_team(
+        organization_id="org-dissolve-turn",
+        inviter_team_id="team-a",
+        target_team_id="team-b",
+        session_id=session_id,
+    )
+    manager = agents["team-a"].team_backend.org_task_manager
+    await manager.create_task(
+        task_id="dissolve-turn-task",
+        title="Temporary task",
+        description="This row must be removed.",
+        required_capabilities=["cleanup"],
+        created_by=OrgTaskCreator(
+            creator_type="client",
+            creator_id="client",
+            organization_id="org-dissolve-turn",
+        ),
+    )
+
+    outcome = {}
+
+    async def turn(**kwargs):
+        try:
+            await runtime.dissolve_organization(
+                organization_id="org-dissolve-turn",
+                owner_team_id="team-a",
+                session_id=session_id,
+            )
+            outcome["dissolved"] = True
+        except asyncio.CancelledError:
+            outcome["self_cancelled"] = True
+        return True
+
+    runtime._team_runtime_manager.run_organization_turn = turn
+    runtime._schedule_leader_turn(team_id="team-a", session_id=session_id, prompt="dissolve the organization")
+    await asyncio.gather(*list(runtime._leader_turn_workers.values()))
+
+    assert outcome == {"dissolved": True}
+    assert await manager.get_organization() is None
+    assert agents["team-a"].team_backend.org_task_manager is None
+    assert agents["team-b"].team_backend.org_task_manager is None
+
+
 async def _seed_foreign_org_row(agents, *, organization_id: str, owner_team_id: str) -> None:
     """Persist an org_info row as if a team from another session created it."""
     backend = agents["team-a"].team_backend

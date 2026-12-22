@@ -171,8 +171,13 @@ class Registry:
         self, install_dir: Path, *, report_path: Path, host_version: str | None = None,
         domain: str | None = None, allowed_domains: Collection[str] | None = None,
         poll_interval: float = 0.5, dependency_timeout: float = 300.0, lock_timeout: float = 5.0,
+        conflict_detection: bool = False,
     ) -> None:
-        """Bind an installation root and a mandatory cross-process YAML report."""
+        """Bind an installation root and a mandatory cross-process YAML report.
+
+        Hosts that preflight conflicts can opt in to deferred validation of
+        disabled copies and immediate dependency checks outside startup.
+        """
         context = self._require_ready()
         if context.package_manager is not None:
             raise ExtensionFailure(StatusCode.EXTENSION_LOAD_FAILED, reason="install directory is already set")
@@ -188,8 +193,10 @@ class Registry:
             if invalid_collection or invalid_value or missing_domain:
                 raise ExtensionFailure(StatusCode.EXTENSION_MANIFEST_INVALID, reason="invalid allowed_domains")
         manager = PackageManager(Path(install_dir), domain=domain, allowed_domains=allowed_domains)
-        report = PackageInstallReport(report_path, poll_interval=poll_interval,
-                                      dependency_timeout=dependency_timeout, lock_timeout=lock_timeout)
+        report = PackageInstallReport(
+            report_path, poll_interval=poll_interval, dependency_timeout=dependency_timeout,
+            lock_timeout=lock_timeout, conflict_detection=conflict_detection,
+        )
         await report.open(manager.store, domain=domain)
         manager.install_report = report
         self._context = replace(context, package_manager=manager, install_report=report, host_version=host_version)
@@ -292,15 +299,15 @@ class Registry:
         )
         return _one_report(result)
 
-    async def set_enabled(self, package_id: str, enabled: bool) -> ActivationReport:
-        """Keep an installed package while changing whether this Registry loads it."""
+    async def set_enabled(self, package_id: str, enabled: bool, *, root: Path | None = None) -> ActivationReport:
+        """Enable or disable a package, optionally targeting an accepted standalone copy."""
         context = self._require_store()
         if self._closing:
             raise ExtensionFailure(StatusCode.EXTENSION_PACKAGE_BUSY, package_id="*", reason="registry is stopping")
         task = asyncio.current_task()
         self._operations.add(task)
         try:
-            return await set_package_enabled(context, context.bus, package_id, enabled)
+            return await set_package_enabled(context, context.bus, package_id, enabled, root=root)
         finally:
             self._operations.discard(task)
 

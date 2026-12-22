@@ -6762,10 +6762,6 @@ async def test_balanced_reports_group_level_progress(tmp_path: Path, monkeypatch
     assert [percent for percent in organizing if 30 < percent <= 70] == [50, 70]
 
 
-
-
-
-
 def _pcs_migration_service(home: Path, *, max_subdirectories: int = 20) -> ContextPipelineService:
     def unexpected_model(**_kwargs: object) -> None:
         raise AssertionError("PCS migration regression must not call an external model")

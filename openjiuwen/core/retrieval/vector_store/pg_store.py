@@ -491,18 +491,29 @@ class PGVectorStore(VectorStore):
                     conds.append(table.c[self.metadata_field].contains({k: v}))
         return conds
 
+    def _row_field(self, row: Any, field: str) -> Any:
+        """Read a query-result field by the configured column name.
+
+        Rows come from ``select(table)`` and are keyed by the actual column
+        names, which follow ``text_field``/``metadata_field`` rather than the
+        hardcoded default names ``content``/``metadata``. Prefer the row
+        mapping when the field exists; fall back to attribute access.
+        """
+        mapping = getattr(row, "_mapping", None)
+        if mapping is not None and field in mapping:
+            return mapping[field]
+        return getattr(row, field)
+
     def _rows_to_search_results(self, rows: List[Any], mode: str) -> List[SearchResult]:
         results = []
         for row in rows:
-            # Row is keyed by column
-            # In sqlalchemy 2.0+ result rows are accessible by name
-            # row.id, row.text, etc.
+            raw_meta = self._row_field(row, self.metadata_field)
 
-            meta = dict(row.metadata) if row.metadata else {}
+            meta = dict(raw_meta) if raw_meta else {}
 
             # Ensure special fields in metadata
-            if self.doc_id_field not in meta and self.doc_id_field in row.metadata:
-                meta[self.doc_id_field] = row.metadata[self.doc_id_field]
+            if raw_meta and self.doc_id_field not in meta and self.doc_id_field in raw_meta:
+                meta[self.doc_id_field] = raw_meta[self.doc_id_field]
 
             score = 0.0
             raw_score = 0.0
@@ -536,7 +547,7 @@ class PGVectorStore(VectorStore):
             results.append(
                 SearchResult(
                     id=str(row.id),
-                    text=row.content,  # using content column name
+                    text=self._row_field(row, self.text_field),
                     score=score,
                     metadata=meta,
                 )

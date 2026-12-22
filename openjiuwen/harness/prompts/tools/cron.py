@@ -674,8 +674,11 @@ CRON_UPDATE_JOB_DESCRIPTION: Dict[str, str] = {
 }
 
 CRON_DELETE_JOB_DESCRIPTION: Dict[str, str] = {
-    "cn": "根据任务 ID 删除 cron 定时任务。",
-    "en": "Delete a cron job by its ID.",
+    "cn": "根据任务 ID 删除 cron 定时任务。读取回执的 status：deleted 表示已删除，pending 表示已提交待确认，not_deleted 表示未删除。",
+    "en": (
+        "Delete a cron job by ID. The receipt status is deleted, "
+        "pending (submitted but unconfirmed), or not_deleted."
+    ),
 }
 
 CRON_TOGGLE_JOB_DESCRIPTION: Dict[str, str] = {

@@ -914,3 +914,205 @@ async def test_resume_from_pause_marks_the_conversation_as_continued():
     backend.mark_history_restored.assert_called_once_with()
     assert entry.state is RuntimeState.RUNNING
     assert activation.agent is entry.agent
+
+
+@pytest.mark.asyncio
+async def test_interact_stamps_activity_epoch_on_success_and_reschedules_only_cancelled_timer():
+    """interact() stamps (stream_id, activity_epoch) on waking payloads and re-arms idle iff a timer was cancelled."""
+    from unittest.mock import patch
+    from openjiuwen.agent_teams.interaction import (
+        DeliverResult,
+        GodViewMessage,
+        GroupChatMessage,
+        HumanAgentToolCall,
+    )
+    from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+
+    class _FakeStreamController:
+        def __init__(self) -> None:
+            self.stream_id = "stream-abc"
+            self.epoch = 0
+            self.has_pending_team_idle = False
+            self.reschedule_calls = 0
+
+        def advance_activity_epoch(self) -> tuple[str, int]:
+            self.epoch += 1
+            self.has_pending_team_idle = False
+            return self.stream_id, self.epoch
+
+        def reschedule_team_idle_if_idle(self) -> None:
+            self.reschedule_calls += 1
+
+    manager = TeamRuntimeManager()
+    sc = _FakeStreamController()
+    resume_results = [
+        DeliverResult.success(None),
+        DeliverResult.failure("interrupt_already_resolved"),
+        DeliverResult.failure("interrupt_already_resolved"),
+    ]
+    agent = SimpleNamespace(
+        stream_controller=sc,
+        team_backend=SimpleNamespace(
+            conversation_mode="team",
+            member_exists=AsyncMock(return_value=True),
+        ),
+        resume_interrupt=AsyncMock(side_effect=resume_results),
+        deliver_input=AsyncMock(),
+        has_pending_interrupt=Mock(return_value=False),
+        spawn_manager=SimpleNamespace(spawned_handles={}),
+    )
+    await manager.pool.add(
+        ActiveTeam(
+            team_name="team-a",
+            agent=agent,
+            current_session_id="session-1",
+            state=RuntimeState.RUNNING,
+        )
+    )
+
+    # 1. InteractiveInput accepted with no pending timer -> stamps epoch=1, does NOT spuriously reschedule.
+    ok_res = await manager.interact(
+        InteractiveInput({"intr-1": {"approved": True}}),
+        team_name="team-a",
+        session_id="session-1",
+    )
+    assert ok_res.ok is True
+    assert ok_res.stream_id == "stream-abc"
+    assert ok_res.activity_epoch == 1
+    assert sc.reschedule_calls == 0
+
+    # 2. InteractiveInput rejected when a timer WAS armed -> re-arms timer.
+    sc.has_pending_team_idle = True
+    fail_res = await manager.interact(
+        InteractiveInput({"intr-1": {"approved": True}}),
+        team_name="team-a",
+        session_id="session-1",
+    )
+    assert fail_res.ok is False
+    assert fail_res.stream_id is None
+    assert fail_res.activity_epoch is None
+    assert sc.reschedule_calls == 1
+
+    # 3. InteractiveInput rejected when NO timer was armed -> does NOT spuriously emit duplicate idle.
+    sc.has_pending_team_idle = False
+    fail_res_no_timer = await manager.interact(
+        InteractiveInput({"intr-1": {"approved": True}}),
+        team_name="team-a",
+        session_id="session-1",
+    )
+    assert fail_res_no_timer.ok is False
+    assert sc.reschedule_calls == 1
+
+    # 4. GodViewMessage waking leader with a pending timer -> stamps epoch=4 AND re-arms if still idle.
+    sc.has_pending_team_idle = True
+    gv_res = await manager.interact(
+        GodViewMessage(body="continue"),
+        team_name="team-a",
+        session_id="session-1",
+    )
+    assert gv_res.ok is True
+    assert gv_res.stream_id == "stream-abc"
+    assert gv_res.activity_epoch == 4
+    assert sc.reschedule_calls == 2
+
+    # 5. HumanAgentToolCall advances activity_epoch, stamps DeliverResult, and re-arms cancelled timer.
+    sc.has_pending_team_idle = True
+    with patch.object(
+        TeamRuntimeManager,
+        "_dispatch_tool_call",
+        new=AsyncMock(return_value=DeliverResult.success(None)),
+    ):
+        tool_res = await manager.interact(
+            HumanAgentToolCall(sender="human-1", tool_name="send_message", tool_args={"to": "dev-1"}),
+            team_name="team-a",
+            session_id="session-1",
+        )
+    assert tool_res.ok is True
+    assert tool_res.stream_id == "stream-abc"
+    assert tool_res.activity_epoch == 5
+    assert sc.reschedule_calls == 3
+
+    # 6. GroupChatMessage with empty mentions does NOT bump activity_epoch or reschedule.
+    sc.has_pending_team_idle = True
+    agent.team_backend.conversation_mode = "group_chat"
+    with patch(
+        "openjiuwen.agent_teams.group_chat.handler.deliver_group_message",
+        new=AsyncMock(return_value=DeliverResult.success("msg-1")),
+    ):
+        gc_res = await manager.interact(
+            GroupChatMessage(body="fyi", client_message_id="c-1", mentions=()),
+            team_name="team-a",
+            session_id="session-1",
+        )
+    assert gc_res.ok is True
+    assert gc_res.activity_epoch is None
+    assert sc.epoch == 5
+    assert sc.reschedule_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_interact_to_passive_member_mid_debounce_does_not_lose_team_idle(monkeypatch):
+    """Messaging a passive human member during the idle debounce re-arms team.idle at the new epoch."""
+    import asyncio
+    from unittest.mock import patch
+    from openjiuwen.agent_teams.agent import stream_controller as sc_module
+    from openjiuwen.agent_teams.agent.member_activity import MemberActivityRegistry
+    from openjiuwen.agent_teams.agent.team_agent import TeamAgent
+    from openjiuwen.agent_teams.interaction import DeliverResult, OperatorMessage
+    from openjiuwen.agent_teams.schema.status import MemberStatus
+    from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+
+    monkeypatch.setattr(sc_module, "_TEAM_IDLE_DEBOUNCE_SECONDS", 0.02)
+
+    queue: asyncio.Queue = asyncio.Queue()
+    leader = TeamAgent(AgentCard(name="leader"))
+    leader.state.member_registry = MemberActivityRegistry("leader")
+    leader.stream_controller.stream_queue = queue
+    leader._configurator.team_backend = SimpleNamespace(
+        team_name="team-passive",
+        conversation_mode="team",
+        member_exists=AsyncMock(return_value=True),
+        message_manager=object(),
+        db=SimpleNamespace(
+            task=SimpleNamespace(
+                count_tasks_terminality=AsyncMock(return_value=(0, 0)),
+            ),
+        ),
+    )
+    leader.auto_start_member = AsyncMock(return_value=False)
+
+    # Team just settled: 2s idle debounce timer is armed at epoch=0.
+    await leader.observe_member_status("dev-1", MemberStatus.BUSY)
+    await leader.observe_member_status("dev-1", MemberStatus.READY)
+    assert leader.stream_controller.has_pending_team_idle is True
+
+    manager = TeamRuntimeManager()
+    await manager.pool.add(
+        ActiveTeam(
+            team_name="team-passive",
+            agent=leader,
+            current_session_id="session-passive",
+            state=RuntimeState.RUNNING,
+        )
+    )
+
+    with patch(
+        "openjiuwen.agent_teams.interaction.user_inbox.UserInbox.direct",
+        new=AsyncMock(return_value=DeliverResult.success("msg-passive")),
+    ):
+        res = await manager.interact(
+            OperatorMessage(target="passive-human", body="fyi"),
+            team_name="team-passive",
+            session_id="session-passive",
+        )
+
+    assert res.ok is True
+    assert res.stream_id == leader.stream_controller.stream_id
+    assert res.activity_epoch == 1
+    assert leader.stream_controller.has_pending_team_idle is True
+
+    # Because no AI member transitioned to BUSY, the re-armed debounce emits team.idle at epoch=1.
+    marker = await asyncio.wait_for(queue.get(), timeout=1.0)
+    assert marker.payload["event_type"] == "team.idle"
+    assert marker.payload["stream_id"] == res.stream_id
+    assert marker.payload["activity_epoch"] == res.activity_epoch

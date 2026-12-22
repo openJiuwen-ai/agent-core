@@ -1,15 +1,20 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Dict
-from unittest.mock import Mock, AsyncMock, PropertyMock, patch
-import pytest
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import aiohttp
+import pytest
 from aiohttp import ClientSession, ClientTimeout
 
-from openjiuwen.core.common.clients import get_connector_pool_manager
-from openjiuwen.core.common.clients.http_client import HttpSession, HttpSessionManager, SessionConfig, HttpClient
+import openjiuwen.core.common.clients.http_client as http_client_module
+from openjiuwen.core.common.clients.http_client import HttpClient, HttpSession, HttpSessionManager, SessionConfig
 
 
 class TestSessionConfig:
@@ -803,3 +808,121 @@ class TestHttpClientIntegration:
                 headers={'X-Custom': 'value'},
                 params={'q': 'test'}
             )
+
+
+@pytest.mark.parametrize(
+    "import_stmt",
+    [
+        "from openjiuwen.core.common.clients import get_http_session_manager",
+        "from openjiuwen.core.common.clients.http_client import HttpClient",
+    ],
+)
+def test_http_client_imports_do_not_eagerly_import_tool_or_openai(import_stmt: str):
+    repo_root = str(Path(__file__).resolve().parents[5])
+    env = os.environ.copy()
+    existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env["PYTHONPATH"] = os.pathsep.join([repo_root, *existing])
+    probe = (
+        "import json, sys\n"
+        f"{import_stmt}\n"
+        "targets = [\n"
+        "    'openjiuwen.core.foundation.tool',\n"
+        "    'openai',\n"
+        "    'mcp',\n"
+        "    'requests',\n"
+        "    'jsonschema_path',\n"
+        "    'sse_starlette',\n"
+        "]\n"
+        "sys.stdout.write(json.dumps({m: (m in sys.modules) for m in targets}) + '\\n')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload == {
+        "openjiuwen.core.foundation.tool": False,
+        "openai": False,
+        "mcp": False,
+        "requests": False,
+        "jsonschema_path": False,
+        "sse_starlette": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "import_stmt",
+    [
+        "from openjiuwen.core.foundation.llm.model import Model",
+        "from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import AnthropicModelClient",
+    ],
+)
+def test_llm_imports_do_not_eagerly_import_openai(import_stmt: str):
+    repo_root = str(Path(__file__).resolve().parents[5])
+    env = os.environ.copy()
+    existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env["PYTHONPATH"] = os.pathsep.join([repo_root, *existing])
+    probe = (
+        "import json, sys\n"
+        f"{import_stmt}\n"
+        "sys.stdout.write(json.dumps({'openai': 'openai' in sys.modules}) + '\\n')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload == {"openai": False}
+
+
+@pytest.mark.asyncio
+async def test_lazy_parser_registry_getattr_and_chunked_parse():
+    from openjiuwen.core.foundation.tool.service_api.response_parser import ParserRegistry
+
+    assert http_client_module.ParserRegistry is ParserRegistry
+    with pytest.raises(AttributeError):
+        _ = http_client_module.NonExistentHttpClientSymbol
+
+    mock_response = AsyncMock()
+    mock_response.status = 200
+    mock_response.headers = {"Content-Type": "application/json"}
+    mock_response.url = "http://example.com"
+    mock_response.reason = "OK"
+
+    async def iter_chunks(_chunk_size):
+        yield b'{"ok": true}'
+
+    mock_response.content = Mock()
+    mock_response.content.iter_chunked = iter_chunks
+    mock_response.__aenter__.return_value = mock_response
+    mock_response.__aexit__.return_value = None
+
+    mock_request_cm = AsyncMock()
+    mock_request_cm.__aenter__.return_value = mock_response
+    mock_request_cm.__aexit__.return_value = None
+
+    mock_session = Mock()
+    mock_session.request.return_value = mock_request_cm
+
+    mock_http_session = Mock()
+    mock_http_session.session.return_value = mock_session
+    mock_http_session.closed = False
+
+    mock_manager = AsyncMock(spec=HttpSessionManager)
+    mock_manager.acquire = AsyncMock(return_value=(mock_http_session, True))
+    mock_manager.release = AsyncMock()
+
+    with patch("openjiuwen.core.common.clients.http_client.get_http_session_manager", return_value=mock_manager):
+        client = HttpClient(SessionConfig())
+        result = await client.get("http://example.com", chunked=True)
+
+    assert result["code"] == 200
+    assert result["data"] == {"ok": True}

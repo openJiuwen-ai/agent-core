@@ -1,22 +1,39 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import asyncio
-from contextlib import asynccontextmanager
-from typing import Any, Callable, Dict, Optional, Union, Awaitable
-import inspect
 import hashlib
+import inspect
+from contextlib import asynccontextmanager
+from typing import Any, Awaitable, Callable, Dict, Optional, Union
 
 import aiohttp
 from aiohttp import ClientSession
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from openjiuwen.core.common.clients import get_connector_pool_manager
+from openjiuwen.core.common.clients.client_registry import BaseClient
+from openjiuwen.core.common.clients.connector_pool import ConnectorPool, ConnectorPoolConfig
 from openjiuwen.core.common.clients.ref_counted import BaseRefResourceMgr, RefCountedResource
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.utils.singleton import Singleton
-from openjiuwen.core.foundation.tool.service_api.response_parser import ParserRegistry
-from openjiuwen.core.common.clients.client_registry import BaseClient
-from openjiuwen.core.common.clients.connector_pool import ConnectorPool, ConnectorPoolConfig
+
+
+def _get_parser_registry() -> Any:
+    """Resolve ParserRegistry lazily to avoid eager tool/MCP imports on client load."""
+    override = globals().get("ParserRegistry")
+    if override is not None:
+        return override
+    from openjiuwen.core.foundation.tool.service_api.response_parser import (  # pylint: disable=import-outside-toplevel
+        ParserRegistry as DefaultParserRegistry,
+    )
+    return DefaultParserRegistry
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose ParserRegistry for backward-compatible imports and test patches."""
+    if name == "ParserRegistry":
+        return _get_parser_registry()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class SessionConfig(BaseModel):
@@ -125,10 +142,10 @@ class SessionConfig(BaseModel):
 
         return key_str
 
-    class Config:
-        """Pydantic model configuration."""
-        arbitrary_types_allowed = True  # Allow types like aiohttp.BasicAuth for auth field
-        extra = "forbid"  # Forbid extra fields not defined in the model
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True,  # Allow types like aiohttp.BasicAuth for auth field
+        extra="forbid",  # Forbid extra fields not defined in the model
+    )
 
 
 class HttpSession(RefCountedResource):
@@ -523,7 +540,7 @@ class HttpClient(BaseClient):
                                 f"Response too large: {len(bytes_content)} > {response_bytes_size_limit}"
                             )
                     # Parse the complete response
-                    content = ParserRegistry().parse(
+                    content = _get_parser_registry()().parse(
                         response_headers=response.headers,
                         response_data=bytes_content,
                         status_code=status

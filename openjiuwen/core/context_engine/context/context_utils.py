@@ -465,7 +465,7 @@ class ContextUtils:
         for idx in range(len(messages) - 1, -1, -1):
             msg = messages[idx]
             if msg.role == "assistant":
-                if not getattr(msg, "tool_call", None):
+                if not getattr(msg, "tool_calls", None):
                     return idx
         return None
 

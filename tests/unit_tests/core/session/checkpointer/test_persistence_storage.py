@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from openjiuwen.core.foundation.llm import AssistantMessage
 from openjiuwen.core.foundation.store.base_kv_store import BaseKVStore, BasedKVStorePipeline
 from openjiuwen.core.graph.store import create_state
 from openjiuwen.core.session import InteractiveInput
@@ -122,6 +123,31 @@ async def test_persistence_agent_group_storage_save_recover_exists_and_clear():
 
     await storage.clear("team-1", "session-team")
     assert await storage.exists(session) is False
+
+
+@pytest.mark.asyncio
+async def test_persistence_agent_storage_keeps_a_reply_with_saved_responses_items():
+    reply = AssistantMessage(
+        content="Hi",
+        metadata={"responses_items": {
+            "version": 1,
+            "origin": {"provider": "openai", "host": "api.openai.com", "model": "gpt-5.4"},
+            "reasoning_tokens": 12,
+            "items": [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAA-sealed"}],
+        }},
+        response_id="resp_1",
+    )
+    storage = AgentStorage(MockKVStore())
+    session = AgentSession(session_id="session-reply", config=Config())
+    session.agent_id = Mock(return_value="agent-1")
+    session.state().update({"messages": [reply]})
+    await storage.save(session)
+
+    recovered = AgentSession(session_id="session-reply", config=Config())
+    recovered.agent_id = Mock(return_value="agent-1")
+    await storage.recover(recovered)
+
+    assert recovered.state().get("messages") == [reply]
 
 
 @pytest.mark.asyncio

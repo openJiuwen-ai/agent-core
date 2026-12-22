@@ -52,8 +52,11 @@ def _gateway_error(route, message, *, status=400, **fields):
 def _completion(route, model):
     content = '{"description":"Extract text from a document.","inputs":[],"outputs":[]}'
     if route.startswith("responses"):
-        event = "event: response.output_text.delta\ndata: " + json.dumps({"delta": content}) + "\n\n"
-        return httpx.Response(200, text=event, headers={"Content-Type": "text/event-stream"})
+        events = (
+            "event: response.output_text.delta\ndata: " + json.dumps({"delta": content}) + "\n\n"
+            "event: response.completed\ndata: " + json.dumps({"response": {"status": "completed"}}) + "\n\n"
+        )
+        return httpx.Response(200, text=events, headers={"Content-Type": "text/event-stream"})
     if route == "messages":
         return httpx.Response(200, json={
             "id": "msg-1", "type": "message", "role": "assistant", "model": model,
@@ -199,12 +202,17 @@ async def test_temperature_and_disabled_thinking_each_retry_once(make_model, rou
 @pytest.mark.parametrize("route", _ROUTES)
 async def test_temperature_cache_is_scoped_to_the_model_value_and_thinking(make_model, route):
     temperatures = []
-    disabled = {"thinking": {"type": "disabled"}}
+    # Responses mode turns thinking off with reasoning.effort "none"; it no longer sends a Chat thinking switch.
+    if route.startswith("responses"):
+        disabled = {"reasoning": {"effort": "none"}}
+    else:
+        disabled = {"thinking": {"type": "disabled"}}
+    [(thinking_key, thinking_off)] = disabled.items()
 
     def respond(body):
         temperature = body.get("temperature")
         temperatures.append(temperature)
-        if body["model"] == "fixture-model" and body.get("thinking") == disabled["thinking"] and temperature == 0:
+        if body["model"] == "fixture-model" and body.get(thinking_key) == thinking_off and temperature == 0:
             return _gateway_error(route, "This model does not support custom sampling.",
                                   param="temperature", code="unsupported_parameter")
         return _completion(route, body["model"])
@@ -293,7 +301,7 @@ async def test_responses_does_not_restart_after_receiving_sse(make_model):
     model = make_model("responses", respond)
     chunks = []
     with disabled_thinking_fallback_scope():
-        with pytest.raises(BaseError, match="Invalid OpenAI account SSE JSON"):
+        with pytest.raises(BaseError, match="Responses stream sent an 'error' event that is not JSON"):
             async for chunk in model.stream("extract", temperature=0, send_sampling_params=True):
                 chunks.append(chunk.content)
 

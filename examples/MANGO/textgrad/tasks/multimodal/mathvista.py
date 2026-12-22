@@ -114,14 +114,14 @@ def extract_answer(response, problem, quick_extract=False):
         try:
             extraction = int(response)
             return str(extraction)
-        except:
+        except Exception:
             pass
 
     if answer_type == "float":
         try:
             extraction = str(float(response))
             return extraction
-        except:
+        except Exception:
             pass
 
     if quick_extract:
@@ -169,7 +169,7 @@ def normalize_extracted_answer(extraction, question_data):
         else:
             try:
                 extraction = str(extraction)
-            except:
+            except Exception:
                 extraction = ""
     
         # extract "A" from "(A) text"
@@ -191,19 +191,19 @@ def normalize_extracted_answer(extraction, question_data):
     elif answer_type == 'integer':
         try:
             extraction = str(int(float(extraction)))
-        except:
+        except Exception:
             extraction = None
 
     elif answer_type == 'float':
         try:
             extraction = str(round(float(extraction), int(precision)))
-        except:
+        except Exception:
             extraction = None
 
     elif answer_type == 'list':
         try:
             extraction = str(extraction)
-        except:
+        except Exception:
             extraction = None
 
     return extraction

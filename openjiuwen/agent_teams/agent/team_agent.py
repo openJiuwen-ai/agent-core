@@ -727,6 +727,14 @@ class TeamAgent(BaseAgent):
         team_logger.debug("[{}] cancel_agent requested", self._member_name() or "?")
         await self._cancel_agent()
 
+    async def pause_agent(self) -> None:
+        team_logger.debug("[{}] pause_agent requested", self._member_name() or "?")
+        await self.stream_controller.pause_agent()
+
+    async def resume_agent(self, *, query: str | None = None) -> None:
+        team_logger.debug("[{}] resume_agent requested", self._member_name() or "?")
+        await self.stream_controller.resume_agent(query=query)
+
     async def destroy_team(self, force: bool = True) -> bool:
         # Snapshot session_id BEFORE coordination teardown. ``stop_coordination``
         # triggers ``SessionManager.release_session`` which resets the
@@ -1066,6 +1074,57 @@ class TeamAgent(BaseAgent):
         if team_session is None:
             return
         self._recovery_manager.persist_leader_config(team_session)
+
+    def apply_session_model(self, model: Any, old_name: str, *, pool: Optional[list] = None) -> None:
+        """Move the team to ``model``, the model selected for the current request.
+
+        Leader only. Roles that followed ``old_name`` follow ``model`` from now
+        on, so a member started later runs on it. A pool, when given, replaces
+        the team's. The leader's spec and context are then saved to the
+        checkpoint. The running agents are not changed here: see
+        ``harness.replace_model``.
+        """
+        spec = self.spec
+        ctx = self.runtime_context
+        if spec is None or ctx is None or self.role != TeamRole.LEADER:
+            return
+        for agent_spec in spec.agents.values():
+            if agent_spec.model is not None and _model_config_name(agent_spec.model) == old_name:
+                agent_spec.model = model.model_copy(deep=True)
+        model_name = _model_config_name(model)
+        if model_name:
+            spec.leader.model_name = model_name
+        if ctx.member_model is not None:
+            ctx.member_model = model.model_copy(deep=True)
+        if pool is not None:
+            self.update_model_pool(list(pool))
+        else:
+            self.persist_team_state()
+
+    def apply_member_model(self, model: Any, *, client: Any = None) -> None:
+        """Run this member on ``model`` from its next round on, without a restart.
+
+        No round may be running. The spec the member is rebuilt from follows
+        as well. ``client`` is a model client already built from ``model``;
+        one is built here when none is given.
+        """
+        ctx = self.runtime_context
+        if ctx is not None and ctx.member_model is not None:
+            ctx.member_model = model.model_copy(deep=True)
+        harness = self.harness
+        if harness is not None:
+            if client is None:
+                harness.replace_model(model)
+            else:
+                harness.replace_model(model, client=client)
+
+    def persist_team_state(self) -> None:
+        """Save the leader's current spec and runtime context to the checkpoint."""
+        if self.role != TeamRole.LEADER:
+            return
+        team_session = self._session_manager.team_session
+        if team_session is not None:
+            self._recovery_manager.persist_leader_config(team_session)
 
     def attach_model_allocator(
         self,
@@ -2322,7 +2381,10 @@ class TeamAgent(BaseAgent):
     def _recovery_inputs(
         cls, session: Any, team_name: str, runtime_spec: TeamAgentSpec | None,
     ) -> tuple[TeamAgent, TeamAgentSpec, TeamRuntimeContext, dict]:
-        from openjiuwen.agent_teams.runtime.metadata import read_team_namespace
+        from openjiuwen.agent_teams.runtime.metadata import (
+            merge_pending_model_remap,
+            read_team_namespace,
+        )
         from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
         bucket = read_team_namespace(session, team_name)
@@ -2360,6 +2422,12 @@ class TeamAgent(BaseAgent):
         # Without this merge a cold recovery silently rebuilt the old
         # by-model-name allocator even though the UI had selected a model
         # group for the current request.
+        #
+        # Read the leader's model before the merge below replaces it: a leader
+        # runs on its allocated model or, without one, on its role's model.
+        leader_agent_spec = spec.agents.get(context.role.value) or spec.agents.get("leader")
+        checkpoint_model = context.member_model or getattr(leader_agent_spec, "model", None)
+        checkpoint_model_name = _model_config_name(checkpoint_model)
         if runtime_spec is not None and runtime_spec.model_pool:
             current_pool = list(runtime_spec.model_pool)
             current_strategy = runtime_spec.model_pool_strategy
@@ -2383,11 +2451,12 @@ class TeamAgent(BaseAgent):
             # instead of retaining the checkpoint's old client.  Name-routed
             # strategies need an explicit logical name; IntelliRouter always
             # uses its single wildcard entry.
-            checkpoint_name = None
-            checkpoint_model = context.member_model
-            if checkpoint_model is not None and checkpoint_model.model_request_config is not None:
-                checkpoint_name = checkpoint_model.model_request_config.model_name
-            allocation_name = checkpoint_name
+            checkpoint_name = _model_config_name(context.member_model)
+            requested_name = requested_session_model_name(runtime_spec)
+            # The session's model may have been switched while the team was
+            # stopped. The checkpoint then still names the model selected when
+            # the team was built; the rebuild follows the requested model.
+            allocation_name = requested_name or checkpoint_name
             allocation = None
             resolved_model = None
             if current_strategy == "intelli_router":
@@ -2434,6 +2503,26 @@ class TeamAgent(BaseAgent):
                 allocation.to_team_model_config() if allocation is not None else resolved_model
             )
 
+        # The session's model may have been switched while the team was stopped.
+        # The checkpoint then still carries the model selected when the team was
+        # built; the rebuilt team follows the model selected for this request.
+        requested_model = requested_session_model(runtime_spec)
+        # Name and endpoint tell two models apart, as in ``activate`` and
+        # ``switch_model``: the same model name on another endpoint is
+        # another model.
+        requested_identity = session_model_identity(requested_model)
+        follows_request = (
+            checkpoint_model_name is not None
+            and requested_identity is not None
+            and requested_identity != session_model_identity(checkpoint_model)
+        )
+        if follows_request:
+            _follow_requested_model(spec, requested_model, checkpoint_model_name)
+            context.member_model = requested_model.model_copy(deep=True)
+            # Member rows still assigned to the old model are migrated when the
+            # leader starts; the marker keeps that step repeatable.
+            merge_pending_model_remap(session, team_name, checkpoint_model_name)
+
         agent_spec = spec.agents.get(context.role.value) or spec.agents["leader"]
         card_id = f"{team_name}_{context.member_name}" if context.member_name else "leader"
         card = agent_spec.card or AgentCard(
@@ -2475,4 +2564,89 @@ class TeamAgent(BaseAgent):
         return agent
 
 
-__all__ = ["TeamAgent", "team_member_execution_subject", "team_reviewer_execution_subject"]
+def _model_config_name(model: Any) -> str | None:
+    """Return the model name selected by a ``TeamModelConfig``-like object."""
+    if model is None:
+        return None
+    for part in ("model_request_config", "model_client_config"):
+        name = getattr(getattr(model, part, None), "model_name", None)
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return None
+
+
+def agent_model(agent: Any) -> Any:
+    """Return the model a team agent runs on.
+
+    It is the model its harness was last given, which the agent's next model
+    call uses. A runtime that keeps no such model (a third-party one) runs on
+    the model allocated to the agent (``runtime_context.member_model``) or,
+    when none was allocated, on the model of its role's specification.
+    """
+    harness = getattr(agent, "harness", None)
+    model = getattr(getattr(harness, "agent_spec", None), "model", None)
+    if model is None:
+        model = getattr(getattr(agent, "runtime_context", None), "member_model", None)
+    if model is None:
+        # An agent of a team without a model pool runs on the model of its
+        # role's specification.
+        role = getattr(agent, "role", None)
+        agents = getattr(getattr(agent, "spec", None), "agents", None) or {}
+        agent_spec = agents.get(role) or agents.get(getattr(role, "value", role))
+        model = getattr(agent_spec, "model", None)
+    return model
+
+
+def session_model_identity(model: Any) -> tuple[str, str] | None:
+    """Return ``(model name, endpoint)`` of a member model config, or ``None``.
+
+    Tells whether two requests select the same model. The endpoint is empty
+    when the config names none.
+    """
+    if model is None:
+        return None
+    name = _model_config_name(model)
+    if name is None:
+        return None
+    base = getattr(getattr(model, "model_client_config", None), "api_base", None)
+    endpoint = base.strip().rstrip("/") if isinstance(base, str) else ""
+    return name, endpoint
+
+
+def requested_session_model(spec: "TeamAgentSpec | None") -> Any:
+    """Return the concrete model a request selects for the leader.
+
+    ``None`` when the request names no single model, for example a model
+    group, whose logical name is ``*``. Recovery keeps its existing behaviour
+    for such requests.
+    """
+    if spec is None:
+        return None
+    leader_spec = (getattr(spec, "agents", None) or {}).get("leader")
+    model = getattr(leader_spec, "model", None)
+    return None if model is None or _model_config_name(model) == "*" else model
+
+
+def requested_session_model_name(spec: "TeamAgentSpec | None") -> str | None:
+    """Return the name of the model a request selects for the leader."""
+    return _model_config_name(requested_session_model(spec))
+
+
+def _follow_requested_model(
+    spec: "TeamAgentSpec",
+    requested_model: Any,
+    old_name: str,
+) -> None:
+    """Point every role that followed ``old_name`` at ``requested_model``.
+
+    Members without a model of their own run on their role's spec model, which
+    a checkpoint carries from the time the team was built. Roles on any other
+    model are left alone.
+    """
+    for agent_spec in spec.agents.values():
+        if agent_spec.model is not None and _model_config_name(agent_spec.model) == old_name:
+            agent_spec.model = requested_model.model_copy(deep=True)
+
+
+__all__ = ["TeamAgent", "team_member_execution_subject", "team_reviewer_execution_subject",
+           "agent_model", "requested_session_model", "requested_session_model_name", "session_model_identity"]

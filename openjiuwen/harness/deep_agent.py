@@ -8,7 +8,7 @@ import copy
 import os
 import uuid
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, ExitStack, aclosing, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -75,10 +75,16 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.core.session import with_session
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
-from openjiuwen.core.session.stream.base import OutputSchema, StreamMode
+from openjiuwen.core.session.stream.base import (
+    BaseStreamMode,
+    OutputSchema,
+    StreamMode,
+    stream_mode_for_chunk,
+)
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.base import BaseAgent
+from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentCallbackEvent,
@@ -90,6 +96,22 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.extensions.observability.semconv import (
+    DEFAULT_EXECUTION_SUBJECT_ID,
+    GEN_AI_CONVERSATION_ID,
+    OJ_EXECUTION_SUBJECT_ID,
+)
+from openjiuwen.extensions.observability.span_context import (
+    TrajectoryExecution,
+    claim_trajectory_execution,
+    current_trajectory_execution,
+    finish_trajectory_execution,
+    get_root_span,
+    is_trajectory_execution_active,
+    is_trajectory_subject_suppressed,
+    trajectory_producer,
+)
+from openjiuwen.harness.execution_subject import current_execution_subject
 from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.image_modality_probe import (
@@ -105,6 +127,8 @@ from openjiuwen.harness.schema.config import (
     DeepAgentConfig,
     resolve_inner_react_max_iterations,
 )
+from openjiuwen.core.single_agent.tool_runtime import ToolRuntime, ToolTaskCompleted
+from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
     InputDispatchMode,
@@ -128,6 +152,7 @@ from openjiuwen.harness.schema.stop_condition import (
     StopConditionEvaluator,
 )
 from openjiuwen.harness.security.factory import build_permission_interrupt_rail
+from openjiuwen.harness.security.permission_key import DEFAULT_KEY
 from openjiuwen.harness.subagent_type import (
     canonical_subagent_key,
     normalize_subagent_type,
@@ -138,6 +163,8 @@ from openjiuwen.harness.task_loop.loop_coordinator import (
     LoopCoordinator,
 )
 from openjiuwen.harness.task_loop.loop_queues import (
+    FOLLOW_UP_ROUND_BOUNDARY_EVENT,
+    FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
     LoopQueues,
 )
 from openjiuwen.harness.task_loop.task_loop_controller import (
@@ -364,6 +391,7 @@ class DeepAgent(BaseAgent):
         self._registered_rails: List[AgentRail] = []
         self._loop_coordinator: Optional[LoopCoordinator] = None
         self._loop_controller: Optional[TaskLoopController] = None
+        self._retired_controller_cleanups: set[asyncio.Task[None]] = set()
         self._loop_session: Optional[Session] = None
         self._task_completion_rail: Optional[TaskCompletionRail] = None
         self._initialized = False
@@ -374,6 +402,9 @@ class DeepAgent(BaseAgent):
         self._bound_session_id: Optional[str] = None
         self._load_records: dict[str, LoadRecord] = {}
         self._active_agent_template: tuple[str, str] | None = None
+        # Keep the actual template configs by load ID, even while a package
+        # supplies the effective config with the same name.
+        self._expert_subagents: dict[str, tuple[SubAgentConfig, ...]] = {}
         self._session_toolkit: SessionToolkit | None = None
         self._pending_harness_configs: List[str] = []
         self._extension_bus = extension_bus
@@ -383,6 +414,11 @@ class DeepAgent(BaseAgent):
             event_bus=extension_bus,
         )
         self._interaction_session: Optional[Session] = None
+        self._background_notices: BackgroundNoticeArbiter | None = None
+        self._background_turn_wakeup: Callable[[str], None] | None = None
+        self._background_wakeup_requested = False
+        self._background_waiting_for_input = False
+        self._background_system_turns = 0
         self._interaction_phase = InteractionPhase.IDLE
         self._active_interaction_round: Optional[ActiveInteractionRound] = None
         self._event_manager = EventManager()
@@ -392,6 +428,8 @@ class DeepAgent(BaseAgent):
         self._interaction_supervisor_task: Optional[asyncio.Task[None]] = None
         self._interaction_forwarder_task: Optional[asyncio.Task[None]] = None
         self._interaction_round_task: Optional[asyncio.Task[None]] = None
+        self._interaction_trajectory_execution: TrajectoryExecution | None = None
+        self._retained_trajectory_execution: TrajectoryExecution | None = None
         self._interaction_emit_tasks: set[asyncio.Task[Any]] = set()
         self._interaction_round_forwarded: Optional[asyncio.Event] = None
         self._interaction_start_lock = asyncio.Lock()
@@ -563,31 +601,24 @@ class DeepAgent(BaseAgent):
         """
         return config.tool_owner_id or config.card.id
 
+    @staticmethod
+    def _partition_event_subagents(config: DeepAgentConfig) -> DeepAgentConfig:
+        """Separate startup declarations from static entries on both build and reload."""
+        if config.subagent_registration_mode != "event":
+            return config
+
+        from openjiuwen.harness.schema.config import SubAgentConfig
+
+        events = config.event_subagent_configs
+        if events is None:
+            events = [item for item in config.subagents or [] if isinstance(item, SubAgentConfig)]
+        event_ids = {id(item) for item in events}
+        static = [item for item in config.subagents or [] if id(item) not in event_ids]
+        return replace(config, subagents=static or None, event_subagent_configs=list(events))
+
     def _initial_configure(self, config: DeepAgentConfig) -> None:
         """First-time setup: persist config, create the inner ReActAgent, and queue rails."""
-        event_subagents: list[SubAgentConfig] = []
-        if config.subagent_registration_mode == "event":
-            from openjiuwen.harness.schema.config import SubAgentConfig
-
-            if config.event_subagent_configs is not None:
-                event_subagents = list(config.event_subagent_configs)
-            else:
-                event_subagents = [
-                    subagent
-                    for subagent in config.subagents or []
-                    if isinstance(subagent, SubAgentConfig)
-                ]
-            event_ids = {id(subagent) for subagent in event_subagents}
-            static_subagents = [
-                subagent
-                for subagent in config.subagents or []
-                if id(subagent) not in event_ids
-            ]
-            config = replace(
-                config,
-                subagents=static_subagents or None,
-                event_subagent_configs=event_subagents or None,
-            )
+        config = self._partition_event_subagents(config)
         self._deep_config = config
         # Exposure is an agent-level registration policy.  Configure it before
         # the factory adds ``config.tools`` and before rails can register their
@@ -604,7 +635,7 @@ class DeepAgent(BaseAgent):
 
         self._react_agent = self._create_react_agent()
         if config.subagent_registration_mode == "event":
-            for subagent in event_subagents:
+            for subagent in config.event_subagent_configs or []:
                 self._queue_subagent_registration(subagent)
         self._queue_pending_rails(config)
 
@@ -615,64 +646,103 @@ class DeepAgent(BaseAgent):
         cfg = config if config is not None else self._deep_config
         return resolve_language(None if cfg is None else cfg.language)
 
+    def _retire_event_subagent(self, item: SubAgentConfig) -> None:
+        """Release one startup binding without unregistering the shared dispatch rail."""
+        name = item.agent_card.name
+        if self.ability_manager.get(name) is item.agent_card:
+            self.ability_manager.remove(name)
+        # load_subagent_config owns a single subagent and optionally the rail
+        # it bootstrapped. Its old load id must never unload a replacement.
+        for record in tuple(self._load_records.values()):
+            if record.source_uri is not None or record.load_id in self._expert_subagents:
+                continue
+            refs = [ref for ref in record.refs if ref.kind == ResourceKind.SUBAGENT]
+            if len(refs) == 1 and refs[0].identity == name:
+                self._load_records.pop(record.load_id)
+                break
+
+    def _iter_expert_subagents(self) -> Iterator[SubAgentConfig]:
+        for children in self._expert_subagents.values():
+            yield from children
+
+    def _expert_subagent(self, name: str) -> SubAgentConfig | None:
+        """Find the original child of a still-loaded template, even during an override."""
+        return next((child for child in self._iter_expert_subagents() if child.agent_card.name == name), None)
+
+    def _loaded_non_expert_subagent_names(self) -> set[str]:
+        names: set[str] = set()
+        for record in self._load_records.values():
+            if record.load_id in self._expert_subagents:
+                continue
+            names.update(ref.identity for ref in record.refs if ref.kind == ResourceKind.SUBAGENT)
+        return names
+
     def _prepare_event_subagent_hot_reconfigure(
         self,
         config: DeepAgentConfig,
         previous_config: Optional[DeepAgentConfig],
     ) -> DeepAgentConfig:
-        """Preserve registered event sub-agents while queueing new ones.
-
-        ``load_subagent_config`` appends the event payload to the live config.
-        A later hot reconfigure receives the provider's static subset, so
-        replacing ``_deep_config`` directly would hide already-registered
-        event agents and duplicate them on the next initialization. Existing
-        identities remain authoritative; new identities are queued once.
-        """
-        if config.subagent_registration_mode != "event":
+        """Reconcile startup declarations, live bindings and pending registrations."""
+        was_event = previous_config is not None and previous_config.subagent_registration_mode == "event"
+        if not was_event and config.subagent_registration_mode != "event":
             return config
 
         from openjiuwen.harness.schema.config import SubAgentConfig
+        from openjiuwen.harness.subagent_compose import same_subagent_declaration
 
-        previous_event_names = {
-            item.agent_card.name
-            for item in (previous_config.event_subagent_configs or [])
-            if isinstance(item, SubAgentConfig)
-        } if previous_config is not None else set()
-        new_event_configs = [
-            item
-            for item in (config.event_subagent_configs or [])
-            if isinstance(item, SubAgentConfig)
-        ]
-        new_event_names = {item.agent_card.name for item in new_event_configs}
-        configured = list(config.subagents or [])
-        configured_names = {
-            item.agent_card.name
-            for item in configured
-            if isinstance(item, SubAgentConfig)
+        config = self._partition_event_subagents(config)
+        old_events = previous_config.event_subagent_configs if was_event else None
+        new_events = config.event_subagent_configs if config.subagent_registration_mode == "event" else None
+        previous = {item.agent_card.name: item for item in old_events or []}
+        desired = {item.agent_card.name: item for item in new_events or []}
+        experts = {item.agent_card.name: item for item in self._iter_expert_subagents()}
+        loaded = self._loaded_non_expert_subagent_names()
+        old_items = previous_config.subagents if previous_config is not None else None
+        # A partial reconfigure may have copied the live bindings from deep_config.
+        live_ids = {
+            id(item) for item in old_items or []
+            if isinstance(item, SubAgentConfig) and item.agent_card.name in previous
         }
-
-        # Keep the already-bound copy (including any provider-resolved runtime
-        # handles) for identities that remain event-managed in the new config.
-        if previous_config is not None:
-            for item in previous_config.subagents or []:
-                if not isinstance(item, SubAgentConfig):
+        # A partial refresh can also carry a template child in the static list.
+        live_ids.update(id(item) for item in experts.values())
+        configured = [item for item in config.subagents or [] if id(item) not in live_ids]
+        configured_names = {registered_subagent_name(item) for item in configured}
+        for item in old_items or []:
+            name = registered_subagent_name(item)
+            if experts.get(name) is item:
+                continue
+            if id(item) in live_ids:
+                # Compare the original declarations, not the snapshot transformed
+                # by agent.register. Changing a prompt within one package counts.
+                if not same_subagent_declaration(previous[name], desired.get(name)):
+                    self._retire_event_subagent(item)
                     continue
-                name = item.agent_card.name
-                if name in previous_event_names and name in new_event_names and name not in configured_names:
-                    configured.append(item)
-                    configured_names.add(name)
+            elif name not in loaded:
+                continue
+            # Keep independent runtime loads, which are absent from the host roster.
+            if name not in configured_names:
+                configured.append(item)
+                configured_names.add(name)
 
-        pending_names = {
-            item.agent_card.name
-            for item in self._pending_subagent_registrations
-            if isinstance(item, SubAgentConfig)
-        }
-        for item in new_event_configs:
-            name = item.agent_card.name
-            if name not in previous_event_names and name not in pending_names:
+        # The new roster wins. Restore only children of still-loaded experts,
+        # never the previous effective config of an uninstalled package.
+        for name, child in experts.items():
+            bound = self.ability_manager.get(name)
+            if name in configured_names:
+                if bound is child.agent_card:
+                    self.ability_manager.remove(name)
+                continue
+            if bound is None:
+                self.ability_manager.add(child.agent_card, expose_agent_cards=False)
+            # A queued replacement can still be denied. Keep the expert live
+            # until we actually attempt the registration.
+            configured.append(child)
+
+        # Replace the FIFO: a suspended registration still owns its old queue.
+        self._pending_subagent_registrations = []
+        for name, item in desired.items():
+            if name not in configured_names:
                 self._queue_subagent_registration(item)
-                pending_names.add(name)
-
         return replace(config, subagents=configured or None)
 
     def _hot_reconfigure(
@@ -1202,6 +1272,11 @@ class DeepAgent(BaseAgent):
                 model_name=model_name,
                 host=config.permission_host,
                 workspace_root=ws_root,
+                # 实例级 key：缺省时所有 DeepAgent 共享 manager 的 ``default``
+                # 槽，后构造的实例会整体替换仍在运行的实例的策略，且 default
+                # 槽不会随 uninit 清理（tool_security_rail._release_registration）。
+                # 段式风格与 permission_key.make_key 一致。
+                permission_key=f"{DEFAULT_KEY}/agent:{self._instance_id}",
             )
             if prail is not None:
                 self._pending_rails.append(prail)
@@ -1284,20 +1359,78 @@ class DeepAgent(BaseAgent):
         )
 
         while self._pending_subagent_registrations:
-            config = self._pending_subagent_registrations[0]
+            pending = self._pending_subagent_registrations
+            config = pending[0]
             prepared = prepare_agent_register_input(
                 AgentRegisterInput.from_subagent_config(config),
             )
-            await self._extension_bus.trigger(
-                Event(
-                    AGENT_REGISTER,
-                    prepared,
-                ),
-                trigger_context=AgentRegisterTriggerContext(agent=self),
-            )
+            name = config.agent_card.name
+            expert = self._expert_subagent(name)
+            if expert is not None and self.ability_manager.get(name) is not expert.agent_card:
+                expert = None
+            if expert is not None:
+                self.ability_manager.remove(name)
+                self._deep_config.subagents = [
+                    item for item in self._deep_config.subagents or () if item is not expert
+                ] or None
+            result = None
+            try:
+                result = await self._extension_bus.trigger(
+                    Event(AGENT_REGISTER, prepared),
+                    trigger_context=AgentRegisterTriggerContext(agent=self),
+                )
+            finally:
+                # A later reload owns its own roster. Never resurrect an unloaded
+                # expert, or undo a successful dispose of a preset.
+                if expert is not None and pending is self._pending_subagent_registrations:
+                    if result is None or result.value is None or self.ability_manager.get(name) is None:
+                        self._restore_expert_subagent(expert)
             # Remove only after the event has completed successfully. A USER,
             # BUILTIN, or CORE failure leaves the item available for a retry.
-            del self._pending_subagent_registrations[0]
+            del pending[0]
+            if pending is not self._pending_subagent_registrations and result.value is not None:
+                self._reconcile_late_subagent_registration(config, result.value.agent_card)
+
+    def _restore_expert_subagent(self, expert: SubAgentConfig) -> None:
+        """An outer handler can still deny a replacement after CORE bound it."""
+        from openjiuwen.harness.extension_binder import _bind_subagent
+
+        name = expert.agent_card.name
+        if self._expert_subagent(name) is not expert:
+            return
+        for item in self._deep_config.subagents or ():
+            if registered_subagent_name(item) == name:
+                if item is expert:
+                    return
+                self._retire_event_subagent(item)
+                self._deep_config.subagents = [other for other in self._deep_config.subagents if other is not item]
+                break
+        _bind_subagent(self, expert)
+        self._refresh_subagent_tool_descriptions()
+
+    def _reconcile_late_subagent_registration(self, declaration: SubAgentConfig, card: AgentCard) -> None:
+        """A reload may have run inside agent.register, before or after the bind."""
+        from openjiuwen.harness.subagent_compose import same_subagent_declaration
+
+        config = self._deep_config
+        if config is None or self.ability_manager.get(card.name) is not card:
+            return
+        if config.subagent_registration_mode == "event" and any(
+            same_subagent_declaration(declaration, item) for item in config.event_subagent_configs or ()
+        ):
+            for index, item in enumerate(self._pending_subagent_registrations):
+                if same_subagent_declaration(declaration, item):
+                    del self._pending_subagent_registrations[index]
+                    break
+            return
+
+        # The old handler finished binding after reload had dropped its declaration.
+        for item in config.subagents or []:
+            if getattr(item, "agent_card", None) is card:
+                self._retire_event_subagent(item)
+                config.subagents = [other for other in config.subagents if other is not item] or None
+                self._refresh_subagent_tool_descriptions()
+                break
 
     def _build_online_training_rail_from_env(self) -> AgentRail | None:
         """Build the env-selected online training Rail without duplicating existing rails."""
@@ -1687,7 +1820,12 @@ class DeepAgent(BaseAgent):
                 if result.is_err():
                     raise result.msg()
             else:
-                if existing_config.model_dump() != mcp_config.model_dump():
+                # Connection identity only: ``allowed_tools`` is a per-agent policy,
+                # so two agents may share one server_id with different allowlists.
+                if (
+                    existing_config.model_dump(exclude={"allowed_tools"})
+                    != mcp_config.model_dump(exclude={"allowed_tools"})
+                ):
                     raise build_error(
                         StatusCode.RESOURCE_MCP_SERVER_ADD_ERROR,
                         server_config=mcp_config,
@@ -2062,6 +2200,15 @@ class DeepAgent(BaseAgent):
                     fork_for_agent() if callable(fork_for_agent) else rail
                 )
 
+        # Templates and extensions both carry package origins. Only a roster
+        # extension inherits the live operation for its default session workspace.
+        if spec.origin in (None, "preset") or self._expert_subagent(spec.agent_card.name) is spec:
+            sys_operation = spec.sys_operation if spec.workspace is not None else None
+        else:
+            from openjiuwen.harness.subagent_compose import resolve_extension_operation
+
+            sys_operation = resolve_extension_operation(spec, self._deep_config.sys_operation)
+
         create_kwargs = {
             "model": spec.model or self._deep_config.model,
             "tool_call_timeouts": self._deep_config.tool_call_timeouts,
@@ -2091,11 +2238,7 @@ class DeepAgent(BaseAgent):
                 if spec.backend is not None
                 else self._deep_config.backend
             ),
-            "sys_operation": (
-                spec.sys_operation
-                if spec.sys_operation is not None and spec.workspace is not None
-                else None
-            ),
+            "sys_operation": sys_operation,
             "language": (
                 spec.language
                 if spec.language is not None
@@ -2495,6 +2638,89 @@ class DeepAgent(BaseAgent):
         if session is not None:
             get_agent_runtime().bind(session.get_session_id(), self)
 
+    @staticmethod
+    def _trajectory_subject_key(session: Session) -> tuple[str, str]:
+        subject = current_execution_subject()
+        session_id = (subject.session_id if subject is not None else "") or session.get_session_id()
+        root = get_root_span(session_id=session_id)
+        root_subject_id = ""
+        if root is not None:
+            session_id = str(root.attributes.get(GEN_AI_CONVERSATION_ID) or session_id)
+            root_subject_id = str(root.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "")
+        subject_id = subject.subject_id if subject is not None else (root_subject_id or DEFAULT_EXECUTION_SUBJECT_ID)
+        return session_id, subject_id
+
+    @contextmanager
+    def _direct_trajectory_execution(self, session: Session | None) -> Iterator[None]:
+        if session is None:
+            yield
+            return
+        key = self._trajectory_subject_key(session)
+        if is_trajectory_subject_suppressed(key):
+            yield
+            return
+        current = current_trajectory_execution()
+        if current is not None and current.key == key and is_trajectory_execution_active(current):
+            yield
+            return
+        execution = None
+        retained = self._retained_trajectory_execution
+        if retained is not None and retained.key == key:
+            self._retained_trajectory_execution = None
+            if is_trajectory_execution_active(retained):
+                execution = retained
+        if execution is None:
+            execution = claim_trajectory_execution(*key)
+        if execution is None:
+            with trajectory_producer(None, suppress_key=key):
+                yield
+            return
+        try:
+            with trajectory_producer(execution):
+                yield
+        finally:
+            if self._has_pending_session_spawn() and is_trajectory_execution_active(execution):
+                displaced = self._retained_trajectory_execution
+                self._retained_trajectory_execution = execution
+                if displaced != execution:
+                    # Finishing the displaced owner lets its registered producers drain.
+                    self._finish_retained_trajectory_execution(displaced)
+            else:
+                finish_trajectory_execution(execution)
+
+    def _ensure_interaction_trajectory_execution(self, session: Session) -> TrajectoryExecution | None:
+        key = self._trajectory_subject_key(session)
+        if is_trajectory_subject_suppressed(key):
+            return None
+        execution = self._interaction_trajectory_execution
+        if execution is not None and execution.key == key and is_trajectory_execution_active(execution):
+            return execution
+        self._finish_interaction_trajectory_execution(execution)
+        execution = claim_trajectory_execution(*key)
+        self._interaction_trajectory_execution = execution
+        return execution
+
+    def _finish_interaction_trajectory_execution(self, execution: TrajectoryExecution | None) -> None:
+        if execution is not None:
+            if self._interaction_trajectory_execution == execution:
+                self._interaction_trajectory_execution = None
+            finish_trajectory_execution(execution)
+
+    def _finish_retained_trajectory_execution(self, execution: TrajectoryExecution | None) -> None:
+        if execution is not None:
+            if self._retained_trajectory_execution == execution:
+                self._retained_trajectory_execution = None
+            finish_trajectory_execution(execution)
+
+    async def _run_trajectory_round(
+        self,
+        work: RoundWorkItem,
+        execution: TrajectoryExecution | None,
+        suppress_key: tuple[str, str] | None,
+    ) -> None:
+        with trajectory_producer(execution, suppress_key=suppress_key):
+            await self._execute_round(work)
+
     def add_rail(self, rail: AgentRail) -> "DeepAgent":
         """Synchronously queue a rail for registration.
 
@@ -2806,11 +3032,7 @@ class DeepAgent(BaseAgent):
             spec = load_agent_template_package(manifest_path)
             ctx = self._new_extension_context(context)
             ctx.extras["source_root"] = str(manifest_path.parent)
-            ctx.extras["_parent_model"] = self.deep_config.model
-            parts = resolve_agent_template_parts(spec, ctx)
-            record = await self._apply_extension_parts(parts, source_uri=str(manifest_path))
-            self._active_agent_template = (record.load_id, spec.agent_card.name)
-            return record
+            return await self._apply_agent_template(spec, ctx, source_uri=str(manifest_path))
         except Exception as exc:
             raise build_error(
                 StatusCode.DEEPAGENT_LOAD_AGENT_TEMPLATE_ERROR,
@@ -2833,17 +3055,24 @@ class DeepAgent(BaseAgent):
         """
         try:
             ctx = self._new_extension_context(context)
-            ctx.extras["_parent_model"] = self.deep_config.model
-            parts = resolve_agent_template_parts(spec, ctx)
-            record = await self._apply_extension_parts(parts, source_uri=None)
-            self._active_agent_template = (record.load_id, spec.agent_card.name)
-            return record
+            return await self._apply_agent_template(spec, ctx, source_uri=None)
         except Exception as exc:
             raise build_error(
                 StatusCode.DEEPAGENT_LOAD_AGENT_TEMPLATE_ERROR,
                 error_msg=str(exc),
                 cause=exc,
             ) from exc
+
+    async def _apply_agent_template(
+        self, spec: AgentTemplateSpec, ctx: BuildContext, *, source_uri: str | None,
+    ) -> LoadRecord:
+        ctx.extras["_parent_model"] = self.deep_config.model
+        parts = resolve_agent_template_parts(spec, ctx)
+        record = await self._apply_extension_parts(parts, source_uri=source_uri)
+        if parts.subagents:
+            self._expert_subagents[record.load_id] = tuple(parts.subagents)
+        self._active_agent_template = (record.load_id, spec.agent_card.name)
+        return record
 
     async def load_plugin_ability(
         self,
@@ -2902,12 +3131,15 @@ class DeepAgent(BaseAgent):
         are applied; the caller's ``record.refs`` are ignored.
         """
         try:
-            from openjiuwen.harness.extension_binder import unapply_extension_hot
+            from openjiuwen.harness.extension_binder import template_unload_refs, unapply_extension_hot
 
             owned = self._load_records.get(record.load_id)
             if owned is None:
                 return []
-            labels = await unapply_extension_hot(self, owned.refs)
+            children = self._expert_subagents.get(record.load_id)
+            refs = template_unload_refs(self, owned.refs, children) if children else owned.refs
+            labels = await unapply_extension_hot(self, refs)
+            self._expert_subagents.pop(record.load_id, None)
             self._load_records.pop(record.load_id, None)
             if (
                 self._active_agent_template is not None
@@ -3498,22 +3730,33 @@ class DeepAgent(BaseAgent):
 
     async def _force_cleanup_controller(self) -> None:
         """Force cleanup of existing controller (on session switch)."""
-        if self._loop_controller is None:
+        controller = self._loop_controller
+        if controller is None:
             return
 
         self._log_loop("forcing controller cleanup due to session switch")
 
         loop_session = self._loop_session
+        retained_execution = self._retained_trajectory_execution
         if loop_session is not None:
             try:
-                await self._loop_controller.unbind_session(loop_session)
+                await controller.unbind_session(loop_session)
             except Exception as e:
                 logger.warning(f"unbind_session failed during force cleanup: {e}")
 
         try:
-            await self._loop_controller.stop()
+            await controller.stop()
         except Exception as e:
             logger.warning(f"controller.stop() failed during force cleanup: {e}")
+            if retained_execution is not None:
+                # Transfer responsibility for the old token to the shutdown task.
+                if self._retained_trajectory_execution == retained_execution:
+                    self._retained_trajectory_execution = None
+                cleanup = asyncio.create_task(self._release_trajectory_after_shutdown(controller, retained_execution))
+                self._retired_controller_cleanups.add(cleanup)
+                cleanup.add_done_callback(self._retired_controller_cleanups.discard)
+        else:
+            self._finish_retained_trajectory_execution(retained_execution)
 
         if loop_session is not None:
             get_agent_runtime().unbind(loop_session.get_session_id(), self)
@@ -3521,6 +3764,21 @@ class DeepAgent(BaseAgent):
         self._loop_controller = None
         self._loop_session = None
         self._bound_session_id = None
+
+    @staticmethod
+    async def _release_trajectory_after_shutdown(
+        controller: TaskLoopController,
+        execution: TrajectoryExecution,
+    ) -> None:
+        """Finish the captured trajectory only after the retired scheduler drains."""
+        scheduler = controller.task_scheduler
+        if scheduler is not None:
+            try:
+                await scheduler.stop_and_wait_for_tasks()
+            except Exception:
+                logger.warning("Could not confirm task shutdown during force cleanup", exc_info=True)
+                return
+        finish_trajectory_execution(execution)
 
     @staticmethod
     def _log_loop(msg: str, detail: str = "") -> None:
@@ -3641,28 +3899,51 @@ class DeepAgent(BaseAgent):
 
                 from openjiuwen.harness.moa.state import active_moa_input_origin
 
-                origin_token = active_moa_input_origin.set("internal") if outer_round > 1 else None
-                try:
-                    await controller.submit_round(
-                        session, current_query,
-                        is_follow_up=is_follow_up,
-                        run_kind=modified.run_kind,
-                        run_context=round_run_context,
-                        turn_number=modified.turn_number,
+                follow_up_source = (
+                    self._resolve_follow_up_source(
+                        current_query,
+                        controller=controller,
                     )
-                finally:
-                    if origin_token is not None:
-                        active_moa_input_origin.reset(origin_token)
-                result = await controller.wait_round_completion(timeout=timeout)
-
-                result_type = result.get("result_type", "N/A")
-                output_preview = str(result.get("output", ""))[:200]
-                self._log_loop(
-                    f"round={outer_round} completed, result_type={result_type}",
-                    f", output={output_preview}",
+                    if is_follow_up
+                    else None
                 )
+                if follow_up_source:
+                    await self._write_follow_up_round_boundary(
+                        session,
+                        phase="start",
+                        source=follow_up_source,
+                    )
+                try:
+                    origin_token = active_moa_input_origin.set("internal") if outer_round > 1 else None
+                    try:
+                        await controller.submit_round(
+                            session, current_query,
+                            is_follow_up=is_follow_up,
+                            run_kind=modified.run_kind,
+                            run_context=round_run_context,
+                            turn_number=modified.turn_number,
+                            trajectory_key=self._trajectory_subject_key(session),
+                        )
+                    finally:
+                        if origin_token is not None:
+                            active_moa_input_origin.reset(origin_token)
+                    result = await controller.wait_round_completion(timeout=timeout)
 
-                yield result
+                    result_type = result.get("result_type", "N/A")
+                    output_preview = str(result.get("output", ""))[:200]
+                    self._log_loop(
+                        f"round={outer_round} completed, result_type={result_type}",
+                        f", output={output_preview}",
+                    )
+
+                    yield result
+                finally:
+                    if follow_up_source:
+                        await self._write_follow_up_round_boundary(
+                            session,
+                            phase="end",
+                            source=follow_up_source,
+                        )
 
                 coordinator.increment_iteration()
                 coordinator.set_last_result(result)
@@ -3770,7 +4051,6 @@ class DeepAgent(BaseAgent):
         self,
         ctx: AgentCallbackContext,
         session: Optional[Session],
-        stream_modes: Optional[List[StreamMode]],
     ) -> AsyncIterator[Any]:
         """Stream the outer task loop with per-token chunks.
 
@@ -3787,12 +4067,10 @@ class DeepAgent(BaseAgent):
         Args:
             ctx: Callback context with InvokeInputs.
             session: Current session.
-            stream_modes: Stream mode filters.
 
         Yields:
             OutputSchema chunks (llm_reasoning / llm_output / answer).
         """
-        _ = stream_modes
         if session is None:
             raise build_error(
                 StatusCode.DEEPAGENT_RUNTIME_ERROR,
@@ -3869,6 +4147,52 @@ class DeepAgent(BaseAgent):
             if self._stream_process_task is task:
                 self._stream_process_task = None
 
+    @staticmethod
+    def _resolve_follow_up_source(
+        query: Any,
+        *,
+        controller: Any = None,
+    ) -> Optional[str]:
+        """Resolve an optional producer tag for a follow-up round."""
+        if isinstance(query, str):
+            consumer = getattr(controller, "consume_follow_up_source", None)
+            if callable(consumer):
+                source = consumer(query)
+                if source:
+                    return str(source)
+            if "unified_evolution_self_check_followup" in query:
+                return FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+        return None
+
+    @staticmethod
+    async def _write_follow_up_round_boundary(
+        session: Optional[Session],
+        *,
+        phase: str,
+        source: str,
+    ) -> None:
+        """Emit an ordered in-band marker bracketing a tagged follow-up round."""
+        if session is None:
+            return
+        write_stream = getattr(session, "write_stream", None)
+        if not callable(write_stream):
+            return
+        try:
+            await write_stream(
+                OutputSchema(
+                    type=FOLLOW_UP_ROUND_BOUNDARY_EVENT,
+                    index=0,
+                    payload={"phase": phase, "source": source},
+                )
+            )
+        except Exception:
+            logger.debug(
+                "[DeepAgent] unable to write follow_up_round_boundary phase=%s source=%s",
+                phase,
+                source,
+                exc_info=True,
+            )
+
     async def _write_round_result_to_stream(
         self,
         result: Dict[str, Any],
@@ -3893,7 +4217,6 @@ class DeepAgent(BaseAgent):
         self,
         ctx: AgentCallbackContext,
         session: Optional[Session],
-        stream_modes: Optional[List[StreamMode]],
         *, host_iteration_limit: int | None = None,
     ) -> AsyncIterator[Any]:
         """Stream from inner ReActAgent exactly once."""
@@ -3935,7 +4258,7 @@ class DeepAgent(BaseAgent):
             # branch below retains its existing call and stream semantics.
             try:
                 async with aclosing(self._react_agent.stream(
-                    effective_inputs, session, stream_modes,
+                    effective_inputs, session, None,
                     _background_task_lifecycle=lifecycle,
                 )) as chunks:
                     async for chunk in chunks:
@@ -3948,7 +4271,7 @@ class DeepAgent(BaseAgent):
             return
 
         async with aclosing(self._react_agent.stream(
-            effective_inputs, session, stream_modes,
+            effective_inputs, session, None,
         )) as chunks:
             async for chunk in chunks:
                 yield chunk
@@ -4051,7 +4374,7 @@ class DeepAgent(BaseAgent):
             and self._deep_config.enable_task_loop
             and host_iteration_limit is None
         )
-        with self._invocation_log_context(session):
+        with self._invocation_log_context(session), self._direct_trajectory_execution(session):
             ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
             if self._deep_config is not None and not self._deep_config.enable_task_loop:
                 ctx.bind_steering_queue(asyncio.Queue())
@@ -4112,17 +4435,17 @@ class DeepAgent(BaseAgent):
         session: Optional[Session] = None,
         stream_modes: Optional[List[StreamMode]] = None,
     ) -> AsyncIterator[Any]:
-        """Stream in this task so rails finish only after delivered chunks."""
-        async with aclosing(self._stream_with_context(inputs, session, stream_modes)) as chunks:
-            async for chunk in chunks:
-                yield chunk
+        """Yield subscribed channels while the turn lifecycle consumes the complete stream."""
+        async with aclosing(self._stream_with_context(inputs, session)) as chunks:
+            async for mode, chunk in chunks:
+                if stream_modes is None or mode in stream_modes:
+                    yield chunk
 
     async def _stream_with_context(
         self,
         inputs: Any,
         session: Optional[Session] = None,
-        stream_modes: Optional[List[StreamMode]] = None,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncIterator[tuple[BaseStreamMode | None, Any]]:
         """Stream execute DeepAgent in single-round or task-loop mode."""
         await self._ensure_initialized()
         await self._drain_pending_harness_configs()
@@ -4143,7 +4466,7 @@ class DeepAgent(BaseAgent):
             and self._deep_config.enable_task_loop
             and host_iteration_limit is None
         )
-        with self._invocation_log_context(session):
+        with self._invocation_log_context(session), self._direct_trajectory_execution(session):
             ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
             if self._deep_config is not None and not self._deep_config.enable_task_loop:
                 ctx.bind_steering_queue(asyncio.Queue())
@@ -4178,13 +4501,18 @@ class DeepAgent(BaseAgent):
                         task_loop_enabled
                         and not self._is_resume_input(invoke_inputs)
                     ):
-                        chunks = self._run_task_loop_stream(ctx, session, stream_modes)
+                        chunks = self._run_task_loop_stream(ctx, session)
                     else:
                         chunks = self._run_single_round_stream(
-                            ctx, session, stream_modes, host_iteration_limit=host_iteration_limit,
+                            ctx, session, host_iteration_limit=host_iteration_limit,
                         )
                     async with aclosing(chunks):
                         async for chunk in chunks:
+                            # A trace or custom event can use the same type label as an answer or interrupt.
+                            mode = stream_mode_for_chunk(chunk)
+                            if mode in (BaseStreamMode.TRACE, BaseStreamMode.CUSTOM):
+                                yield mode, chunk
+                                continue
                             chunk_result = self._result_from_stream_chunk(chunk, stream_output_parts)
                             if chunk_result is not None:
                                 stream_result = chunk_result
@@ -4200,7 +4528,7 @@ class DeepAgent(BaseAgent):
                                         proposal_owner.suspend_work(proposal_binding.identity)
                                     stream_result = None
                                     terminal_chunk = None
-                                yield chunk
+                                yield mode, chunk
 
                     if stream_result is None and stream_output_parts and not interrupted:
                         stream_result = {
@@ -4222,7 +4550,7 @@ class DeepAgent(BaseAgent):
                         await session.post_run()
                 proposal_succeeded = True
                 if invoke_inputs.result is not None:
-                    yield self._finalized_answer_chunk(terminal_chunk, invoke_inputs.result)
+                    yield BaseStreamMode.OUTPUT, self._finalized_answer_chunk(terminal_chunk, invoke_inputs.result)
             finally:
                 if proposal_binding is not None:
                     proposal_result = invoke_inputs.result
@@ -4474,6 +4802,7 @@ class DeepAgent(BaseAgent):
         proposal_succeeded = False
         proposal_result = None
         next_work = None
+        waiting_for_input: bool | None = None
         binding_new_turn = False
         self._invoke_active = True
         try:
@@ -4495,6 +4824,8 @@ class DeepAgent(BaseAgent):
             ctx = AgentCallbackContext(
                 agent=self, inputs=invoke_inputs, session=session
             )
+            if work.kind == "background":
+                ctx.extra["background_system_turn"] = True
             async with ctx.lifecycle(
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
@@ -4505,30 +4836,53 @@ class DeepAgent(BaseAgent):
                 await self._bind_turn_state(ctx, session, is_resume_input)
                 binding_new_turn = False
                 await self._sync_expert_role_attachment(invoke_inputs, session)
-                if is_resume_input:
-                    result = await self._run_single_round_invoke(
-                        ctx,
+                follow_up_source = (
+                    self._resolve_follow_up_source(work.query, controller=controller)
+                    if (work.is_follow_up and not is_resume_input)
+                    else None
+                )
+                if follow_up_source:
+                    await self._write_follow_up_round_boundary(
                         session,
-                        streaming=True,
+                        phase="start",
+                        source=follow_up_source,
                     )
-                else:
-                    await controller.submit_round(
-                        session,
-                        str(work.query),
-                        is_follow_up=work.is_follow_up,
-                        run_kind=invoke_inputs.run_kind,
-                        run_context=invoke_inputs.run_context,
-                        task_id=task_id,
-                        turn_number=invoke_inputs.turn_number,
-                    )
-                    timeout = (
-                        self._deep_config.completion_timeout
-                        if self._deep_config
-                        else 600.0
-                    )
-                    result = await controller.wait_round_completion(timeout=timeout)
-                result = await self._trigger_turn_complete(ctx, session, result)
-                await self._write_round_result_to_stream(result, session)
+                try:
+                    if is_resume_input:
+                        result = await self._run_single_round_invoke(
+                            ctx,
+                            session,
+                            streaming=True,
+                        )
+                    else:
+                        await controller.submit_round(
+                            session,
+                            str(work.query),
+                            is_follow_up=work.is_follow_up,
+                            run_kind=invoke_inputs.run_kind,
+                            run_context=invoke_inputs.run_context,
+                            task_id=task_id,
+                            turn_number=invoke_inputs.turn_number,
+                            resume_continuation=work.kind == "background",
+                            trajectory_key=self._trajectory_subject_key(session),
+                        )
+                        timeout = (
+                            self._deep_config.completion_timeout
+                            if self._deep_config
+                            else 600.0
+                        )
+                        result = await controller.wait_round_completion(timeout=timeout)
+                    # The round has resolved its input state even if output delivery later fails.
+                    waiting_for_input = result.get("result_type") == "interrupt"
+                    result = await self._trigger_turn_complete(ctx, session, result)
+                    await self._write_round_result_to_stream(result, session)
+                finally:
+                    if follow_up_source:
+                        await self._write_follow_up_round_boundary(
+                            session,
+                            phase="end",
+                            source=follow_up_source,
+                        )
                 invoke_inputs.result = result
                 proposal_result = result
                 next_work = (
@@ -4546,12 +4900,13 @@ class DeepAgent(BaseAgent):
             self.save_state(session)
             self.clear_state(session)
             proposal_succeeded = True
-            return RoundOutcome(next_work=next_work)
+            return RoundOutcome(next_work=next_work, waiting_for_input=waiting_for_input)
         except Exception as exc:
             logger.exception("[DeepAgent] interaction round execution failed")
             return RoundOutcome(
                 error_code=_TURN_START_FAILED if binding_new_turn else "round_execution_error",
                 error_message=str(exc) or "interaction round execution failed",
+                waiting_for_input=waiting_for_input,
             )
         finally:
             if proposal_binding is not None:
@@ -4707,6 +5062,13 @@ class DeepAgent(BaseAgent):
                     language=goal_language,
                 )
                 self._interaction_started = True
+                if isinstance(self._react_agent, ReActAgent):
+                    manager = self._react_agent.ability_manager
+                    background_runtime = ToolRuntime(manager.tool_registry)
+                    self._background_notices = BackgroundNoticeArbiter(sid, background_runtime)
+                    background_runtime.set_task_completed_callback(self.deliver_background_notification)
+                    manager.attach_tool_runtime(background_runtime)
+                    self._react_agent.background_notices = self._background_notices
                 self._interaction_forwarder_task = asyncio.create_task(
                     self._forward_session_stream(), name=f"interaction_forwarder[{sid}]"
                 )
@@ -4728,6 +5090,53 @@ class DeepAgent(BaseAgent):
                 get_agent_runtime().unbind(sid, self)
                 raise
 
+    def set_background_turn_wakeup_callback(self, callback: Callable[[str], None] | None) -> None:
+        """For single-request hosts, request a fresh reader rather than reusing an old one."""
+        self._background_turn_wakeup = callback
+        self._background_wakeup_requested = False
+        if self._is_interaction_running():
+            self._notify_work()
+
+    def has_pending_background_notices(self) -> bool:
+        return self._background_notices is not None and self._background_notices.has_pending()
+
+    def _background_round_eligible(self) -> bool:
+        return self.has_pending_background_notices() and not self._background_waiting_for_input
+
+    def _sync_background_input_state(self, session: Session, outcome: RoundOutcome | None) -> None:
+        """Use the round result, or check for a pending interrupt after failure or cancellation."""
+        if outcome is not None and outcome.waiting_for_input is not None:
+            self._background_waiting_for_input = outcome.waiting_for_input
+        elif outcome is None or outcome.error_code is not None:
+            # ReAct may have consumed the reply or committed another interrupt
+            # before the model or the output stream failed.
+            try:
+                self._background_waiting_for_input = session.get_state(INTERRUPTION_KEY) is not None
+            except Exception:
+                logger.warning("[DeepAgent] Cannot read interrupt state, keeping previous input status", exc_info=True)
+
+    def _request_background_output(self) -> None:
+        callback, notices = self._background_turn_wakeup, self._background_notices
+        if callback is None or notices is None or self._background_wakeup_requested:
+            return
+        if not self._background_round_eligible() or self._event_manager.has_pending_work():
+            return
+        self._background_wakeup_requested = True
+        try:
+            callback(notices.session_id)
+        except Exception:
+            self._background_wakeup_requested = False
+            logger.exception("[DeepAgent] background output wakeup failed")
+
+    def deliver_background_notification(self, event: ToolTaskCompleted) -> None:
+        """Publish a framework completion to this interaction's session queue."""
+        notices = self._background_notices
+        already_pending = notices is not None and notices.has_pending()
+        if notices is not None and self._is_interaction_running() and notices.publish(event):
+            if not already_pending:
+                self._background_wakeup_requested = False
+            self._notify_work()
+
     async def aclose(self) -> None:
         """Extend :meth:`BaseAgent.aclose` to session-scoped tasks, the wrapped
         react agent and subagents.
@@ -4748,6 +5157,7 @@ class DeepAgent(BaseAgent):
         idempotent, so hosts that already stopped before calling ``aclose``
         are fine.
         """
+        retained_execution = self._retained_trajectory_execution
         try:
             await self.stop()
         except Exception as exc:  # noqa: BLE001 - 释放路径不抛出
@@ -4781,6 +5191,8 @@ class DeepAgent(BaseAgent):
             logger.warning(
                 "[DeepAgent] aclose: subagent control release failed: %s", exc
             )
+        if not self._has_pending_session_spawn():
+            self._finish_retained_trajectory_execution(retained_execution)
 
     async def stop(self) -> None:
         """Serialize teardown with start and terminate this interaction runtime."""
@@ -4796,10 +5208,22 @@ class DeepAgent(BaseAgent):
         if not self._interaction_started:
             return
         interaction_session = self._interaction_session
+        notices = self._background_notices
+        self._background_notices = None
+        self._background_turn_wakeup = None
+        self._background_wakeup_requested = False
+        if notices is not None:
+            notices.close()
+            notices.runtime.set_task_completed_callback(None)
+            self._react_agent.background_notices = None
+            self._react_agent.ability_manager.attach_tool_runtime(None)
+        execution = self._interaction_trajectory_execution
         try:
             self._event_manager.discard_all_work()
             await self._interaction_output.shutdown()
             await self._cancel_active_round(reason="stop")
+            if notices is not None:
+                await notices.runtime.terminate_session(notices.session_id)
 
             for task in (self._interaction_supervisor_task, self._interaction_forwarder_task):
                 if task is not None and not task.done():
@@ -4834,10 +5258,14 @@ class DeepAgent(BaseAgent):
             self._active_interaction_round = None
             self._interaction_round_task = None
         finally:
+            # Admission is closed. Existing producers keep the window until they exit.
+            self._finish_interaction_trajectory_execution(execution)
             if interaction_session is not None:
                 get_agent_runtime().unbind(interaction_session.get_session_id(), self)
 
-    async def attach_output(self) -> Optional[InteractionOutputStream]:
+    async def attach_output(
+        self, *, background_request_id: str | None = None,
+    ) -> Optional[InteractionOutputStream]:
         """Claim the sole output reader for this interaction.
 
         Returns ``None`` when another consumer already holds the lease.
@@ -4852,8 +5280,22 @@ class DeepAgent(BaseAgent):
             self._ensure_interaction_running()
             async with self._interaction_control_lock:
                 self._ensure_interaction_running()
-                stream = await self._attach_output_locked()
+                if background_request_id is None:
+                    stream = await self._attach_output_locked()
+                else:
+                    if (
+                        not self._background_round_eligible()
+                        or self._active_interaction_round is not None
+                        or self._event_manager.has_pending_work()
+                    ):
+                        return None
+                    stream = await self._attach_output_locked(background_request_id=background_request_id)
                 self._ensure_interaction_running()
+                if stream is not None:
+                    if background_request_id is not None:
+                        self._background_wakeup_requested = False
+                    if self._background_round_eligible():
+                        self._notify_work()
                 if self.goal_manager is not None:
                     record = self._load_goal_record_locked()
                     if record is not None and record.status is GoalStatus.ACTIVE:
@@ -4913,6 +5355,7 @@ class DeepAgent(BaseAgent):
         async with self._interaction_control_lock:
             self._ensure_interaction_running()
             if is_resume_input:
+                self._background_system_turns = 0
                 self._event_manager.push_user(
                     RoundWorkItem.user(
                         request_id=request.request_id,
@@ -4933,6 +5376,7 @@ class DeepAgent(BaseAgent):
             except ValueError as exc:
                 raise ValueError(f"unsupported input dispatch mode: {request.mode}") from exc
 
+            self._background_system_turns = 0
             if mode is InputDispatchMode.STEER and self._active_interaction_round is not None:
                 if loop is None:
                     raise RuntimeError("active interaction round cannot accept steer without loop_controller")
@@ -5002,8 +5446,13 @@ class DeepAgent(BaseAgent):
             raise
         await context.__aexit__(None, None, None)
 
-    async def _attach_output_locked(self) -> Optional[InteractionOutputStream]:
-        lease = await self._interaction_output.attach()
+    async def _attach_output_locked(
+        self, *, background_request_id: str | None = None,
+    ) -> Optional[InteractionOutputStream]:
+        lease = await self._interaction_output.attach(
+            allow_background_rounds=background_request_id is not None or self._background_turn_wakeup is None,
+            background_request_id=background_request_id,
+        )
         return InteractionOutputStream(self, lease) if lease is not None else None
 
     async def next_output(self, lease: OutputLease) -> Optional[Any]:
@@ -5213,19 +5662,29 @@ class DeepAgent(BaseAgent):
     async def _supervisor_loop(self) -> None:
         try:
             while self._is_interaction_running():
-                if not self._interaction_output.has_consumer():
+                lease = self._interaction_output.current_lease()
+                if not self._interaction_output.has_consumer() or (lease is not None and lease.finishing):
                     if not self._try_transition_interaction_phase(InteractionPhase.IDLE):
                         return
                     self._interaction_wakeup.clear()
+                    self._request_background_output()
                     await self._interaction_wakeup.wait()
                     continue
 
-                work = self._event_manager.next_work()
-                if work is None:
-                    if not self._is_interaction_running():
-                        return
-                    await self._promote_loop_follow_ups()
+                work = None
+                if lease is None or lease.background_request_id is None:
                     work = self._event_manager.next_work()
+                    if work is None:
+                        await self._promote_loop_follow_ups()
+                        work = self._event_manager.next_work()
+                if work is None and lease is not None and lease.allow_background_rounds:
+                    if (
+                        self._background_round_eligible()
+                        and not self._event_manager.has_pending_work()
+                        and not self._has_loop_follow_up()
+                    ):
+                        request_id = lease.background_request_id or ("bg-turn-" + uuid.uuid4().hex)
+                        work = RoundWorkItem.background(request_id)
                 if work is None:
                     await self._close_idle_output_if_finished()
                     if not self._is_interaction_running():
@@ -5233,23 +5692,42 @@ class DeepAgent(BaseAgent):
                     if not self._try_transition_interaction_phase(InteractionPhase.IDLE):
                         return
                     self._interaction_wakeup.clear()
-                    if self._event_manager.has_pending_work():
-                        continue
+                    lease = self._interaction_output.current_lease()
+                    if lease is not None and not lease.finishing and lease.background_request_id is None:
+                        if self._event_manager.has_pending_work() or self._has_loop_follow_up():
+                            continue
+                        if lease.allow_background_rounds and self._background_round_eligible():
+                            continue
+                    self._request_background_output()
                     await self._interaction_wakeup.wait()
                     continue
 
-                self._interaction_round_task = asyncio.create_task(self._execute_round(work))
+                session = self._interaction_session
+                execution = self._ensure_interaction_trajectory_execution(session) if session is not None else None
+                suppress_key = (
+                    self._trajectory_subject_key(session) if session is not None and execution is None else None
+                )
+                self._interaction_round_task = asyncio.create_task(
+                    self._run_trajectory_round(work, execution, suppress_key),
+                    context=lease.execution_context if lease is not None else None,
+                )
                 await asyncio.wait({self._interaction_round_task})
                 if self._interaction_round_forwarded is not None:
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(self._interaction_round_forwarded.wait(), timeout=2.0)
                 self._interaction_round_task = None
                 self._interaction_round_forwarded = None
+                if lease is not None and lease.background_request_id is not None:
+                    await self._interaction_output.finish_current()
         except asyncio.CancelledError:
             logger.debug("[DeepAgent] supervisor cancelled")
         except Exception:
             logger.exception("[DeepAgent] supervisor failed")
             self._try_transition_interaction_phase(InteractionPhase.IDLE)
+
+    def _has_loop_follow_up(self) -> bool:
+        controller = self.loop_controller
+        return controller is not None and controller.has_follow_up() is True
 
     async def _promote_loop_follow_ups(self) -> None:
         controller = self.loop_controller
@@ -5271,9 +5749,22 @@ class DeepAgent(BaseAgent):
         async with self._interaction_control_lock:
             if not self._is_interaction_running():
                 return
+            lease = self._interaction_output.current_lease()
+            if lease is not None and lease.background_request_id is not None:
+                await self._interaction_output.finish_current()
+                return
             if self._should_keep_interaction_open_locked():
                 return
+            notices = self._background_notices
+            if lease is not None and lease.allow_background_rounds and not self._background_waiting_for_input:
+                if self._background_round_eligible() or (
+                    notices is not None and notices.runtime.has_detached_work(notices.session_id)
+                ):
+                    return
+            execution = self._interaction_trajectory_execution
             await self._interaction_output.finish_current()
+            if not self._has_pending_session_spawn():
+                self._finish_interaction_trajectory_execution(execution)
 
     def _should_keep_interaction_open_locked(self) -> bool:
         """Return whether the current output stream still owns live work.
@@ -5363,9 +5854,23 @@ class DeepAgent(BaseAgent):
         self._event_manager.mark_started(work)
         continuation_enqueued = False
         round_succeeded = False
+        notices = self._background_notices
+        background_turn = None
         try:
             if session is None or not self._interaction_output.has_consumer():
                 return
+            if work.kind == "background":
+                if not self._background_round_eligible() or self._event_manager.has_pending_work():
+                    return
+                self._background_system_turns += 1
+            elif work.kind == "user" and (not work.is_follow_up or isinstance(work.query, InteractiveInput)):
+                self._background_system_turns = 0
+            if notices is not None:
+                turn_limit = self._deep_config.max_background_system_turns if self._deep_config else 8
+                background_turn = notices.begin_turn(
+                    work.request_id or task_id, system=work.kind == "background",
+                    allow_background=self._background_system_turns < max(1, turn_limit),
+                )
             if work.kind == "goal":
                 if self.goal_manager is None:
                     return
@@ -5376,12 +5881,15 @@ class DeepAgent(BaseAgent):
                 if started is None:
                     return
 
-            outcome: RoundOutcome = await self.run_one_round(
-                work, task_id, session
-            )
+            outcome: RoundOutcome | None = None
+            try:
+                outcome = await self.run_one_round(work, task_id, session)
+            finally:
+                if self._is_interaction_running():
+                    self._sync_background_input_state(session, outcome)
             if not self._is_interaction_running():
                 return
-            if outcome.next_work is not None:
+            if outcome.next_work is not None and work.kind != "background":
                 self._event_manager.push_user(outcome.next_work)
                 continuation_enqueued = True
                 self._notify_work()
@@ -5406,6 +5914,8 @@ class DeepAgent(BaseAgent):
                 )
             )
         finally:
+            if background_turn is not None:
+                notices.end_turn(background_turn)
             owner = self._moa_scope_owner
             if owner is not None:
                 suspended = session is not None and owner.is_suspended(work, session.get_session_id())

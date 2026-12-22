@@ -89,11 +89,11 @@ async def plan_invoice(model):
         await runtime.aclose()
 ```
 
-- `plan(query, type="auto", context=...)` 是统一规划入口，默认值为 `auto`。使用当前注入模型选择直接回答、单项能力、多项能力协作、单专家或多专家。路由是 `plan()` 内部步骤，宿主不单独调用路由函数。`auto` 表示调用时自动选择策略，不会在宿主每条新任务开始时提前调用规划。
+- `plan(query, type="auto", context=...)` 是统一规划入口，默认值为 `auto`。使用当前注入模型选择直接回答、单项能力、多项能力协作、编排经验复用、单专家或多专家。路由是 `plan()` 的内部步骤，宿主决定调用时机。
 - 允许委派时，可分别验收的独立判断或修改优先并行。各分支可以共用资料和工具，合并验收在分支产出后进行。同一结果的多格式导出、批量转换或反复修订适合由主代理处理。
-- 自动结果始终包含 `execution_route`（`strategy`、选定的能力 ID、`reason`、`requires_planning`），`planned_graph` 可选。策略依次为 `direct_answer`、`single_capability`、`capability_workflow`、`single_expert`、`multi_expert`。单项能力由 `skill_ids` 或 `tool_ids` 指明；不含工具的多 Skill 工作流生成技能图，专家策略返回 `plan_kind=expert_tasks`，支持纯内联角色。直接回答、单项能力和含工具的工作流不要求图。工具只作为宿主上下文，不参与 Symphony 工具检索或建图。
+- 自动结果始终包含 `execution_route`（`strategy`、选定的能力 ID、`reason`、`requires_planning`），`planned_graph` 可选。`direct_answer` 直接回答，`single_capability` 用 `skill_ids` 或 `tool_ids` 指明一项能力，`capability_workflow` 在只选多项 Skill 时生成技能图。`compose_experience` 用 `experience_id` 指明一个已有组合，无需建图。`single_expert` 和 `multi_expert` 返回 `plan_kind=expert_tasks`，支持纯内联角色。工具只作为宿主上下文，不参与 Symphony 工具检索或建图。
 - 迁移自动结果的消费者时，改读 `execution_route.strategy`；原 `tier`、`execution_mode` 和 `initial_tier` 已移除。单节点计划按实际执行归一为单项能力或单专家，`initial_strategy` 记录归一前的策略。统一入口、显式类型及两类图的接口保持不变。
-- `context` 接受 `PlanningContext` 或等价字典，仅提供可见 `skills/experts/tools` 摘要、必选能力 ID 和宿主策略。省略时从配置目录获取 Skill/专家清单。宿主负责实时可见性，Core 在模型前过滤禁用 Skill 和专家 manifest 范围。自动规划传入 `candidate_ids` 时，路由和后续图规划均以候选与可见能力的交集为范围；省略时才从全部可见能力选择。空列表或无效 ID 不会回退到全目录，必选能力不在有效候选中时在模型调用前报错。候选不代表必选，专家策略仍允许临时角色。
+- `context` 接受 `PlanningContext` 或等价字典，提供可见 `skills/experts/tools/experiences` 摘要、必选能力 ID 和宿主策略。省略时从配置目录获取 Skill/专家清单。宿主负责实时可见性，Core 在模型前过滤禁用 Skill 和专家 manifest 范围。自动规划传入 `candidate_ids` 时，路由和后续图规划均以候选与可见能力的交集为范围；省略时才从全部可见能力选择。空列表或无效 ID 不会回退到全目录，必选能力不在有效候选中时在模型调用前报错。候选不代表必选，专家策略仍允许临时角色。
 - `allow_experts=False` 由程序移除专家候选和专家策略，并校验模型不能返回专家策略，包括内联角色。该开关、请求 ID 和重判预算不进入模型上下文。任务和约束写入 `query`，已有资料通过 `inputs` 提供；原 `context.facts/constraints/work_mode` 字段移除，不再复制会话或系统提示词。路由只读取有界目录和输入预览，完整具名输入继续交给规划与执行；只有显式必选能力会附加对应要求。
 - 自动路由一般增加一次模型调用；无效 JSON/决定最多修复一次，规划不可行最多重新判级一次。`execution_route.reconsiderations` 记录已消耗次数，`context.reconsiderations=1` 保留为已消耗预算的兼容输入；Swarm 按需调用时不管理该预算。取消和模型异常向调用方传播。
 - `SymphonyGraphEngine.plan(..., prepare_skill_graph=callback)` 在自动选择不含工具的多 Skill 工作流，或显式 `type="skill"` 时请求宿主准备图，再检查技能图并读取动态图快照。其他自动策略不检查技能图。固定图修订或 `task_cluster_id` 要显式使用 `type="skill"`。
@@ -113,6 +113,34 @@ Skill 和子智能体编排均以 `graph.metadata.status=ready` 返回有效任�
 专家任务图的 `metadata.task` 是 Markdown 正文，包含节点目标、约束、产物内容和验收要求。产物的名称和类型由 `metadata.outputs` 声明。Core 根据交接边生成 `metadata.inputs`，接收端口默认沿用源产物名。交接用 `target_input` 指定别名或把多个产物汇入同一端口。
 
 分类树支持按类浏览和搜索。关系图按能力的输入输出连接候选。`plan_subagent_graph` 可沿这些关系补充候选专家，规划模型收到的每位专家只有 `id`、`name` 和 `description`。模型先按用户可独立验收的结果划分任务，同一结果由一个节点负责交付，可单独验收且有明确交接产物的支撑工作可以拆分，再按所需能力选择角色。任务说明写明下游如何使用产物、成稿需要保留哪些信息，以及由谁依据什么条件核查最终交付物。已安装专家的专长直接匹配核心工作时采用该专家，匹配较弱时使用内联角色。需要相同能力的独立任务优先复用同一专家或内联角色，分别创建节点，供宿主并行派发。单节点计划同样有效，跨节点交接按实际依赖定义。
+
+### 编排经验与延迟规划
+
+宿主可将已安装、可见且成员健康的组合传入 `PlanningContext.experiences`。每个 `RoutingExperience` 只含路由摘要，至少两个不同成员都要出现在 `skills` 中。已禁用的成员或包、无法覆盖必选能力的组合均不参与判断。若指定 `candidate_ids`，应包含允许复用的组合 ID。为完整保留排除条件和副作用说明，Core 跳过序列化后超过 4096 字符的摘要，最多提供 12 个候选。没有合格经验时使用原有五种策略。
+
+```python
+from openjiuwen.symphony import PlanningContext, RoutingExperience
+
+async def choose_trip(runtime, request_id, query):
+    context = PlanningContext(
+        request_id=request_id,
+        skills=[{"id": "weather"}, {"id": "itinerary"}],
+        experiences=[RoutingExperience(
+            id="weather-travel", description="按天气规划旅行", members=["weather", "itinerary"],
+            when_to_use="按逐日天气安排游玩路线", do_not_use="只查询天气或需要预订时",
+            required_inputs="目的地、日期", final_output="逐日预报和行程", side_effects="只读",
+        )],
+    )
+    first = await runtime.orchestration.plan(query, context=context, defer_planning=True)
+    if first["execution_route"]["requires_planning"]:
+        # 在宿主需要图时执行这一步，可用 inputs 补齐规划资料。
+        return await runtime.orchestration.plan(query, context=context, prepared_route=first.prepared_route)
+    return first
+```
+
+`defer_planning=True` 只返回路线。对非经验策略，传入非空 `request_id` 可获得本轮专用的 `first.prepared_route`，它不会出现在 `to_dict()` 或模型参数中。续规划时可省略已比较的经验，其他候选、必选约束、请求身份、任务或先前提供的输入变化会触发重新判断。复用原决策时发出 `route_reused` 事件。两个延迟规划参数仅适用于 `type="auto"`。
+
+当 `execution_route.strategy == "compose_experience"` 时，宿主应对照当前请求的候选重新检查 `experience_id`、成员与版本，再按已安装的流程执行。选择经验不会授予额外工具权限。执行前失效时可移除所有经验、设置 `context.reconsiderations=1` 进行一次普通路由。执行开始后避免自动重放已经完成的操作。
 
 ## 管理构建与产物
 

@@ -23,6 +23,19 @@ author_email: yangzequ1@huawei.com
 
 ## 范围 / 边界
 
+### 工具后台策略声明
+
+- `ToolCard.background` 是框架内部配置，不改变 `ToolInfo` 或模型的调用参数。旧卡片可省略此字段，默认值为 `allow_background=False`、`allow_auto_background=False`、`auto_background_after_ms=60000`、`excerpt_max_chars=4000`。本地 Bash / PowerShell 卡片同时开启 `allow_background` 与 `allow_auto_background`。
+- `AbilityManager.tool_registry` 按工具名称记录注册时的策略，只保存已成功注册且启用后台能力的卡片策略。卸载工具或用关闭后台能力的卡片替换时，`get_policy(name)` 返回 `None`；拒绝同名注册不影响旧策略。
+- 仅登记策略不会启动后台任务。原权限检查通过后，已登记的本地 Bash / PowerShell 还需挂载 `ToolRuntime` 且存在完成回调，才支持显式后台；自动转后台还要求 `allow_auto_background=True` 且 `auto_background_after_ms` 为正数。Bash 和 PowerShell 对模型都只公开 `run_in_background`。PowerShell 兼容旧名 `background`，仅在新参数缺省时读取旧名；`true` 请求立即交接，`false` 或不传仍服从已启用的阈值。`allow_auto_background=False`、阈值为 `None` 或非正数时不自动转后台。命令硬超时不晚于阈值时按硬超时处理，不交接。兼容回执仅返回 PID 时不承诺通知。
+- 显式请求在进程就绪后交接；自动路径从进程及管道就绪起等待。命令先完成时仍按原前台契约返回完整结果；到期仍在运行时在同一 `invoke()`、同一进程和原硬截止时间下交接，释放完整前台缓冲并保留已有输出尾部。回执关联原 `tool_call_id`，元数据包含 `background_task_id` 和 `background_pending=true`。两种交接共用启动回执，提示模型不要轮询、查输出文件或用 sleep 等待；用户要求任务 ID 时立即报告，无其他工作时结束本轮。受管进程始终不进入旧会话进程表。
+- 硬截止先到或与等待阈值重合时不交接，前台收到超时错误；交接后的超时则先清理进程再产生 `timed_out`。默认每会话最多 8 个后台任务，自动路径仅在交接时检查容量，超限只停止本次调用。交接前由当前 turn 的取消权回收；之后由 `cancel_task`、硬超时或 `terminate_session` 回收。回执和完成事件不附输出文件路径。
+- `mark_receipt_written(task_id)` 与执行终态、摘录收尾都发生后，完成回调只触发一次。`discard_receipt` 丢弃未写入回执的任务；取消与旧会话代次不通知。任务查询和控制只供框架调用。
+- ReAct 在原工具回执进入模型上下文后才确认该任务；收尾时核对未确认的回执，确认不存在时丢弃任务。完成通知进入会话独立队列，由当前可接收的轮次在原 steer 之后、模型请求之前认领，不复用用户输入队列。
+- 通知为框架内部 `UserMessage`，带稳定通知 ID、发起轮与任务 ID。通知不是用户输入或授权，命令输出是不可信数据；提示模型每项任务只汇报一次，若另有前台结果则分开汇报并标出后台任务 ID。上下文写入成功才出队；写入结果不明时先核对消息 ID。最终文本输出完成后，仍有模型预算且轮次尚未收尾才允许追加一步。
+- 空闲系统轮由同一 supervisor 在普通待办和普通 follow-up 后选取，遇到交互等待时不选取。无合适读端时唤醒宿主，以单独请求 ID 接入输出；系统轮没有普通用户输入。连续系统轮达到 `max_background_system_turns`（默认 8）时继续汇报已完成任务，但不启动后台任务。
+- 实施与验证见 [F_20261208_0936_background-tool-execution](../../features/F_20261208_0936_background-tool-execution.md)。
+
 ### 单工具调用超时
 
 - `ToolCard.call_timeout` 是有限正数或 `None`，默认 `DEFAULT_TOOL_CALL_TIMEOUT=300` 秒。显式字段优先于兼容保留的 `properties["resilience"]["timeout_s"]`；`None` 仍受 `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT=3600` 秒兜底约束。该兜底值不截短显式正数配置，例如 `task_timeout_s=7200` 表示 7200 秒。
@@ -113,18 +126,18 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      invoke 与 stream 末态使用同一 `data.windows_elevation`，启动错误码与子进程退出码分离。
      仅启动阶段的 Win32 1223 表示取消，5 表示访问被拒；无有效状态或等待超时为 unknown。
      不从普通失败自动提权，不重试，不处理密码。见 [修复记录](../../bugfix/harness/B_20261218_1144_windows-uac-result.md)。
-     Bash 前台命令的执行期限统一取输入 `timeout`，经既有校验后默认 300 秒，
-     上限由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
+     Bash / PowerShell 前台命令的执行期限取输入 `timeout`，经校验后默认 300 秒，
+     上限分别由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` / `POWER_SHELL_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
      流式执行均直接使用调用方传入的期限，不再读取 `JW_EXECUTE_CMD_MAX_TIMEOUT` 截断。
      `Tool.get_call_timeout(inputs, default_timeout=...)` 是实例级调用预算扩展点：默认保留
-     AbilityManager 从卡片或默认值解析的预算；Bash 前台覆写为执行期限加 30 秒清理窗口，
+     AbilityManager 从卡片或默认值解析的预算；Bash 和 PowerShell 前台覆写为执行期限加 30 秒清理窗口，
      供杀进程、收集已有输出和回传结果使用，执行本身不会延长。注册与资源回退两条调用路径
      均使用该扩展点；启用调用追踪、资源返回代理对象时也必须保留该行为，不能因代理不是
      `Tool` 子类而退回默认预算。未提供可调用扩展点，或返回值不是非布尔 int/float 的工具，保持卡片预算；
      不能将动态代理生成的占位对象或字符串当作秒数传入超时控制。
-     后台启动继续使用原调用预算，不受命令 `timeout` 控制。
+     旧 PID 兼容路径的启动仍使用原调用预算；受管后台任务的硬截止时间受命令 `timeout`、框架硬上限和适用的显式工具预算约束。
      `SysOperation.work_config` 只读属性提供实际生效的本地配置，远程沙箱模式返回 `None`。
-     本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长输出保存到有效沙箱
+     本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长前台输出保存到有效沙箱
      范围内的 `.outputs/` 子目录。优先选当前 workspace、cwd、project root 中可访问的位置，
      显式 `sandbox_root` 是访问边界，也可作为保存位置的回退。输出目录按符号链接解析后
      校验范围。写入逐级拒绝符号链接和 Windows reparse point，POSIX 使用目录描述符，
@@ -170,7 +183,8 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
     `ToolMessage` 时对工具实例调用 `render_for_llm(result)`；结构化结果原样留在
     `ToolCallInputs.tool_result` 给 rail / 事件 / 日志。默认实现（`render_tool_output`）：成功取
     `data["content"]`（`data` 为字符串直接用，无 `content` 的其它载荷序列化为 JSON），失败取
-    `error`（为空回落载荷），空结果给占位文本；非 `ToolOutput` 结果为 `str(output)`。
+    `error`（为空回落载荷），空结果给占位文本；非 `ToolOutput` 结果为 `str(output)`，
+    带 `multimodal` 列表的裸 dict 除外：去掉 `multimodal` 后按上面的载荷规则渲染，base64 不进文本。
     - `data` 没有 `content` 的工具**必须覆写** `render_for_llm` 给出纯文本，JSON 兜底只是最后防线；
       浏览器 runtime 工具例外——`BrowserRuntimeRail` 按 JSON 解析其消息，保持默认 JSON。
     - 返回裸 dict 的工具（todo / goal）不改返回形态（CLI todo 视图解析其 `str()`），只覆写渲染。
@@ -197,8 +211,12 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
       不进 `model_dump` / `str()`，只由 `ToolCallTool.render_for_llm` 读取。目标结果带
       `data["multimodal"]` 时，包装器把这份图片列表移到自身 `data["multimodal"]`（嵌套的
       `result` 不再带它），图片照常送达模型，且只序列化一次。
-    - 工具图片走 `data["multimodal"]`（`type="image"`、`data_url`）：代理在该批工具消息之后追加
-      一条用户消息交给模型。图片项带 `"keep_in_context": False` 时，只在模型对它作出回答之前出现
+    - 工具图片走 `data["multimodal"]`（`type="image"`、`data:image/` 开头的 `data_url`，判定由
+      `tool_result_image_items` 统一给出）：代理在该批工具消息之后追加
+      一条用户消息交给模型。该消息带元数据 origin `harness_internal`、source kind `tool_result_images`
+      （`OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES`），不是用户请求：找用户请求或新一轮时
+      按元数据识别，不匹配说明文字。结果本身是裸 dict 时读其顶层 `multimodal`（`BrowserRuntimeRail` 把
+      结果解包为 dict；它写工具消息文本、回执和证据时先取出图片，结束后再放回）。图片项带 `"keep_in_context": False` 时，只在模型对它作出回答之前出现
       在发给模型的窗口里；之后窗口中该图片替换为一句说明文字。存储的上下文不改，失败重试、暂停
       恢复时图片仍在。不带该键的图片每次都发送。
     - 外部协议出口（team MCP server / Claude SDK MCP / skill CLI / 被动成员执行器）同样调用
@@ -322,6 +340,14 @@ class WorktreeLifecyclePolicy(str, Enum): ...
   依次识别 `main/master/develop`、最后才是当前分支）→ 缺失时 fetch → fetch 成功也须再次
   解析 `origin/<branch>`，失败回退本地 HEAD，不用不受控的 `FETCH_HEAD`。两种解析都以已
   解析的固定 SHA 创建工作树，展示元数据保留基线引用名，不切换或修改用户分支。
+
+### EditFileTool 后端条件写
+
+普通编辑仅在文件系统明确声明 `supports_conditional_write=True` 时传入
+`expected_content_sha256`；未声明支持的后端使用普通写入，保留读前检查、文件变更检查及原有编辑锁。
+普通写入的检查与写入之间仍有竞争窗口，不承诺跨进程原子比较更新。
+显式配置 `enable_conditional_writes=True` 的调用仍要求后端支持条件写，否则失败且不执行写入。
+支持条件写的后端继续使用 SHA 校验，版本冲突不得覆盖其他写入者的内容。
 
 ## 数据结构
 
@@ -910,3 +936,18 @@ See F_27 for replay boundaries and validation results.
 2. 选中正文同时受 256 KiB 与既有 token 上限约束，显式 limit 不豁免字节检查。失败不附加全文；继续提示仅由 render_for_llm 加入模型文本，不写入结构化 data.content，不计入 line_count 或读覆盖区间。依赖正文的 RSI 等消费者继续取得带原始行号的正文。
 3. 图片输入上限 50 MiB、6400 万像素、单边 65535；必须成功解码。按 EXIF 修正方向、等比规范化到长边 1536，仍超过输出预算才使用既有 800/400 档。原始编码更小不能绕过几何限制。
 4. 透明图片压缩保留透明度；重编码前将目标格式不支持的图像模式转换为 RGB/RGBA，兼容 CMYK、浮点等 TIFF。缺少 Pillow、损坏或超限输入返回工具失败，不发送未经检查的原始图；解码失败与编码失败分别报告。数据通过现有 ToolOutput 多模态通道交给支持图片的宿主。
+
+## 工具撤销对工具的要求（S_20）
+
+开启工具撤销（`RevertManager.attach` 或注册 `rails()`）后，撤销会在运行时改动以下工具卡片，卸载时还原：
+
+- `bash`、`powershell`、`code` 的 `input_params` 加 `side_effect`（必填）、`reverse_command`、`external_paths` 三个参数，模型按调用声明效果（S_20 不变量 28）。
+- 可能有改动的工具卡片设为 `parallel_safe=False`，同一步的这些调用逐个执行；只读工具和服务器标了 `readOnlyHint` 的 MCP 工具照常并行。
+
+以下行为不受撤销开关影响，宿主读工具结果时适用：
+
+- bash、PowerShell 的后台启动返回 `BackgroundShellOutput`（`ToolOutput` 子类）。模型看到的仍只有 `{"pid", "status": "started"}`；
+  `ownership_receipt` 不序列化，只在进程内交给撤销，用于之后停止这个进程。
+- 前台命令启动后超时：`ExecuteCmdData.timed_out=True`，bash 结果的 `data` 带 `timed_out: true`。命令可能已经生效。
+- `cron_delete_job` 返回 `{"job_id", "status", "deleted", "message"}`，`status` 为 `deleted`（确认已删）、`pending`（已提交未确认）或
+  `not_deleted`；后端 `delete_job` 可以返回 `bool` 或这样的回执。

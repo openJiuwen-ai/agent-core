@@ -289,6 +289,7 @@ class DeepAgentConfig:
     sys_operation: Optional[SysOperation] = None
     auto_create_workspace: bool = True
     completion_timeout: Optional[float] = 600.0
+    max_background_system_turns: int = 8
     language: Optional[str] = None
     prompt_mode: Optional[str] = None
     vision_model_config: Optional[VisionModelConfig] = None
@@ -400,3 +401,8 @@ class SubAgentConfig:
     display_name: Optional[str] = None
     role: Optional[str] = None
     invocation_log_dir: str | None = None
+    # Where this sub-agent comes from: ``preset`` or ``package:<package id>``.
+    origin: Optional[str] = None
+    # Only direct spec builds have complete capability declarations. Providers
+    # resolve their own inputs and must be compared using the effective config.
+    declared_capabilities: tuple | None = field(default=None, init=False, repr=False, compare=False)

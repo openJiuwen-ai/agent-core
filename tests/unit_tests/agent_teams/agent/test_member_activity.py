@@ -601,3 +601,89 @@ async def test_unknown_status_value_is_ignored():
     )
 
     assert host.observed == []
+
+
+# ----------------------------------------------------------------------
+# Stream activity epoch + team.idle causality
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_team_idle_payload_carries_stream_id_and_activity_epoch(fast_debounce):
+    """Emitted team.idle frames stamp stream_id and the current activity_epoch."""
+    queue: asyncio.Queue = asyncio.Queue()
+    agent = _leader_agent(queue)
+
+    await agent.observe_member_status("dev-1", MemberStatus.BUSY)
+    await agent.observe_member_status("dev-1", MemberStatus.READY)
+    marker_0 = await asyncio.wait_for(queue.get(), timeout=1)
+    assert marker_0.payload["event_type"] == "team.idle"
+    stream_id = marker_0.payload["stream_id"]
+    assert isinstance(stream_id, str) and stream_id
+    assert marker_0.payload["activity_epoch"] == 0
+
+    sid, epoch = agent.stream_controller.advance_activity_epoch()
+    assert sid == stream_id
+    assert epoch == 1
+
+    await agent.observe_member_status("dev-1", MemberStatus.BUSY)
+    await agent.observe_member_status("dev-1", MemberStatus.READY)
+    marker_1 = await asyncio.wait_for(queue.get(), timeout=1)
+    assert marker_1.payload["stream_id"] == stream_id
+    assert marker_1.payload["activity_epoch"] == 1
+
+
+@pytest.mark.asyncio
+async def test_team_idle_suppressed_when_epoch_advances_during_task_board_probe(fast_debounce):
+    """Advancing activity_epoch while the async board probe awaits aborts emit."""
+    queue: asyncio.Queue = asyncio.Queue()
+    probe_entered = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_board_probe() -> bool:
+        probe_entered.set()
+        await release_probe.wait()
+        return True
+
+    agent = _leader_agent(queue)
+    agent.stream_controller._task_board_probe = slow_board_probe
+
+    await agent.observe_member_status("dev-1", MemberStatus.BUSY)
+    await agent.observe_member_status("dev-1", MemberStatus.READY)
+    await asyncio.wait_for(probe_entered.wait(), timeout=1)
+
+    # A new follow-up / interrupt answer arrives mid-probe.
+    _, epoch = agent.stream_controller.advance_activity_epoch()
+    assert epoch == 1
+    release_probe.set()
+    await asyncio.sleep(fast_debounce * 3)
+
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_reschedule_team_idle_if_idle_rearms_after_cancelled_timer(fast_debounce):
+    """If an interaction cancels an armed idle timer while idle, idle re-arms cleanly."""
+    queue: asyncio.Queue = asyncio.Queue()
+    agent = _leader_agent(queue)
+
+    assert agent.stream_controller.has_pending_team_idle is False
+    await agent.observe_member_status("dev-1", MemberStatus.BUSY)
+    await agent.observe_member_status("dev-1", MemberStatus.READY)
+    assert agent.stream_controller.has_pending_team_idle is True
+
+    sid, epoch = agent.stream_controller.advance_activity_epoch()
+    assert agent.stream_controller.has_pending_team_idle is False
+
+    agent.stream_controller.reschedule_team_idle_if_idle()
+    assert agent.stream_controller.has_pending_team_idle is True
+    marker = await asyncio.wait_for(queue.get(), timeout=1)
+    assert marker.payload["event_type"] == "team.idle"
+    assert marker.payload["stream_id"] == sid
+    assert marker.payload["activity_epoch"] == epoch
+    assert agent.stream_controller.has_pending_team_idle is False
+
+    # Closed / unstarted stream must not arm an orphan timer.
+    agent.stream_controller.stream_queue = None
+    agent.stream_controller.reschedule_team_idle_if_idle()
+    assert agent.stream_controller.has_pending_team_idle is False

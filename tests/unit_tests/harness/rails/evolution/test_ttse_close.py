@@ -43,6 +43,21 @@ async def test_close_timeout_retains_induction_and_dream_until_they_really_exit(
     assert rail._bg_tasks == {handle}
     assert not induction.done() and not dream.done()
     assert not rail._allow_evolution_trigger(None, None)
+    prompts: list[str] = []
+
+    class _Controller:
+        def enqueue_follow_up(self, prompt: str) -> None:
+            prompts.append(prompt)
+
+    ctx = SimpleNamespace(
+        inputs=SimpleNamespace(is_follow_up=False, conversation_id="chat"),
+        extra={},
+        agent=SimpleNamespace(_loop_controller=_Controller()),
+        session=None,
+    )
+    for _ in range(5):
+        await rail.after_task_iteration(ctx)
+    assert prompts == []
     rail._schedule_dream()
     assert rail._dream_task is dream
     released.set()

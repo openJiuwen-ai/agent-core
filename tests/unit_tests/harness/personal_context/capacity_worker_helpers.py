@@ -2,7 +2,6 @@
 """Capacity test helpers for deterministic commits."""
 
 import json
-
 from openjiuwen.harness.personal_context import _capacity_commit
 from openjiuwen.harness.personal_context import context_capacity as capacity
 

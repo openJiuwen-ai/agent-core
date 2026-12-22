@@ -43,7 +43,11 @@ from openjiuwen.core.foundation.llm.schema.message import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.utils.responses_items import without_reply_items
 from openjiuwen.core.foundation.tool import ToolInfo
+
+# Fields agent-core stores on a reply that a Chat message has no place for.
+_STORED_REPLY_FIELDS = ("response_id", "response_model", "provider_metadata", "provider_content")
 
 
 class BaseModelClient(ABC):
@@ -474,6 +478,10 @@ class BaseModelClient(ABC):
         """
         return self.__class__.__name__
 
+    def _endpoint_profile_name(self) -> str:
+        """The config's ``endpoint_profile`` in lower case; "" when it has none."""
+        return str(getattr(self.model_client_config, "endpoint_profile", "") or "").strip().lower()
+
     def _validate_config(self):
         """Validate configuration parameters (subclasses can optionally override)"""
         client_name = self._get_client_name()
@@ -528,7 +536,12 @@ class BaseModelClient(ABC):
             return [{"role": "user", "content": messages}]
 
         if all(isinstance(item, dict) for item in messages):
-            return messages
+            # Sent as they are, without what agent-core stores on a reply (its response fields and
+            # saved Responses items): a Chat message has no place for them.
+            return [
+                {key: value for key, value in message.items() if key not in _STORED_REPLY_FIELDS}
+                for message in without_reply_items(messages)
+            ]
 
         # Convert BaseMessage list
         result = []

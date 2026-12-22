@@ -5,6 +5,7 @@ import inspect
 import time
 from typing import Any
 
+from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.runner.callback.decorator import WrapHandler, create_wrap_decorator
 from openjiuwen.core.session.tracer.data import InvokeType
 
@@ -220,6 +221,15 @@ def _make_trace_stream_wrap_handler(
             chunk_count = 0
             final_usage = None
             async for item in call_next(*args, **call_kwargs):
+                if (
+                    invoke_type == InvokeType.LLM
+                    and isinstance(item, AssistantMessageChunk)
+                    and item.carries_only_stream_events()
+                ):
+                    # Typed stream updates alone (the caller asked for them) are no model output:
+                    # passed on, but left out of the timing, the chunk count and the results.
+                    yield item
+                    continue
                 if invoke_type == InvokeType.LLM:
                     now = time.monotonic()
                     if first_chunk_at is None:

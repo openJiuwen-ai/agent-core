@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import signal
 import subprocess
@@ -30,6 +31,10 @@ class ProcessOwner(Protocol):
     def is_empty(self) -> bool:
         ...
 
+    def close_verified(self) -> None:
+        """Terminate and verify all live members have exited."""
+        ...
+
     def close(self) -> None:
         ...
 
@@ -37,7 +42,11 @@ class ProcessOwner(Protocol):
 def _posix_members(group: int) -> set[int]:
     """Return live group members; inability to inspect must not mean empty."""
     members = set()
-    if sys.platform.startswith("linux"):
+    # OHOS runs a Linux kernel with standard procfs, but its HNP Python port
+    # reports sys.platform "ohos"; the BSD ps fallback fails there (toybox
+    # rejects -axo), so the reaper's inspection would fail forever and every
+    # guardian would leak.
+    if sys.platform.startswith(("linux", "ohos")):
         with os.scandir("/proc") as entries:
             for entry in entries:
                 if not entry.name.isdigit():
@@ -76,11 +85,66 @@ def _posix_members(group: int) -> set[int]:
     return members
 
 
-def wrap_posix_command(arguments: list[str]) -> list[str]:
+def loop_supports_process_group_kwarg() -> bool:
+    """Return whether the running loop accepts create_subprocess_*(process_group=...).
+
+    Python 3.11 added process_group to stdlib asyncio. uvloop's libuv backend
+    still rejects it with "unexpected kwargs: process_group".
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return True
+    return not type(loop).__module__.startswith("uvloop")
+
+
+async def await_posix_process_group(pid: int, pgid: int, *, timeout: float = 2.0) -> None:
+    """Establish or confirm process-group membership before treating spawn as owned.
+
+    Used only when the event loop rejects process_group= (uvloop). Parent and
+    child both attempt setpgid; either may win. Ownership must not begin until
+    getpgid(pid) == pgid. A process that exits during the handoff is gone, so
+    it cannot remain a live orphan outside the guardian group.
+    """
+    deadline = time.monotonic() + timeout
+    last_error: OSError | None = None
+    while True:
+        try:
+            if os.getpgid(pid) == pgid:
+                return
+        except ProcessLookupError:
+            # Child already exited; nothing live remains outside the group.
+            return
+        try:
+            os.setpgid(pid, pgid)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            # PermissionError/EACCES: child already called setpgid or exec'd.
+            last_error = exc
+        else:
+            try:
+                if os.getpgid(pid) == pgid:
+                    return
+            except ProcessLookupError:
+                return
+        if time.monotonic() >= deadline:
+            raise OSError(
+                f"timed out waiting for pid {pid} to join process group {pgid}"
+            ) from last_error
+        await asyncio.sleep(0)
+
+
+def wrap_posix_command(arguments: list[str], *, process_group: int | None = None) -> list[str]:
     """Detach the command's controlling terminal without leaving its owned group."""
     # A fresh interpreter avoids running Python preexec_fn in a threaded host.
+    from openjiuwen.core.sys_operation._posix_command import JOIN_PROCESS_GROUP_FLAG
+
     launcher = str(Path(__file__).with_name("_posix_command.py").resolve())
-    return [sys.executable, "-I", "-S", launcher, *arguments]
+    prefix = [sys.executable, "-I", "-S", launcher]
+    if process_group is not None:
+        prefix.extend([JOIN_PROCESS_GROUP_FLAG, str(process_group)])
+    return [*prefix, *arguments]
 
 
 class PosixProcessOwner:
@@ -114,7 +178,8 @@ class PosixProcessOwner:
 
     @staticmethod
     def attach(pid: int) -> None:
-        # Membership was set atomically by Popen before exec, even for fast commands.
+        # Stdlib asyncio sets membership via process_group= before exec.
+        # uvloop cannot; shell_operation awaits await_posix_process_group first.
         return None
 
     @staticmethod
@@ -141,6 +206,12 @@ class PosixProcessOwner:
             return now - self._empty_since >= 1
 
     def close(self) -> None:
+        self._close(verify=False)
+
+    def close_verified(self) -> None:
+        self._close(verify=True)
+
+    def _close(self, *, verify: bool) -> None:
         with self._lock:
             if self._closed:
                 return
@@ -150,20 +221,37 @@ class PosixProcessOwner:
                 os.killpg(self._guardian.pid, signal.SIGKILL)
             except ProcessLookupError:
                 # The group is already gone; its guardian still needs reaping.
-                self._guardian.wait(timeout=3)
-            else:
-                self._guardian.wait(timeout=3)
+                pass
+            except PermissionError:
+                # Darwin may return EPERM for a group containing only unreaped zombies.
+                # Preserve the denial if any member is live or membership is unknown.
+                if _posix_members(self._guardian.pid):
+                    raise
+            if verify:
+                # Retain the guardian PID until no live member of this group remains.
+                deadline = time.monotonic() + 3
+                while _posix_members(self._guardian.pid):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("shell process group is still running")
+                    time.sleep(0.2)
+            self._guardian.wait(timeout=3)
             if self._guardian.stdin is not None:
                 self._guardian.stdin.close()
             self._closed = True
 
 
+def process_tree_ownership_enabled() -> bool:
+    """Return whether local commands may run in an owned process tree."""
+    return os.name == "nt" or os.getenv("JW_START_NEW_SESSION", "true").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+
+
 def create_process_owner() -> ProcessOwner | None:
+    if not process_tree_ownership_enabled():
+        return None
     if os.name == "nt":
         from openjiuwen.core.sys_operation._windows_process_job import WindowsProcessJob
 
         return WindowsProcessJob()
-    if os.getenv("JW_START_NEW_SESSION", "true").strip().lower() in {"0", "false", "no", "off"}:
-        # Preserve the explicit opt-out; never signal the host's shared group.
-        return None
     return PosixProcessOwner()

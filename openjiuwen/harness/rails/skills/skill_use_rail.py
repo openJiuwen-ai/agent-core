@@ -43,7 +43,8 @@ from openjiuwen.harness.rails._multimodal import (
 from openjiuwen.harness.rails.skills.skill_lifecycle_events import (
     is_skill_complete_call,
 )
-from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter
+from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
+from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter, starts_skill_front_matter
 from openjiuwen.harness.tools import BashTool, ReadFileTool, ListSkillTool, SkillTool
 from openjiuwen.agent_evolving.checkpointing import EvolutionStore
 
@@ -761,17 +762,23 @@ class SkillUseRail(DeepAgentRail):
         )
 
         if self.include_tools:
-            tools.extend(
-                [
-                    ReadFileTool(
-                        self.sys_operation,
-                        language=lang,
-                        agent_id=agent_id,
-                        enable_image_multimodal=enable_read_image_multimodal,
-                    ),
-                    BashTool(self.sys_operation, language=lang, agent_id=agent_id),
-                ]
+            tools.append(
+                ReadFileTool(
+                    self.sys_operation,
+                    language=lang,
+                    agent_id=agent_id,
+                    enable_image_multimodal=enable_read_image_multimodal,
+                )
             )
+            if getattr(agent, SysOperationRail.SHELL_DISABLED_ATTR, False):
+                logger.debug(
+                    "[SkillUseRail] shell is explicitly disabled on this agent; "
+                    "skip the fallback bash tool registration"
+                )
+            else:
+                tools.append(
+                    BashTool(self.sys_operation, language=lang, agent_id=agent_id)
+                )
 
         if self.skill_mode == self.SKILL_MODE_AUTO_LIST:
             tools.append(
@@ -1754,7 +1761,7 @@ class SkillUseRail(DeepAgentRail):
         parsed = self._split_front_matter(head_text)
         if parsed is not None:
             return parsed[0]
-        if not head_text.startswith("---"):
+        if not starts_skill_front_matter(head_text):
             return None
         yaml_data, _ = await self._load_yaml(path)
         return yaml_data

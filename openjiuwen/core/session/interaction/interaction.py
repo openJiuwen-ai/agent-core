@@ -54,13 +54,14 @@ class WorkflowInteraction(BaseInteraction):
             res = self._latest_interactive_inputs
             self._latest_interactive_inputs = None
             return res
-        if self._session.stream_writer_manager:
+        payload = InteractionOutput(id=self._node_id, value=value)
+        if self._session.stream_writer_manager():
             output_writer = self._session.stream_writer_manager().get_output_writer()
-            await output_writer.write(OutputSchema(type=INTERACTION, index=self._idx, payload=(self._node_id, value)))
+            await output_writer.write(OutputSchema(type=INTERACTION, index=self._idx, payload=payload))
 
         raise GraphInterrupt((Interrupt(
-            value=OutputSchema(type=INTERACTION, index=self._idx, payload=(self._node_id, None)), resumable=True,
-            ns=self._node_id),))
+            value=OutputSchema(type=INTERACTION, index=self._idx,
+                               payload=InteractionOutput(id=self._node_id, value=None))),))
 
 
 class SimpleAgentInteraction:

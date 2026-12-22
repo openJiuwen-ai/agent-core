@@ -262,9 +262,9 @@ def filter_user(users: str | List[str], user_id_field: str = "user_id") -> Range
 
 def chain_filters(filters: List[QueryExpr]) -> Optional[LogicalExpr]:
     """Chain filters with AND operator (&), returns None for empty input."""
-    if filters:
-        final_expr = filters.pop(0)
-        for expr in filters:
-            final_expr = final_expr & expr
-        return final_expr
-    return None
+    if not filters:
+        return None
+    final_expr = filters[0]
+    for expr in filters[1:]:
+        final_expr = final_expr & expr
+    return final_expr

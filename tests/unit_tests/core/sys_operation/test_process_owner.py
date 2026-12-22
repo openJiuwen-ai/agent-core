@@ -3,10 +3,14 @@
 
 """POSIX group ownership contracts, also runnable on Windows without processes."""
 
+import asyncio
+import os
 import signal
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -36,6 +40,21 @@ def test_posix_group_is_anchored_until_after_signalling(guardian):
     module.os.killpg.assert_called_once_with(guardian.pid, signal.SIGKILL)
     guardian.poll.assert_not_called()
     guardian.stdin.close.assert_called_once()
+
+
+@pytest.mark.parametrize("members", [set(), {4567}])
+def test_denied_final_signal_only_reaps_an_empty_group(guardian, monkeypatch, members):
+    owner = module.PosixProcessOwner()
+    module.os.killpg.side_effect = PermissionError("denied")
+    monkeypatch.setattr(module, "_posix_members", lambda _: members)
+    if members:
+        with pytest.raises(PermissionError):
+            owner.close()
+        guardian.wait.assert_not_called()
+    else:
+        owner.close()
+        guardian.wait.assert_called_once()
+        guardian.stdin.close.assert_called_once()
 
 
 def test_empty_posix_group_requires_stable_observation(guardian, monkeypatch):
@@ -76,6 +95,26 @@ def test_linux_procfs_ignores_zombies_and_handles_parentheses(monkeypatch):
         b"12 (other group) S 1 46 10", FileNotFoundError(), b"14 (live) R 1 45 10",
     ]))
     assert module._posix_members(45) == {10, 14}
+
+
+def test_ohos_platform_scans_procfs_not_bsd_ps(monkeypatch):
+    """Device regression: OHOS reports sys.platform "ohos", not "linux".
+
+    OHOS runs a Linux kernel with standard procfs; routing it to the macOS
+    ``ps -axo`` fallback fails on its toybox and the reaper's inspection
+    raises forever, so every guardian leaks (pids cgroup exhaustion).
+    """
+    entries = [SimpleNamespace(name="10", path="/proc/10")]
+    scan = MagicMock()
+    scan.__enter__.return_value = entries
+    ps = Mock()
+    monkeypatch.setattr(module.os, "scandir", Mock(return_value=scan))
+    monkeypatch.setattr(module.sys, "platform", "ohos")
+    monkeypatch.setattr(module.subprocess, "check_output", ps)
+    monkeypatch.setattr(module.Path, "read_bytes", Mock(
+        return_value=b"10 (live) R 1 45 10"))
+    assert module._posix_members(45) == {10}
+    ps.assert_not_called()
 
 
 def test_macos_group_enumeration_uses_only_numeric_fields(monkeypatch):
@@ -136,6 +175,58 @@ def test_posix_exec_wrapper_preserves_argv_and_uses_a_standalone_helper():
     assert wrapped[4:] == arguments
 
 
+def test_posix_exec_wrapper_passes_process_group_to_the_helper():
+    arguments = ["/bin/sh", "-c", "printf '%s' 'spaces; $HOME'"]
+    wrapped = module.wrap_posix_command(arguments, process_group=4567)
+    assert wrapped[:3] == [module.sys.executable, "-I", "-S"]
+    assert Path(wrapped[3]).name == "_posix_command.py"
+    assert wrapped[4:6] == ["--join-process-group", "4567"]
+    assert wrapped[6:] == arguments
+
+
+def test_loop_supports_process_group_kwarg_for_stdlib_asyncio(monkeypatch):
+    class StdLoop:
+        pass
+    StdLoop.__module__ = "asyncio.unix_events"
+    monkeypatch.setattr(module.asyncio, "get_running_loop", lambda: StdLoop())
+    assert module.loop_supports_process_group_kwarg() is True
+
+
+def test_loop_rejects_process_group_kwarg_under_uvloop(monkeypatch):
+    class UvLoop:
+        pass
+    UvLoop.__module__ = "uvloop"
+    monkeypatch.setattr(module.asyncio, "get_running_loop", lambda: UvLoop())
+    assert module.loop_supports_process_group_kwarg() is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_posix_helper_joins_the_guardian_process_group():
+    guardian = subprocess.Popen(
+        ["/bin/sh", "-c", "IFS= read -r _"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        process_group=0,
+    )
+    try:
+        helper = Path(module.__file__).resolve().with_name("_posix_command.py")
+        completed = subprocess.run(
+            [
+                sys.executable, "-I", "-S", str(helper),
+                "--join-process-group", str(guardian.pid),
+                sys.executable, "-c", "import os; print(os.getpgid(0), flush=True)",
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert int(completed.stdout.strip()) == guardian.pid
+    finally:
+        guardian.kill()
+        guardian.wait(timeout=3)
+
+
 @pytest.mark.parametrize("value", ["false", "0", "no", "off"])
 def test_posix_explicit_isolation_opt_out_remains_available(monkeypatch, value):
     monkeypatch.setenv("JW_START_NEW_SESSION", value)
@@ -145,3 +236,129 @@ def test_posix_explicit_isolation_opt_out_remains_available(monkeypatch, value):
         local.setattr(module.os, "name", "posix")
         assert module.create_process_owner() is None
     factory.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_await_posix_process_group_returns_once_membership_is_visible(monkeypatch):
+    getpgid = Mock(side_effect=[1111, 4567])
+    setpgid = Mock()
+    monkeypatch.setattr(module.os, "getpgid", getpgid)
+    monkeypatch.setattr(module.os, "setpgid", setpgid)
+    sleep = AsyncMock()
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    await module.await_posix_process_group(12345, 4567)
+    setpgid.assert_called_once_with(12345, 4567)
+    assert getpgid.call_args_list == [((12345,),), ((12345,),)]
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_await_posix_process_group_accepts_child_established_membership(monkeypatch):
+    # Helper already joined before the parent looks.
+    monkeypatch.setattr(module.os, "getpgid", Mock(return_value=4567))
+    setpgid = Mock()
+    monkeypatch.setattr(module.os, "setpgid", setpgid)
+    sleep = AsyncMock()
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    await module.await_posix_process_group(12345, 4567)
+    setpgid.assert_not_called()
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_await_posix_process_group_retries_after_parent_setpgid_eacces(monkeypatch):
+    # Parent setpgid hits EACCES because the helper already joined; next getpgid confirms.
+    getpgid = Mock(side_effect=[1111, 4567])
+    setpgid = Mock(side_effect=PermissionError("already joined"))
+    monkeypatch.setattr(module.os, "getpgid", getpgid)
+    monkeypatch.setattr(module.os, "setpgid", setpgid)
+    sleep = AsyncMock()
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    await module.await_posix_process_group(12345, 4567)
+    setpgid.assert_called_once_with(12345, 4567)
+    assert getpgid.call_count == 2
+    sleep.assert_awaited_once_with(0)
+
+
+@pytest.mark.asyncio
+async def test_await_posix_process_group_treats_exited_child_as_closed_handoff(monkeypatch):
+    monkeypatch.setattr(module.os, "getpgid", Mock(side_effect=ProcessLookupError))
+    setpgid = Mock()
+    monkeypatch.setattr(module.os, "setpgid", setpgid)
+    await module.await_posix_process_group(12345, 4567)
+    setpgid.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_await_posix_process_group_times_out_while_outside_group(monkeypatch):
+    monkeypatch.setattr(module.os, "getpgid", Mock(return_value=1111))
+    monkeypatch.setattr(module.os, "setpgid", Mock(side_effect=PermissionError("denied")))
+    monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+    with pytest.raises(OSError, match="timed out"):
+        await module.await_posix_process_group(12345, 4567, timeout=0)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+@pytest.mark.asyncio
+async def test_parent_setpgid_establishes_membership_before_child_exec():
+    """Parent can move a not-yet-exec'd child; this is the uvloop handoff race closer."""
+    guardian = subprocess.Popen(
+        ["/bin/sh", "-c", "IFS= read -r _"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        process_group=0,
+    )
+    child_pid = 0
+    try:
+        child_pid = os.fork()
+        if child_pid == 0:
+            module.time.sleep(30)
+            os._exit(0)
+        assert os.getpgid(child_pid) != guardian.pid
+        await module.await_posix_process_group(child_pid, guardian.pid)
+        assert os.getpgid(child_pid) == guardian.pid
+    finally:
+        if child_pid > 0:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+                os.waitpid(child_pid, 0)
+            except ChildProcessError:
+                pass
+        guardian.kill()
+        guardian.wait(timeout=3)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+@pytest.mark.asyncio
+async def test_await_confirms_membership_after_helper_joins():
+    guardian = subprocess.Popen(
+        ["/bin/sh", "-c", "IFS= read -r _"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        process_group=0,
+    )
+    child = None
+    try:
+        helper = Path(module.__file__).resolve().with_name("_posix_command.py")
+        child = subprocess.Popen(
+            [
+                sys.executable, "-I", "-S", str(helper),
+                "--join-process-group", str(guardian.pid),
+                sys.executable, "-c", "import time; time.sleep(30)",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        await module.await_posix_process_group(child.pid, guardian.pid)
+        assert os.getpgid(child.pid) == guardian.pid
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait(timeout=3)
+        guardian.kill()
+        guardian.wait(timeout=3)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import threading
+from time import time_ns
 
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -49,8 +50,9 @@ class _FailingSnapshotConsumer(_Consumer):
 
 def _finished_child_span() -> ReadableSpan:
     tracer = TracerProvider().get_tracer("span-record-test")
-    parent = tracer.start_span("agent.run")
-    child = tracer.start_span("llm.call", context=set_span_in_context(parent))
+    start = time_ns()
+    parent = tracer.start_span("agent.run", start_time=start)
+    child = tracer.start_span("llm.call", context=set_span_in_context(parent), start_time=start + 1)
     child.set_attribute("gen_ai.conversation.id", "conversation")
     child.set_attribute("openjiuwen.request.id", "request")
     child.set_attribute("openjiuwen.run.id", "run")
@@ -63,8 +65,8 @@ def _finished_child_span() -> ReadableSpan:
     child.set_attribute("openjiuwen.execution.subject.session_id", "sub-session")
     child.add_event("test.event", {"answer": 42})
     child.set_status(Status(StatusCode.OK))
-    child.end()
-    parent.end()
+    child.end(end_time=start + 2)
+    parent.end(end_time=start + 3)
     return child
 
 

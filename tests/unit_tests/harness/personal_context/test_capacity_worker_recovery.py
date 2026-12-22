@@ -11,8 +11,6 @@ from filelock import FileLock
 
 from openjiuwen.harness.personal_context import context_capacity as capacity
 from openjiuwen.harness.personal_context import context_usage as usage
-
-
 def _tree(home):
     root = home / "workspace/context"
     root.mkdir(parents=True)

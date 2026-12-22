@@ -7,6 +7,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 import pytest_asyncio
 
 from openjiuwen.agent_teams.context import (
@@ -1248,6 +1249,7 @@ class TestApprovePlanTool:
         submit_result = await member_task_manager.submit_plan(
             task.task_id,
             plan_path=str(plan_path),
+            work_config=LocalWorkConfig(),
         )
         assert submit_result["success"] is True
         return task, submit_result["plan_id"]

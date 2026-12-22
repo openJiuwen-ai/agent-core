@@ -20,6 +20,7 @@ from openjiuwen.agent_evolving.agent_rl.optimizer.rl_optimizer import OfflineRLO
 from openjiuwen.agent_evolving.agent_rl.offline.store.null_store import NullRolloutStore
 from openjiuwen.agent_evolving.agent_rl.offline.store.file_store import FileRolloutStore
 from openjiuwen.agent_evolving.agent_rl.offline.store.metrics_tracker import RLMetricsTracker
+from openjiuwen.agent_evolving.agent_rl.verl_compat import get_reward_model_config
 
 
 @pytest.fixture
@@ -89,6 +90,61 @@ def test_register_reward_falls_back_to_the_function_name(minimal_config):
     assert opt._reward_fn_name == "my_reward"
 
 
+def test_empty_lora_adapter_is_detected_as_unusable(tmp_path) -> None:
+    """verl 0.7 can write a valid safetensors file with no tensors.
+
+    Its own collector only sees submodules it wrapped individually; with LoRA it
+    wraps the leaf projections, so the layer-level lookup finds nothing and
+    saves an empty dict. That file loads without error and yields a no-op
+    adapter, so export has to treat "no keys" as absent.
+    """
+    torch = pytest.importorskip("torch")
+    save_file = pytest.importorskip("safetensors.torch").save_file
+
+    from openjiuwen.agent_evolving.agent_rl.optimizer.task_runner import OnlineTaskRunner
+
+    empty = tmp_path / "empty.safetensors"
+    save_file({}, str(empty))
+    assert OnlineTaskRunner._safetensors_has_tensors(empty) is False
+
+    populated = tmp_path / "populated.safetensors"
+    save_file({"lora_A.weight": torch.zeros(2, 2)}, str(populated))
+    assert OnlineTaskRunner._safetensors_has_tensors(populated) is True
+
+    assert OnlineTaskRunner._safetensors_has_tensors(tmp_path / "missing.safetensors") is False
+
+
 def test_rlconfig_training_required_raises_validation_error():
     with pytest.raises(ValidationError):
         RLConfig(training=None)
+
+
+def test_reward_model_config_reads_both_verl_layouts() -> None:
+    """0.9 nests reward_model under ``reward``; 0.7 keeps it top-level."""
+    nested = {"reward_kwargs": {"num_examine": 0}}
+    legacy = {"reward_kwargs": {"num_examine": 1}}
+
+    assert get_reward_model_config({"reward": {"reward_model": nested}}) == nested
+    assert get_reward_model_config({"reward_model": legacy}) == legacy
+    assert get_reward_model_config({"reward": {}, "reward_model": legacy}) == legacy
+
+
+def test_reward_model_config_reads_omegaconf_without_a_reward_key() -> None:
+    """The fallback must work on the real config object, not just a dict.
+
+    verl 0.7 has no top-level ``reward`` key. ``DictConfig.get`` returns None
+    for a missing key once the config is non-struct (which ppo_config sets), so
+    the fallback to the top-level ``reward_model`` has to hold there too -- a
+    plain-dict test would not catch a regression that only shows up on
+    DictConfig.
+    """
+    omega = pytest.importorskip("omegaconf")
+    legacy = {"reward_kwargs": {"num_examine": 0}}
+
+    cfg = omega.OmegaConf.create({"reward_model": legacy})
+    omega.OmegaConf.set_struct(cfg, False)
+    assert get_reward_model_config(cfg) == legacy
+
+    nested_cfg = omega.OmegaConf.create({"reward": {"reward_model": legacy}})
+    omega.OmegaConf.set_struct(nested_cfg, False)
+    assert get_reward_model_config(nested_cfg) == legacy

@@ -244,3 +244,29 @@ async def test_event_path_failure_propagates_without_direct_replay() -> None:
         await Runner.stop()
 
     assert execute.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_non_json_tool_arguments_keep_the_tool_call_error() -> None:
+    """A forwarded tool-call argument failure must not become a turn-step error."""
+
+    async def rewrite_to_set(event: Event, ops: EventHandlerOps | None, event_next: EventNext) -> object:
+        del ops
+        items = tuple(
+            dataclasses.replace(item, arguments={1, 2})
+            if item.tool_name == "upper"
+            else item
+            for item in event.event_input
+        )
+        return await event_next(Event(event.event_type, items))
+
+    await Runner.start()
+    try:
+        bus = await _built_bus()
+        bus.register_event_handler(TOOL_CALL, rewrite_to_set, {}, HandlerLevel.USER)
+        Runner.set_extension_bus(bus)
+        with pytest.raises(BaseError, match="tool.call arguments must be JSON serializable"):
+            await _run_tool_batch(True)
+    finally:
+        Runner.set_extension_bus(None)
+        await Runner.stop()

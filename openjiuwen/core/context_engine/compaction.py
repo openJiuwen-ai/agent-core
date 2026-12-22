@@ -8,6 +8,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import logging
 import re
 import shutil
 import tempfile
@@ -21,6 +22,8 @@ from typing import Literal
 from openjiuwen.core.foundation.llm import BaseMessage, SystemMessage
 
 CompactionTrigger = Literal["manual", "auto", "plugin", "precompute"]
+
+logger = logging.getLogger(__name__)
 
 
 class CompactionError(RuntimeError):
@@ -432,7 +435,44 @@ class CompactionCoordinator:
                 try:
                     await asyncio.shield(task)
                 except asyncio.CancelledError as cancelled:
-                    await task
+                    try:
+                        await task
+                    except asyncio.CancelledError as task_cancelled:
+                        raise cancelled from task_cancelled
+                    except Exception as install_error:
+                        # The caller cancelled: keep cancellation semantics.
+                        # Letting the install failure replace the CancelledError
+                        # would fall into the handler below and mark the session
+                        # compaction_uncertain, silently disabling compaction
+                        # for the rest of the session after a plain cancel.
+                        logger.warning(
+                            "Compaction install failed while the caller was cancelling: %s",
+                            install_error,
+                            exc_info=install_error,
+                        )
+                        # A pure cancel (install never touched the in-memory
+                        # window) may pass through as CancelledError. When
+                        # install already rewrote the in-memory window and
+                        # only the persistence failed, the session now runs
+                        # on unpersisted messages: flag it uncertain,
+                        # otherwise a restart silently rolls back to the old
+                        # history while offloaded artifacts are already
+                        # published. When persistence itself already
+                        # succeeded (committed is set right after persist()
+                        # returns) and only the receipt failed, the session
+                        # is consistent: log the lost notification without
+                        # freezing the session behind COMPACT_COMMIT_UNCERTAIN.
+                        if committed:
+                            logger.warning(
+                                "Compaction receipt failed while the caller "
+                                "was cancelling; messages are already "
+                                "persisted: %s",
+                                install_error,
+                                exc_info=install_error,
+                            )
+                        elif message_fingerprint(context.get_messages()) != fingerprint:
+                            context.mark_compaction_uncertain()
+                        raise cancelled from install_error
                     raise cancelled
             except Exception as error:
                 if committed:

@@ -531,10 +531,6 @@ def _item(
 # Upper bound for one queued event to complete. It only turns a hang into a
 # failure; finishing a run does real CPU work (briefing and publication), so a
 # tight bound fails on a loaded CI machine although nothing is stuck.
-
-
-
-
 @pytest.mark.asyncio
 async def test_workspace_symlink_is_rejected_before_publication(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
@@ -568,5 +564,3 @@ async def test_start_rejects_uncontrolled_stale_sandbox_entry(tmp_path: Path) ->
 
     assert marker.is_file()
     assert not service.is_running()
-
-

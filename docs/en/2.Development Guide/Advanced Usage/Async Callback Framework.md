@@ -527,6 +527,8 @@ Keep `enable_metrics=True` (default) for important events and review slow callba
 
 Input callbacks receive `(*args, **kwargs)` and return `(new_args, new_kwargs)`; output callbacks receive `result=<value>` and return the new value; for stream methods, the output event fires once per yielded item.
 
+With `Model.stream(..., stream_events=True)`, the chunks an `LLM_STREAM_OUTPUT` callback receives also carry typed updates (`stream_events`) that hold the provider's output as received; a callback that changes a chunk's text must change or drop the matching deltas too. See [ModelStreamEvent](../API%20Docs/openjiuwen.core/foundation/llm/llm.md#class-openjiuwencorefoundationllmschemastream_eventmodelstreamevent).
+
 ### Example
 
 ```python
