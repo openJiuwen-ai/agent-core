@@ -38,7 +38,8 @@ from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.retrieval.embedding.api_embedding import APIEmbedding
 from openjiuwen.harness.personal_context.agent_support import run_personal_context_agent
 from openjiuwen.harness.personal_context._organization import (
-    exhausted_quality, is_quality_error, organization_diagnostic_detail, quality_error, request_balanced_items,
+    exhausted_quality, is_quality_error, organization_diagnostic_detail, quality_error, reference_validation_error,
+    request_balanced_items,
 )
 from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory, gather_model_requests, invoke_model
 from openjiuwen.harness.personal_context._run_token_usage import (
@@ -7830,12 +7831,39 @@ def _reference_source_path(
     return source_path
 
 
+def _candidate_short_reference_error(
+    candidate_text: str,
+    rule_sources: Mapping[str, tuple[str, str]],
+    *,
+    unknown_token: str | None = None,
+) -> BaseError:
+    """Only blame the unique current source if its original prose has the same defect."""
+
+    logical_id = None
+    markers = _managed_source_ids(candidate_text) if rule_sources else []
+    if len(markers) == 1 and markers[0] in rule_sources:
+        item_id, original_markdown = rule_sources[markers[0]]
+        prose = _markdown_reference_text(original_markdown)
+        if unknown_token is None:
+            same_problem = "[[ref:" in _SHORT_REFERENCE.sub("", prose)
+        else:
+            same_problem = any(match.group(0) == unknown_token for match in _SHORT_REFERENCE.finditer(prose))
+        if same_problem:
+            logical_id = item_id
+    message = (
+        "candidate contains a malformed or unresolved short source reference"
+        if unknown_token is None else "candidate contains an unknown short source reference"
+    )
+    return reference_validation_error(message, logical_id=logical_id)
+
+
 def _resolve_short_references(
     context_root: Path,
     *,
     final_context_root: Path,
     source_root: Path,
     alias_targets: Mapping[str, str],
+    rule_sources: Mapping[str, tuple[str, str]] | None = None,
 ) -> None:
     """Replace every known run token with a final relative Markdown link."""
 
@@ -7861,12 +7889,15 @@ def _resolve_short_references(
                     alias_targets=alias_targets,
                     validated_sources=validated_sources,
                     display_numbers=display_numbers,
+                    unknown_reference=lambda token: _candidate_short_reference_error(
+                        text, rule_sources or {}, unknown_token=token,
+                    ),
                 ),
                 prose,
             ),
         )
         if "[[ref:" in _SHORT_REFERENCE.sub("", _markdown_reference_text(resolved)):
-            raise _pipeline_error("candidate contains a malformed or unresolved short source reference")
+            raise _candidate_short_reference_error(text, rule_sources or {})
         if resolved != text:
             replacements[page] = resolved.encode("utf-8")
     for page, data in replacements.items():
@@ -7882,12 +7913,13 @@ def _short_reference_replacer(
     alias_targets: Mapping[str, str],
     validated_sources: dict[str, Path],
     display_numbers: dict[str, int],
+    unknown_reference: Callable[[str], BaseError],
 ) -> Callable[[re.Match[str]], str]:
     def replace(match: re.Match[str]) -> str:
         token = match.group(0)
         source_id = alias_targets.get(token)
         if source_id is None:
-            raise _pipeline_error("candidate contains an unknown short source reference")
+            raise unknown_reference(token)
         source_path = validated_sources.get(source_id)
         if source_path is None:
             source_path = _reference_source_path(source_root, source_id, error=_pipeline_error)
@@ -10896,12 +10928,22 @@ class ContextPipelineService:
                 book=cast(Mapping[str, Mapping[str, str]], processed.get("source_link_book", {})),
             )
             if alias_targets is not None:
+                rule_sources = {}
+                if provider == "local_files" and processed.get("actual_profile") == "rules":
+                    # Agent/Balanced pages and unrelated history are not proof of a defective input.
+                    for document in _processed_documents(processed):
+                        logical_id, markdown = document.get("logical_id"), document.get("markdown")
+                        if isinstance(logical_id, str) and isinstance(markdown, str):
+                            source_id = effective_source_ids.get(logical_id)
+                            if source_id is not None:
+                                rule_sources[source_id] = (logical_id, markdown)
                 await _cancel_safe_to_thread(
                     _resolve_short_references,
                     candidate_context,
                     final_context_root=self._context_root,
                     source_root=self._source_meta_root,
                     alias_targets=alias_targets,
+                    rule_sources=rule_sources,
                 )
             if visual_cleaned_paths and processed.get("_sandbox_levels"):
                 from .context_levels import sandbox_levels
