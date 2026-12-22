@@ -38,7 +38,7 @@ def prune_guidance(markdown: str, directory: Path, root: Path) -> str:
     if bounds is None:
         return markdown
     rows = []
-    for line in markdown[bounds[0]:bounds[1]].splitlines():
+    for line in markdown[bounds[0]:bounds[1]].splitlines(keepends=True):
         valid = True
         for match in _MARKDOWN_LINK_TOKEN.finditer(line):
             split = _split_markdown_destination(match.group(1))
@@ -56,7 +56,7 @@ def prune_guidance(markdown: str, directory: Path, root: Path) -> str:
                 break
         if valid:
             rows.append(line)
-    return markdown[:bounds[0]] + "\n".join(rows) + markdown[bounds[1]:]
+    return markdown[:bounds[0]] + "".join(rows) + markdown[bounds[1]:]
 
 
 def _excerpt(text: str, budget: int) -> str:
@@ -206,10 +206,8 @@ def _visit_count(record: dict, today: date | None = None) -> int:
 
 
 def _entry(root: Path, page: Path, records: dict) -> dict:
-    from .context_pipeline import _managed_source_ids, _markdown_heading
-    from .context_usage import _fingerprint
     from .path_safety import assert_existing_chain_is_plain
-    from .source_markdown import markdown_reference_text
+    from .publication_cache import derived
 
     if not Path(os.path.abspath(page)).is_relative_to(root):
         raise ValueError("guidance evidence escaped Context")
@@ -217,19 +215,31 @@ def _entry(root: Path, page: Path, records: dict) -> dict:
     text = page.read_text(encoding="utf-8")
     relative = page.relative_to(root).as_posix()
     record = records.get(relative, {})
+    key = ("guidance", relative, hashlib.sha256(text.encode()).digest())
+    metadata = derived(key, lambda: _page_metadata(root, relative, page, text))
+    valid = record.get("fingerprint") == metadata["fingerprint"]
+    return {
+        "path": page, **metadata,
+        "updated": record["updated_at"] if valid else page.stat().st_mtime,
+        "reads": _visit_count(record) if valid else 0,
+        "last_read": (record.get("last_read_at") or 0) if valid else 0,
+    }
+
+
+def _page_metadata(root: Path, relative: str, page: Path, text: str) -> dict:
+    from .context_pipeline import _managed_source_ids, _markdown_heading
+    from .context_usage import _fingerprint
+    from .source_markdown import markdown_reference_text
+
     fingerprint = _fingerprint(root, relative, {}, markdown=text)
-    valid = record.get("fingerprint") == fingerprint
     markers = _managed_source_ids(text)
     if not markers:
         markers = re.findall(r"(?:source-meta/|\[\[ref:)(src_[0-9a-f]{32})", markdown_reference_text(text))
     return {
-        "path": page, "relative": relative, "title": _markdown_heading(text, fallback=page.stem),
+        "relative": relative, "title": _markdown_heading(text, fallback=page.stem),
         "brief": _brief(text, page.stem), "sources": tuple(dict.fromkeys(markers)) or (relative,),
         "fingerprint": fingerprint,
         "legacy": "<!-- personal-context:legacy-description -->" in text,
-        "updated": record["updated_at"] if valid else page.stat().st_mtime,
-        "reads": _visit_count(record) if valid else 0,
-        "last_read": (record.get("last_read_at") or 0) if valid else 0,
     }
 
 

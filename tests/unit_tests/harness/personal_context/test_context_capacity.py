@@ -203,7 +203,16 @@ async def test_maintenance_failure_does_not_rollback_committed_cursor(tmp_path, 
                             "interval_seconds": 3600, "time_range": {"mode": "all"},
                             "source": {"root_dir": str(source)}}],
     })
+    attempts = []
+
+    def warm(path):
+        attempts.append(("warm", path))
+        raise OSError("simulated startup failure")
+
+    monkeypatch.setattr(context_capacity, "_warm_capacity_worker", warm)
+
     async def fail(*_args, **_kwargs):
+        attempts.append(("maintenance", _args[0]))
         raise OSError("simulated capacity failure")
     monkeypatch.setattr(context_capacity, "run_capacity_maintenance", fail)
     core = PersonalContext(home=home)
@@ -212,6 +221,7 @@ async def test_maintenance_failure_does_not_rollback_committed_cursor(tmp_path, 
         await core._run_fetch_once("notes", LocalFilesFetchService(config.fetch_services[0], home=home))
         record = (await core.get_fetch_run_status("notes"))["runs"][0]
         assert record["run_state"] == "succeeded"
+        assert attempts == [("warm", home), ("maintenance", home)]
         assert "capacity_maintenance" not in record
         assert "capacity_maintenance" not in (await core.snapshot()).fetch_run_progress["notes"]
         assert core._read_run_history("notes")[0]["capacity_maintenance"] == {

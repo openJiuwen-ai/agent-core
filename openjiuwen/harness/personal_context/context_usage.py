@@ -179,22 +179,31 @@ def _save_usage(home: Path, value: dict) -> None:
 def _fingerprint(
     root: Path, relative: str, relocations: Mapping[str, str], *, markdown: str | None = None,
 ) -> str:
-    from openjiuwen.harness.personal_context.context_pipeline import (
-        _MARKDOWN_LINK_TOKEN,
-        _RELATED_END,
-        _RELATED_START,
-        _TOPIC_LINKS_END,
-        _TOPIC_LINKS_START,
-        _extended_path,
-        _managed_block_bounds,
-        _split_markdown_destination,
-    )
+    from .context_pipeline import _extended_path
+    from .publication_cache import derived
 
     if markdown is None:
         markdown = _extended_path(root / relative).read_text(encoding="utf-8")
     else:
         # Graph reads preserve line endings; match read_text's newline handling.
         markdown = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    if relocations:
+        return _body_digest(relative, relocations, markdown)
+    key = ("body", relative, hashlib.sha256(markdown.encode()).digest())
+    return derived(key, lambda: _body_digest(relative, {}, markdown))
+
+
+def _body_digest(relative: str, relocations: Mapping[str, str], markdown: str) -> str:
+    from openjiuwen.harness.personal_context.context_pipeline import (
+        _MARKDOWN_LINK_TOKEN,
+        _RELATED_END,
+        _RELATED_START,
+        _TOPIC_LINKS_END,
+        _TOPIC_LINKS_START,
+        _managed_block_bounds,
+        _split_markdown_destination,
+    )
+
     # Program-generated related/navigation links do not represent a body edit.
     for start, end in (
         (_RELATED_START, _RELATED_END),

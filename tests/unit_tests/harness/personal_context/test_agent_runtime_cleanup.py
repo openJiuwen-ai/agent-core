@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -58,6 +59,54 @@ async def test_run_personal_context_agent_unclosed_tool_group_skips_in_place_rep
     assert output == "clean"
     assert len(created["agents"]) == 2
     assert [type(message) for message in messages] == [UserMessage, AssistantMessage]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_clean_redo_restores_files_and_relocations(tmp_path, monkeypatch):
+    _patch_agent_runtime(
+        monkeypatch, outputs_by_agent=[[AssistantMessage(content="bad"), AssistantMessage(content="bad")]],
+        events=[], materialize_context_workspace=True,
+    )
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    moves = {"a": "b"}
+    loop = asyncio.get_running_loop()
+    owner = threading.get_ident()
+    restore = agent_support._restore_sandbox
+    remove = agent_support._remove_tree
+    cleaned = []
+    scopes = set()
+
+    def check_cleanup(path, **kwargs):
+        if path.name.startswith("agent-context-"):
+            cleaned.append(threading.get_ident())
+        remove(path, **kwargs)
+
+    def cancel_after_restore(path, baseline):
+        assert threading.get_ident() != owner
+        restore(path, baseline)
+        loop.call_soon_threadsafe(task.cancel)
+
+    def invalid(_text, path):
+        moves["a"] = "changed"
+        scopes.add("draft scope")
+        (path / "draft.md").write_text("draft", encoding="utf-8")
+        return ["invalid"]
+
+    monkeypatch.setattr(agent_support, "_restore_sandbox", cancel_after_restore)
+    monkeypatch.setattr(agent_support, "_remove_tree", check_cleanup)
+    task = asyncio.create_task(agent_support.run_personal_context_agent(
+        model_client=cast(Any, object()), model_request=cast(Any, object()),
+        sandbox_path=sandbox, messages=[UserMessage(content="summarize")],
+        validate_result=invalid, relocations=moves, sandbox_reset_hook=scopes.clear,
+    ))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cleaned and owner not in cleaned
+    assert not (sandbox / "draft.md").exists()
+    assert moves == {"a": "b"}
+    assert not scopes
+    assert not list(tmp_path.glob("agent-baseline-*"))
 
 
 @pytest.mark.asyncio
