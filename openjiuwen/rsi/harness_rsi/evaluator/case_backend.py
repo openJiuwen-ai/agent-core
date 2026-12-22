@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -175,7 +176,9 @@ class SingleHarnessExecutionBackend:
                     container_workspace_dir="/testbed",
                     mount_workspace=False,
                 )
-                _stage_case_assets(case, workspace_dir, solver_container_name)
+                await asyncio.to_thread(
+                    _stage_case_assets, case, workspace_dir, solver_container_name,
+                )
                 sys_operation = build_terminal_bench_sys_operation(
                     sys_operation_id=f"sweb_single_{session_id}",
                     container_name=solver_container_name,
@@ -187,9 +190,9 @@ class SingleHarnessExecutionBackend:
                     enforce_in_container_timeout=True,
                 )
             else:
-                _prepare_single_harness_workspace(case, workspace_dir)
-                _stage_case_assets(case, workspace_dir)
-            workspace_before = _snapshot_workspace(workspace_dir)
+                await asyncio.to_thread(_prepare_single_harness_workspace, case, workspace_dir)
+                await asyncio.to_thread(_stage_case_assets, case, workspace_dir)
+            workspace_before = await asyncio.to_thread(_snapshot_workspace, workspace_dir)
             model = load_member_optimizer_model(self.config.model_config_ref)
             agent_rails = _single_harness_rails(
                 team_skill_ref_path,
@@ -298,7 +301,7 @@ class SingleHarnessExecutionBackend:
                 except Exception as exc:
                     status = "failed"
                     error = f"failed to sync SWE-bench solver workspace: {exc}"
-            workspace_after = _snapshot_workspace(workspace_dir)
+            workspace_after = await asyncio.to_thread(_snapshot_workspace, workspace_dir)
             try:
                 if agent is not None:
                     # Runner is process-global: another case or Judge may still
