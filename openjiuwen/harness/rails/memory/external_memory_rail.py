@@ -670,15 +670,14 @@ class ExternalMemoryRail(DeepAgentRail):
                 captured_name = tool_name
 
                 async def _tool_func(captured_name=captured_name, captured_provider=captured_provider, **kwargs):
-                    result_str = await captured_provider.handle_tool_call(captured_name, kwargs)
+                    with tool_call(captured_name):
+                        result_str = await captured_provider.handle_tool_call(captured_name, kwargs)
                     try:
                         return json.loads(result_str)
                     except json.JSONDecodeError:
                         return {"result": result_str}
 
-                # The Tool metaclass has already fired TOOL_CALL_STARTED before
-                # the scope opens. The SDK call id is not forwarded as input.
-                local_func = LocalFunction(card=tool_card, func=_tool_func, invoke_scope=tool_call)
+                local_func = LocalFunction(card=tool_card, func=_tool_func)
 
                 result = agent.ability_manager.add_ability(tool_card, local_func)
                 if result.added:

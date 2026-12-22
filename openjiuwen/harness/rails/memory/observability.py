@@ -14,7 +14,6 @@ from opentelemetry import trace
 
 from openjiuwen.extensions.observability.semconv import (
     GEN_AI_OPERATION_NAME,
-    GEN_AI_TOOL_CALL_ID,
     GEN_AI_TOOL_NAME,
     OJ_AGENT_MODE,
     OJ_REQUEST_ID,
@@ -90,19 +89,18 @@ def activate(span: trace.Span | None) -> Iterator[None]:
         yield
 
 
-def tool_span(name: str, call_id: str | None) -> trace.Span | None:
-    """Match the SDK invocation ID, not just the name of the newest open tool."""
+def tool_span(name: str) -> trace.Span | None:
+    """Match the currently executing tool by name and request ownership."""
     with suppress(Exception):
         root = get_bound_root_span()
         span = get_current_tool_span()
-        if not call_id or root is None or span is None or not span.is_recording():
+        if root is None or span is None or not span.is_recording():
             return None
         attrs = span.attributes
         root_attrs = _request_attributes(root)
         if (
             span.get_span_context().trace_id == root.get_span_context().trace_id
             and attrs.get(GEN_AI_TOOL_NAME) == name
-            and getattr(span, "otel_tool_call_id", attrs.get(GEN_AI_TOOL_CALL_ID)) == call_id
             and (not attrs.get(OJ_REQUEST_ID) or attrs[OJ_REQUEST_ID] == root_attrs.get(OJ_REQUEST_ID))
         ):
             for key, value in root_attrs.items():
@@ -112,8 +110,8 @@ def tool_span(name: str, call_id: str | None) -> trace.Span | None:
     return None
 
 
-def tool_call(name: str, call_id: str | None):
-    return activate(tool_span(name, call_id))
+def tool_call(name: str):
+    return activate(tool_span(name))
 
 
 def root_event(root: trace.Span | None, name: str, operation_id: str, fields: dict | None = None) -> None:

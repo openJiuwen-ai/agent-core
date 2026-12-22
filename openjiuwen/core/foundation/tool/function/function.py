@@ -1,7 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import inspect
-from contextlib import nullcontext
 from functools import wraps
 from typing import Callable, AsyncIterator
 
@@ -47,7 +46,7 @@ def support_args_param(arg_param_name: str, parameters, func: Callable) -> Calla
 
 
 class LocalFunction(Tool):
-    def __init__(self, card: ToolCard, func: Callable, *, invoke_scope: Callable | None = None):
+    def __init__(self, card: ToolCard, func: Callable):
         super().__init__(card)
         if func is None:
             raise build_error(StatusCode.TOOL_LOCAL_FUNCTION_FUNC_NOT_SUPPORTED, card=self._card)
@@ -55,7 +54,6 @@ class LocalFunction(Tool):
         # ``func`` so tests and registries can reach the real callable instead of
         # the private ``_func``, which may be a wrapper (see ``support_args_param``).
         self._raw_func = func
-        self._invoke_scope = invoke_scope
 
         sig = inspect.signature(func)
         parameters = sig.parameters
@@ -114,17 +112,11 @@ class LocalFunction(Tool):
         if inspect.isgeneratorfunction(self._func) or inspect.isasyncgenfunction(self._func):
             raise build_error(StatusCode.TOOL_LOCAL_FUNCTION_EXECUTION_ERROR, method="invoke",
                               reason="func can not be generator", card=self._card)
-        scope = (
-            self._invoke_scope(self.card.name, kwargs.get("tool_call_id"))
-            if self._invoke_scope is not None
-            else nullcontext()
-        )
-        with scope:
-            if inspect.iscoroutinefunction(self._func):
-                res = await self._func(**inputs)
-            else:
-                res = self._func(**inputs)
-            return res
+        if inspect.iscoroutinefunction(self._func):
+            res = await self._func(**inputs)
+        else:
+            res = self._func(**inputs)
+        return res
 
     async def stream(self, inputs: Input, **kwargs) -> AsyncIterator[Output]:
         if self.card.input_params is not None:

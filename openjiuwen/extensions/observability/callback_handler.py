@@ -763,12 +763,6 @@ class OtelCallbackHandler:
             span.set_attribute(OJ_TRACE_SCHEMA_VERSION, "1")
             span.set_attribute(OJ_TRAJECTORY_RECORD_KIND, "tool")
             span.set_attribute(GEN_AI_TOOL_NAME, tool_name)
-            # Keep the SDK invocation identity private. Hosts may already
-            # project a different resource ID into gen_ai.tool.call.id.
-            if isinstance(inputs, tuple) and len(inputs) == 2 and isinstance(inputs[1], dict):
-                call_id = inputs[1].get("tool_call_id")
-                if call_id:
-                    span.otel_tool_call_id = str(call_id)
             if tool_id is not None:
                 span.set_attribute(GEN_AI_TOOL_ID, str(tool_id))
             raw_input = self._serialize_tool_inputs(inputs)
