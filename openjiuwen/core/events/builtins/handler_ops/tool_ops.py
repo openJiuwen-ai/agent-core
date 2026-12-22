@@ -78,7 +78,11 @@ class _ToolOps:
 
     async def call(self, ops: EventHandlerOps, tool_name: str, arguments: object) -> ToolCallEventOutput:
         """Run one tool through a single-item ``tool.call`` batch and return its public output."""
-        agent, ctx, tool_call = await self._root_call(ops, tool_name, arguments)
+        try:
+            agent, ctx, tool_call = await self._root_call(ops, tool_name, arguments)
+        except BaseException as failure:
+            self._mark_nested_ops_failure(failure)
+            raise
         session_context = ops.session_context
 
         async def invoke_original(tool_calls: list[ToolCall]) -> list[tuple[object, ToolMessage | None]]:
@@ -130,7 +134,11 @@ class _ToolOps:
             raise_error(StatusCode.EVENTS_STATE_INVALID, reason="ops.tool.check cannot be called inside ops.tool.check")
         token = _TOOL_CHECK_ACTIVE.set(True)
         try:
-            agent, ctx, _ = await self._root_call(ops, tool_name, arguments)
+            try:
+                agent, ctx, _ = await self._root_call(ops, tool_name, arguments)
+            except BaseException as failure:
+                self._mark_nested_ops_failure(failure)
+                raise
             rails = agent.find_rails_by_type((PermissionInterruptRail,))
             if rails:
                 invoke_original = rails[0].execute_tool_check
@@ -152,6 +160,13 @@ class _ToolOps:
             )
         finally:
             _TOOL_CHECK_ACTIVE.reset(token)
+
+    @staticmethod
+    def _mark_nested_ops_failure(failure: BaseException) -> None:
+        """Mark Ops failures raised before the nested event reaches the bus."""
+        from openjiuwen.core.events.bus import _mark_nested_trigger_failure
+
+        _mark_nested_trigger_failure(failure)
 
     @staticmethod
     async def _root_call(
