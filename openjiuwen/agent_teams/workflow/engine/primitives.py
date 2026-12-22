@@ -1559,7 +1559,11 @@ class AgentSession:
         json_schema, model_cls = resolve_schema(opts.get("schema"))
 
         ks = key_str(_path.get() + (("call", _next_ordinal()),))
-        sig = call_signature(prompt, opts, json_schema, history=self._history)
+        sig = call_signature(
+            prompt, opts, json_schema,
+            history=self._history,
+            instructions=self._instructions,
+        )
 
         correlation_id = self._correlation_id(opts)
 
