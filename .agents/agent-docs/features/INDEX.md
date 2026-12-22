@@ -14,6 +14,8 @@ generated: true
 
 | 模块 |
 |---|
+| [agent-teams](#module-agent-teams) |
+| [agent_evolving/trajectory](#module-agent_evolving-trajectory) |
 | [agent_evolving/ttse](#module-agent_evolving-ttse) |
 | [agent_teams](#module-agent_teams) |
 | [core/context_engine](#module-core-context_engine) |
@@ -40,6 +42,14 @@ generated: true
 | [rsi/harness_rsi/evaluator](#module-rsi-harness_rsi-evaluator) |
 | [symphony](#module-symphony) |
 | [swarmflow](#module-swarmflow) |
+
+<a id="module-agent-teams"></a>
+
+## agent-teams
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | 无独立 D：依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次方案移植；本仓未跟踪的旧方案草稿不作为本次有效契约，也不随本次提交。 |
 
 <a id="module-agent_evolving-trajectory"></a>
 
@@ -427,3 +437,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md) | F | Swarmflow 外部运行时专家执行 | wangcan103 | 无独立 D：移植用户已在当前会话确认的本地外部专家补丁；本仓未新建独立 D，未将外部文档标识冒充已登记设计。 |
+| [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | 无独立 D：依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次方案移植；本仓未跟踪的旧方案草稿不作为本次有效契约，也不随本次提交。 |

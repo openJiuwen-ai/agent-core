@@ -18,7 +18,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `workflow/`（engine / backends / observer / schema / runner / tool_swarmflow）、`schema/team.py`、`schema/events.py`、`schema/blueprint.py`、`agent/team_agent.py`、`agent/coordination/handlers/workflow.py`、`rails/team_policy_rail.py`、`prompts/sections.py` |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-22 |
 | 关联 feature | `F_27_swarmflow-workflow-orchestration.md`、`F_31_swarmflow-per-call-model-routing.md`、`F_35_native-harness-async-tool-framework.md`、`F_37_swarmflow-stateful-sessions-and-human.md`、`F_38_swarmflow-journal-persistence.md`、`F_39_swarmflow-agent-worktree-isolation.md`、`F_39_swarmflow-e2e-hardening.md`、`F_40_swarmflow-journal-wal-and-program-order.md`、`F_42_swarmflow-tool-claude-code-alignment.md`、`F_43_swarmflow-pause-resume.md`、`F_47_swarmflow-concurrency-governor.md`、`F_66_swarmflow-real-token-budget-enforcement.md`、`F_69_cwd-workspace-project-root-separation.md`、`F_81_swarmflow-session-fork.md`、`F_87_swarmflow-run-id-isolation-and-dual-budget.md`、`F_88_swarmflow-relaunch-kind-and-seal-pause-semantics.md`、`F_96_swarmflow-worker-name-stability-and-isolation-sig.md`、`F_112_swarmflow-live-worker-activity.md`、`F_113_swarmflow-worker-progressive-tool.md`、`F_114_swarmflow-thirdparty-agent.md`、`F_115_external-session-fork.md`、`F_115_swarmflow-model-hint-fail-fast.md`、`F_116_swarmflow-thirdparty-model-source.md`、`F_118_swarmflow-agent-template-expert-worker.md`、`F_20261214_1055_swarmflow-external-expert-workers.md`、`B_20261105_0911_swarmflow-thirdparty-trajectory.md` |
 
 ## 范围 / 边界
@@ -154,13 +154,17 @@ author_email: chengshuo5@huawei.com
    `plan_external_model` 算校验后展示值，失败回退原始 hint）；`AGENT_COMPLETED` / `AGENT_FAILED` 携带 CLI
    实际报告的模型（`AgentResult.model` / `BackendError.model`），命名真正服务的端点。认证失败走双受众文案
    （根因在前、workaround + 可兼容 pool 名单在后），**无回退**。
-9. **专家 worker（`agent(options={"agent_template": ...})`，`F_118`）**：取值为会话绑定专家团的成员裸名。建队期 `agent_configurator` 从 `agents[m] ⋈ predefined_members[m]` 派生专家表（`workflow/backends/expert_specs.py`，经 `SWARMFLOW_EXPERT_SPECS` 注入；leader / human / bridge 不进表；外部运行时成员进表但 `spec=None`；无快照的本地预定义成员被 `continue` 跳过、不进表，脚本点名此类成员得到 backend 的"非成员"报错）。`TeamWorkerBackend.run` 中 `_gate_agent_template` **先于** `_gate_agent_type` 运行：非字符串值、含 `/`、未知成员、未绑定专家团、与 `agent_type` 同时非空 → 发射前**非重试** `BackendError`（与 `agent_type` 互斥时由模板闸报错）；其中非字符串值由引擎的 `_build_opts`（选项袋唯一校验点，键校验之后）在 `AGENT_STARTED` 发射前即以 `EngineError`（`agent_template must be a member name string, got <type>`）拒绝，`agent()` / `agent_session().send()` / fork 合并后的 options 同受此校验；backend 的 `isinstance` 判断作为纵深防御保留，直连 backend 的调用仍得到 `BackendError`。`MockBackend.KNOWN_OPTIONS` 同样声明 `agent_template`，使离线预演（`preprocess_swarmflow`）也接受该键。命中时 worker 从专家 spec 派生——保留 model / rails / task-loop 开关 / 能力快照 / skills，`tools` 清空（能力来自 `NativeHarness._prepare` 热挂的模板快照 + `structured_output`）；workspace **不**继承成员的，worker 路径与所有 worker 一样替换为自己的 workspace（`_setup_worker_workspace`，仍读基 spec）；`system_prompt = persona + "\n\n" + swarmflow_worker.{free|schema}` 原文。`agent_template` 非空并入 `call_signature`，为空字节不变；`AGENT_STARTED` 携带 `agent_template` / `display_name`（`describe_agent_template`）。`agent_session` 同表同闸，模板随首个真实轮次锁定（`_opened_template`），fork 子会话经 options 合并继承。
+9. **专家 worker（`options.agent_template`）**：支持裸名、`*/专家名`、`团名/专家名`。已绑定时裸名只解析本团成员，未绑定时裸名解析独立专家；显式来源与绑定无关。不存在、不可见或团内缺成员均明确失败，不回退同名包。拒绝 `@`、空段、多级路径和 leader；模板与 `agent_type` 互斥。只允许 `options={"agent_template": ...}`，不增加顶层关键字。
 
-   `agent_template` 只允许通过 `options` 传入；顶层 `agent(prompt, agent_template=...)` 由 Python 函数签名拒绝并抛 `TypeError`，不增加兼容别名。上述从专家 spec 派生能力的规则适用于原生专家。
+   **目录与预装**：预装成员带团来源；没有命中时经宿主 `ExpertCatalog` 和共享 `ExpertTemplateResolver` 读取实际模板。独立专家与团成员分别定位，团成员无需独立安装。只缓存当前 run 的成功解析，按规范来源共享并发加载；目录缺失不隐式绑定团或创建专家。普通 worker 不要求目录。
 
-   **外部专家**：外部运行时成员保留 `spec=None` 和 `external_cli` 配置，经 `_merge_expert_external_entry` 映射到既有 external worker/session 链路；启动前检查团队已声明该 CLI 与对应 SDK，并通过 `merge_external_cli_config` 合并团队配置、专家技能及冲突策略。系统提示词保留专家 persona 和工作流 worker 交付要求。`model` / `builtin_model` / `effort` 走三方模型解析器，校验失败不创建 worktree 或 runtime，也不回退到原生 worker。
+   **执行**：模板选择原生或已启用的外部 Harness。原生沿用模板能力快照和 persona，清空具体 tools，由 Harness 挂载能力；工作区隔离规则不变。外部专家复用 external worker/session、配置与技能合并、预算和清理。启动前检查已启用 CLI、SDK、模型及 effort，失败不降级；模板不能放宽团队 Codex 审批/沙箱策略。人设与 worker 交付协议一起传入实际执行器。
 
-   **身份与恢复**：引擎通过可选 backend 钩子 `prepare_call` / `describe_agent_type` 获取外部专家的实际运行时，不导入业务模块、不向原始 options 注入 `agent_type`，保持 journal 签名不变。`AGENT_STARTED` 带实际 CLI、专家名和展示名；多轮会话首锁使用实际 CLI 与模型身份，缓存命中的成员身份预留也记录 CLI，以供后续 fork 恢复。外部专家继承既有三方分支的 fork 限制与预算、终态清理规则。
+   **计划与事件**：backend `prepare_call` 返回计划，引擎将其放入 dict 子类的属性，不改原始 options 和 `call_signature`。`AGENT_STARTED` 携带 `agent_template`、展示名、实际 CLI 和 `expert_name/expert_group/expert_origin/expert_source`；团队事件转换保持字段。`origin` 明确区分 `standalone` 与 `agent_group`，不能从展示名推断来源。
+
+   **恢复与多轮**：journal 保存不含部署凭据的 `worker_identity`。缓存读取前按当前目录重新核验模板来源、绑定上下文、修订、CLI 与模型身份；不可验证的旧专家记录要求新 run，普通 worker 记录保持兼容。会话成功或已经提交的调用锁定身份，后续 send/notify 不得切换；同一会话串行发送。fork 继承引用、独立建锁，三方分支延迟到实际发送预检后物化，重试复用已确认的分支指针。尚无运行态的空会话允许先 fork，真实发送再校验。
+
+   本期不提供 AI 同事调用、查询、创建或任务调度。实现与离线验证见 [F_20261222_1722_swarmflow-expert-catalog-targets](../../features/F_20261222_1722_swarmflow-expert-catalog-targets.md)。
 
 
 ## Resume Journal 持久化（`run_swarmflow`）
@@ -347,8 +351,8 @@ rebuild 回灌）→ `NativeHarness.background_task_controller`；SwarmflowTool 
    - `HumanSession` 是 `AgentSession` 别名。详见 `F_39`。
 2. **句柄 + 懒开 + history 镜像**：`AgentSession` 在引擎层维护轻量 `_history`（`(user, assistant)` 对，**不进 journal**，靠脚本重放重建，仅供 resume 签名 / 未来 fork）。首个 cache-miss 的 `send` 才调 `backend.open_session` 建会话；前序 cache hit 全程不开、不驱动后端。
 3. **journal 兼容**：`call_signature(prompt, opts, schema_json, history=None)` **仅 history 非空时**把 history 折入哈希——`agent()`（history 恒空）签名逐字节不变，worker resume 零回归；会话 turn 折入 history，使上游 turn 变更级联重跑下游。**isolation 同纪律**（`F_96`）：**仅有值时**折入 identity dict（`label`/`phase`/`model` 三键集合之外的第四键），无值时字节不变——存量缓存不失效，编辑加 `isolation='worktree'` 后同 run relaunch 必须 miss 重跑（否则未知键会被静默忽略）。
-4. **options bag**：会话原语经 `options` dict 传调优参数，`_build_opts` 校验键 ∈ `_ENGINE_OPTIONS{label,phase,schema,model,timeout,isolation,agent_type,builtin_model,effort} | backend.KNOWN_OPTIONS`，未知键 fail-fast；`agent()` 保持显式 kwargs（含 `isolation` / `agent_type`；isolation 真实执行且入签名，agent_type 真实路由，见 `F_114`）；**值的治理**（F_115）：`_validate_model_hint` 把 fail-fast 从 KEY 扩展到 VALUE——backend `model_pool_names()` 非 `None` 且 `model` hint 不在池内 → 抛 `EngineError` 列出可用模型（池为 `None` 跳过校验），在签名/事件/journal 之前拦截。
-5. **phase 动态绑定**：会话 `send` 未显式传 phase 时取 `rt.current_phase`，一个会话可跨多个 phase；同一会话被并发 `send` 一次性告警（`_in_flight`）。
+4. **options bag**：会话原语经 `options` dict 传调优参数，`_build_opts` 校验键 ∈ `_ENGINE_OPTIONS{label,phase,schema,model,timeout,isolation,agent_type,builtin_model,effort} | backend.KNOWN_OPTIONS`，未知键 fail-fast；`agent()` 保持显式 kwargs（含 `isolation` / `agent_type`；isolation 真实执行且入签名，agent_type 真实路由，见 `F_114`）；**值的治理**（F_115）：`_validate_model_hint` 把 fail-fast 从 KEY 扩展到 VALUE——backend `model_pool_names()` 非 `None` 且 `model` hint 不在池内 → 抛 `EngineError` 列出可用模型（池为 `None` 跳过校验），在实际执行及进度事件之前拦截；专家缓存命中按持久化身份重验，不重新执行节点。
+5. **phase 动态绑定**：会话 `send` 未显式传 phase 时取 `rt.current_phase`，一个会话可跨多个 phase；同一会话的发送与 fork 经句柄锁串行化。
 6. **后端 = 有状态 avatar harness（`AvatarSessionManager`）**：从 base spec 派生（agent → `worker_base_spec`；human → `human_base_spec`）经 `_member_spec.derive_member_spec`（与 worker 共享）建唯一 card + 多轮 role prompt → `TeamHarness.build(role=WORKER)` → `start()` **一次** → 多轮 `send`。`role=WORKER` 隔离级别同 worker（不进 coordination），但**保活多轮**、`dispose` 于 `close_session`/`aclose`。成员名为 `{run_prefix}-sess-{slug}-{n}`（human：`-human-`；无 run id 时 `wf-` 前缀），子会话 id 因而按 run 隔离（`F_114` 决策 7）。
    - **轨迹 root 关联**：Team root 仍归属外层 Team session；avatar callback 使用稳定 child session id。`AvatarSessionManager` 在 `harness.start()` 前按外层 session 精确解析 Team root，并仅在当前上下文中把它临时绑定到 child session id，使 supervisor 继承此关联。此绑定不写全局 root registry，避免不同 Team run 使用相同 `{team}/{workflow}/{member}` child id 时互相覆盖；未找到外层 root 时不猜测其他 root。详见 [B_20261102_1120_avatar-child-session-trace-root.md](../../bugfix/agent_teams/B_20261102_1120_avatar-child-session-trace-root.md)。
 7. **send-等-收**：`harness.send(prompt, immediate=False)` 起一轮；`subscribe(on_round, on_state)` 的回调（跑在 supervisor 协程，仅 set future / cache result）在 `RUNNING→IDLE` settle 时 resolve 本轮 future，取**最后一轮 finished 的 `output`**（一次 send 可能驱动多轮 task-loop continuation）。`result_type=="interrupt"`（avatar 内部 HITL）→ 抛 `BackendError` + error 日志（后续特性），不返回半截。
@@ -376,7 +380,7 @@ rebuild 回灌）→ `NativeHarness.background_task_controller`；SwarmflowTool 
     live turn 的 hint 解析结果与锁不一致 → `EngineError`（文案指路 `fork()`：换模型 = 新会话）。解析
     引擎侧 `_session_model_identity`：native 按原始 `model` hint，三方经 `plan_external_model` 归一
     （pool 端点 / 目录内置 / 全空三类身份），**`model="X"` 与 `builtin_model="X"` 是不同供应、恒不等**。无 hint 锁定的报错指名实际锁定物：native 经 backend 钩子 `describe_base_model()` 指名基 spec 具体模型（无钩子/无名回退通用短语），三方指名 `the {cli} CLI's own default model`。
-    纯 cache-hit 重放不打开 avatar、不加锁——resume 里"后面才 live 的 turn"以自己的 hint 加锁；fork 子
+    纯 cache-hit 重放不打开 avatar；专家记录恢复并核验已持久化身份，普通 worker 仍由首个 live turn 加锁；fork 子
     会话是全新 `AgentSession`，独立加锁；human 会话不锁（真人作答）；一次性 `agent()` 不锁（用完即弃）。
 
 ## 结构化输出工具协议（`StructuredOutputTool`）
