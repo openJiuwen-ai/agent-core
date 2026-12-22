@@ -70,12 +70,12 @@ class SilentTaskRunner:
         if module_id is not None:
             tasks = self._tasks_by_module.get(module_id, set())
             return sum(1 for task in tasks if not task.done())
-        return sum(
-            1
-            for tasks in self._tasks_by_module.values()
-            for task in tasks
-            if not task.done()
-        )
+        count = 0
+        for tasks in self._tasks_by_module.values():
+            for task in tasks:
+                if not task.done():
+                    count += 1
+        return count
 
     def submit(
         self,
@@ -189,12 +189,11 @@ class SilentTaskRunner:
         """Drain then cancel all active background tasks across all modules."""
         self._closed_all = True
         module_ids = list(self._tasks_by_module.keys())
-        pending = [
-            task
-            for module_id in module_ids
-            for task in list(self._tasks_by_module.get(module_id, ()))
-            if not task.done()
-        ]
+        pending: list[asyncio.Task[Any]] = []
+        for module_id in module_ids:
+            for task in list(self._tasks_by_module.get(module_id, ())):
+                if not task.done():
+                    pending.append(task)
         if not pending:
             self._tasks_by_module.clear()
             self._module_sems.clear()
@@ -218,7 +217,8 @@ class SilentTaskRunner:
                         retained[mid] = alive
                 self._tasks_by_module = retained
                 logger.warning(
-                    "[SilentTaskRunner] %d background task(s) still running after %.1fs cancel grace; retaining handles",
+                    "[SilentTaskRunner] %d background task(s) still running after %.1fs cancel grace; "
+                    "retaining handles",
                     len(stubborn),
                     grace_timeout,
                 )

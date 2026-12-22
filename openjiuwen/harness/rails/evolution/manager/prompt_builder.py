@@ -62,8 +62,8 @@ class EvolutionPromptBuilder:
             priority=priority,
         )
 
+    @staticmethod
     def build_fallback_follow_up(
-        self,
         profiles: Sequence[ModuleRoutingProfile],
         *,
         language: str = "cn",

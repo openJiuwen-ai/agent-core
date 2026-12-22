@@ -629,7 +629,10 @@ class UnifiedEvolutionRail(EvolutionRail):
                 if get_state(INTERRUPTION_KEY) is not None:
                     return True
             except Exception:
-                pass
+                logger.debug(
+                    "[UnifiedEvolutionRail] failed to inspect session interruption state",
+                    exc_info=True,
+                )
         return False
 
     @staticmethod

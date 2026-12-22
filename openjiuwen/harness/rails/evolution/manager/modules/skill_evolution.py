@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
+import json
 from pathlib import Path
 import posixpath
 import re
@@ -45,7 +46,6 @@ from openjiuwen.harness.rails.evolution.evolution_interrupt_rail import (
     EvolutionInterruptRail,
     EvolutionInterruptSpec,
 )
-from openjiuwen.harness.rails.evolution.evolution_rail import EvolutionRail
 from openjiuwen.harness.rails.evolution.manager.module import EvolutionModule
 from openjiuwen.harness.rails.evolution.manager.types import (
     ExplicitTriggerRequest,
@@ -116,6 +116,37 @@ def _is_interactive_input_resume(raw_query: Any) -> bool:
             "raw_inputs=" in stripped or "interrupt_answers=" in stripped
         )
     return False
+
+
+def _extract_tool_args(tool_args: Any) -> dict[str, Any]:
+    """Return tool args as a dict, accepting JSON-encoded tool calls."""
+    if isinstance(tool_args, dict):
+        return tool_args
+    if isinstance(tool_args, str):
+        try:
+            parsed = json.loads(tool_args)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _extract_tool_content(inputs: ToolCallInputs) -> str:
+    """Extract textual content from common tool result shapes."""
+    result = inputs.tool_result
+    data = getattr(result, "data", None)
+    if isinstance(data, dict):
+        content = data.get("skill_content") or data.get("content") or ""
+        if content:
+            return content if isinstance(content, str) else str(content)
+
+    tool_msg = inputs.tool_msg
+    if tool_msg is not None and hasattr(tool_msg, "content"):
+        content = tool_msg.content
+        return content if isinstance(content, str) else str(content)
+
+    content = getattr(result, "content", "")
+    return content if isinstance(content, str) else str(content)
 
 
 _EVOLUTION_PROPOSAL_ACTION_TERMS = (
@@ -456,7 +487,7 @@ class SkillEvolutionModule(EvolutionModule):
                     evolution_review_ref=str(args.get("evolution_review_ref") or ""),
                     subject=subject,
                     selected_proposal_ids=list(args.get("selected_proposal_ids") or []),
-                    session_id=EvolutionInterruptRail._session_id(ctx),
+                    session_id=EvolutionInterruptRail.resolve_session_id(ctx),
                 )
             except KeyError as exc:
                 raise ValueError("unknown evolution_review_ref") from exc
@@ -472,7 +503,7 @@ class SkillEvolutionModule(EvolutionModule):
         def _render_evolve(args: dict[str, Any], preflight_result: Any, language: str) -> str:
             subject, resolved = preflight_result
             helper = EvolutionInterruptRail(auto_save=self._auto_save, language=language, specs=())
-            return helper._render_approval_message(
+            return helper.render_approval_message(
                 operation="evolve",
                 args=args,
                 subject=subject,
@@ -482,7 +513,7 @@ class SkillEvolutionModule(EvolutionModule):
         def _render_simplify(args: dict[str, Any], preflight_result: Any, language: str) -> str:
             subject, resolved = preflight_result
             helper = EvolutionInterruptRail(auto_save=self._auto_save, language=language, specs=())
-            return helper._render_approval_message(
+            return helper.render_approval_message(
                 operation="simplify",
                 args=args,
                 subject=subject,
@@ -492,12 +523,12 @@ class SkillEvolutionModule(EvolutionModule):
         def _key_for(tool_name: str):
             def _builder(args: dict[str, Any]) -> str:
                 subject = normalize_subject(args.get("subject")).to_payload()
-                return EvolutionInterruptRail._active_auto_confirm_key(tool_name, subject)
+                return EvolutionInterruptRail.build_active_auto_confirm_key(tool_name, subject)
 
             return _builder
 
         def _error_data(tool_name: str, ctx: AgentCallbackContext) -> dict[str, Any]:
-            args = EvolutionInterruptRail._active_tool_args(ctx)
+            args = EvolutionInterruptRail.extract_active_tool_args(ctx)
             return {
                 "tool_name": tool_name,
                 "evolution_review_ref": str(args.get("evolution_review_ref") or ""),
@@ -649,7 +680,7 @@ class SkillEvolutionModule(EvolutionModule):
         if resolved_tool in _ACTIVE_EVOLUTION_TOOL_NAMES:
             self._set_active_evolution(session_id, True)
 
-        content = EvolutionRail._extract_tool_content(inputs)
+        content = _extract_tool_content(inputs)
         detail_skill = self._detect_experience_detail_read(inputs)
         if detail_skill:
             if detail_skill in self._disabled_skills:
@@ -849,10 +880,12 @@ class SkillEvolutionModule(EvolutionModule):
 
     def on_language_update(self, language: str) -> None:
         self._language = str(language or "cn")
-        if hasattr(self._scorer, "_language"):
-            self._scorer._language = self._language
-        if hasattr(self._experience_manager, "_language"):
-            self._experience_manager._language = self._language
+        update_scorer_lang = getattr(self._scorer, "update_language", None)
+        if callable(update_scorer_lang):
+            update_scorer_lang(self._language)
+        update_mgr_lang = getattr(self._experience_manager, "update_language", None)
+        if callable(update_mgr_lang):
+            update_mgr_lang(self._language)
 
     def on_auto_save_update(self, auto_save: bool) -> None:
         self._auto_save = bool(auto_save)
@@ -889,7 +922,7 @@ class SkillEvolutionModule(EvolutionModule):
                         manager=self._manager,
                         agent=self._agent,
                     )
-                    self._manager.registry._sync_module_interrupt_specs(self)
+                    self._manager.registry.sync_module_interrupt_specs(self)
         if "disabled_skills" in config:
             self._disabled_skills = _normalize_disabled_skills(config["disabled_skills"])
         if "enabled" in config:
@@ -989,7 +1022,7 @@ class SkillEvolutionModule(EvolutionModule):
 
     def _detect_experience_detail_read(self, inputs: ToolCallInputs) -> str | None:
         tool_name = str(inputs.tool_name or "")
-        args = EvolutionRail._extract_tool_args(inputs.tool_args)
+        args = _extract_tool_args(inputs.tool_args)
         if tool_name == "skill_tool":
             skill_name = str(args.get("skill_name", "") or "").strip()
             relative_path = str(args.get("relative_file_path") or "").strip()
@@ -1005,7 +1038,7 @@ class SkillEvolutionModule(EvolutionModule):
 
     def _detect_skill_index_read(self, inputs: ToolCallInputs) -> str | None:
         tool_name = str(inputs.tool_name or "")
-        args = EvolutionRail._extract_tool_args(inputs.tool_args)
+        args = _extract_tool_args(inputs.tool_args)
         if tool_name == "skill_tool":
             skill_name = str(args.get("skill_name", "") or "").strip()
             relative_path = str(args.get("relative_file_path") or "SKILL.md").strip()
@@ -1046,7 +1079,9 @@ class SkillEvolutionModule(EvolutionModule):
     def _is_experience_detail_relative_path(relative_path: str) -> bool:
         normalized = posixpath.normpath(relative_path.replace("\\", "/")).lstrip("/")
         lowered = normalized.lower()
-        if not lowered or lowered == "." or lowered.startswith("../") or "/../" in lowered:
+        if not lowered or lowered == ".":
+            return False
+        if lowered.startswith("../") or "/../" in lowered:
             return False
         if lowered.startswith("evolution/scripts/"):
             return False
@@ -1091,14 +1126,14 @@ class SkillEvolutionModule(EvolutionModule):
                 if arguments is None:
                     arguments = ""
                 if tool == "skill_tool":
-                    args = EvolutionRail._extract_tool_args(arguments)
+                    args = _extract_tool_args(arguments)
                     if str(args.get("skill_name") or "").strip() != skill_name:
                         continue
                     rel = _normalize_skill_relative_file_path(str(args.get("relative_file_path") or ""))
                     if cls._is_skill_md_path(rel):
                         anchor = index
                 elif tool in _SKILL_READ_TOOLS:
-                    args = EvolutionRail._extract_tool_args(arguments)
+                    args = _extract_tool_args(arguments)
                     file_path = str(args.get("file_path") or args.get("path") or "")
                     matched = _SKILL_MD_RE.search(file_path)
                     if matched and matched.group(1) == skill_name:

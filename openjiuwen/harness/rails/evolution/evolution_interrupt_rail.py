@@ -222,7 +222,11 @@ class EvolutionInterruptRail(BaseInterruptRail):
             return self.approve()
 
         message = spec.render_approval_message(args, preflight_result, self._language)
-        ui_options = spec.ui_options_fn(self._language) if spec.ui_options_fn is not None else self._approval_ui_options()
+        ui_options = (
+            spec.ui_options_fn(self._language)
+            if spec.ui_options_fn is not None
+            else self._approval_ui_options()
+        )
         metadata = spec.metadata_fn() if spec.metadata_fn is not None else self._approval_metadata()
         return self.interrupt(
             InterruptRequest(
@@ -312,6 +316,22 @@ class EvolutionInterruptRail(BaseInterruptRail):
         return RejectResult(
             tool_result=result,
             tool_message=ToolMessage(content=error, tool_call_id=tool_call_id, name=tool_name),
+        )
+
+    def render_approval_message(
+        self,
+        *,
+        operation: Literal["evolve", "simplify"],
+        args: dict[str, Any],
+        subject: dict[str, Any],
+        resolved: EvolutionProposalSelection | None,
+    ) -> str:
+        """Render the user-facing approval message for an evolution tool call."""
+        return self._render_approval_message(
+            operation=operation,
+            args=args,
+            subject=subject,
+            resolved=resolved,
         )
 
     def _render_approval_message(
@@ -421,9 +441,14 @@ class EvolutionInterruptRail(BaseInterruptRail):
         }
 
     @staticmethod
-    def _active_tool_args(ctx: AgentCallbackContext) -> dict[str, Any]:
+    def extract_active_tool_args(ctx: AgentCallbackContext) -> dict[str, Any]:
+        """Extract the active tool call arguments as a dictionary."""
         raw_args = getattr(ctx.inputs, "tool_args", {}) or {}
         return json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+
+    @staticmethod
+    def _active_tool_args(ctx: AgentCallbackContext) -> dict[str, Any]:
+        return EvolutionInterruptRail.extract_active_tool_args(ctx)
 
     @staticmethod
     def _replace_active_tool_args(ctx: AgentCallbackContext, args: dict[str, Any]) -> None:
@@ -445,8 +470,13 @@ class EvolutionInterruptRail(BaseInterruptRail):
         return str(value or getattr(inputs, "tool_name", ""))
 
     @staticmethod
-    def _active_auto_confirm_key(tool_name: str, subject: dict[str, Any]) -> str:
+    def build_active_auto_confirm_key(tool_name: str, subject: dict[str, Any]) -> str:
+        """Build the session auto-confirm key for a tool and evolution subject."""
         return f"evolution:{tool_name}:{subject['kind']}:{subject['name']}"
+
+    @staticmethod
+    def _active_auto_confirm_key(tool_name: str, subject: dict[str, Any]) -> str:
+        return EvolutionInterruptRail.build_active_auto_confirm_key(tool_name, subject)
 
     @staticmethod
     def _is_auto_confirmed(auto_confirm_config: dict | None, key: str) -> bool:
@@ -478,7 +508,8 @@ class EvolutionInterruptRail(BaseInterruptRail):
         session.update_state({INTERRUPT_AUTO_CONFIRM_KEY: config})
 
     @staticmethod
-    def _session_id(ctx: AgentCallbackContext) -> str:
+    def resolve_session_id(ctx: AgentCallbackContext) -> str:
+        """Resolve the current session identifier from a callback context."""
         session = ctx.session
         get_session_id = getattr(session, "get_session_id", None)
         if callable(get_session_id):
@@ -486,6 +517,10 @@ class EvolutionInterruptRail(BaseInterruptRail):
             if session_id:
                 return str(session_id)
         return str(getattr(ctx.inputs, "conversation_id", "") or "")
+
+    @staticmethod
+    def _session_id(ctx: AgentCallbackContext) -> str:
+        return EvolutionInterruptRail.resolve_session_id(ctx)
 
     def _is_english(self) -> bool:
         return str(self._language).lower() == "en"

@@ -59,7 +59,7 @@ class EvolutionRegistry:
         self._interrupt_rail = interrupt_rail
         if interrupt_rail is not None:
             for module in self._modules.values():
-                self._sync_module_interrupt_specs(module)
+                self.sync_module_interrupt_specs(module)
 
     def register(
         self,
@@ -74,7 +74,7 @@ class EvolutionRegistry:
             self.unregister(module_id, manager=manager, agent=agent)
 
         self._modules[module_id] = module
-        self._sync_module_interrupt_specs(module)
+        self.sync_module_interrupt_specs(module)
         if agent is not None:
             self.bind_module_to_agent(module, manager=manager, agent=agent)
             module.on_attach(manager, agent)
@@ -229,7 +229,7 @@ class EvolutionRegistry:
     def bind_all_to_agent(self, *, manager: Any, agent: Any) -> None:
         """Bind all registered modules' tools, subagents, and specs onto an agent."""
         for module in self._modules.values():
-            self._sync_module_interrupt_specs(module)
+            self.sync_module_interrupt_specs(module)
             self.bind_module_to_agent(module, manager=manager, agent=agent)
             module.on_attach(manager, agent)
 
@@ -242,7 +242,7 @@ class EvolutionRegistry:
     def sync_after_reload(self, *, manager: Any, agent: Any) -> None:
         """Re-apply subagent configs and tool bindings after DeepAgent hot reload."""
         for module in self._modules.values():
-            self._sync_module_interrupt_specs(module)
+            self.sync_module_interrupt_specs(module)
             self.bind_module_to_agent(module, manager=manager, agent=agent)
 
     def bind_module_to_agent(
@@ -298,7 +298,8 @@ class EvolutionRegistry:
             for section_name in extra_sections:
                 prompt_builder.remove_section(section_name)
 
-    def _sync_module_interrupt_specs(self, module: EvolutionModule) -> None:
+    def sync_module_interrupt_specs(self, module: EvolutionModule) -> None:
+        """Refresh the registered interrupt specs owned by a single evolution module."""
         if self._interrupt_rail is None:
             return
         self._interrupt_rail.unregister_owner(module.module_id)
