@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from openjiuwen.harness.personal_context.config import PersonalContextConfig
 from openjiuwen.harness.personal_context.fetch.base import ContextFetchService
@@ -93,3 +94,20 @@ def _run_item(index: int) -> RawChangeItem:
         content=f"Body {index}",
         original_ref=f"file:///notes/item-{index}",
     )
+
+
+def summarize_fetch_batches(batches):
+    """Summarize per-file outcomes without assuming one round is one batch."""
+    items, successes, skips, failures = [], [], [], []
+    attempted = 0
+    for batch in batches:
+        outcomes = (*batch.success_offsets, *batch.skipped_offsets,
+                    *(failure["offset"] for failure in batch.failures))
+        assert sorted(outcomes) == list(range(batch.attempted_count))
+        items.extend(batch.items)
+        successes.extend(attempted + offset for offset in batch.success_offsets)
+        skips.extend(attempted + offset for offset in batch.skipped_offsets)
+        failures.extend({**failure, "offset": attempted + failure["offset"]} for failure in batch.failures)
+        attempted += batch.attempted_count
+    return SimpleNamespace(items=tuple(items), success_offsets=tuple(successes), skipped_offsets=tuple(skips),
+                           failures=tuple(failures), attempted_count=attempted)

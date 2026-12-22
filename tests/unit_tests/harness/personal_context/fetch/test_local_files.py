@@ -925,3 +925,71 @@ def test_local_files_marks_broken_docx_as_item_failure_and_continues(tmp_path: P
             "message": "文件读取或解析失败",
         },
     )
+
+
+def test_local_files_reads_subtitles_and_keeps_the_original_bytes(tmp_path: Path):
+    root = tmp_path / "source"
+    root.mkdir()
+    srt = "1\n00:00:01,000 --> 00:00:04,000\nHello\nworld\n".encode("utf-8")
+    lrc = "[ti:Song]\n[00:01.00]Line\n".encode("utf-8")
+    (root / "talk.SRT").write_bytes(srt)
+    (root / "song.lrc").write_bytes(lrc)
+
+    items = _items(asyncio.run(_batches(LocalFilesFetchService(_config(root), home=tmp_path / "home"))))
+
+    by_name = {Path(item.original_ref).name: item for item in items}
+    assert set(by_name) == {"talk.SRT", "song.lrc"}
+    assert by_name["talk.SRT"].content == "- [00:00:01,000 --> 00:00:04,000] Hello\n  world"
+    assert by_name["song.lrc"].content == "- [00:01.00] Line"
+    for item, raw in ((by_name["talk.SRT"], srt), (by_name["song.lrc"], lrc)):
+        assert item.revision_id == hashlib.sha256(raw).hexdigest()
+        assert item.raw_snapshot == raw
+        assert item.metadata["content_format"] == "markdown"
+        assert item.metadata["content_truncated"] is False
+
+
+def test_local_files_skips_empty_subtitle_and_fails_broken_one_without_stopping(tmp_path: Path):
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "empty.srt").write_bytes(b"   \n\n")
+    (root / "broken.vtt").write_bytes(b"WEBVTT\n\n00:99:99.000 --> 00:00:00.000\nbad cue\n")
+    (root / "tail.txt").write_text("tail", encoding="utf-8")
+    service = LocalFilesFetchService(_config(root), home=tmp_path / "home")
+    prepared = asyncio.run(
+        service.prepare_run(run_id="run-1", run_started_at=datetime.now(UTC), cursor=None)
+    )
+    by_name = {str(candidate["relative_path"]): candidate for candidate in prepared}
+    candidates = tuple(by_name[name] for name in ("empty.srt", "broken.vtt", "tail.txt"))
+
+    batch = asyncio.run(service.fetch(run_id="run-1", cursor=None, candidates=candidates).__anext__())
+
+    assert [item.title for item in batch.items] == ["tail.txt"]
+    assert batch.success_offsets == (2,)
+    assert batch.skipped_offsets == (0,)
+    assert batch.failures == (
+        {
+            "offset": 1,
+            "item_ref": "broken.vtt",
+            "code": 154002,
+            "message": "文件读取或解析失败",
+        },
+    )
+
+
+def test_local_files_rejects_subtitle_larger_than_one_mib_before_reading(tmp_path: Path, monkeypatch):
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "large.srt").write_bytes(b"x" * (1024 * 1024 + 1))
+
+    read_called = False
+
+    def unexpected_read(_path: Path):
+        nonlocal read_called
+        read_called = True
+        raise AssertionError("oversized file must be rejected before read_bytes")
+
+    monkeypatch.setattr(Path, "read_bytes", unexpected_read)
+    batches = asyncio.run(_batches(LocalFilesFetchService(_config(root), home=tmp_path / "home")))
+    assert batches[0].items == ()
+    assert batches[0].failures[0]["code"] == StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code
+    assert read_called is False

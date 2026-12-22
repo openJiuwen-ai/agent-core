@@ -500,6 +500,7 @@ class PersonalContext:
     def __init__(
         self, *, home: str | Path, model_factory: Callable[..., Model] | None = None,
         model_retry_factory: ModelRetryFactory | None = None,
+        audio_transcriber: Callable[..., Awaitable[dict[str, object]]] | None = None,
     ) -> None:
         """Use host model construction and optional request-error retry policy."""
         self._home = Path(home).expanduser().resolve()
@@ -507,6 +508,7 @@ class PersonalContext:
         self._model_retry_factory = model_retry_factory
         self._bilibili_audio_transcriber = None
         self._bilibili_audio_configuration_key = None
+        self._audio_transcriber = audio_transcriber
         self._state = "CREATED"
         self._state_lock = asyncio.Lock()
         self._activation_task: asyncio.Task[None] | None = None
@@ -565,6 +567,15 @@ class PersonalContext:
                 return
             raise _state_error("embedding configuration can only change while stopped")
         self._embedding_config = candidate
+
+    def set_audio_transcriber(
+        self, audio_transcriber: Callable[..., Awaitable[dict[str, object]]] | None
+    ) -> None:
+        """Install or replace the host-owned local audio transcriber for file providers."""
+        self._audio_transcriber = audio_transcriber
+        for provider in self._fetch_providers.values():
+            if isinstance(provider, LocalFilesFetchService):
+                provider.set_audio_transcriber(audio_transcriber)
 
     async def set_configuration(self, config: PersonalContextConfig) -> None:
         """Replace stopped configuration, or hot-update only the knowledge byte limit."""
@@ -1947,7 +1958,10 @@ class PersonalContext:
         if provider_type is BilibiliReaderFetchService:
             return provider_type(config, home=self._home, audio_transcriber=self._bilibili_audio_transcriber,
                                  audio_configuration_key=self._bilibili_audio_configuration_key)
-        return provider_type(config, home=self._home)
+        provider = provider_type(config, home=self._home)
+        if isinstance(provider, LocalFilesFetchService):
+            provider.set_audio_transcriber(self._audio_transcriber)
+        return provider
 
     def _start_fetch_run_task(
         self,
@@ -2755,7 +2769,18 @@ class PersonalContext:
                 batch_candidates = prepared_candidates[batch_start:batch_end]
                 if len(batch_candidates) != batch.attempted_count:
                     raise _fetch_error("provider batch does not match its prepared candidates")
-                batch_completed_candidates = [batch_candidates[offset] for offset in batch.skipped_offsets]
+                batch_completed_candidates = []
+                subtitle_dependencies: dict[str, list[dict[str, object]]] = {}
+                for offset in batch.skipped_offsets:
+                    candidate = batch_candidates[offset]
+                    dependency = (provider.subtitle_dependency(candidate)
+                                  if isinstance(provider, LocalFilesFetchService) else None)
+                    if dependency is not None:
+                        if dependency not in organization_candidates:
+                            raise _fetch_error("subtitle dependency was not accepted for organization")
+                        subtitle_dependencies.setdefault(dependency, []).append(candidate)
+                    else:
+                        batch_completed_candidates.append(candidate)
                 batch_material_resources = (
                     provider.pending_material_resources if isinstance(provider, BilibiliReaderFetchService) else None
                 )
@@ -2783,6 +2808,8 @@ class PersonalContext:
                     await self._submit_batch(service_id, run_id, batch, enqueued=pipeline_work_enqueued)
                     ensure_run_active()
                 attempted_items = batch_end
+                for logical_id, versions in subtitle_dependencies.items():
+                    organization_candidates[logical_id].extend(versions)
                 for raw_item, offset in zip(batch.items, batch.success_offsets, strict=True):
                     organization_candidates.setdefault(raw_item.logical_id, []).append(batch_candidates[offset])
                     organization_refs[raw_item.logical_id] = f"item-{batch_start + offset + 1}"
@@ -2791,7 +2818,8 @@ class PersonalContext:
                 completed_candidates.extend(batch_completed_candidates)
                 failed_candidates.extend(batch_failed_candidates)
                 completed_items += len(batch_completed_candidates)
-                deferred_count = len(batch.skipped_offsets) - len(batch_completed_candidates)
+                deferred_count = sum(_failure_resource_prefix(batch_candidates[offset]) in deferred_resources
+                                     for offset in batch.skipped_offsets)
                 failed_items += len(batch.failures) + deferred_count
                 if deferred_count:
                     organization_errors.extend(

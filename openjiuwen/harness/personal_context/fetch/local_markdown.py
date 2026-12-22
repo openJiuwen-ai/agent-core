@@ -11,6 +11,7 @@ import contextlib
 import base64
 import csv
 import hashlib
+import html
 import io
 import json
 import os
@@ -27,13 +28,14 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urljoin
 
+_SUBTITLE_EXTENSIONS = frozenset({".srt", ".vtt", ".ass", ".ssa", ".lrc"})
 OFFICE_EXTENSIONS = frozenset({
     ".docm", ".dotx", ".dotm",
     ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".sldx", ".sldm", ".ppam",
     ".xls", ".xlsx", ".xlsm", ".xlsb", ".xlt", ".xltx", ".xltm", ".xla", ".xlam", ".xlw",
     ".odt", ".ott", ".ods", ".ots", ".odp", ".otp",
 })
-EXTENSIONS = frozenset({".html", ".htm", ".csv", ".tsv"}) | OFFICE_EXTENSIONS
+EXTENSIONS = frozenset({".html", ".htm", ".csv", ".tsv"}) | OFFICE_EXTENSIONS | _SUBTITLE_EXTENSIONS
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_ROWS = 10_000
 MAX_COLUMNS = 256
@@ -586,12 +588,310 @@ def _odf(raw: bytes, extension: str, max_chars: int) -> tuple[str, bool]:
     return "".join(parts), truncated
 
 
+_TIMESTAMP = r"(?:\d{1,3}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?"
+_TIMING = re.compile(rf"^[ \t]*({_TIMESTAMP})[ \t]*-->[ \t]*({_TIMESTAMP})(?:[ \t].*)?$")
+_CLOCK = re.compile(r"^(?:(\d{1,3}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$")
+_LRC_TAG = re.compile(r"\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]")
+_LRC_META = re.compile(r"^\[([A-Za-z][A-Za-z0-9_.-]*):([^\]]*)\]$")
+_LRC_TIME = re.compile(r"^(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?$")
+_LRC_OFFSET = re.compile(r"^[+-]?\d+$")
+_ASS_TIME = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})\.(\d{1,3})$")
+_ASS_SECTION = re.compile(r"^\[(.+)\]$")
+_ASS_OVERRIDE = re.compile(r"\{[^{}]*\}")
+_ASS_DEFAULT_FORMAT = ("layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text")
+_ASS_KEYS = frozenset({"format", "dialogue", "comment", "picture", "sound", "movie", "command"})
+_VTT_BLOCKS = re.compile(r"^(?:NOTE|STYLE|REGION)(?:[ \t]|$)")
+_VTT_HEADER = re.compile(r"^[ \t]*WEBVTT(?:[ \t]|$)")
+_VTT_TIMESTAMP_MAP = re.compile(r"^X-TIMESTAMP-MAP[ \t]*=")
+_INLINE_TAG = re.compile(
+    r"</?(?:b|i|u|c|v|lang|ruby|rt|rp|font|span)(?:\.[A-Za-z0-9_-]+)*(?:\s[^<>]*)?>"
+    r"|<\d{1,3}:\d{2}(?::\d{2})?[.,]\d{1,3}>",
+    re.IGNORECASE,
+)
+
+
+def _clock_seconds(value: str) -> float | None:
+    """Return SRT/WebVTT seconds, or None when a field is outside its legal range."""
+    match = _CLOCK.match(value)
+    if match is None:
+        return None
+    hours, minutes, seconds, fraction = match.groups()
+    if int(minutes) > 59 or int(seconds) > 59:
+        return None
+    return int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds) + int((fraction or "").ljust(3, "0")) / 1000
+
+
+def _lrc_seconds(value: str) -> float | None:
+    """Return LRC seconds, where minutes are unbounded but seconds stay below 60."""
+    match = _LRC_TIME.match(value)
+    if match is None:
+        return None
+    minutes, seconds, fraction = match.groups()
+    if int(seconds) > 59:
+        return None
+    return int(minutes) * 60 + int(seconds) + int((fraction or "").ljust(3, "0")) / 1000
+
+
+def _ass_seconds(value: str) -> float | None:
+    """Return ASS/SSA event seconds, or None when a field is outside its legal range."""
+    match = _ASS_TIME.match(value)
+    if match is None:
+        return None
+    hours, minutes, seconds, fraction = match.groups()
+    if int(minutes) > 59 or int(seconds) > 59:
+        return None
+    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(fraction.ljust(3, "0")) / 1000
+
+
+def _lrc_label(seconds: float) -> str:
+    total = round(max(0.0, seconds) * 1000)
+    minutes, remainder = divmod(total, 60_000)
+    whole, millis = divmod(remainder, 1000)
+    return f"{minutes:02d}:{whole:02d}.{millis:03d}"
+
+
+def _cue_lines(body: str, *, references: bool = False) -> list[str]:
+    """Keep readable subtitle text and neutralize Markdown link/image syntax."""
+    text = _INLINE_TAG.sub("", body)
+    if references:
+        # WebVTT resolves character references after its markup is parsed.
+        text = html.unescape(text)
+    lines = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        lines.append(line.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").replace("<", "\\<"))
+    return lines
+
+
+def _timed_cues(text: str, *, webvtt: bool = False) -> tuple[list[tuple[str, str]], int, int]:
+    """Read SRT and WebVTT cue blocks; report cues, dropped cues and unreadable text.
+
+    A block whose timing line is shaped like a cue but carries an out-of-range
+    field or a reversed range is dropped. A non-blank line outside any cue
+    block, other than an identifier or WebVTT metadata, is unreadable text.
+    """
+    if webvtt and not re.match(r"^[ \t]*WEBVTT(?:[ \t\r\n]|$)", text):
+        raise ValueError("subtitle is not a WebVTT file")
+    lines = text.split("\n")
+    cues: list[tuple[str, str]] = []
+    broken = stray = 0
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if webvtt and index == 0 and _VTT_HEADER.match(line):
+            index += 1
+            # Metadata ends at the first blank line. Preserve a cue even
+            # when the separator is missing, including malformed timings.
+            while index < len(lines) and lines[index].strip() and "-->" not in lines[index]:
+                index += 1
+            continue
+        if webvtt and _VTT_TIMESTAMP_MAP.match(line):
+            index += 1
+            continue
+        if webvtt and _VTT_BLOCKS.match(line):
+            while index < len(lines) and lines[index].strip():
+                index += 1
+            continue
+        timing = _TIMING.match(line)
+        if timing is None:
+            if line.strip() and not (index + 1 < len(lines) and _TIMING.match(lines[index + 1])):
+                stray += 1
+            index += 1
+            continue
+        index += 1
+        body: list[str] = []
+        while index < len(lines):
+            current = lines[index]
+            if not current.strip() or _TIMING.match(current):
+                break
+            if current.strip().isdigit() and index + 1 < len(lines) and _TIMING.match(lines[index + 1]):
+                break
+            body.append(current)
+            index += 1
+        start, end = _clock_seconds(timing[1]), _clock_seconds(timing[2])
+        if start is None or end is None or end < start:
+            broken += 1
+            continue
+        cues.append((f"{timing[1]} --> {timing[2]}", "\n".join(body)))
+    return cues, broken, stray
+
+
+def _ass_column(parts: list[str], fields: dict[str, int], name: str, text_index: int) -> str:
+    """Read one event column; columns after Text are counted from the end."""
+    index = fields[name]
+    if index > text_index:
+        index = len(parts) - (len(fields) - index)
+    return parts[index].strip()
+
+
+def _ass_format(value: str) -> dict[str, int] | None:
+    """Map Format columns to indices, rejecting duplicates and missing required fields."""
+    names = [field.strip().casefold() for field in value.split(",")]
+    if any(not name for name in names) or len(set(names)) != len(names):
+        return None
+    if not {"start", "end", "text"} <= set(names):
+        return None
+    return {name: index for index, name in enumerate(names)}
+
+
+def _ass_cues(text: str) -> tuple[list[tuple[str, str]], int, int]:
+    """Read ASS/SSA dialogue events, locating every field through the Format line.
+
+    Fields after Text belong to the trailing columns, so Text keeps its own
+    commas and those trailing columns are read from the end of the line.
+    Semicolon lines are comments. A Format line without unique Start, End and
+    Text columns makes the following events unusable. An event with a missing
+    column, an out-of-range time or a reversed range is dropped; an unknown or
+    colon-less line in [Events] is unreadable.
+    """
+    lines = text.split("\n")
+    if not any(_ASS_SECTION.match(line.strip()) for line in lines):
+        raise ValueError("subtitle is not an ASS/SSA file")
+    section = ""
+    fields: dict[str, int] | None = None
+    format_valid = True
+    cues: list[tuple[str, str]] = []
+    broken = stray = 0
+    for line in lines:
+        stripped = line.strip()
+        header = _ASS_SECTION.match(stripped)
+        if header is not None:
+            section = header[1].strip().casefold()
+            fields = None
+            format_valid = True
+            continue
+        if section != "events" or not stripped or stripped.startswith(";"):
+            continue
+        name, separator, value = stripped.partition(":")
+        key = name.strip().casefold()
+        if not separator or key not in _ASS_KEYS:
+            stray += 1
+            continue
+        if key == "format":
+            fields = _ass_format(value)
+            format_valid = fields is not None
+        elif key == "dialogue":
+            if not format_valid:
+                broken += 1
+                continue
+            if fields is None:
+                fields = {field: index for index, field in enumerate(_ASS_DEFAULT_FORMAT)}
+            parts = value.split(",")
+            text_index = fields["text"]
+            if "start" not in fields or "end" not in fields or len(parts) < len(fields):
+                broken += 1
+                continue
+            trailing = len(fields) - 1 - text_index
+            text_parts = parts[text_index:len(parts) - trailing] if trailing else parts[text_index:]
+            start = _ass_column(parts, fields, "start", text_index)
+            end = _ass_column(parts, fields, "end", text_index)
+            started, ended = _ass_seconds(start), _ass_seconds(end)
+            if started is None or ended is None or ended < started:
+                broken += 1
+                continue
+            body = _ASS_OVERRIDE.sub("", ",".join(text_parts)).replace("\\N", "\n").replace("\\n", "\n")
+            cues.append((f"{start} --> {end}", body.replace("\\h", " ")))
+    return cues, broken, stray
+
+
+def _lrc_cues(text: str) -> tuple[list[tuple[str, str]], int, int, int | None]:
+    """Read LRC lyric lines, expanding every leading time tag into its own cue.
+
+    The first valid [offset:] tag carries the original millisecond value and
+    follows the common additive convention: it is added to every cue wherever
+    it sits in the file, and the result is clamped at zero. A tag with
+    out-of-range seconds is dropped; an untagged non-blank line that is not
+    metadata is unreadable text.
+    """
+    events: list[tuple[list[tuple[str, float | None]], str]] = []
+    broken = stray = 0
+    offset: int | None = None
+    for line in text.split("\n"):
+        line = line.strip()
+        meta = _LRC_META.match(line)
+        if meta is not None:
+            if meta[1].casefold() == "offset" and offset is None and _LRC_OFFSET.match(meta[2].strip()):
+                offset = int(meta[2].strip())
+            continue
+        labels: list[tuple[str, float | None]] = []
+        position = 0
+        while True:
+            tag = _LRC_TAG.match(line, position)
+            if tag is None:
+                break
+            labels.append((tag[1], _lrc_seconds(tag[1])))
+            position = tag.end()
+        if not labels:
+            if line:
+                stray += 1
+            continue
+        events.append((labels, line[position:]))
+    shift = (offset or 0) / 1000
+    cues: list[tuple[str, str]] = []
+    for labels, body in events:
+        for label, seconds in labels:
+            if seconds is None:
+                broken += 1
+            elif shift:
+                cues.append((_lrc_label(seconds + shift), body))
+            else:
+                cues.append((label, body))
+    return cues, broken, stray, offset
+
+
+def _cue_markdown(cues: Iterable[tuple[str, str]], max_chars: int, *, references: bool = False) -> tuple[str, bool]:
+    parts: list[str] = []
+    size = 0
+    truncated = False
+    for label, body in cues:
+        lines = _cue_lines(body, references=references)
+        if not lines:
+            continue
+        text = f"- [{label}] {lines[0]}\n" + "".join(f"  {line}\n" for line in lines[1:])
+        if size + len(text) > max_chars:
+            truncated = True
+            break
+        parts.append(text)
+        size += len(text)
+    return "".join(parts), truncated
+
+
+def _subtitle(raw: bytes, extension: str, max_chars: int) -> tuple[str, bool, bool, dict[str, object]]:
+    """Render one subtitle file, reporting whether any event was dropped.
+
+    Only a file without any readable cue and without dropped or unreadable
+    content renders empty; losing everything to damage fails the single file.
+    """
+    text = _decode(raw)
+    if "\x00" in text:
+        raise ValueError("subtitle contains binary data")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return "", False, False, {}
+    metadata: dict[str, object] = {}
+    if extension == ".lrc":
+        cues, broken, stray, offset = _lrc_cues(text)
+        if offset is not None:
+            metadata["lrc_offset_ms"] = offset
+    elif extension in {".ass", ".ssa"}:
+        cues, broken, stray = _ass_cues(text)
+    else:
+        cues, broken, stray = _timed_cues(text, webvtt=extension == ".vtt")
+    content, truncated = _cue_markdown(cues, max_chars, references=extension == ".vtt")
+    if not content and (broken or stray):
+        raise ValueError("subtitle has no readable cues")
+    return content, truncated, bool(broken or stray), metadata
+
+
 def render_document(raw: bytes, extension: str, origin: str, max_chars: int) -> dict[str, object]:
     """Render one bounded input without changing the original file or network."""
     if extension == ".pdf-images":
         return _pdf_images(raw)
     degraded = False
     truncated = False
+    extra: dict[str, object] = {}
     if extension in {".html", ".htm"}:
         text, degraded = _html(raw, origin)
     elif extension in {".csv", ".tsv"}:
@@ -617,12 +917,18 @@ def render_document(raw: bytes, extension: str, origin: str, max_chars: int) -> 
         text, truncated = _xlsb(raw, max_chars)
     elif extension in {".odt", ".ott", ".ods", ".ots", ".odp", ".otp"}:
         text, truncated = _odf(raw, extension, max_chars)
+    elif extension in _SUBTITLE_EXTENSIONS:
+        text, truncated, degraded, extra = _subtitle(raw, extension, max_chars)
     else:
         raise ValueError("unsupported local document format")
     text = _clean_markdown(text)
+    metadata: dict[str, object] = {
+        "content_format": "markdown", "converter_version": 1, "conversion_degraded": degraded,
+    }
+    metadata.update(extra)
     return {
         "content": text[:max_chars], "content_truncated": truncated or len(text) > max_chars,
-        "conversion_metadata": {"content_format": "markdown", "converter_version": 1, "conversion_degraded": degraded},
+        "conversion_metadata": metadata,
     }
 
 
