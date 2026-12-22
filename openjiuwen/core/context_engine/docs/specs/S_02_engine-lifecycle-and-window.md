@@ -6,7 +6,7 @@
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/core/context_engine/context_engine.py`、`context/` |
-| 最近一次修订日期 | 2026-11-09 |
+| 最近一次修订日期 | 2026-12-22 |
 
 ## 范围 / 边界
 
@@ -19,7 +19,7 @@
 
 ## 不变量
 
-1. **默认 token 计数**：`create_context` 未传 `token_counter` 时**默认不创建** `TiktokenCounter`；仅 `enable_tiktoken_counter=True` 才创建并后台 warm-up tiktoken 词表（不阻塞 event loop 首次 HTTPS），否则记录 `tiktoken counter disabled; using character-based token estimation` 并走字符估算。图片按像素尺寸估算（`token/image_tokens.py`），base64 data URL 不按文本计 token，读图预算可覆盖（对应 `963b81029`）。
+1. **默认 token 计数**：`create_context` 未传 `token_counter` 时**默认不创建** `TiktokenCounter`；仅 `enable_tiktoken_counter=True` 才创建并后台 warm-up tiktoken 词表（不阻塞 event loop 首次 HTTPS），否则记录 `tiktoken counter disabled; using character-based token estimation` 并走字符估算。内容计价口径与实际发送给模型的内容一致，由 `token/content_pricing.py` 的共享函数统一定义，所有计数器（`TiktokenCounter`、`NativeTokenizerCounter`、`TiktokenModelCounter`、`StringLengthCounter`、`ContextUtils.estimate_tokens`）共用：结构化图片块（`image_url` / `image` / `input_image`）按像素尺寸估算（`token/image_tokens.py`，读图预算可覆盖），且不再进入文本通道；纯字符串内容、字符串片段与 `text` 块按原文计价（其中的 base64 data URL 同样按原文计入）；未知非文本 dict 块按 `sanitize_value_for_text` 消毒后的紧凑 JSON 计价。`content_sanitize` 仅用于摘要序列化、归档与未知非文本块，不参与模型可见纯文本的计价。`NativeTokenizerCounter.count()` 与其余 BPE 计数器一样经 `count_with_guard` 防护病态超长无分隔符文本（回退字符估算）。
    后台预热和直接构造成功加载默认编码后都发布同一缓存。加载器身份匹配时，新上下文直接复用编码，其他编码的失败冷却不影响该缓存。
 2. **窗口 GET 是副作用入口**：processor 链在组装 `ContextWindow` 时运行；依赖「下一次 GET」的 API（如 FullCompact force）以此为准（[[S_04]]）。
 3. **硬消息上限**：`max_context_message_num` 非空时，上下文消息数不得超过该值（ enforcement 在 context 层）。

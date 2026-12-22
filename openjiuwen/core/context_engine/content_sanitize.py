@@ -3,13 +3,19 @@
 
 """Strip image/base64 payloads from content before serializing it as text.
 
-Every path that flattens message content to text — token estimation,
-compressor serialization, sending history to a compaction LLM — balloons the
-moment a base64 ``data:`` URL is treated as ordinary text: a single screenshot
-becomes tens of thousands of tokens of noise. These helpers replace such
-payloads with short placeholders while leaving the surrounding structure
-intact. Standalone on purpose: only ``re``/``json``, so both the token counter
-and the compressors can depend on it without layering cycles.
+Scope: these helpers are for *serialization* paths only — compressor/summary
+serialization, archiving, sending history to a compaction LLM, and pricing
+unknown non-text structured blocks. They replace image payloads with short
+placeholders while leaving the surrounding structure intact.
+
+They must NOT be applied to model-visible plain text (a ``str`` content, a
+``str`` part or a ``text`` block) when counting tokens: that text is sent to
+the model verbatim, so token counting prices it verbatim as well. Structured
+image blocks are priced by pixel dimensions instead (see
+``token/content_pricing.py``).
+
+Standalone on purpose: only ``re``/``json``, so both the token counters and
+the compressors can depend on it without layering cycles.
 """
 
 from __future__ import annotations

@@ -141,7 +141,7 @@ class TiktokenModelCounter(TokenCounter):
             content = NativeTokenizerCounter.content_text(message.content)
             piece = f"<|start|>{message.role}\n{content}<|end|>"
             total += self.count(piece, model=model, **kwargs)
-            # ``content_text`` drops the image payload; price images separately.
+            # ``content_text`` carries no image blocks; price images separately.
             total += estimate_content_image_tokens(message.content)
             if isinstance(message, AssistantMessage) and message.tool_calls:
                 total += self.count(
