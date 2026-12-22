@@ -79,16 +79,6 @@ def resolve_progress_model(progress: Any, parent_model: str | None) -> str | Non
     return None
 
 
-def expert_progress_fields(progress: Any) -> dict[str, str | None]:
-    """Copy canonical expert provenance from an engine event to its team event."""
-    return {
-        "expert_name": getattr(progress, "expert_name", None),
-        "expert_group": getattr(progress, "expert_group", None),
-        "expert_origin": getattr(progress, "expert_origin", None),
-        "expert_source": getattr(progress, "expert_source", None),
-    }
-
-
 def _builtin_model_catalog(team_backend: Any) -> str | None:
     """Render the built-in models each CLI kind declares, or None when none do.
 
@@ -770,7 +760,6 @@ class SwarmflowTool(AsyncTool):
                 agent_type=progress.agent_type,
                 agent_template=getattr(progress, "agent_template", None),
                 display_name=getattr(progress, "display_name", None),
-                **expert_progress_fields(progress),
                 outcome=progress.outcome,
                 text=progress.message,
                 phases=progress.phases,

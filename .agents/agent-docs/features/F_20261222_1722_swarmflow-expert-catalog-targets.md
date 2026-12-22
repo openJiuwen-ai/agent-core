@@ -65,3 +65,10 @@ design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次
 ## 遗留与重验条件
 
 离线测试使用真实临时专家包与可控执行器，不能证明 Codex/Claude 的登录、真实 CLI 或前端端到端联调通过。模型展示修复继续按用户要求暂缓。源码、目录授权、模板格式或 provider 协议变化后重验相关场景。
+
+
+## 2026-12-22 展示字段收简
+
+用户要求前端沿用原有专家星标，取消本次为详细悬浮说明新增的四个展示字段。删除 engine progress、团队事件 schema、转换器中的 `expert_name/expert_group/expert_origin/expert_source`，同时删除仅供这些字段使用的 `describe_agent_identity` 与 `expert_progress_fields`。本条替代上文关于额外来源事件的实现描述；已有 `agent_template` / `display_name` 继续驱动前端标识。
+
+内部运行计划和 journal 的来源身份仍用于同名专家隔离、会话锁定及恢复校验，保留这些实际执行数据，不再投影到消息。同步清理 JiuwenSwarm 的宿主透传、状态缓存、压缩摘要和本地安装包/overlay，core 不导入宿主代码。清理后重跑同一组源码回归：662 项通过（37.73 秒，2 条既有警告）；JiuwenSwarm 宿主及本地补丁 196 项通过（16.21 秒）。测试断言已有专家标识仍传递，四个展示字段不再出现在事件中；目录解析与 journal 重放覆盖继续通过。

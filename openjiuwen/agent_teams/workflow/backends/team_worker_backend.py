@@ -857,10 +857,6 @@ class TeamWorkerBackend(AgentBackend):
         entry = self._lookup_expert(opts)
         return entry.display_name if entry else None
 
-    def describe_agent_identity(self, opts: dict) -> dict | None:
-        plan = getattr(opts, "plan", None)
-        return dict(plan.identity) if plan is not None and plan.identity.get("expert_name") else None
-
     def _external_cwd(self, member_name: str, entry: Any) -> str | None:
         """Return the working directory for an external CLI worker.
 
