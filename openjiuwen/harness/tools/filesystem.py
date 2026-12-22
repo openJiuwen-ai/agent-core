@@ -22,8 +22,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Dict, Any, AsyncIterator, List, Optional, Tuple
 
-import pdfplumber
-
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.session import get_current_session
 from openjiuwen.core.common.logging import logger
@@ -32,6 +30,11 @@ from openjiuwen.core.sys_operation import OperationMode, SysOperation
 from openjiuwen.core.sys_operation.cwd import get_agent_history_root, get_cwd, get_cwd_remote
 from openjiuwen.harness.prompts.tools import ToolCardBuildOptions, build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.pdf_parser import (
+    parse_pdf_page_range,
+    resolve_pdf_parse_timeout_s,
+    run_pdf_extraction,
+)
 
 
 _FILE_EDIT_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
@@ -965,6 +968,10 @@ class ReadFileTool(Tool):
     MAX_TOKENS: int = 25_000
     PDF_MAX_PAGES_PER_READ: int = 20
     PDF_AT_MENTION_INLINE_THRESHOLD: int = 100
+    # Isolated parsing budget. Kept below the generic tool deadline so an
+    # extremely slow parser becomes a model-recoverable error before relay's
+    # no-frame watchdog can terminate the whole turn.
+    PDF_PARSE_TIMEOUT_S: float = resolve_pdf_parse_timeout_s()
     MAX_OFFICE_DOC_SIZE_BYTES: int = 10 * 1024 * 1024  # 10 MB - ZIP containers with media
     # Overridable per subclass / instance: inline-image budget for native multimodal.
     READ_IMAGE_MAX_BYTES: int = READ_IMAGE_MAX_BYTES
@@ -1070,26 +1077,7 @@ class ReadFileTool(Tool):
         Accepts formats: "3", "1-5", "10-", "-5".
         Returns None when the range string is malformed or yields an empty range.
         """
-        if not pages:
-            return (1, total_pages) if total_pages > 0 else None
-        raw = pages.strip()
-        try:
-            if "-" not in raw:
-                page = int(raw)
-                if page < 1:
-                    return None
-                clamped = min(total_pages, page)
-                return (clamped, clamped)
-            start_text, end_text = raw.split("-", 1)
-            start = int(start_text) if start_text else 1
-            end = int(end_text) if end_text else total_pages
-            start = max(1, start)
-            end = min(total_pages, end)
-            if start > end:
-                return None
-            return (start, end)
-        except (ValueError, TypeError):
-            return None
+        return parse_pdf_page_range(pages, total_pages)
 
     # ------------------------------------------------------------------
     # Capability flags
@@ -1435,104 +1423,19 @@ class ReadFileTool(Tool):
         content = res.data.content or b""
         if not isinstance(content, bytes):
             raise RuntimeError("PDF content is not bytes")
-        # 嵌入图片提示按当前模型能力选路（与 _read_image / office doc 同一开关）。
+        # Parsing runs in a separate process. A wall-clock timeout kills and
+        # reaps that process, unlike cancelling an asyncio.to_thread await
+        # which leaves pdfminer consuming CPU/memory in the sidecar.
         native_multimodal = self._image_multimodal_enabled()
-
-        def _extract_sync() -> str:
-            with pdfplumber.open(io.BytesIO(content)) as pdf:
-                total_pages = len(pdf.pages)
-
-                # Require pages param when document is too long to inline safely.
-                if not pages and total_pages > self.PDF_AT_MENTION_INLINE_THRESHOLD:
-                    raise RuntimeError(
-                        f"This PDF has {total_pages} pages, which is too many to read at once. "
-                        f"Use the pages parameter to specify a range (e.g., pages='1-10'). "
-                        f"Maximum {self.PDF_MAX_PAGES_PER_READ} pages per request."
-                    )
-
-                result = self._parse_pdf_page_range(pages, total_pages)
-                if result is None:
-                    raise RuntimeError(f"Invalid or empty PDF page range: '{pages}'")
-                start, end = result
-
-                page_count = end - start + 1
-                if page_count > self.PDF_MAX_PAGES_PER_READ:
-                    raise RuntimeError(
-                        f"Requested {page_count} pages exceeds the maximum of "
-                        f"{self.PDF_MAX_PAGES_PER_READ} pages per read. "
-                        "Narrow the pages parameter range."
-                    )
-
-                budget = _TokenBudget(self.MAX_TOKENS)
-                parts = []
-                extracted_count = 0
-                for page_no in range(start, end + 1):
-                    page_text = pdf.pages[page_no - 1].extract_text() or ""
-                    page_block = f"## Page {page_no}\n{page_text}".rstrip()
-                    page_tokens = self._estimate_tokens(page_block)
-                    if extracted_count > 0 and not budget.can_fit(page_tokens):
-                        parts.append(
-                            f"… (truncated — {extracted_count}/{page_count} pages extracted, "
-                            f"{self.MAX_TOKENS}-token budget reached)"
-                        )
-                        break
-                    budget.spend(page_tokens)
-                    parts.append(page_block)
-                    extracted_count += 1
-
-                # Report embedded images within the READ RANGE only: page.images
-                # parses the full page layout, so enumerating every page of a
-                # long document (or re-enumerating on each range read) is a
-                # measurable cost. The model only sees the extracted range, so
-                # the hint is scoped to it as well.
-                # Best-effort: a single corrupt page must not fail the whole text read.
-                from pdfplumber.utils.exceptions import PdfminerException
-
-                page_image_counts: list[tuple[int, int]] = []
-                for page_no in range(start, end + 1):
-                    try:
-                        count = len(pdf.pages[page_no - 1].images)
-                    except (
-                        PdfminerException,
-                        ValueError,
-                        TypeError,
-                        KeyError,
-                        IndexError,
-                        AttributeError,
-                    ) as exc:
-                        # 损坏页的图片枚举按页降级，不影响文本读取。pdfplumber 把底层
-                        # pdfminer 的解析错误包装为 PdfminerException（它并不继承
-                        # pdfminer.PDFException，两者无继承关系，不能混用）。
-                        logger.debug("Failed to enumerate images on PDF page %s: %s", page_no, exc)
-                        continue
-                    if count > 0:
-                        page_image_counts.append((page_no, count))
-                total_images = sum(count for _, count in page_image_counts)
-                if total_images > 0:
-                    distribution = "、".join(f"第 {page_no} 页 {count} 张" for page_no, count in page_image_counts)
-                    scope = (
-                        "该PDF"
-                        if start == 1 and end == len(pdf.pages)
-                        else f"本次读取范围（第 {start}-{end} 页）"
-                    )
-                    if native_multimodal:
-                        parts.append(
-                            f"\n\n[{scope}包含 {total_images} 张嵌入图片（{distribution}）。"
-                        f"如需理解图片内容，请先用 Python 提取"
-                        f"（pdfplumber 或 PyMuPDF 均可），"
-                        f"然后用 read_file 读取提取出的图片文件，"
-                        f"像素会作为图像内容直接进入你的上下文。]"
-                        )
-                    else:
-                        parts.append(
-                            f"\n\n[{scope}包含 {total_images} 张嵌入图片（{distribution}）。"
-                        f"如需理解图片内容，请先用 Python 提取"
-                        f"（pdfplumber 或 PyMuPDF 均可），"
-                        f"然后调用 visual_question_answering 工具识别。]"
-                        )
-                return "\n\n".join(parts).strip()
-
-        return await asyncio.to_thread(_extract_sync)
+        return await run_pdf_extraction(
+            content,
+            pages,
+            max_tokens=self.MAX_TOKENS,
+            max_pages=self.PDF_MAX_PAGES_PER_READ,
+            inline_threshold=self.PDF_AT_MENTION_INLINE_THRESHOLD,
+            native_multimodal=native_multimodal,
+            timeout_s=self.PDF_PARSE_TIMEOUT_S,
+        )
 
     @staticmethod
     def _image_text_only_result(
