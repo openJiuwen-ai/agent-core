@@ -7,6 +7,7 @@ the validated result (or the clean redo) has completed.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -20,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from math import floor
 from pathlib import Path
 from threading import Lock
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import ContextEngine
@@ -822,6 +823,35 @@ def _make_agent(
     return agent, rails
 
 
+_T = TypeVar("_T")
+
+
+async def _cancel_safe_to_thread(
+    function: Callable[..., _T],
+    /,
+    *args: object,
+    **kwargs: object,
+) -> _T:
+    """Wait for thread I/O to settle before propagating caller cancellation."""
+
+    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            if cancellation is None:
+                cancellation = error
+        except BaseException:
+            if cancellation is None:
+                raise
+    if cancellation is not None:
+        with contextlib.suppress(BaseException):
+            task.result()
+        raise cancellation
+    return task.result()
+
+
 async def _maybe_await(value: object) -> object:
     if inspect.isawaitable(value):
         return await value
@@ -1172,7 +1202,8 @@ async def _invoke_and_validate(
         else:
             raise
     try:
-        validation = await _maybe_await(validate_result(text, sandbox))
+        result = await _cancel_safe_to_thread(validate_result, text, sandbox)
+        validation = await _maybe_await(result)
     except asyncio.CancelledError:
         raise
     except BaseError:

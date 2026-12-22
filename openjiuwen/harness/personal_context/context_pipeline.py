@@ -36,7 +36,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage, Model, UserMessage
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.retrieval.embedding.api_embedding import APIEmbedding
-from openjiuwen.harness.personal_context.agent_support import run_personal_context_agent
+from openjiuwen.harness.personal_context.agent_support import _cancel_safe_to_thread, run_personal_context_agent
 from openjiuwen.harness.personal_context._organization import (
     exhausted_quality, is_quality_error, organization_diagnostic_detail, quality_error, request_balanced_items,
 )
@@ -89,6 +89,8 @@ from openjiuwen.harness.personal_context.source_link_book import (
     source_link_preview,
 )
 from openjiuwen.harness.personal_context.source_markdown import (
+    make_range_cache,
+    range_cache,
     _MARKDOWN_BLOCK_CODE,
     _MARKDOWN_COMMENT,
     _MARKDOWN_INLINE_CODE,
@@ -1133,32 +1135,6 @@ def _queue_item_completion(item: object) -> asyncio.Future[None] | None:
         return None
     completion = item[-1]
     return completion if isinstance(completion, asyncio.Future) else None
-
-
-async def _cancel_safe_to_thread(
-    function: Callable[..., _T],
-    /,
-    *args: object,
-    **kwargs: object,
-) -> _T:
-    """Wait for thread I/O to settle before propagating caller cancellation."""
-
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    cancellation: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as error:
-            if cancellation is None:
-                cancellation = error
-        except BaseException:
-            if cancellation is None:
-                raise
-    if cancellation is not None:
-        with contextlib.suppress(BaseException):
-            task.result()
-        raise cancellation
-    return task.result()
 
 
 @contextlib.asynccontextmanager
@@ -3267,7 +3243,7 @@ async def _retain_valid_related_documents(context_root: Path) -> set[str]:
     _assert_no_symlinks(context_root)
     changed: set[str] = set()
     pages = sorted(
-        _managed_pages_by_source(context_root).values(),
+        (await _cancel_safe_to_thread(_managed_pages_by_source, context_root)).values(),
         key=lambda page: (
             page.relative_to(context_root).as_posix().casefold(),
             page.relative_to(context_root).as_posix(),
@@ -3348,15 +3324,14 @@ async def _refresh_related_documents_cooperative(context_root: Path) -> set[str]
     relative_paths = [page.relative_to(context_root).as_posix() for page in pages]
     fields: dict[str, dict[str, float]] = {}
     for relative, page in zip(relative_paths, pages, strict=True):
-        fields[relative] = _related_page_fields(page)
-        await asyncio.sleep(0.001)
+        fields[relative] = await _cancel_safe_to_thread(_related_page_fields, page)
     inverted: dict[str, list[str]] = {}
     for relative in relative_paths:
         for token in fields[relative]:
             inverted.setdefault(token, []).append(relative)
 
     selected_by_relative: dict[str, list[str]] = {}
-    for page in _managed_pages_by_source(context_root).values():
+    for page in (await _cancel_safe_to_thread(_managed_pages_by_source, context_root)).values():
         await asyncio.sleep(0.001)
         relative = page.relative_to(context_root).as_posix()
         query = fields.get(relative, {})
@@ -3379,7 +3354,8 @@ async def _refresh_related_documents_cooperative(context_root: Path) -> set[str]
         selected_by_relative[relative] = [candidate for candidate, score in ranked if score >= _RELATED_ACCEPT_SCORE][
             :_RELATED_LIMIT
         ]
-    return _render_related_document_selections(
+    return await _cancel_safe_to_thread(
+        _render_related_document_selections,
         context_root,
         selected_by_relative=selected_by_relative,
     )
@@ -3395,7 +3371,7 @@ async def _refresh_related_documents_hybrid(
     _assert_no_symlinks(context_root)
     pages = _related_context_pages(context_root)
     relative_paths = [page.relative_to(context_root).as_posix() for page in pages]
-    semantics = [_related_page_semantics(page) for page in pages]
+    semantics = await _cancel_safe_to_thread(lambda: [_related_page_semantics(page) for page in pages])
     fields = {relative: item[0] for relative, item in zip(relative_paths, semantics, strict=True)}
     texts = {relative: item[1] for relative, item in zip(relative_paths, semantics, strict=True)}
     inverted: dict[str, list[str]] = {}
@@ -3404,7 +3380,7 @@ async def _refresh_related_documents_hybrid(
             inverted.setdefault(token, []).append(relative)
 
     selected_by_relative: dict[str, list[str]] = {}
-    for page in _managed_pages_by_source(context_root).values():
+    for page in (await _cancel_safe_to_thread(_managed_pages_by_source, context_root)).values():
         relative = page.relative_to(context_root).as_posix()
         query = fields.get(relative, {})
         related_candidates = set()
@@ -3450,7 +3426,8 @@ async def _refresh_related_documents_hybrid(
         selected_by_relative[relative] = [candidate for candidate, score in ranked if score >= _RELATED_ACCEPT_SCORE][
             :_RELATED_LIMIT
         ]
-    return _render_related_document_selections(
+    return await _cancel_safe_to_thread(
+        _render_related_document_selections,
         context_root,
         selected_by_relative=selected_by_relative,
     )
@@ -3669,29 +3646,33 @@ async def _finalize_semantic_context_hybrid(
     else:
         changed = await _retain_valid_related_documents(context_root)
     validation_paths = None if navigation_changed_paths is None else navigation_changed_paths | changed
-    changed.update(_render_context_navigation(
-        context_root,
-        fallback_references=fallback_references,
-        affected_directories=(
-            None if validation_paths is None
-            else _navigation_directories_for_changed_paths(context_root, validation_paths)
-        ),
-    ))
-    if validation_paths is not None:
-        validation_paths.update(changed)
-    _validate_context_root_layout(context_root, repairable=True)
-    _validate_description_coverage(context_root, repairable=True, changed_paths=validation_paths)
-    _validate_context_capacities(
-        context_root,
-        max_pages_per_directory=max_pages_per_directory,
-        max_subdirectories_per_directory=max_subdirectories_per_directory,
-        repairable=True,
-        capacity_exempt=capacity_exempt,
-        changed_paths=validation_paths,
-        baseline_root=capacity_baseline_root,
-        relocations=capacity_relocations,
-        baseline_path_by_candidate=capacity_baseline_path_by_candidate,
-    )
+
+    def finalize_navigation() -> None:
+        changed.update(_render_context_navigation(
+            context_root,
+            fallback_references=fallback_references,
+            affected_directories=(
+                None if validation_paths is None
+                else _navigation_directories_for_changed_paths(context_root, validation_paths)
+            ),
+        ))
+        if validation_paths is not None:
+            validation_paths.update(changed)
+        _validate_context_root_layout(context_root, repairable=True)
+        _validate_description_coverage(context_root, repairable=True, changed_paths=validation_paths)
+        _validate_context_capacities(
+            context_root,
+            max_pages_per_directory=max_pages_per_directory,
+            max_subdirectories_per_directory=max_subdirectories_per_directory,
+            repairable=True,
+            capacity_exempt=capacity_exempt,
+            changed_paths=validation_paths,
+            baseline_root=capacity_baseline_root,
+            relocations=capacity_relocations,
+            baseline_path_by_candidate=capacity_baseline_path_by_candidate,
+        )
+
+    await _cancel_safe_to_thread(finalize_navigation)
     return changed
 
 
@@ -6977,7 +6958,7 @@ async def _apply_rules_increment(
     effective_baseline_path_by_identity = (
         dict(baseline_path_by_identity)
         if baseline_path_by_identity is not None
-        else _context_page_paths_by_identity(context_root)
+        else await _cancel_safe_to_thread(_context_page_paths_by_identity, context_root)
     )
     retaining_touched_paths: set[str] = set()
     if preserve_existing_paths:
@@ -6989,7 +6970,7 @@ async def _apply_rules_increment(
         context_root,
         deleted_source_ids=deleted_source_ids,
     )
-    managed_pages = _managed_pages_by_source(context_root)
+    managed_pages = await _cancel_safe_to_thread(_managed_pages_by_source, context_root)
     documents: list[tuple[str, Mapping[str, object]]] = []
     seen_source_ids: set[str] = set()
     directory_fields_cache: dict[Path, dict[str, float]] = {}
@@ -7139,7 +7120,8 @@ async def _apply_rules_increment(
             ),
         )
     else:
-        _render_context_navigation(
+        await _cancel_safe_to_thread(
+            _render_context_navigation,
             context_root,
             fallback_references=fallback_references,
             affected_directories=_navigation_directories_for_changed_paths(
@@ -8555,6 +8537,8 @@ class ContextPipelineService:
         )
 
     async def _consume(self) -> None:
+        # Each consumer owns its cache. Event tasks and to_thread inherit this context.
+        range_cache.set(make_range_cache())
         while True:
             item = await self._input_queue.get()
             self._active_completion = _queue_item_completion(item)
@@ -9793,7 +9777,8 @@ class ContextPipelineService:
                 capacity_baseline_root=baseline_root,
             )
             if preserve_existing_paths:
-                _validate_context_partition_integrity(
+                await _cancel_safe_to_thread(
+                    _validate_context_partition_integrity,
                     candidate_context,
                     final_context_root=self._context_root,
                     source_root=self._source_meta_root,
@@ -10217,7 +10202,7 @@ class ContextPipelineService:
                     )
                     processed["_balanced_accepted_count"] = balanced_accepted_count
                     if preexisting_managed_pages_by_source:
-                        current_pages = _managed_pages_by_source(sandbox / "context")
+                        current_pages = await _cancel_safe_to_thread(_managed_pages_by_source, sandbox / "context")
                         expected_source_ids = (
                             set(preexisting_managed_pages_by_source)
                             | {effective_source_ids[str(doc["logical_id"])] for doc in _processed_documents(processed)}
@@ -10231,7 +10216,8 @@ class ContextPipelineService:
                         balanced_baseline_managed_pages_by_source.update(preexisting_managed_pages_by_source)
 
                 report_progress(85)
-                _validate_agent_candidate(
+                await _cancel_safe_to_thread(
+                    _validate_agent_candidate,
                     sandbox / "context",
                     baseline=context_baseline,
                     changed_paths=changed_paths,
@@ -10266,7 +10252,8 @@ class ContextPipelineService:
                 ):
                     raise quality_error("no_body_change", "agent did not add or update any Context knowledge page")
                 if alias_targets is not None:
-                    _validate_reference_graph(
+                    await _cancel_safe_to_thread(
+                        _validate_reference_graph,
                         sandbox / "context",
                         final_context_root=self._context_root,
                         source_root=self._source_meta_root,
@@ -10279,7 +10266,8 @@ class ContextPipelineService:
                         baseline_path_by_candidate=original_page_paths(),
                     )
                 if preserve_existing_paths:
-                    _validate_context_partition_integrity(
+                    await _cancel_safe_to_thread(
+                        _validate_context_partition_integrity,
                         sandbox / "context",
                         final_context_root=self._context_root,
                         source_root=self._source_meta_root,
@@ -10325,7 +10313,8 @@ class ContextPipelineService:
                             prefix="pcs-rollback-candidate-", dir=sandbox.parent,
                         ))
                         _copy_tree(sandbox / "context", rollback_candidate)
-                        outcome = _rollback_agent_move_groups(
+                        outcome = await _cancel_safe_to_thread(
+                            _rollback_agent_move_groups,
                             processed, sandbox=sandbox, start_root=agent_start,
                             context_baseline=context_baseline, source_root=self._source_meta_root,
                             final_context_root=self._context_root, source_ids=effective_source_ids,
@@ -10360,7 +10349,8 @@ class ContextPipelineService:
                         _copy_tree(completed_candidate, sandbox / "context")
                         relocations.clear()
                         relocations.update(completed_relocations)
-                    partial = _select_agent_partial(
+                    partial = await _cancel_safe_to_thread(
+                        _select_agent_partial,
                         processed, sandbox=sandbox, baseline_root=baseline_root,
                         context_baseline=context_baseline, source_root=self._source_meta_root,
                         final_context_root=self._context_root, source_ids=effective_source_ids,
@@ -10595,7 +10585,7 @@ class ContextPipelineService:
         directories = _context_directories(context_root)
         level_paths = {
             page.relative_to(context_root).as_posix(): "balanced"
-            for source_id, page in _managed_pages_by_source(context_root).items()
+            for source_id, page in (await _cancel_safe_to_thread(_managed_pages_by_source, context_root)).items()
             if source_id in accepted_source_ids
         }
         directory_ids = {directory: f"directory-{index}" for index, directory in enumerate(directories)}
