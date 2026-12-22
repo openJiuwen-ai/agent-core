@@ -315,6 +315,39 @@ async def test_multi_round_agent_gets_no_invoke_span(tracing):
 
 
 @pytest.mark.asyncio
+async def test_consecutive_single_round_invokes_restore_upstream_otel_context(tracing):
+    from opentelemetry import context as otel_context
+    from opentelemetry.trace import get_current_span, set_span_in_context
+
+    rail = AgentObservabilityRail(tracer=tracing.tracer)
+    upstream = tracing.tracer.start_span(
+        "upstream.current",
+        context=set_span_in_context(tracing.root),
+    )
+    upstream_token = otel_context.attach(set_span_in_context(upstream))
+    try:
+        for index, result in enumerate(("first", "second")):
+            ctx = AgentCallbackContext(
+                agent=_agent("explore_agent", enable_task_loop=False),
+                inputs=SimpleNamespace(query="look", result=None),
+            )
+            await rail.before_invoke(ctx)
+            ctx.inputs.result = result
+            if index == 1:
+                ctx.exception = RuntimeError("boom")
+            await rail.after_invoke(ctx)
+            assert get_current_span() is upstream
+    finally:
+        otel_context.detach(upstream_token)
+        upstream.end()
+
+    spans = _finished(tracing.exporter, "agent.explore_agent.invoke")
+    assert len(spans) == 2
+    assert all(span.parent.span_id == tracing.root.context.span_id for span in spans)
+    assert all(span.context.trace_id == tracing.root.context.trace_id for span in spans)
+
+
+@pytest.mark.asyncio
 async def test_subagent_invoke_nests_under_the_dispatching_agent_span(tracing):
     """Otherwise the sub-agent's whole run reads as if the parent had made the calls."""
     parent_rail = AgentObservabilityRail(tracer=tracing.tracer)
