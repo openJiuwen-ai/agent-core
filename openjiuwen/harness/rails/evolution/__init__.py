@@ -61,14 +61,11 @@ from openjiuwen.harness.rails.evolution.manager import (
     PromptContribution,
     SKILL_CREATE_MODULE_ID,
     SKILL_EVOLUTION_MODULE_ID,
-    TTSE_COMMIT_TOOL_NAME,
-    TTSE_MODULE_ID,
     SharedTrajectoryHub,
     SignalUnionTriggerGate,
     SilentTaskRunner,
     SkillCreateModule,
     SkillEvolutionModule,
-    TTSEEvolutionModule,
     ToolRegistration,
     TrajectoryViewKind,
     TriggerGateStrategy,
@@ -138,6 +135,11 @@ from openjiuwen.harness.rails.skills.team_skill_create_rail import TeamSkillCrea
 
 if TYPE_CHECKING:
     from openjiuwen.harness.rails.evolution.context_evolution_rail import SummarizeTrajectoriesInput
+    from openjiuwen.harness.rails.evolution.manager.modules.ttse import (
+        TTSE_COMMIT_TOOL_NAME,
+        TTSE_MODULE_ID,
+        TTSEEvolutionModule,
+    )
 
 __all__ = [
     "PublishedCapabilitySnapshotProvider",
@@ -255,6 +257,18 @@ _LAZY_ATTRS = {
         "openjiuwen.harness.rails.evolution.context_evolution_rail", "SummarizeTrajectoriesInput"
     ),
     "TTSERail": ("openjiuwen.harness.rails.evolution.ttse_rail", "TTSERail"),
+    "TTSEEvolutionModule": (
+        "openjiuwen.harness.rails.evolution.manager.modules.ttse",
+        "TTSEEvolutionModule",
+    ),
+    "TTSE_MODULE_ID": (
+        "openjiuwen.harness.rails.evolution.manager.modules.ttse",
+        "TTSE_MODULE_ID",
+    ),
+    "TTSE_COMMIT_TOOL_NAME": (
+        "openjiuwen.harness.rails.evolution.manager.modules.ttse",
+        "TTSE_COMMIT_TOOL_NAME",
+    ),
     "TTSEConfig": ("openjiuwen.agent_evolving.ttse", "TTSEConfig"),
     "TTSERecordStore": ("openjiuwen.agent_evolving.ttse", "TTSERecordStore"),
     "SuccessDetector": ("openjiuwen.agent_evolving.ttse", "SuccessDetector"),
