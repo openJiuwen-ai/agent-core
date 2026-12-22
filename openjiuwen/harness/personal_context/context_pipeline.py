@@ -41,7 +41,8 @@ from openjiuwen.core.retrieval.embedding.api_embedding import APIEmbedding
 from openjiuwen.harness.personal_context.publication_cache import derived, make_publication_cache, publication_cache
 from openjiuwen.harness.personal_context.agent_support import _cancel_safe_to_thread, run_personal_context_agent
 from openjiuwen.harness.personal_context._organization import (
-    exhausted_quality, is_quality_error, organization_diagnostic_detail, quality_error, request_balanced_items,
+    exhausted_quality, is_quality_error, organization_diagnostic_detail, quality_error, reference_validation_error,
+    request_balanced_items,
 )
 from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory, gather_model_requests, invoke_model
 from openjiuwen.harness.personal_context._run_token_usage import (
@@ -3369,7 +3370,7 @@ def _related_rankings(
     previous = previous or {}
     positions = previous.get("positions", {})
     old_signatures = previous.get("signatures", {})
-    changed = {name for name in fields if old_signatures.get(name) != signatures[name]}
+    changed = {name for name, signature in signatures.items() if old_signatures.get(name) != signature}
     paths = sorted(fields, key=lambda name: (name.casefold(), name))
     removed = positions.keys() - fields.keys()
     same_layout = not removed and len(paths) == len(positions)
@@ -3388,7 +3389,7 @@ def _related_rankings(
                 rankings[path] = shortlist
                 continue
             # Only the incoming edges to changed documents need new BM25 scores.
-            targets = [name for name in changed if not query.keys().isdisjoint(fields[name])]
+            targets = [name for name in changed if not query.keys().isdisjoint(fields.get(name, {}))]
             fresh = dict(_rank_postings(path, query, targets, postings, lengths, stats)) if targets else {}
             if same_layout:
                 scores = old_scores[:]
@@ -3414,7 +3415,10 @@ def _related_rankings(
             if session is None:
                 digest = hashlib.sha256(signatures[path])
                 for name in targets:
-                    digest.update(signatures[name])
+                    signature = signatures.get(name)
+                    if signature is None:
+                        raise _pipeline_error("related page signature missing")
+                    digest.update(signature)
                 rankings[path] = derived(
                     ("ranking", limit, digest.digest()),
                     lambda: _rank_postings(path, query, targets, postings, lengths, stats)[:limit],
@@ -6232,6 +6236,7 @@ async def _recluster_context_candidate(
 
     if preserve_existing_paths:
         return set()
+
     def prepare():
         _prune_empty_managed_directories(context_root)
         rebuild_roots = list(
@@ -6968,14 +6973,14 @@ def _rules_source_page(
     preview = _deterministic_briefing_preview(summary_input)
     # Flattening and truncation can turn a literal example into active
     # syntax. Clean only the generated copy, never the stored source body.
-    derived = rewrite_reference_prose(
+    preview_text = rewrite_reference_prose(
         str(preview["summary"]).strip(),
         lambda prose: _SHORT_REFERENCE.sub("", prose).partition("[[ref:")[0],
     )
-    derived = rewrite_markdown_comments(
-        derived, lambda comment: "" if _is_managed_comment(comment) else comment
+    preview_text = rewrite_markdown_comments(
+        preview_text, lambda comment: "" if _is_managed_comment(comment) else comment
     ).strip()
-    summary = summary_override or derived or _EMPTY_DETERMINISTIC_PREVIEW
+    summary = summary_override or preview_text or _EMPTY_DETERMINISTIC_PREVIEW
     from .context_guidance import source_page
 
     return source_page(title, _managed_source_comment(source_id), summary, markdown,
@@ -7943,12 +7948,39 @@ def _reference_source_path(
     return source_path
 
 
+def _candidate_short_reference_error(
+    candidate_text: str,
+    rule_sources: Mapping[str, tuple[str, str]],
+    *,
+    unknown_token: str | None = None,
+) -> BaseError:
+    """Only blame the unique current source if its original prose has the same defect."""
+
+    logical_id = None
+    markers = _managed_source_ids(candidate_text) if rule_sources else []
+    if len(markers) == 1 and markers[0] in rule_sources:
+        item_id, original_markdown = rule_sources[markers[0]]
+        prose = _markdown_reference_text(original_markdown)
+        if unknown_token is None:
+            same_problem = "[[ref:" in _SHORT_REFERENCE.sub("", prose)
+        else:
+            same_problem = any(match.group(0) == unknown_token for match in _SHORT_REFERENCE.finditer(prose))
+        if same_problem:
+            logical_id = item_id
+    message = (
+        "candidate contains a malformed or unresolved short source reference"
+        if unknown_token is None else "candidate contains an unknown short source reference"
+    )
+    return reference_validation_error(message, logical_id=logical_id)
+
+
 def _resolve_short_references(
     context_root: Path,
     *,
     final_context_root: Path,
     source_root: Path,
     alias_targets: Mapping[str, str],
+    rule_sources: Mapping[str, tuple[str, str]] | None = None,
 ) -> None:
     """Replace every known run token with a final relative Markdown link."""
 
@@ -7974,12 +8006,15 @@ def _resolve_short_references(
                     alias_targets=alias_targets,
                     validated_sources=validated_sources,
                     display_numbers=display_numbers,
+                    unknown_reference=lambda token: _candidate_short_reference_error(
+                        text, rule_sources or {}, unknown_token=token,
+                    ),
                 ),
                 prose,
             ),
         )
         if "[[ref:" in _SHORT_REFERENCE.sub("", _markdown_reference_text(resolved)):
-            raise _pipeline_error("candidate contains a malformed or unresolved short source reference")
+            raise _candidate_short_reference_error(text, rule_sources or {})
         if resolved != text:
             replacements[page] = resolved.encode("utf-8")
     for page, data in replacements.items():
@@ -7995,12 +8030,13 @@ def _short_reference_replacer(
     alias_targets: Mapping[str, str],
     validated_sources: dict[str, Path],
     display_numbers: dict[str, int],
+    unknown_reference: Callable[[str], BaseError],
 ) -> Callable[[re.Match[str]], str]:
     def replace(match: re.Match[str]) -> str:
         token = match.group(0)
         source_id = alias_targets.get(token)
         if source_id is None:
-            raise _pipeline_error("candidate contains an unknown short source reference")
+            raise unknown_reference(token)
         source_path = validated_sources.get(source_id)
         if source_path is None:
             source_path = _reference_source_path(source_root, source_id, error=_pipeline_error)
@@ -8719,7 +8755,7 @@ class ContextPipelineService:
     async def _warm_publication_index(self, idle: Callable[[], bool]) -> None:
         """Rebuild exact scores on an isolated snapshot and reject stale corrections."""
 
-        today = datetime.now().date()
+        today = datetime.now(timezone.utc).astimezone().date()
 
         def available() -> bool:
             return (self._accepting and not self._run_states and self._active_event_task is None
@@ -11183,12 +11219,22 @@ class ContextPipelineService:
                 book=cast(Mapping[str, Mapping[str, str]], processed.get("source_link_book", {})),
             )
             if alias_targets is not None:
+                rule_sources = {}
+                if provider == "local_files" and processed.get("actual_profile") == "rules":
+                    # Agent/Balanced pages and unrelated history are not proof of a defective input.
+                    for document in _processed_documents(processed):
+                        logical_id, markdown = document.get("logical_id"), document.get("markdown")
+                        if isinstance(logical_id, str) and isinstance(markdown, str):
+                            source_id = effective_source_ids.get(logical_id)
+                            if source_id is not None:
+                                rule_sources[source_id] = (logical_id, markdown)
                 await _cancel_safe_to_thread(
                     _resolve_short_references,
                     candidate_context,
                     final_context_root=self._context_root,
                     source_root=self._source_meta_root,
                     alias_targets=alias_targets,
+                    rule_sources=rule_sources,
                 )
             if visual_cleaned_paths and processed.get("_sandbox_levels"):
                 from .context_levels import sandbox_levels
@@ -12204,9 +12250,10 @@ def _snapshot_context_nodes(
     for relative, (_, fingerprint) in _snapshot_managed_files(root).items():
         if relative.casefold().endswith(".md"):
             markdown = _extended_path(root / relative).read_text(encoding="utf-8")
-            def relocation_digest() -> str:
+
+            def relocation_digest(content: str = markdown) -> str:
                 relocated = rewrite_reference_prose(
-                    markdown, lambda text: _MARKDOWN_LINK_TOKEN.sub(relocate_link, text),
+                    content, lambda text: _MARKDOWN_LINK_TOKEN.sub(relocate_link, text),
                 )
                 return hashlib.sha256(relocated.encode("utf-8")).hexdigest()
 

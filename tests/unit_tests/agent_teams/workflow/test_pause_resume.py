@@ -455,6 +455,29 @@ def test_stop_cancel_while_call_in_flight_still_seals(tmp_path):
     assert [rec.get("terminal_status") for rec in seals] == ["stopped"]
 
 
+def test_async_cancel_while_call_in_flight_still_seals(tmp_path):
+    """Regression (#8742): async_task_cancel mid-call seals WAL as terminal stopped."""
+    script = _write(tmp_path, "abc.py", _ABC_SCRIPT)
+    journal_path = str(tmp_path / "j.jsonl")
+    backend = _GatedBackend()
+    backend.gate("B")
+    ev = AbortSignal()
+
+    async def _scenario() -> None:
+        task = asyncio.create_task(
+            run_workflow(script, backend=backend, journal_path=journal_path, abort_event=ev)
+        )
+        await backend.started["B"].wait()
+        ev.set("cancel")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_scenario())
+    seals = [rec for rec in _wal_run_records(journal_path) if rec.get("type") == "seal"]
+    assert [rec.get("terminal_status") for rec in seals] == ["stopped"]
+
+
 def test_terminal_write_inner_cancel_propagates_without_spinning():
     """A cancellation that kills the WRITE task itself propagates promptly.
 

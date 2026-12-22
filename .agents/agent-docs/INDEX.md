@@ -66,6 +66,7 @@ legacy_module_anchors:
 | <a id="module-harness"></a><a id="module-symphony"></a>`agent-teams`<br>`harness`<br>`symphony` | `openjiuwen/agent_teams/_member_io.py`（files）<br>`openjiuwen/agent_teams/agent/agent_configurator.py`（files）<br>`openjiuwen/agent_teams/agent/team_agent.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/agent_teams/harness/team_harness.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/agent_teams/schema/blueprint.py`（files）<br>`openjiuwen/agent_teams/spawn/inprocess_spawn.py`（files）<br>`openjiuwen/agent_teams/tools/team.py`（files）<br>`openjiuwen/harness/rails/skills/skill_use_rail.py`（files）<br>`openjiuwen/harness/schema/deep_agent_spec.py`（files）<br>`openjiuwen/symphony/discovery/directory_toolkit.py`（files）<br>`openjiuwen/symphony/discovery/skillfs.py`（files）<br>`openjiuwen/symphony/inventory.py`（files）<br>`openjiuwen/symphony/tree_engine.py`（files）<br>`tests/unit_tests/agent_teams/extensions/test_inprocess_member_wiring.py`（files）<br>`tests/unit_tests/agent_teams/test_team.py`（files）<br>`tests/unit_tests/harness/test_skill_mount.py`（files）<br>`tests/unit_tests/symphony/test_runtime_config_integration.py`（files） | [B_20261216_1145_skill-retrieval-loop](bugfix/agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 | `agent-teams` | `openjiuwen/agent_teams/tools/task_manager.py`（files）<br>`openjiuwen/agent_teams/tools/database/task_dao.py`（files）<br>`openjiuwen/agent_teams/tools/tool_task.py`（files）<br>`tests/unit_tests/agent_teams/agent/test_directed_assignment_notice.py`（files）<br>`tests/unit_tests/agent_teams/agent/test_team_scheduler.py`（files）<br>`tests/unit_tests/agent_teams/test_task_manager.py`（files）<br>`tests/unit_tests/agent_teams/test_hitt.py`（files） | [B_20261220_1542_reassigned-work-claimable](bugfix/agent_teams/B_20261220_1542_reassigned-work-claimable.md) | B | 执行中任务改派后替补未开工 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
 | `agent-teams` | `openjiuwen/agent_teams/agent/coordination/kernel.py`（files）<br>`openjiuwen/agent_teams/agent/coordination/handlers/task_board.py`（files）<br>`openjiuwen/agent_teams/i18n.py`（files）<br>`openjiuwen/agent_teams/tools/task_manager.py`（files）<br>`tests/unit_tests/agent_teams/agent/test_directed_assignment_notice.py`（files） | [B_20261220_1541_resume-owned-team-work](bugfix/agent_teams/B_20261220_1541_resume-owned-team-work.md) | B | 团队暂停恢复后原成员未续跑在手任务 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
+| `agent-teams` | `openjiuwen/agent_teams/runtime/background_task_controller.py`（files）<br>`openjiuwen/agent_teams/tools/tool_async.py`（files）<br>`openjiuwen/agent_teams/workflow/tool_swarmflow.py`（files）<br>`openjiuwen/agent_teams/workflow/engine/runner.py`（files）<br>`openjiuwen/agent_teams/workflow/engine/runtime.py`（files）<br>`tests/unit_tests/agent_teams/runtime/test_background_task_controller.py`（files）<br>`tests/unit_tests/agent_teams/tools/test_tool_async.py`（files）<br>`tests/unit_tests/agent_teams/workflow/test_swarmflow_abort_branch.py`（files）<br>`tests/unit_tests/agent_teams/workflow/test_pause_resume.py`（files） | [B_20261222_1605_async-task-cancel-swarmflow-idle-deadlock](bugfix/agent_teams/B_20261222_1605_async-task-cancel-swarmflow-idle-deadlock.md) | B | async_task_cancel 绕过 BackgroundTaskController 取消 swarmflow 导致未发 WORKFLOW_STOPPED、会话永久卡在处理中 | weichenhao | 无独立 D：日常明确缺陷修复，未新增工具或改变公开契约，依据现有 S_18 / S_20 与 BackgroundTaskController 三步终止契约直接进入 jw-dev 修复；宿主侧 jiuwenswarm（WorkflowMonitorHandler + TeamHelpers）核实已支持 WORKFLOW_STOPPED 收敛与释放 held_idle，无需配套改动。关联 issue：jiuwenswarm#8742。 |
 | <a id="module-context-engine"></a>`agent-foundation/context-engine` | `openjiuwen/core/context_engine/context/context_utils.py`（files）<br>`openjiuwen/core/context_engine/processor/offloader/message_offloader.py`（files）<br>`tests/unit_tests/core/context_engine/test_message_offloader.py`（files） | [B_20261215_2030_interrupted-round-offload](bugfix/context-engine/B_20261215_2030_interrupted-round-offload.md) | B | 中断历史缺少最终回复时的旧轮卸载 | alan_cheng | 无独立 D：修复 keep_last_round 既有约束，无新增公开契约。 |
 | <a id="module-core-session"></a><a id="module-core-context_engine"></a><a id="module-core-controller"></a><a id="module-core-runner-drunner-dmessage_queue"></a><a id="module-extensions-a2a"></a>`agent-foundation/session`（历史登记映射）<br>`agent-foundation/context-engine`（历史登记映射）<br>`agent-foundation/controller`（历史登记映射）<br>`agent-foundation/message-queue`（历史登记映射）<br>`a2a`（历史登记映射） | `openjiuwen/core/session/session_controller/scope.py`（files）<br>`openjiuwen/core/session/session_controller/chain_session.py`（files）<br>`openjiuwen/core/session/vcs/models.py`（files）<br>`openjiuwen/core/session/vcs/delta.py`（files）<br>`openjiuwen/core/session/vcs/adapter.py`（files）<br>`openjiuwen/core/context_engine/context_engine.py`（files）<br>`openjiuwen/core/controller/modules/intent_recognizer.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_serializer.py`（files）<br>`openjiuwen/core/runner/runner_config.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_queue_factory.py`（files）<br>`openjiuwen/core/runner/drunner/dmessage_queue/message_queue_fake.py`（files）<br>`openjiuwen/extensions/message_queue/message_queue_pulsar.py`（files）<br>`openjiuwen/extensions/a2a/a2a_agent_executor.py`（files）<br>`openjiuwen/core/session`（历史模块声明）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/core/controller`（历史模块声明）<br>`openjiuwen/core/runner/drunner/dmessage_queue`（历史模块声明）<br>`openjiuwen/extensions/a2a`（历史模块声明） | [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
 | `agent-foundation/context-engine`（历史登记映射）<br>`harness`（历史登记映射）<br>`agent-teams`（历史登记映射） | `openjiuwen/core/context_engine/context/cancellation.py`（files）<br>`openjiuwen/core/context_engine/context/context.py`（files）<br>`openjiuwen/core/context_engine/context/processor_state_recorder.py`（files）<br>`openjiuwen/core/context_engine/context/context_state.py`（files）<br>`openjiuwen/core/context_engine/context_engine/__init__.py`（files）<br>`openjiuwen/harness/deep_agent.py`（files）<br>`openjiuwen/agent_teams/harness/native_harness.py`（files）<br>`openjiuwen/agent_teams/runtime/manager.py`（files）<br>`openjiuwen/extensions/observability/runtime.py`（files）<br>`tests/unit_tests/core/context_engine/test_cancellation_cause.py`（files）<br>`tests/unit_tests/core/context_engine/test_context_compression_state_stream.py`（files）<br>`tests/unit_tests/harness/test_deep_agent_abort_cancellation_cause.py`（files）<br>`tests/unit_tests/agent_teams/runtime/test_manager.py`（files）<br>`tests/unit_tests/agent_teams/harness/test_abort.py`（files）<br>`openjiuwen/core/context_engine`（历史模块声明）<br>`openjiuwen/harness`（历史模块声明）<br>`openjiuwen/agent_teams`（历史模块声明） | [B_20261104_2030_cancellation-cause-lifecycle](bugfix/core_runtime/B_20261104_2030_cancellation-cause-lifecycle.md) | B | 压缩取消一律误报 failed 及标记生命周期残留窗口缺陷 | CharlesWang2030 | 无独立 D：c4e52b7c 引入 cancellation cause 注册表属于常规缺陷修复，未归档独立设计；本次为对该提交检视发现的标记生命周期缺陷的后续修复，沿用注册表现有契约（TTL、非消费式 resolve、前缀继承）。 |
@@ -571,6 +572,7 @@ legacy_module_anchors:
 | [agent_teams/harness](#module-agent_teams-harness) |
 | [agent_teams/memory](#module-agent_teams-memory) |
 | [agent_teams/observability](#module-agent_teams-observability) |
+| [agent_teams/rails](#module-agent_teams-rails) |
 | [agent_teams/tools](#module-agent_teams-tools) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
 | [core](#module-core) |
@@ -617,6 +619,7 @@ legacy_module_anchors:
 | [harness/rails](#module-harness-rails) |
 | [harness/rails/evolution](#module-harness-rails-evolution) |
 | [harness/rails/memory](#module-harness-rails-memory) |
+| [harness/rails/skills](#module-harness-rails-skills) |
 | [harness/security](#module-harness-security) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/task_loop](#module-harness-task_loop) |
@@ -965,6 +968,14 @@ legacy_module_anchors:
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261123_1804_observability-export-gate](features/F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
+
+<a id="module-agent_teams-rails"></a>
+
+## agent_teams/rails
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261221_1642_skill-refresh-shared-subagent-rail](bugfix/harness/B_20261221_1642_skill-refresh-shared-subagent-rail.md) | B | 子代理共享 SkillUseRail 导致 Skill 刷新失败 | william9200000 | 无独立 D：用户确认跳过独立设计，按现有 create_subagent 的 fork_for_agent 分发做最小修复。 |
 
 <a id="module-agent_teams-tools"></a>
 
@@ -1445,6 +1456,14 @@ legacy_module_anchors:
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261127_1458_jiuwen-memory-uninit-event-loop](bugfix/harness/B_20261127_1458_jiuwen-memory-uninit-event-loop.md) | B | JiuwenMemoryRail 卸载阻塞事件循环修复 | Wang Tao | 无独立 D：按已确认的最小方案修复卸载实现，补充 Work Rail 的等待收尾入口，不改变通用生命周期机制。 |
+
+<a id="module-harness-rails-skills"></a>
+
+## harness/rails/skills
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261221_1642_skill-refresh-shared-subagent-rail](bugfix/harness/B_20261221_1642_skill-refresh-shared-subagent-rail.md) | B | 子代理共享 SkillUseRail 导致 Skill 刷新失败 | william9200000 | 无独立 D：用户确认跳过独立设计，按现有 create_subagent 的 fork_for_agent 分发做最小修复。 |
 
 <a id="module-harness-security"></a>
 

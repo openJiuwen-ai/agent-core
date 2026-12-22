@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/rails/` |
-| 最近一次修订日期 | 2026-12-04 |
+| 最近一次修订日期 | 2026-12-21 |
 | 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md`、`F_20261124_1707_checkpoint-step-resume-develop.md` |
 
 ## 范围 / 边界
@@ -190,7 +190,7 @@ author_email: yangzequ1@huawei.com
     `before_invoke` 仅在 `peek_agent_step_resume()` 非空时把文件滚回该快照。快照仅在 agent 配置`context_engine_config.enable_iteration_checkpoint` 开启时发生（默认开启）；显式关闭时 rail 不做文件读写。快照记录时文件不存在
     则不写文件（fs 无删除接口），由重跑那一轮的 `todo_create` 整表覆盖。读取失败、后端无法判定
     存在性时只记日志，不写状态、不阻断主链路。契约与 step 落盘的其余部分见
-    [S_02](../../core_runtime/S_02_session-step-checkpoints.md)。
+    [S_02](../core_runtime/S_02_session-step-checkpoints.md)。
 
 18. **团队 Skill 演进按角色挂载**。团队 Leader 使用 `TeamSkillEvolutionRail`，保留团队自检，
     在显式演进中按 Skill 的原类型准备、调用专用评审并提交。团队成员使用
@@ -200,6 +200,13 @@ author_email: yangzequ1@huawei.com
     `TeamMemberSkillEvolutionRail` 按 trace ID 和成员名订阅，同一匹配条件限制 span 和转换错误。
     处理器优先读取 `agentteam.member.name`，缺失时读取 `gen_ai.agent.name`。
     独立 Agent 订阅和 Team 全轨迹订阅仍按各自的原有路由工作。
+20. **有状态 rail 被 subagent spec 复用时必须 fork**。`DeepAgent.create_subagent` 对 spec
+    中的每个 rail 调用 `fork_for_agent()`；没有该方法时复用原对象。持有扫描缓存、pending
+    refresh、prompt-builder 绑定或其它 per-agent 运行时状态的 rail 必须实现该方法，只复制
+    构造配置，让每个子代理实例从空运行时状态开始。`SkillUseRail` 属于这类状态。子类若增加
+    构造依赖，必须覆盖 `fork_for_agent` 并返回同类型实例；`TeamSkillUseRail` 必须保留
+    `visibility_provider`。来源见
+    [B_20261221_1642](../../bugfix/harness/B_20261221_1642_skill-refresh-shared-subagent-rail.md)。
 
 ## 接口契约
 
