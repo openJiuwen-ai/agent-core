@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, cast
@@ -7114,3 +7115,60 @@ def test_pcs_migration_source_attribution_cannot_be_bypassed_by_a_move_record(tm
     with pytest.raises(BaseError, match="lost the sources") as raised:
         _pcs_migration_candidate(start, candidate, sources, moves=moves)
     assert raised.value.details["organization_diagnostic"]["reason"] == "move_sources_lost"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["rules", "balanced", "agent"])
+async def test_publication_allows_loop_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str,
+) -> None:
+    from openjiuwen.harness.personal_context import _publication, context_guidance
+
+    service = ContextPipelineService(home=tmp_path, config=_config(profile), input_queue=asyncio.Queue())
+    sandbox = tmp_path / "sandbox"
+    root = sandbox / "context"
+    (root / "topic").mkdir(parents=True)
+    source_root = tmp_path / "workspace" / "source-meta"
+    source_id = _write_atomic_source(source_root)
+    link = _source_link(
+        page_relative="topic/note.md", final_context_root=tmp_path / "workspace" / "context",
+        source_root=source_root, source_id=source_id,
+    )
+    (root / "description.md").write_text("# Context\n\n- [Topic](topic/description.md)\n", encoding="utf-8")
+    (root / "topic/description.md").write_text("# Topic\n\n- [Note](note.md)\n", encoding="utf-8")
+    (root / "topic/note.md").write_text(f"# Note\n\nBody.\n\n{link}\n", encoding="utf-8")
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    observed = set()
+
+    def guard(module: Any, name: str) -> None:
+        original = getattr(module, name)
+
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            # Check before waiting so a direct call on the loop fails immediately.
+            assert threading.get_ident() != loop_thread, name
+            if name not in observed:
+                heartbeat = threading.Event()
+                loop.call_soon_threadsafe(heartbeat.set)
+                heartbeat.wait()
+                observed.add(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, checked)
+
+    checks = {
+        context_pipeline: ("_related_page_fields", "_render_context_navigation",
+                           "_validate_candidate", "_validate_reference_graph"),
+        context_guidance: ("try_refresh_guidance",),
+        _publication: ("commit_publication",),
+    }
+    for module, names in checks.items():
+        for name in names:
+            guard(module, name)
+    await service._publish_processed(
+        service_id="local", run_id="publish", batch=_batch(), sandbox=sandbox, alias_targets={},
+        processed={"_filesystem_candidate_prepared": True, "_filesystem_candidate_profile": profile,
+                   "_agent_changed_context_paths": {"topic/note.md", "topic/description.md", "description.md"}},
+    )
+    assert observed == {name for names in checks.values() for name in names}
+    assert "Body." in (tmp_path / "workspace" / "context" / "topic/note.md").read_text(encoding="utf-8")
