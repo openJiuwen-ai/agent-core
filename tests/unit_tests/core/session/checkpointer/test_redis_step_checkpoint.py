@@ -90,3 +90,13 @@ async def test_interrupt_writes_step_not_blob(cp):
     prefix = cp._step_storage._prefix(session.session_id(), "agent-1")
     assert await cp._redis_store.get_by_prefix(prefix)
     assert await cp._agent_storage.exists(session) is False
+
+
+@pytest.mark.asyncio
+async def test_release_clears_agent_step_keys(cp):
+    session = make_session()
+    await cp.save_agent_step(session, iteration=0, query="q")
+    await cp.release(session.session_id(), agent_id="agent-1")
+
+    prefix = cp._step_storage._prefix(session.session_id(), "agent-1")
+    assert not await cp._redis_store.get_by_prefix(prefix)

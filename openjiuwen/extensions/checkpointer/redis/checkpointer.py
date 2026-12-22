@@ -530,11 +530,14 @@ class RedisCheckpointer(Checkpointer):
         if agent_id is not None:
             logger.info(f"clear checkpoint for agent: {agent_id} in session: {session_id}")
             await self._agent_storage.clear(agent_id, session_id)  # type: ignore[arg-type]
+            await self._step_storage.clear(session_id, agent_id)
+            self._step_storage.forget_session(session_id, force=False)
         else:
             logger.info(f"clear session: {session_id}")
             # Delete all keys matching the session prefix in batches using RedisStore
             prefix = f"{session_id}:"
             await self._redis_store.delete_by_prefix(prefix, batch_size=500)
+            self._step_storage.forget_session(session_id)
             logger.debug(f"Released all resources for session {session_id}")
 
     def graph_store(self):
