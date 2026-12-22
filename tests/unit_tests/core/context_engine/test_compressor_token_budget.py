@@ -26,6 +26,7 @@ from openjiuwen.core.foundation.llm import UserMessage
 @pytest.mark.asyncio
 async def test_fresh_window_skips_tokenization_only_when_no_compression_target():
     window = ContextWindow(system_messages=[], context_messages=[UserMessage(content="hello")], tools=[])
+    context = MagicMock(_context_window_tokens=100, _model_context_window_tokens={}, _model_name=None)
     for processor in (
         DialogueCompressor(DialogueCompressorConfig()),
         CurrentRoundCompressor(CurrentRoundCompressorConfig()),
@@ -33,15 +34,14 @@ async def test_fresh_window_skips_tokenization_only_when_no_compression_target()
     ):
         processor._compression_executor = MagicMock()
         processor._count_context_window_tokens = MagicMock(return_value=1000)
-        assert not await processor.trigger_get_context_window(MagicMock(), window)
+        assert not await processor.trigger_get_context_window(context, window)
         processor._count_context_window_tokens.assert_not_called()
 
     processor = RoundLevelCompressor(RoundLevelCompressorConfig(keep_recent_messages=0, min_target_context_ratio=0))
     processor._compression_executor = MagicMock()
-    processor._resolve_context_max = MagicMock(return_value=100)
     processor._count_context_window_tokens = MagicMock(return_value=99)
     processor._count_messages_tokens = MagicMock(return_value=99)
-    assert await processor.trigger_get_context_window(MagicMock(), window)
+    assert await processor.trigger_get_context_window(context, window)
 
 
 def test_compressor_delegates_message_counting_to_shared_helper(monkeypatch):
