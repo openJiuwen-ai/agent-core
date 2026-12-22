@@ -11,7 +11,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from openjiuwen.core.memory.external.recorder import NoopRecorder
 from openjiuwen.extensions.observability.request_context import RequestSnapshot, current_request, use_request
 from openjiuwen.extensions.observability.semconv import (
     GEN_AI_TOOL_CALL_ID,
@@ -20,7 +19,13 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_REQUEST_ID,
     OJ_SESSION_ID,
 )
-from openjiuwen.extensions.observability.span_context import ActiveSpanTracker
+from openjiuwen.extensions.observability.span_context import (
+    MEMORY_TRACER_NAME,
+    ActiveSpanTracker,
+    clear_tool_span_context,
+    pop_tool_span,
+    push_tool_span,
+)
 from openjiuwen.harness.rails.memory import observability
 from openjiuwen.harness.rails.memory.external_memory_rail import ExternalMemoryRail, drain_external_memory
 from tests.unit_tests.harness.rails.test_external_memory_prefetch import make_context
@@ -50,19 +55,18 @@ def _spans(exporter, name):
     return [span for span in exporter.get_finished_spans() if span.name == name]
 
 
-@pytest.mark.parametrize("opt_in", [False, True])
-async def test_init_is_backward_compatible_and_once_per_provider(opt_in):
+async def test_init_passes_only_business_kwargs_once_per_provider():
     plugin = MockMemoryProvider()
     plugin.initialize = AsyncMock()
-    plugin.supports_memory_observability = opt_in
     rail = ExternalMemoryRail(plugin)
     await rail.before_invoke(make_context())
     await rail.before_invoke(make_context())
     plugin.initialize.assert_awaited_once()
     params = plugin.initialize.await_args.kwargs
-    if opt_in:
-        assert isinstance(params.pop("recorder"), NoopRecorder)
     assert set(json.loads(json.dumps(params))) == {"user_id", "scope_id", "session_id", "thread_id"}
+    # No custom recorder is declared or injected any more.
+    assert not hasattr(plugin, "supports_memory_observability")
+    assert not hasattr(rail, "_recorder")
 
 
 @pytest.mark.parametrize("failure", [TimeoutError(), ValueError("do not export")])
@@ -172,7 +176,9 @@ async def test_telemetry_failure_never_retries_the_plugin(traces, monkeypatch):
     plugin = MockMemoryProvider()
 
     async def prefetch(*args, **kwargs):
+        # Neither the request snapshot nor an outer native span may leak in.
         assert current_request() is None
+        assert trace.get_current_span() is trace.INVALID_SPAN
         return "value"
 
     plugin.prefetch = AsyncMock(side_effect=prefetch)
@@ -186,6 +192,47 @@ async def test_telemetry_failure_never_retries_the_plugin(traces, monkeypatch):
     assert current_request().root_context == root.context
 
 
+@pytest.mark.parametrize("target", ["unmatched", "not_sampled", "activation_failure"])
+async def test_unmatched_operation_masks_request_and_current_span(traces, monkeypatch, target):
+    root, _, _, tracer = traces
+    span = None
+    if target == "not_sampled":
+        span = trace.NonRecordingSpan(root.get_span_context())
+    elif target == "activation_failure":
+        span = tracer.start_span("tool.lookup", context=trace.set_span_in_context(root))
+
+    calls = []
+    with trace.use_span(root, end_on_exit=False):
+        if target == "activation_failure":
+
+            def failing_use_span(*args, **kwargs):
+                raise RuntimeError("activation failed")
+
+            monkeypatch.setattr(observability.trace, "use_span", failing_use_span)
+        with observability.activate(span):
+            calls.append("business")
+            assert current_request() is None
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            trace.get_current_span().add_event("must.not.reach.root")
+        # Leaving the scope restores both the outer request and the outer span.
+        assert current_request().root_context == root.context
+        assert trace.get_current_span() is root
+    assert calls == ["business"]
+    assert not root.events
+    if span is not None and span.is_recording():
+        span.end()
+
+
+async def test_business_failure_is_not_swallowed_by_isolation(traces):
+    root, _, _, _ = traces
+    with trace.use_span(root, end_on_exit=False):
+        with pytest.raises(RuntimeError, match="boom"), observability.activate(None):
+            raise RuntimeError("boom")
+        assert current_request().root_context == root.context
+        assert trace.get_current_span() is root
+    assert not root.events
+
+
 async def test_tool_call_requires_the_exact_sdk_id_and_request(traces, monkeypatch):
     root, _, _, tracer = traces
     span = tracer.start_span(
@@ -197,13 +244,81 @@ async def test_tool_call_requires_the_exact_sdk_id_and_request(traces, monkeypat
     assert observability.tool_span("lookup", "outer") is span
     assert span.attributes[OJ_REQUEST_ID] == "A"
     assert span.attributes[OJ_AGENT_MODE] == "test"
-    for name, call_id in [("lookup", "inner"), ("other", "outer"), ("lookup", None)]:
-        with observability.activate(observability.tool_span(name, call_id)):
-            assert current_request() is None
-        assert current_request().root_context == root.context
+    with trace.use_span(root, end_on_exit=False):
+        for name, call_id in [("lookup", "inner"), ("other", "outer"), ("lookup", None)]:
+            with observability.activate(observability.tool_span(name, call_id)):
+                assert current_request() is None
+                assert trace.get_current_span() is trace.INVALID_SPAN
+            assert current_request().root_context == root.context
+            assert trace.get_current_span() is root
     span.set_attribute(OJ_REQUEST_ID, "other")
     assert observability.tool_span("lookup", "outer") is None
     span.end()
+
+
+async def test_same_name_tool_calls_bind_to_their_own_invocation(traces):
+    root, _, _, tracer = traces
+    spans = []
+    try:
+        for call_id in ("call-1", "call-2"):
+            span = tracer.start_span(
+                "tool.lookup",
+                context=trace.set_span_in_context(root),
+                attributes={GEN_AI_TOOL_NAME: "lookup", GEN_AI_TOOL_CALL_ID: call_id},
+            )
+            spans.append(span)
+            push_tool_span("lookup", span)
+            with observability.activate(observability.tool_span("lookup", call_id)):
+                assert trace.get_current_span() is span
+                trace.get_current_span().add_event("recall", {"call": call_id})
+            pop_tool_span("lookup")
+        # A stale invocation ID never borrows the newest same-name span.
+        push_tool_span("lookup", spans[1])
+        with observability.activate(observability.tool_span("lookup", "call-1")):
+            assert current_request() is None
+            assert trace.get_current_span() is trace.INVALID_SPAN
+        pop_tool_span("lookup")
+    finally:
+        clear_tool_span_context()
+        for span in spans:
+            span.end()
+    assert [[event.attributes["call"] for event in span.events] for span in spans] == [["call-1"], ["call-2"]]
+
+
+async def test_plugin_child_span_stays_under_the_operation_and_survives_flush(traces):
+    root, exporter, tracker, _ = traces
+    started, release = asyncio.Event(), asyncio.Event()
+    children = []
+
+    async def sync(*args, **kwargs):
+        with observability.get_tracer(MEMORY_TRACER_NAME).start_as_current_span("vector_search") as child:
+            children.append(child)
+            child.add_event("lookup", {"count": 3})
+            started.set()
+            await release.wait()
+        # Back on the framework's sync span once the plugin scope exits.
+        trace.get_current_span().add_event("ack")
+
+    plugin = MockMemoryProvider()
+    plugin.sync_turn = AsyncMock(side_effect=sync)
+    rail = ExternalMemoryRail(plugin)
+    ctx = make_context()
+    ctx.inputs.result = {"output": "done"}
+    await rail.before_invoke(ctx)
+    await rail.after_invoke(ctx)
+    await asyncio.wait_for(started.wait(), timeout=2)
+    tracker.flush_spans_for_trace(root.context.trace_id, exclude_span_id=root.context.span_id)
+    root.end()
+    assert children[0].is_recording()
+    release.set()
+    await asyncio.wait_for(rail._sync_task, timeout=2)
+    (sync_span,) = _spans(exporter, "jiuwen.memory.sync_turn")
+    (child,) = _spans(exporter, "vector_search")
+    assert child.parent == sync_span.context
+    assert child.instrumentation_scope.name == MEMORY_TRACER_NAME
+    assert [event.name for event in child.events] == ["lookup"]
+    assert [event.name for event in sync_span.events] == ["ack"]
+    assert sync_span.parent == root.context
 
 
 async def test_shutdown_cancels_pending_sync_before_plugin_close(traces):
