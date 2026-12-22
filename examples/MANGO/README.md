@@ -3,7 +3,7 @@
 <!-- Reinforced Collaboration in Multi-Agent Flow Networks -->
 
 ## Demo
-Demo of MANGO in real-world financial applications (`demo.mp4`).
+Demo of MANGO in real-world financial applications.
 
 ## Datasets
 
