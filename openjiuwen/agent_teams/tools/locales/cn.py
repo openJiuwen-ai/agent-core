@@ -30,6 +30,11 @@ STRINGS: dict[str, str] = {
         "开启后你在创建任务时应按自己的判断为任务指派 0~N 个 reviewer（关键交付必配、"
         "琐碎任务可不配）；带 reviewer 的任务完成后进入验收，通过才算完成"
     ),
+    "build_team.topology": (
+        "交付编制：solo（1 worker，无独立验收）| reviewed（1 worker + 1 常驻 verifier，交付默认）"
+        "| multi（有限专家 + 默认 1 verifier）。省略则按 reviewed。"
+        "思辨/辩论/多方表态不要传此字段。详见 build_team 工具说明"
+    ),
     # ===== clean_team ==========================================================
     # clean_team._desc lives in descs/cn/clean_team.md
     # ===== spawn_teammate ======================================================

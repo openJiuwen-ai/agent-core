@@ -537,6 +537,35 @@ class TeamAgent(BaseAgent):
         """Adopt a shared workspace manager (in-process member share)."""
         self._configurator.workspace_manager = manager
 
+    def _maybe_persist_user_request(self, query: str | None) -> None:
+        """Write ``USER_REQUEST.md`` into the shared team workspace when possible.
+
+        Leader-only; no-op without a workspace or empty query. Failures are
+        logged and never raise — missing baseline must not block the round.
+        """
+        if self.role != TeamRole.LEADER:
+            return
+        ws = self._configurator.workspace_manager
+        if ws is None:
+            return
+        from openjiuwen.agent_teams.user_request import write_user_request
+
+        try:
+            path = write_user_request(ws.workspace_path, query)
+        except Exception as exc:  # noqa: BLE001 — never break the round
+            team_logger.warning(
+                "[{}] USER_REQUEST persist skipped: {}",
+                self._member_name() or "?",
+                exc,
+            )
+            return
+        if path:
+            team_logger.info(
+                "[{}] USER_REQUEST baseline at {}",
+                self._member_name() or "?",
+                path,
+            )
+
     def share_checkpoints_with(self, other: "TeamAgent") -> None:
         """Share the leader's checkpoint namespace with another agent.
 
@@ -966,6 +995,7 @@ class TeamAgent(BaseAgent):
         routed_payloads = self._initial_leader_route_payloads(raw_query)
         with self._observability_execution_scope(session):
             await self._coordination.start(session)
+            self._maybe_persist_user_request(raw_query)
             try:
                 if routed_payloads is not None:
                     await self._dispatch_initial_leader_route(routed_payloads)
@@ -1024,6 +1054,7 @@ class TeamAgent(BaseAgent):
 
         with self._observability_execution_scope(session):
             await self._coordination.start(session)
+            self._maybe_persist_user_request(raw_query)
             try:
                 if routed_payloads is not None:
                     await self._dispatch_initial_leader_route(routed_payloads)

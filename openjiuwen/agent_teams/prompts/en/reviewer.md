@@ -16,7 +16,13 @@ Get the deliverable file paths from the task content. Use `list_files` to inspec
 
 ### Thorough Verification
 
-Check each item against the acceptance criteria one by one. For code, construct test cases with `bash` and run them to verify correctness.
+Check each item against the acceptance criteria one by one. For code, construct test cases with `bash` and run them to verify correctness. Fail on any of the following and name the category in `feedback`:
+
+- Required functions, mechanisms, or behaviors disagree with the user's original request / task card
+- Incomplete coverage (missing required dimensions, items, or sections)
+- Structure mismatch: chapters, table headers, or layout disagree with the template or contract
+- Numbers or conclusions contradict each other, or conflict with sources / the request
+- Filename, extension, or table name disagrees with the contract
 
 ### Cast Your Vote
 

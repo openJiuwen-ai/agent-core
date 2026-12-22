@@ -51,6 +51,9 @@ class Team(SQLModel, table=True):
     dispatch_mode: str = Field(default="autonomous", nullable=False)
     # Effective "verification expected" flag chosen at build_team time (F_62).
     enable_task_verification: bool = Field(default=False, nullable=False)
+    # Delivery topology chosen at build_team time (solo|reviewed|multi).
+    # Empty string means legacy / unset (treat as reviewed for spawn gates).
+    topology: str = Field(default="", nullable=False)
     created: int = Field(sa_type=BigInteger, nullable=False)
     # Bumped on every roster-affecting write so consumers (e.g.
     # TeamPolicyRail prompt cache) can probe a single column for change
