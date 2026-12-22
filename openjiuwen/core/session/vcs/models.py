@@ -20,13 +20,13 @@ class MessageDelta(BaseModel):
         context_id: The context this delta applies to.
         kind: ``"append"`` carries only newly appended messages; ``"reset"``
             carries the full message list (used on truncation / compaction /
-            offload change).
+            offload change); ``"delete"`` removes the context entry entirely.
         messages: Encoded message dicts (json-native).
         offload_messages: Full offload map, carried on ``"reset"`` only.
     """
 
     context_id: str
-    kind: Literal["append", "reset"]
+    kind: Literal["append", "reset", "delete"]
     messages: list[dict] = Field(default_factory=list)
     offload_messages: dict | None = None
 
