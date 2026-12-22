@@ -21,10 +21,11 @@ from openjiuwen.extensions.observability.semconv import (
 from openjiuwen.extensions.observability.span_context import (
     MEMORY_TRACER_NAME,
     ActiveSpanTracker,
-    bind_request_root,
+    bind_root_span_context,
     clear_tool_span_context,
     get_bound_root_span,
     get_current_request_id,
+    get_current_tool_span,
     pop_tool_span,
     push_tool_span,
 )
@@ -51,7 +52,7 @@ def traces(monkeypatch):
     monkeypatch.setattr(observability, "get_tracer", tp.get_tracer)
     tracer = tp.get_tracer("test")
     root = tracer.start_span("root", attributes={OJ_SESSION_ID: "same", OJ_REQUEST_ID: "A", OJ_AGENT_MODE: "test"})
-    with bind_request_root(root):
+    with bind_root_span_context(root, session_id="same", request_id="A"):
         yield root, exporter, tracker, tracer
     if root.is_recording():
         root.end()
@@ -161,7 +162,7 @@ async def test_late_sync_keeps_original_parent_after_request_flush(traces, alrea
     tracker.flush_spans_for_trace(root.context.trace_id, exclude_span_id=root.context.span_id)
     root.end()
     second = tracer.start_span("B", attributes={OJ_REQUEST_ID: "B", OJ_SESSION_ID: "same"})
-    with bind_request_root(second):
+    with bind_root_span_context(second, session_id="same", request_id="B"):
         release.set()
         await asyncio.wait_for(rail._sync_task, timeout=2)
         assert not second.events
@@ -264,11 +265,8 @@ async def test_business_failure_is_not_swallowed_by_isolation(traces):
     assert not root.events
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["match", "no-root", "no-tool", "wrong-name", "different-trace", "wrong-request", "ended", "read-error"],
-)
-async def test_real_memory_rail_tool_binds_span_and_always_runs_plugin(traces, monkeypatch, case):
+@pytest.mark.parametrize("has_tool_span", [True, False])
+async def test_real_memory_rail_tool_keeps_framework_span_and_runs_plugin_once(traces, has_tool_span):
     root, _, _, tracer = traces
     provider = MockMemoryProvider()
     provider.get_tool_schemas = lambda: [
@@ -281,8 +279,7 @@ async def test_real_memory_rail_tool_binds_span_and_always_runs_plugin(traces, m
     calls = []
 
     async def handle_tool_call(tool_name, args):
-        calls.append((tool_name, args, trace.get_current_span(), get_bound_root_span()))
-        trace.get_current_span().add_event("recall", {"query": args["query"]})
+        calls.append((tool_name, args, get_current_tool_span(), trace.get_current_span()))
         return json.dumps({"ok": args["query"]})
 
     provider.handle_tool_call = handle_tool_call
@@ -292,52 +289,30 @@ async def test_real_memory_rail_tool_binds_span_and_always_runs_plugin(traces, m
     card, tool = agent.ability_manager.add_ability.call_args.args
     assert card.name == "memory_search" and isinstance(tool, LocalFunction)
 
-    parent, other_root = root, None
-    if case == "different-trace":
-        other_root = tracer.start_span(
-            "other-root", attributes={OJ_SESSION_ID: "same", OJ_REQUEST_ID: "A", OJ_AGENT_MODE: "test"}
+    tool_span = None
+    if has_tool_span:
+        tool_span = tracer.start_span(
+            "tool.memory_search",
+            context=trace.set_span_in_context(root),
+            attributes={GEN_AI_TOOL_NAME: "memory_search"},
         )
-        parent = other_root
-    span = None
-    if case == "no-tool":
-        current = None
-    elif case == "read-error":
-        current = Mock()
-        current.is_recording.return_value = True
-        current.get_span_context.return_value.trace_id = root.context.trace_id
-        current.attributes.get.side_effect = RuntimeError("broken")
-    else:
-        attrs = {GEN_AI_TOOL_NAME: "memory_search"}
-        if case == "wrong-name":
-            attrs[GEN_AI_TOOL_NAME] = "other"
-        elif case == "wrong-request":
-            attrs[OJ_REQUEST_ID] = "B"
-        span = tracer.start_span("tool.memory_search", context=trace.set_span_in_context(parent), attributes=attrs)
-        current = span
-        if case == "ended":
-            span.end()
-    monkeypatch.setattr(observability, "get_current_tool_span", lambda: current)
-
-    with bind_request_root(None if case == "no-root" else root):
+        push_tool_span("memory_search", tool_span)
+    try:
         with trace.use_span(root, end_on_exit=False):
-            assert await tool.invoke({"query": case}) == {"ok": case}
-            assert get_bound_root_span() is (None if case == "no-root" else root)
+            assert await tool.invoke({"query": "case"}) == {"ok": "case"}
+            assert get_current_tool_span() is tool_span
             assert trace.get_current_span() is root
-        assert get_bound_root_span() is (None if case == "no-root" else root)
-    assert get_bound_root_span() is root
-    assert len(calls) == 1
-    tool_name, args, current_span, bound = calls[0]
-    assert (tool_name, args) == ("memory_search", {"query": case})
-    if case == "match":
-        assert current_span is span and bound is root
-        assert [span.attributes[k] for k in (OJ_SESSION_ID, OJ_REQUEST_ID, OJ_AGENT_MODE)] == ["same", "A", "test"]
-    else:
-        assert current_span is trace.INVALID_SPAN and bound is None
-    assert not root.events
-    if span is not None and case != "ended":
-        span.end()
-    if other_root is not None:
-        other_root.end()
+        assert len(calls) == 1
+        tool_name, args, plugin_span, current_span = calls[0]
+        assert (tool_name, args) == ("memory_search", {"query": "case"})
+        assert plugin_span is tool_span
+        assert current_span is root
+        if tool_span is not None:
+            assert tool_span.is_recording()
+    finally:
+        clear_tool_span_context()
+        if tool_span is not None:
+            tool_span.end()
 
 
 async def test_same_name_tool_calls_bind_the_innermost_open_span(traces):
@@ -355,10 +330,10 @@ async def test_same_name_tool_calls_bind_the_innermost_open_span(traces):
         for span in spans:
             push_tool_span("lookup", span)
         for index in (2, 1):
-            with observability.activate(observability.tool_span("lookup")):
-                assert trace.get_current_span() is spans[index - 1]
-                trace.get_current_span().add_event("recall", {"index": index})
+            assert get_current_tool_span() is spans[index - 1]
+            get_current_tool_span().add_event("recall", {"index": index})
             assert pop_tool_span("lookup") is spans[index - 1]
+            assert get_current_tool_span() is (spans[0] if index == 2 else None)
     finally:
         clear_tool_span_context()
         for span in spans:
@@ -530,7 +505,12 @@ async def test_prepared_recall_isolates_explicit_request_from_inherited_root(tra
 
     provider.prefetch = prefetch
     rail, agent = _wired_rail(provider)
-    with bind_request_root(None if request_id == "A" else root):
+    bound_root = None if request_id == "A" else root
+    with bind_root_span_context(
+        bound_root,
+        session_id="" if bound_root is None else "same",
+        request_id="" if bound_root is None else "A",
+    ):
         rail.prepare_recall(request_id, "hello")
     ctx = _invoke_ctx(agent, "wrapped", "hello")
     ctx.inputs.run_context.extra["request_id"] = request_id

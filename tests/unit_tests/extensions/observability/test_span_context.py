@@ -7,6 +7,7 @@ import gc
 import weakref
 from contextvars import Context
 
+import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -21,15 +22,20 @@ from openjiuwen.extensions.observability.semconv import (
 )
 from openjiuwen.extensions.observability.span_context import (
     ActiveSpanTracker,
+    bind_root_span_context,
     cascade_close_children,
     clear_root_span,
     clear_current_session_id,
     flush_child_spans,
+    get_bound_root_context,
+    get_bound_root_span,
+    get_current_request_id,
     get_current_tool_span,
     get_root_span,
     reset_state,
     set_active_span_tracker,
     set_current_agent_span,
+    set_current_request_id,
     set_current_session_id,
     set_root_span,
     push_tool_span,
@@ -41,6 +47,72 @@ def _provider() -> tuple[TracerProvider, InMemorySpanExporter]:
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     return provider, exporter
+
+
+def test_bind_root_span_context_request_semantics_and_restore() -> None:
+    provider, _ = _provider()
+    tracer = provider.get_tracer("bind-root-test")
+    try:
+        with (
+            tracer.start_span("root.parent") as parent,
+            tracer.start_span("root.child") as child,
+            tracer.start_span("root.nested") as nested,
+        ):
+            parent_bound = (parent, "parent-session", "caller-request")
+            child_bound = (child, "child-session", "caller-request")
+            child_request = (child, "child-session", "child-request")
+            nested_request = (nested, "nested-session", "nested-request")
+            set_root_span(parent, session_id="parent-session")
+            set_current_request_id("caller-request")
+
+            for span, sid in ((None, "child-session"), (None, ""), (child, "")):
+                with bind_root_span_context(span, session_id=sid):
+                    assert get_bound_root_context() == parent_bound
+
+            with bind_root_span_context(child, session_id="child-session"):
+                assert get_bound_root_context() == child_bound
+                assert get_root_span(session_id="child-session") is child
+                assert Context().run(lambda: get_root_span(session_id="child-session")) is None
+            assert get_bound_root_context() == parent_bound
+            assert get_root_span(session_id="child-session") is None
+            with bind_root_span_context(child, session_id="child-session", request_id=None):
+                assert get_bound_root_context() == child_bound
+
+            with bind_root_span_context(child, session_id="child-session", request_id="child-request"):
+                assert get_bound_root_context() == child_request
+                assert Context().run(lambda: get_root_span(session_id="child-session")) is None
+                assert Context().run(lambda: get_root_span(session_id="parent-session")) is parent
+            assert get_current_request_id() == "caller-request"
+
+            with bind_root_span_context(child, session_id="child-session", request_id=""):
+                assert get_bound_root_context() == (child, "child-session", "")
+            assert get_current_request_id() == "caller-request"
+
+            with bind_root_span_context(None, session_id="child-session", request_id=""):
+                assert get_bound_root_context() == (None, "", "")
+                assert get_bound_root_span() is None
+                assert get_current_request_id() == ""
+                assert get_root_span(session_id="child-session") is None
+                assert get_root_span(session_id="parent-session") is parent
+            assert get_bound_root_context() == parent_bound
+
+            with bind_root_span_context(child, session_id="child-session", request_id="child-request"):
+                with pytest.raises(RuntimeError):
+                    with bind_root_span_context(
+                        nested,
+                        session_id="nested-session",
+                        request_id="nested-request",
+                    ):
+                        assert get_bound_root_context() == nested_request
+                        raise RuntimeError("boom")
+                assert get_bound_root_context() == child_request
+            assert get_bound_root_context() == parent_bound
+            assert get_root_span(session_id="child-session") is None
+            assert get_root_span(session_id="nested-session") is None
+            assert get_root_span(session_id="parent-session") is parent
+    finally:
+        reset_state()
+        provider.shutdown()
 
 
 def test_session_roots_are_isolated_and_ambiguous_fallback_is_safe() -> None:

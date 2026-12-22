@@ -10,20 +10,137 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from openjiuwen.core.foundation.llm import UserMessage
 from openjiuwen.core.runner import Runner
-from openjiuwen.agent_teams.harness import HarnessState, NativeHarness
+from openjiuwen.core.session.agent_team import Session as TeamSession
+from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent
+from openjiuwen.agent_teams.harness import HarnessState, NativeHarness, TeamHarness
+from openjiuwen.agent_teams.observability.rail import TeamObservabilityRail
+from openjiuwen.agent_teams.schema.team import TeamRole
+from openjiuwen.extensions.observability.semconv import OJ_REQUEST_ID, OJ_SESSION_ID
+from openjiuwen.extensions.observability.span_context import (
+    bind_root_span_context,
+    get_current_request_id,
+    get_root_span,
+)
+from openjiuwen.harness.observability.rail import AgentObservabilityRail
 from tests.unit_tests.agent_teams.harness.fixtures import (
+    FakeReactAgent,
     aborted_markers,
     answer_outputs,
     drain_outputs,
     make_spec,
     mock_chunks,
+    rebind_bridge_rails,
     start_harness,
     wait_for_state,
     wait_invoke_running,
 )
+
+
+@pytest.mark.asyncio
+async def test_team_harness_child_session_keeps_team_root_and_iteration_span() -> None:
+    """A team member's child session callback must keep the team root and request."""
+    parent_sid = "host-session"
+    child_sid = "test_team/test_flow/member"
+    caller_request = "caller-request"
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test")
+    harness = None
+    consumer = None
+    try:
+        with tracer.start_span(
+            "team.flow",
+            attributes={OJ_SESSION_ID: parent_sid},
+        ) as team_root:
+            with bind_root_span_context(
+                team_root,
+                session_id=parent_sid,
+                request_id=caller_request,
+            ):
+                await Runner.start()
+                try:
+                    harness = TeamHarness.build(
+                        agent_spec=make_spec(
+                            rails=[
+                                TeamObservabilityRail(),
+                                AgentObservabilityRail(tracer=tracer),
+                            ],
+                        ),
+                        role=TeamRole.WORKER,
+                        member_name="member",
+                    )
+                    with bind_root_span_context(team_root, session_id=child_sid):
+                        await harness.start(
+                            team_session=TeamSession(session_id=child_sid, team_id="test_team"),
+                        )
+                    native = harness.inner_agent
+                    assert native is not None
+                    fake = FakeReactAgent(native.card)
+                    fake.answer_output = "OK"
+                    native.set_react_agent(fake, initialized=True)
+                    await rebind_bridge_rails(native, fake)
+
+                    done = asyncio.Event()
+                    observed = []
+
+                    async def observe(ctx) -> None:
+                        session_id = ctx.session.get_session_id()
+                        observed.append(
+                            (
+                                ctx.event,
+                                session_id,
+                                get_root_span(session_id=session_id),
+                                get_current_request_id(),
+                            ),
+                        )
+                        if ctx.event is AgentCallbackEvent.AFTER_INVOKE:
+                            done.set()
+
+                    events = (
+                        AgentCallbackEvent.BEFORE_INVOKE,
+                        AgentCallbackEvent.BEFORE_TASK_ITERATION,
+                        AgentCallbackEvent.AFTER_TASK_ITERATION,
+                        AgentCallbackEvent.AFTER_INVOKE,
+                    )
+                    for event in events:
+                        await native.register_callback(event, observe)
+
+                    consumer = asyncio.create_task(drain_outputs(native, []))
+                    await harness.send("hello", immediate=False)
+                    await asyncio.wait_for(done.wait(), timeout=8)
+                finally:
+                    if harness is not None:
+                        await harness.stop()
+                    if consumer is not None:
+                        await consumer
+                    await Runner.stop()
+
+            iteration_spans = [
+                span
+                for span in exporter.get_finished_spans()
+                if ".task_iteration." in span.name
+            ]
+            assert len(iteration_spans) == 1
+            assert iteration_spans[0].parent is not None
+            assert iteration_spans[0].parent.span_id == team_root.context.span_id
+            assert [event for event, *_ in observed] == list(events)
+            assert all(
+                session_id == child_sid
+                and root is team_root
+                and request_id == caller_request
+                for _, session_id, root, request_id in observed
+            )
+            assert team_root.attributes[OJ_SESSION_ID] == parent_sid
+            assert OJ_REQUEST_ID not in team_root.attributes
+    finally:
+        provider.shutdown()
 
 
 @pytest.mark.asyncio
