@@ -173,6 +173,10 @@ class _SessionState:
     agent_type: str | None = None
     entry: Any = None
     external: ExternalMemberTurns | None = None
+    worker_identity: dict | None = None
+    model_plan: Any = None
+    branch_seed: dict | None = None
+    submitted: bool = False
     # External sessions: provider turn markers in program order (fork cut points)
     # and, on a forked child, the credentials to materialise on its first turn.
     turn_markers: list[str | None] = field(default_factory=list)
@@ -312,7 +316,10 @@ class AvatarSessionManager:
         """
         name = self._next_member_name(kind, opts)
         agent_type = opts.get("agent_type")
-        if kind != "human" and opts.get("agent_template") and self._gate_agent_template is not None:
+        plan = getattr(opts, "plan", None)
+        if plan:
+            agent_type = plan.identity.get("cli")
+        elif kind != "human" and opts.get("agent_template") and self._gate_agent_template is not None:
             expert = await self._gate_agent_template(opts)
             if expert is not None and expert.is_external:
                 agent_type = expert.external_cli.cli_agent
@@ -347,7 +354,8 @@ class AvatarSessionManager:
         gate = self._gate_agent_template
         if kind != "human" and opts.get("agent_template") and gate is None:
             raise BackendError("this backend has no expert gate; agent_template is unavailable")
-        expert = await gate(opts) if (kind != "human" and gate is not None) else None
+        plan = getattr(opts, "plan", None)
+        expert = plan.expert if plan else await gate(opts) if (kind != "human" and gate is not None) else None
         if kind == "human":
             base = self._human_base_spec
         elif expert is not None:
@@ -362,12 +370,15 @@ class AvatarSessionManager:
         if expert is not None and expert.is_external:
             if self._merge_expert_external_entry is None:
                 raise BackendError("this backend has no external expert launcher", retryable=False)
-            entry = self._merge_expert_external_entry(expert)
+            entry = plan.entry if plan else self._merge_expert_external_entry(expert)
             agent_type = entry.cli_agent
         elif agent_type:
             if self._gate_agent_type is None:
                 raise BackendError("this backend has no external CLI gate; agent_type is unavailable")
             entry = self._gate_agent_type(agent_type)
+        model_plan = plan.model_plan if plan else None
+        if not entry and fork_data and ForkCredentials.from_fork_data(fork_data) is not None:
+            raise BackendError("Cannot fork an external session into a native worker", retryable=False)
         if entry is not None:
             if fork_data is not None:
                 creds = ForkCredentials.from_fork_data(fork_data)
@@ -399,6 +410,8 @@ class AvatarSessionManager:
             session_id=self._derive_avatar_session_id(member_name),
             agent_type=agent_type,
             entry=entry,
+            worker_identity=plan.identity if plan else None,
+            model_plan=model_plan,
             fork_credentials=creds,
         )
         self._sessions[member_name] = state
@@ -497,6 +510,7 @@ class AvatarSessionManager:
         """
         record = {
             "markers": list(state.turn_markers),
+            "identity": state.worker_identity,
             "pointer": state.external.session_id if state.external is not None else None,
         }
         self._persisted_external[state.member_name] = record
@@ -730,6 +744,11 @@ class AvatarSessionManager:
         if state is None:
             raise BackendError(f"unknown session {session_id!r}")
         async with state.lock:
+            plan = getattr(opts, "plan", None)
+            if opts.get("agent_template") and opts.get("agent_type"):
+                raise BackendError("agent_template and agent_type are mutually exclusive", retryable=False)
+            if plan and plan.identity != state.worker_identity:
+                raise BackendError("Cannot switch expert or model in an open session", retryable=False)
             # Track the turn's correlation id so the avatar's activity rail tags
             # live tool events with the same id this turn's started/completed
             # events carry, and the external per-turn rebind rides it
@@ -1186,9 +1205,23 @@ class AvatarSessionManager:
         and the child starts by resuming the pointer that branch returned.
         """
         if state.external is None:
+            if state.model_plan is None:
+                from openjiuwen.agent_teams.workflow.backends.external_model import plan_external_model
+
+                state.model_plan = plan_external_model(
+                    cli_agent=state.agent_type, model_hint=opts.get("model"), builtin_hint=opts.get("builtin_model"),
+                    effort_hint=opts.get("effort"), entry=state.entry, team_backend=self._team_backend,
+                )
             resume = state.turns_executed == 0 and bool(history)
-            seed: dict | None = None
+            seed = state.branch_seed
+            if seed:
+                resume = True
             creds = state.fork_credentials
+            if resume and not creds and not seed and state.worker_identity:
+                saved = await self._external_record(state.member_name)
+                if not saved or not saved.get("pointer") or saved.get("identity") != state.worker_identity:
+                    raise BackendError("Missing or mismatched external expert checkpoint", retryable=False)
+                state.turn_markers = list(saved.get("markers") or [])
             if creds is not None:
                 own = await self._external_record(state.member_name)
                 if own and own.get("pointer"):
@@ -1204,8 +1237,14 @@ class AvatarSessionManager:
                 parent_record = await self._external_record(creds.parent_member) or {}
                 reconcile(creds, parent_record.get("markers") or [])
                 cwd = self._external_cwd(state.member_name, state.entry) if self._external_cwd is not None else None
-                child_pointer = await materialise_external_fork(creds, entry=state.entry, cwd=cwd)
+                state.submitted = True
+                try:
+                    child_pointer = await materialise_external_fork(creds, entry=state.entry, cwd=cwd)
+                except Exception as exc:
+                    raise BackendError("External branch creation was not confirmed", retryable=False) from exc
                 seed = {"thread_id": child_pointer} if creds.provider == "codex" else {"session_id": child_pointer}
+                state.branch_seed = seed
+                state.fork_credentials = None
                 resume = True
             state.external = await self._build_external_turns(
                 state, resume=resume, require=resume, seed_checkpoint=seed, opts=opts
@@ -1228,10 +1267,7 @@ class AvatarSessionManager:
                     resume,
                 )
                 raise
-            # Only now is the branch actually in use: a start that failed leaves the
-            # credentials in place so a retried turn re-forks, rather than silently
-            # continuing as a plain session that forgot the parent (the orphaned
-            # provider branch from the failed attempt is the accepted cost).
+            state.branch_seed = None
             state.fork_credentials = None
         # Rebind per turn: correlation ids are per-turn, so a bind-once would
         # ride turn 1's id for every later turn's activity events. Mirrors the
@@ -1249,6 +1285,7 @@ class AvatarSessionManager:
         input_before = state.budget_rail.call_input_tokens
         output_before = state.budget_rail.call_output_tokens
         try:
+            state.submitted = True
             outcome = await state.external.run_turn(prompt, schema_json=schema_json)
         except BackendError as e:
             state.budget_rail.bill(e.tokens or 0)
@@ -1296,20 +1333,7 @@ class AvatarSessionManager:
         """
         from openjiuwen.agent_teams.external.cli_agent.spawn import build_cli_workflow_runtime
 
-        # Imported lazily: external_model lives under agent_teams.external,
-        # whose package __init__ eagerly imports tool_gateway ->
-        # team_workspace.tools, which re-enters this module mid-init through
-        # workflow/__init__ (same reason tool_member defers it).
-        from openjiuwen.agent_teams.workflow.backends.external_model import plan_external_model
-
-        plan = plan_external_model(
-            cli_agent=state.agent_type or "",
-            model_hint=opts.get("model") if opts else None,
-            builtin_hint=opts.get("builtin_model") if opts else None,
-            effort_hint=opts.get("effort") if opts else None,
-            entry=state.entry,
-            team_backend=self._team_backend,
-        )
+        plan = state.model_plan
         cwd = self._external_cwd(state.member_name, state.entry) if self._external_cwd is not None else None
         try:
             runtime = await build_cli_workflow_runtime(

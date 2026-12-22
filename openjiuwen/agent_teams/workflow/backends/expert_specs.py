@@ -1,14 +1,11 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Swarmflow expert table: AgentGroup members a script may pick via ``agent_template``.
+"""Resolve workflow experts from preloaded members or the host package catalog.
 
-An expert is an AgentGroup member the platform already assembled into the team
-blueprint twice over — its capability snapshot sits in ``agents[member]`` and its
-persona in ``predefined_members[member].prompt``. This module joins the two by
-member name once at assembly time so the worker backend can answer "who runs
-this call" with a plain dict lookup and no knowledge of how the platform laid
-the group out.
+Preloaded members retain their AgentGroup source. Catalog targets reuse the
+expert template resolver without registering or spawning a teammate. The
+backend owns run-local caching and validates the selected source identity.
 """
 from __future__ import annotations
 
@@ -32,6 +29,9 @@ class SwarmflowExpertEntry:
     persona: str
     spec: Any | None
     external_cli: Any | None
+    group: str | None = None
+    version: str = ""
+    source: str = "preloaded"
 
     @property
     def is_external(self) -> bool:
@@ -73,6 +73,7 @@ def derive_swarmflow_expert_specs(
         if external_cli is not None:
             experts[name] = SwarmflowExpertEntry(
                 member_name=name,
+                group=getattr(team_spec, "agent_group_name", None) or None,
                 display_name=member.display_name,
                 persona=persona,
                 spec=None,
@@ -94,6 +95,7 @@ def derive_swarmflow_expert_specs(
             update["progressive_tool"] = ProgressiveToolSpec(enabled=True)
         experts[name] = SwarmflowExpertEntry(
             member_name=name,
+            group=getattr(team_spec, "agent_group_name", None) or None,
             display_name=member.display_name,
             persona=persona,
             spec=base.model_copy(update=update),
@@ -157,6 +159,7 @@ class BoundGroupExpertLoader:
         if external_cli is not None:
             return SwarmflowExpertEntry(
                 member_name=member,
+                group=self.group,
                 display_name=display_name,
                 persona=composed.persona,
                 spec=None,
@@ -164,11 +167,58 @@ class BoundGroupExpertLoader:
             )
         return SwarmflowExpertEntry(
             member_name=member,
+            group=self.group,
             display_name=display_name,
             persona=composed.persona,
             spec=composed.spec.model_copy(update={"tools": []}),
             external_cli=None,
         )
+
+
+class WorkflowExpertLoader:
+    """Read one authorized package, without spawning an actual teammate."""
+
+    def __init__(self, context: Any, base: Any, catalog: Any) -> None:
+        from openjiuwen.agent_teams.rails.team_context import get_expert_binding, get_swarmflow_group
+        from openjiuwen.agent_teams.tools.tool_expert import ExpertTemplateResolver
+
+        self.group = get_swarmflow_group(context)
+        self.base = base
+        binding = get_expert_binding(context)
+        self.resolver = ExpertTemplateResolver(
+            catalog=catalog,
+            language=base.language,
+            persona_language=binding.persona_language if binding else base.language,
+            persona_workspace=binding.persona_workspace if binding else None,
+            list_on_miss=False,
+        )
+
+    async def resolve(self, ref: Any) -> SwarmflowExpertEntry:
+        from openjiuwen.agent_teams.experts.template_member import apply_template_snapshot
+        from openjiuwen.agent_teams.tools.tool_expert import ExpertUnavailable
+
+        try:
+            template = await self.resolver.resolve(ref.name, ref.group)
+        except ExpertUnavailable as exc:
+            raise ValueError(str(exc)) from exc
+        spec = None
+        if template.external_cli is None:
+            spec = apply_template_snapshot(self.base, template.snapshot).model_copy(update={"tools": []})
+        return SwarmflowExpertEntry(
+            member_name=ref.name, group=ref.group, source="package", version=template.version,
+            display_name=template.display_name, persona=template.persona,
+            spec=spec, external_cli=template.external_cli,
+        )
+
+
+def workflow_expert_loader(context: Any, base: Any) -> WorkflowExpertLoader | None:
+    """Build a loader only when this caller has a host catalog and worker base."""
+    from openjiuwen.agent_teams.rails.team_context import get_expert_catalog
+
+    catalog = get_expert_catalog(context)
+    if catalog is None or base is None:
+        return None
+    return WorkflowExpertLoader(context, base, catalog)
 
 
 def bound_group_expert_loader(context: Any, worker_base_spec: Any) -> BoundGroupExpertLoader | None:
@@ -190,7 +240,9 @@ def bound_group_expert_loader(context: Any, worker_base_spec: Any) -> BoundGroup
 
 __all__ = [
     "BoundGroupExpertLoader",
+    "WorkflowExpertLoader",
     "SwarmflowExpertEntry",
     "bound_group_expert_loader",
     "derive_swarmflow_expert_specs",
+    "workflow_expert_loader",
 ]
