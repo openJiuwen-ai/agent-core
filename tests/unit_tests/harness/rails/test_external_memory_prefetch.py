@@ -302,3 +302,41 @@ def test_uninit_cleans_all_resources_even_if_prefetch_loop_is_closed(closed_loop
                 task.cancel()
                 loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
                 loop.close()
+
+
+@pytest.mark.asyncio
+async def test_uninit_schedules_one_shutdown_without_blocking_the_loop():
+    rail, provider = make_rail()
+    provider.shutdown = AsyncMock()
+    agent = MockAgent()
+
+    # Catch a synchronous wait without stalling the test for the 15-second timeout.
+    with patch("concurrent.futures.Future.result") as blocking_wait:
+        rail.uninit(agent)
+        rail.uninit(agent)
+    blocking_wait.assert_not_called()
+    await asyncio.wait_for(rail._shutdown_task, timeout=2)
+    provider.shutdown.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reinitialization_waits_for_shutdown_even_if_first_waiter_is_cancelled():
+    rail, provider = make_rail()
+    release = asyncio.Event()
+    provider.shutdown = AsyncMock(side_effect=release.wait)
+    provider.initialize = AsyncMock()
+
+    rail.uninit(MockAgent())
+    first = asyncio.create_task(rail._initialize())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    retry = asyncio.create_task(rail._initialize())
+    await asyncio.sleep(0)
+    provider.initialize.assert_not_awaited()
+    release.set()
+    await asyncio.wait_for(retry, timeout=2)
+    provider.initialize.assert_awaited_once()
+    assert rail._initialized

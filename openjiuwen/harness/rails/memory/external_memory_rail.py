@@ -118,6 +118,7 @@ class ExternalMemoryRail(DeepAgentRail):
         self._thread_id = thread_id
         self._initialized = False
         self._init_lock = asyncio.Lock()
+        self._shutdown_task: Optional[asyncio.Task] = None
         # Abilities this rail actually registered, mapped from tool name to the
         # exact card that was stored. The name is the ability-manager key, while
         # the card identity tells uninit whether this rail is still the owner or
@@ -198,7 +199,7 @@ class ExternalMemoryRail(DeepAgentRail):
             self.system_prompt_builder = None
         self.attachment_manager = None
 
-        # Async shutdown via LspRail pattern
+        # Waiting synchronously here would block the loop that runs shutdown.
         try:
             loop = asyncio.get_running_loop()
 
@@ -210,8 +211,8 @@ class ExternalMemoryRail(DeepAgentRail):
                 except Exception as e:
                     logger.warning(f"[ExternalMemoryRail] provider shutdown error: {e}")
 
-            future = asyncio.run_coroutine_threadsafe(_shutdown_with_timeout(), loop)
-            future.result(timeout=15.0)
+            if self._shutdown_task is None or self._shutdown_task.done():
+                self._shutdown_task = loop.create_task(_shutdown_with_timeout())
         except RuntimeError:
             try:
                 asyncio.run(self._provider.shutdown())
@@ -228,6 +229,10 @@ class ExternalMemoryRail(DeepAgentRail):
         async with self._init_lock:
             if self._initialized:
                 return
+            # A reused rail must not let an old shutdown close the newly initialized provider.
+            while self._shutdown_task is not None and not self._shutdown_task.done():
+                await asyncio.shield(self._shutdown_task)
+            self._shutdown_task = None
             try:
                 emit_timing("memory_init_start", ctx=ctx, request_id=request_id, session_id=self._session_id)
                 await self._provider.initialize(
