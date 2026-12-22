@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import threading
+import uuid
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -556,6 +557,116 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         body.pop("extra_headers", None)
         return body
 
+    @staticmethod
+    def _agent_hint_request_snapshot(params: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+        """Return the compact wire view needed to replay one affinity request.
+
+        The OpenAI SDK accepts extension fields under ``extra_body`` but sends
+        them as top-level JSON.  Trajectories therefore store the actual wire
+        shape and intentionally omit messages, tools, headers and credentials.
+        """
+        agent_hint = params.get("agent_hint")
+        if not isinstance(agent_hint, Mapping):
+            extra_body = params.get("extra_body")
+            if isinstance(extra_body, Mapping):
+                agent_hint = extra_body.get("agent_hint")
+        if not isinstance(agent_hint, Mapping):
+            return None
+        return {
+            "model": params.get("model"),
+            "stream": bool(params.get("stream", False)),
+            "agent_hint": deepcopy(dict(agent_hint)),
+        }
+
+    async def _record_agent_hint_request_dispatch(self, params: Mapping[str, Any]) -> Optional[str]:
+        """Publish one best-effort event immediately before provider dispatch."""
+        snapshot = self._agent_hint_request_snapshot(params)
+        if snapshot is None:
+            return None
+        dispatch_id = uuid.uuid4().hex
+        try:
+            await trigger(
+                LLMCallEvents.LLM_REQUEST_DISPATCHED,
+                dispatch_id=dispatch_id,
+                model_name=snapshot.get("model"),
+                model_provider=self.model_client_config.client_provider,
+                request_body=snapshot,
+            )
+        except Exception as exc:
+            logger.warning("Failed to record agent_hint request dispatch: {}", exc)
+        return dispatch_id
+
+    async def _record_agent_hint_request_completion(
+            self,
+            dispatch_id: Optional[str],
+            *,
+            op_status: bool,
+            fail_reason: Optional[str] = None,
+    ) -> None:
+        """Close one best-effort management-request observation."""
+        if not dispatch_id:
+            return
+        try:
+            await trigger(
+                LLMCallEvents.LLM_REQUEST_COMPLETED,
+                dispatch_id=dispatch_id,
+                op_status=op_status,
+                fail_reason=fail_reason,
+            )
+        except Exception as exc:
+            logger.warning("Failed to record agent_hint request completion: {}", exc)
+
+    @staticmethod
+    def _response_extension(response: Any, field: str) -> Any:
+        """Read one OpenAI-compatible extension from dict or SDK response."""
+        if isinstance(response, Mapping):
+            return response.get(field)
+        value = getattr(response, field, None)
+        if value is not None:
+            return value
+        model_extra = getattr(response, "model_extra", None)
+        if isinstance(model_extra, Mapping) and field in model_extra:
+            return model_extra.get(field)
+        model_dump = getattr(response, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump()
+            except Exception:
+                dumped = None
+            if isinstance(dumped, Mapping):
+                return dumped.get(field)
+        return None
+
+    @classmethod
+    def _result_field(cls, result: Any, field: str) -> Any:
+        return cls._response_extension(result, field)
+
+    @classmethod
+    def _kv_cache_management_result(
+            cls,
+            response: Any,
+            *,
+            action: str,
+    ) -> tuple[bool, Optional[str]]:
+        """Validate the inference-side result for one management edit."""
+        hint_response = cls._response_extension(response, "agent_hint_response")
+        if hint_response is None:
+            return False, "missing agent_hint_response"
+        edit_results = cls._result_field(hint_response, "edit_results")
+        if not isinstance(edit_results, (list, tuple)):
+            return False, "missing agent_hint_response.edit_results"
+        matching = [
+            item for item in edit_results
+            if str(cls._result_field(item, "type") or "").lower() == action.lower()
+        ]
+        if not matching:
+            return False, f"missing {action} edit_result"
+        for item in matching:
+            if cls._result_field(item, "op_status") is not True:
+                reason = str(cls._result_field(item, "fail_reason") or "").strip()
+                return False, reason or f"provider reported {action} failure"
+        return True, None
+
     async def _iter_affinity_gateway_stream(
             self,
             params: dict,
@@ -580,6 +691,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 verify=verify,
                 timeout=final_timeout,
         ) as http_client:
+            await self._record_agent_hint_request_dispatch(body)
             async with http_client.stream("POST", url, headers=headers, json=body) as response:
                 if response.status_code != 200:
                     error_text = (await response.aread()).decode("utf-8", errors="replace")
@@ -916,6 +1028,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         last_error = None
         for attempt in range(attempts):
             async_client = None
+            dispatch_id = None
             try:
                 async_client = self._create_async_openai_client(timeout=timeout)
                 effective_timeout = (
@@ -923,10 +1036,32 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 )
                 if effective_timeout is not None:
                     params["timeout"] = effective_timeout
-                await async_client.chat.completions.create(**params)
-                return True
+                dispatch_id = await self._record_agent_hint_request_dispatch(params)
+                response = await async_client.chat.completions.create(**params)
+                succeeded, fail_reason = self._kv_cache_management_result(
+                    response,
+                    action=action,
+                )
+                await self._record_agent_hint_request_completion(
+                    dispatch_id,
+                    op_status=succeeded,
+                    fail_reason=fail_reason,
+                )
+                return succeeded
+            except asyncio.CancelledError:
+                await self._record_agent_hint_request_completion(
+                    dispatch_id,
+                    op_status=False,
+                    fail_reason="request cancelled",
+                )
+                raise
             except Exception as exc:
                 last_error = exc
+                await self._record_agent_hint_request_completion(
+                    dispatch_id,
+                    op_status=False,
+                    fail_reason=format_provider_exception(exc, include_exc_type=False),
+                )
                 if attempt < attempts - 1:
                     continue
             finally:
@@ -1434,6 +1569,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 async_client.chat.completions.create,
                 params,
                 is_stream=False,
+                before_attempt=self._record_agent_hint_request_dispatch,
             )
             llm_logger.info(
                 "OpenAI API response received.",
@@ -1652,6 +1788,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                     async_client.chat.completions.create,
                     params,
                     is_stream=True,
+                    before_attempt=self._record_agent_hint_request_dispatch,
                 )
                 # The awaited create returns once the response headers arrive.
                 failure_stage = _STREAM_STAGE_RESPONSE_STARTED
