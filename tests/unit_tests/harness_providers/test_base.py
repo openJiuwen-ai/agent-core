@@ -660,3 +660,86 @@ async def test_cancelled_cursor_releases_the_consumer_lease() -> None:
     # A fresh consumer can attach; the abandoned cursor no longer owns the stream.
     replacement = buffer.cursor()
     await replacement.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aclose_revokes_blocked_cursor_so_replacement_receives_first_event() -> None:
+    """Closing a cursor with an in-flight __anext__ must not steal events from the replacement (#4013)."""
+    harness = _ScriptedHarness()
+    await harness.start(_context())
+    old_cursor = harness.events()
+    last_seq = 0
+    while harness._event_buffer._items:
+        ev = await old_cursor.__anext__()
+        last_seq = ev.sequence
+
+    old_read = asyncio.create_task(old_cursor.__anext__())
+    await asyncio.sleep(0)
+
+    await old_cursor.aclose()
+    assert not harness._event_buffer._consumer_active
+
+    new_cursor = harness.events()
+    new_read = asyncio.create_task(new_cursor.__anext__())
+    await asyncio.sleep(0)
+
+    receipt = await harness.send(HarnessInput(content="task"))
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(old_read, 1)
+
+    first_event = await asyncio.wait_for(new_read, 1)
+    assert first_event.sequence == last_seq + 1
+
+    # Drain the rest of the turn through the replacement cursor to confirm stream integrity.
+    seen_terminal = False
+    while not seen_terminal:
+        nxt = await asyncio.wait_for(new_cursor.__anext__(), 1)
+        payload = nxt.event
+        if (
+            nxt.turn_id == receipt.turn_id
+            and isinstance(payload, TurnLifecycleEvent)
+            and payload.kind is TurnEventKind.FINISHED
+        ):
+            seen_terminal = True
+    await new_cursor.aclose()
+    await harness.stop()
+
+
+@pytest.mark.asyncio
+async def test_aclose_on_blocked_per_turn_cursor_does_not_steal_started_event() -> None:
+    """Closing a per-turn cursor blocked on peek() must wake cleanly and leave STARTED intact (#4013)."""
+    harness = _ScriptedHarness()
+    await harness.start(_context())
+
+    old_cursor = harness.turn_events()
+    old_read = asyncio.create_task(old_cursor.__anext__())
+    await asyncio.sleep(0)
+
+    await old_cursor.aclose()
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(old_read, 1)
+
+    receipt = await harness.send(HarnessInput(content="per-turn"))
+    events = await asyncio.wait_for(_collect_turn(harness, receipt.turn_id), 2)
+    kinds = [
+        ev.event.kind
+        for ev in events
+        if isinstance(ev.event, TurnLifecycleEvent)
+    ]
+    assert kinds[0] is TurnEventKind.STARTED
+    assert kinds[-1] is TurnEventKind.FINISHED
+    await harness.stop()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_aclose_on_old_cursor_does_not_release_new_cursor_lease() -> None:
+    """A stale cursor releasing after handoff must not clear the replacement cursor's lease."""
+    buffer = BoundedEventBuffer(capacity=1)
+    first = buffer.cursor()
+    await first.aclose()
+
+    second = buffer.cursor()
+    await first.aclose()
+    with pytest.raises(HarnessStateError):
+        buffer.cursor()
+    await second.aclose()
