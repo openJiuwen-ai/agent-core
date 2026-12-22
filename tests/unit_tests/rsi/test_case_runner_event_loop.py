@@ -76,6 +76,61 @@ async def test_case_directory_prep_and_artifact_harvest_run_off_event_loop(
         await asyncio.gather(heartbeat_task, return_exceptions=True)
 
     assert result.status == "passed"
-    assert {name for name, _ in calls} == {"prepare", "harvest", "harvest_changed"}
+    assert [name for name, _ in calls] == ["prepare", "harvest", "harvest_changed"]
     assert all(thread_id != main_thread for _, thread_id in calls)
     assert ticks >= 2
+
+
+@pytest.mark.asyncio
+async def test_cancellation_waits_for_artifact_harvest_before_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    harvest_started = threading.Event()
+    release_harvest = threading.Event()
+
+    def fake_prepare(case_dir):
+        Path(case_dir).mkdir(parents=True, exist_ok=True)
+
+    def fake_harvest_artifacts(*, workspace_dir, dest_dir, expected_files=None):
+        events.append("harvest-started")
+        harvest_started.set()
+        release_harvest.wait(timeout=5)
+        events.append("harvest-finished")
+        return {"harvested": [], "missing": []}
+
+    def fake_cleanup_scratch(case_dir, runtime_home_dir=None):
+        events.append("scratch-cleanup")
+
+    monkeypatch.setattr(case_runner, "_prepare_case_dir", fake_prepare)
+    monkeypatch.setattr(case_runner, "_harvest_artifacts", fake_harvest_artifacts)
+    monkeypatch.setattr(case_runner, "_cleanup_scratch", fake_cleanup_scratch)
+
+    runner = CaseRunner(backend=_Backend(), judger=ExactMatchJudger())
+    task = asyncio.create_task(
+        runner.execute(
+            case={"case_id": "cancel-io", "input": "test", "reference": {"answer": "ok"}},
+            output_dir=str(tmp_path / "cancel-io"),
+        )
+    )
+
+    async def wait_for_harvest() -> None:
+        while not harvest_started.is_set():
+            await asyncio.sleep(0.001)
+
+    try:
+        await asyncio.wait_for(wait_for_harvest(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert events == ["harvest-started"]
+        assert not task.done()
+        release_harvest.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+    finally:
+        release_harvest.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert events == ["harvest-started", "harvest-finished", "scratch-cleanup"]

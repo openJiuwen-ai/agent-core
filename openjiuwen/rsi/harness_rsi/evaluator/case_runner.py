@@ -56,6 +56,28 @@ _PROOF_ARTIFACT_NAME_HINTS = (
 _PROOF_ARTIFACT_SUFFIXES = {".json", ".md", ".txt", ".yaml", ".yml"}
 
 
+async def _run_in_thread(function, /, *args, **kwargs):
+    """Run blocking directory work without leaving an orphan thread on cancel.
+
+    If the awaiting coroutine is cancelled, wait for the submitted worker to
+    finish before propagating CancelledError so cleanup cannot race with it.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if task.done() and not task.cancelled():
+            task.exception()
+        raise
+
+
 class CaseRunner:
     """Run dataset cases through ``openjiuwen.agent_teams``."""
 
@@ -99,7 +121,7 @@ class CaseRunner:
         case_id = _case_id(case)
         session_id = f"eval_{case_id}_{uuid4().hex}"
         case_dir = Path(output_dir).expanduser().resolve()
-        await asyncio.to_thread(_prepare_case_dir, case_dir)
+        await _run_in_thread(_prepare_case_dir, case_dir)
         # Bind task-local home so team_home() and stable_base path derivation
         # resolve under a case-scoped runtime home for this case only.
         runtime_home_dir = _runtime_home_dir(case_dir, session_id)
@@ -126,14 +148,14 @@ class CaseRunner:
 
             runtime_workspace_dir = _execution_workspace_dir(execution_result, case_dir)
             expected_artifact_files = _expected_artifact_files(case)
-            artifact_refs = await asyncio.to_thread(
+            artifact_refs = await _run_in_thread(
                 _harvest_artifacts,
                 workspace_dir=runtime_workspace_dir,
                 dest_dir=case_dir / "artifacts",
                 expected_files=expected_artifact_files,
             )
             if execution_result.workspace_dir and not artifact_refs["harvested"]:
-                artifact_refs = await asyncio.to_thread(
+                artifact_refs = await _run_in_thread(
                     _harvest_changed_workspace_files,
                     workspace_dir=runtime_workspace_dir,
                     dest_dir=case_dir / "artifacts",
