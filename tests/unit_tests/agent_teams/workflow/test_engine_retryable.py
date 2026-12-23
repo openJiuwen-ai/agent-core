@@ -121,6 +121,71 @@ async def test_attempt_calls_retries_default_backend_error():
     assert out.error_detail == "try 3"
 
 
+@pytest.mark.asyncio
+async def test_attempt_calls_backend_error_retry_waits_with_backoff(monkeypatch):
+    """Backend/timeout errors must not hot-loop retries: each retry waits a
+    growing, jittered backoff (base ``rt.retry_backoff``), and no wait is added
+    after the final failed attempt."""
+    calls = 0
+
+    async def make_call(feedback=None):
+        nonlocal calls
+        calls += 1
+        raise BackendError(f"429 try {calls}")
+
+    delays = []
+
+    async def fake_wait(rt, delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(_p, "_wait_retry_backoff", fake_wait)
+    rt = _rt()
+    out = await _p._attempt_calls(rt, {"label": "t"}, None, None, make_call)
+    assert calls == 3
+    assert out.succeeded is False
+    assert len(delays) == 2            # between attempts only, not after the last
+    assert 0.25 <= delays[0] <= 0.5    # 0.5 * [0.5, 1.0]
+    assert 0.5 <= delays[1] <= 1.0     # 0.5 * 2 * [0.5, 1.0]
+
+
+@pytest.mark.asyncio
+async def test_attempt_calls_retry_backoff_zero_disables_wait(monkeypatch):
+    calls = 0
+
+    async def make_call(feedback=None):
+        nonlocal calls
+        calls += 1
+        raise BackendError(f"try {calls}")
+
+    delays = []
+
+    async def fake_wait(rt, delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(_p, "_wait_retry_backoff", fake_wait)
+    rt = _rt()
+    rt.retry_backoff = 0.0
+    out = await _p._attempt_calls(rt, {"label": "t"}, None, None, make_call)
+    assert calls == 3
+    assert out.succeeded is False
+    assert delays == [0.0, 0.0]
+
+
+@pytest.mark.asyncio
+async def test_wait_retry_backoff_wakes_early_on_abort():
+    from openjiuwen.agent_teams.workflow.engine.runtime import AbortSignal
+
+    signal = AbortSignal()
+    signal.set("stop")
+    rt = _rt()
+    rt.abort_event = signal
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await _p._wait_retry_backoff(rt, 30.0)
+    assert loop.time() - started < 0.5
+
+
 class _OkAgentResult:
     """Minimal backend success: no schema, no tokens."""
 
