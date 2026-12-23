@@ -70,6 +70,7 @@ def test_embedded_core_public_surface_and_personal_context_signatures_match_cont
         if not name.startswith("_")
     }
     synchronous_host_methods = {
+        "knowledge_maintenance_for_host",
         "remove_fetch_cursor",
         "restore_fetch_cursor",
         "remove_fetch_run_history",
@@ -82,6 +83,7 @@ def test_embedded_core_public_surface_and_personal_context_signatures_match_cont
         for name, method in public_methods.items()
     )
     assert {name: str(inspect.signature(method)) for name, method in public_methods.items()} == {
+        "knowledge_maintenance_for_host": "(self) -> 'SimpleNamespace'",
         "activate_runtime": "(self) -> 'None'",
         "authorize_provider": "(self, provider: 'str', *, reauthorize: 'bool' = False) -> 'dict[str, object]'",
         "deactivate_runtime": "(self, *, timeout_seconds: 'float' = 30.0) -> 'None'",

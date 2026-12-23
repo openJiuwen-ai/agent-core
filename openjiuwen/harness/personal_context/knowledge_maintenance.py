@@ -7,8 +7,6 @@ against explicitly tracked read dependencies, never a preferred-side merge.
 
 from __future__ import annotations
 
-import asyncio
-import difflib
 import hashlib
 import inspect
 import json
@@ -29,12 +27,13 @@ from openjiuwen.core.foundation.llm import Model, UserMessage
 from openjiuwen.core.common.exception.errors import BaseError
 
 from . import context_levels
-from . import context_pipeline as fs
+from .context_pipeline import maintenance_workspace as workspace
+from .path_safety import extended_path
 from ._collection_audit import context_diff
 from ._model_retry import invoke_model
 from ._publication import commit_publication
 from ._run_token_usage import model_usage_phase, run_usage_scope, summarize_run_usage
-from .agent_support import _result_text, readonly_knowledge_review, run_personal_context_agent
+from .agent_support import _result_text, cancel_safe_to_thread, readonly_knowledge_review, run_personal_context_agent
 from .context_guidance import DESCRIPTION_CHARS, DESCRIPTION_TARGET, PAGE_CHARS, _usage, _visit_count
 from .context_retirement import create_run_sandbox, release_sandbox
 from .context_usage import context_arrange_lock, context_update_lock, publish_with_usage, maintenance_commit_lease
@@ -50,15 +49,23 @@ MODEL_RECHECK_MINUTES = 30
 STATE_NAME = "knowledge_maintenance.json"
 
 
+def _is_file(path: Path) -> bool:
+    return extended_path(path).is_file()
+
+
+def _is_directory(path: Path) -> bool:
+    return extended_path(path).is_dir()
+
+
 def now() -> datetime:
     return datetime.now(timezone.utc).astimezone()
 
 
 def read_state(home: Path) -> dict:
     path = home / "state" / STATE_NAME
-    fs._assert_path_chain_no_symlinks(path)
+    workspace.check_path(path)
     try:
-        value = json.loads(fs._extended_path(path).read_text(encoding="utf-8"))
+        value = json.loads(extended_path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {"version": 1, "pending": {}, "exceptions": {}, "history": [], "queue": []}
     if not isinstance(value, dict) or value.get("version") != 1:
@@ -68,7 +75,7 @@ def read_state(home: Path) -> dict:
 
 def state_lock(home: Path):
     path = home / "state" / "knowledge_maintenance.lock"
-    fs._assert_path_chain_no_symlinks(path)
+    workspace.check_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     return FileLock(path, timeout=0, thread_local=False)
 
@@ -77,15 +84,15 @@ def update_state(home: Path, change: Callable[[dict], None]) -> dict:
     with state_lock(home):
         state = read_state(home)
         change(state)
-        fs._atomic_write(home / "state" / STATE_NAME, json.dumps(state, ensure_ascii=False).encode("utf-8"))
+        workspace.write(home / "state" / STATE_NAME, json.dumps(state, ensure_ascii=False).encode("utf-8"))
         return state
 
 
 async def initialize_legacy_levels(home: Path) -> None:
     """Mark only the pre-update inventory, atomically with a one-time marker."""
-    if await fs._cancel_safe_to_thread(lambda: read_state(home).get("legacy_initialized", False)):
+    if await cancel_safe_to_thread(lambda: read_state(home).get("legacy_initialized", False)):
         return
-    inventory = await fs._cancel_safe_to_thread(context_levels.fingerprints, home / "workspace" / "context")
+    inventory = await cancel_safe_to_thread(context_levels.fingerprints, home / "workspace" / "context")
     async with context_update_lock(home):
         def initialize():
             with maintenance_commit_lease(home), state_lock(home):
@@ -99,16 +106,12 @@ async def initialize_legacy_levels(home: Path) -> None:
                 state["legacy_initialized"] = True
                 commit_publication(home, changed_paths=set(), levels=values, publish=lambda: None,
                                    maintenance_state=json.dumps(state, ensure_ascii=False).encode("utf-8"))
-        await fs._cancel_safe_to_thread(initialize)
+        await cancel_safe_to_thread(initialize)
 
 
 def _body(text: str) -> str:
     # Program navigation is not authored knowledge and is rebuilt after merging.
-    for start, end in ((fs._DIRECTORY_OVERVIEW_START, fs._DIRECTORY_OVERVIEW_END),
-                       (fs._ROOT_NAVIGATION_START, fs._ROOT_NAVIGATION_END)):
-        bounds = fs._managed_block_bounds(text, start=start, end=end)
-        if bounds is not None:
-            text = text[:bounds[0]] + text[bounds[1]:]
+    text = workspace.authored_content(text)
     return re.sub(r"(?m)^- 呈现(?:版本|签名)：.*\n?", "", text)
 
 
@@ -127,35 +130,43 @@ def is_long(relative: str, text: str) -> bool:
     return len(text) > PAGE_CHARS
 
 
+def _ordinary_page_name(path):
+    return path.suffix.casefold() == ".md" and path.name.casefold() != "description.md"
+
+
 def scan(home: Path, config, *, scope: Sequence[str] | None = None, local: bool = False) -> list[dict]:
     """No models, usage events or implicit upgrades during discovery."""
     root = home / "workspace" / "context"
-    if not fs._path_is_dir(root):
+    if not _is_directory(root):
         return []
     state = read_state(home)
     levels = context_levels.read_levels(home)
     usage = _usage(home)
+
     def visits(path):
         return _visit_count(usage.get(path, {}))
+
     results = []
     pending = state.get("pending", {})
-    for directory in [root, *(p for p in fs._walk_tree_paths(root) if fs._path_is_dir(p))]:
+    for directory in [root, *(p for p in workspace.walk(root) if _is_directory(p))]:
         relative = directory.relative_to(root).as_posix()
         if scope is not None and relative not in scope:
             continue
-        fs._assert_path_chain_no_symlinks(directory)
-        entries = [directory / path.name for path in fs._extended_path(directory).iterdir()]
-        pages = [p for p in entries if fs._path_is_file(p) and p.suffix.casefold() == ".md"
-                 and p.name.casefold() != "description.md"]
-        children = [p for p in entries if fs._path_is_dir(p)]
+        workspace.check_path(directory)
+        entries = [directory / path.name for path in extended_path(directory).iterdir()]
+        pages = []
+        for entry in entries:
+            if _is_file(entry) and _ordinary_page_name(entry):
+                pages.append(entry)
+        children = [p for p in entries if _is_directory(p)]
         pressure = [max(0, len(pages) - config.max_pages_per_directory),
                     max(0, len(children) - config.max_subdirectories_per_directory)]
         documents = []
         for page in [*pages, directory / "description.md"]:
-            if not fs._path_is_file(page):
+            if not _is_file(page):
                 continue
             path = page.relative_to(root).as_posix()
-            text = fs._extended_path(page).read_text(encoding="utf-8")
+            text = extended_path(page).read_text(encoding="utf-8")
             low = levels.get(path) in {"rules", "balanced"}
             long = not local and is_long(path, text) and length_version(path, text) not in state.get("exceptions", {})
             if low or long:
@@ -166,10 +177,11 @@ def scan(home: Path, config, *, scope: Sequence[str] | None = None, local: bool 
         old = pending.get(relative, {})
         structure_versions = []
         if any(pressure):
-            for page in fs._walk_tree_paths(directory):
-                if fs._path_is_file(page) and page.suffix.casefold() == ".md":
-                    text = _body(fs._extended_path(page).read_text(encoding="utf-8"))
-                    structure_versions.append((page.relative_to(root).as_posix(), hashlib.sha256(text.encode()).hexdigest()))
+            for page in workspace.walk(directory):
+                if _is_file(page) and page.suffix.casefold() == ".md":
+                    text = _body(extended_path(page).read_text(encoding="utf-8"))
+                    version = hashlib.sha256(text.encode()).hexdigest()
+                    structure_versions.append((page.relative_to(root).as_posix(), version))
         signature = hashlib.sha256(json.dumps([pressure, sorted(p.name for p in children), sorted(structure_versions),
             [(d["path"], d["version"], levels.get(d["path"])) for d in documents]],
             ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -216,8 +228,8 @@ def read_dependencies(baseline: Path):
     """Track read ranges and write prerequisites for one maintenance sandbox."""
     # The writer may consult this observer on its owning loop. Classify reads
     # from the private baseline inventory instead of performing a stat per tool call.
-    directories = {Path("."), *(path.relative_to(baseline) for path in fs._walk_tree_paths(baseline)
-                                if fs._path_is_dir(path))}
+    directories = {Path("."), *(path.relative_to(baseline) for path in workspace.walk(baseline)
+                                if _is_directory(path))}
     return SimpleNamespace(baseline=baseline, baseline_directories=directories,
                            files=set(), trees=set(), directories=set(), sources=set())
 
@@ -264,20 +276,20 @@ def observe_review(deps, action: str, path: str) -> None:
 
 def _bytes(root: Path, relative: str) -> bytes | None:
     path = root / relative
-    fs._assert_path_chain_no_symlinks(path)
-    if not fs._path_is_file(path):
+    workspace.check_path(path)
+    if not _is_file(path):
         return None
-    data = fs._extended_path(path).read_bytes()
+    data = extended_path(path).read_bytes()
     return _body(data.decode("utf-8")).encode("utf-8") if path.name.casefold() == "description.md" else data
 
 
 def _members(root: Path, relative: str, recursive: bool) -> dict:
     directory = root / relative
-    if not fs._path_is_dir(directory):
+    if not _is_directory(directory):
         return {}
-    fs._assert_no_symlinks(directory)
-    paths = fs._walk_tree_paths(directory) if recursive else [directory / p.name for p in fs._extended_path(directory).iterdir()]
-    return {p.relative_to(root).as_posix(): ("directory" if fs._path_is_dir(p) else
+    workspace.check_tree(directory)
+    paths = workspace.walk(directory) if recursive else [directory / p.name for p in extended_path(directory).iterdir()]
+    return {p.relative_to(root).as_posix(): ("directory" if _is_directory(p) else
             _bytes(root, p.relative_to(root).as_posix()) if recursive else "file") for p in paths}
 
 
@@ -296,10 +308,10 @@ def conflicts(deps, live: Path, changed: set[str], reviewed: set[str], moved: Ma
     removed = set(changed)
     removed.update(moved)
     if removed:
-        for page in fs._walk_tree_paths(live):
-            if fs._path_is_file(page) and page.suffix.casefold() == ".md":
+        for page in workspace.walk(live):
+            if _is_file(page) and page.suffix.casefold() == ".md":
                 relative = page.relative_to(live).as_posix()
-                if fs._context_markdown_targets(page, context_root=live).intersection(removed):
+                if workspace.markdown_targets(page, context_root=live).intersection(removed):
                     if _bytes(deps.baseline, relative) != _bytes(live, relative):
                         return True
     return False
@@ -309,13 +321,13 @@ def local_scope(home: Path, collection: dict) -> tuple[list[str], list[str]]:
     root = home / "workspace" / "context"
     good, failed = set(collection["source_ids"]), set(collection.get("failed_source_ids", []))
     scope, blocked, cache = set(), set(), {}
-    for page in fs._walk_tree_paths(root):
-        if not fs._path_is_file(page) or page.suffix.casefold() != ".md" or page.name.casefold() == "description.md":
+    for page in workspace.walk(root):
+        if not _is_file(page) or page.suffix.casefold() != ".md" or page.name.casefold() == "description.md":
             continue
         relative = page.relative_to(root).as_posix()
-        sources = fs._agent_page_source_ids(root, relative, final_context_root=root,
+        sources = workspace.source_ids(root, relative, final_context_root=root,
                                            source_root=home / "workspace" / "source-meta",
-                                           alias_targets=None, cache=cache) or set()
+                                           cache=cache) or set()
         if sources.intersection(failed):
             blocked.add(relative)
         if sources.intersection(good) and not sources.intersection(failed):
@@ -361,9 +373,8 @@ _SCORE_RULES = (
 def _validation(sandbox: Path, baseline: Path, home: Path, config, moved: dict, allowed: set[str],
                 baseline_files: Mapping[str, tuple[int, str]], baseline_sources: Mapping[str, str]) -> set[str]:
     root = sandbox / "context"
-    changed = fs._changed_context_paths(root, baseline_files)
-    fs._assert_no_symlinks(sandbox)
-    fs._validate_new_context_path_segments(changed, baseline_paths=set(baseline_files))
+    changed = workspace.changes(root, baseline_files)
+    workspace.check_candidate_paths(sandbox, changed, baseline_files)
     # New knowledge only belongs to the chosen target scope. Incoming link
     # repairs outside it are permitted, semantic edits outside it are not.
     for path in changed:
@@ -371,32 +382,42 @@ def _validation(sandbox: Path, baseline: Path, home: Path, config, moved: dict, 
             if path not in moved.values():
                 before = _bytes(baseline, path)
                 after = _bytes(root, path)
-                if (path.endswith("description.md") and before is not None and after is not None
-                        and _body(before.decode("utf-8")) == _body(after.decode("utf-8"))):
-                    continue
                 if before is None:
                     raise ValueError("maintenance edit exceeds the chosen batch scope")
-                if before != after and not fs._context_markdown_targets(baseline / path, context_root=baseline).intersection(moved):
-                    raise ValueError("maintenance edit exceeds the chosen batch scope")
-    fs._render_context_navigation(root, affected_directories={Path(p).parent for p in changed}, prune_empty=False)
-    changed = fs._changed_context_paths(root, baseline_files)
-    fs._validate_candidate(root, final_context_root=home / "workspace" / "context",
-                           source_root=home / "workspace" / "source-meta", changed_paths=changed,
-                           capacity_baseline_root=baseline, relocations=moved,
-                           max_pages_per_directory=config.max_pages_per_directory,
-                           max_subdirectories_per_directory=config.max_subdirectories_per_directory)
-    fs._validate_reference_graph(root, final_context_root=home / "workspace" / "context",
-                                source_root=home / "workspace" / "source-meta", repairable=True,
-                                changed_paths=changed, baseline_root=baseline)
-    fs._validate_agent_managed_source_identity(root, baseline_managed_pages_by_source=baseline_sources,
-                                               deleted_source_ids=set(), source_root=home / "workspace" / "source-meta")
+                if path.endswith("description.md") and after is not None:
+                    if _body(before.decode("utf-8")) == _body(after.decode("utf-8")):
+                        continue
+                if before != after:
+                    targets = workspace.markdown_targets(baseline / path, context_root=baseline)
+                    if not targets.intersection(moved):
+                        raise ValueError("maintenance edit exceeds the chosen batch scope")
+    workspace.render(root, changed)
+    changed = workspace.changes(root, baseline_files)
+    sources = home / "workspace" / "source-meta"
+    workspace.validate(
+        root, live=home / "workspace" / "context", sources=sources, baseline=baseline,
+        changed=changed, moved=moved, config=config, repairable=True,
+    )
+    workspace.check_source_owners(root, baseline_sources, sources)
     return changed
 
 
+async def _copies_match(*, baseline, live, initial, sources, source_version, home, levels):
+    for path, expected in ((baseline, initial), (live, initial), (sources, source_version)):
+        if expected != await cancel_safe_to_thread(workspace.snapshot, path):
+            return False
+    return levels == await cancel_safe_to_thread(context_levels.read_levels, home)
+
+
+def _valid_review_partition(selected, reviewed, skipped):
+    if not isinstance(skipped, list) or any(not isinstance(path, str) for path in skipped):
+        return False
+    done, omitted = set(reviewed), set(skipped)
+    return done.isdisjoint(omitted) and (done | omitted) == selected
+
+
 def _index_private_baseline(baseline):
-    owners = {source: path.relative_to(baseline).as_posix()
-              for source, path in fs._managed_pages_by_source(baseline).items()}
-    return read_dependencies(baseline), owners
+    return read_dependencies(baseline), workspace.source_owners(baseline)
 
 
 def _prepare_briefing(baseline, baseline_files, inputs, records):
@@ -405,23 +426,25 @@ def _prepare_briefing(baseline, baseline_files, inputs, records):
     selected = {doc["path"] for doc in records["documents"]}
     statements = {}
     for relative in baseline_files:
-        if (relative.casefold().endswith(".md") and
-                (relative in selected or records["structure"] and PurePosixPath(relative).is_relative_to(scope))):
-            body = fs._extended_path(baseline / relative).read_text(encoding="utf-8")
-            for index, text in enumerate(_statements(body)):
-                statements[f"old:{relative}:{index}"] = text
-    fs._extended_path(inputs / "briefing.md").write_text(
+        if not relative.casefold().endswith(".md"):
+            continue
+        if relative not in selected and not (records["structure"] and PurePosixPath(relative).is_relative_to(scope)):
+            continue
+        body = extended_path(baseline / relative).read_text(encoding="utf-8")
+        for index, text in enumerate(_statements(body)):
+            statements[f"old:{relative}:{index}"] = text
+    extended_path(inputs / "briefing.md").write_text(
         json.dumps({**records, "statements": statements}, ensure_ascii=False), encoding="utf-8")
-    return statements, json.dumps(records, ensure_ascii=False), fs._snapshot_managed_files(inputs)
+    return statements, json.dumps(records, ensure_ascii=False), workspace.snapshot(inputs)
 
 
 def _candidate_evidence(root, baseline_files, changed, moved, statement_ids):
     """Inventory all visible pages; parse bodies only where an original actually changed."""
     visible = {p for p in baseline_files if p.casefold().endswith(".md")} - changed
-    visible.update(p for p in changed if fs._path_is_file(root / p))
+    visible.update(p for p in changed if _is_file(root / p))
     targets = {moved.get(p, p) for p in changed & baseline_files.keys()}
     statements = {
-        p: _statements(fs._extended_path(root / p).read_text(encoding="utf-8"))
+        p: _statements(extended_path(root / p).read_text(encoding="utf-8"))
         for p in targets & visible
     }
     membership = {p: set(values) for p, values in statements.items()}
@@ -434,17 +457,17 @@ def _candidate_evidence(root, baseline_files, changed, moved, statement_ids):
 
 
 def _trusted_intro(page, previous):
-    text = fs._extended_path(page).read_text(encoding="utf-8")
+    text = extended_path(page).read_text(encoding="utf-8")
     return not _description_has_authored_body(text) or previous == _body(text)
 
 
 def _structure_documents(root, target, remaining):
     selected = []
-    for page in fs._walk_tree_paths(target):
-        if (fs._path_is_file(page) and page.suffix.casefold() == ".md"
+    for page in workspace.walk(target):
+        if (_is_file(page) and page.suffix.casefold() == ".md"
                 and len(page.relative_to(target).parts) <= 2):
             relative = page.relative_to(root).as_posix()
-            text = fs._extended_path(page).read_text(encoding="utf-8")
+            text = extended_path(page).read_text(encoding="utf-8")
             selected.append({"path": relative, "long": is_long(relative, text)})
             if len(selected) > remaining:
                 return []
@@ -467,7 +490,7 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
     def cleanup_sandbox():
         if lease is not None:
             try:
-                shutil.rmtree(fs._extended_path(parent), ignore_errors=True)
+                shutil.rmtree(extended_path(parent), ignore_errors=True)
             finally:
                 release_sandbox(lease)
     baseline = parent / "baseline" / "context"
@@ -476,26 +499,28 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
     result = {"id": identity, "round_id": round_id, "status": "failed", "directory": directory["path"],
               "selected": [d["path"] for d in documents], "reviewed": [], "changed": []}
     try:
-        await fs._cancel_safe_to_thread(acquire_sandbox)
+        await cancel_safe_to_thread(acquire_sandbox)
         # Snapshot optimistically outside foreground locks. A changing input
         # discards this optional batch before any model work is requested.
-        initial = await fs._cancel_safe_to_thread(fs._snapshot_managed_files, live)
-        initial_source = await fs._cancel_safe_to_thread(fs._snapshot_managed_files, source)
-        baseline_levels = await fs._cancel_safe_to_thread(context_levels.read_levels, home)
-        await fs._cancel_safe_to_thread(fs._copy_tree, live, baseline)
-        await fs._cancel_safe_to_thread(fs._copy_tree, baseline, sandbox / "context")
-        await fs._cancel_safe_to_thread(fs._copy_tree, source, sandbox / "materialized-source")
-        if (initial != await fs._cancel_safe_to_thread(fs._snapshot_managed_files, baseline)
-                or initial != await fs._cancel_safe_to_thread(fs._snapshot_managed_files, live)
-                or initial_source != await fs._cancel_safe_to_thread(fs._snapshot_managed_files, sandbox / "materialized-source")
-                or baseline_levels != await fs._cancel_safe_to_thread(context_levels.read_levels, home)):
+        initial = await cancel_safe_to_thread(workspace.snapshot, live)
+        initial_source = await cancel_safe_to_thread(workspace.snapshot, source)
+        baseline_levels = await cancel_safe_to_thread(context_levels.read_levels, home)
+        await cancel_safe_to_thread(workspace.copy, live, baseline)
+        await cancel_safe_to_thread(workspace.copy, baseline, sandbox / "context")
+        await cancel_safe_to_thread(workspace.copy, source, sandbox / "materialized-source")
+        if not await _copies_match(
+            baseline=baseline, live=live, initial=initial, sources=sandbox / "materialized-source",
+            source_version=initial_source, home=home, levels=baseline_levels,
+        ):
             result.update(status="conflict", reason="snapshot_changed")
             return result
+
         def make_directories():
-            fs._extended_path(sandbox / "inputs").mkdir()
-            fs._extended_path(sandbox / "tmp").mkdir()
-        await fs._cancel_safe_to_thread(make_directories)
-        dependencies, baseline_sources = await fs._cancel_safe_to_thread(_index_private_baseline, baseline)
+            extended_path(sandbox / "inputs").mkdir()
+            extended_path(sandbox / "tmp").mkdir()
+
+        await cancel_safe_to_thread(make_directories)
+        dependencies, baseline_sources = await cancel_safe_to_thread(_index_private_baseline, baseline)
         dependencies.files.update(d["path"] for d in documents)
         dependencies.directories.add(directory["path"])
         if structure:
@@ -503,29 +528,23 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
         immutable = initial_source  # Already matched the private source copy above.
         moved = {}
         if pipeline is not None:
-            plan, apply = pipeline._agent_recluster_hooks(sandbox, moved)
+            plan, apply = pipeline.maintenance_recluster_hooks(sandbox, moved)
         else:
-            async def plan(scopes, group_names=None):
-                return await fs._agent_recluster_plan(
-                    sandbox / "context", scopes, embed_texts=None,
-                    max_pages_per_directory=config.max_pages_per_directory,
-                    max_subdirectories_per_directory=config.max_subdirectories_per_directory,
-                    group_names=group_names,
-                )
-            async def apply(mapping, scopes):
-                return await fs._agent_recluster_apply(sandbox / "context", mapping, scopes,
-                                                      source_root=source, relocations=moved)
+            plan, apply = workspace.recluster_hooks(sandbox, source, moved, config)
+
         def description_bodies():
-            return {p.relative_to(sandbox / "context").as_posix(): _body(fs._extended_path(p).read_text(encoding="utf-8"))
-                    for p in fs._walk_tree_paths(sandbox / "context")
-                    if fs._path_is_file(p) and p.name.casefold() == "description.md"}
-        trusted_descriptions = await fs._cancel_safe_to_thread(description_bodies)
+            return {p.relative_to(sandbox / "context").as_posix(): _body(extended_path(p).read_text(encoding="utf-8"))
+                    for p in workspace.walk(sandbox / "context")
+                    if _is_file(p) and p.name.casefold() == "description.md"}
+
+        trusted_descriptions = await cancel_safe_to_thread(description_bodies)
         edited_descriptions = set()
         selected_paths = {d["path"] for d in documents}
         apply_tools = apply
+
         async def apply(mapping, scopes):
             permitted = selected_paths | {moved.get(p, p) for p in selected_paths}
-            current = await fs._cancel_safe_to_thread(description_bodies)
+            current = await cancel_safe_to_thread(description_bodies)
             untrusted = {path for path, body in current.items()
                          if path not in trusted_descriptions and _description_has_authored_body(body)}
             if any(path not in permitted and body != trusted_descriptions.get(path)
@@ -535,10 +554,11 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                 if path in trusted_descriptions and body != trusted_descriptions[path]:
                     edited_descriptions.add(next((p for p in selected_paths if moved.get(p, p) == path), path))
             result = await apply_tools(mapping, scopes)
-            updated = await fs._cancel_safe_to_thread(description_bodies)
+            updated = await cancel_safe_to_thread(description_bodies)
             trusted_descriptions.clear()
             trusted_descriptions.update({path: body for path, body in updated.items() if path not in untrusted})
             return result
+
         proposal = await plan([directory["path"]]) if structure else None
         changes = {}
         issues = []
@@ -549,7 +569,8 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
             "materialized-source are read-only. Historical messages are background evidence only, "
             "their old paths/tools/unpublished drafts are obsolete. Work only on this batch. "
             "Approved unchanged content counts as complete review; browsing/moving does not. "
-            "A structure-only batch permits moves and link/navigation repair, not semantic rewriting of ordinary pages. "
+            "A structure-only batch permits moves and link/navigation repair, not semantic rewriting "
+            "of ordinary pages. "
             "Preserve all independent facts, permissions, numbers, dates, versions, negations, exceptions, "
             "sources and conflicts. Use recluster_context before regrouping. Every overloaded directory "
             "must attempt a semantically valid reduction, never mechanically combine unrelated topics. "
@@ -561,16 +582,18 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
             "Never use mechanical fixed-size fragments. If inseparable content cannot safely split, keep a "
             "complete independent page and explain a version-specific length exception. Capacity deferral "
             "and model failure are NOT inseparable-content exceptions. Return a final JSON object only "
-            "{completed:true, reviewed:[original paths completely reviewed], skipped:[paths], skip_reasons:{path:reason}, "
+            "{completed:true, reviewed:[original paths completely reviewed], skipped:[paths], "
+            "skip_reasons:{path:reason}, "
             "witnesses:[{id:old-statement-id,path:final page,quote:exact visible evidence,reason:...}], "
-            "exceptions:[{path:...,reason:...}], levels:{final path:agent|rules|balanced|unknown}, derived:{new path:reviewed original path}}. "
+            "exceptions:[{path:...,reason:...}], levels:{final path:agent|rules|balanced|unknown}, "
+            "derived:{new path:reviewed original path}}. "
             "For split descendants mark agent only when FINAL content is fully covered by your review, "
             "otherwise inherit the original level explicitly. All related edits must be complete together.\n"
         )
         records = {"scope": directory["path"], "structure": structure, "documents": documents,
                    "published_collection": collection,
                    "clustering": proposal, "original_levels": baseline_levels}
-        statement_ids, prompt_records, known_input = await fs._cancel_safe_to_thread(
+        statement_ids, prompt_records, known_input = await cancel_safe_to_thread(
             _prepare_briefing, baseline, initial, sandbox / "inputs", records)
         prompt += prompt_records
 
@@ -590,36 +613,40 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                     if not set(reviewed) <= selected:
                         return ["reviewed contains a document outside the selected batch"]
                     skipped = final.get("skipped", [])
-                    if (not isinstance(skipped, list) or any(not isinstance(p, str) for p in skipped)
-                            or set(skipped) & set(reviewed) or set(skipped) | set(reviewed) != selected):
+                    if not _valid_review_partition(selected, reviewed, skipped):
                         return ["every selected original must be either completely reviewed or explicitly skipped"]
                     explanations = final.get("skip_reasons", {})
-                    if not isinstance(explanations, dict) or any(not isinstance(explanations.get(p), str) or not explanations[p].strip() for p in skipped):
+                    if not isinstance(explanations, dict) or any(
+                        not isinstance(explanations.get(p), str) or not explanations[p].strip() for p in skipped
+                    ):
                         return ["each skipped document requires a reason"]
                     result.update(work_completed=True, reviewed=reviewed, skipped=skipped)
+
                     def check_inputs():
-                        fs._validate_unchanged_tree(
+                        workspace.check_input(
                             sandbox / "materialized-source", immutable, name="maintenance sources")
-                        fs._validate_unchanged_tree(sandbox / "inputs", known_input, name="maintenance inputs")
-                    await fs._cancel_safe_to_thread(check_inputs)
+                        workspace.check_input(sandbox / "inputs", known_input, name="maintenance inputs")
+
+                    await cancel_safe_to_thread(check_inputs)
                     try:
-                        changed = await fs._cancel_safe_to_thread(
+                        changed = await cancel_safe_to_thread(
                             _validation, sandbox, baseline, home, config, dict(moved), {directory["path"]},
                             initial, baseline_sources)
                     except BaseError as exc:
                         return [str(exc)]
                     root = sandbox / "context"
-                    visible, candidate_statements, removed = await fs._cancel_safe_to_thread(
+                    visible, candidate_statements, removed = await cancel_safe_to_thread(
                         _candidate_evidence, root, initial, changed, dict(moved), statement_ids)
                     # Only this validation attempt owns the following derived data. A repair may change any page.
                     bodies = {}
+
                     def body_for(path):
                         if path not in bodies:
-                            bodies[path] = _body(fs._extended_path(root / path).read_text(encoding="utf-8"))
+                            bodies[path] = _body(extended_path(root / path).read_text(encoding="utf-8"))
                         return bodies[path]
 
                     def has_quote(path, quote):
-                        return fs._path_is_file(root / path) and quote in body_for(path)
+                        return _is_file(root / path) and quote in body_for(path)
 
                     witnesses = final.get("witnesses", [])
                     mapped = {item.get("id"): item for item in witnesses if isinstance(item, dict)}
@@ -634,9 +661,10 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                         quote = item.get("quote", "")
                         if target not in visible or not isinstance(quote, str) or not quote.strip():
                             return ["maintenance statement witness is missing its final evidence"]
-                        if not item.get("reason") or not await fs._cancel_safe_to_thread(has_quote, target, quote):
+                        if not item.get("reason") or not await cancel_safe_to_thread(has_quote, target, quote):
                             return ["maintenance statement witness is not in final visible content"]
-                        dependencies.files.add(moved and next((p for p, new in moved.items() if new == target), target) or target)
+                        original = next((p for p, new in moved.items() if new == target), target)
+                        dependencies.files.add(original or target)
                         doubts.append({"id": key, "original": text, "final": item})
                     exceptions = final.get("exceptions", [])
                     for exception in exceptions:
@@ -652,25 +680,28 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                         for doc in documents:
                             target = moved.get(doc["path"], doc["path"])
                             page = root / target
-                            if (doc["long"] and doc["path"] in reviewed and fs._path_is_file(page)
-                                    and is_long(target, fs._extended_path(page).read_text(encoding="utf-8"))
-                                    and doc["path"] not in exception_paths):
+                            if not doc["long"] or doc["path"] not in reviewed:
+                                continue
+                            if not _is_file(page):
+                                continue
+                            text = extended_path(page).read_text(encoding="utf-8")
+                            if is_long(target, text) and doc["path"] not in exception_paths:
                                 return "long selected page still exceeds its limit without a safe length exception"
                         old_cache, new_cache = {}, {}
                         for path in changed_originals:
-                            old = fs._agent_page_source_ids(baseline, path, final_context_root=live, source_root=source,
-                                                            alias_targets=None, cache=old_cache)
-                            new = fs._agent_page_source_ids(root, moved.get(path, path), final_context_root=live,
-                                                            source_root=source, alias_targets=None, cache=new_cache)
+                            old = workspace.source_ids(baseline, path, final_context_root=live, source_root=source,
+                                                            cache=old_cache)
+                            new = workspace.source_ids(root, moved.get(path, path), final_context_root=live,
+                                                            source_root=source, cache=new_cache)
                             if old is None or new is None or not old <= new:
                                 return "maintenance must preserve original source attribution for " + path
                         return None
 
-                    original_error = await fs._cancel_safe_to_thread(check_originals)
+                    original_error = await cancel_safe_to_thread(check_originals)
                     if original_error:
                         return [original_error]
                     if doubts or issues:
-                        diff = await fs._cancel_safe_to_thread(context_diff, baseline, root, changed_paths=changed)
+                        diff = await cancel_safe_to_thread(context_diff, baseline, root, changed_paths=changed)
                         changes.clear()
                         changes.update(diff)
                         if reviewer is None:
@@ -680,7 +711,8 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                                 model_factory=model_factory, model_retry_factory=model_retry_factory,
                                 observer=partial(observe_review, dependencies)))
                         query = ("Review ALL semantic concerns against complete original and final visible knowledge. "
-                                 "Read associated pages and conditions. JSON {checks:[{id,passed,reason,path,quote,score}]}. "
+                                 "Read associated pages and conditions. JSON "
+                                 "{checks:[{id,passed,reason,path,quote,score}]}. "
                                  "quote must be exact final visible text, reason must justify preserved meaning. "
                                  + (_SCORE_RULES if issues else "First review uses passed true/false for each concern.")
                                  + "\n" + json.dumps({"concerns": doubts, "previous": issues}, ensure_ascii=False))
@@ -696,8 +728,12 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                             if not isinstance(target, str) or target not in visible:
                                 return ["independent semantic review evidence must be a final knowledge page"]
                             valid = (isinstance(quote, str) and quote.strip() and check.get("reason")
-                                     and await fs._cancel_safe_to_thread(has_quote, target, quote))
-                            passed = (type(check.get("score")) is int and 5 < check["score"] <= 10) if issues else check.get("passed") is True
+                                     and await cancel_safe_to_thread(has_quote, target, quote))
+                            if issues:
+                                score = check.get("score")
+                                passed = type(score) is int and 5 < score <= 10
+                            else:
+                                passed = check.get("passed") is True
                             if not valid or not passed:
                                 failed.append(check)
                         issues = failed
@@ -712,23 +748,27 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                         if path not in visible:
                             continue
                         if PurePosixPath(path).name.casefold() == "description.md":
-                            if await fs._cancel_safe_to_thread(
+                            if await cancel_safe_to_thread(
                                     _trusted_intro, root / path, trusted_descriptions.get(path)):
                                 continue
-                        if approved_levels.get(path) not in context_levels.LEVELS - {"unknown"} or derived.get(path) not in reviewed:
-                            return ["each new detail must declare its reviewed original and an explicit processing level"]
+                        explicit = approved_levels.get(path) in context_levels.LEVELS - {"unknown"}
+                        if not explicit or derived.get(path) not in reviewed:
+                            return ["each new detail must declare its reviewed original and an explicit "
+                            "processing level"]
                     for path, level in approved_levels.items():
                         if level not in context_levels.LEVELS or path not in visible:
                             return ["invalid maintenance level entry"]
                         original = derived.get(path, next((old for old, new in moved.items() if new == path), path))
                         if level == "agent" and original not in reviewed:
-                            return ["only completely reviewed selected originals or their declared descendants can be upgraded"]
+                            return ["only completely reviewed selected originals or their declared "
+                            "descendants can be upgraded"]
                         if path != original and path not in moved.values() and original not in reviewed:
                             return ["a descendant must identify its completely reviewed selected original"]
                     permitted = set(reviewed)
                     if not edited_descriptions <= permitted:
                         return ["semantic description edit outside the selected review batch"]
                     final_reviewed = permitted | {moved.get(p, p) for p in permitted}
+
                     def check_scope_and_sources():
                         if any(path not in final_reviewed and body != trusted_descriptions.get(path)
                                for path, body in description_bodies().items() if path in trusted_descriptions):
@@ -736,7 +776,7 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                         for path in changed_originals - permitted:
                             if PurePosixPath(path).name.casefold() == "description.md":
                                 continue
-                            before = _statements(fs._extended_path(baseline / path).read_text(encoding="utf-8"))
+                            before = _statements(extended_path(baseline / path).read_text(encoding="utf-8"))
                             if before != candidate_statements.get(moved.get(path, path)):
                                 return "semantic edit outside the selected review batch", set()
                         sources = set()
@@ -745,14 +785,14 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                                 (root, changed | {moved.get(p, p) for p in reviewed})):
                             cache = {}
                             for path in paths:
-                                if fs._path_is_file(tree / path):
-                                    found = fs._agent_page_source_ids(
+                                if _is_file(tree / path):
+                                    found = workspace.source_ids(
                                         tree, path, final_context_root=live, source_root=source,
-                                        alias_targets=None, cache=cache)
+                                        cache=cache)
                                     sources.update(s + ".md" for s in found or ())
                         return None, sources
 
-                    scope_error, observed_sources = await fs._cancel_safe_to_thread(check_scope_and_sources)
+                    scope_error, observed_sources = await cancel_safe_to_thread(check_scope_and_sources)
                     if scope_error:
                         return [scope_error]
                     dependencies.sources.update(observed_sources)
@@ -769,6 +809,7 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                     history = None
                     result["context_rebuilt"] = True
             messages = list(history or []) + [UserMessage(content=prompt)]
+
             async def validate_and_record(output, path):
                 errors = await validate(output, path)
                 if errors:
@@ -777,6 +818,7 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                     result.pop("reason", None)
                     result.pop("issues", None)
                 return errors
+
             await run_personal_context_agent(
                 model_client=config.model_client, model_request=config.model_request,
                 model_factory=model_factory, model_retry_factory=model_retry_factory,
@@ -791,43 +833,43 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
         result["skip_reasons"] = final.get("skip_reasons", {})
         changed = set(result["changed"])
         reviewed = set(result["reviewed"])
-        merged = fs._extended_path(parent / "merged")
+        merged = extended_path(parent / "merged")
 
         def prepare():
             current_levels = context_levels.read_levels(home)
-            current_sources = fs._snapshot_managed_files(source)
+            current_sources = workspace.snapshot(source)
             if conflicts(dependencies, live, changed, reviewed, moved) or any(
                 baseline_levels.get(p) != current_levels.get(p) for p in reviewed | dependencies.files
             ) or any(current_sources.get(p) != immutable.get(p) for p in dependencies.sources):
                 return None
-            version = fs._snapshot_managed_files(live)
-            fs._copy_tree(live, merged)
-            if fs._snapshot_managed_files(merged) != version:
+            version = workspace.snapshot(live)
+            workspace.copy(live, merged)
+            if workspace.snapshot(merged) != version:
                 return None
             for path in changed:
                 target = merged / path
                 candidate = sandbox / "context" / path
-                if fs._path_is_file(candidate):
-                    if candidate.name.casefold() == "description.md" and _bytes(baseline, path) == _bytes(sandbox / "context", path):
-                        continue
-                    fs._atomic_write(target, fs._extended_path(candidate).read_bytes())
+                if _is_file(candidate):
+                    if candidate.name.casefold() == "description.md":
+                        if _bytes(baseline, path) == _bytes(sandbox / "context", path):
+                            continue
+                    workspace.write(target, extended_path(candidate).read_bytes())
                 else:
-                    fs._extended_path(target).unlink(missing_ok=True)
-            fs._remove_empty_directories(merged)
-            fs._render_context_navigation(merged, affected_directories={Path(p).parent for p in changed}, prune_empty=False)
-            fs._validate_candidate(merged, final_context_root=live, source_root=source,
-                                   changed_paths=changed, capacity_baseline_root=live, relocations=moved,
-                                   max_pages_per_directory=config.max_pages_per_directory,
-                                   max_subdirectories_per_directory=config.max_subdirectories_per_directory)
-            fs._validate_reference_graph(merged, final_context_root=live, source_root=source,
-                                        repairable=False, changed_paths=changed, baseline_root=live)
+                    extended_path(target).unlink(missing_ok=True)
+            workspace.remove_empty(merged)
+            workspace.render(merged, changed)
+            workspace.validate(
+                merged, live=live, sources=source, baseline=live,
+                changed=changed, moved=moved, config=config, repairable=False,
+            )
             target = directory["path"]
-            result["capacity"] = {
-                kind: {"before": count(live / target), "after": count(merged / target), "limit": limit}
-                for kind, count, limit in (
-                    ("pages", fs._directory_ordinary_markdown_count, config.max_pages_per_directory),
-                    ("subdirectories", fs._directory_direct_subdirectory_count, config.max_subdirectories_per_directory))
-            }
+            capacity = {}
+            for kind, count, limit in (
+                ("pages", workspace.pages, config.max_pages_per_directory),
+                ("subdirectories", workspace.directories, config.max_subdirectories_per_directory),
+            ):
+                capacity[kind] = {"before": count(live / target), "after": count(merged / target), "limit": limit}
+            result["capacity"] = capacity
             values = context_levels.publication_levels(
                 home, merged, relocations=moved, sandbox_values={},
                 sandbox_fingerprints=context_levels.fingerprints(sandbox / "context"))
@@ -847,7 +889,7 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                     values[path] = baseline_levels.get(original, "unknown")
             return version, current_levels, current_sources, values
 
-        prepared = await fs._cancel_safe_to_thread(prepare)
+        prepared = await cancel_safe_to_thread(prepare)
         if prepared is None:
             result.update(status="conflict", reason="published_dependencies_changed")
             return result
@@ -861,33 +903,35 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
                 async with context_update_lock(home, timeout=0):
                     def publish():
                         with maintenance_commit_lease(home):
-                            current_sources = fs._snapshot_managed_files(source)
-                            if (fs._snapshot_managed_files(live) != version
+                            current_sources = workspace.snapshot(source)
+                            if (workspace.snapshot(live) != version
                                     or context_levels.read_levels(home) != level_version
-                                    or any(current_sources.get(p) != source_version.get(p) for p in dependencies.sources)):
+                                    or any(current_sources.get(p) != source_version.get(p)
+                                           for p in dependencies.sources)):
                                 result.update(status="conflict", reason="published_dependencies_changed")
                                 return
                             with state_lock(home):
                                 state = read_state(home)
                                 for item in final.get("exceptions", []):
                                     path = moved.get(item["path"], item["path"])
-                                    state.setdefault("exceptions", {})[length_version(path, fs._extended_path(merged / path).read_text(encoding="utf-8"))] = item["reason"]
+                                    text = extended_path(merged / path).read_text(encoding="utf-8")
+                                    state.setdefault("exceptions", {})[length_version(path, text)] = item["reason"]
                                 state["last_committed_batch"] = identity
                                 old_by_new = {new: old for old, new in moved.items()}
                                 result["upgraded"] = [p for p, level in values.items()
                                     if level == "agent" and level_version.get(old_by_new.get(p, p)) != "agent"]
                                 state["last_committed_result"] = {**result, "saved": True}
-                                actual_changed = fs._changed_context_paths(merged, version)
-                                commit_publication(home, changed_paths=actual_changed, levels=values,
-                                                   publish=lambda: publish_with_usage(home, merged, moved),
-                                                   maintenance_state=json.dumps(state, ensure_ascii=False).encode("utf-8"))
+                                actual_changed = workspace.changes(merged, version)
+                                commit_publication(
+                                    home, changed_paths=actual_changed, levels=values,
+                                    publish=lambda: publish_with_usage(home, merged, moved),
+                                    maintenance_state=json.dumps(state, ensure_ascii=False).encode("utf-8"),
+                                )
                             result["saved"] = True
-                    await fs._cancel_safe_to_thread(publish)
+                    await cancel_safe_to_thread(publish)
         except Timeout:
             result.update(status="conflict", reason="collection_has_priority")
         return result
-    except asyncio.CancelledError:
-        raise
     except Exception as exc:
         details = (exc.details or {}) if isinstance(exc, BaseError) else {}
         from openjiuwen.core.common.logging import logger
@@ -898,20 +942,23 @@ async def run_batch(*, home: Path, config, pipeline, directory: dict, documents:
         return result
     finally:
         # Owned tree only. No recovery writes touch the published library.
-        await fs._cancel_safe_to_thread(cleanup_sandbox)
+        await cancel_safe_to_thread(cleanup_sandbox)
 
 
 async def probe(config, model_factory=None, model_retry_factory=None) -> None:
     build = Model if model_factory is None else model_factory
     model = build(model_client_config=config.model_client, model_config=config.model_request)
     with model_usage_phase("maintenance"):
-        response = await invoke_model(model, [UserMessage(content="Reply OK for PCS maintenance availability check.")], model_retry_factory)
+        messages = [UserMessage(content="Reply OK for PCS maintenance availability check.")]
+        response = await invoke_model(model, messages, model_retry_factory)
     if not _result_text(response).strip():
         raise ValueError("empty maintenance model probe")
 
 
-async def run_round(*, home: Path, config, pipeline, request: dict, should_stop: Callable[[], bool],
-                    report: dict, progress: Callable[[dict], None], model_factory=None, model_retry_factory=None) -> dict:
+async def run_round(
+    *, home: Path, config, pipeline, request: dict, should_stop: Callable[[], bool],
+    report: dict, progress: Callable[[dict], None], model_factory=None, model_retry_factory=None,
+) -> dict:
     local = request["kind"] == "local"
     directory_limit = LOCAL_DIRECTORIES if local else config.maintenance_max_directories
     document_limit = LOCAL_DOCUMENTS if local else config.maintenance_max_documents
@@ -920,16 +967,18 @@ async def run_round(*, home: Path, config, pipeline, request: dict, should_stop:
     batches = []
     usage = {}
     stopped = False
+
     async def notify():
         value = progress(report)
         if inspect.isawaitable(value):
             await value
+
     with run_usage_scope(usage, "maintenance"):
         while True:
             if should_stop():
                 stopped = True
                 break
-            candidates = await fs._cancel_safe_to_thread(scan, home, config, scope=request.get("scope"), local=local)
+            candidates = await cancel_safe_to_thread(scan, home, config, scope=request.get("scope"), local=local)
             batch = None
             for directory in candidates:
                 path = directory["path"]
@@ -942,18 +991,25 @@ async def run_round(*, home: Path, config, pipeline, request: dict, should_stop:
                     # A related semantic group must fit as a whole. A larger
                     # structure can still move intact without reviewing bodies.
                     root = home / "workspace/context"
-                    selected = await fs._cancel_safe_to_thread(
+                    selected = await cancel_safe_to_thread(
                         _structure_documents, root, root / path, document_limit - len(attempted_documents))
                     batch = directory, selected, True
                     attempted.add(structure_key)
                     break
-                docs = [d for d in directory["documents"] if (path, d["path"]) not in attempted
-                        and d["path"] not in reviewed and d["path"] not in blocked]
+                unavailable = reviewed | blocked
+                docs = []
+                for doc in directory["documents"]:
+                    doc_path = doc["path"]
+                    if (path, doc_path) not in attempted and doc_path not in unavailable:
+                        docs.append(doc)
                 remaining = document_limit - len(attempted_documents)
                 if docs and remaining > 0:
                     # Long semantic operations are related units. Ordinary
                     # independent reviews are at most five in this directory.
-                    selected = docs[:1] if docs[0]["long"] else [d for d in docs if not d["long"]][:min(INDEPENDENT_BATCH, remaining)]
+                    if docs[0]["long"]:
+                        selected = docs[:1]
+                    else:
+                        selected = [d for d in docs if not d["long"]][:min(INDEPENDENT_BATCH, remaining)]
                     batch = directory, selected, False
                     attempted.update((path, d["path"]) for d in selected)
                     break
@@ -966,14 +1022,17 @@ async def run_round(*, home: Path, config, pipeline, request: dict, should_stop:
             report["current_directory"] = directory["path"]
             await notify()
             try:
-                item = await run_batch(home=home, config=config, pipeline=pipeline, directory=directory,
-                                       documents=documents, structure=structure, history=request.get("history"), round_id=request.get("id"),
-                                       collection=request.get("collection"),
-                                       model_factory=model_factory, model_retry_factory=model_retry_factory)
-            except asyncio.CancelledError:
-                raise
+                item = await run_batch(
+                    home=home, config=config, pipeline=pipeline, directory=directory,
+                    documents=documents, structure=structure, history=request.get("history"),
+                    round_id=request.get("id"), collection=request.get("collection"),
+                    model_factory=model_factory, model_retry_factory=model_retry_factory,
+                )
             except Exception as exc:
-                item = {"status": "failed", "directory": directory["path"], "reason": type(exc).__name__, "reviewed": []}
+                item = {
+                    "status": "failed", "directory": directory["path"],
+                    "reason": type(exc).__name__, "reviewed": [],
+                }
                 batches.append(item)
                 # A failed invocation has already exhausted the existing retry
                 # policy. Never request the next batch to probe it again.
@@ -990,10 +1049,10 @@ async def run_round(*, home: Path, config, pipeline, request: dict, should_stop:
             if item.get("stop_round"):
                 report["reason"] = "model_request_failed"
                 break
-    remaining = await fs._cancel_safe_to_thread(scan, home, config, scope=request.get("scope"), local=local)
+    remaining = await cancel_safe_to_thread(scan, home, config, scope=request.get("scope"), local=local)
     # Preserve unrelated global pending records during a local round.
-    global_pending = await fs._cancel_safe_to_thread(scan, home, config)
-    await fs._cancel_safe_to_thread(record_pending, home, global_pending, batches, request.get("id", uuid.uuid4().hex))
+    global_pending = await cancel_safe_to_thread(scan, home, config)
+    await cancel_safe_to_thread(record_pending, home, global_pending, batches, request.get("id", uuid.uuid4().hex))
     report["remaining_directories"] = len(remaining)
     report["remaining_documents"] = sum(len(d["documents"]) for d in remaining)
     saved = sum(bool(b.get("saved")) or b["status"] == "completed" for b in batches)

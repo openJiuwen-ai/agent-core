@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Mapping, TypeVar, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -538,7 +539,14 @@ class PersonalContext:
 
         self._fetch_lock = asyncio.Lock()
         self._work_slots = asyncio.Semaphore(5)
-        self._knowledge_maintenance = maintenance_queue.create_lane(self)
+        self._knowledge_maintenance = maintenance_queue.create_lane(
+            home=self._home,
+            config=lambda: self._config,
+            work_slots=lambda: self._work_slots,
+            fetch_busy=lambda: any(not task.done() for task in self._active_fetch_run_tasks.values()),
+            pipeline=lambda: self._pipeline_service,
+            model_options=self._maintenance_model_options,
+        )
         self._local_maintenance_inputs: dict[tuple[str, str], dict] = {}
         self._history_write_tasks: dict[str, asyncio.Task[None]] = {}
         self._fetch_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1718,6 +1726,24 @@ class PersonalContext:
         if task_error is not None:
             raise task_error
 
+    def knowledge_maintenance_for_host(self) -> SimpleNamespace:
+        """Offer the optional Host controls without adding public maintenance commands.
+
+        A Host feature-detects this factory on its installed Core. The bound
+        operations use this instance's configuration, work slots, and queue.
+        """
+        return SimpleNamespace(
+            set_access=self._set_knowledge_maintenance_access,
+            automatic_due=self._automatic_knowledge_maintenance_due,
+            start=self._start_knowledge_maintenance,
+            stop=self._stop_knowledge_maintenance,
+            status=self._knowledge_maintenance_status,
+        )
+
+    def _maintenance_model_options(self) -> dict:
+        """Read current providers at the same points as collection; do not snapshot a stale factory."""
+        return {"model_factory": self._model_factory, "model_retry_factory": self._model_retry_factory}
+
     def _set_knowledge_maintenance_access(self, enabled: bool, *, automatic=None, foreground_busy=None) -> None:
         lane = self._knowledge_maintenance
         lane.enabled = enabled
@@ -2221,6 +2247,10 @@ class PersonalContext:
             seen: set[str] = set()
             progress_fields = set(_fetch_run_status(service_id, run_state="idle"))
             required_fields = progress_fields | {"run_id", "started_at", "finished_at"}
+            optional_fields = {
+                "capacity_maintenance", "vision_processing",
+                "collection_coverage", "phase", "collection_audit",
+            }
             for record in records:
                 if isinstance(record, dict) and schema_version == 1:
                     record.setdefault("failed_items", 0)
@@ -2230,7 +2260,7 @@ class PersonalContext:
                 result_fields = {"created_node_count", "updated_node_count", "no_new_content"}
                 if not isinstance(record, dict):
                     raise ValueError("invalid history fields")
-                if set(record) - {"capacity_maintenance", "vision_processing", "collection_coverage", "phase", "collection_audit"} not in (
+                if set(record) - optional_fields not in (
                     required_fields,
                     required_fields | {"actual_profile"},
                     required_fields | result_fields,
@@ -2245,7 +2275,7 @@ class PersonalContext:
                 }:
                     raise ValueError("invalid history profile")
                 record_progress_fields = progress_fields | (
-                    (result_fields | {"capacity_maintenance", "vision_processing", "collection_coverage", "phase", "collection_audit"})
+                    (result_fields | optional_fields)
                     & record.keys()
                 )
                 PersonalContextStatus.validate_fetch_run_progress(
@@ -2392,11 +2422,11 @@ class PersonalContext:
         finally:
             if not acquire.done():
                 acquire.cancel()
-            await asyncio.gather(acquire, return_exceptions=True)
+            acquire_result, = await asyncio.gather(acquire, return_exceptions=True)
             if stopping is not None:
                 stopping.cancel()
                 await asyncio.gather(stopping, return_exceptions=True)
-            if acquired or (acquire.done() and not acquire.cancelled() and acquire.exception() is None and acquire.result()):
+            if acquired or (not isinstance(acquire_result, BaseException) and acquire_result):
                 self._work_slots.release()
             if not started:
                 current = self._fetch_run_progress[service_id]
@@ -2419,7 +2449,8 @@ class PersonalContext:
                                         "failed_source_ids": continuation.get("failed_source_ids", [])},
                         )
                     except Exception as exc:
-                        logger.warning("PersonalContext optional local maintenance handoff failed (%s)", type(exc).__name__)
+                        logger.warning("PersonalContext optional local maintenance handoff failed (%s)",
+                                       type(exc).__name__)
                 task = asyncio.create_task(register(), name="personal-context-local-maintenance-handoff")
                 task.add_done_callback(_consume_authorization_task)
 

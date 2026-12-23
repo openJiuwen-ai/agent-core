@@ -13,7 +13,6 @@ import contextlib
 import hashlib
 import json
 import math
-import ntpath
 import os
 import posixpath
 import re
@@ -28,6 +27,7 @@ from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Collection, Iterable, Mapping, NoReturn, Sequence, TypeVar, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -75,6 +75,7 @@ from openjiuwen.harness.personal_context.path_safety import (
     SEMANTIC_NAME_MAX_CHARS as _MAX_SEMANTIC_NAME_CHARS,
 )
 from openjiuwen.harness.personal_context.path_safety import (
+    extended_path as _extended_path,
     is_reparse_point,
     service_storage_segment,
     service_storage_segment_is_safe,
@@ -1222,19 +1223,6 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
 
 
-def _extended_path(path: Path) -> Path:
-    if os.name != "nt":
-        return path
-    absolute = str(path.absolute())
-    if absolute.startswith("\\\\?\\"):
-        return Path(absolute)
-    if absolute.startswith("\\\\"):
-        return Path(ntpath.join("\\\\?\\UNC", absolute[2:]))
-    drive, tail = ntpath.splitdrive(absolute)
-    namespace_root = f"\\\\?\\{drive}\\"
-    return Path(ntpath.join(namespace_root, tail.lstrip("\\/")))
-
-
 def _path_exists(path: Path) -> bool:
     return _extended_path(path).exists()
 
@@ -2002,12 +1990,9 @@ def _collection_overflow_check(
             return False
         before = _direct_context_children(baseline / relative)
         after = _direct_context_children(directory)
-        if (
-            before != set(planned)
-            or len(before) > limit
-            or not limit < len(after) <= limit + (limit + 4) // 5
-            or not before <= after
-        ):
+        if before != set(planned) or len(before) > limit:
+            return False
+        if not limit < len(after) <= limit + (limit + 4) // 5 or not before <= after:
             return False
         added = after - before
         scope = PurePosixPath(relative)
@@ -2018,12 +2003,12 @@ def _collection_overflow_check(
                 if len(tail) > 1 and tail[0] in added and _path_is_file(baseline / old):
                     return False
         for child in added:
-            pages = {
-                path.relative_to(root).as_posix()
-                for path in _walk_tree_paths(directory / child)
-                if _path_is_file(path) and path.suffix.casefold() == ".md"
-                and path.name.casefold() != "description.md"
-            }
+            pages = set()
+            for path in _walk_tree_paths(directory / child):
+                if not _path_is_file(path):
+                    continue
+                if path.suffix.casefold() == ".md" and path.name.casefold() != "description.md":
+                    pages.add(path.relative_to(root).as_posix())
             represented = False
             for page in pages:
                 sources = _source_ids_reachable_from_page(
@@ -6173,7 +6158,9 @@ def _apply_context_reclustering(
         validated[old_relative] = old_path
         targets[old_relative] = new_path
 
-    staged_root = Path(tempfile.mkdtemp(prefix=".personal-context-recluster-", dir=str(_extended_path(context_root.parent))))
+    staged_root = Path(tempfile.mkdtemp(
+        prefix=".personal-context-recluster-", dir=str(_extended_path(context_root.parent)),
+    ))
     staged: dict[str, Path] = {}
     rewritten: dict[str, bytes] = {}
     description_mapping = _recluster_description_mapping(context_root, mapping=mapping)
@@ -9360,7 +9347,8 @@ class ContextPipelineService:
                 },
                 "auxiliary_errors": processed.get("_organization_auxiliary_errors", []),
             }
-            if audit_status := _collection_audit_status(processed):
+            audit_status = _collection_audit_status(processed)
+            if audit_status:
                 outcome["collection_audit"] = audit_status
             if actual_profile == "agent" and completed_ids and self._result_callback is not None:
                 # Only hand off immutable publication facts here. Discovery,
@@ -9369,7 +9357,9 @@ class ContextPipelineService:
                 with contextlib.suppress(Exception):
                     self._result_callback(service_id, run_id, {"_local_maintenance": {
                         "source_ids": [logical_sources[p] for p in completed_ids if p in logical_sources],
-                        "failed_source_ids": [value for key, value in logical_sources.items() if key not in completed_ids],
+                        "failed_source_ids": [
+                            value for key, value in logical_sources.items() if key not in completed_ids
+                        ],
                         "history": processed.get("_agent_history"),
                     }})
         except (asyncio.CancelledError, Timeout):
@@ -9388,7 +9378,8 @@ class ContextPipelineService:
             if input_ids:
                 errors = processed.get("_organization_errors", {})
                 outcome["errors"] = {logical_id: errors.get(logical_id, error) for logical_id in input_ids}
-                if audit_status := _collection_audit_status(processed):
+                audit_status = _collection_audit_status(processed)
+                if audit_status:
                     outcome["collection_audit"] = audit_status
             else:
                 await self._cleanup_run_state(key)
@@ -10043,6 +10034,12 @@ class ContextPipelineService:
             "source_link_book": collect_source_link_book(documents),
         }
 
+    def maintenance_recluster_hooks(
+        self, sandbox: Path, relocations: dict[str, str],
+    ) -> tuple[_ReclusterPlan, _ReclusterApply]:
+        """Bind the same pipeline tools to an independent maintenance sandbox."""
+        return self._agent_recluster_hooks(sandbox, relocations)
+
     def _agent_recluster_hooks(
         self, sandbox: Path, relocations: dict[str, str] | None = None, *,
         planned_scopes: dict[str, frozenset[str]] | None = None,
@@ -10462,7 +10459,8 @@ class ContextPipelineService:
                             "inputs/deleted/; "
                             "read it only when needed for organizing the candidate and do not copy the list into "
                             "your reply. "
-                            "Use only read_file, write_file, edit_file, glob, list_files, grep, move_path, and recluster_context. "
+                            "Use only read_file, write_file, edit_file, glob, list_files, grep, "
+                            "move_path, and recluster_context. "
                             "Never execute "
                             "code or use unlisted tools. For large files, each write_file or edit_file call may add "
                             "no more than 4000 characters of Markdown. Start a new page with a bounded first section, "
@@ -11639,7 +11637,8 @@ class ContextPipelineService:
                                 },
                                 "auxiliary_errors": processed.get("_organization_auxiliary_errors", []),
                             }
-                            if audit_status := _collection_audit_status(processed):
+                            audit_status = _collection_audit_status(processed)
+                            if audit_status:
                                 state["outcome"]["collection_audit"] = audit_status
                             plan = state.get("publication_plan")
                             if isinstance(plan, dict):
@@ -14693,3 +14692,109 @@ def _validate_description_navigation(
                 continue
             if not _path_exists(candidate_target) or _path_is_link_or_reparse(candidate_target):
                 raise error(f"candidate description navigation target is missing {location(page, target)}")
+
+
+def _maintenance_workspace_snapshot(root: Path):
+    return _snapshot_managed_files(root)
+
+
+def _maintenance_workspace_changes(root, baseline):
+    return _changed_context_paths(root, baseline)
+
+
+def _maintenance_workspace_check_input(root, snapshot, *, name):
+    _validate_unchanged_tree(root, snapshot, name=name)
+
+
+def _maintenance_workspace_write(path: Path, data: bytes) -> None:
+    _atomic_write(path, data)
+
+
+def _maintenance_workspace_authored_content(markdown: str) -> str:
+    for start, end in ((_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
+                       (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END)):
+        bounds = _managed_block_bounds(markdown, start=start, end=end)
+        if bounds is not None:
+            markdown = markdown[:bounds[0]] + markdown[bounds[1]:]
+    return markdown
+
+
+def _maintenance_workspace_source_owners(root: Path) -> dict[str, str]:
+    return {source: page.relative_to(root).as_posix() for source, page in _managed_pages_by_source(root).items()}
+
+
+def _maintenance_workspace_source_ids(root, relative, *, final_context_root, source_root, cache):
+    return _agent_page_source_ids(
+        root, relative, final_context_root=final_context_root, source_root=source_root,
+        alias_targets=None, cache=cache,
+    )
+
+
+def _maintenance_workspace_check_candidate_paths(sandbox: Path, changed, baseline_files):
+    _assert_no_symlinks(sandbox)
+    _validate_new_context_path_segments(changed, baseline_paths=set(baseline_files))
+
+
+def _maintenance_workspace_render(root, changed):
+    directories = {Path(path).parent for path in changed}
+    _render_context_navigation(root, affected_directories=directories, prune_empty=False)
+
+
+def _maintenance_workspace_validate(root, *, live, sources, baseline, changed, moved, config, repairable):
+    _validate_candidate(
+        root, final_context_root=live, source_root=sources, changed_paths=changed,
+        capacity_baseline_root=baseline, relocations=moved, max_pages_per_directory=config.max_pages_per_directory,
+        max_subdirectories_per_directory=config.max_subdirectories_per_directory,
+    )
+    _validate_reference_graph(
+        root, final_context_root=live, source_root=sources, repairable=repairable,
+        changed_paths=changed, baseline_root=baseline,
+    )
+
+
+def _maintenance_workspace_check_source_owners(root, owners, sources):
+    _validate_agent_managed_source_identity(
+        root, baseline_managed_pages_by_source=owners, deleted_source_ids=set(), source_root=sources,
+    )
+
+
+def _maintenance_workspace_recluster_hooks(sandbox, source, moved, config):
+    """No live pipeline: use the same planner without an embedder."""
+    context = sandbox / "context"
+
+    async def plan(scopes, group_names=None):
+        return await _agent_recluster_plan(
+            context, scopes, embed_texts=None, max_pages_per_directory=config.max_pages_per_directory,
+            max_subdirectories_per_directory=config.max_subdirectories_per_directory, group_names=group_names,
+        )
+
+    async def apply(mapping, scopes):
+        return await _agent_recluster_apply(context, mapping, scopes, source_root=source, relocations=moved)
+
+    return plan, apply
+
+
+# Only these operations are shared with maintenance. Collection owns the validation,
+# navigation and identity contracts; callers own I/O scheduling and lock lifetimes.
+maintenance_workspace = SimpleNamespace(
+    walk=_walk_tree_paths,
+    check_path=_assert_path_chain_no_symlinks,
+    check_tree=_assert_no_symlinks,
+    copy=_copy_tree,
+    remove_empty=_remove_empty_directories,
+    markdown_targets=_context_markdown_targets,
+    pages=_directory_ordinary_markdown_count,
+    directories=_directory_direct_subdirectory_count,
+    snapshot=_maintenance_workspace_snapshot,
+    changes=_maintenance_workspace_changes,
+    check_input=_maintenance_workspace_check_input,
+    write=_maintenance_workspace_write,
+    authored_content=_maintenance_workspace_authored_content,
+    source_owners=_maintenance_workspace_source_owners,
+    source_ids=_maintenance_workspace_source_ids,
+    check_candidate_paths=_maintenance_workspace_check_candidate_paths,
+    render=_maintenance_workspace_render,
+    validate=_maintenance_workspace_validate,
+    check_source_owners=_maintenance_workspace_check_source_owners,
+    recluster_hooks=_maintenance_workspace_recluster_hooks,
+)

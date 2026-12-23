@@ -58,7 +58,7 @@ def service_storage_segment_is_safe(segment: str) -> bool:
     return bool(_LEGACY_SERVICE_SEGMENT.fullmatch(segment) or _HASHED_SERVICE_SEGMENT.fullmatch(segment))
 
 
-def _extended_path(path: Path) -> Path:
+def extended_path(path: Path) -> Path:
     """Return a Windows extended path without resolving links."""
 
     if os.name != "nt":
@@ -73,12 +73,16 @@ def _extended_path(path: Path) -> Path:
     return Path(ntpath.join(namespace_root, tail.lstrip("\\/")))
 
 
+# Retained for modules using the original package-internal spelling.
+_extended_path = extended_path
+
+
 def _path_exists(path: Path) -> bool:
-    return _extended_path(path).exists()
+    return extended_path(path).exists()
 
 
 def _path_is_link_or_reparse(path: Path) -> bool:
-    extended = _extended_path(path)
+    extended = extended_path(path)
     return path.is_symlink() or is_reparse_point(path) or extended.is_symlink() or is_reparse_point(extended)
 
 

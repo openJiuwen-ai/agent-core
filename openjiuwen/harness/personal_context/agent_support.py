@@ -706,7 +706,7 @@ def _make_agent(
 _T = TypeVar("_T")
 
 
-async def _cancel_safe_to_thread(
+async def cancel_safe_to_thread(
     function: Callable[..., _T],
     /,
     *args: object,
@@ -730,6 +730,10 @@ async def _cancel_safe_to_thread(
             task.result()
         raise cancellation
     return task.result()
+
+
+# Compatibility spelling used by existing collection helpers.
+_cancel_safe_to_thread = cancel_safe_to_thread
 
 
 async def _maybe_await(value: object) -> object:
@@ -1242,7 +1246,9 @@ async def run_personal_context_agent(
         elif phase_hook is not None:
             phase, start, finish, initial = writer_phase
             estimate = max(10, 3 * len(audit_sources or []))
-            phase_hook(phase, start + min(finish - start, max(0, turn - initial) * (finish - start) // estimate))
+            span = finish - start
+            progress = min(span, max(0, turn - initial) * span // estimate)
+            phase_hook(phase, start + progress)
 
     async def finish_draft(result: str) -> str:
         if audit_sources is not None:
@@ -1272,7 +1278,9 @@ async def run_personal_context_agent(
                     if phase_hook is not None:
                         phase, start, finish, initial = reader_phase
                         estimate = max(10, 3 * len(audit_sources or []))
-                        phase_hook(phase, start + min(finish - start, max(0, turn - initial) * (finish - start) // estimate))
+                        span = finish - start
+                        progress = min(span, max(0, turn - initial) * span // estimate)
+                        phase_hook(phase, start + progress)
 
                 async def review(query: str, changes: dict[str, str]) -> str:
                     nonlocal review_agent, review_rails, review_callbacks, review_state, review_session
@@ -1306,10 +1314,12 @@ async def run_personal_context_agent(
                             model_retry_factory=model_retry_factory,
                             progress_hook=reader_progress,
                         )
+
                         async def reject_review_writes(ctx: AgentCallbackContext) -> None:
                             inputs = ctx.inputs
                             if not isinstance(inputs, ToolCallInputs) or inputs.tool_name != "inspect_files":
                                 raise _agent_error("review tool is not permitted", fallback_allowed=False)
+
                         await _maybe_await(review_agent.react_agent.register_callback(
                             AgentCallbackEvent.BEFORE_TOOL_CALL, reject_review_writes,
                         ))
@@ -1347,7 +1357,9 @@ async def run_personal_context_agent(
                     invoke_review=review, repair=repair, outcome=outcome, progress=set_phase,
                 )
                 if outcome.get("damaged"):
-                    raise _agent_error("collection review found unresolved old knowledge damage", fallback_allowed=False)
+                    raise _agent_error(
+                        "collection review found unresolved old knowledge damage", fallback_allowed=False,
+                    )
             finally:
                 await _cleanup_runtime(review_agent, review_rails, review_id, review_callbacks, review_state,
                                        context_workspace=review_workspace)
@@ -1542,12 +1554,12 @@ async def run_personal_context_agent(
             detail = " ; ".join(_validation_details(errors).splitlines())
             raise _agent_error(f"agent output failed validation: {detail}", repair_exhausted=True)
         return await finish_draft(result)
-    except asyncio.CancelledError:
-        raise
     except BaseError as error:
-        if (recover_result is not None and agent is not None
-                and not (audit_outcome or {}).get("started")
-                and await _cancel_safe_to_thread(recover_result, error)):
+        if recover_result is None or agent is None:
+            raise
+        if (audit_outcome or {}).get("started"):
+            raise
+        if await _cancel_safe_to_thread(recover_result, error):
             return await finish_draft("")
         raise
     except Exception as exc:
@@ -1601,9 +1613,11 @@ async def readonly_knowledge_review(*, sandbox: Path, baseline: Path, changes: d
             agent, sandbox, compression_model=model if model_factory is not None else None,
             model_retry_factory=model_retry_factory,
         )
+
         async def reject_tools(ctx):
             if not isinstance(ctx.inputs, ToolCallInputs) or ctx.inputs.tool_name != "inspect_files":
                 raise _agent_error("review tool is not permitted", fallback_allowed=False)
+
         await _maybe_await(agent.react_agent.register_callback(AgentCallbackEvent.BEFORE_TOOL_CALL, reject_tools))
         callbacks.append((AgentCallbackEvent.BEFORE_TOOL_CALL, reject_tools))
         session = create_agent_session(session_id=identity, card=agent.card, close_stream_on_post_run=False)

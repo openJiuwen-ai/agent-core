@@ -163,7 +163,10 @@ class PersonalContextStatus(BaseModel):
         cls,
         value: dict[str, dict[str, object]],
     ) -> dict[str, dict[str, object]]:
-        optional_fields = {"capacity_maintenance", "token_usage", "vision_processing", "collection_coverage", "phase", "collection_audit"}
+        optional_fields = {
+            "capacity_maintenance", "token_usage", "vision_processing",
+            "collection_coverage", "phase", "collection_audit",
+        }
         for service_id, progress in value.items():
             if not service_id or set(progress) - optional_fields not in (
                 _FETCH_RUN_PROGRESS_FIELDS,

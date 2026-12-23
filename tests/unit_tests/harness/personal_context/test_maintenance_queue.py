@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -12,17 +13,21 @@ from openjiuwen.harness.personal_context.personal_context import PersonalContext
 from tests.unit_tests.harness.personal_context.test_knowledge_maintenance import _config
 
 
-def _lane(tmp_path, monkeypatch):
-    owner = SimpleNamespace(_home=tmp_path, _config=_config(), _work_slots=asyncio.Semaphore(5),
-        _active_fetch_run_tasks={}, _model_factory=None, _model_retry_factory=None, _pipeline_service=None)
-    lane = maintenance_queue.create_lane(owner)
+def _host(tmp_path, monkeypatch):
+    owner = PersonalContext(home=tmp_path)
+    owner._config = _config()
+    lane = owner._knowledge_maintenance
     lane.enabled = True
     lane.automatic = lambda: True
     async def initialize(_home):
         pass
     monkeypatch.setattr(work, "initialize_legacy_levels", initialize)
     monkeypatch.setattr(work, "scan", lambda *args, **kwargs: [{"path": "研发"}])
-    return lane
+    return owner
+
+
+def _lane(tmp_path, monkeypatch):
+    return _host(tmp_path, monkeypatch)._knowledge_maintenance
 
 
 @pytest.mark.asyncio
@@ -34,7 +39,7 @@ async def test_local_unavailable_leaves_no_history_and_releases_collection_slot(
     await maintenance_queue.request(lane, "local", scope=["研发"])
     await lane.task
     assert lane.current is None and not lane.queue and not lane.history
-    assert lane.owner._work_slots._value == 5
+    assert lane.work_slots()._value == 5
 
 
 @pytest.mark.asyncio
@@ -80,7 +85,7 @@ async def test_periodic_rechecks_idle_after_model_probe(tmp_path, monkeypatch):
     await task
     assert not lane.history
     assert not work.read_state(tmp_path).get("last_auto_day")
-    assert lane.owner._work_slots._value == 5
+    assert lane.work_slots()._value == 5
 
 
 @pytest.mark.parametrize("during_probe", [False, True])
@@ -109,11 +114,11 @@ async def test_manual_is_unique_and_next_while_all_maintenance_stays_serial(tmp_
     await maintenance_queue.request(lane, "manual")
     await maintenance_queue.request(lane, "manual")
     assert len([r for r in lane.queue if r["kind"] == "manual"]) == 1
-    assert lane.owner._work_slots._value == 4
+    assert lane.work_slots()._value == 4
     release.set()
     await task
     assert order == (["manual", "local", "local"] if during_probe else ["local", "manual", "local"])
-    assert lane.owner._work_slots._value == 5
+    assert lane.work_slots()._value == 5
 
 
 @pytest.mark.asyncio
@@ -149,11 +154,11 @@ async def test_shared_slots_allow_collection_while_maintenance_is_waiting_for_mo
     task = lane.task
     await entered.wait()
     # These are real shared admission slots, not a second host semaphore.
-    async with lane.owner._work_slots:
-        assert lane.owner._work_slots._value == 3
+    async with lane.work_slots():
+        assert lane.work_slots()._value == 3
     release.set()
     await task
-    assert lane.owner._work_slots._value == 5 and not lane.history
+    assert lane.work_slots()._value == 5 and not lane.history
 
 
 @pytest.mark.asyncio
@@ -183,9 +188,8 @@ async def test_queue_persistence_cannot_overwrite_a_newer_handoff(tmp_path, monk
 
 @pytest.mark.asyncio
 async def test_idle_index_does_not_gate_periodic_maintenance(tmp_path, monkeypatch):
-    lane = _lane(tmp_path, monkeypatch)
-    owner = lane.owner
-    owner._knowledge_maintenance = lane
+    owner = _host(tmp_path, monkeypatch)
+    lane = owner._knowledge_maintenance
     calls = []
 
     async def warm(idle):
@@ -205,3 +209,32 @@ async def test_idle_index_does_not_gate_periodic_maintenance(tmp_path, monkeypat
     lane.foreground_busy = lambda: True
     assert not await PersonalContext._automatic_knowledge_maintenance_due(owner)
     assert calls == [True]
+
+
+def test_host_factory_exposes_five_bound_controls_without_sharing_instances(tmp_path):
+    first = PersonalContext(home=tmp_path / "first")
+    second = PersonalContext(home=tmp_path / "second")
+    operations = {
+        "set_access": "_set_knowledge_maintenance_access",
+        "automatic_due": "_automatic_knowledge_maintenance_due",
+        "start": "_start_knowledge_maintenance",
+        "stop": "_stop_knowledge_maintenance",
+        "status": "_knowledge_maintenance_status",
+    }
+    for owner in (first, second):
+        controls = owner.knowledge_maintenance_for_host()
+        assert vars(controls).keys() == operations.keys()
+        for name, implementation in operations.items():
+            action = getattr(controls, name)
+            assert action == getattr(owner, implementation)
+            assert action.__self__ is owner
+            assert inspect.iscoroutinefunction(action) == (name != "set_access")
+
+
+@pytest.mark.asyncio
+async def test_host_controls_do_not_issue_work_for_an_unconfigured_core(tmp_path):
+    owner = PersonalContext(home=tmp_path)
+    controls = owner.knowledge_maintenance_for_host()
+    assert await controls.automatic_due() is False
+    assert (await controls.status())["history"] == []
+    assert (await controls.stop())["running"] is None

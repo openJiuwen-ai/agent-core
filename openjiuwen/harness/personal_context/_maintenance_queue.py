@@ -29,10 +29,11 @@ def _include_committed_batch(result, state):
     result["document_count"] = len({path for batch in completed for path in batch.get("reviewed", [])})
 
 
-def create_lane(owner):
-    """One serial lane per PersonalContext, sharing its collection slots."""
+def create_lane(*, home, config, work_slots, fetch_busy, pipeline, model_options):
+    """Use only the runtime capabilities the lane needs, including the live collection slots."""
     return SimpleNamespace(
-        owner=owner, queue=[], current=None, task=None, enabled=False,
+        home=home, config=config, work_slots=work_slots, fetch_busy=fetch_busy, pipeline=pipeline,
+        model_options=model_options, queue=[], current=None, task=None, enabled=False,
         automatic=lambda: False, foreground_busy=lambda: False, stop_requested=False,
         loaded=False, initializing=asyncio.Lock(), persisting=asyncio.Lock(),
         history=[], admission_generation=0,
@@ -44,8 +45,8 @@ async def load(lane):
         if lane.loaded:
             return
         # Settle the publication journal before trusting its batch receipt.
-        async with context_update_lock(lane.owner._home):
-            state = await _cancel_safe_to_thread(work.read_state, lane.owner._home)
+        async with context_update_lock(lane.home):
+            state = await _cancel_safe_to_thread(work.read_state, lane.home)
         lane.history = state.get("history", [])[-20:]
         for record in lane.history:
             _include_committed_batch(record, state)
@@ -79,7 +80,7 @@ async def persist(lane):
             state.update(queue=pending, running=current, history=history)
 
         try:
-            await _cancel_safe_to_thread(work.update_state, lane.owner._home, change)
+            await _cancel_safe_to_thread(work.update_state, lane.home, change)
         except Exception as exc:
             logger.warning("PersonalContext optional maintenance state write failed (%s)", type(exc).__name__)
 
@@ -129,6 +130,16 @@ def _settled(lane, task):
     kick(lane)
 
 
+def _kind_enabled(lane, kind):
+    return lane.enabled and (kind == "manual" or lane.automatic())
+
+
+def _admitted(lane, kind, generation):
+    if not _kind_enabled(lane, kind):
+        return False
+    return kind == "manual" or generation == lane.admission_generation
+
+
 async def options_changed(lane):
     await load(lane)
     if not lane.automatic():
@@ -140,9 +151,8 @@ async def options_changed(lane):
         lane.admission_generation += 1
         lane.queue.clear()
         lane.stop_requested = True
-    if lane.current and lane.current.get("status") == "queued" and (
-        not lane.enabled or (lane.current["kind"] != "manual" and not lane.automatic())
-    ):
+    queued = lane.current if lane.current and lane.current.get("status") == "queued" else None
+    if queued and not _kind_enabled(lane, queued["kind"]):
         lane.current = None
         if lane.task is not None:
             lane.task.cancel()
@@ -154,13 +164,13 @@ async def due(lane):
     await load(lane)
     if not lane.enabled or not lane.automatic() or lane.foreground_busy():
         return False
-    state = await _cancel_safe_to_thread(work.read_state, lane.owner._home)
+    state = await _cancel_safe_to_thread(work.read_state, lane.home)
     if state.get("last_auto_day") == work.now().date().isoformat():
         return False
     check = state.get("next_auto_check_at")
     if check and datetime.fromisoformat(check) > work.now():
         return False
-    return not any(not task.done() for task in lane.owner._active_fetch_run_tasks.values())
+    return not lane.fetch_busy()
 
 
 def snapshot(lane):
@@ -197,18 +207,18 @@ async def drive(lane):
             await asyncio.sleep(1)
             continue
         try:
-            config = lane.owner._config
+            config = lane.config()
             if config is None:
                 continue
-            await work.initialize_legacy_levels(lane.owner._home)
+            await work.initialize_legacy_levels(lane.home)
             if queued_item["kind"] != "manual" and generation != lane.admission_generation:
                 continue
             if queued_item["kind"] == "local" and queued_item.get("collection"):
                 scope, blocked = await _cancel_safe_to_thread(
-                    work.local_scope, lane.owner._home, queued_item["collection"],
+                    work.local_scope, lane.home, queued_item["collection"],
                 )
                 queued_item.update(scope=scope, blocked_paths=blocked)
-            todo = await _cancel_safe_to_thread(work.scan, lane.owner._home, config,
+            todo = await _cancel_safe_to_thread(work.scan, lane.home, config,
                                                scope=queued_item.get("scope"), local=queued_item["kind"] == "local")
             if not todo:
                 continue
@@ -221,22 +231,22 @@ async def drive(lane):
             if lane.queue and lane.queue[0] is queued_item:
                 lane.queue.pop(0)
             await persist(lane)
-            async with lane.owner._work_slots:
+            async with lane.work_slots():
                 if queued_item["kind"] != "manual" and any(item["kind"] == "manual" for item in lane.queue):
                     lane.queue.insert(1, queued_item)
                     continue
-                if not lane.enabled or (queued_item["kind"] != "manual" and
-                                        (not lane.automatic() or generation != lane.admission_generation)):
+                if not _admitted(lane, queued_item["kind"], generation):
                     continue
                 # Preflight is part of admission and uses only the model's
                 # existing retry rail. It never makes a collection wait.
                 try:
-                    await work.probe(config, lane.owner._model_factory, lane.owner._model_retry_factory)
+                    providers = lane.model_options()
+                    await work.probe(config, providers["model_factory"], providers["model_retry_factory"])
                 except Exception:
                     if queued_item["kind"] == "periodic":
                         next_check = (work.now() + timedelta(minutes=work.MODEL_RECHECK_MINUTES)).isoformat()
                         await _cancel_safe_to_thread(
-                            work.update_state, lane.owner._home,
+                            work.update_state, lane.home,
                             lambda state, when=next_check: state.update(next_auto_check_at=when),
                         )
                     elif queued_item["kind"] == "manual":
@@ -244,14 +254,13 @@ async def drive(lane):
                             **lane.current, "status": "model_unavailable", "ended_at": work.now().isoformat(),
                         })
                     continue
-                if not lane.enabled or (queued_item["kind"] != "manual" and
-                                        (not lane.automatic() or generation != lane.admission_generation)):
+                if not _admitted(lane, queued_item["kind"], generation):
                     continue
                 if queued_item["kind"] == "periodic" and not await due(lane):
                     continue
                 # Re-read after waiting for both slot and preflight. A prior
                 # collection/maintenance may already have solved the work.
-                todo = await _cancel_safe_to_thread(work.scan, lane.owner._home, config,
+                todo = await _cancel_safe_to_thread(work.scan, lane.home, config,
                                                    scope=queued_item.get("scope"), local=queued_item["kind"] == "local")
                 if not todo:
                     continue
@@ -266,8 +275,10 @@ async def drive(lane):
                 lane.current.update(status="running", started_at=work.now().isoformat())
                 if queued_item["kind"] == "periodic":
                     await _cancel_safe_to_thread(
-                        work.update_state, lane.owner._home,
-                        lambda state: state.update(last_auto_day=work.now().date().isoformat(), next_auto_check_at=None),
+                        work.update_state, lane.home,
+                        lambda state: state.update(
+                            last_auto_day=work.now().date().isoformat(), next_auto_check_at=None,
+                        ),
                     )
                 await persist(lane)
 
@@ -276,18 +287,17 @@ async def drive(lane):
                     await persist(lane)
 
                 result = await work.run_round(
-                    home=lane.owner._home, config=config, pipeline=lane.owner._pipeline_service,
+                    home=lane.home, config=config, pipeline=lane.pipeline(),
                     request=queued_item, should_stop=partial(_should_stop, lane, queued_item), report=lane.current,
-                    progress=progress, model_factory=lane.owner._model_factory,
-                    model_retry_factory=lane.owner._model_retry_factory,
+                    progress=progress, **lane.model_options(),
                 )
                 lane.history.append(result)
         except asyncio.CancelledError:
             if lane.current and lane.current.get("status") in {"running", "stopping"}:
                 result = {**lane.current, "status": "interrupted", "ended_at": work.now().isoformat()}
                 try:
-                    async with context_update_lock(lane.owner._home):
-                        state = await _cancel_safe_to_thread(work.read_state, lane.owner._home)
+                    async with context_update_lock(lane.home):
+                        state = await _cancel_safe_to_thread(work.read_state, lane.home)
                     _include_committed_batch(result, state)
                 except Exception as exc:
                     logger.warning("PersonalContext maintenance receipt deferred (%s)", type(exc).__name__)
@@ -296,7 +306,8 @@ async def drive(lane):
         except Exception as exc:
             if lane.current and lane.current.get("status") in {"running", "stopping"}:
                 lane.history.append({
-                    **lane.current, "status": "failed", "reason": type(exc).__name__, "ended_at": work.now().isoformat(),
+                    **lane.current, "status": "failed", "reason": type(exc).__name__,
+                    "ended_at": work.now().isoformat(),
                 })
             logger.warning("PersonalContext optional maintenance request failed (%s)", type(exc).__name__)
         finally:

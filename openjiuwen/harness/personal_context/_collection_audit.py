@@ -117,7 +117,8 @@ def inspection_tools(sandbox: Path, baseline: Path, changes: dict[str, str],
         description=("Read-only inspection of the complete candidate sandbox or its baseline. "
                      "Use list/search to find evidence, read to page through any text, or diff with its exact id. "
                      "start is a one-based line offset; limit is at most 250 lines. "
-                     "For long text continue with next_char_offset as char_offset at the same start. No writes or execution."),
+                     "For long text continue with next_char_offset as char_offset at the same start. "
+                     "No writes or execution."),
         input_params={"type": "object", "properties": {
             "action": {"type": "string", "enum": ["read", "list", "search", "diff"]},
             "tree": {"type": "string", "enum": ["candidate", "baseline"]},
@@ -169,9 +170,13 @@ def read_checklist(text: str, expected: set[str]) -> dict[str, dict]:
             continue
         if key in result:
             duplicates.add(key)
-        if (isinstance(item.get("verdict"), str) and item["verdict"] in {"pass", "missing", "damaged"}
-                and (item["verdict"] != "missing" or _original_key(key).startswith("input:"))
-                and isinstance(item.get("reason"), str) and item["reason"].strip()):
+        verdict = item.get("verdict")
+        if not isinstance(verdict, str) or verdict not in {"pass", "missing", "damaged"}:
+            continue
+        if verdict == "missing" and not _original_key(key).startswith("input:"):
+            continue
+        reason = item.get("reason")
+        if isinstance(reason, str) and reason.strip():
             result[key] = item
     return {key: item for key, item in result.items() if key not in duplicates}
 
@@ -249,21 +254,23 @@ async def review_collection(
         for identity, item in pending.items():
             key = _original_key(identity)
             source = sources[int(key[6:])] if key.startswith("input:") and key[6:].isdigit() else None
-            problems.append({**item, "source": source,
-                             "diff": changes.get(key, item.get("original_diff") or "No corresponding diff item; inspect the named input and evidence.")})
+            original = item.get("original_diff") or "No corresponding diff item; inspect the named input and evidence."
+            problems.append({**item, "source": source, "diff": changes.get(key, original)})
         await repair("Fix these independent review findings in this SAME sandbox. Preserve all other valid "
                      "knowledge. Read original inputs and current pages as needed. Input findings include "
                      "the original file identity/version. Actual diffs are supplied below to locate merged "
                      "content; do not assume an input without its own diff was omitted.\n"
                      + json.dumps({"problems": problems, "current_diff": changes}, ensure_ascii=False))
     outcome["issues"] = list(pending.values())
-    outcome["failed_ids"] = {
-        str(sources[int(key[6:])]["logical_id"])
-        for identity, issue in pending.items()
-        for key in [_original_key(identity)]
-        if key.startswith("input:") and issue["verdict"] == "missing" and key[6:].isdigit()
-        and int(key[6:]) < len(sources)
-    }
+    failed_ids = set()
+    for identity, issue in pending.items():
+        key = _original_key(identity)
+        if not key.startswith("input:") or issue["verdict"] != "missing":
+            continue
+        ordinal = key.removeprefix("input:")
+        if ordinal.isdigit() and int(ordinal) < len(sources):
+            failed_ids.add(str(sources[int(ordinal)]["logical_id"]))
+    outcome["failed_ids"] = failed_ids
     outcome["damaged"] = any(item["verdict"] == "damaged" for item in pending.values())
     outcome["verified_ids"] = {
         str(sources[index]["logical_id"]) for index in range(len(sources))
