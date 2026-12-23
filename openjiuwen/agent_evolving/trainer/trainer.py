@@ -452,6 +452,8 @@ class Trainer:
             """Single case: pre-create session -> invoke -> return (output, session)."""
             async with sem:
                 session = create_agent_session()
+                # The trajectory is extracted from these spans after the run.
+                session.tracer().tracer_agent_span_manager.retain_payloads()
                 try:
                     res = await agent.invoke({**case.inputs, "conversation_id": case.case_id}, session=session)
                 except Exception as e:

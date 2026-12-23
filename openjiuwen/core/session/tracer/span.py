@@ -90,6 +90,20 @@ class SpanManager:
         self._session_id = session_id
         self._order = []
         self._session_spans = {}
+        self._retain_payloads = False
+
+    def retain_payloads(self) -> None:
+        """Keep the payload of finished spans for reading after the run.
+
+        Payloads are released by default. Call this before the run only when
+        something reads the spans afterwards, such as offline trajectory
+        extraction.
+        """
+        self._retain_payloads = True
+
+    def get_all_spans(self) -> list:
+        """Return the recorded spans in creation order."""
+        return [self._session_spans[invoke_id] for invoke_id in self._order]
 
     def get_span(self, invoke_id: str):
         if invoke_id not in self._order:
@@ -139,10 +153,11 @@ class SpanManager:
         ``_session_spans`` also carries the parent/child bookkeeping that
         ``last_span`` depends on, so the Span object itself has to stay. Only
         the large fields are released, and only after the final event for this
-        span has already been emitted to the trace stream.
+        span has already been emitted to the trace stream. Nothing is released
+        after ``retain_payloads()``.
         """
         span = self._session_spans.get(invoke_id)
-        if span is None:
+        if span is None or self._retain_payloads:
             return
         span.inputs = None
         span.outputs = None

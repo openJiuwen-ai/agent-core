@@ -82,6 +82,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_2050_ppo-cancellation-ownership](agent-evolving/B_20261215_2050_ppo-cancellation-ownership.md) | B | PPO 取消与产物及样本归属一致性 | alan_cheng | 无独立 D：修正既有取消和固定样本批次的实现，保留 Run 枚举与序列化格式。 |
+| [B_20261223_1108_offline-trajectory-always-empty](agent-evolving/B_20261223_1108_offline-trajectory-always-empty.md) | B | Session 离线轨迹提取恒为空 | yangchunwanwusheng | 无独立 D：恢复 Trainer.forward 返回可用轨迹的既有行为，无独立设计。 |
 
 <a id="module-agent-teams"></a>
 
@@ -624,6 +625,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_2040_active-step-state-commit](session/B_20261215_2040_active-step-state-commit.md) | B | 活跃步骤期间目标用量的持久化 | alan_cheng | 无独立 D：恢复 Session.commit 的既有状态持久化承诺，复用现有 step 格式，无新增公开 API。 |
+| [B_20261223_1108_offline-trajectory-always-empty](agent-evolving/B_20261223_1108_offline-trajectory-always-empty.md) | B | Session 离线轨迹提取恒为空 | yangchunwanwusheng | 无独立 D：恢复 Trainer.forward 返回可用轨迹的既有行为，无独立设计。 |
 
 <a id="module-symphony"></a>
 

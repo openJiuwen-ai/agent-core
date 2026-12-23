@@ -193,6 +193,10 @@ from openjiuwen.agent_evolving.trajectory.offline import (
 Use these APIs for offline conversion and dataset tooling. Online evolution and RL capture use
 `TrajectorySpanProcessor` and Rails instead.
 
+The Session tracer releases the inputs and outputs of a span once it finishes. To read them with
+`TrajectoryExtractor`, call `session.tracer().tracer_agent_span_manager.retain_payloads()` before the run;
+`Trainer` does this for the Sessions it creates. The result holds only the calls the Session tracer records.
+
 ## Migration notes
 
 The following former root/runtime APIs were removed:
