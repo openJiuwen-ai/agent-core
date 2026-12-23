@@ -300,32 +300,51 @@ async def edit_memory_with_context(
         return {"success": False, "path": path, "error": str(e)}
 
 
-def _line_range_to_fs_read(
-    first_line: Optional[int], line_cap: Optional[int]
-) -> Optional[tuple[int, int]]:
-    """Map tool offset/limit to ``read_file(line_range=...)`` (1-based file lines; ``-1`` = through EOF)."""
-    if first_line is None:
-        return None
-    if line_cap is not None:
-        return (first_line, first_line + line_cap - 1)
-    return (first_line, -1)
-
-
-def _view_lines(
-    all_lines: list[str],
+async def _read_lines_window(
+    fs: Any,
+    path: str,
     first_line: Optional[int],
     line_cap: Optional[int],
 ) -> tuple[str, int, int, int, bool]:
-    """``first_line`` is 1-based; returns ``(excerpt, total, start_idx, end_idx, truncated)``."""
-    total = len(all_lines)
+    """Stream ``path`` once and keep only the requested line window.
+
+    ``total`` matches the number of entries ``content.split("\\n")`` yields, so
+    ``totalLines`` and ``truncated`` still describe the whole file without
+    loading it into memory.
+    """
     start_idx = max(0, first_line - 1) if first_line is not None else 0
-    if line_cap is None:
-        end_idx = total
-    else:
-        end_idx = min(start_idx + line_cap, total)
-    text = "\n".join(all_lines[start_idx:end_idx])
-    cut = line_cap is not None and end_idx < total
-    return text, total, start_idx, end_idx, cut
+    limit_idx = None if line_cap is None else start_idx + line_cap
+    kept: list[str] = []
+    total = 0
+
+    def keep(line: str) -> None:
+        if total >= start_idx and (limit_idx is None or total < limit_idx):
+            kept.append(line)
+
+    pending = ""
+    saw_text = False
+    ends_with_newline = False
+    async for chunk in fs.read_file_stream(path):
+        data = getattr(chunk, "data", None)
+        if data is None:
+            raise RuntimeError(getattr(chunk, "message", "") or "read failed")
+        text = data.chunk_content or ""
+        if not text:
+            continue
+        saw_text = True
+        ends_with_newline = text.endswith("\n")
+        pending += text
+        parts = pending.split("\n")
+        pending = parts.pop()
+        for line in parts:
+            keep(line)
+            total += 1
+
+    keep(pending if saw_text and not ends_with_newline else "")
+    total += 1
+    end_idx = total if limit_idx is None else min(limit_idx, total)
+    cut = limit_idx is not None and end_idx < total
+    return "\n".join(kept), total, start_idx, end_idx, cut
 
 
 async def read_memory_with_context(
@@ -346,13 +365,12 @@ async def read_memory_with_context(
         if not sys_op:
             logger.error("Read memory failed, no available sys_operation")
             return {"success": False, "path": path, "error": "Read failed, no available sys_operation."}
-        read_result = await sys_op.fs().read_file(
-            full_path,
-            line_range=_line_range_to_fs_read(offset, limit),
-        )
-        line_list = (read_result.data.content or "").split("\n")
-        body, n_total, start_idx, end_idx, truncated = _view_lines(
-            line_list, offset, limit
+        # Stream the file to count every line while retaining only the
+        # requested window: totalLines/truncated describe the whole file, and
+        # slicing the requested page once keeps offsets past the first page
+        # correct.
+        body, n_total, start_idx, end_idx, truncated = await _read_lines_window(
+            sys_op.fs(), full_path, offset, limit
         )
         return {
             "success": True,

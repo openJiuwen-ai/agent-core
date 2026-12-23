@@ -153,8 +153,30 @@ type: project
     write_result = await coding_memory_write_with_context(ctx, "offset_test.md", content)
     assert write_result["success"] is True, f"Write failed: {write_result}"
 
-    read_result = await coding_memory_read_with_context(ctx, "offset_test.md", offset=3, limit=2)
-    assert read_result["success"] is True
+    # Read the whole file first and derive the window from it, so the assertion
+    # does not depend on how many lines the enriched frontmatter has.
+    full = await coding_memory_read_with_context(ctx, "offset_test.md")
+    assert full["success"] is True
+    lines = full["content"].split("\n")
+    assert full["totalLines"] == len(lines)
+
+    # Page the five body lines starting at the first one.
+    body_idx = lines.index("第一行")  # 0-based index of the first body line
+    offset = body_idx + 1  # 1-based file line
+    paged = await coding_memory_read_with_context(ctx, "offset_test.md", offset=offset, limit=5)
+    assert paged["success"] is True
+    assert paged["content"] == "\n".join(lines[body_idx:body_idx + 5])
+    assert paged["start_line"] == offset
+    assert paged["end_line"] == body_idx + 5
+    assert paged["truncated"] is False
+
+    # A single-line window on the last line returns exactly that line.
+    tail_offset = len(lines)  # 1-based line number of the last line
+    tail = await coding_memory_read_with_context(ctx, "offset_test.md", offset=tail_offset, limit=1)
+    assert tail["success"] is True
+    assert tail["content"] == lines[tail_offset - 1]
+    assert tail["start_line"] == tail_offset
+    assert tail["truncated"] is False
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ from openjiuwen.core.memory.lite.conflict_types import WriteResult, WriteMode
 from openjiuwen.core.memory.lite.frontmatter import parse_frontmatter, validate_frontmatter, enrich_frontmatter, \
     rebuild_content_with_frontmatter, _extract_body
 from openjiuwen.core.memory.lite.manager import MemoryIndexManager
+from openjiuwen.core.memory.lite.memory_tool_ops import _read_lines_window
 from openjiuwen.core.memory.manage.update.mem_update_checker import MemUpdateChecker, MemoryStatus
 
 if TYPE_CHECKING:
@@ -120,27 +121,21 @@ async def coding_memory_read_with_context(
         if not sys_op:
             logger.error("Read memory failed, no available sys_operation")
             return {"success": False, "path": path, "error": "Read failed, no available sys_operation."}
-        if offset is not None and limit is not None:
-            fs_lines = (offset, offset + limit - 1)
-        elif offset is not None:
-            fs_lines = (offset, -1)
-        else:
-            fs_lines = None
-        payload = await sys_op.fs().read_file(full_path, line_range=fs_lines)
-        data = (payload.data.content or "")
-        # Split, then [from_idx, to_idx) in 0-based list indices; read_file offset is 1-based.
-        rows = data.split("\n")
-        n = len(rows)
-        from_idx = 0 if offset is None else max(0, offset - 1)
-        to_idx = n if limit is None else min(from_idx + limit, n)
+        # Stream the file to count every line while retaining only the
+        # requested window: totalLines/truncated describe the whole file, and
+        # slicing the requested page once keeps offsets past the first page
+        # correct.
+        body, n, from_idx, to_idx, truncated = await _read_lines_window(
+            sys_op.fs(), full_path, offset, limit
+        )
         return {
             "success": True,
             "path": full_path,
-            "content": "\n".join(rows[from_idx:to_idx]),
+            "content": body,
             "totalLines": n,
             "start_line": from_idx + 1,
             "end_line": to_idx,
-            "truncated": limit is not None and to_idx < n,
+            "truncated": truncated,
         }
     except Exception as e:
         logger.error(f"Read failed: {e}")
