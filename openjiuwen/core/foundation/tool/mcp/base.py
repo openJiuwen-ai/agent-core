@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import inspect
 import uuid
-from typing import Any, AsyncIterator, Dict
+from typing import Any, AsyncIterator, Dict, Optional
 
 from pydantic import Field, BaseModel, model_validator
 
@@ -16,6 +16,18 @@ from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import ToolCallEvents
 
 NO_TIMEOUT = -1
+
+
+class McpToolResult(BaseModel):
+    """Tool result carrying failure status or multimodal data from an MCP server.
+
+    Duck-type-compatible with the harness ``ToolOutput`` shape
+    (``success`` / ``data`` / ``error``). Used by the events MCP ops layer.
+    """
+
+    success: bool = True
+    data: Dict[str, Any]
+    error: Optional[str] = None
 
 
 def _non_text_content_summary(item: Any) -> Any:
@@ -159,7 +171,7 @@ class MCPTool(Tool):
 
         except Exception as e:
             raise build_error(StatusCode.TOOL_MCP_EXECUTION_ERROR, cause=e, reason=str(e), method="invoke",
-                              card=self._card)
+                              card=self._card) from e
 
     async def _call_mcp_client(
         self, *, tool_name: str, arguments: Dict[str, Any], timeout: float = NO_TIMEOUT

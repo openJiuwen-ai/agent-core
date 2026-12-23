@@ -1,9 +1,20 @@
 # coding: utf-8
+# ruff: noqa: F401
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 from openjiuwen.core.context_engine.schema.config import CompressionRecallConfig, ContextEngineConfig
 from openjiuwen.core.context_engine.base import ContextWindowChange, ModelContext, ContextStats, ContextWindow
 from openjiuwen.core.context_engine.context_engine import ContextEngine
+from openjiuwen.core.context_engine.compaction import (
+    CompactionCandidate,
+    CompactionDecision,
+    CompactionError,
+    CompactionHook,
+    CompactionNext,
+    CompactionRequest,
+    CompactionSkipped,
+    CompactionTrigger,
+)
 
 from openjiuwen.core.context_engine.token.base import TokenCounter, TokenMeasurement
 from openjiuwen.core.context_engine.token.tiktoken_counter import TiktokenCounter
@@ -81,7 +92,15 @@ _CORE_CLASSES = [
     "ContextWindowChange",
     "ModelContext",
     "ContextStats",
-    "ContextEngine"
+    "ContextEngine",
+    "CompactionCandidate",
+    "CompactionDecision",
+    "CompactionError",
+    "CompactionHook",
+    "CompactionNext",
+    "CompactionRequest",
+    "CompactionSkipped",
+    "CompactionTrigger",
 ]
 
 
