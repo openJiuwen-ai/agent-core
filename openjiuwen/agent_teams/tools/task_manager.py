@@ -486,12 +486,8 @@ class TeamTaskManager:
                 return TaskOpResult.fail("Only text criteria may be frozen for evidence review")
         store = DeliveryStore.for_plans_dir(self.plans_dir)
         pending_validator = scope.validators.get(reviewers[0]) if reviewers else None
-        if (
-            evidence.get("independent_review")
-            and not evidence.get("evidence_review")
-            and not pending_validator
-            and requires_independent_validator(normalized_required)
-        ):
+        needs_validator = evidence.get("independent_review") and not evidence.get("evidence_review")
+        if needs_validator and not pending_validator and requires_independent_validator(normalized_required):
             return TaskOpResult.fail(
                 "Protected delivery is enabled for this request; do NOT bypass registration "
                 "or write directly to the project root. Structured/code deliverables "
@@ -1261,7 +1257,8 @@ class TeamTaskManager:
         if not self.member_name or self.member_name != await self._resolve_leader_member_name():
             return TaskOpResult.fail("Only the team leader can approve files")
         reg = self.get_delivery_registration(task_id)
-        if not reg or not token or reg.request_token != token or reg.publish_scope != "declared_only":
+        wrong_request = not reg or not token
+        if wrong_request or reg.request_token != token or reg.publish_scope != "declared_only":
             return TaskOpResult.fail("No matching protected delivery")
         if not isinstance(paths, list) or not all(isinstance(x, str) for x in paths):
             return TaskOpResult.fail("Expected a list of file paths")
@@ -1272,9 +1269,8 @@ class TeamTaskManager:
         async with service.task_lock(task_id):
             task = await self.get(task_id)
             current = await service.read_registration(task_id)
-            if not current or current.request_token != token or not task or task.review_round or (
-                task.status != TaskStatus.IN_PROGRESS.value
-            ):
+            missing_context = not current or current.request_token != token or not task
+            if missing_context or task.review_round or task.status != TaskStatus.IN_PROGRESS.value:
                 return TaskOpResult.fail("Files must be approved before the first review")
             if set(names).intersection(current.deleted_paths):
                 return TaskOpResult.fail("Cannot add a path marked for deletion")
@@ -1841,7 +1837,8 @@ class TeamTaskManager:
         if repeated:
             escalation = (
                 f"[ESCALATION: REPEATED_CHECK_FAILURE] Check IDs failed consecutively across rounds: "
-                f"{', '.join(repeated)}. Leader should inspect disputed evidence and issue [RULING] if validator is over-strict."
+                f"{', '.join(repeated)}. Leader should inspect disputed evidence and "
+                "issue [RULING] if validator is over-strict."
             )
             effective_feedback = f"{effective_feedback}\n{escalation}".strip()
 
@@ -1865,7 +1862,12 @@ class TeamTaskManager:
                             review_round=review_round,
                             candidate_digest=manifest.candidate_digest,
                             detail=effective_feedback or "rework requested",
-                            repair_checks={k: v[:240] for k, v in findings.items() if v.startswith("FAIL [REPAIR] ") or (registration.evidence_review and v.startswith("FAIL "))},
+                            repair_checks={
+                                k: v[:240]
+                                for k, v in findings.items()
+                                if v.startswith("FAIL [REPAIR] ")
+                                or (registration.evidence_review and v.startswith("FAIL "))
+                            },
                             repair_contract_version=registration.contract_version,
                             validator_version=registration.validator_version,
                             blocking_reasons=blockers,
@@ -1892,10 +1894,10 @@ class TeamTaskManager:
         async with service.task_lock(task_id):
             reg = self.get_delivery_registration(task_id)
             task = await self.get(task_id)
-            if (not reg or not reg.evidence_review or reg != verification.registration
-                    or not task or task.status != TaskStatus.IN_REVIEW.value
-                    or self.member_name not in reg.reviewers or self.member_name not in task.reviewers()
-                    or task.assignee == self.member_name):
+            invalid_registration = not reg or not reg.evidence_review or reg != verification.registration
+            invalid_review = invalid_registration or not task or task.status != TaskStatus.IN_REVIEW.value
+            unauthorized = invalid_review or self.member_name not in reg.reviewers
+            if unauthorized or self.member_name not in task.reviewers() or task.assignee == self.member_name:
                 return TaskOpResult.fail("Inactive or unauthorized review")
             current = await service.current_manifest(task_id, int(task.review_round))
             if (not current or current.review_round != verification.manifest.review_round

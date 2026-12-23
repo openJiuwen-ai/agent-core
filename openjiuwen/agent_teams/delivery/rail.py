@@ -268,8 +268,8 @@ class DeliveryHardeningRail(DeepAgentRail):
         from openjiuwen.core.foundation.llm import AssistantMessage, ToolCall
 
         response = getattr(ctx.inputs, "response", None)
-        if (self._role != TeamRole.LEADER or not self._project_root
-                or not isinstance(response, AssistantMessage) or response.tool_calls):
+        outside_leader_project = self._role != TeamRole.LEADER or not self._project_root
+        if outside_leader_project or not isinstance(response, AssistantMessage) or response.tool_calls:
             return
         scope = self._active_scope()
         if scope is None or await self._published_for_scope(scope):
@@ -372,10 +372,12 @@ class DeliveryHardeningRail(DeepAgentRail):
         if tool_name == "view_task" and self._tool_succeeded(ctx):
             await self._show_review(ctx)
 
-        if (self._role != TeamRole.LEADER
-                and (scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL) or {}).get("first_candidate")
-                and tool_name in _COMMAND_TOOLS | {"write_file", "edit_file", "execute_code", "claim_task"}
-                and not tool_call_skipped(ctx) and self._tool_succeeded(ctx)):
+        candidate_activity = (
+            self._role != TeamRole.LEADER
+            and (scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL) or {}).get("first_candidate")
+            and tool_name in _COMMAND_TOOLS | {"write_file", "edit_file", "execute_code", "claim_task"}
+        )
+        if candidate_activity and not tool_call_skipped(ctx) and self._tool_succeeded(ctx):
             await self._submit_first_candidate(ctx, scope)
 
     async def _submit_first_candidate(self, ctx, scope):
@@ -389,12 +391,12 @@ class DeliveryHardeningRail(DeepAgentRail):
         if not task_id:
             return
         reg = manager.get_delivery_registration(task_id)
-        if (not reg or reg.request_token != scope.request_token or reg.assignee != self._member_name
-                or not reg.acceptance_plan or not reg.required_paths):
+        wrong_assignment = not reg or reg.request_token != scope.request_token or reg.assignee != self._member_name
+        if wrong_assignment or not reg.acceptance_plan or not reg.required_paths:
             return
         task = await manager.db.task.get_task(task_id)
-        if (not task or task.status != TaskStatus.IN_PROGRESS.value or task.review_round
-                or not task.title.startswith("[FINAL]")):
+        inactive_task = not task or task.status != TaskStatus.IN_PROGRESS.value
+        if inactive_task or task.review_round or not task.title.startswith("[FINAL]"):
             return
 
         def ready():
@@ -959,7 +961,9 @@ class DeliveryHardeningRail(DeepAgentRail):
         reviewers = task.reviewers()
         assignee = str(task.assignee or "").strip()
         if not reviewers or not assignee or assignee in reviewers:
-            self._append_tool_note(ctx, "Delivery pending: assign author then repeat update_task with independent reviewer.")
+            self._append_tool_note(
+                ctx, "Delivery pending: assign author then repeat update_task with independent reviewer."
+            )
             return
         if task.status in (TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value):
             return
@@ -974,7 +978,7 @@ class DeliveryHardeningRail(DeepAgentRail):
         if decision is None or not decision.required_paths:
             self._append_tool_note(
                 ctx,
-                f"Delivery not registered: {decision_error or 'write _deliberation/delivery.json before starting the author.'}",
+                f"Delivery not registered: {decision_error or 'write _deliberation/delivery.json before starting.'}",
             )
             return
         try:
@@ -1054,7 +1058,8 @@ class DeliveryHardeningRail(DeepAgentRail):
                 if await self._published_for_scope(scope):
                     mark_tool_skipped(ctx)
                     ctx.inputs.tool_result = ToolOutput(
-                        success=False, error="Delivery already published. Use read-only tools and report the verified files."
+                        success=False,
+                        error="Delivery already published. Use read-only tools and report the verified files.",
                     )
                     return
             if tool_name == "send_message" and self._role != TeamRole.LEADER:
@@ -1086,7 +1091,9 @@ class DeliveryHardeningRail(DeepAgentRail):
                             and not task.review_round for task in tasks
                         )):
                             mark_tool_skipped(ctx)
-                            ctx.inputs.tool_result = ToolOutput(success=False, error="Critic must DM the assigned writer before review.")
+                            ctx.inputs.tool_result = ToolOutput(
+                                success=False, error="Critic must DM the assigned writer before review."
+                            )
                             return
                     reason = guard_critic_message(self._team_name, get_session_id(), scope.request_token,
                                                   self._member_name, recipients, report=report)
@@ -1111,10 +1118,17 @@ class DeliveryHardeningRail(DeepAgentRail):
                     mark_tool_skipped(ctx)
                     ctx.inputs.tool_result = ToolOutput(success=False, error=blocked)
                     return
-            if (
-                tool_name in (_COMMAND_TOOLS | {"execute_code"})
-                and (args.get("command") or args.get("cmd")) != _AUDIT_COMMAND
+            if tool_name in (_COMMAND_TOOLS | {"execute_code"}) and (
+                tool_name == "execute_code" or (args.get("command") or args.get("cmd")) != _AUDIT_COMMAND
             ):
+                manager = self._task_manager()
+                if manager is not None and await self._is_blind_reviewer(manager, scope):
+                    mark_tool_skipped(ctx)
+                    ctx.inputs.tool_result = ToolOutput(
+                        success=False,
+                        error="Blind review isolation: freeze [ACCEPTANCE] before running commands or code.",
+                    )
+                    return
                 guarded = await self._resolve_guarded_publish_targets(scope)
                 if guarded is not None:
                     snap = await asyncio.to_thread(self._snapshot_publish_targets, guarded)
@@ -1348,7 +1362,7 @@ class DeliveryHardeningRail(DeepAgentRail):
         for task in tasks:
             if self._member_name == task.assignee:
                 blob = f"{task.title or ''}\n{task.content or ''}".lower()
-                if "[acceptance]" in blob or "blind" in blob or "盲态" in blob or "verify-protocol" in blob:
+                if any(marker in blob for marker in ("[acceptance]", "blind", "盲态", "verify-protocol")):
                     return True
         return False
 
@@ -1526,13 +1540,8 @@ class DeliveryHardeningRail(DeepAgentRail):
                 resolved_script = script.resolve(strict=True)
             except OSError:
                 resolved_script = None
-            if (
-                skill_root is None
-                or resolved_script is None
-                or script.is_symlink()
-                or not resolved_script.is_file()
-                or not resolved_script.is_relative_to(skill_root)
-            ):
+            invalid_script = skill_root is None or resolved_script is None or script.is_symlink()
+            if invalid_script or not resolved_script.is_file() or not resolved_script.is_relative_to(skill_root):
                 return ToolOutput(
                     success=False,
                     error=f"Trusted quick_audit script unavailable: {script}",
@@ -1717,9 +1726,9 @@ class DeliveryHardeningRail(DeepAgentRail):
                     settings = json.loads(raw)
                     source = settings.get("inherit_from", "")
                     deleted = settings.get("delete", [])
-                    if not isinstance(source, str) or not isinstance(deleted, list) or not all(
-                        isinstance(item, str) for item in deleted
-                    ) or (deleted and not source):
+                    invalid_types = not isinstance(source, str) or not isinstance(deleted, list)
+                    invalid_items = invalid_types or not all(isinstance(item, str) for item in deleted)
+                    if invalid_items or (deleted and not source):
                         raise ValueError("Expected inherit_from directory and delete list of relative files")
                     if source and not self._project_root:
                         raise ValueError("Incremental delivery requires a project root")
@@ -1965,7 +1974,8 @@ def _parse_delivery_json_strict(raw: str) -> tuple[list[str], list[str], bool]:
         raw_req = data.get("required_paths")
     if not isinstance(raw_req, list) or not all(isinstance(item, str) for item in raw_req):
         raise ValueError(
-            'requires "deliverables" as a list of project-relative paths, e.g. {"deliverables": ["output/solution.json"]}'
+            'requires "deliverables" as a list of project-relative paths, e.g. '
+            '{"deliverables": ["output/solution.json"]}'
         )
     req_paths, req_err = _normalize_required_paths(_dedupe(raw_req))
     if req_err:
@@ -2053,7 +2063,11 @@ def _parse_decision_markdown(raw: str) -> tuple[list[str], str, str]:
                 publish_target = publish_target or parsed
             active = False
             continue
-        if not stripped.startswith("#") and not _REQUIRED_MARKER_RE.search(stripped) and _UNPARSED_ROOT_HINT_RE.match(stripped):
+        if (
+            not stripped.startswith("#")
+            and not _REQUIRED_MARKER_RE.search(stripped)
+            and _UNPARSED_ROOT_HINT_RE.match(stripped)
+        ):
             raise ValueError(f"unparseable delivery directory directive: {stripped!r}")
         marker = bool(_REQUIRED_MARKER_RE.search(stripped))
         is_heading = stripped.startswith("#")

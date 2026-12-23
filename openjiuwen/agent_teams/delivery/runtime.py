@@ -103,7 +103,11 @@ class DeliveryHardeningService:
             raise DeliveryStoreError(
                 f"Terminal delivery state '{existing_outcome.status}' does not accept late submissions"
             )
-        if review_round > 0 and registration.active_staging_round > 1 and review_round < registration.active_staging_round:
+        if (
+            review_round > 0
+            and registration.active_staging_round > 1
+            and review_round < registration.active_staging_round
+        ):
             raise DeliveryStoreError(
                 f"Stale round submission rejected: round {review_round} < active round "
                 f"{registration.active_staging_round}"
@@ -142,11 +146,13 @@ class DeliveryHardeningService:
         if rollback and (not manifest.safe or manifest.candidate_digest != rollback[1]):
             await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
             raise ValueError("Rollback source changed during freeze")
+        pending_repair = not rollback and existing_outcome and existing_outcome.status == "needs_rework"
+        same_contract = (
+            pending_repair and existing_outcome.repair_checks and existing_outcome.review_round + 1 == review_round
+        )
+        same_versions = same_contract and existing_outcome.repair_contract_version == registration.contract_version
         if (
-            not rollback and existing_outcome and existing_outcome.status == "needs_rework"
-            and existing_outcome.repair_checks
-            and existing_outcome.review_round + 1 == review_round
-            and existing_outcome.repair_contract_version == registration.contract_version
+            same_versions
             and existing_outcome.validator_version == registration.validator_version
             and existing_outcome.candidate_digest == manifest.candidate_digest
         ):
@@ -273,9 +279,12 @@ class DeliveryHardeningService:
             token = evidence_version(registration, manifest)
             evidence = self.store.read_findings(manifest, current) if current else {}
             values = evidence.get("checks") or {}
-            if (not values or evidence.get("version") != token
-                    or set(values) != set(registration.acceptance_plan)
-                    or not all(value.startswith("PASS ") for value in values.values())):
+            invalid_evidence = not values or evidence.get("version") != token
+            if (
+                invalid_evidence
+                or set(values) != set(registration.acceptance_plan)
+                or not all((value.startswith("PASS ") for value in values.values()))
+            ):
                 reasons.append("missing current independent observations for every frozen criterion")
         checks = self.store.load_checks(
             registration.task_id,

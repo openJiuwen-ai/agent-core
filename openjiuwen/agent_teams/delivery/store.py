@@ -624,8 +624,8 @@ class DeliveryStore:
             for name in resources:
                 relative = Path(name)
                 source = script_src.parent / relative
-                if (relative.is_absolute() or ".." in relative.parts or source == script_src
-                        or not source.is_file() or source.resolve() != source.absolute()):
+                invalid_resource = relative.is_absolute() or ".." in relative.parts or source == script_src
+                if invalid_resource or not source.is_file() or source.resolve() != source.absolute():
                     raise DeliveryStoreError(f"unsafe or missing validator resource: {name}")
                 dest = script_dir / relative
                 dest.parent.mkdir(parents=True, exist_ok=True)

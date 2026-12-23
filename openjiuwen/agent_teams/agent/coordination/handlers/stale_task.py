@@ -125,8 +125,8 @@ class StaleTaskHandler(BaseCoordinationHandler):
         for task in await manager.get_review_tasks(member_name):
             reg = manager.get_delivery_registration(task.task_id)
             key = (scope.request_token, task.task_id, task.review_round)
-            if (not reg or reg.request_token != scope.request_token or key == self._resumed_review
-                    or get_current_time() - task.updated_at < 120_000 or self._round.is_agent_running()):
+            already_handled = not reg or reg.request_token != scope.request_token or key == self._resumed_review
+            if already_handled or get_current_time() - task.updated_at < 120000 or self._round.is_agent_running():
                 continue
             self._resumed_review = key
             await self._round.deliver_input(render_event(

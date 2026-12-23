@@ -1153,6 +1153,17 @@ async def test_gate2_blind_reviewer_isolation_before_acceptance_freeze(env):
                 assert tool_call_skipped(cb), f"expected block for {restricted}"
                 assert "Blind review isolation" in cb.inputs.tool_result.error
 
+            commands = [
+                ("bash", {"command": "cat _draft/a"}),
+                ("execute_cmd", {"cmd": "ls"}),
+                ("execute_code", {"code": "open('_draft/a')"}),
+            ]
+            for name, args in commands:
+                cb = _callback(name, args)
+                await env.reviewer_rail.before_tool_call(cb)
+                assert tool_call_skipped(cb)
+                assert "Blind review isolation" in cb.inputs.tool_result.error
+
             # Reviewer CAN read project inputs and delivery.json
             for allowed in (
                 str(project / "input.csv"),
@@ -1174,6 +1185,10 @@ async def test_gate2_blind_reviewer_isolation_before_acceptance_freeze(env):
             cb_after = _callback("read_file", {"file_path": str(env.tmp_path / "_deliberation" / "decision.md")})
             await env.reviewer_rail.before_tool_call(cb_after)
             assert not tool_call_skipped(cb_after)
+            for name, args in commands:
+                cb = _callback(name, args)
+                await env.reviewer_rail.before_tool_call(cb)
+                assert not tool_call_skipped(cb)
 
 
 @pytest.mark.asyncio

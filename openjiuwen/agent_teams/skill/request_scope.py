@@ -195,7 +195,8 @@ def guard_critic_message(team, session, token, sender, recipients, *, report=Fal
             return ""
         if state.critic_route:
             critic, writer = state.critic_route
-            if report or sender == critic or (sender == writer and (critic in recipients or "*" in recipients)):
+            reply_to_critic = sender == writer and (critic in recipients or "*" in recipients)
+            if report or sender == critic or reply_to_critic:
                 return "Critic exchange closed. No reply or retry. Continue your own assignment."
         elif report:
             state.critic_route = (sender, recipients[0])
@@ -229,12 +230,8 @@ def commit_review_plan(
         won = state.plans.setdefault(reviewer, raw) == raw
         if inserted and won and validator_spec is not None:
             state.validators[reviewer] = dict(validator_spec)
-        elif (
-            not inserted
-            and allow_attach_validator
-            and validator_spec is not None
-            and reviewer not in state.validators
-        ):
+        can_attach = not inserted and allow_attach_validator
+        if can_attach and validator_spec is not None and reviewer not in state.validators:
             state.validators[reviewer] = dict(validator_spec)
             return True
         return won

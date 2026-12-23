@@ -54,13 +54,8 @@ def _safe_relative_path(value: Any, *, field_name: str) -> str:
         raise ValueError(f"{field_name} must be a non-empty relative path")
     raw = value.strip()
     posix = PurePosixPath(raw)
-    if (
-        not posix.parts
-        or posix.is_absolute()
-        or ".." in posix.parts
-        or "\\" in raw
-        or "\x00" in raw
-    ):
+    invalid_path = not posix.parts or posix.is_absolute() or ".." in posix.parts
+    if invalid_path or "\\" in raw or "\x00" in raw:
         raise ValueError(f"unsafe {field_name} path: {raw!r}")
     return posix.as_posix()
 
@@ -343,12 +338,14 @@ def restore_source(store, reg, review_round):
         if old.task_id != reg.task_id or not 0 <= old.review_round < review_round or version(old) != token:
             continue
         source = directory / PAYLOAD_DIR_NAME
-        if (
-            not old.safe
-            or old.blocking_reasons()
-            or directory.is_symlink()
+        unsafe_candidate = not old.safe or old.blocking_reasons() or directory.is_symlink()
+        invalid_location = (
+            unsafe_candidate
             or source.is_symlink()
             or directory != store.candidate_dir(reg.task_id, old.review_round, old.candidate_digest)
+        )
+        if (
+            invalid_location
             or source.resolve() != source.absolute()
             or compute_tree_digest(source) != old.candidate_digest
         ):

@@ -300,7 +300,9 @@ class TeamSkillUseRail(SkillUseRail):
                     body = await self._load_requested_delivery(session)
                     # Loading records the marker after the original scope snapshot.
                     scope = get_active_scope(self.team_name, get_session_id())
-                    protected = scope and (scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL) or {}).get("independent_review")
+                    protected = scope and (scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL) or {}).get(
+                        "independent_review"
+                    )
                 if protected:
                     evidence_review = bool(scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL).get("evidence_review"))
                     body = (body + "\n\n" + instructions(evidence_review=evidence_review)).strip()

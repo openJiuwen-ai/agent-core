@@ -68,9 +68,9 @@ def delivery_snapshot(store: DeliveryStore, team: str, session: str, task_id: st
         "acceptance": [{"id": key, "requirement": value} for key, value in reg.acceptance_plan.items()],
     }
     outcome = store.read_outcome(task_id)
+    matching_task = outcome and latest
     if (
-        outcome
-        and latest
+        matching_task
         and outcome.task_id == task_id
         and (outcome.review_round, outcome.candidate_digest) == (latest["round"], latest["candidateDigest"])
     ):
