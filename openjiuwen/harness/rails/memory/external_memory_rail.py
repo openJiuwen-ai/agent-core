@@ -205,7 +205,9 @@ class ExternalMemoryRail(DeepAgentRail):
 
             async def _shutdown_with_timeout():
                 try:
-                    await asyncio.wait_for(self._provider.shutdown(), timeout=10.0)
+                    # An in-flight initialize must finish before the provider is closed.
+                    async with self._init_lock:
+                        await asyncio.wait_for(self._provider.shutdown(), timeout=10.0)
                 except asyncio.TimeoutError:
                     logger.warning("[ExternalMemoryRail] provider shutdown timed out")
                 except Exception as e:
@@ -226,12 +228,22 @@ class ExternalMemoryRail(DeepAgentRail):
     async def _initialize(self, ctx=None, request_id=None) -> None:
         if self._initialized:
             return
-        async with self._init_lock:
-            if self._initialized:
+        shutdown_task = self._shutdown_task
+        # Shutdown also takes the init lock, so wait outside it.
+        if shutdown_task is not None and not shutdown_task.done():
+            owner = shutdown_task.get_loop()
+            if owner is asyncio.get_running_loop():
+                await asyncio.shield(shutdown_task)
+            elif owner.is_closed():
+                # An interrupted shutdown may still hold the old loop's lock.
+                self._init_lock = asyncio.Lock()
+            else:
+                logger.warning("[ExternalMemoryRail] shutdown pending on another loop, skipping initialization")
                 return
-            # A reused rail must not let an old shutdown close the newly initialized provider.
-            while self._shutdown_task is not None and not self._shutdown_task.done():
-                await asyncio.shield(self._shutdown_task)
+
+        async with self._init_lock:
+            if self._initialized or self._shutdown_task is not shutdown_task:
+                return
             self._shutdown_task = None
             try:
                 emit_timing("memory_init_start", ctx=ctx, request_id=request_id, session_id=self._session_id)
@@ -241,6 +253,8 @@ class ExternalMemoryRail(DeepAgentRail):
                     session_id=self._session_id,
                     thread_id=self._thread_id,
                 )
+                if self._shutdown_task is not None:  # Unregistered while initialize was running.
+                    return
                 self._initialized = True
                 emit_timing("memory_init_end", ctx=ctx, request_id=request_id,
                             session_id=self._session_id, provider=self._provider.name)

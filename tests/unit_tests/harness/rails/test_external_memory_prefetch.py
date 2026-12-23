@@ -307,14 +307,24 @@ def test_uninit_cleans_all_resources_even_if_prefetch_loop_is_closed(closed_loop
 @pytest.mark.asyncio
 async def test_uninit_schedules_one_shutdown_without_blocking_the_loop():
     rail, provider = make_rail()
-    provider.shutdown = AsyncMock()
-    agent = MockAgent()
+    started, release = asyncio.Event(), asyncio.Event()
 
-    # Catch a synchronous wait without stalling the test for the 15-second timeout.
+    async def slow_shutdown():
+        started.set()
+        await release.wait()
+
+    provider.shutdown = AsyncMock(side_effect=slow_shutdown)
+    agent = MockAgent()
+    loop = asyncio.get_running_loop()
+    start = loop.time()
     with patch("concurrent.futures.Future.result") as blocking_wait:
         rail.uninit(agent)
-        rail.uninit(agent)
     blocking_wait.assert_not_called()
+    assert loop.time() - start < 0.1
+    await asyncio.wait_for(started.wait(), timeout=2)
+    rail.uninit(agent)
+    assert not rail._shutdown_task.done()
+    release.set()
     await asyncio.wait_for(rail._shutdown_task, timeout=2)
     provider.shutdown.assert_awaited_once()
 
@@ -338,5 +348,55 @@ async def test_reinitialization_waits_for_shutdown_even_if_first_waiter_is_cance
     provider.initialize.assert_not_awaited()
     release.set()
     await asyncio.wait_for(retry, timeout=2)
+    provider.initialize.assert_awaited_once()
+    assert rail._initialized
+
+
+@pytest.mark.asyncio
+async def test_uninit_during_initialize_does_not_republish_ready_and_reuse_works():
+    rail, provider = make_rail()
+    rail._initialized = False
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_initialize(**kwargs):
+        entered.set()
+        await release.wait()
+
+    provider.initialize = AsyncMock(side_effect=slow_initialize)
+    provider.shutdown = AsyncMock()
+
+    init = asyncio.create_task(rail._initialize())
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    queued = asyncio.create_task(rail._initialize())
+    await asyncio.sleep(0)
+    rail.uninit(MockAgent())
+    await asyncio.sleep(0)
+    provider.shutdown.assert_not_awaited()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(init, queued, rail._shutdown_task), timeout=2)
+    assert not rail._initialized
+    provider.initialize.assert_awaited_once()
+    provider.shutdown.assert_awaited_once()
+
+    await rail._initialize()
+    assert rail._initialized and provider.initialize.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_reuse_waits_for_owner_or_recovers_after_close():
+    rail, provider = make_rail()
+    rail._initialized = False
+    provider.initialize = AsyncMock()
+    owner = asyncio.new_event_loop()
+    try:
+        rail._shutdown_task = owner.create_future()
+        await rail._initialize()
+        provider.initialize.assert_not_awaited()
+    finally:
+        owner.close()
+
+    # The closed loop cannot finish its shutdown or release its lock.
+    await rail._init_lock.acquire()
+    await asyncio.wait_for(rail._initialize(), timeout=2)
     provider.initialize.assert_awaited_once()
     assert rail._initialized
