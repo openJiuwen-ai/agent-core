@@ -46,16 +46,33 @@ async def test_save_agent_step_writes_key_without_ttl(cp):
 @pytest.mark.asyncio
 async def test_step_methods_exist_and_delegate(cp):
     session = make_session()
-    # save writes a durable record; the rest delegate without raising.
     await cp.save_agent_step(session, iteration=0, query="q")
+    # On a live run there is no pending resume point: begin/peek return None
+    # but still delegate without error. settle/forget/end also delegate.
+    assert cp.peek_agent_step_resume(session) is None
+    assert cp.begin_agent_steps(session) is None
     cp.settle_agent_steps(session)
     cp.forget_agent_steps(session.session_id())
-    cp.begin_agent_steps(session)
-    cp.peek_agent_step_resume(session)
     await cp.end_agent_steps(session, interrupted=False)
 
     prefix = cp._step_storage._prefix(session.session_id(), "agent-1")
     assert await cp._redis_store.get_by_prefix(prefix)
+
+
+@pytest.mark.asyncio
+async def test_settle_marks_replayed_resume_pending_idle(store):
+    writer = make_session()
+    cp = RedisCheckpointer(store)
+    await cp.save_agent_step(writer, iteration=0, query="q")
+
+    reader = make_session()
+    restarted = RedisCheckpointer(store)
+    await restarted.pre_agent_execute(reader, None)  # replayed -> resume_pending
+    assert restarted._step_storage.status(reader) == "resume_pending"
+
+    restarted.settle_agent_steps(reader)
+    assert restarted._step_storage.status(reader) == "idle"
+    assert restarted.peek_agent_step_resume(reader) is None
 
 
 @pytest.mark.asyncio
@@ -68,6 +85,9 @@ async def test_pre_recovers_step_resume_point(store):
     restarted = RedisCheckpointer(store)
     await restarted.pre_agent_execute(reader, None)
     assert restarted.peek_agent_step_resume(reader) == StepResume(iteration=0, query="q")
+    # begin consumes the recovered resume point exactly once.
+    assert restarted.begin_agent_steps(reader) == StepResume(iteration=0, query="q")
+    assert restarted.peek_agent_step_resume(reader) is None
 
 
 @pytest.mark.asyncio
