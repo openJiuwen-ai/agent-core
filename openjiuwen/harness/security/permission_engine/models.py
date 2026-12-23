@@ -56,6 +56,8 @@ class PermissionResult:
     external_paths: list[str] | None = None
     matches: tuple[PermissionMatch, ...] = ()
     targets: tuple[PermissionMatch, ...] = ()
+    # Host-only context used by approval/resume flows; never populated from tool arguments.
+    metadata: dict[str, Any] | None = None
 
     @property
     def is_allowed(self) -> bool:

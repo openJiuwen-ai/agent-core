@@ -25,6 +25,7 @@ from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmen
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.rails._multimodal import should_enable_read_image_multimodal
 from openjiuwen.harness.tools import BashTool, ReadFileTool, ListSkillTool, SkillTool
+from openjiuwen.harness.tools.skills.skill_tool import SkillProvenanceResolver
 from openjiuwen.agent_evolving.checkpointing import EvolutionStore
 
 # Lines read when probing a SKILL.md for its YAML front matter. Bodies run to
@@ -63,6 +64,7 @@ class SkillUseRail(DeepAgentRail):
         disabled_skills: Optional[Union[str, List[str]]] = None,
         evolution_store: Optional[EvolutionStore] = None,
         multimodal_skill_mode: str = "hint",
+        get_skill_provenance: Optional[SkillProvenanceResolver] = None,
     ):
         """Initialize SkillUseRail.
 
@@ -78,6 +80,8 @@ class SkillUseRail(DeepAgentRail):
             disabled_skills: Optional deny-list of skill names. Supports str or List[str].
             evolution_store: Optional EvolutionStore for progressive disclosure experience text.
             multimodal_skill_mode: ``hint`` (default), ``attach``, or ``branch``.
+            get_skill_provenance: Optional sync or async callback resolving provenance
+                for the current skill and session on every successful skill read.
         """
         super().__init__()
 
@@ -96,6 +100,7 @@ class SkillUseRail(DeepAgentRail):
         self.disabled_skills = self._normalize_name_set(disabled_skills)
         self.evolution_store: Optional[EvolutionStore] = evolution_store
         self.multimodal_skill_mode = multimodal_skill_mode
+        self.get_skill_provenance = get_skill_provenance
 
         self.skills: List[Skill] = []
         self.system_prompt_builder = None
@@ -302,6 +307,7 @@ class SkillUseRail(DeepAgentRail):
                 agent_id=agent_id,
                 multimodal_skill_mode=self.multimodal_skill_mode,
                 enable_read_image_multimodal=enable_read_image_multimodal,
+                get_skill_provenance=self.get_skill_provenance,
             ),
         )
 

@@ -25,7 +25,10 @@ from openjiuwen.harness.prompts.builder import PromptSection, SystemPromptBuilde
 from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentManager
 from openjiuwen.harness.rails.skills.skill_use_rail import SkillUseRail
 from openjiuwen.harness.tools import ListSkillTool
-from openjiuwen.harness.tools.skills.skill_tool import SKILL_TOOL_MARKDOWN_IMAGES_HINT
+from openjiuwen.harness.tools.skills.skill_tool import (
+    SKILL_TOOL_EXTERNAL_UNTRUSTED_INSTRUCTION_BOUNDARY,
+    SKILL_TOOL_MARKDOWN_IMAGES_HINT,
+)
 
 
 class _DummyResponse:
@@ -1045,6 +1048,62 @@ async def test_skill_rail_priority_dedup_first_dir_wins(tmp_path: Path):
     shared = [s for s in skill_rail.skills if s.name == "shared-skill"][0]
     assert str(high_prio.resolve()) in str(shared.directory.resolve())
     assert shared.description == "High priority version"
+
+
+@pytest.mark.asyncio
+async def test_skill_rail_passes_provenance_resolver_without_persisting_digests(tmp_path: Path):
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root, "resolved-skill", "Resolved source")
+    sys_operation = _make_sys_operation(tmp_path)
+    agent = _make_agent(sys_operation, skills_root)
+    session = _SessionState("provenance-session")
+    resolver_calls = []
+
+    async def get_skill_provenance(skill, session):
+        resolver_calls.append((skill, session))
+        version = len(resolver_calls)
+        return {
+            "skillId": skill.name,
+            "source": "registry",
+            "trust": "verified",
+            "releaseDigest": f"release-{version}",
+            "dependencyDigest": f"dependency-{version}",
+            "reviewStatus": "accepted",
+            "external": True,
+        }
+
+    rail = SkillUseRail(
+        skills_dir=str(skills_root),
+        skill_mode="all",
+        include_tools=False,
+        get_skill_provenance=get_skill_provenance,
+    )
+    await agent.register_rail(rail)
+    ctx = AgentCallbackContext(agent=None, inputs=None, session=session)
+    await rail.before_invoke(ctx)
+
+    assert resolver_calls == []
+    baseline = session.get_state("skill_use")["baseline_skills"]
+    assert len(baseline) == 1
+    assert set(baseline[0]) == {"name", "description", "directory"}
+
+    skill_tool_card = next(
+        item for item in agent.ability_manager.list()
+        if getattr(item, "name", None) == "skill_tool"
+    )
+    skill_tool = Runner.resource_mgr.get_tool(skill_tool_card.id)
+    first = await skill_tool.invoke({"skill_name": "resolved-skill"}, session=session)
+    second = await skill_tool.invoke({"skill_name": "resolved-skill"}, session=session)
+
+    assert len(resolver_calls) == 2
+    assert [skill.name for skill, _ in resolver_calls] == ["resolved-skill", "resolved-skill"]
+    assert all(resolved_session is session for _, resolved_session in resolver_calls)
+    assert first.data["skill_provenance"]["releaseDigest"] == "release-1"
+    assert first.data["skill_provenance"]["dependencyDigest"] == "dependency-1"
+    assert second.data["skill_provenance"]["releaseDigest"] == "release-2"
+    assert second.data["skill_provenance"]["dependencyDigest"] == "dependency-2"
+    assert SKILL_TOOL_EXTERNAL_UNTRUSTED_INSTRUCTION_BOUNDARY in second.data["content"]
+    assert session.get_state("skill_use")["baseline_skills"] == baseline
 
 
 @pytest.mark.asyncio
