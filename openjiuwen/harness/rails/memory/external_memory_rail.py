@@ -11,7 +11,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional
 
-from opentelemetry import context as otel_context
 from opentelemetry import trace
 
 from openjiuwen.core.common.logging import logger
@@ -99,7 +98,11 @@ def _memory_root(request_id: Optional[str] = None) -> Optional[trace.Span]:
     # Capture before scheduling or waiting. The request may end before the task starts.
     with suppress(Exception):
         root = get_bound_root_span()
-        if request_id is None or (root is not None and root.attributes.get(OJ_REQUEST_ID) == request_id):
+        if root is None or request_id is None:
+            return root
+        # Team roots may carry the request ID only in the current binding.
+        owner = root.attributes.get(OJ_REQUEST_ID) or get_current_request_id()
+        if request_id and owner == request_id:
             return root
     return None
 
@@ -137,9 +140,6 @@ def _memory_span(name: str, root: Optional[trace.Span]):
         # Keep plugin events off an unrelated outer span when recording is unavailable.
         with suppress(Exception):
             stack.enter_context(bind_root_span_context(None, session_id="", request_id=""))
-        with suppress(Exception):
-            token = otel_context.attach(trace.set_span_in_context(trace.INVALID_SPAN))
-            stack.callback(otel_context.detach, token)
 
     try:
         yield span

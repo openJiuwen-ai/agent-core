@@ -371,3 +371,20 @@ async def test_prepared_recall_reuses_one_search_only_under_the_matching_root(tr
         assert not searches
     assert not root.events
     rail._finish_prefetch(ctx)
+
+
+async def test_root_without_request_id_backfills_only_on_matching_evidence(traces):
+    _, exporter, _, tracer = traces
+    provider = MockMemoryProvider()
+    provider.prefetch_on_invoke = True
+    rail = ExternalMemoryRail(provider)
+    with tracer.start_span("team") as root, bind_root_span_context(root, session_id="same", request_id="A"):
+        for request_id in ("A", "B"):
+            rail.prepare_recall(request_id, "hello")
+            entry = rail._prepared[request_id]
+            await entry.init
+            await asyncio.wait_for(entry.state.task, timeout=2)
+            await rail.discard_prepared_recall(request_id)
+        (search,) = _spans(exporter, "search_memory")
+        assert search.parent == root.context
+        assert search.attributes[OJ_REQUEST_ID] == "A"

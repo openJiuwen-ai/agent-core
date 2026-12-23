@@ -28,6 +28,7 @@ contribution belongs to.
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -695,6 +696,10 @@ class AgentObservabilityRail(DeepAgentRail):
                 output_attribute_keys=decoration.output_attribute_keys,
                 otel_token=otel_token,
             ).attach(ctx)
+            # An interrupted BEFORE_INVOKE skips after_invoke.
+            cleanup = getattr(ctx, "_invoke_cleanup", None)
+            if cleanup is not None:
+                cleanup.callback(self._close_invoke, ctx, abandoned=True)
             # Published for ``before_task_iteration``: an agent that gets both
             # hooks nests its iterations under this span.
             self._open_invoke_span = span
@@ -711,21 +716,23 @@ class AgentObservabilityRail(DeepAgentRail):
             logger.warning("[AgentObservability] before_invoke failed: %s", exc)
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
+        self._close_invoke(ctx)
+
+    def _close_invoke(self, ctx: AgentCallbackContext, *, abandoned: bool = False) -> None:
         scope = AgentSpanScope.detach(ctx)
+        exception = sys.exception() if abandoned else ctx.exception
         try:
-            self._close_react_step(exception=ctx.exception)
+            self._close_react_step(exception=exception)
             if scope is None or scope.kind != AgentSpanScope.KIND_INVOKE:
                 # before_invoke skipped (multi-round path) — nothing to close.
                 return
             if scope.span is self._open_invoke_span:
                 self._open_invoke_span = None
 
-            output = None
-            inputs = getattr(ctx, "inputs", None)
-            if inputs is not None:
-                output = getattr(inputs, "result", None)
-
-            scope.close(output=output, exception=ctx.exception)
+            output = None if abandoned else getattr(ctx.inputs, "result", None)
+            if abandoned and scope.span.is_recording():
+                mark_span_forced_close(scope.span, "invoke_enter_aborted")
+            scope.close(output=output, exception=exception)
 
             logger.debug(
                 "[AgentObservability] invoke span closed: name=%s", scope.span.name

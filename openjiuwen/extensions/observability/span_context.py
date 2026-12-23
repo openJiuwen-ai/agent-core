@@ -8,14 +8,14 @@ from __future__ import annotations
 import json
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterator, cast
 
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
-from opentelemetry.trace import Span
+from opentelemetry.trace import INVALID_SPAN, Span, use_span
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.call_scope import get_current_llm_call_id
@@ -756,8 +756,9 @@ def bind_root_span_context(
     Omitting *request_id* or passing None keeps the original behavior: a
     missing span or empty session is a no-op and the current request binding
     is left untouched. An explicit request id binds the root, its session, and
-    the request together; a None span clears all three for this context.
-    Everything bound here is reset on exit.
+    the request together; a None span stores INVALID_SPAN so fallback lookups
+    stay disabled. A cleared or expired binding also isolates the inherited
+    OTel current span and agent/tool span state. Everything is reset on exit.
     """
     sid = _normalize_session_id(session_id)
     if request_id is None and (span is None or not sid):
@@ -765,19 +766,29 @@ def bind_root_span_context(
         return
 
     if span is None:
-        sid = ""
         request_id = ""
+        span = INVALID_SPAN
 
-    span_token = _root_span_ctx.set(span)
-    session_token = _root_session_ctx.set(sid)
-    request_token = _current_request_ctx.set(request_id) if request_id is not None else None
-    try:
+    with ExitStack() as stack:
+        stack.callback(_root_span_ctx.reset, _root_span_ctx.set(span))
+        stack.callback(_root_session_ctx.reset, _root_session_ctx.set(sid))
+        if request_id is not None:
+            stack.callback(_current_request_ctx.reset, _current_request_ctx.set(request_id))
+        if not span.is_recording():
+            stack.callback(_current_agent_span.reset, _current_agent_span.set(None))
+            stack.callback(_tool_span_map.reset, _tool_span_map.set({}))
+            stack.enter_context(use_span(INVALID_SPAN))
         yield
-    finally:
-        if request_token is not None:
-            _current_request_ctx.reset(request_token)
-        _root_session_ctx.reset(session_token)
-        _root_span_ctx.reset(span_token)
+
+
+def root_fallback_disabled(session_id: str | None = None) -> bool:
+    """A cleared or expired binding cannot borrow its session's next root."""
+    bound = _root_span_ctx.get()
+    if bound is None or bound.is_recording():
+        return False
+    # A caller can still explicitly look up a different session.
+    sid = _root_session_ctx.get()
+    return not sid or not session_id or session_id == sid
 
 
 def get_root_span(*, session_id: str | None = None) -> Span | None:
@@ -791,6 +802,9 @@ def get_root_span(*, session_id: str | None = None) -> Span | None:
         session_matches = not requested_sid or not contextual_sid or contextual_sid == requested_sid
         if session_matches:
             return contextual
+
+    if root_fallback_disabled(session_id):
+        return None
 
     with _root_registry_lock:
         if requested_sid:

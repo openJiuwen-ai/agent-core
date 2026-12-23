@@ -122,6 +122,31 @@ def test_unregister_leaves_a_replacement_registered_under_the_same_session() -> 
         agent_span_context.reset_run_root_spans()
 
 
+def test_explicit_binding_blocks_the_run_registry_fallback() -> None:
+    from opentelemetry.trace import get_current_span, use_span
+
+    agent_span_context.install_root_span_fallback()
+    shared_span_context.reset_state()
+    with _root_span("B") as successor:
+        agent_span_context.register_run_root_span(successor, session_id="same")
+        shared_span_context.set_root_span(successor, session_id="same")
+        try:
+            with use_span(successor):
+                with shared_span_context.bind_root_span_context(None, session_id="", request_id=""):
+                    assert shared_span_context.get_root_span(session_id="same") is None
+                    assert shared_span_context.get_root_span() is None
+                    assert not get_current_span().get_span_context().is_valid
+                assert get_current_span() is successor
+            old = _root_span("A")
+            with shared_span_context.bind_root_span_context(old, session_id="same", request_id="A"):
+                old.end()
+                assert shared_span_context.get_root_span(session_id="same") is None
+            assert shared_span_context.get_root_span(session_id="same") is successor
+        finally:
+            agent_span_context.reset_run_root_spans()
+            shared_span_context.reset_state()
+
+
 def test_fallback_install_is_idempotent() -> None:
     """A second install must not stack wrappers around the shared accessor."""
     agent_span_context.install_root_span_fallback()

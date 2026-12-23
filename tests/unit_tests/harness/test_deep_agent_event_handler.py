@@ -458,3 +458,35 @@ async def test_submit_round_waits_until_input_handler_finishes() -> None:
         handler._round_id: handler._task_manager.added_tasks[0].task_id
     }
     controller._event_queue.publish_event.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_input_skips_ended_round_but_not_untagged() -> None:
+    """A cancelled/replaced round's queued input must not start executing."""
+    agent = _make_agent()
+    handler = TaskLoopEventHandler(agent)
+    fake_tm = FakeTaskManager()
+    handler._task_manager = fake_tm
+
+    def _inputs(round_id=None):
+        event = InputEvent.from_user_input("stale")
+        if round_id is not None:
+            event.metadata = {"_handler_round_id": round_id}
+        return EventHandlerInput.model_construct(
+            event=event, session=FakeSession()
+        )
+
+    round_a = handler.prepare_round()
+    handler.prepare_round()  # B replaces A before A's input is dispatched
+    ack = await handler.handle_input(_inputs(round_a))
+    assert ack["status"] == "stale_round_skipped"
+
+    handler._current_future.set_result({"error": "cancelled"})
+    ack = await handler.handle_input(_inputs(handler._round_id))
+    assert ack["status"] == "stale_round_skipped"
+    assert fake_tm.added_tasks == []
+
+    # Untagged events (independent/spawn/no-round) still submit.
+    ack = await handler.handle_input(_inputs())
+    assert ack["status"] == "submitted"
+    assert len(fake_tm.added_tasks) == 1

@@ -313,17 +313,14 @@ class TaskLoopEventHandler(EventHandler):
         event = inputs.event
         session = inputs.session
 
-        # Read round_id from event metadata (set by
-        # the publisher in _run_task_loop_core BEFORE
-        # publish_event_async). Falls back to current
-        # _round_id when key is absent.
-        current_round = (
-            event.metadata.get(
-                "_handler_round_id", self._round_id
-            )
-            if event.metadata
-            else self._round_id
-        )
+        # Cancellation can precede task registration. Never resubmit an ended round.
+        current_round = (event.metadata or {}).get("_handler_round_id")
+        if current_round is None:
+            current_round = self._round_id
+        elif current_round != self._round_id or (
+            self._current_future is not None and self._current_future.done()
+        ):
+            return {"status": "stale_round_skipped"}
 
         # Extract query from InputEvent
         query = self._extract_query(event)
