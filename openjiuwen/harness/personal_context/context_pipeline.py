@@ -13,7 +13,6 @@ import contextlib
 import hashlib
 import json
 import math
-import ntpath
 import os
 import posixpath
 import re
@@ -28,6 +27,7 @@ from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Collection, Iterable, Mapping, NoReturn, Sequence, TypeVar, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -79,6 +79,7 @@ from openjiuwen.harness.personal_context.path_safety import (
     service_storage_segment,
     service_storage_segment_is_safe,
     validate_service_id,
+    windows_extended_path_text,
 )
 from openjiuwen.harness.personal_context.path_safety import (
     portable_context_segment_is_safe as _portable_context_segment_is_safe,
@@ -1223,16 +1224,11 @@ def _digest(value: str) -> str:
 
 
 def _extended_path(path: Path) -> Path:
+    """Keep the filesystem adapter local; share only the Windows spelling rules."""
+
     if os.name != "nt":
         return path
-    absolute = str(path.absolute())
-    if absolute.startswith("\\\\?\\"):
-        return Path(absolute)
-    if absolute.startswith("\\\\"):
-        return Path(ntpath.join("\\\\?\\UNC", absolute[2:]))
-    drive, tail = ntpath.splitdrive(absolute)
-    namespace_root = f"\\\\?\\{drive}\\"
-    return Path(ntpath.join(namespace_root, tail.lstrip("\\/")))
+    return Path(windows_extended_path_text(str(path.absolute())))
 
 
 def _path_exists(path: Path) -> bool:
@@ -1973,6 +1969,70 @@ def _over_limit_reduction_instruction(entries: Sequence[str], *, omitted: int = 
     )
 
 
+def _direct_context_children(root: Path) -> set[str]:
+    if not _path_is_dir(root):
+        return set()
+    return {
+        path.name for path in _extended_path(root).iterdir()
+        if _path_is_dir(path) and not _path_is_link_or_reparse(path)
+    }
+
+
+def _collection_overflow_check(
+    *,
+    planned_scopes: dict[str, frozenset[str]],
+    source_root: Path,
+    final_context_root: Path,
+    source_ids: set[str],
+    alias_targets: Mapping[str, str] | None,
+) -> Callable[..., bool]:
+    """Bind a one-run allowance to planner evidence and actual new-source output."""
+
+    def check(
+        root: Path, directory: Path, *, baseline: Path,
+        baseline_directory: str, limit: int, moved: Mapping[str, str] | None,
+    ) -> bool:
+        relative = directory.relative_to(root).as_posix()
+        planned = planned_scopes.get(relative)
+        if planned is None or (baseline_directory or ".") != relative:
+            return False
+        before = _direct_context_children(baseline / relative)
+        after = _direct_context_children(directory)
+        if before != set(planned) or len(before) > limit:
+            return False
+        if not limit < len(after) <= limit + (limit + 4) // 5 or not before <= after:
+            return False
+        added = after - before
+        scope = PurePosixPath(relative)
+        for old, new in (moved or {}).items():
+            destination = PurePosixPath(new)
+            if scope in destination.parents:
+                tail = destination.relative_to(scope).parts
+                if len(tail) > 1 and tail[0] in added and _path_is_file(baseline / old):
+                    return False
+        for child in added:
+            pages = set()
+            for path in _walk_tree_paths(directory / child):
+                if not _path_is_file(path):
+                    continue
+                if path.suffix.casefold() == ".md" and path.name.casefold() != "description.md":
+                    pages.add(path.relative_to(root).as_posix())
+            represented = False
+            for page in pages:
+                sources = _source_ids_reachable_from_page(
+                    root, final_context_root=final_context_root, source_root=source_root,
+                    page_relative=page, alias_targets=alias_targets, result_pages=pages,
+                )
+                if sources & source_ids:
+                    represented = True
+                    break
+            if not represented:
+                return False
+        return True
+
+    return check
+
+
 def _validate_context_capacities(
     context_root: Path,
     *,
@@ -1985,6 +2045,7 @@ def _validate_context_capacities(
     relocations: Mapping[str, str] | None = None,
     baseline_path_by_candidate: Mapping[str, str] | None = None,
     governance_sink: list[dict[str, str]] | None = None,
+    first_overflow_check: Callable[..., bool] | None = None,
 ) -> None:
     """Validate direct page and child-directory capacities throughout Context."""
 
@@ -2071,7 +2132,17 @@ def _validate_context_capacities(
             if baseline_subdirectories is not None:
                 allowed_subdirectories = max(allowed_subdirectories, baseline_subdirectories)
             if subdirectories > allowed_subdirectories:
-                exceed("subdirectory", directory, subdirectories, max_subdirectories, baseline_subdirectories)
+                relative = _relative_directory(context_root, directory)
+                original = sources.get(relative) if sources is not None else None
+                buffered = (
+                    first_overflow_check is not None and baseline_root is not None and original is not None
+                    and first_overflow_check(
+                        context_root, directory, baseline=baseline_root,
+                        baseline_directory=original, limit=max_subdirectories, moved=relocations,
+                    )
+                )
+                if not buffered:
+                    exceed("subdirectory", directory, subdirectories, max_subdirectories, baseline_subdirectories)
             record_pending("subdirectories", directory, subdirectories, max_subdirectories, baseline_subdirectories)
 
 
@@ -3753,6 +3824,7 @@ async def _finalize_semantic_context_hybrid(
     capacity_baseline_root: Path | None = None,
     capacity_relocations: Mapping[str, str] | None = None,
     capacity_baseline_path_by_candidate: Mapping[str, str] | None = None,
+    first_overflow_check: Callable[..., bool] | None = None,
 ) -> set[str]:
     if refresh_related_documents:
         changed = await _refresh_related_documents_hybrid(context_root, embed_texts=embed_texts)
@@ -3775,6 +3847,7 @@ async def _finalize_semantic_context_hybrid(
         _validate_description_coverage(context_root, repairable=True, changed_paths=validation_paths)
         _validate_context_capacities(
             context_root,
+            first_overflow_check=first_overflow_check,
             max_pages_per_directory=max_pages_per_directory,
             max_subdirectories_per_directory=max_subdirectories_per_directory,
             repairable=True,
@@ -6093,7 +6166,9 @@ def _apply_context_reclustering(
         validated[old_relative] = old_path
         targets[old_relative] = new_path
 
-    staged_root = Path(tempfile.mkdtemp(prefix=".personal-context-recluster-", dir=str(context_root.parent)))
+    staged_root = Path(tempfile.mkdtemp(
+        prefix=".personal-context-recluster-", dir=str(_extended_path(context_root.parent)),
+    ))
     staged: dict[str, Path] = {}
     rewritten: dict[str, bytes] = {}
     description_mapping = _recluster_description_mapping(context_root, mapping=mapping)
@@ -7680,7 +7755,7 @@ def _rename_balanced_directories(
         )
         if updated != markdown or new != old:
             rewritten[new] = updated.encode("utf-8")
-    staged = Path(tempfile.mkdtemp(prefix=".personal-context-directory-", dir=str(context_root.parent)))
+    staged = Path(tempfile.mkdtemp(prefix=".personal-context-directory-", dir=str(_extended_path(context_root.parent))))
     try:
         for index, old in enumerate(sorted(mapping)):
             _replace_path(context_root / old, staged / f"{index}.md")
@@ -9248,8 +9323,7 @@ class ContextPipelineService:
                 for document in documents_value:
                     if isinstance(document, dict):
                         document["actual_profile"] = actual_profile
-            completed_ids = {str(document["logical_id"]) for document in _processed_documents(processed)}
-            completed_ids.update(_processed_deleted_ids(processed))
+            completed_ids = _completed_document_ids(processed)
             cursor_builder = (publication_plan or {}).get("cursor_builder")
             if callable(cursor_builder):
                 processed["_publication_cursor"] = cursor_builder(completed_ids)
@@ -9272,8 +9346,7 @@ class ContextPipelineService:
                 update_lock_held=baseline_root is None,
             )
             state["status"] = "published"
-            completed_ids = {str(document["logical_id"]) for document in _processed_documents(processed)}
-            completed_ids.update(_processed_deleted_ids(processed))
+            completed_ids = _completed_document_ids(processed)
             outcome = {
                 "completed_ids": completed_ids,
                 "errors": {
@@ -9282,6 +9355,21 @@ class ContextPipelineService:
                 },
                 "auxiliary_errors": processed.get("_organization_auxiliary_errors", []),
             }
+            audit_status = _collection_audit_status(processed)
+            if audit_status:
+                outcome["collection_audit"] = audit_status
+            if actual_profile == "agent" and completed_ids and self._result_callback is not None:
+                # Only hand off immutable publication facts here. Discovery,
+                # model probes and maintenance registration happen AFTER the
+                # enclosing collection has settled and released its slot.
+                with contextlib.suppress(Exception):
+                    self._result_callback(service_id, run_id, {"_local_maintenance": {
+                        "source_ids": [logical_sources[p] for p in completed_ids if p in logical_sources],
+                        "failed_source_ids": [
+                            value for key, value in logical_sources.items() if key not in completed_ids
+                        ],
+                        "history": processed.get("_agent_history"),
+                    }})
         except (asyncio.CancelledError, Timeout):
             if state.get("status") != "published":
                 await _cancel_safe_to_thread(self._restore_run_checkpoint, sandbox)
@@ -9298,6 +9386,9 @@ class ContextPipelineService:
             if input_ids:
                 errors = processed.get("_organization_errors", {})
                 outcome["errors"] = {logical_id: errors.get(logical_id, error) for logical_id in input_ids}
+                audit_status = _collection_audit_status(processed)
+                if audit_status:
+                    outcome["collection_audit"] = audit_status
             else:
                 await self._cleanup_run_state(key)
                 raise
@@ -9951,8 +10042,16 @@ class ContextPipelineService:
             "source_link_book": collect_source_link_book(documents),
         }
 
+    def maintenance_recluster_hooks(
+        self, sandbox: Path, relocations: dict[str, str],
+    ) -> tuple[_ReclusterPlan, _ReclusterApply]:
+        """Bind the same pipeline tools to an independent maintenance sandbox."""
+        return self._agent_recluster_hooks(sandbox, relocations)
+
     def _agent_recluster_hooks(
-        self, sandbox: Path, relocations: dict[str, str] | None = None,
+        self, sandbox: Path, relocations: dict[str, str] | None = None, *,
+        planned_scopes: dict[str, frozenset[str]] | None = None,
+        baseline_root: Path | None = None,
     ) -> tuple[_ReclusterPlan, _ReclusterApply]:
         """Bind the recluster_context tool to this run's sandbox and embedder."""
 
@@ -9966,7 +10065,7 @@ class ContextPipelineService:
             scope_paths: Sequence[str],
             group_names: Sequence[str] | None = None,
         ) -> Mapping[str, object]:
-            return await _agent_recluster_plan(
+            result = await _agent_recluster_plan(
                 context_root,
                 scope_paths,
                 embed_texts=embed_texts,
@@ -9974,8 +10073,40 @@ class ContextPipelineService:
                 max_subdirectories_per_directory=max_subdirectories,
                 group_names=group_names,
             )
+            if planned_scopes is not None and baseline_root is not None and len(scope_paths) == 1:
+                def record_plan() -> None:
+                    scope = _agent_recluster_scope_roots(context_root, scope_paths)[0]
+                    relative = scope.relative_to(context_root).as_posix()
+                    planned_scopes.pop(relative, None)
+                    if group_names is not None:
+                        return
+                    mapping = cast(Mapping[str, str], result["mapping"])
+                    try:
+                        if mapping:
+                            _preflight_agent_recluster_mapping(context_root, mapping, [scope])
+                    except (BaseError, ValueError):
+                        return
+                    children = _direct_context_children(scope)
+                    projected = set(children)
+                    for old in mapping:
+                        path = PurePosixPath(old)
+                        if path.parent.as_posix() == relative and path.suffix.casefold() != ".md":
+                            projected.discard(path.name)
+                    for destination in mapping.values():
+                        tail = PurePosixPath(destination).relative_to(PurePosixPath(relative))
+                        if len(tail.parts) > 1 or tail.suffix.casefold() != ".md":
+                            projected.add(tail.parts[0])
+                    if len(children) >= max_subdirectories and (
+                        len(projected) > max_subdirectories
+                        or len(projected) == len(children) == max_subdirectories
+                    ):
+                        planned_scopes[relative] = frozenset(_direct_context_children(baseline_root / relative))
+                await _cancel_safe_to_thread(record_plan)
+            return result
 
         async def apply(mapping: Mapping[str, str], scope_paths: Sequence[str]) -> set[str]:
+            if planned_scopes is not None:
+                planned_scopes.clear()
             return await _agent_recluster_apply(
                 context_root,
                 mapping,
@@ -10029,11 +10160,6 @@ class ContextPipelineService:
                     "PersonalContext filesystem capacity_exempt_due_to_agent_fallback=true actual_profile=%s",
                     profile,
                 )
-
-        def original_page_paths() -> Mapping[str, str]:
-            if not relocations:
-                return baseline_path_by_candidate
-            return {**baseline_path_by_candidate, **{new: old for old, new in relocations.items()}}
 
         async def prepare_context_baseline(
             candidate_context: Path,
@@ -10141,11 +10267,33 @@ class ContextPipelineService:
             await _cancel_safe_to_thread(_snapshot_managed_files, sandbox / "materialized-source")
             if materialized_path is not None else None
         )
-        for candidate in profiles:
+
+        async def attempt_profile(candidate: str) -> str | None:
+            """Run one profile with its own validator, recovery and cleanup state."""
+
+            def original_page_paths() -> Mapping[str, str]:
+                if not relocations:
+                    return baseline_path_by_candidate
+                return {**baseline_path_by_candidate, **{new: old for old, new in relocations.items()}}
+
+            processed.pop("_collection_audit", None)
+            processed.pop("_agent_history", None)
+            processed.pop("_first_overflow_check", None)
+            planned_scopes: dict[str, frozenset[str]] = {}
+            first_overflow_check = (
+                _collection_overflow_check(
+                    planned_scopes=planned_scopes, source_root=self._source_meta_root,
+                    final_context_root=self._context_root, source_ids=set(effective_source_ids.values()),
+                    alias_targets=alias_targets,
+                ) if candidate == "agent" else None
+            )
+            if first_overflow_check is not None:
+                processed["_first_overflow_check"] = first_overflow_check
             stage_documents = _processed_documents(processed)
             validate_agent_result = None
             completed_candidate = None
             completed_relocations: dict[str, str] = {}
+            completed_overflow_scopes: dict[str, frozenset[str]] = {}
             completed_integrity_error: BaseException | None = None
             agent_start: Path | None = None
             rollback_candidate: Path | None = None
@@ -10319,7 +10467,8 @@ class ContextPipelineService:
                             "inputs/deleted/; "
                             "read it only when needed for organizing the candidate and do not copy the list into "
                             "your reply. "
-                            "Use only read_file, write_file, edit_file, glob, list_files, grep, and move_path. "
+                            "Use only read_file, write_file, edit_file, glob, list_files, grep, "
+                            "move_path, and recluster_context. "
                             "Never execute "
                             "code or use unlisted tools. For large files, each write_file or edit_file call may add "
                             "no more than 4000 characters of Markdown. Start a new page with a bounded first section, "
@@ -10371,6 +10520,16 @@ class ContextPipelineService:
                             + page_capacity_instruction
                             + subdirectory_capacity_instruction
                             + over_limit_instruction
+                            + "For a genuinely new topic under a full parent, first call recluster_context with "
+                            "that one explicit scope and without group_names for a complete automatic plan. "
+                            "Reuse or group existing topics when reasonable. Only when that plan cannot free "
+                            "a slot, a first overflow may add up to ceil(20% of the configured child limit). "
+                            "Each extra child must contain this run's new-source output. Never move old pages "
+                            "into extra children to claim this allowance. A parent already above its limit "
+                            "must not grow in later runs. The ordinary page limit has no such allowance. "
+                            "This exception applies only after the complete plan, even though the general "
+                            "capacity guidance above forbids adding children to full parents. "
+                            "Do not separately review unrelated old pages during collection. "
                             + "You may use move_path to move or rename Markdown files and directories "
                             "inside context/ without overwriting. After a move, manually update every affected "
                             "relative link and description.md navigation. Never delete, copy, or modify a "
@@ -10406,14 +10565,16 @@ class ContextPipelineService:
                             "only.\n" + json.dumps(payload, ensure_ascii=False, sort_keys=True)
                         )
                     )
-                    recluster_plan, recluster_apply = self._agent_recluster_hooks(sandbox, relocations)
+                    recluster_plan, recluster_apply = self._agent_recluster_hooks(
+                        sandbox, relocations, planned_scopes=planned_scopes, baseline_root=baseline_root,
+                    )
                     run_documents = _processed_documents(processed)
                     expected_turns = min(120, max(30, 3 * len(run_documents)))
 
                     def report_agent_turn(turn_count: int, *, expected_turns: int = expected_turns) -> None:
                         # expected_turns is only an estimate: this is a monotonic
                         # liveness signal inside 30-85, not an exact loop fraction.
-                        report_progress(30 + min(55, turn_count * 55 // expected_turns))
+                        report_progress(30 + min(30, turn_count * 30 // expected_turns))
 
                     def check_agent_result(
                         text: str, candidate_path: Path, *,
@@ -10442,6 +10603,7 @@ class ContextPipelineService:
                             baseline_partition_path_by_identity=baseline_partitions,
                             relocations=relocations,
                             baseline_original_by_candidate=baseline_origins,
+                            first_overflow_check=first_overflow_check,
                         )
 
                     def validate_agent_result(
@@ -10449,6 +10611,7 @@ class ContextPipelineService:
                         check_result: Callable[[str, Path], list[str]] = check_agent_result,
                     ) -> list[str]:
                         nonlocal completed_candidate, completed_relocations, completed_integrity_error
+                        nonlocal completed_overflow_scopes
                         try:
                             errors = check_result(text, candidate_path)
                         except BaseError as error:
@@ -10464,6 +10627,7 @@ class ContextPipelineService:
                                 _remove_tree_entry(completed_candidate)
                             _copy_tree(candidate_path / "context", completed_candidate)
                             completed_relocations = dict(relocations)
+                            completed_overflow_scopes = dict(planned_scopes)
                             completed_integrity_error = error
                             raise
                         if errors:
@@ -10478,12 +10642,98 @@ class ContextPipelineService:
                                 _remove_tree_entry(completed_candidate)
                             _copy_tree(candidate_path / "context", completed_candidate)
                             completed_relocations = dict(relocations)
+                            completed_overflow_scopes = dict(planned_scopes)
                         return errors
 
                     if agent_start is not None:
                         await _cancel_safe_to_thread(_remove_tree_entry, agent_start)
                     agent_start = Path(tempfile.mkdtemp(prefix="pcs-agent-start-", dir=sandbox.parent))
                     await _cancel_safe_to_thread(_copy_tree, sandbox / "context", agent_start)
+
+                    def recover_agent_candidate(error: BaseException) -> bool:
+                        nonlocal rollback_candidate
+                        if (getattr(error, "details", None) or {}).get("repair_exhausted") is True:
+                            validation_error = processed.get("_agent_validation_error")
+                            if isinstance(validation_error, BaseException) and is_quality_error(validation_error):
+                                error = exhausted_quality(validation_error)
+                        rolled_back = False
+                        attribution = _agent_move_attribution(error)
+                        if attribution is not None and (completed_integrity_error is error or agent_completed):
+                            _validate_agent_sandbox_layout(
+                                sandbox, materialized_baseline=materialized_baseline, inputs_baseline=inputs_baseline,
+                            )
+                            if completed_integrity_error is error and completed_candidate is not None:
+                                _remove_tree_entry(sandbox / "context")
+                                _copy_tree(completed_candidate, sandbox / "context")
+                                relocations.clear()
+                                relocations.update(completed_relocations)
+                                planned_scopes.clear()
+                                planned_scopes.update(completed_overflow_scopes)
+                            if rollback_candidate is not None:
+                                _remove_tree_entry(rollback_candidate)
+                            rollback_candidate = Path(tempfile.mkdtemp(
+                                prefix="pcs-rollback-candidate-", dir=sandbox.parent,
+                            ))
+                            _copy_tree(sandbox / "context", rollback_candidate)
+                            outcome = _rollback_agent_move_groups(
+                                processed, sandbox=sandbox, start_root=agent_start,
+                                context_baseline=context_baseline, source_root=self._source_meta_root,
+                                final_context_root=self._context_root, source_ids=effective_source_ids,
+                                deleted_source_ids=effective_deleted_source_ids,
+                                alias_targets=alias_targets, validate=check_agent_result, failure=error,
+                                relocations=relocations, baseline_original_by_candidate=baseline_path_by_candidate,
+                                attribution=attribution, candidate_root=rollback_candidate,
+                                deleted_page_snapshots=deleted_page_snapshots,
+                            )
+                            if outcome == "clean":
+                                processed["_filesystem_candidate_prepared"] = True
+                                processed["_filesystem_candidate_profile"] = "agent"
+                                processed["_agent_changed_context_paths"] = _changed_context_paths(
+                                    sandbox / "context", context_baseline,
+                                )
+                                return True
+                            if outcome == "rejected":
+                                return False
+                            rolled_back = True
+                        if not rolled_back:
+                            if completed_candidate is None:
+                                return False
+                            if (
+                                not is_quality_error(error)
+                                and (getattr(error, "details", None) or {}).get("fallback_allowed") is not False
+                            ):
+                                return False
+                            _validate_agent_sandbox_layout(
+                                sandbox, materialized_baseline=materialized_baseline, inputs_baseline=inputs_baseline,
+                            )
+                            _remove_tree_entry(sandbox / "context")
+                            _copy_tree(completed_candidate, sandbox / "context")
+                            relocations.clear()
+                            relocations.update(completed_relocations)
+                            planned_scopes.clear()
+                            planned_scopes.update(completed_overflow_scopes)
+                        partial = _select_agent_partial(
+                            processed, sandbox=sandbox, baseline_root=baseline_root,
+                            context_baseline=context_baseline, source_root=self._source_meta_root,
+                            final_context_root=self._context_root, source_ids=effective_source_ids,
+                            alias_targets=alias_targets, validate=check_agent_result, failure=error,
+                            relocations=relocations,
+                        )
+                        if partial:
+                            processed["_filesystem_candidate_prepared"] = True
+                            processed["_filesystem_candidate_profile"] = "agent"
+                            processed["_agent_changed_context_paths"] = _changed_context_paths(
+                                sandbox / "context", context_baseline,
+                            )
+                            return True
+                        return False
+
+                    audit_outcome: dict[str, Any] = {}
+                    processed["_collection_audit"] = audit_outcome
+
+                    def report_audit_phase(phase: str, percent: int) -> None:
+                        if self._progress_callback is not None and service_id is not None:
+                            self._progress_callback(service_id, run_id, phase, percent)
 
                     output = await run_personal_context_agent(
                         model_factory=self._model_factory,
@@ -10499,7 +10749,31 @@ class ContextPipelineService:
                         recluster_apply=recluster_apply,
                         relocations=relocations,
                         progress_hook=report_agent_turn,
+                        sandbox_reset_hook=planned_scopes.clear,
+                        recover_result=recover_agent_candidate,
+                        audit_sources=[
+                            {**{key: document.get(key) for key in ("logical_id", "revision_id", "title")},
+                             "source_id": effective_source_ids[str(document["logical_id"])]}
+                            for document in run_documents
+                        ],
+                        audit_outcome=audit_outcome,
+                        phase_hook=report_audit_phase,
+                        history_sink=lambda history: processed.update(_agent_history=history),
                     )
+                    failures = processed.setdefault("_organization_errors", {})
+                    verified = audit_outcome.get("verified_ids", set())
+                    current_ids = {str(document["logical_id"]) for document in _processed_documents(processed)}
+                    processed["documents"] = list(_processed_documents(processed)) + [
+                        document for document in run_documents
+                        if str(document["logical_id"]) in verified - current_ids
+                    ]
+                    for logical_id in verified:
+                        failures.pop(logical_id, None)
+                    for logical_id in audit_outcome.get("failed_ids", set()):
+                        failures[logical_id] = _pipeline_error(
+                            "source content omitted from knowledge" if audit_outcome.get("completed")
+                            else "source supplementation review incomplete",
+                        )
                     agent_completed = True
                     del output
                     changed_paths = await _cancel_safe_to_thread(
@@ -10562,17 +10836,8 @@ class ContextPipelineService:
                     alias_targets=alias_targets,
                     require_description=candidate == "agent",
                     require_single_h1=candidate == "agent",
+                    first_overflow_check=first_overflow_check,
                 )
-                if (
-                    candidate == "agent"
-                    and _processed_documents(processed)
-                    and not await _cancel_safe_to_thread(
-                        _agent_updated_context_knowledge_page, sandbox / "context",
-                        baseline_root=baseline_root,
-                        baseline=context_baseline,
-                    )
-                ):
-                    raise quality_error("no_body_change", "agent did not add or update any Context knowledge page")
                 if alias_targets is not None:
                     await _cancel_safe_to_thread(
                         _validate_reference_graph,
@@ -10612,89 +10877,23 @@ class ContextPipelineService:
             except (OSError, UnicodeError) as error:
                 raise _publish_error("filesystem candidate could not be prepared") from error
             except Exception as error:
+                if processed.get("_collection_audit", {}).get("started"):
+                    # A semantic review rejection or interrupted repair must not
+                    # enter quality fallback or a page-wise rollback path.
+                    raise
                 if candidate == "agent" and (getattr(error, "details", None) or {}).get("repair_exhausted") is True:
                     validation_error = processed.get("_agent_validation_error")
                     if isinstance(validation_error, BaseException) and is_quality_error(validation_error):
                         error = exhausted_quality(validation_error)
                 failures = processed.setdefault("_organization_errors", {})
                 if candidate == "agent" and validate_agent_result is not None:
-                    rolled_back = False
-                    attribution = _agent_move_attribution(error)
-                    if attribution is not None and (completed_integrity_error is error or agent_completed):
-                        await _cancel_safe_to_thread(
-                            _validate_agent_sandbox_layout, sandbox,
-                            materialized_baseline=materialized_baseline, inputs_baseline=inputs_baseline,
-                        )
-                        if completed_integrity_error is error and completed_candidate is not None:
-                            await _cancel_safe_to_thread(_remove_tree_entry, sandbox / "context")
-                            await _cancel_safe_to_thread(_copy_tree, completed_candidate, sandbox / "context")
-                            relocations.clear()
-                            relocations.update(completed_relocations)
-                        if rollback_candidate is not None:
-                            await _cancel_safe_to_thread(_remove_tree_entry, rollback_candidate)
-                        rollback_candidate = Path(tempfile.mkdtemp(
-                            prefix="pcs-rollback-candidate-", dir=sandbox.parent,
-                        ))
-                        await _cancel_safe_to_thread(_copy_tree, sandbox / "context", rollback_candidate)
-                        outcome = await _cancel_safe_to_thread(
-                            _rollback_agent_move_groups,
-                            processed, sandbox=sandbox, start_root=agent_start,
-                            context_baseline=context_baseline, source_root=self._source_meta_root,
-                            final_context_root=self._context_root, source_ids=effective_source_ids,
-                            deleted_source_ids=effective_deleted_source_ids,
-                            alias_targets=alias_targets, validate=check_agent_result, failure=error,
-                            relocations=relocations, baseline_original_by_candidate=baseline_path_by_candidate,
-                            attribution=attribution, candidate_root=rollback_candidate,
-                            deleted_page_snapshots=deleted_page_snapshots,
-                        )
-                        if outcome == "clean":
-                            processed["_filesystem_candidate_prepared"] = True
-                            processed["_filesystem_candidate_profile"] = "agent"
-                            processed["_agent_changed_context_paths"] = await _cancel_safe_to_thread(
-                                _changed_context_paths, sandbox / "context", context_baseline,
-                            )
-                            return "agent"
-                        if outcome == "rejected":
-                            raise error
-                        rolled_back = True
-                    if not rolled_back:
-                        if completed_candidate is None:
-                            raise error
-                        if (
-                            not is_quality_error(error)
-                            and (getattr(error, "details", None) or {}).get("fallback_allowed") is not False
-                        ):
-                            raise error
-                        await _cancel_safe_to_thread(
-                            _validate_agent_sandbox_layout, sandbox,
-                            materialized_baseline=materialized_baseline, inputs_baseline=inputs_baseline,
-                        )
-                        await _cancel_safe_to_thread(_remove_tree_entry, sandbox / "context")
-                        await _cancel_safe_to_thread(_copy_tree, completed_candidate, sandbox / "context")
-                        relocations.clear()
-                        relocations.update(completed_relocations)
-                    partial = await _cancel_safe_to_thread(
-                        _select_agent_partial,
-                        processed, sandbox=sandbox, baseline_root=baseline_root,
-                        context_baseline=context_baseline, source_root=self._source_meta_root,
-                        final_context_root=self._context_root, source_ids=effective_source_ids,
-                        alias_targets=alias_targets, validate=check_agent_result, failure=error,
-                        relocations=relocations,
-                    )
-                    if partial:
-                        processed["_filesystem_candidate_prepared"] = True
-                        processed["_filesystem_candidate_profile"] = "agent"
-                        processed["_agent_changed_context_paths"] = await _cancel_safe_to_thread(
-                            _changed_context_paths, sandbox / "context", context_baseline,
-                        )
-                        return "agent"
                     retry_documents = [
                         document for document in stage_documents
                         if _profile_fallback_allowed(failures.get(str(document["logical_id"]), error))
                     ]
                     if retry_documents:
                         processed["documents"] = retry_documents
-                        continue
+                        return None
                     raise error
                 if candidate == "balanced" and processed.get("_balanced_no_new_success"):
                     if isinstance(failures, dict) and failures:
@@ -10705,7 +10904,7 @@ class ContextPipelineService:
                                 retry_documents.append(document)
                         if retry_documents:
                             processed["documents"] = retry_documents
-                            continue
+                            return None
                 if not _profile_fallback_allowed(error):
                     raise error
                 for document in stage_documents:
@@ -10716,7 +10915,7 @@ class ContextPipelineService:
                     type(error).__name__,
                     str(error),
                 )
-                continue
+                return None
             finally:
                 if completed_candidate is not None:
                     await _cancel_safe_to_thread(_remove_tree_entry, completed_candidate)
@@ -10726,6 +10925,11 @@ class ContextPipelineService:
                 if rollback_candidate is not None:
                     await _cancel_safe_to_thread(_remove_tree_entry, rollback_candidate)
                     rollback_candidate = None
+
+        for profile in profiles:
+            result = await attempt_profile(profile)
+            if result is not None:
+                return result
         report_progress(88)
         return "rules"
 
@@ -11103,6 +11307,7 @@ class ContextPipelineService:
             _assert_path_chain_no_symlinks(self._home / "workspace")
             candidate_context = sandbox / "context"
             capacity_exempt = processed.get("_filesystem_capacity_exempt") is True
+            first_overflow_check = cast(Callable[..., bool] | None, processed.get("_first_overflow_check"))
             candidate_prepared = bool(
                 processed.get("_filesystem_candidate_prepared") or processed.get("_agent_candidate_prepared")
             )
@@ -11207,6 +11412,7 @@ class ContextPipelineService:
                     navigation_changed_paths=navigation_changed_paths,
                     capacity_baseline_root=baseline_root or self._context_root,
                     capacity_relocations=relocations,
+                    first_overflow_check=first_overflow_check,
                     capacity_baseline_path_by_candidate=cast(
                         Mapping[str, str] | None, processed.get("_baseline_path_by_candidate"),
                     ),
@@ -11369,6 +11575,7 @@ class ContextPipelineService:
                     baseline_path_by_candidate=live_path_by_candidate,
                     capacity_baseline_root=self._context_root,
                     governance_sink=governance_sink,
+                    first_overflow_check=first_overflow_check,
                 )
                 if governance_sink:
                     logger.info(
@@ -11429,10 +11636,7 @@ class ContextPipelineService:
                         state = self._run_states.get((service_id, run_id))
                         if state is not None:
                             state["status"] = "published"
-                            completed_ids = {
-                                str(document["logical_id"]) for document in _processed_documents(processed)
-                            }
-                            completed_ids.update(_processed_deleted_ids(processed))
+                            completed_ids = _completed_document_ids(processed)
                             state["outcome"] = {
                                 "completed_ids": completed_ids,
                                 "errors": {
@@ -11441,6 +11645,9 @@ class ContextPipelineService:
                                 },
                                 "auxiliary_errors": processed.get("_organization_auxiliary_errors", []),
                             }
+                            audit_status = _collection_audit_status(processed)
+                            if audit_status:
+                                state["outcome"]["collection_audit"] = audit_status
                             plan = state.get("publication_plan")
                             if isinstance(plan, dict):
                                 plan["outcome"] = state["outcome"]
@@ -13528,6 +13735,7 @@ def _validate_filesystem_agent_result(
     baseline_partition_path_by_identity: Mapping[str, str] | None = None,
     relocations: Mapping[str, str] | None = None,
     baseline_original_by_candidate: Mapping[str, str] | None = None,
+    first_overflow_check: Callable[..., bool] | None = None,
 ) -> list[str]:
     """Validate one real Filesystem DeepAgent turn.
 
@@ -13556,6 +13764,7 @@ def _validate_filesystem_agent_result(
             )
         _validate_agent_candidate(
             sandbox / "context",
+            first_overflow_check=first_overflow_check,
             baseline=context_baseline,
             changed_paths=changed_paths,
             baseline_root=baseline_root,
@@ -13574,16 +13783,6 @@ def _validate_filesystem_agent_result(
             alias_targets=alias_targets,
             require_single_h1=True,
         )
-        if (
-            _processed_documents(processed)
-            and baseline_root is not None
-            and not _agent_updated_context_knowledge_page(
-                sandbox / "context",
-                baseline_root=baseline_root,
-                baseline=context_baseline,
-            )
-        ):
-            raise quality_error("no_body_change", "agent did not add or update any Context knowledge page")
         if alias_targets is not None:
             _validate_reference_graph(
                 sandbox / "context",
@@ -13713,6 +13912,7 @@ def _validate_agent_candidate(
     relocations: Mapping[str, str] | None = None,
     baseline_original_by_candidate: Mapping[str, str] | None = None,
     alias_targets: Mapping[str, str] | None = None,
+    first_overflow_check: Callable[..., bool] | None = None,
 ) -> None:
     """Bound Agent-created Context files and reject unsafe files or deletions."""
 
@@ -14039,6 +14239,7 @@ def _validate_agent_candidate(
         )
     _validate_context_capacities(
         context_root,
+        first_overflow_check=first_overflow_check,
         max_pages_per_directory=max_pages_per_directory,
         max_subdirectories_per_directory=max_subdirectories_per_directory,
         repairable=True,
@@ -14163,6 +14364,21 @@ def _materialize_candidate_source(
         return "materialized-source"
     except (OSError, ValueError) as exc:
         raise _publish_error("materialized source could not be safely copied") from exc
+
+
+def _collection_audit_status(processed: Mapping[str, object]) -> str | None:
+    audit = processed.get("_collection_audit")
+    if not isinstance(audit, Mapping) or not audit.get("started"):
+        return None
+    return "completed" if audit.get("completed") else "incomplete"
+
+
+def _completed_document_ids(processed: Mapping[str, object]) -> set[str]:
+    audit = processed.get("_collection_audit", {})
+    omitted = audit.get("failed_ids", set()) if isinstance(audit, Mapping) else set()
+    completed = {str(document["logical_id"]) for document in _processed_documents(processed)} - set(omitted)
+    completed.update(_processed_deleted_ids(processed))
+    return completed
 
 
 def _processed_documents(processed: Mapping[str, object]) -> list[Mapping[str, object]]:
@@ -14367,6 +14583,7 @@ def _validate_candidate(
     baseline_path_by_candidate: Mapping[str, str] | None = None,
     capacity_baseline_root: Path | None = None,
     governance_sink: list[dict[str, str]] | None = None,
+    first_overflow_check: Callable[..., bool] | None = None,
 ) -> None:
     _assert_no_symlinks(context_root)
     if changed_paths is not None:
@@ -14388,6 +14605,7 @@ def _validate_candidate(
     _validate_description_coverage(context_root, changed_paths=changed_paths)
     _validate_context_capacities(
         context_root,
+        first_overflow_check=first_overflow_check,
         max_pages_per_directory=max_pages_per_directory,
         max_subdirectories_per_directory=max_subdirectories_per_directory,
         capacity_exempt=capacity_exempt,
@@ -14482,3 +14700,109 @@ def _validate_description_navigation(
                 continue
             if not _path_exists(candidate_target) or _path_is_link_or_reparse(candidate_target):
                 raise error(f"candidate description navigation target is missing {location(page, target)}")
+
+
+def _maintenance_workspace_snapshot(root: Path):
+    return _snapshot_managed_files(root)
+
+
+def _maintenance_workspace_changes(root, baseline):
+    return _changed_context_paths(root, baseline)
+
+
+def _maintenance_workspace_check_input(root, snapshot, *, name):
+    _validate_unchanged_tree(root, snapshot, name=name)
+
+
+def _maintenance_workspace_write(path: Path, data: bytes) -> None:
+    _atomic_write(path, data)
+
+
+def _maintenance_workspace_authored_content(markdown: str) -> str:
+    for start, end in ((_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
+                       (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END)):
+        bounds = _managed_block_bounds(markdown, start=start, end=end)
+        if bounds is not None:
+            markdown = markdown[:bounds[0]] + markdown[bounds[1]:]
+    return markdown
+
+
+def _maintenance_workspace_source_owners(root: Path) -> dict[str, str]:
+    return {source: page.relative_to(root).as_posix() for source, page in _managed_pages_by_source(root).items()}
+
+
+def _maintenance_workspace_source_ids(root, relative, *, final_context_root, source_root, cache):
+    return _agent_page_source_ids(
+        root, relative, final_context_root=final_context_root, source_root=source_root,
+        alias_targets=None, cache=cache,
+    )
+
+
+def _maintenance_workspace_check_candidate_paths(sandbox: Path, changed, baseline_files):
+    _assert_no_symlinks(sandbox)
+    _validate_new_context_path_segments(changed, baseline_paths=set(baseline_files))
+
+
+def _maintenance_workspace_render(root, changed):
+    directories = {Path(path).parent for path in changed}
+    _render_context_navigation(root, affected_directories=directories, prune_empty=False)
+
+
+def _maintenance_workspace_validate(root, *, live, sources, baseline, changed, moved, config, repairable):
+    _validate_candidate(
+        root, final_context_root=live, source_root=sources, changed_paths=changed,
+        capacity_baseline_root=baseline, relocations=moved, max_pages_per_directory=config.max_pages_per_directory,
+        max_subdirectories_per_directory=config.max_subdirectories_per_directory,
+    )
+    _validate_reference_graph(
+        root, final_context_root=live, source_root=sources, repairable=repairable,
+        changed_paths=changed, baseline_root=baseline,
+    )
+
+
+def _maintenance_workspace_check_source_owners(root, owners, sources):
+    _validate_agent_managed_source_identity(
+        root, baseline_managed_pages_by_source=owners, deleted_source_ids=set(), source_root=sources,
+    )
+
+
+def _maintenance_workspace_recluster_hooks(sandbox, source, moved, config):
+    """No live pipeline: use the same planner without an embedder."""
+    context = sandbox / "context"
+
+    async def plan(scopes, group_names=None):
+        return await _agent_recluster_plan(
+            context, scopes, embed_texts=None, max_pages_per_directory=config.max_pages_per_directory,
+            max_subdirectories_per_directory=config.max_subdirectories_per_directory, group_names=group_names,
+        )
+
+    async def apply(mapping, scopes):
+        return await _agent_recluster_apply(context, mapping, scopes, source_root=source, relocations=moved)
+
+    return plan, apply
+
+
+# Only these operations are shared with maintenance. Collection owns the validation,
+# navigation and identity contracts; callers own I/O scheduling and lock lifetimes.
+maintenance_workspace = SimpleNamespace(
+    walk=_walk_tree_paths,
+    check_path=_assert_path_chain_no_symlinks,
+    check_tree=_assert_no_symlinks,
+    copy=_copy_tree,
+    remove_empty=_remove_empty_directories,
+    markdown_targets=_context_markdown_targets,
+    pages=_directory_ordinary_markdown_count,
+    directories=_directory_direct_subdirectory_count,
+    snapshot=_maintenance_workspace_snapshot,
+    changes=_maintenance_workspace_changes,
+    check_input=_maintenance_workspace_check_input,
+    write=_maintenance_workspace_write,
+    authored_content=_maintenance_workspace_authored_content,
+    source_owners=_maintenance_workspace_source_owners,
+    source_ids=_maintenance_workspace_source_ids,
+    check_candidate_paths=_maintenance_workspace_check_candidate_paths,
+    render=_maintenance_workspace_render,
+    validate=_maintenance_workspace_validate,
+    check_source_owners=_maintenance_workspace_check_source_owners,
+    recluster_hooks=_maintenance_workspace_recluster_hooks,
+)

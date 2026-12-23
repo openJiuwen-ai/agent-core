@@ -378,6 +378,9 @@ class PersonalContextConfig(BaseModel):
     collection_enabled: bool = False
     agent_use_enabled: bool = False
     strategy_profile: Literal["rules", "balanced", "agent"]
+    maintenance_enabled: bool = Field(default=False, strict=True)
+    maintenance_max_directories: int = Field(default=5, strict=True, ge=1, le=50)
+    maintenance_max_documents: int = Field(default=50, strict=True, ge=1, le=500)
     max_context_size_mb: int = Field(default=50, strict=True, ge=10, le=10000)
     max_pages_per_directory: int = Field(
         default=DEFAULT_MAX_PAGES_PER_DIRECTORY,
@@ -432,6 +435,7 @@ class PersonalContextConfig(BaseModel):
         if not isinstance(value, Mapping):
             return value
         copied = deepcopy(dict(value))
+        copied.setdefault("maintenance_enabled", copied.get("strategy_profile") == "agent")
         services = copied.get("fetch_services")
         if isinstance(services, (list, tuple)):
             copied["fetch_services"] = sorted(
