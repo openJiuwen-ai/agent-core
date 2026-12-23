@@ -661,7 +661,7 @@ def run_experiment(args):
     
     # Load data
     with open(args.gt_file) as f:
-        all_samples = json.load(f)
+        test_samples = json.load(f)
     
     print(f"Total test samples (proactive): {len(test_samples)}")
     
