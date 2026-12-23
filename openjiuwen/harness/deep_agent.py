@@ -63,6 +63,7 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.extensions.observability.span_context import bind_root_span_context
 from openjiuwen.harness.image_modality_probe import (
     get_cached_image_support,
     get_declared_image_support,
@@ -3213,24 +3214,16 @@ class DeepAgent(BaseAgent):
             return None
 
         state = self.load_state(session)
-        if state.pending_follow_ups:
-            query = state.pending_follow_ups.pop(0)
+        is_follow_up = bool(state.pending_follow_ups)
+        if not is_follow_up and not self._has_remaining_tasks(session):
+            return None
+        inputs = copy.deepcopy(work.inputs)
+        if is_follow_up:
+            inputs["query"] = state.pending_follow_ups.pop(0)
             self.save_state(session, state)
-            inputs = copy.deepcopy(work.inputs)
-            inputs["query"] = query
-            return RoundWorkItem.user(
-                request_id=work.request_id,
-                inputs=inputs,
-                is_follow_up=True,
-                reset_loop=False,
-            )
-        if self._has_remaining_tasks(session):
-            return RoundWorkItem.user(
-                request_id=work.request_id,
-                inputs=work.inputs,
-                reset_loop=False,
-            )
-        return None
+        return dataclasses.replace(
+            work, inputs=inputs, context={"reset_loop": False}, is_follow_up=is_follow_up,
+        )
 
     @property
     def phase(self) -> InteractionPhase:
@@ -3888,7 +3881,13 @@ class DeepAgent(BaseAgent):
                     await self._interaction_wakeup.wait()
                     continue
 
-                self._interaction_round_task = asyncio.create_task(self._execute_round(work))
+                # The supervisor outlives requests. Spawn each round under its
+                # submitter's binding, including an explicitly empty one.
+                root, root_session_id, request_id = work.root_context
+                with bind_root_span_context(
+                    root, session_id=root_session_id, request_id=request_id
+                ):
+                    self._interaction_round_task = asyncio.create_task(self._execute_round(work))
                 await asyncio.wait({self._interaction_round_task})
                 if self._interaction_round_forwarded is not None:
                     with suppress(asyncio.TimeoutError):

@@ -414,6 +414,9 @@ class TaskScheduler:
                 error_msg=f"task {task_id} not found"
             )
         task = tasks[0]
+        # A submitted task can be cancelled after dispatch but before this coroutine starts.
+        if task.status == TaskStatus.CANCELED:
+            return
 
         logger.info(f"Executing task {task_id} (type: {task.task_type})")
 

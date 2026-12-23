@@ -162,6 +162,8 @@ def install_root_span_fallback() -> None:
             span = original()
         if _is_recording(span):
             return span
+        if shared.root_fallback_disabled(session_id):
+            return None
         return resolve_run_root_span(session_id=session_id)
 
     setattr(get_root_span_with_fallback, ROOT_SPAN_FALLBACK_ATTR, True)

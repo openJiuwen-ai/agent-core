@@ -44,6 +44,7 @@ from openjiuwen.core.single_agent.rail.base import (
 )
 
 if TYPE_CHECKING:
+    from openjiuwen.core.controller.schema.task import Task
     from openjiuwen.harness.deep_agent import (
         DeepAgent,
     )
@@ -81,6 +82,8 @@ class TaskLoopEventExecutor(TaskExecutor):
         Yields:
             ControllerOutputChunk for each output.
         """
+        from openjiuwen.extensions.observability.span_context import bind_root_span_context
+
         agent = self._deep_agent
         if agent.react_agent is None:
             logger.warning(
@@ -92,7 +95,21 @@ class TaskLoopEventExecutor(TaskExecutor):
         tasks = await self._task_manager.get_task(
             task_filter=self._make_filter(task_id)
         )
+        round_id = (tasks[0].metadata or {}).get("_handler_round_id") if tasks else None
+        handler = agent.event_handler
+        root_context = handler.request_for_round(round_id) if handler is not None else None
+        root, root_session_id, request_id = (
+            root_context if root_context is not None else (None, "", "")
+        )
+        # Restore the scheduler's context before yielding control to the consumer.
+        with bind_root_span_context(root, session_id=root_session_id, request_id=request_id):
+            chunk = await self._execute_iteration(task_id, session, tasks)
+        yield chunk
 
+    async def _execute_iteration(
+        self, task_id: str, session: Session, tasks: list[Task],
+    ) -> ControllerOutputChunk:
+        agent = self._deep_agent
         query: Any = task_id
         raw_input: Any = None
         input_parts: list[str] | None = None
@@ -284,7 +301,7 @@ class TaskLoopEventExecutor(TaskExecutor):
                 data=[JsonDataFrame(data=result)],
                 metadata={"task_id": task_id},
             )
-            yield ControllerOutputChunk(
+            return ControllerOutputChunk(
                 index=0,
                 payload=payload,
                 last_chunk=True,
@@ -337,7 +354,7 @@ class TaskLoopEventExecutor(TaskExecutor):
                 data=[TextDataFrame(text=err_text)],
                 metadata=metadata,
             )
-            yield ControllerOutputChunk(
+            return ControllerOutputChunk(
                 index=0,
                 payload=payload,
                 last_chunk=True,

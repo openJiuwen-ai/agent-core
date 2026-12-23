@@ -8,14 +8,14 @@ from __future__ import annotations
 import json
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterator, cast
 
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
-from opentelemetry.trace import Span
+from opentelemetry.trace import INVALID_SPAN, Span, use_span
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.call_scope import get_current_llm_call_id
@@ -24,6 +24,10 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_SPAN_FORCED_CLOSE_REASON,
     OJ_TRACE_FORCED_CLOSE,
 )
+
+
+# The rail and plugin own their async spans until the task actually exits.
+MEMORY_TRACER_NAME = "openjiuwen.harness.observability.rail.memory"
 
 
 def _is_root_span(span: Span, root_span: Span | None) -> bool:
@@ -347,7 +351,17 @@ class ActiveSpanTracker(SpanProcessor):
         root_span = _resolve_root_span() if exclude_root_span else None
 
         with self._lock:
-            spans_to_close = list(self._spans_by_trace.pop(trace_id, {}).values())
+            # A run may finish before its memory task. Leave those spans in the
+            # tracker for on_end (or the final provider-wide shutdown flush).
+            active = self._spans_by_trace.get(trace_id, {})
+            spans_to_close = [
+                span for span in active.values()
+                if getattr(getattr(span, "instrumentation_scope", None), "name", None) != MEMORY_TRACER_NAME
+            ]
+            for span in spans_to_close:
+                active.pop(span.context.span_id, None)
+            if not active:
+                self._spans_by_trace.pop(trace_id, None)
 
         for span in spans_to_close:
             try:
@@ -731,25 +745,50 @@ def set_root_span(span: Span, *, session_id: str | None = None) -> None:
 
 
 @contextmanager
-def bind_root_span_context(span: Span | None, *, session_id: str) -> Iterator[None]:
+def bind_root_span_context(
+    span: Span | None,
+    *,
+    session_id: str,
+    request_id: str | None = None,
+) -> Iterator[None]:
     """Temporarily bind a root span to a session in this execution context only.
 
-    Unlike :func:`set_root_span`, this does not add an entry to the shared
-    session registry. It is for child executions whose callback session differs
-    from the session that owns the root span.
+    Omitting *request_id* or passing None keeps the original behavior: a
+    missing span or empty session is a no-op and the current request binding
+    is left untouched. An explicit request id binds the root, its session, and
+    the request together; a None span stores INVALID_SPAN so fallback lookups
+    stay disabled. A cleared or expired binding also isolates the inherited
+    OTel current span and agent/tool span state. Everything is reset on exit.
     """
     sid = _normalize_session_id(session_id)
-    if span is None or not sid:
+    if request_id is None and (span is None or not sid):
         yield
         return
 
-    span_token = _root_span_ctx.set(span)
-    session_token = _root_session_ctx.set(sid)
-    try:
+    if span is None:
+        request_id = ""
+        span = INVALID_SPAN
+
+    with ExitStack() as stack:
+        stack.callback(_root_span_ctx.reset, _root_span_ctx.set(span))
+        stack.callback(_root_session_ctx.reset, _root_session_ctx.set(sid))
+        if request_id is not None:
+            stack.callback(_current_request_ctx.reset, _current_request_ctx.set(request_id))
+        if not span.is_recording():
+            stack.callback(_current_agent_span.reset, _current_agent_span.set(None))
+            stack.callback(_tool_span_map.reset, _tool_span_map.set({}))
+            stack.enter_context(use_span(INVALID_SPAN))
         yield
-    finally:
-        _root_session_ctx.reset(session_token)
-        _root_span_ctx.reset(span_token)
+
+
+def root_fallback_disabled(session_id: str | None = None) -> bool:
+    """A cleared or expired binding cannot borrow its session's next root."""
+    bound = _root_span_ctx.get()
+    if bound is None or bound.is_recording():
+        return False
+    # A caller can still explicitly look up a different session.
+    sid = _root_session_ctx.get()
+    return not sid or not session_id or session_id == sid
 
 
 def get_root_span(*, session_id: str | None = None) -> Span | None:
@@ -763,6 +802,9 @@ def get_root_span(*, session_id: str | None = None) -> Span | None:
         session_matches = not requested_sid or not contextual_sid or contextual_sid == requested_sid
         if session_matches:
             return contextual
+
+    if root_fallback_disabled(session_id):
+        return None
 
     with _root_registry_lock:
         if requested_sid:
@@ -798,6 +840,19 @@ def get_bound_root_span() -> Span | None:
     if span is not None and span.is_recording():
         return span
     return None
+
+
+def get_bound_root_context() -> tuple[Span | None, str, str]:
+    """Return the live bound root, its bound session id, and request id.
+
+    Only what is actually bound in this execution context is captured: a
+    child session or request is never derived from parent root attributes,
+    and the generic current session and session registry are never touched.
+    """
+    span = get_bound_root_span()
+    if span is None:
+        return None, "", ""
+    return span, _root_session_ctx.get(), _current_request_ctx.get()
 
 
 def clear_root_span(

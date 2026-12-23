@@ -6,9 +6,12 @@ import asyncio
 import json
 import time
 from collections import OrderedDict
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional
+
+from opentelemetry import trace
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.timing_log import emit_timing
@@ -17,6 +20,19 @@ from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
+from openjiuwen.extensions.observability.semconv import (
+    GEN_AI_OPERATION_NAME,
+    OJ_AGENT_MODE,
+    OJ_REQUEST_ID,
+    OJ_SESSION_ID,
+)
+from openjiuwen.extensions.observability.span_context import (
+    MEMORY_TRACER_NAME,
+    bind_root_span_context,
+    get_bound_root_span,
+    get_current_request_id,
+    set_current_request_id,
+)
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
 )
@@ -76,6 +92,65 @@ def _finished_prefetch_result(task: Optional[asyncio.Task]) -> Optional[str]:
     if task is None or not task.done() or task.cancelled():
         return None
     return task.result()
+
+
+def _memory_root(request_id: Optional[str] = None) -> Optional[trace.Span]:
+    # Capture before scheduling or waiting. The request may end before the task starts.
+    with suppress(Exception):
+        root = get_bound_root_span()
+        if root is None or request_id is None:
+            return root
+        # Team roots may carry the request ID only in the current binding.
+        owner = root.attributes.get(OJ_REQUEST_ID) or get_current_request_id()
+        if request_id and owner == request_id:
+            return root
+    return None
+
+
+@contextmanager
+def _memory_span(name: str, root: Optional[trace.Span]):
+    stack = ExitStack()
+    span = None
+    with suppress(Exception):
+        # A finished parent still has a valid span context.
+        if root is not None and root.get_span_context().is_valid:
+            source = getattr(root, "attributes", None) or {}
+            attrs = {
+                OJ_SESSION_ID: source.get(OJ_SESSION_ID, ""),
+                OJ_REQUEST_ID: source.get(OJ_REQUEST_ID) or get_current_request_id(),
+                OJ_AGENT_MODE: source.get(OJ_AGENT_MODE, ""),
+            }
+            if name == "search_memory":
+                attrs[GEN_AI_OPERATION_NAME] = name
+            from openjiuwen.extensions.observability.setup import get_tracer
+
+            candidate = stack.enter_context(
+                get_tracer(MEMORY_TRACER_NAME).start_as_current_span(
+                    name,
+                    context=trace.set_span_in_context(root),
+                    attributes=attrs,
+                    record_exception=False,
+                    set_status_on_exception=False,
+                )
+            )
+            if candidate.is_recording():
+                span = candidate
+
+    if span is None:
+        # Keep plugin events off an unrelated outer span when recording is unavailable.
+        with suppress(Exception):
+            stack.enter_context(bind_root_span_context(None, session_id="", request_id=""))
+
+    try:
+        yield span
+    except BaseException:
+        if span is not None:
+            with suppress(Exception):
+                span.set_status(trace.StatusCode.ERROR)
+        raise
+    finally:
+        with suppress(Exception):
+            stack.close()
 
 
 class ExternalMemoryRail(DeepAgentRail):
@@ -332,7 +407,13 @@ class ExternalMemoryRail(DeepAgentRail):
     def _start_prefetch(self, ctx, state: _PrefetchState, query: str, request_id=None) -> None:
         state.searched_at = time.monotonic()
         emit_timing("memory_recall_start", ctx=ctx, request_id=request_id, session_id=self._session_id)
-        state.task = asyncio.create_task(self._prefetch_with_retry(query, request_id=request_id))
+        root = _memory_root(request_id)
+
+        async def _prefetch():
+            with _memory_span("search_memory", root) as span:
+                return await self._prefetch_with_retry(query, request_id=request_id, span=span)
+
+        state.task = asyncio.create_task(_prefetch())
         self._pending_prefetch_tasks.add(state.task)
         state.task.add_done_callback(self._pending_prefetch_tasks.discard)
 
@@ -427,14 +508,12 @@ class ExternalMemoryRail(DeepAgentRail):
             return None
         return task.result()
 
-    async def _prefetch_with_retry(self, query: str, *, request_id: Optional[str] = None) -> Optional[str]:
+    async def _prefetch_with_retry(
+        self, query: str, *, request_id: Optional[str] = None, span: Optional[trace.Span] = None
+    ) -> Optional[str]:
         if request_id:
             # The cold task starts before the model routing hook binds the request.
-            try:
-                from openjiuwen.extensions.observability.span_context import set_current_request_id
-            except ImportError:
-                pass
-            else:
+            with suppress(Exception):
                 set_current_request_id(request_id)
         for attempt in range(self.PREFETCH_MAX_ATTEMPTS):
             if attempt:
@@ -452,6 +531,9 @@ class ExternalMemoryRail(DeepAgentRail):
                 logger.exception(
                     "[ExternalMemoryRail] prefetch failed (attempt %s/%s)", attempt + 1, self.PREFETCH_MAX_ATTEMPTS
                 )
+        if span is not None:
+            with suppress(Exception):
+                span.set_status(trace.StatusCode.ERROR)
         return None
 
     def _finish_prefetch(self, ctx: AgentCallbackContext) -> None:
@@ -529,6 +611,8 @@ class ExternalMemoryRail(DeepAgentRail):
         if not query:
             return
 
+        root = _memory_root()
+
         # Serialize: wait for previous sync_turn to complete
         if self._sync_task and not self._sync_task.done():
             try:
@@ -544,14 +628,15 @@ class ExternalMemoryRail(DeepAgentRail):
         async def _serialized_sync():
             try:
                 emit_timing("memory_sync_start", session_id=self._session_id, provider=self._provider.name)
-                await self._provider.sync_turn(
-                    query,
-                    output,
-                    user_id=self._user_id,
-                    scope_id=self._scope_id,
-                    session_id=self._session_id,
-                    thread_id=self._thread_id,
-                )
+                with _memory_span("jiuwen.memory.sync_turn", root):
+                    await self._provider.sync_turn(
+                        query,
+                        output,
+                        user_id=self._user_id,
+                        scope_id=self._scope_id,
+                        session_id=self._session_id,
+                        thread_id=self._thread_id,
+                    )
                 emit_timing("memory_sync_end", session_id=self._session_id, provider=self._provider.name)
                 self._sync_consecutive_failures = 0
             except Exception as e:
