@@ -245,6 +245,71 @@ class TestCoroutineTaskManager:
         assert len(events) >= 1
 
     @pytest.mark.asyncio
+    async def test_created_event_fires_before_running(self, manager):
+        """TASK_CREATED must be observed before TASK_RUNNING/TASK_COMPLETED
+
+        Publishing CREATED may itself suspend (real subscribers do async work
+        while handling the event), so the task must not be started until
+        publication has completed.
+        """
+        events = []
+
+        async def on_created(**kwargs):
+            # Simulate a subscriber doing async work while handling CREATED
+            await asyncio.sleep(0)
+            events.append("created")
+
+        async def on_running(**kwargs):
+            events.append("running")
+
+        async def on_completed(**kwargs):
+            events.append("completed")
+
+        await manager.on_created(on_created)
+        await manager.on_running(on_running)
+        await manager.on_completed(on_completed)
+
+        async def quick_task():
+            await asyncio.sleep(0)
+            return "done"
+
+        async with manager.task_group() as tg:
+            await manager.create_task(quick_task())
+
+        # Task group exit waits for the task, so all lifecycle events have fired
+        assert events == ["created", "running", "completed"]
+
+    @pytest.mark.asyncio
+    async def test_interrupted_created_publication_leaves_no_stale_task(self, manager):
+        """Cancellation during CREATED publication must not strand the task
+
+        The task is registered before CREATED is published; if publication is
+        interrupted, start_soon never runs and the task would stay PENDING in
+        the registry with its coroutine unawaited.
+        """
+        import inspect
+
+        async def cancelling_created(**kwargs):
+            raise asyncio.CancelledError()
+
+        await manager.on_created(cancelling_created)
+
+        async def quick_task():
+            return "done"
+
+        coro = quick_task()
+        try:
+            async with manager.task_group() as tg:
+                with pytest.raises(asyncio.CancelledError):
+                    await manager.create_task(coro)
+        finally:
+            # The callback framework is shared, drop the cancelling subscriber
+            await manager.off(TaskManagerEvents.TASK_CREATED, cancelling_created)
+
+        assert manager.registry.get_all() == []
+        assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+
+    @pytest.mark.asyncio
     async def test_get_stats(self, manager):
         """Test statistics"""
         # Keep references to prevent WeakValueDictionary cleanup
