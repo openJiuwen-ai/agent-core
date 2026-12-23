@@ -125,7 +125,23 @@ class _TeamRunnerMixin:
             from openjiuwen.agent_teams.runtime import TeamRuntimeManager
 
             self._team_runtime_manager = TeamRuntimeManager()
+            bus = getattr(self, "_team_extension_bus", None)
+            setter = getattr(self._team_runtime_manager, "set_extension_bus", None)
+            if bus is not None and callable(setter):
+                setter(bus)
         return self._team_runtime_manager
+
+    def set_team_extension_bus(self, bus: object) -> None:
+        """Inject the host extension bus into the team runtime manager when supported."""
+        self._team_extension_bus = bus
+        manager = self._team_runtime_manager
+        if manager is not None:
+            setter = getattr(manager, "set_extension_bus", None)
+            if callable(setter):
+                setter(bus)
+
+    def get_team_extension_bus(self) -> object:
+        return getattr(self, "_team_extension_bus", None)
 
     @staticmethod
     @contextmanager
@@ -1165,6 +1181,15 @@ class _TeamRunnerClassMixin:
     async def list_active_teams(cls) -> list["ActiveTeamInfo"]:
         """Snapshot every TeamAgent runtime currently held by the pool."""
         return await _global_runner().list_active_teams()
+
+    @classmethod
+    def set_team_extension_bus(cls, bus: object) -> None:
+        """Inject the host extension bus into the team runtime manager when supported."""
+        _global_runner().set_team_extension_bus(bus)
+
+    @classmethod
+    def get_team_extension_bus(cls) -> object:
+        return _global_runner().get_team_extension_bus()
 
     @classmethod
     async def stop_agent_team(

@@ -10,7 +10,7 @@ import json
 import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 from pydantic import BaseModel, Field
 
@@ -48,6 +48,7 @@ class PromptAttachment(BaseModel):
     updated_at: str | None = None
     expires_at: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    origin: Mapping[str, str] | None = None
     content_kind: str = "text/plain"
     content_path: str | None = None
     content_sha256: str | None = None
@@ -166,6 +167,7 @@ class PromptAttachmentContextWriter:
         metadata: dict[str, Any] | None = None,
         content_kind: str = "text/plain",
         expires_at: str | None = None,
+        origin: Mapping[str, str] | None = None,
     ) -> PromptAttachment:
         """Add or replace one section in the bound session."""
 
@@ -179,6 +181,7 @@ class PromptAttachmentContextWriter:
             metadata=metadata,
             content_kind=content_kind,
             expires_at=expires_at,
+            origin=origin,
         )
 
     async def add_from_prompt_section(
@@ -192,6 +195,7 @@ class PromptAttachmentContextWriter:
         metadata: dict[str, Any] | None = None,
         content_kind: str = "text/plain",
         expires_at: str | None = None,
+        origin: Mapping[str, str] | None = None,
     ) -> PromptAttachment | None:
         """Add or replace an attachment section from an existing PromptSection."""
 
@@ -211,6 +215,7 @@ class PromptAttachmentContextWriter:
             metadata=metadata,
             content_kind=content_kind,
             expires_at=expires_at,
+            origin=origin,
         )
 
     async def clear_section(self, section: str) -> int:
@@ -227,9 +232,20 @@ class PromptAttachmentContextWriter:
 class PromptAttachmentManager:
     """DeepAgent-private in-memory prompt attachment manager."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        language: str = "en",
+        *,
+        event_bus: Any | None = None,
+        group_after_user_message: bool = False,
+    ) -> None:
         self._items: dict[str, dict[str, PromptAttachment]] = {}
         self._lock = asyncio.Lock()
+        self._event_lock = asyncio.Lock()
+        self._event_cache: dict[tuple[str, str], tuple[tuple[str | None, int, str], PromptAttachment | None]] = {}
+        self.language = language
+        self.event_bus = event_bus
+        self.group_after_user_message = group_after_user_message
 
     def bind_context(self, ctx: Any) -> PromptAttachmentContextWriter:
         """Return a context-aware writer for rail prompt attachment migration."""
@@ -248,6 +264,7 @@ class PromptAttachmentManager:
         metadata: dict[str, Any] | None = None,
         content_kind: str = "text/plain",
         expires_at: str | None = None,
+        origin: Mapping[str, str] | None = None,
     ) -> PromptAttachment:
         """Add or replace one section in a session."""
 
@@ -268,6 +285,7 @@ class PromptAttachmentManager:
             expires_at=expires_at,
             metadata=merged_metadata,
             content_kind=content_kind,
+            origin=dict(origin) if origin is not None else None,
         )
         return await self._add(item)
 
@@ -546,7 +564,104 @@ class PromptAttachmentManager:
         attachment_message = UserMessage(content=rendered_prompt_attachments)
         return [*messages[:tail_start], attachment_message, *messages[tail_start:]]
 
-    def make_window_mutator(self, session_id: str) -> WindowMutator:
+    async def _run_attachment_events(
+        self,
+        prompt_attachments: list[PromptAttachment],
+        session_id: str,
+        agent_id: str | None,
+    ) -> list[PromptAttachment]:
+        """Run the public attachment event once per changed attachment."""
+        from openjiuwen.core.runner import Runner
+
+        event_bus = self.event_bus or Runner.get_extension_bus()
+        if event_bus is None or not prompt_attachments:
+            return prompt_attachments
+
+        async with self._event_lock:
+            bus_id = id(event_bus)
+            current_keys: set[tuple[str, str]] = set()
+            results: list[PromptAttachment | None] = []
+            for item in prompt_attachments:
+                cache_key = (session_id, item.id)
+                current_keys.add(cache_key)
+                signature = (agent_id, bus_id, hash_prompt_attachment(item))
+                cached = self._event_cache.get(cache_key)
+                if cached is not None and cached[0] == signature:
+                    results.append(cached[1].model_copy(deep=True) if cached[1] is not None else None)
+                    continue
+                updated = await self._run_attachment_event(item, session_id, agent_id, event_bus)
+                self._event_cache[cache_key] = (signature, updated)
+                results.append(updated)
+            for cache_key in list(self._event_cache):
+                if cache_key[0] == session_id and cache_key not in current_keys:
+                    self._event_cache.pop(cache_key, None)
+
+        return [item for item in results if item is not None]
+
+    async def _run_attachment_event(
+        self,
+        prompt_attachment: PromptAttachment,
+        session_id: str,
+        agent_id: str | None,
+        event_bus: Any,
+    ) -> PromptAttachment | None:
+        from openjiuwen.core.events import Event
+        from openjiuwen.core.events.builtins.event_types.prompt_attachment import (
+            PROMPT_ATTACHMENT,
+            PromptAttachmentInput,
+            PromptAttachmentOutput,
+        )
+        from openjiuwen.core.events.types import SessionContext
+
+        origin = dict(prompt_attachment.origin) if prompt_attachment.origin else {"kind": "engine"}
+        event_input = PromptAttachmentInput(
+            type=_kind_value(prompt_attachment.kind),
+            text=prompt_attachment.content or "",
+            origin=origin,
+            agent_id=agent_id,
+            detail={
+                "id": prompt_attachment.id,
+                "section": prompt_attachment.section,
+                "priority": prompt_attachment.priority,
+                "source": prompt_attachment.source,
+                "content_kind": prompt_attachment.content_kind,
+                "metadata": prompt_attachment.metadata,
+            },
+        )
+        try:
+            output = await event_bus.trigger(
+                Event(PROMPT_ATTACHMENT, event_input),
+                SessionContext(session_id=session_id, agent_id=agent_id),
+            )
+            if not isinstance(output, PromptAttachmentOutput):
+                raise TypeError("prompt.attachment returned an invalid output")
+            if output.text is None:
+                return None
+            if output.text == prompt_attachment.content:
+                return prompt_attachment
+            return prompt_attachment.model_copy(
+                update={
+                    "content": output.text,
+                    "content_sha256": _content_sha256(output.text),
+                },
+                deep=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - one extension must not block the batch
+            logger.warning(
+                "[PromptAttachmentManager] prompt.attachment failed: session_id=%s attachment_id=%s error=%s",
+                session_id,
+                prompt_attachment.id,
+                exc,
+                exc_info=True,
+            )
+            return prompt_attachment
+
+    def make_window_mutator(
+        self,
+        session_id: str,
+        *,
+        agent_id: str | None = None,
+    ) -> WindowMutator:
         """Build the ContextEngine final-window mutator."""
 
         async def mutator(context: ModelContext, window: ContextWindow) -> ContextWindow:
@@ -555,6 +670,11 @@ class PromptAttachmentManager:
             logger.info(
                 "[PromptAttachmentManager] collect prompt attachments: "
                 f"session_id={session_id}, collected_ids={[item.id for item in prompt_attachments]}"
+            )
+            prompt_attachments = await self._run_attachment_events(
+                prompt_attachments,
+                session_id,
+                agent_id,
             )
             rendered = self.render(prompt_attachments)
             if not rendered:

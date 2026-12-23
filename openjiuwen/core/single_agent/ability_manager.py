@@ -1862,6 +1862,92 @@ class AbilityManager:
             tool_ctx.inputs.tool_msg = tool_message
         return tool_result, tool_message
 
+    @staticmethod
+    async def _check_tool_call(
+        ctx: AgentCallbackContext,
+        tool_call: ToolCall,
+    ) -> str | None:
+        """Apply extension admission before host tool rails run.
+
+        The local 0.1.16 interrupt system routes a resumed answer through the
+        per-call ``ctx.extra`` input rather than the newer interrupt-owner map.
+        A check therefore skips its event on replay, and only consumes an
+        explicit answer when that answer belongs to this tool call.
+        """
+        from openjiuwen.core.events import Event
+        from openjiuwen.core.events.builtins.event_types.tool_check import (
+            TOOL_CHECK,
+            ToolCheckInput,
+            ToolCheckOutput,
+            ToolCheckTriggerContext,
+        )
+        from openjiuwen.core.runner import Runner
+        from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+        from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
+        from openjiuwen.core.single_agent.interrupt.state import (
+            RESUME_BATCH_ALLOW_KEYS,
+            RESUME_USER_INPUT_KEY,
+        )
+        from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmPayload
+        from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
+
+        extra = ctx.extra if isinstance(ctx.extra, dict) else {}
+        raw_input = extra.get(RESUME_USER_INPUT_KEY)
+        if raw_input is not None:
+            value: Any = raw_input
+            if isinstance(raw_input, InteractiveInput):
+                user_inputs = getattr(raw_input, "user_inputs", None) or {}
+                value = user_inputs.get(tool_call.id) if isinstance(user_inputs, dict) else None
+            elif isinstance(raw_input, dict):
+                value = raw_input.get(tool_call.id, raw_input)
+            if value is not None:
+                payload = PermissionInterruptRail.parse_confirm_payload(value)
+                if payload is not None:
+                    if payload.approved:
+                        return None
+                    return f"[PERMISSION_DENIED] {payload.feedback or 'User rejected the request.'}"
+            return None
+        if extra.get(RESUME_BATCH_ALLOW_KEYS) is not None:
+            return None
+
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            return None
+
+        async def invoke_original(
+            _ctx: AgentCallbackContext,
+        ) -> tuple[None, ToolCheckOutput]:
+            return None, ToolCheckOutput(decision="allow")
+
+        output = await bus.trigger(
+            Event(
+                TOOL_CHECK,
+                ToolCheckInput(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    agent_id=getattr(getattr(ctx.agent, "card", None), "id", None),
+                ),
+            ),
+            ctx.session,
+            trigger_context=ToolCheckTriggerContext(
+                callback_ctx=ctx,
+                invoke_original=invoke_original,
+            ),
+        )
+        if not isinstance(output, ToolCheckOutput):
+            return None
+        if output.decision == "deny":
+            return f"[PERMISSION_DENIED] {output.reason or 'Operation not allowed'}"
+        if output.decision == "ask":
+            raise ToolInterruptException(
+                request=InterruptRequest(
+                    message=output.reason or f"Approve tool call: {tool_call.name}?",
+                    payload_schema=ConfirmPayload.to_schema(),
+                ),
+                tool_call=tool_call,
+            )
+        return None
+
     async def _execute_single_with_batch_slot(
             self,
             ctx: AgentCallbackContext,
@@ -1874,6 +1960,10 @@ class AbilityManager:
         This is the stable-branch equivalent of enterprise ``execute_single``'s
         ``run_with_slot`` wiring: limits apply only inside ``tool_batch_scope``.
         """
+
+        denied = await self._check_tool_call(ctx, tool_call)
+        if denied is not None:
+            return denied, ToolMessage(content=denied, tool_call_id=tool_call.id)
 
         async def _run_railed() -> Tuple[Any, ToolMessage]:
             return await self._railed_execute_single_tool_call(

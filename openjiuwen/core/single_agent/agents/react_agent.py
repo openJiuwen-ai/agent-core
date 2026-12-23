@@ -75,6 +75,7 @@ from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.session.stream.base import StreamMode
 from openjiuwen.core.single_agent.ability_manager import AbilityManager, illegal_tool_call_reason
+from openjiuwen.core.single_agent.tool_call_events import react_tool_call_scope
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.interrupt.handler import ResumeContext, ToolInterruptHandler
 from openjiuwen.core.single_agent.interrupt.resume_guard import (
@@ -1384,7 +1385,10 @@ class ReActAgent(BaseAgent):
                 if ctx.session is not None
                 else ctx.context.session_id()
             )
-            window_mutators.append(make_window_mutator(session_id))
+            agent_id = ctx.session.get_agent_id() if isinstance(ctx.session, Session) else None
+            if not agent_id:
+                agent_id = getattr(getattr(ctx.agent, "card", None), "id", None)
+            window_mutators.append(make_window_mutator(session_id, agent_id=agent_id or None))
         if window_mutators:
             context_window_kwargs["window_mutators"] = window_mutators
 
@@ -2701,6 +2705,7 @@ class ReActAgent(BaseAgent):
             summary["redacted_values"] = redacted_values
         return summary
 
+    @react_tool_call_scope
     async def _execute_tool_call(
             self,
             ctx: AgentCallbackContext,
