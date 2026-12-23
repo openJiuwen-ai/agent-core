@@ -192,7 +192,7 @@ class Extension:
 ## 12. 参考
 
 - [S_18 构建前的扩展事件](../../../specs/harness/S_18_subagents-and-lifecycle.md#构建前的扩展事件)
-- [实施与决策归档](../../../features/F_20261209_1010_subagent-compose-extension.md)
+- [实施与决策归档](../../../feature-impl/F_20261209_1010_subagent-catalog-extension_subagent-compose-extension.md)
 
 - [F_10 agent.register](../../../../../openjiuwen/core/events/docs/features/F_10_ev10-agent-register-ops.md)
 - [F_28 SubAgent 登记事件桥接](../../../features/harness/F_28_subagent-registration-event-bridge.md)

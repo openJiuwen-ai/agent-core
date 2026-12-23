@@ -74,4 +74,4 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 
 - 直接实施 [成员权限系统 F_38](../../../features/agent_teams/F_38_team-permission-system.md)。
 - 直接实施 [成员 worktree 隔离 F_38](../../../features/agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md)。
-- [调度内联成员隔离 F 的「决策」](../../../features/F_20261022_2319_inline-member-worktree-isolation.md#决策)说明调度工具如何复用成员隔离入口。
+- [调度内联成员隔离 F 的「决策」](../../../feature-impl/F_20261022_2319_inline-member-worktree-isolation.md#决策)说明调度工具如何复用成员隔离入口。
