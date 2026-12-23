@@ -422,6 +422,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | 系统插件开关与只读安装目录 | lizhiyuan | 无独立 D：依据已确认的仓外《内置系统插件设计》，本仓没有单独的设计编号。 |
+| [F_20261201_2008_shell-sandbox-validator-hook](F_20261201_2008_shell-sandbox-validator-hook.md) | F | 本地 shell 沙箱宿主校验器扩展点 | CharlesWang2030 | 无独立 D：无独立 D；解决宿主必须继承 ShellOperation 才能补充沙箱校验、而子类会让 BashTool 本地路径分析失效的问题，属于现有沙箱契约上的加法式扩展。关联 GitCode issue |
 
 <a id="module-extensions-tracer_otel"></a>
 
