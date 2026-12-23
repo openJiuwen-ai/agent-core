@@ -500,6 +500,9 @@ class DeepAgentSpec(BaseModel):
     ``None`` selects every resolved ``SubAgentConfig``; an empty list keeps
     all resolved sub-agents on the legacy static path.
     """
+    rail_registration_mode: Literal["legacy", "event"] = "legacy"
+    rail_registration_meta: Optional[dict[str, str]] = None
+    """Optional metadata (profile/mode/role) passed to ``rail.register`` events."""
     system_prompt: Optional[str] = None
     tools: Optional[list[ToolCard | BuiltinToolSpec]] = None
     mcps: Optional[list[McpServerConfig]] = None
@@ -673,9 +676,14 @@ class DeepAgentSpec(BaseModel):
         extension_bus = get_extension_bus(build_ctx)
         tool_registration_mode = self.tool_registration_mode
         subagent_registration_mode = self.subagent_registration_mode
+        rail_registration_mode = self.rail_registration_mode
+        rail_registration_meta = dict(self.rail_registration_meta) if self.rail_registration_meta is not None else None
+        if rail_registration_meta is not None and not rail_registration_meta.get("role") and build_ctx.role:
+            rail_registration_meta["role"] = str(build_ctx.role)
         if extension_bus is None:
             tool_registration_mode = "legacy"
             subagent_registration_mode = "legacy"
+            rail_registration_mode = "legacy"
 
         # Resolved before rails / sub-agents so the sub-agent factories can hand
         # it to their specs: a sub-agent that carries no sys_operation gets a
@@ -742,6 +750,8 @@ class DeepAgentSpec(BaseModel):
             tool_call_timeouts=self.tool_call_timeouts,
             subagent_timeouts=self.subagent_timeouts,
             subagent_registration_mode=subagent_registration_mode,
+            rail_registration_mode=rail_registration_mode,
+            rail_registration_meta=rail_registration_meta,
             event_tool_instances=event_tool_instances,
             event_subagent_configs=event_subagent_configs,
             extension_bus=extension_bus,

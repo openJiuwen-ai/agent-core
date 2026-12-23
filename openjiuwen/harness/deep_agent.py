@@ -410,6 +410,9 @@ class DeepAgent(BaseAgent):
         self._extension_bus = extension_bus
         self._defer_event_tool_registration = False
         self._event_initialized_rails: set[int] = set()
+        self._rail_registration_ever_applied: bool = False
+        self._rail_registration_applied: bool = False
+        self._extension_rail_ids: set[int] = set()
         self.prompt_attachment_manager: PromptAttachmentManager = PromptAttachmentManager(
             event_bus=extension_bus,
         )
@@ -530,6 +533,7 @@ class DeepAgent(BaseAgent):
         finally:
             self._defer_event_tool_registration = False
 
+        self._rail_registration_applied = False
         self._initialized = False
         return self
 
@@ -1969,6 +1973,8 @@ class DeepAgent(BaseAgent):
                 await self.unregister_rail(stale_rail)
         self._stale_rails.clear()
 
+        extension_rail_ids = await self._apply_rail_registration_event()
+
         moa_integration = None
         if self._deep_config.moa is not None:
             from openjiuwen.harness.moa.integration import MoAIntegration
@@ -1993,31 +1999,45 @@ class DeepAgent(BaseAgent):
             )
             for rail_inst in initialized_rails:
                 initializing_rail = rail_inst
-                if isinstance(rail_inst, TaskCompletionRail):
-                    self._task_completion_rail = rail_inst
-                    self._bind_live_goal_manager(rail_inst)
-                if isinstance(rail_inst, DeepAgentRail):
-                    rail_inst.set_sys_operation(self._deep_config.sys_operation)
-                    rail_inst.set_workspace(self._deep_config.workspace)
-                if id(rail_inst) in self._event_initialized_rails:
-                    rail_init_timings.append((type(rail_inst).__name__, 0.0))
-                else:
-                    queue_size = len(self._pending_tool_registrations)
-                    rail_init_timings.append(
-                        (type(rail_inst).__name__, init_rail(rail_inst, self))
+                is_extension_rail = id(rail_inst) in extension_rail_ids
+                try:
+                    if isinstance(rail_inst, TaskCompletionRail):
+                        self._task_completion_rail = rail_inst
+                        self._bind_live_goal_manager(rail_inst)
+                    if isinstance(rail_inst, DeepAgentRail):
+                        rail_inst.set_sys_operation(self._deep_config.sys_operation)
+                        rail_inst.set_workspace(self._deep_config.workspace)
+                    if id(rail_inst) in self._event_initialized_rails:
+                        rail_init_timings.append((type(rail_inst).__name__, 0.0))
+                    else:
+                        queue_size = len(self._pending_tool_registrations)
+                        rail_init_timings.append(
+                            (type(rail_inst).__name__, init_rail(rail_inst, self))
+                        )
+                        if len(self._pending_tool_registrations) > queue_size:
+                            self._event_initialized_rails.add(id(rail_inst))
+                    # A higher-priority rail may contribute tools needed by later
+                    # rails. Keep event-mode ordering identical to legacy init order.
+                    await self._flush_tool_registrations()
+                    already_mounted = (
+                        isinstance(rail_inst, TaskCompletionRail)
+                        and any(active is rail_inst for active in self._registered_rails)
                     )
-                    if len(self._pending_tool_registrations) > queue_size:
-                        self._event_initialized_rails.add(id(rail_inst))
-                # A higher-priority rail may contribute tools needed by later
-                # rails. Keep event-mode ordering identical to legacy init order.
-                await self._flush_tool_registrations()
-                already_mounted = (
-                    isinstance(rail_inst, TaskCompletionRail)
-                    and any(active is rail_inst for active in self._registered_rails)
-                )
-                if not already_mounted:
-                    await self._register_rail_selective(rail_inst)
-                initializing_rail = None
+                    if not already_mounted:
+                        await self._register_rail_selective(rail_inst)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if not is_extension_rail:
+                        raise
+                    logger.error(
+                        "[rail.register] extension rail %s init failed; isolating and cleaning up: %s",
+                        type(rail_inst).__name__,
+                        exc,
+                    )
+                    await self._cleanup_failed_extension_rail(rail_inst)
+                finally:
+                    initializing_rail = None
             if moa_integration is not None:
                 await moa_integration.finalize(initialized_rails)
         except BaseException:
@@ -2043,6 +2063,8 @@ class DeepAgent(BaseAgent):
                 await rail_inst.finalize_startup_async(self)
         log_rail_init_breakdown(rail_init_timings)
         self._pending_rails.clear()
+        self._rail_registration_applied = False
+        self._extension_rail_ids.clear()
         self._sync_prompt_builder_references()
         self._initialized = True
 
@@ -2068,6 +2090,180 @@ class DeepAgent(BaseAgent):
                     and config.auto_create_workspace
             )
         return False
+
+    async def _apply_rail_registration_event(
+        self,
+        *,
+        phase: Literal["init", "reload"] | None = None,
+    ) -> set[int]:
+        """Trigger ``rail.register`` once per pending batch and enforce fail-open invariants."""
+        if (
+            self._deep_config is None
+            or self._deep_config.rail_registration_mode != "event"
+            or self._extension_bus is None
+            or not self._pending_rails
+        ):
+            return set()
+        if self._rail_registration_applied:
+            return set(self._extension_rail_ids)
+
+        from openjiuwen.core.events.builtins.event_types.rail_register import (
+            RAIL_REGISTER,
+            RailRegisterInput,
+            RailRegisterOutput,
+            RailRegisterTriggerContext,
+            build_rail_entries,
+            capture_rail_backup,
+            restore_rail_backup,
+            unwrap_protected_rail_entries,
+            validate_rail_entries,
+            wrap_protected_rail_entries,
+        )
+
+        original = build_rail_entries(self._pending_rails, protected=True)
+        backups = tuple(capture_rail_backup(entry.rail) for entry in original if entry.protected)
+        exposed_rails, proxy_map = wrap_protected_rail_entries(original)
+        original_ids = {id(entry.rail) for entry in original}
+        meta = dict(self._deep_config.rail_registration_meta or {})
+        profile = str(meta.get("profile") or "work")
+        mode = str(meta.get("mode") or profile)
+        role = str(meta.get("role") or "")
+        effective_phase: Literal["init", "reload"] = (
+            phase
+            if phase is not None
+            else ("init" if not self._rail_registration_ever_applied else "reload")
+        )
+
+        self._rail_registration_ever_applied = True
+        self._rail_registration_applied = True
+
+        event = Event(
+            RAIL_REGISTER,
+            RailRegisterInput(
+                rails=exposed_rails,
+                phase=effective_phase,
+                profile=profile,
+                mode=mode,
+                role=role,
+            ),
+        )
+        trigger_context = RailRegisterTriggerContext(
+            agent=self,
+            original_rails=original,
+            session_id=self._bound_session_id,
+            protected_proxy_map=proxy_map,
+        )
+
+        try:
+            result = await self._extension_bus.trigger(
+                event,
+                trigger_context=trigger_context,
+            )
+        except asyncio.CancelledError:
+            for backup in backups:
+                restore_rail_backup(backup)
+            raise
+        except Exception as exc:
+            for backup in backups:
+                restore_rail_backup(backup)
+            logger.warning(
+                "[rail.register] trigger failed; falling back to original rails: %s",
+                exc,
+            )
+            return set()
+
+        if not isinstance(result, RailRegisterOutput):
+            for backup in backups:
+                restore_rail_backup(backup)
+            logger.warning(
+                "[rail.register] invalid output type %s; falling back to original rails",
+                type(result).__name__,
+            )
+            return set()
+
+        unwrapped_rails = unwrap_protected_rail_entries(result.rails, proxy_map)
+        ok, validated, reason = validate_rail_entries(original, unwrapped_rails)
+        if not ok:
+            for backup in backups:
+                restore_rail_backup(backup)
+            logger.warning(
+                "[rail.register] post-validation failed (%s); falling back to original rails",
+                reason,
+            )
+            return set()
+
+        self._pending_rails = [entry.rail for entry in validated]
+        added_ids = {id(entry.rail) for entry in validated if id(entry.rail) not in original_ids}
+        self._extension_rail_ids.update(added_ids)
+        return added_ids
+
+    async def _cleanup_failed_extension_rail(self, rail_inst: AgentRail) -> None:
+        """Best-effort cleanup for an extension-contributed rail whose init failed."""
+        try:
+            await self.unregister_rail(rail_inst)
+        except Exception as cleanup_exc:
+            logger.warning(
+                "[rail.register] cleanup via unregister_rail failed for %s: %s",
+                type(rail_inst).__name__,
+                cleanup_exc,
+            )
+            try:
+                rail_inst.uninit(self)
+            except Exception as uninit_exc:
+                logger.warning(
+                    "[rail.register] fallback uninit failed for %s: %s",
+                    type(rail_inst).__name__,
+                    uninit_exc,
+                )
+        finally:
+            self._extension_rail_ids.discard(id(rail_inst))
+
+    async def apply_pending_rails_for_reload(self) -> set[int]:
+        """Trigger ``rail.register`` for reload and initialize newly added extension rails.
+
+        Existing host rails queued by ``configure()`` stay in ``_pending_rails``
+        so callers that live-mount only selected rails (for example persistent
+        interaction loops that do not re-run ``ensure_initialized()``) keep
+        their existing lifecycle untouched while extension rails still activate
+        immediately and ``ensure_initialized()`` will not trigger a second event
+        for the same batch.
+        """
+        added_ids = await self._apply_rail_registration_event(phase="reload")
+        if not added_ids:
+            return set()
+
+        added_rails = sorted(
+            [rail for rail in self._pending_rails if id(rail) in added_ids],
+            key=lambda r: r.priority,
+            reverse=True,
+        )
+        for rail_inst in added_rails:
+            try:
+                if isinstance(rail_inst, DeepAgentRail) and self._deep_config is not None:
+                    rail_inst.set_sys_operation(self._deep_config.sys_operation)
+                    rail_inst.set_workspace(self._deep_config.workspace)
+                if id(rail_inst) not in self._event_initialized_rails:
+                    queue_size = len(self._pending_tool_registrations)
+                    init_rail(rail_inst, self)
+                    if len(self._pending_tool_registrations) > queue_size:
+                        self._event_initialized_rails.add(id(rail_inst))
+                await self._flush_tool_registrations()
+                await self._register_rail_selective(rail_inst)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(
+                    "[rail.register] extension rail %s init failed on reload; isolating and cleaning up: %s",
+                    type(rail_inst).__name__,
+                    exc,
+                )
+                await self._cleanup_failed_extension_rail(rail_inst)
+            finally:
+                self._pending_rails = [
+                    queued for queued in self._pending_rails if queued is not rail_inst
+                ]
+                self._extension_rail_ids.discard(id(rail_inst))
+        return added_ids
 
     async def ensure_initialized(self) -> None:
         """Perform lazy initialization. For testing only."""

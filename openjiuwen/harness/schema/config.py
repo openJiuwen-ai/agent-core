@@ -347,6 +347,8 @@ class DeepAgentConfig:
     system_prompt_sections: tuple[PromptSection, ...] | None = None
     tool_call_timeouts: ToolCallTimeouts | dict = field(default_factory=ToolCallTimeouts)
     subagent_timeouts: dict[str, SubagentTimeouts] = field(default_factory=dict)
+    rail_registration_mode: Literal["legacy", "event"] = "legacy"
+    rail_registration_meta: Optional[dict[str, str]] = None
 
     def __post_init__(self) -> None:
         self.tool_call_timeouts = ToolCallTimeouts.model_validate(self.tool_call_timeouts)
@@ -358,6 +360,8 @@ class DeepAgentConfig:
             raise ValueError("tool_registration_mode must be legacy or event")
         if self.subagent_registration_mode not in ("legacy", "event"):
             raise ValueError("subagent_registration_mode must be legacy or event")
+        if self.rail_registration_mode not in ("legacy", "event"):
+            raise ValueError("rail_registration_mode must be legacy or event")
         if self.on_max_iterations not in ("error", "final_answer", "return_observations"):
             raise ValueError("on_max_iterations must be error, final_answer, or return_observations")
         ceiling = self.max_iterations_hard_limit
