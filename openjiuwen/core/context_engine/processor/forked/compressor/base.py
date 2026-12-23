@@ -53,6 +53,41 @@ _TRANSIENT_COMPRESSION_ERROR_KINDS = {
 _TRANSIENT_COMPRESSION_MAX_RETRIES = 2
 _TRANSIENT_COMPRESSION_RETRY_BASE_DELAY_SECONDS = 0.05
 
+# Older COMPRESSION_RECALL markers carried over into a recompressed memory block.
+MAX_RETAINED_RECALL_IDS = 12
+_RECALL_MARKER_RE = re.compile(r"\[\[COMPRESSION_RECALL:\s*id=([A-Za-z0-9_.:-]+)\]\]")
+_MEMORY_BLOCK_RE = re.compile(r"<(memory_block(?:_[a-z]+)?)>(.*?)</\1>", flags=re.DOTALL)
+
+
+def collect_previous_recall_ids(messages: list[BaseMessage]) -> list[str]:
+    """Extract earlier ``[[COMPRESSION_RECALL: id=...]]`` ids, oldest first, deduplicated.
+
+    Only text inside existing ``<memory_block_*>`` boundaries of memory messages
+    (user messages starting with a memory block) is scanned, so look-alike markers
+    in tool output or pasted user text are never picked up.
+    """
+    found: list[str] = []
+    for message in messages:
+        content = getattr(message, "content", None)
+        if not isinstance(message, UserMessage) or not isinstance(content, str):
+            continue
+        if not content.lstrip().startswith("<memory_block"):
+            continue
+        for block in _MEMORY_BLOCK_RE.finditer(content):
+            for memory_id in _RECALL_MARKER_RE.findall(block.group(2)):
+                if memory_id in {".", ".."} or memory_id in found:
+                    continue
+                found.append(memory_id)
+    return found
+
+
+def merge_recall_ids(previous_ids: list[str], memory_id: str | None) -> list[str]:
+    """Merge earlier ids with the new archive id (new last), keeping the latest 12."""
+    merged = [item for item in previous_ids if item != memory_id]
+    if memory_id:
+        merged.append(memory_id)
+    return merged[-MAX_RETAINED_RECALL_IDS:]
+
 
 @dataclass(frozen=True)
 class PrefixCompactSpan:
@@ -268,7 +303,11 @@ class PrefixCompactProcessor(ContextProcessor):
             )
             return None, context_window
         memory_message = UserMessage(
-            content=self._wrap_memory_block(summary, memory_id=archive.memory_id if archive is not None else None)
+            content=self._wrap_memory_block(
+                summary,
+                memory_id=archive.memory_id if archive is not None else None,
+                previous_memory_ids=collect_previous_recall_ids(span.messages_to_compress),
+            )
         )
         new_messages = self._build_compacted_messages(
             context=context,
@@ -616,8 +655,15 @@ class PrefixCompactProcessor(ContextProcessor):
                 exc_info=True,
             )
 
-    def _wrap_memory_block(self, summary: str, *, memory_id: str | None = None) -> str:
-        recall_marker = f"\n[[COMPRESSION_RECALL: id={memory_id}]]" if memory_id else ""
+    def _wrap_memory_block(
+        self,
+        summary: str,
+        *,
+        memory_id: str | None = None,
+        previous_memory_ids: list[str] | None = None,
+    ) -> str:
+        recall_ids = merge_recall_ids(list(previous_memory_ids or []), memory_id)
+        recall_marker = "".join(f"\n[[COMPRESSION_RECALL: id={item}]]" for item in recall_ids)
         return (
             f"{self.memory_block_open}\n"
             "<meaning>\n"
