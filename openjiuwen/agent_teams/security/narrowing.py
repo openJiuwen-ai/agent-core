@@ -107,8 +107,8 @@ def narrow_permissions(
         Deep-copied config dict with the ``tools`` field narrowed.
     """
     narrowed = copy.deepcopy(base_config)
-    base_tools = narrowed.get("tools", {})
-    defaults = narrowed.get("defaults", {})
+    base_tools = narrowed.get("tools") or {}
+    defaults = narrowed.get("defaults") or {}
 
     for tool_name, override_level_str in tools_override.items():
         override_level = PermissionLevel(override_level_str)
@@ -186,8 +186,8 @@ def format_base_permissions_for_desc(
         Multi-line string describing current base permissions and narrowing
         rules.  Returns empty string if ``tools`` is empty or missing.
     """
-    tools = config.get("tools", {})
-    defaults = config.get("defaults", {})
+    tools = config.get("tools") or {}
+    defaults = config.get("defaults") or {}
     if not tools and not defaults:
         return ""
 
