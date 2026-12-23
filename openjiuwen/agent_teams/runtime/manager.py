@@ -728,7 +728,11 @@ class TeamRuntimeManager:
             # live in ``parse_interact_str`` on the str-input boundary
             # and surface as concrete payload types of their own.
             await _reset_finalized_debate()
-            return await UserInbox.deliver_to_leader(agent.deliver_input, payload.body)
+            from openjiuwen.agent_teams.context import get_session_id
+            from openjiuwen.agent_teams.skill.request_scope import interactive_selection
+
+            with interactive_selection(str(getattr(agent, "team_name", None) or ""), get_session_id(), payload.body):
+                return await UserInbox.deliver_to_leader(agent.deliver_input, payload.body)
         if isinstance(payload, OperatorMessage):
             inbox = UserInbox(backend.message_manager)
             if payload.target is None:

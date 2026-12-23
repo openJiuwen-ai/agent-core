@@ -84,6 +84,10 @@ class TeamMonitor:
         self._hide_dm = hide_dm
         self._event_queue: asyncio.Queue[MonitorEvent | None] = asyncio.Queue()
         self._workflow_event_queue: asyncio.Queue[EventMessage | None] = asyncio.Queue()
+        # Raw delivery-result events are forwarded verbatim (event_type
+        # ``team.delivery_result``) so a host can build the matching chunk
+        # without the monitor re-deriving its payload.
+        self._delivery_event_queue: asyncio.Queue[EventMessage | None] = asyncio.Queue()
         self._started = False
 
     @property
@@ -114,6 +118,7 @@ class TeamMonitor:
         self._started = False
         self._event_queue.put_nowait(None)
         self._workflow_event_queue.put_nowait(None)
+        self._delivery_event_queue.put_nowait(None)
         team_logger.info("TeamMonitor stopped for team {}", self._team_name)
 
     @contextlib.contextmanager
@@ -281,6 +286,20 @@ class TeamMonitor:
                 break
             yield event
 
+    async def delivery_events(self) -> AsyncIterator[object]:
+        """Yield raw delivery-result EventMessages verbatim.
+
+        The event type is exactly ``team.delivery_result``; the payload is not
+        flattened into ``MonitorEvent``. Consumers that build a
+        ``team.delivery_result`` chunk should read this stream so no field is
+        lost. Terminates on the ``stop()`` sentinel.
+        """
+        while True:
+            event = await self._delivery_event_queue.get()
+            if event is None:
+                break
+            yield event
+
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
@@ -298,6 +317,9 @@ class TeamMonitor:
             event: Internal EventMessage from the transport.
         """
         raw_type = event.event_type
+        if raw_type == "team.delivery_result":
+            self._delivery_event_queue.put_nowait(event)
+            return
         if raw_type and raw_type.startswith("workflow_"):
             self._workflow_event_queue.put_nowait(event)
             return

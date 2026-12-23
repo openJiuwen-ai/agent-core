@@ -172,6 +172,9 @@ class TeamEvent:
     TASK_REVISION_REQUESTED = "task_revision_requested"
     # Review voting (F_62): a reviewer recorded a vote; verdict pending
     TASK_REVIEW_VOTE = "task_review_vote"
+    # Terminal result of a protected ``deliberative-delivery`` task. Ordinary
+    # tasks never publish this; the value is the cross-repo chunk event name.
+    DELIVERY_RESULT = "team.delivery_result"
 
     # Swarmflow orchestration progress (a swarmflow run feeding the spectator leader)
     WORKFLOW_PROGRESS = "workflow_progress"
@@ -419,6 +422,36 @@ class TaskReviewVoteEvent(BaseEventMessage):
     pass_count: int = Field(..., description="Distinct reviewers currently voting pass in this round")
     fail_count: int = Field(..., description="Distinct reviewers currently voting fail in this round")
     reviewer_count: int = Field(..., description="Total reviewers assigned to the task")
+
+
+class DeliveryResultEvent(BaseEventMessage):
+    """Terminal result of one protected final delivery task.
+
+    Published only by the delivery-hardening verdict paths (publish success or
+    the round-ceiling cancel), never by an ordinary task. Field names mirror
+    the host's ``format_delivery_result`` helper so the event can be forwarded
+    as a ``team.delivery_result`` chunk without re-derivation.
+    """
+    task_id: str = Field(..., description="Task unique identifier")
+    outcome: str = Field(
+        ...,
+        description="published / partial_preserved / unverified_preserved / rejected_unsafe",
+    )
+    review_round: int = Field(default=0, description="Final review round")
+    candidate_digest: str = Field(default="", description="Frozen candidate digest")
+    safe_candidate_path: Optional[str] = Field(
+        default=None, description="Read-only frozen/preserved candidate directory"
+    )
+    published_paths: list[str] = Field(
+        default_factory=list, description="Files published into the target directory"
+    )
+    missing_required: list[str] = Field(
+        default_factory=list, description="Required paths missing from the candidate"
+    )
+    blocking_reasons: list[str] = Field(
+        default_factory=list, description="Reasons the candidate was not published"
+    )
+    detail: str = Field(default="", description="Human-readable outcome detail")
 
 
 class TaskListDrainedEvent(BaseEventMessage):
@@ -756,6 +789,7 @@ _EVENT_TYPE_MAP: Dict[str, Type[BaseEventMessage]] = {  # event_type -> model cl
     TeamEvent.TASK_REVISION_REQUESTED: TaskRevisionRequestedEvent,
     TeamEvent.TASK_REVIEW_VOTE: TaskReviewVoteEvent,
     TeamEvent.TASK_LIST_DRAINED: TaskListDrainedEvent,
+    TeamEvent.DELIVERY_RESULT: DeliveryResultEvent,
     TeamEvent.WORKFLOW_PROGRESS: WorkflowProgressTeamEvent,
     TeamEvent.WORKTREE_CREATED: WorktreeCreatedEvent,
     TeamEvent.WORKTREE_REMOVED: WorktreeRemovedEvent,

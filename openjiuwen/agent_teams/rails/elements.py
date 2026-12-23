@@ -41,6 +41,7 @@ from openjiuwen.harness.manifest.builtin_elements import (
     observability_dependency_installed,
 )
 from openjiuwen.agent_teams.rails.team_context import (
+    get_delivery_verification_sysop_factory,
     get_messager,
     get_model_allocator,
     get_on_teammate_created,
@@ -68,6 +69,7 @@ TEAM_RELIABILITY = "core.team.reliability"
 TEAM_DEBATE_ROUND_CAP = "core.team.debate_round_cap"
 TEAM_SESSION_BUDGET = "core.team.session_budget"
 TEAM_SKILL_USE = "core.team.skill_use"
+TEAM_DELIVERY_HARDENING = "core.team.delivery_hardening"
 TEAM_OBSERVABILITY = "core.team.observability"
 
 
@@ -480,6 +482,8 @@ def build_team_observability_rail(params: dict[str, Any], context: Any) -> Any:
 class TeamSkillUseInput(ConstructionInput):
     """Construction inputs for the team Skill rail."""
 
+    role: str = context_field(attr="role", default="teammate", description="Team role value.")
+
     member_name: str = context_field(attr="member_name", default="", description="Member name.")
     team_name: str = param_field(default="default", description="Team name.")
     skills_dir: list[str] = param_field(
@@ -521,6 +525,7 @@ def build_team_skill_use_rail(params: dict[str, Any], context: Any) -> Any:
 
     skills_dir = [str(path) for path in inp.skills_dir] or [str(global_skills_dir())]
     return create_team_skill_use_rail(
+        is_leader=inp.role == "leader",
         member_name=inp.member_name,
         team_name=inp.team_name,
         member_visibility_path=inp.member_visibility_path,
@@ -529,6 +534,61 @@ def build_team_skill_use_rail(params: dict[str, Any], context: Any) -> Any:
         bootstrap_allow=list(inp.bootstrap_allow),
         skill_mode=inp.skill_mode,
         include_tools=inp.include_tools,
+    )
+
+
+# ---------------------------------------------------------------------------
+# core.team.delivery_hardening — DeliveryHardeningRail
+# ---------------------------------------------------------------------------
+
+
+class TeamDeliveryHardeningInput(ConstructionInput):
+    """Construction inputs for the protected-delivery hardening rail."""
+
+    role: str = context_field(attr="role", default="teammate", description="Team role value.")
+    member_name: str = context_field(attr="member_name", default="", description="Member name.")
+    team_name: str = param_field(default="default", description="Team name.")
+    dispatch_mode: str = param_field(default="autonomous", description="How tasks reach members.")
+    workspace_root: Optional[str] = param_field(
+        default=None,
+        description="Workspace searched for the light decision (defaults to team workspace).",
+    )
+
+
+@harness_element(
+    kind=ElementKind.RAIL,
+    name=TEAM_DELIVERY_HARDENING,
+    description="Auto-register / observe / read-only-verify an explicit protected delivery.",
+    input_model=TeamDeliveryHardeningInput,
+)
+def build_team_delivery_hardening_rail(params: dict[str, Any], context: Any) -> Any:
+    """Build the delivery hardening rail (autonomous leader / teammate only).
+
+    The rail is a no-op at every hook unless the request explicitly selected
+    and loaded ``deliberative-delivery``; mounting it does not add a prompt
+    section, a tool, or an event to the ordinary path.
+    """
+    from openjiuwen.agent_teams.schema.team import TeamRole
+
+    inp = TeamDeliveryHardeningInput.resolve(params, context)
+    if inp.dispatch_mode == "scheduled" or inp.role not in {
+        TeamRole.LEADER.value,
+        TeamRole.TEAMMATE.value,
+    }:
+        return None
+    backend = get_team_backend(context)
+    if backend is None or not inp.member_name:
+        return None
+    from openjiuwen.agent_teams.delivery.rail import DeliveryHardeningRail
+
+    return DeliveryHardeningRail(
+        team_backend=backend,
+        team_name=inp.team_name,
+        member_name=inp.member_name,
+        role=inp.role,
+        workspace_root=inp.workspace_root,
+        project_root=getattr(context, "project_dir", None),
+        verification_sysop_factory=get_delivery_verification_sysop_factory(context),
     )
 
 
@@ -542,6 +602,7 @@ __all__ = [
     "TEAM_DEBATE_ROUND_CAP",
     "TEAM_SESSION_BUDGET",
     "TEAM_SKILL_USE",
+    "TEAM_DELIVERY_HARDENING",
     "TEAM_OBSERVABILITY",
     "OBSERVABILITY",
     "observability_dependency_installed",

@@ -1668,6 +1668,7 @@ class TestTeamRuntimeManagerInteract:
     async def test_interact_runner_binds_target_team_session_context(self):
         """Runner.interact_agent_team should bind the target session at the entrypoint."""
         from openjiuwen.agent_teams.context import get_session_id
+        from openjiuwen.agent_teams.skill.request_scope import current_selected, selected_skills
         from openjiuwen.core.runner.team_runner import _global_runner
 
         await Runner.start()
@@ -1679,24 +1680,30 @@ class TestTeamRuntimeManagerInteract:
             delivered: list[str] = []
             seen_context: list[str] = []
 
+            seen_selections = []
+
             class _Agent:
                 team_backend = None
+                team_name = "runner_context_team"
 
                 async def deliver_input(self, content):
                     delivered.append(content)
                     seen_context.append(get_session_id())
+                    seen_selections.append(current_selected(team_name, session_id))
 
             await _activate_pool_entry(manager, team_name, session_id, _Agent())
 
-            result = await Runner.interact_agent_team(
-                "follow",
-                team_name=team_name,
-                session_id=session_id,
-            )
+            with selected_skills(team_name, session_id, frozenset()):
+                for query in ("/deliberative-delivery follow", "ordinary follow"):
+                    result = await Runner.interact_agent_team(
+                        query, team_name=team_name, session_id=session_id,
+                    )
+                    assert result.ok is True
 
-            assert result.ok is True
-            assert delivered == ["follow"]
-            assert seen_context == [session_id]
+            assert delivered == ["/deliberative-delivery follow", "ordinary follow"]
+            assert seen_context == [session_id, session_id]
+            assert seen_selections == [frozenset({"deliberative-delivery"}), frozenset()]
+            assert current_selected(team_name, session_id) == frozenset()
         finally:
             await Runner.stop()
 
