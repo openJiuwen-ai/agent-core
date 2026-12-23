@@ -11,7 +11,7 @@ Both are written to the same index.
 import asyncio
 import csv
 import os
-from typing import TYPE_CHECKING, List, Sequence
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:
     from openpyxl.worksheet.worksheet import Worksheet
@@ -36,6 +36,7 @@ def _rows_to_documents(
     sheet_index: int,
     *,
     include_header: bool = True,
+    data_row_numbers: Optional[Sequence[int]] = None,
 ) -> List[Document]:
     """Produce row docs and column docs from header row + data rows.
 
@@ -43,6 +44,10 @@ def _rows_to_documents(
     with its corresponding header name. If a header cell is empty, a column
     counter (e.g. Column 1, Column 2) is used instead. If include_header is False, only
     cell values are used with no header prefix.
+
+    data_row_numbers: optional 1-based Excel (or source) row numbers aligned with
+        rows_iter[1:]. When provided, metadata row_index and doc_id use these
+        numbers so skipping empty rows does not renumber surviving rows.
     """
     docs: List[Document] = []
     if not rows_iter:
@@ -53,7 +58,8 @@ def _rows_to_documents(
         headers = [f"Column {i+1}" for i in range(len(rows_iter[0]) or 0)]
     data_rows = rows_iter[1:]
 
-    for row_idx, row in enumerate(data_rows, start=2):
+    for i, row in enumerate(data_rows):
+        row_idx = data_row_numbers[i] if data_row_numbers is not None else i + 2
         parts = []
         for col_idx, (h, cell_val) in enumerate(zip(headers, row)):
             if include_header and h:
@@ -107,14 +113,19 @@ def _rows_to_documents(
     return docs
 
 
-def _extract_non_empty_rows(sheet: "Worksheet") -> List[tuple]:
-    """Extract non-empty rows from a worksheet without trusting bloated sheet dimensions."""
+def _extract_non_empty_rows(sheet: "Worksheet") -> List[Tuple[int, tuple]]:
+    """Extract non-empty rows with original 1-based Excel row numbers.
+
+    Returns a list of (excel_row_number, trimmed_row_tuple). Skipping all-empty
+    rows must not renumber survivors: callers use excel_row_number for
+    row_index / doc_id.
+    """
     if hasattr(sheet, "reset_dimensions"):
         sheet.reset_dimensions()
 
-    rows: List[tuple] = []
+    rows: List[Tuple[int, tuple]] = []
     max_width = 0
-    for row in sheet.iter_rows(values_only=True):
+    for excel_row_num, row in enumerate(sheet.iter_rows(values_only=True), start=1):
         last_non_empty = -1
         for idx in range(len(row) - 1, -1, -1):
             if _cell_str(row[idx]):
@@ -123,12 +134,13 @@ def _extract_non_empty_rows(sheet: "Worksheet") -> List[tuple]:
         if last_non_empty < 0:
             continue
         trimmed = tuple(row[: last_non_empty + 1])
-        rows.append(trimmed)
+        rows.append((excel_row_num, trimmed))
         if len(trimmed) > max_width:
             max_width = len(trimmed)
 
-    if rows and len(rows[0]) < max_width:
-        rows[0] = rows[0] + (None,) * (max_width - len(rows[0]))
+    if rows and len(rows[0][1]) < max_width:
+        header_num, header_cells = rows[0]
+        rows[0] = (header_num, header_cells + (None,) * (max_width - len(header_cells)))
     return rows
 
 
@@ -141,9 +153,18 @@ def _sheet_to_documents(
     include_header: bool = True,
 ) -> List[Document]:
     """Produce row docs and column docs for one Excel sheet."""
-    rows_iter = _extract_non_empty_rows(sheet)
+    numbered_rows = _extract_non_empty_rows(sheet)
+    if not numbered_rows:
+        return []
+    rows_iter = [cells for _, cells in numbered_rows]
+    data_row_numbers = [num for num, _ in numbered_rows[1:]]
     return _rows_to_documents(
-        rows_iter, sheet_name, base_id, sheet_index, include_header=include_header
+        rows_iter,
+        sheet_name,
+        base_id,
+        sheet_index,
+        include_header=include_header,
+        data_row_numbers=data_row_numbers,
     )
 
 
