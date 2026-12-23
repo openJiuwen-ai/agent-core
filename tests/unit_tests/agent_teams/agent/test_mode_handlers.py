@@ -594,6 +594,67 @@ async def test_live_submit_still_delivers_when_review_round_lookup_fails(db, bus
     assert "task-review-request" in host.delivered[0]
 
 
+async def _deliver_review(db, bus, tmp_path, member_name: str, task_id: str) -> str:
+    from openjiuwen.agent_teams.user_request import write_user_request
+
+    write_user_request(tmp_path, "请输出面积平方米。")
+    await _seed_in_review(db, bus, task_id=task_id, author="dev-1", reviewer=member_name)
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint(member_name, TeamRole.TEAMMATE)
+    blueprint.language = "cn"
+    infra = _infra(db, bus, member_name)
+    infra.workspace_manager = SimpleNamespace(workspace_path=str(tmp_path))
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+    assert len(host.delivered) == 1
+    return host.delivered[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_review_envelope_standing_seat_omits_contract(db, bus, tmp_path):
+    from openjiuwen.agent_teams.prompts.verifier_recipe import CONTRACT_VERIFIER_MEMBER_NAME
+
+    body = await _deliver_review(db, bus, tmp_path, CONTRACT_VERIFIER_MEMBER_NAME, "env-seat")
+    assert "请输出面积平方米" in body
+    assert "交付路径硬规则" not in body
+    assert "task-review-request" in body
+    assert str(tmp_path) in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_review_envelope_other_reviewer_includes_contract(db, bus, tmp_path):
+    body = await _deliver_review(db, bus, tmp_path, "rev-1", "env-other")
+    assert "仅 task_id=env-other" in body
+    assert "交付路径硬规则" in body
+    assert "请输出面积平方米" in body
+    assert "不替换你的角色人设" in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_review_envelope_missing_user_request_still_sends(db, bus, tmp_path):
+    await _seed_in_review(db, bus, task_id="env-miss", author="dev-1", reviewer="rev-1")
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("rev-1", TeamRole.TEAMMATE)
+    blueprint.language = "cn"
+    infra = _infra(db, bus, "rev-1")
+    infra.workspace_manager = SimpleNamespace(workspace_path=str(tmp_path))
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+    assert len(host.delivered) == 1
+    assert "本轮没有读到 USER_REQUEST.md" in host.delivered[0]
+    assert "task-review-request" in host.delivered[0]
+
+
+def test_scheduled_board_does_not_own_review_delivery():
+    assert (
+        ScheduledTaskBoardHandler.EVENT_METHOD_MAP[TeamEvent.TASK_SUBMITTED_FOR_REVIEW]
+        == "on_task_board_event"
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.level0
 

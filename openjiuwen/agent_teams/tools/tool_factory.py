@@ -203,6 +203,7 @@ def create_team_tools(
             t,
             model_config_allocator=model_config_allocator,
             desc_key=entry_desc_keys["spawn_teammate"],
+            language=lang,
         ),
         "spawn_human_agent": SpawnHumanAgentTool(
             agent_team,
