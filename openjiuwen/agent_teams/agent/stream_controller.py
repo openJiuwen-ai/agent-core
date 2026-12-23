@@ -53,6 +53,7 @@ ChunkObserver = Callable[[OutputSchema], Awaitable[None]]
 
 # Transient DeepAgent round errors surface as a ``task_failed`` chunk carrying a
 # ``[code] ...`` prefix. A full first-frame timeout is terminal even for 181001.
+# HTTP 403 content-audit failures are also terminal on the first occurrence.
 # For retryable failures, the forwarder swallows the remaining chunks and sends
 # a retry query. Otherwise the consumer receives the original failure.
 _MAX_RETRY_ATTEMPTS = 10
@@ -60,6 +61,10 @@ _RETRYABLE_ERROR_CODES = {181001}
 _RETRY_QUERY = "刚才有异常状况，继续执行"
 _TASK_FAILED_PAYLOAD_TYPE = "task_failed"
 _ERROR_CODE_PATTERN = re.compile(r"^\[(\d+)\]")
+_HTTP_403_MARKER = "Error code: 403"
+# Relay already treats this MaaS wording as sensitive_input / OA.05001001.
+_SENSITIVE_AUDIT_PHRASE = "may contain sensitive information"
+_MODELARTS_SENSITIVE_INPUT_CODE = "ModelArts.81011"
 
 
 def _detect_task_failed(chunk: Any) -> "tuple[int | None, str] | None":
@@ -81,6 +86,18 @@ def _detect_task_failed(chunk: Any) -> "tuple[int | None, str] | None":
         except ValueError:
             code = None
     return code, text
+
+
+def _is_terminal_sensitive_403(code: int | None, text: str) -> bool:
+    """Return True when 181001 wraps a 403 content-audit rejection.
+
+    Retrying the same prompt cannot change an upstream audit decision, so the
+    first failure must pass through as ``task_failed``.
+    """
+    if code != 181001 or _HTTP_403_MARKER not in text:
+        return False
+    lowered = text.lower()
+    return _SENSITIVE_AUDIT_PHRASE in lowered or _MODELARTS_SENSITIVE_INPUT_CODE in text
 
 
 class StreamController:
@@ -364,7 +381,11 @@ class StreamController:
         )
         metadata = getattr(chunk.payload, "metadata", None)
         details = metadata.get("error_details") if isinstance(metadata, dict) else None
-        terminal_failure = identical_deterministic_400 or first_chunk_deadline_reached(details)
+        terminal_failure = (
+            identical_deterministic_400
+            or _is_terminal_sensitive_403(code, text)
+            or first_chunk_deadline_reached(details)
+        )
         can_retry = code in _RETRYABLE_ERROR_CODES and self._retry_attempt < _MAX_RETRY_ATTEMPTS
         if harness is not None and can_retry and not terminal_failure:
             self._last_failed_text = text
