@@ -8,6 +8,25 @@ title: Coding 文档记忆 Rail
 type: F
 modules: [openjiuwen/harness/rails]
 files: [openjiuwen/harness/rails/memory/jiuwen_memory_coding_rail.py, openjiuwen/harness/rails/memory/jiuwen_memory_rail.py, openjiuwen/harness/rails/memory/memory_turn.py]
+path_date: '2026-11-07'
+path_topic: coding-document-memory
+path_date_note: 原稿 .agents/agent-docs/features/F_20261107_1700_coding-document-memory.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '17:00'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261107_1700_coding-document-memory.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 1d3f983858d9cef3a00263439884cddc5ae7ff71
+  migration_sha256: 310107e29e6f581e7408373415d2913fb27c281f15883a7a31fb399d6b4bd8db
+- migration_source: .agents/agent-docs/features/F_20261107_1700_coding-document-memory.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 1d3f983858d9cef3a00263439884cddc5ae7ff71
+  migration_sha256: 310107e29e6f581e7408373415d2913fb27c281f15883a7a31fb399d6b4bd8db
+migration_source: .agents/agent-docs/features/F_20261107_1700_coding-document-memory.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 1d3f983858d9cef3a00263439884cddc5ae7ff71
+migration_sha256: 310107e29e6f581e7408373415d2913fb27c281f15883a7a31fb399d6b4bd8db
 ---
 
 # Coding 文档记忆 Rail

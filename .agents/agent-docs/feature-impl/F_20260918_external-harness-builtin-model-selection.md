@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-18'
+path_topic: external-harness-builtin-model-selection
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_113_external-harness-builtin-model-selection.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_113_external-harness-builtin-model-selection.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 75b0a5bbea2e4612bcdd74a7f4e866c68c4e5bd8
+  migration_sha256: 2274781f1904d4481d1c49e65b93d75a06c676cafa3281f0013312559bd3a54d
+- migration_source: .agents/agent-docs/features/agent_teams/F_113_external-harness-builtin-model-selection.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 75b0a5bbea2e4612bcdd74a7f4e866c68c4e5bd8
+  migration_sha256: 2274781f1904d4481d1c49e65b93d75a06c676cafa3281f0013312559bd3a54d
+migration_source: .agents/agent-docs/features/agent_teams/F_113_external-harness-builtin-model-selection.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 75b0a5bbea2e4612bcdd74a7f4e866c68c4e5bd8
+migration_sha256: 2274781f1904d4481d1c49e65b93d75a06c676cafa3281f0013312559bd3a54d
 ---
 
 # F_113 三方 harness 成员的内置模型切换与 effort 调整

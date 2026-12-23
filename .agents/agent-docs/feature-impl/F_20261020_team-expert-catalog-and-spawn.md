@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-20'
+path_topic: team-expert-catalog-and-spawn
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_125_team-expert-catalog-and-spawn.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_125_team-expert-catalog-and-spawn.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: ec88f901b75f54bc9169f165c4807947ef5cfd48
+  migration_sha256: 4084a3fd0fae5ef1ce2d4e5e9bec2bdea91534ad0302dd04de7686e6440104b2
+- migration_source: .agents/agent-docs/features/agent_teams/F_125_team-expert-catalog-and-spawn.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: ec88f901b75f54bc9169f165c4807947ef5cfd48
+  migration_sha256: 4084a3fd0fae5ef1ce2d4e5e9bec2bdea91534ad0302dd04de7686e6440104b2
+migration_source: .agents/agent-docs/features/agent_teams/F_125_team-expert-catalog-and-spawn.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: ec88f901b75f54bc9169f165c4807947ef5cfd48
+migration_sha256: 4084a3fd0fae5ef1ce2d4e5e9bec2bdea91534ad0302dd04de7686e6440104b2
 ---
 
 # Team 专家目录与按模板拉起专家成员

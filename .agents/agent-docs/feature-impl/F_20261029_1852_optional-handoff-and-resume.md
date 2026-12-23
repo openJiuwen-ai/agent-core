@@ -21,6 +21,25 @@ files:
   - tests/unit_tests/harness/tools/browser_move/test_browser_optional_handoff_recovery.py
   - tests/unit_tests/harness/tools/browser_move/test_browser_receipt_diagnostics.py
   - tests/unit_tests/harness/tools/browser_move/test_browser_decision_observation_handoff.py
+path_date: '2026-10-29'
+path_topic: optional-handoff-and-resume
+path_date_note: 原稿 .agents/agent-docs/features/F_20261029_1852_optional-handoff-and-resume.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '18:52'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261029_1852_optional-handoff-and-resume.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 0c759cec150864e0c8f0b6a76898315326b93563
+  migration_sha256: 095d26fd0604512741a37f262a1834aca76ed6c11c5d19f0df730c1bc0391d1e
+- migration_source: .agents/agent-docs/features/F_20261029_1852_optional-handoff-and-resume.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 0c759cec150864e0c8f0b6a76898315326b93563
+  migration_sha256: 095d26fd0604512741a37f262a1834aca76ed6c11c5d19f0df730c1bc0391d1e
+migration_source: .agents/agent-docs/features/F_20261029_1852_optional-handoff-and-resume.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 0c759cec150864e0c8f0b6a76898315326b93563
+migration_sha256: 095d26fd0604512741a37f262a1834aca76ed6c11c5d19f0df730c1bc0391d1e
 ---
 
 # Optional browser handoff recovery and invocation-exit lifecycle

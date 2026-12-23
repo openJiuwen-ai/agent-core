@@ -13,6 +13,25 @@ files:
   - openjiuwen/core/sys_operation/sandbox/shell_operation.py
 designs: []
 design_note: 无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。
+path_date: '2026-11-04'
+path_topic: tool-execution-environment
+path_date_note: 原稿 .agents/agent-docs/features/F_20261104_1720_tool-execution-environment.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '17:20'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261104_1720_tool-execution-environment.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: bc09cae86c4d0d1e98ab88d85bcb688c90137755
+  migration_sha256: 4529f26cff01b60804ddc4f4884ee70545090b2e923ed85cee7ba9522c443dfa
+- migration_source: .agents/agent-docs/features/F_20261104_1720_tool-execution-environment.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: bc09cae86c4d0d1e98ab88d85bcb688c90137755
+  migration_sha256: 4529f26cff01b60804ddc4f4884ee70545090b2e923ed85cee7ba9522c443dfa
+migration_source: .agents/agent-docs/features/F_20261104_1720_tool-execution-environment.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: bc09cae86c4d0d1e98ab88d85bcb688c90137755
+migration_sha256: 4529f26cff01b60804ddc4f4884ee70545090b2e923ed85cee7ba9522c443dfa
 ---
 
 # 工具执行环境作用域

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-23'
+path_topic: scheduled-member-subtasks
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_128_scheduled-member-subtasks.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_128_scheduled-member-subtasks.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 77c3de7b2e7e206dcfd0d550a09d343f8edfe592
+  migration_sha256: 33bf4e45a13153b8a7bc8938be68a15c385267566c8ab991e05f900af1409641
+- migration_source: .agents/agent-docs/features/agent_teams/F_128_scheduled-member-subtasks.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 77c3de7b2e7e206dcfd0d550a09d343f8edfe592
+  migration_sha256: 33bf4e45a13153b8a7bc8938be68a15c385267566c8ab991e05f900af1409641
+migration_source: .agents/agent-docs/features/agent_teams/F_128_scheduled-member-subtasks.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 77c3de7b2e7e206dcfd0d550a09d343f8edfe592
+migration_sha256: 33bf4e45a13153b8a7bc8938be68a15c385267566c8ab991e05f900af1409641
 ---
 
 # 调度模式：成员拆分子任务（父任务挂起 / 恢复）

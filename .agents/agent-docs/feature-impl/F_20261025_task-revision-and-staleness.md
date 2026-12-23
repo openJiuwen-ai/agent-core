@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-25'
+path_topic: task-revision-and-staleness
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_129_task-revision-and-staleness.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_129_task-revision-and-staleness.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 8525491c1badb157100f8dc543e281d5f87fb667
+  migration_sha256: 1c92f6e0856f1c3918508d6472d931248069aafd03c256beb462153045cffacd
+- migration_source: .agents/agent-docs/features/agent_teams/F_129_task-revision-and-staleness.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 8525491c1badb157100f8dc543e281d5f87fb667
+  migration_sha256: 1c92f6e0856f1c3918508d6472d931248069aafd03c256beb462153045cffacd
+migration_source: .agents/agent-docs/features/agent_teams/F_129_task-revision-and-staleness.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 8525491c1badb157100f8dc543e281d5f87fb667
+migration_sha256: 1c92f6e0856f1c3918508d6472d931248069aafd03c256beb462153045cffacd
 ---
 
 # 任务版本与过期感知：任务被修改后，执行者一定能知道

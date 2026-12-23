@@ -28,6 +28,25 @@ files:
   - openjiuwen/rsi/harness_rsi/evaluator/harness_input_rail.py
 designs: []
 design_note: "无独立 D：方案与裁决以外部文档《shield整合-任务规划.md》第 6/8 章硬约束与《P1-shield整合设计.md》§0/§4.2（P1-4 小设计，2026-12-03 评审通过）为依据，属 P2 阶段既定方案实施。"
+path_date: '2026-12-04'
+path_topic: permission-rail-shield-cutover
+path_date_note: 原稿 .agents/agent-docs/features/F_20261204_0218_permission-rail-shield-cutover.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: 02:18
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261204_0218_permission-rail-shield-cutover.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: be553204a633c40b0b67d73aedb0b7d6ea17f17b
+  migration_sha256: 6ab66cd46258e0e688ea8d316c5874886f9469aa9ca2c1833153645bd9d7e101
+- migration_source: .agents/agent-docs/features/F_20261204_0218_permission-rail-shield-cutover.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: be553204a633c40b0b67d73aedb0b7d6ea17f17b
+  migration_sha256: 6ab66cd46258e0e688ea8d316c5874886f9469aa9ca2c1833153645bd9d7e101
+migration_source: .agents/agent-docs/features/F_20261204_0218_permission-rail-shield-cutover.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: be553204a633c40b0b67d73aedb0b7d6ea17f17b
+migration_sha256: 6ab66cd46258e0e688ea8d316c5874886f9469aa9ca2c1833153645bd9d7e101
 ---
 
 # core 权限判定面切换 agent_shield manager（P2 第二批）

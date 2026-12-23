@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-13'
+path_topic: task-scoped-member-lifetime
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_118_task-scoped-member-lifetime.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_118_task-scoped-member-lifetime.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 7e98f08165666b41f74e68eb1cbde6d814775feb
+  migration_sha256: 258934d221555c7fa726a2c9d4ce676e29e91913832b7780028479187592df00
+- migration_source: .agents/agent-docs/features/agent_teams/F_118_task-scoped-member-lifetime.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 7e98f08165666b41f74e68eb1cbde6d814775feb
+  migration_sha256: 258934d221555c7fa726a2c9d4ce676e29e91913832b7780028479187592df00
+migration_source: .agents/agent-docs/features/agent_teams/F_118_task-scoped-member-lifetime.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 7e98f08165666b41f74e68eb1cbde6d814775feb
+migration_sha256: 258934d221555c7fa726a2c9d4ce676e29e91913832b7780028479187592df00
 ---
 
 # 调度模式：任务内联成员与成员退场策略（短生命周期成员）
