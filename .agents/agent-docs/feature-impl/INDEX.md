@@ -15,8 +15,17 @@ generated: true
 
 | 模块 |
 |---|
+| [agent-evolving](#module-agent-evolving) |
 | [events](#module-events) |
 | [harness](#module-harness) |
+
+<a id="module-agent-evolving"></a>
+
+## agent-evolving
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_1454_trainer-update-admission](F_20261222_1454_trainer-update-admission.md) | F | Trainer 更新准入与保留版本 | yangchunwanwusheng | 无独立 D：单模块、默认关闭的小范围扩展，未单独出设计文档；取舍记录在本文。 |
 
 <a id="module-events"></a>
 
