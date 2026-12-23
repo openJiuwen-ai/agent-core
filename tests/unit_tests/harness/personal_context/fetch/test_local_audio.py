@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from openjiuwen.core.common.exception.errors import Termination
 from openjiuwen.harness.personal_context import PersonalContext
 from openjiuwen.harness.personal_context.config import PersonalContextFetchServiceConfig
 from openjiuwen.harness.personal_context.fetch import local_files
@@ -17,7 +18,7 @@ from openjiuwen.harness.personal_context.fetch.cursor_selection import (
 )
 from openjiuwen.harness.personal_context.fetch.local_files import LocalFilesFetchService
 from tests.unit_tests.harness.personal_context.personal_context_fetch_runtime_helpers import summarize_fetch_batches
-from openjiuwen.harness.personal_context.status_codes import StatusCode
+from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
 
 AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".amr")
 
@@ -220,19 +221,55 @@ def test_audio_source_change_during_transcription_is_not_committed(tmp_path: Pat
     assert "变化" in str(failure["message"])
 
 
-def test_audio_cancellation_propagates(tmp_path: Path):
+def test_host_media_errors_are_isolated_and_later_files_are_collected(tmp_path: Path):
+    names = ("note.txt", "bad.mp3", "bad.mp4", "file-error.wav", "next.wav")
+    for name in names:
+        (tmp_path / name).write_bytes(b"fixture")
+    service = LocalFilesFetchService(_config(tmp_path), home=tmp_path / "home")
+
+    async def transcriber(path, *, extension, expected_revision_id):
+        if path.stem == "bad":
+            raise build_error(StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID, error_msg="internal host detail")
+        if path.stem == "file-error":
+            raise build_error(StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR, error_msg="旧文件错误")
+        return {"content": "healthy transcript"}
+
+    async def run():
+        service.set_audio_transcriber(transcriber)
+        candidates = await service.prepare_run(run_id="mixed", run_started_at=datetime.now(UTC), cursor=None)
+        by_name = {candidate["relative_path"]: candidate for candidate in candidates}
+        ordered = tuple(by_name[name] for name in names)
+        return summarize_fetch_batches([
+            batch async for batch in service.fetch(run_id="mixed", cursor=None, candidates=ordered)
+        ])
+
+    result = asyncio.run(run())
+    assert [item.title for item in result.items] == ["note.txt", "next.wav"]
+    assert all(failure["code"] == StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code for failure in result.failures)
+    code = StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID.code
+    assert {failure["item_ref"]: failure["message"] for failure in result.failures} == {
+        "bad.mp3": f"音频转写失败：语音识别服务返回错误（状态码 {code}）",
+        "bad.mp4": f"视频转写失败：语音识别服务返回错误（状态码 {code}）",
+        "file-error.wav": "音频转写失败：旧文件错误",
+    }
+
+
+@pytest.mark.parametrize("stop", [asyncio.CancelledError(), Termination(StatusCode.RUNNER_TERMINATION_ERROR)],
+                         ids=["cancel", "termination"])
+def test_audio_cancellation_propagates(tmp_path: Path, stop):
     root = tmp_path / "source"
     root.mkdir()
     (root / "clip.mp3").write_bytes(b"audio")
 
     async def transcriber(_path, *, extension, expected_revision_id):
         del extension, expected_revision_id
-        raise asyncio.CancelledError
+        raise stop
 
     service = LocalFilesFetchService(_config(root), home=tmp_path / "home")
     service.set_audio_transcriber(transcriber)
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(type(stop)) as raised:
         asyncio.run(_run_round(service))
+    assert raised.value is stop
 
 
 def test_personal_context_injects_and_rebuilds_audio_transcriber(tmp_path: Path):

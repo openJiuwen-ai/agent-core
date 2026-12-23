@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from openjiuwen.harness.personal_context.config import PersonalContextFetchServiceConfig
-from openjiuwen.harness.personal_context.fetch import local_files
+from openjiuwen.harness.personal_context.fetch import local_files, local_markdown
 from openjiuwen.harness.personal_context.fetch import retry as retry_module
 from openjiuwen.harness.personal_context.fetch.cursor_selection import (
     record_completed_candidates,
@@ -228,6 +228,19 @@ def test_video_failure_is_isolated_as_a_visible_failure(tmp_path: Path, mode: st
         assert "解码器不可用" in str(failure["message"])
 
 
+@pytest.fixture
+def render_collected_subtitle(monkeypatch):
+    """Run the real renderer without starting an OS process for the prerequisite batch."""
+    def convert(path, extension, *, max_chars, cancelled):
+        assert extension in VALID_SUBTITLES and not cancelled()
+        raw = path.read_bytes()
+        result = local_markdown.render_document(raw, extension, path.resolve().as_uri(), max_chars)
+        return {**result, "source_hash": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(local_files, "convert_document", convert)
+
+
+@pytest.mark.usefixtures("render_collected_subtitle")
 @pytest.mark.parametrize("extension,payload", sorted(VALID_SUBTITLES.items()))
 def test_video_skipped_when_matching_subtitle_exists_in_same_round(
     tmp_path: Path, extension: str, payload: str, monkeypatch
@@ -245,16 +258,30 @@ def test_video_skipped_when_matching_subtitle_exists_in_same_round(
         owner = threading.get_ident()
         render = local_files.render_document
 
+        callback = asyncio.Event()
+        render_threads = []
+
         def checked_render(*args, **kwargs):
-            assert threading.get_ident() != owner
-            # The loop must process a callback while matching is still in progress.
-            callback = threading.Event()
+            render_threads.append(threading.get_ident())
             loop.call_soon_threadsafe(callback.set)
-            callback.wait()
             return render(*args, **kwargs)
 
+        candidates = await service.prepare_run(run_id="match", run_started_at=datetime.now(UTC), cursor=None)
+        stream = service.fetch(run_id="match", cursor=None, candidates=candidates)
+        subtitle = await anext(stream)
+        assert [item.title for item in subtitle.items] == [f"clip{extension}"], (
+            subtitle.failures, subtitle.skipped_offsets,
+        )
+        # Only observe the second render: the video checks its matching sidecar.
         monkeypatch.setattr(local_files, "render_document", checked_render)
-        return await _run_round(service)
+        video = await anext(stream)
+        assert len(render_threads) == 1 and render_threads[0] != owner
+        # The worker queues the callback before returning. A synchronous join would
+        # deliver this skip batch first. Inspect it here, before another await.
+        assert callback.is_set(), "event loop did not run before the matching result was consumed"
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+        return candidates, summarize_fetch_batches([subtitle, video])
 
     candidates, batch = asyncio.run(collect())
 
@@ -315,6 +342,7 @@ def test_incomplete_subtitle_does_not_suppress_video(tmp_path: Path, monkeypatch
         assert [failure["item_ref"] for failure in batch.failures] == ["clip.srt"]
 
 
+@pytest.mark.usefixtures("render_collected_subtitle")
 def test_video_skipped_when_matching_subtitle_completion_exists(tmp_path: Path):
     root = tmp_path / "source"
     root.mkdir()
@@ -334,7 +362,9 @@ def test_video_skipped_when_matching_subtitle_completion_exists(tmp_path: Path):
                 run_id="run-1", cursor=None, candidates=subtitle_candidates
             )
         ][0]
-        assert [item.title for item in first_batch.items] == ["clip.srt"]
+        assert [item.title for item in first_batch.items] == ["clip.srt"], (
+            first_batch.failures, first_batch.skipped_offsets,
+        )
         cursor = record_completed_candidates(None, subtitle_candidates)
 
         (root / "clip.mp4").write_bytes(b"fake-video")

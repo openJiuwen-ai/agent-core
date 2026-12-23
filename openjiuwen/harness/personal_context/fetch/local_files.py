@@ -20,7 +20,7 @@ from typing import Any, cast
 import pdfplumber
 from pydantic import ValidationError
 
-from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.core.common.exception.errors import BaseError, Termination
 from openjiuwen.harness.personal_context.config import PersonalContextFetchServiceConfig
 from openjiuwen.harness.personal_context.fetch.base import ContextFetchService
 from openjiuwen.harness.personal_context.fetch.cursor_selection import (
@@ -721,10 +721,12 @@ async def _materialize_audio_async(
             raise _file_error(f"{prefix}：未配置语音识别服务")
         try:
             result = await transcriber(path, extension=extension, expected_revision_id=content_revision_id)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Termination):
             raise
-        except BaseError:
-            raise
+        except BaseError as exc:
+            if exc.code == StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code:
+                raise
+            raise _file_error(f"{prefix}：语音识别服务返回错误（状态码 {exc.code}）", exc) from None
         except Exception as exc:
             raise _file_error(f"{prefix}：{_audio_error_detail(exc)}", exc) from None
         if not isinstance(result, Mapping):
