@@ -383,6 +383,22 @@ class DeliveryStore:
         key = hashlib.sha256(f"{m.candidate_digest}:{reviewer}".encode()).hexdigest()
         return self.task_dir(m.task_id) / "reviews" / f"r{m.review_round}_{key}.json"
 
+    def mark_review_opened(self, manifest: CandidateManifest, reviewer: str) -> bool:
+        """First successful reviewer view, scoped to the immutable candidate and reviewer."""
+        path = self._findings_path(manifest, reviewer).with_suffix(".opened")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.touch(exist_ok=False)
+        except FileExistsError:
+            return False
+        return True
+
+    def review_opened_at(self, manifest: CandidateManifest, reviewer: str) -> str | None:
+        path = self._findings_path(manifest, reviewer).with_suffix(".opened")
+        if path.is_symlink() or not path.is_file():
+            return None
+        return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+
     def read_findings(self, m: CandidateManifest, reviewer: str) -> dict:
         return _read_json(self._findings_path(m, reviewer)) or {}
 

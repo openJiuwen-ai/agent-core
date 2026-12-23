@@ -299,6 +299,12 @@ async def test_full_pass_publishes_and_emits_result_event(env):
         outcome = await service.read_outcome(TASK_ID)
         assert outcome.status == DeliveryStatus.PUBLISHED.value
         assert outcome.review_round == 2
+        from openjiuwen.agent_teams.delivery.panorama import delivery_snapshot
+        snapshot = delivery_snapshot(service.store, TEAM, SESSION, TASK_ID)
+        assert snapshot["outcome"]["status"] == "published"
+        assert snapshot["currentRound"] == 2
+        assert [item["round"] for item in snapshot["rounds"]] == [1, 2]
+        assert delivery_snapshot(service.store, TEAM, "other-session", TASK_ID) is None
 
         events = _delivery_events(env.bus)
         assert len(events) == 1
@@ -1903,10 +1909,20 @@ async def test_evidence_review_same_candidate(env, scenario):
         await _attach_reviewer_through_rail(env)
         reg = env.leader.get_delivery_registration(TASK_ID)
         assert reg.evidence_review and reg.acceptance_plan == plan
+        from openjiuwen.agent_teams.delivery.panorama import delivery_snapshot
+
+        def snapshot():
+            return delivery_snapshot(env.leader.get_delivery_service(TASK_ID).store, TEAM, SESSION, TASK_ID)
+
+        assert snapshot()["phase"] == "acceptance_frozen"
         assert (await env.author.complete(TASK_ID)).ok
         service = env.leader.get_delivery_service(TASK_ID)
         m = await service.current_manifest(TASK_ID, 1)
         token = evidence_version(reg, m)
+        assert snapshot()["phase"] == "candidate_submitted"
+        assert service.store.mark_review_opened(m, reg.reviewers[0])
+        assert not service.store.mark_review_opened(m, reg.reviewers[0])
+        assert snapshot()["phase"] == "review_started"
 
         async def verdict(decision, a, b="PASS read brief.md | v1", prefix=token):
             return await env.reviewer.verify_task(TASK_ID, decision, prefix + " " + json.dumps({"A": a, "B": b}))
@@ -1945,6 +1961,7 @@ async def test_evidence_review_same_candidate(env, scenario):
         blocked = "ENV open | timeout" if scenario == "environment" else "METHOD parse | unsupported"
         result = await verdict("fail", blocked)
         assert result.ok and result.data["retry_review"]
+        assert snapshot()["phase"] == "review_blocked"
         task = await env.leader.get(TASK_ID)
         assert task.review_round == 1 and task.status == TaskStatus.IN_REVIEW.value
         assert (await service.current_manifest(TASK_ID, 1)).candidate_digest == m.candidate_digest

@@ -174,6 +174,7 @@ class TeamEvent:
     TASK_REVIEW_VOTE = "task_review_vote"
     # Terminal result of a protected ``deliberative-delivery`` task. Ordinary
     # tasks never publish this; the value is the cross-repo chunk event name.
+    DELIVERY_PROGRESS = "team.delivery_progress"
     DELIVERY_RESULT = "team.delivery_result"
 
     # Swarmflow orchestration progress (a swarmflow run feeding the spectator leader)
@@ -422,6 +423,11 @@ class TaskReviewVoteEvent(BaseEventMessage):
     pass_count: int = Field(..., description="Distinct reviewers currently voting pass in this round")
     fail_count: int = Field(..., description="Distinct reviewers currently voting fail in this round")
     reviewer_count: int = Field(..., description="Total reviewers assigned to the task")
+
+
+class DeliveryProgressEvent(BaseEventMessage):
+    """Notify observers that a new durable task snapshot is available."""
+    task_id: str
 
 
 class DeliveryResultEvent(BaseEventMessage):
@@ -789,6 +795,7 @@ _EVENT_TYPE_MAP: Dict[str, Type[BaseEventMessage]] = {  # event_type -> model cl
     TeamEvent.TASK_REVISION_REQUESTED: TaskRevisionRequestedEvent,
     TeamEvent.TASK_REVIEW_VOTE: TaskReviewVoteEvent,
     TeamEvent.TASK_LIST_DRAINED: TaskListDrainedEvent,
+    TeamEvent.DELIVERY_PROGRESS: DeliveryProgressEvent,
     TeamEvent.DELIVERY_RESULT: DeliveryResultEvent,
     TeamEvent.WORKFLOW_PROGRESS: WorkflowProgressTeamEvent,
     TeamEvent.WORKTREE_CREATED: WorktreeCreatedEvent,

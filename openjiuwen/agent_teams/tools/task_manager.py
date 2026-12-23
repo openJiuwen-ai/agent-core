@@ -43,6 +43,7 @@ from openjiuwen.agent_teams.schema.events import (
     TaskUnblockedEvent,
     TaskUpdatedEvent,
     TaskVerifiedEvent,
+    DeliveryProgressEvent,
     DeliveryResultEvent,
     TeamTopic,
 )
@@ -581,6 +582,7 @@ class TeamTaskManager:
                 with _registry_lock:
                     if _delivery_task_for_request(self.db, scope.request_token) == task_id:
                         _delivery_request_tasks[self.db].pop(scope.request_token, None)
+        await self.notify_delivery_progress(task_id)
         team_logger.info(
             "Task %s registered as a protected final delivery task (skill digest %s)",
             task_id,
@@ -1369,6 +1371,7 @@ class TeamTaskManager:
                 actual_round,
                 manifest.candidate_digest[:12],
             )
+            await self.notify_delivery_progress(task.task_id)
             await self._publish_task_event(
                 TaskSubmittedForReviewEvent(
                     team_name=self.team_name,
@@ -1699,6 +1702,7 @@ class TeamTaskManager:
                             service.store.save_findings, manifest, self.member_name, findings,
                             evidence_version=token,
                         )
+                        await self.notify_delivery_progress(task.task_id)
                         if normalized == "fail" and not any(v.startswith("FAIL ") for v in findings.values()):
                             category = ("environment_unavailable" if any(
                                 v.startswith("ENV ") for v in findings.values()
@@ -1868,6 +1872,7 @@ class TeamTaskManager:
                             created_at=_now_iso(),
                         )
                     )
+                    await self.notify_delivery_progress(task.task_id)
                 except OSError as exc:
                     team_logger.error(
                         "Task %s rework baseline could not be recorded: %s",
@@ -2386,6 +2391,13 @@ class TeamTaskManager:
             team_logger.debug(f"Published: {error_label}")
         except Exception as e:
             team_logger.error(f"Failed to publish {error_label}: {e}")
+
+    async def notify_delivery_progress(self, task_id: str) -> None:
+        """Announce a durable delivery change without exposing internal paths."""
+        await self._publish_task_event(
+            DeliveryProgressEvent(team_name=self.team_name, task_id=task_id),
+            error_label=f"Delivery progress for {task_id}",
+        )
 
     async def _publish_delivery_result(
         self,

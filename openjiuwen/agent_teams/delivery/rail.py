@@ -902,6 +902,15 @@ class DeliveryHardeningRail(DeepAgentRail):
             if candidate:
                 note = await asyncio.to_thread(review_note, service.store, reg, candidate, reg.reviewers[0])
                 self._append_tool_note(ctx, note)
+                if task.status == TaskStatus.IN_REVIEW.value and self._member_name in reg.reviewers:
+                    try:
+                        opened = await asyncio.to_thread(
+                            service.store.mark_review_opened, candidate, self._member_name
+                        )
+                        if opened:
+                            await manager.notify_delivery_progress(task_id)
+                    except OSError as exc:
+                        team_logger.warning("Could not record reviewer access for %s: %s", task_id, exc)
 
     # -- auto registration -------------------------------------------------
 

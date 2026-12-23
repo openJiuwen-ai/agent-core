@@ -287,9 +287,9 @@ class TeamMonitor:
             yield event
 
     async def delivery_events(self) -> AsyncIterator[object]:
-        """Yield raw delivery-result EventMessages verbatim.
+        """Yield delivery progress and terminal EventMessages verbatim.
 
-        The event type is exactly ``team.delivery_result``; the payload is not
+        The payload is not
         flattened into ``MonitorEvent``. Consumers that build a
         ``team.delivery_result`` chunk should read this stream so no field is
         lost. Terminates on the ``stop()`` sentinel.
@@ -317,7 +317,7 @@ class TeamMonitor:
             event: Internal EventMessage from the transport.
         """
         raw_type = event.event_type
-        if raw_type == "team.delivery_result":
+        if raw_type in {"team.delivery_progress", "team.delivery_result"}:
             self._delivery_event_queue.put_nowait(event)
             return
         if raw_type and raw_type.startswith("workflow_"):
