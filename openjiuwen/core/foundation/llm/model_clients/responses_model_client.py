@@ -587,13 +587,12 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             event_type=LogEventType.LLM_CALL_END,
             model_name=body.get("model"),
             model_provider=self.model_client_config.client_provider,
-            messages=without_reply_items(messages),
-            tools=tools,
+            **self._content_log_fields(messages=without_reply_items(messages), tools=tools),
             temperature=body.get("temperature"),
             top_p=body.get("top_p"),
             max_tokens=body.get("max_output_tokens"),
             is_stream=False,
-            metadata={"response": str(without_reply_items(response))},
+            **self._content_log_fields(metadata={"response": str(without_reply_items(response))}),
         )
 
         if output_parser and response.content:
@@ -746,8 +745,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             event_type=LogEventType.LLM_CALL_ERROR,
             model_name=body.get("model"),
             model_provider=self.model_client_config.client_provider,
-            messages=without_reply_items(messages),
-            tools=tools,
+            **self._content_log_fields(messages=without_reply_items(messages), tools=tools),
             is_stream=is_stream,
             exception=format_provider_exception(error),
         )
