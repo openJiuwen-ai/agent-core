@@ -54,6 +54,8 @@ if TYPE_CHECKING:
         build_workflow_run_from_events,
     )
 
+# Map every public symbol to its defining (module, attribute) pair. Keep in
+# sync with __all__ (checked by tests/unit_tests/agent_teams/test_exports.py).
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # types
     "PhasePlan": ("openjiuwen.agent_teams.workflow.engine", "PhasePlan"),
@@ -100,8 +102,6 @@ __all__ = [
     "AgentActivity",
     "build_workflow_run_from_events",
 ]
-
-assert set(_LAZY_EXPORTS) == set(__all__), "lazy export table and __all__ diverged"
 
 
 def __getattr__(name: str) -> Any:

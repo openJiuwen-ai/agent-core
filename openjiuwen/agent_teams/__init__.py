@@ -98,7 +98,7 @@ if TYPE_CHECKING:
     )
 
 # Map every public symbol to its defining (module, attribute) pair. Keep in
-# sync with __all__ (asserted by tests/test_agent_teams_exports.py).
+# sync with __all__ (checked by tests/unit_tests/agent_teams/test_exports.py).
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "MeetingCoordinator": ("openjiuwen.agent_teams.meeting", "MeetingCoordinator"),
     "MeetingMemberClient": ("openjiuwen.agent_teams.meeting", "MeetingMemberClient"),
@@ -232,8 +232,6 @@ __all__ = [
     "generate_title",
     "generate_summary",
 ]
-
-assert set(_LAZY_EXPORTS) == set(__all__), "lazy export table and __all__ diverged"
 
 
 def __getattr__(name: str) -> Any:
