@@ -14,6 +14,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from redis.asyncio.client import Redis
+from redis.asyncio.cluster import RedisCluster
 
 from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -41,8 +43,6 @@ from openjiuwen.extensions.checkpointer.redis.storage import (
     WorkflowStorage,
 )
 from openjiuwen.extensions.store.kv import RedisStore
-from redis.asyncio.client import Redis
-from redis.asyncio.cluster import RedisCluster
 
 
 class RedisTTLConfig(BaseModel):
