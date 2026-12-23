@@ -75,11 +75,11 @@ from openjiuwen.harness.personal_context.path_safety import (
     SEMANTIC_NAME_MAX_CHARS as _MAX_SEMANTIC_NAME_CHARS,
 )
 from openjiuwen.harness.personal_context.path_safety import (
-    extended_path as _extended_path,
     is_reparse_point,
     service_storage_segment,
     service_storage_segment_is_safe,
     validate_service_id,
+    windows_extended_path_text,
 )
 from openjiuwen.harness.personal_context.path_safety import (
     portable_context_segment_is_safe as _portable_context_segment_is_safe,
@@ -1221,6 +1221,14 @@ def _digest(value: str) -> str:
     # Keep managed Windows paths comfortably below MAX_PATH while retaining
     # enough entropy for the bounded, local first-version store.
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+
+
+def _extended_path(path: Path) -> Path:
+    """Keep the filesystem adapter local; share only the Windows spelling rules."""
+
+    if os.name != "nt":
+        return path
+    return Path(windows_extended_path_text(str(path.absolute())))
 
 
 def _path_exists(path: Path) -> bool:
