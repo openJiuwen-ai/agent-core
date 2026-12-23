@@ -2025,8 +2025,6 @@ class DeepAgent(BaseAgent):
                     )
                     if not already_mounted:
                         await self._register_rail_selective(rail_inst)
-                except asyncio.CancelledError:
-                    raise
                 except Exception as exc:
                     if not is_extension_rail:
                         raise
@@ -2091,18 +2089,22 @@ class DeepAgent(BaseAgent):
             )
         return False
 
+    def _should_apply_rail_registration_event(self) -> bool:
+        """Return whether ``rail.register`` should run for the current pending batch."""
+        if self._deep_config is None or self._extension_bus is None:
+            return False
+        return (
+            self._deep_config.rail_registration_mode == "event"
+            and bool(self._pending_rails)
+        )
+
     async def _apply_rail_registration_event(
         self,
         *,
         phase: Literal["init", "reload"] | None = None,
     ) -> set[int]:
         """Trigger ``rail.register`` once per pending batch and enforce fail-open invariants."""
-        if (
-            self._deep_config is None
-            or self._deep_config.rail_registration_mode != "event"
-            or self._extension_bus is None
-            or not self._pending_rails
-        ):
+        if not self._should_apply_rail_registration_event():
             return set()
         if self._rail_registration_applied:
             return set(self._extension_rail_ids)
@@ -2249,8 +2251,6 @@ class DeepAgent(BaseAgent):
                         self._event_initialized_rails.add(id(rail_inst))
                 await self._flush_tool_registrations()
                 await self._register_rail_selective(rail_inst)
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 logger.error(
                     "[rail.register] extension rail %s init failed on reload; isolating and cleaning up: %s",

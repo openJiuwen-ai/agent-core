@@ -208,12 +208,11 @@ class _ReadOnlyRailProxy:
     def __init__(self, rail: Any) -> None:
         object.__setattr__(self, "_rail", rail)
 
-    @property
-    def __class__(self) -> type:  # type: ignore[override]
-        return type(object.__getattribute__(self, "_rail"))
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(object.__getattribute__(self, "_rail"), name)
+    def __getattribute__(self, name: str) -> Any:
+        rail = object.__getattribute__(self, "_rail")
+        if name == "__class__":
+            return type(rail)
+        return getattr(rail, name)
 
     def __setattr__(self, name: str, value: Any) -> None:
         del value
