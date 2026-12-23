@@ -145,6 +145,16 @@ class TestRowsToDocuments:
         assert row_doc.text == "Column 1: Alice, Column 2: 0, Column 3: pass"
 
     @staticmethod
+    def test_trailing_empty_cells_are_trimmed():
+        """Trailing delimiter cells must not create phantom Column N entries."""
+        rows = [["Name", "Score"], ["Alice", "0", ""]]
+        docs = _rows_to_documents(rows, "S", "b", 0)
+        row_doc = next(d for d in docs if d.metadata["source_type"] == "row")
+        assert row_doc.text == "Name: Alice, Score: 0"
+        col_names = {d.metadata["column_name"] for d in docs if d.metadata["source_type"] == "column"}
+        assert col_names == {"Name", "Score"}
+
+    @staticmethod
     def test_column_text_format():
         """Column text should list all values."""
         rows = [["City"], ["Beijing"], ["Shanghai"]]
