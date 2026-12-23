@@ -45,6 +45,10 @@ class ExpressionCondition(Condition):
             "inputs": self._get_inputs(session)
         }
 
+    def referenced_expressions(self) -> list[str]:
+        """Return `${...}` reference tokens extracted from the boolean expression."""
+        return list(self._matches)
+
     def _get_inputs(self, session: BaseSession) -> dict:
         if len(self._expression) == 0 or session is None:
             return {}
