@@ -25,6 +25,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_1318_extension-skill-register](F_20261223_1318_extension-skill-register.md) | F | 扩展事件 skill.register 与目录组合工具实现归档 | yangzequ | D-20261223-1055-extension-skill-register（非本仓或待定位） |
+| [F_20261223_2119_extension-rail-register](F_20261223_2119_extension-rail-register.md) | F | 扩展事件 rail.register 契约与 DeepAgent 装配拦截实现归档 | yangzequ | D-20261222-1956-extension-rail-register（非本仓或待定位） |
 
 <a id="module-harness"></a>
 
@@ -33,3 +34,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_1318_extension-skill-register](F_20261223_1318_extension-skill-register.md) | F | 扩展事件 skill.register 与目录组合工具实现归档 | yangzequ | D-20261223-1055-extension-skill-register（非本仓或待定位） |
+| [F_20261223_2119_extension-rail-register](F_20261223_2119_extension-rail-register.md) | F | 扩展事件 rail.register 契约与 DeepAgent 装配拦截实现归档 | yangzequ | D-20261222-1956-extension-rail-register（非本仓或待定位） |
