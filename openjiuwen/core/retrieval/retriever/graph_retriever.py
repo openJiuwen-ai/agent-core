@@ -15,10 +15,62 @@ import numpy as np
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.store.query import QueryExpr
 from openjiuwen.core.retrieval.common.retrieval_result import RetrievalResult
 from openjiuwen.core.retrieval.common.triple_beam import TripleBeam
 from openjiuwen.core.retrieval.retriever.base import Retriever
 from openjiuwen.core.retrieval.utils.fusion import rrf_fusion
+
+
+def _as_chroma_where(filters: dict) -> dict:
+    """Translate a dict filter into a Chroma ``where`` clause matching ChromaVectorStore."""
+    if not filters:
+        return {}
+    if any(str(key).startswith("$") for key in filters):
+        return dict(filters)
+    clauses = [{str(key): value} for key, value in filters.items()]
+    if len(clauses) == 1:
+        return clauses[0]
+    return {"$and": clauses}
+
+
+def _build_chroma_chunk_query(chunk_id: str, filters: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+    """Combine chunk_id lookup with optional dict or QueryExpr filters for Chroma."""
+    chunk_where: Dict[str, Any] = {"chunk_id": chunk_id}
+    if filters is None:
+        return {"where": chunk_where}
+    if isinstance(filters, dict):
+        extra_where = _as_chroma_where(filters)
+        where_expr = {"$and": [chunk_where, extra_where]} if extra_where else chunk_where
+        return {"where": where_expr}
+    if isinstance(filters, QueryExpr):
+        translated = {k: v for k, v in filters.to_expr("chroma").items() if v}
+        extra_where = translated.get("where")
+        translated["where"] = {"$and": [chunk_where, extra_where]} if extra_where else chunk_where
+        return translated
+    logger.warning("[graph] Unsupported filter type %s for Chroma chunk backfill", type(filters).__name__)
+    return None
+
+
+def _build_milvus_chunk_filter(chunk_id: str, filters: Optional[Any] = None) -> Optional[str]:
+    """Combine chunk_id lookup with optional dict or QueryExpr filters for Milvus."""
+    base_expr = f"chunk_id == {QueryExpr.sanitize_str(chunk_id)}"
+    if filters is None:
+        return base_expr
+    if isinstance(filters, dict):
+        filter_parts = [
+            f"{key} == {QueryExpr.sanitize_str(value)}" if isinstance(value, str) else f"{key} == {value}"
+            for key, value in filters.items()
+        ]
+        if not filter_parts:
+            return base_expr
+        extra_expr = " && ".join(filter_parts)
+        return f"({base_expr}) && ({extra_expr})"
+    if isinstance(filters, QueryExpr):
+        extra_expr = filters.to_expr("milvus")
+        return f"({base_expr}) && ({extra_expr})" if extra_expr else base_expr
+    logger.warning("[graph] Unsupported filter type %s for Milvus chunk backfill", type(filters).__name__)
+    return None
 
 
 class TripleBeamSearch:
@@ -383,7 +435,7 @@ class GraphRetriever(Retriever):
         top_k: int = 5,
         score_threshold: Optional[float] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
-        filters: Optional[Dict[str, Any]] = None,
+        filters: Optional[Any] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -443,7 +495,7 @@ class GraphRetriever(Retriever):
         triples: Optional[List[RetrievalResult]] = None,
         topk: Optional[int] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
-        filters: Optional[Dict[str, Any]] = None,
+        filters: Optional[Any] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -518,8 +570,8 @@ class GraphRetriever(Retriever):
                     continue
                 expanded_triples.append(beam[col])
 
-        # Fetch chunks based on expanded triples
-        new_chunks = await self._fetch_chunks(expanded_triples, mode)
+        # Fetch chunks based on expanded triples while enforcing chunk metadata filters
+        new_chunks = await self._fetch_chunks(expanded_triples, mode, filters=filters)
         logger.info(
             "[graph] Graph expansion beam results: triples=%d additional_chunks=%d",
             len(expanded_triples),
@@ -566,20 +618,20 @@ class GraphRetriever(Retriever):
         collection_name: str,
         where_expr: dict,
         limit: int = 100,
+        where_document: Optional[dict] = None,
     ) -> List[dict]:
-        """Query Chroma collection by chunk_id."""
+        """Query Chroma collection by metadata/document filter."""
         try:
             collection = await asyncio.to_thread(
                 client.get_collection,
                 name=collection_name,
             )
 
-            # Chroma uses where clause for filtering
-            results = await asyncio.to_thread(
-                collection.get,
-                where=where_expr,
-                limit=limit,
-            )
+            # Chroma uses where / where_document clauses for filtering
+            get_kwargs: Dict[str, Any] = {"where": where_expr, "limit": limit}
+            if where_document:
+                get_kwargs["where_document"] = where_document
+            results = await asyncio.to_thread(collection.get, **get_kwargs)
 
             # Convert Chroma results to common format
             if not results or not results.get("ids"):
@@ -692,6 +744,7 @@ class GraphRetriever(Retriever):
         self,
         triples: List[RetrievalResult],
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[Any] = None,
     ) -> List[RetrievalResult]:
         """
         Fetch chunks based on triples metadata.
@@ -699,6 +752,7 @@ class GraphRetriever(Retriever):
         Args:
             triples: List of triple retrieval results
             mode: Retrieval mode
+            filters: Optional chunk metadata filters (dict or QueryExpr) enforced via backend query
 
         Returns:
             List of chunk retrieval results
@@ -740,11 +794,21 @@ class GraphRetriever(Retriever):
 
             try:
                 if isinstance(client, MilvusClient):
-                    filter_expr = f'chunk_id == "{chunk_id}"'
+                    filter_expr = _build_milvus_chunk_filter(chunk_id, filters)
+                    if filter_expr is None:
+                        return None
                     results = await self._query_by_filter_milvus(client, collection_name, filter_expr, limit=1)
                 elif self._is_chroma_client(client):
-                    where_expr = {"chunk_id": chunk_id}
-                    results = await self._query_by_filter_chroma(client, collection_name, where_expr, limit=1)
+                    query_args = _build_chroma_chunk_query(chunk_id, filters)
+                    if query_args is None:
+                        return None
+                    results = await self._query_by_filter_chroma(
+                        client,
+                        collection_name,
+                        query_args["where"],
+                        limit=1,
+                        where_document=query_args.get("where_document"),
+                    )
                 else:
                     logger.warning("[graph] Unsupported client type in fetch_chunk")
                     return None
