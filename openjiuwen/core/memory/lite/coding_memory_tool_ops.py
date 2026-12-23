@@ -120,13 +120,10 @@ async def coding_memory_read_with_context(
         if not sys_op:
             logger.error("Read memory failed, no available sys_operation")
             return {"success": False, "path": path, "error": "Read failed, no available sys_operation."}
-        if offset is not None and limit is not None:
-            fs_lines = (offset, offset + limit - 1)
-        elif offset is not None:
-            fs_lines = (offset, -1)
-        else:
-            fs_lines = None
-        payload = await sys_op.fs().read_file(full_path, line_range=fs_lines)
+        # Read the whole file and slice the page here: totalLines describes
+        # the whole file, which a line_range window cannot know -- slicing the
+        # window again by offset returned empty content past the first page.
+        payload = await sys_op.fs().read_file(full_path)
         data = (payload.data.content or "")
         # Split, then [from_idx, to_idx) in 0-based list indices; read_file offset is 1-based.
         rows = data.split("\n")
