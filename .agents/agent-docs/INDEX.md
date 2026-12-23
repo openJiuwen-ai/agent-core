@@ -1308,6 +1308,7 @@ legacy_module_anchors:
 | [D-20261110-1903-team-goal-mode](designs/active/D-20261110-1903-team-goal-mode/design.md) | D | Team Leader 与成员 Goal 模式设计方案 | alan_cheng | — |
 | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
 | [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) | D | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | yangzequ | — |
+| [F_20261223_1318_extension-skill-register](feature-impl/F_20261223_1318_extension-skill-register.md) | F | 扩展事件 skill.register 与目录组合工具实现归档 | yangzequ | D-20261223-1055-extension-skill-register（非本仓或待定位） |
 | [SDD-0006](designs/archive/SDD-0006-native-harness-async-tool-control-and-spill/design.md) | D | 原生 Harness 异步工具管控框架与磁盘溢写 | @alan_cheng | — |
 | [SDD-0022](designs/proposals/SDD-0022-trajectory-observability-framework/design.md) | D | 轨迹观测框架：基于 OTel GenAI 语义约定的 Harness 与 Team 轨迹采集和处理 | @alan_cheng | — |
 | [SDD-0024](designs/proposals/SDD-0024-trajectory-projection-evolution-rl/design.md) | D | 轨迹投影：把 OTel 标准轨迹投影为自演进与在线 AgentRL 输入 | @alan_cheng | — |
