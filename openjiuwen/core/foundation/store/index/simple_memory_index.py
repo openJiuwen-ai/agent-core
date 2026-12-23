@@ -18,6 +18,7 @@ Legacy data layout
 
 import asyncio
 import json
+import weakref
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -67,7 +68,9 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         self._schema_version = 0
         self._backups: dict[str, dict[str, Any]] = {}
         self._codec: StorageCodec | None = None
-        self._tracking_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._tracking_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
 
     def set_embedding_model(self, embedding_model: Any) -> None:
         self._embedding_model = embedding_model
@@ -161,7 +164,9 @@ class SimpleMemoryIndex(BaseMemoryIndex):
 
         Tracking keys hold a flat list of memory IDs; an unlocked read-append-set
         loses concurrent appends (or resurrects deleted IDs), so every mutation
-        of the ``{user}/{scope}`` tracking keys runs under this lock.
+        of the ``{user}/{scope}`` tracking keys runs under this lock. The lock
+        map is weak so idle scopes do not accumulate locks in long-lived
+        processes; active holders keep their lock referenced while awaited.
         """
         key = (user_id, scope_id)
         lock = self._tracking_locks.get(key)

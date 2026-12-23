@@ -529,6 +529,22 @@ class TestSimpleMemoryIndexConcurrentTracking:
 
     @staticmethod
     @pytest.mark.asyncio
+    async def test_tracking_locks_do_not_accumulate_for_idle_scopes(vec, emb):
+        """Idle scopes must not keep their tracking locks alive forever."""
+        import gc
+
+        kv = InMemoryKVStore()
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        await idx.add_memories("u", "s", [
+            MemoryDoc(id=_make_id(1), text="m1", type="semantic", timestamp=ts),
+        ])
+        await idx.delete_memories("u", "s", [_make_id(1)])
+        gc.collect()
+        assert ("u", "s") not in idx._tracking_locks
+
+    @staticmethod
+    @pytest.mark.asyncio
     async def test_concurrent_add_and_delete_keeps_tracking_consistent(vec, emb):
         kv = _YieldingKV()
         idx = SimpleMemoryIndex(kv, vec, emb)
