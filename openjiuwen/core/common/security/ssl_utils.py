@@ -105,7 +105,9 @@ class SslUtils:
 
     @staticmethod
     def _secure_load_cert(ctx, ssl_cert):
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        # os.O_NOFOLLOW / os.O_CLOEXEC are POSIX-only; on Windows os.open
+        # accepts O_RDONLY alone, so degrade the missing flags to 0.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         mode = stat.S_IRUSR
         try:
             fd = os.open(ssl_cert, flags, mode)
