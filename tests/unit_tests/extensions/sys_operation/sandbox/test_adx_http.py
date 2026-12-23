@@ -558,7 +558,7 @@ def _conflict_provider(monkeypatch, responses):
     deletes = []
     calls = []
 
-    def fake_request(method, url, *, payload=None, headers=None, timeout=30):
+    def fake_request(method, url, *, payload=None, headers=None, timeout=30, **_kwargs):
         calls.append({"method": method, "url": url, "payload": payload, "headers": headers or {}})
         if "/resume" in url:
             kind = "resume"
@@ -718,7 +718,7 @@ def test_create_uses_a_deterministic_environment_name(monkeypatch):
 
     payloads = []
 
-    def fake_request(method, url, *, payload=None, headers=None, timeout=30):
+    def fake_request(method, url, *, payload=None, headers=None, timeout=30, **_kwargs):
         payloads.append(dict(payload or {}))
         return 200, {"data": {"environmentId": "default-" + payload["name"]}}
 
@@ -825,7 +825,7 @@ def test_invoke_retries_a_resuming_environment(monkeypatch):
         (200, {"exists": True}),
     ]
 
-    def fake_request(method, url, *, payload=None, headers=None, timeout=30):
+    def fake_request(method, url, *, payload=None, headers=None, timeout=30, **_kwargs):
         calls.append({"headers": dict(headers or {}), "timeout": timeout})
         return responses.pop(0)
 
@@ -842,7 +842,7 @@ def test_invoke_gives_up_after_resume_retries(monkeypatch):
 
     calls = []
 
-    def fake_request(method, url, *, payload=None, headers=None, timeout=30):
+    def fake_request(method, url, *, payload=None, headers=None, timeout=30, **_kwargs):
         calls.append(headers)
         return (503, {
             "error": {
@@ -867,7 +867,7 @@ def test_invoke_does_not_retry_a_forwarded_503(monkeypatch):
 
     calls = []
 
-    def fake_request(method, url, *, payload=None, headers=None, timeout=30):
+    def fake_request(method, url, *, payload=None, headers=None, timeout=30, **_kwargs):
         calls.append(headers)
         return (503, {
             "error": {
