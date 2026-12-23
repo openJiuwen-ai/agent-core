@@ -148,3 +148,37 @@ class TestAsyncHttpClient:
         assert result == {"exit_code": 0}
         assert captured["path"] == "/api/v1/sandboxes/sandbox-1/exec"
         assert captured["timeout_seconds"] == 120
+
+    async def test_exec_async_cancellation_aborts_http_request(self, monkeypatch):
+        class _BlockingTransport(httpx.AsyncBaseTransport):
+            def __init__(self) -> None:
+                self.entered = asyncio.Event()
+                self.closed = False
+
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                self.entered.set()
+                await asyncio.Event().wait()
+                raise AssertionError("unreachable")
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        transport = _BlockingTransport()
+
+        def _build(base_url, timeout_seconds, api_token):
+            return httpx.AsyncClient(base_url=base_url, transport=transport)
+
+        monkeypatch.setattr(jb, "build_jiuwenbox_async_http_client", _build)
+
+        client = jb._JiuwenBoxClient("http://127.0.0.1:8321", timeout_seconds=30, api_token=None)
+        task = asyncio.create_task(
+            client.exec_async("sandbox-1", ["/bin/bash", "-lc", "true"], timeout=5)
+        )
+        await asyncio.wait_for(transport.entered.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Cancelling the task must have closed the async client (and thus the
+        # transport), aborting the in-flight request instead of leaving a
+        # detached worker thread holding the connection.
+        assert transport.closed is True

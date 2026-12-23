@@ -379,6 +379,11 @@ class _JiuwenBoxAsyncTransport(httpx.AsyncBaseTransport):
     server-side timeout). Routing parity is kept: managed-origin requests go
     direct (no proxy), everything else goes through the environment-proxied
     external client.
+
+    Note: this only aborts the *client* side of the request. Whether the
+    sandbox process is killed immediately depends on jiuwenbox-server aborting
+    the exec when the client disconnects; that server lives outside this
+    repository (see issue #2892).
     """
 
     def __init__(self) -> None:
@@ -516,6 +521,8 @@ class _JiuwenBoxClient:
         Unlike the sync :meth:`exec`, the underlying HTTP request is awaited in
         the caller's task; cancelling that task closes the connection instead of
         leaving a detached worker thread waiting for the server's full timeout.
+        Aborting the client request terminates the sandbox process only if
+        jiuwenbox-server kills the exec on client disconnect (out of this repo).
         """
         timeout_seconds = _normalize_exec_timeout(timeout)
         body: dict[str, Any] = {
@@ -1101,12 +1108,14 @@ class _JiuwenBoxProviderMixin:
                     continue
 
             try:
-                if inspect.iscoroutinefunction(sandbox_op):
-                    # Await the async op in place so cancelling this task aborts
-                    # the in-flight HTTP request (CancelledError propagates).
-                    result = await sandbox_op(sandbox_id)
-                else:
-                    result = await asyncio.to_thread(sandbox_op, sandbox_id)
+                # Run the op in a worker thread first so a sync op never blocks
+                # the event loop. A coroutine function (or a callable returning
+                # an awaitable) only *creates* its coroutine/awaitable there; we
+                # then await it on the loop, so cancelling this task aborts an
+                # in-flight HTTP request and CancelledError propagates.
+                result = await asyncio.to_thread(sandbox_op, sandbox_id)
+                if inspect.isawaitable(result):
+                    result = await result
                 if _is_sandbox_exec_delivered(result, sandbox_id=sandbox_id):
                     return result, None
                 last_error = str(result.get("stderr") or "sandbox exec not delivered")
