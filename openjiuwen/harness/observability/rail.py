@@ -221,7 +221,7 @@ class AgentSpanScope:
     ) -> None:
         self.span = span
         self.kind = kind
-        self._otel_token = otel_token
+        self.otel_token = otel_token
         # The agent span that was current when this scope opened — restored
         # as _current_agent_span on close. None when nested directly under
         # the run root (no agent-tier parent).
@@ -736,9 +736,9 @@ class AgentObservabilityRail(DeepAgentRail):
             if (
                 scope is not None
                 and scope.kind == AgentSpanScope.KIND_INVOKE
-                and scope._otel_token is not None
+                and scope.otel_token is not None
             ):
-                otel_context.detach(scope._otel_token)
+                otel_context.detach(scope.otel_token)
 
     # ------------------------------------------------------------------
     # Inner ReAct step lifecycle
