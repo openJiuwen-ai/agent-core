@@ -1,0 +1,20 @@
+{
+  "name": "citation-verifier",
+  "display_name": "引用核验插件",
+  "kind": "plugin",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "author": "guzhangMVP",
+  "description": "跨领域通用的引用真实性核验插件：基于结构化语料索引校验结论回引，拦截幻觉引用并给出近似编号建议。",
+  "category": "可靠性与合规 / 反幻觉校验",
+  "tags": ["citation", "hallucination-guard", "compliance", "rag", "verification"],
+  "entrypoint": "citation_verifier.CitationVerifierPlugin",
+  "runtime": {
+    "language": "python",
+    "min_python": "3.8",
+    "dependencies": []
+  },
+  "interface": ["load_corpus", "verify", "verify_batch", "lint", "get_stats", "explain"],
+  "example": "from citation_verifier import CitationVerifierPlugin\np = CitationVerifierPlugin([{'code': 'JTG D60', 'article': '3.1.2'}])\nprint(p.verify({'conclusion': '洪水频率', 'citation': 'JTG D60 3.1.2'})['valid'])",
+  "origin": "抽象自 openJiuwen 智能体创新大赛作品「规审蜂群 SpecSwarm」的 verify_citation 能力"
+}

@@ -1,0 +1,59 @@
+# openJiuwen 生态资产清单 —— 插件（Plugin）
+name: citation-verifier
+display_name: 引用核验插件
+kind: plugin
+version: 1.0.0
+license: Apache-2.0
+author: guzhangMVP
+description: >-
+  跨领域通用的引用真实性核验插件。基于结构化语料建立规范引用索引，
+  对 Agent 输出结论所回引的条文/来源编号做确定性校验，拦截编造引用，
+  并提供近似编号修正建议与可审计的判定解释。
+category: 可靠性与合规 / 反幻觉校验
+tags:
+  - citation
+  - hallucination-guard
+  - compliance
+  - rag
+  - verification
+
+entrypoint: citation_verifier.CitationVerifierPlugin
+runtime:
+  language: python
+  min_python: "3.8"
+  dependencies: []   # 纯 Python 标准库，零第三方依赖
+
+interface:
+  - name: load_corpus
+    args: "sources, id_fields=None"
+    returns: "{added, total, id_fields}"
+    description: 加载并索引语料（list[dict] / json / jsonl / csv）
+  - name: verify
+    args: "claim"
+    returns: "{valid, status, citation, matched, reason, suggestion, plugin}"
+    description: 核验单条结论的引用真实性
+  - name: verify_batch
+    args: "claims"
+    returns: "{total, valid, invalid, unverified, pass_rate, results}"
+    description: 批量核验并给出通过率
+  - name: lint
+    args: "text, patterns=None"
+    returns: "{found, valid, invalid, items}"
+    description: 从自由文本抽取引用标记并逐条核验
+  - name: get_stats
+    args: ""
+    returns: "{plugin, version, corpus_size, alias_count, id_fields, strict}"
+    description: 返回插件与索引统计
+  - name: explain
+    args: "citation"
+    returns: "{citation, valid, matched, steps, suggestion}"
+    description: 输出可审计的判定过程
+
+use_cases:
+  - 工程标准/法规合规审查：结论回引真实条文，防止引用错号
+  - 医疗/法律/研报问答：回答必须可溯源到知识库条目
+  - 多智能体系统：作为输出前的确定性校验门（HITS / 人工复核前置）
+
+origin: >-
+  抽象自 openJiuwen 智能体创新大赛参赛作品「规审蜂群 SpecSwarm」
+  的 verify_citation 能力，已去除公路规范领域耦合，具备跨项目复用价值。
