@@ -1289,11 +1289,12 @@ class _AdxProviderMixin:
             logger.info("[adx] resumed paused environment %s", environment_id)
             return environment_id
         if _definitive_restore_rejection(status, body):
-            self._discard_paused_instance(environment_id)
+            self._discard_paused_instance(environment_id, trigger="create_conflict")
         raise AdxHttpError(status, _http_error_message(body))
 
     def _discard_paused_instance(
-        self, environment_id: str, *, expected_cache: Optional[Tuple[str, str, Dict[str, str]]] = None,
+        self, environment_id: str, *, trigger: str,
+        expected_cache: Optional[Tuple[str, str, Dict[str, str]]] = None,
     ) -> bool:
         """Return whether ADX confirmed retirement or absence of the paused instance."""
         key = self._shared_scope_key()
@@ -1312,6 +1313,7 @@ class _AdxProviderMixin:
                 return False
             # A concurrent wake can still occur between this state check and ADX's DELETE.
             headers = cached[2] if cached is not None else self._auth_headers
+            logger.warning("[adx] attempting to retire paused environment %s trigger=%s", environment_id, trigger)
             if not _delete_environment(self._base_url(), environment_id, headers):
                 return False
             with self._shared_lock:
@@ -1451,7 +1453,7 @@ class _AdxProviderMixin:
                 return fn(environment_id)
             except _AdxInvokeRestoreRejected as exc:
                 if expected_cache is not None and self._discard_paused_instance(
-                    environment_id, expected_cache=expected_cache,
+                    environment_id, trigger="invoke_restore_rejected", expected_cache=expected_cache,
                 ):
                     raise _AdxInvokeRestoreRejected(
                         exc.status, f"{exc}。本次工具未执行，旧沙箱已退役。下次调用将重新获取沙箱。",
