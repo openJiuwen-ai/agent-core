@@ -11,7 +11,7 @@ from openjiuwen.core.common.logging.log_levels import (
     normalize_log_level,
 )
 from openjiuwen.core.common.logging.default.constant import DEFAULT_INNER_LOG_CONFIG
-from openjiuwen.core.common.logging.utils import normalize_and_validate_log_path
+from openjiuwen.core.common.logging.utils import get_log_max_bytes, normalize_and_validate_log_path
 
 _LOGGER_BASE_KEYS = {
     "common": {
@@ -76,6 +76,8 @@ def normalize_default_logging_config(logging_config: Any, default_level: int = W
         normalized_config.get("level", DEFAULT_INNER_LOG_CONFIG.get("level", default_level)),
         default_level,
     )
+    if "max_bytes" in normalized_config:
+        normalized_config["max_bytes"] = get_log_max_bytes(normalized_config["max_bytes"])
     if normalized_config.get("log_lock_dir") is not None:
         normalized_config["log_lock_dir"] = normalize_and_validate_log_path(normalized_config["log_lock_dir"])
 
@@ -101,6 +103,20 @@ def _normalize_default_logger_config(logger_config: Any, default_level: int) -> 
     return normalized_logger
 
 
+def _validate_rotation_settings(config: Dict[str, Any], prefix: str, *, allow_inheritance: bool = False) -> None:
+    for key, minimum in (("max_bytes", 1), ("backup_count", 0)):
+        if key not in config:
+            continue
+        value = config[key]
+        if value is None and allow_inheritance:
+            continue
+        if type(value) is not int or value < minimum:
+            raise build_error(
+                StatusCode.COMMON_LOG_CONFIG_INVALID,
+                error_msg=f"default backend config '{prefix}{key}' must be an integer >= {minimum}",
+            )
+
+
 def validate_default_backend_config(logging_config: Dict[str, Any]) -> None:
     unknown_keys = set(logging_config) - _DEFAULT_ALLOWED_ROOT_KEYS
     if unknown_keys:
@@ -115,6 +131,7 @@ def validate_default_backend_config(logging_config: Dict[str, Any]) -> None:
             error_msg="default backend config 'lock_on_log_file' must be a boolean"
         )
 
+    _validate_rotation_settings(logging_config, "")
     loggers_config = logging_config.get("loggers")
     if loggers_config is None:
         return
@@ -138,6 +155,7 @@ def validate_default_backend_config(logging_config: Dict[str, Any]) -> None:
                 error_msg=f"default logger '{logger_name}' has unsupported keys: {sorted(unknown_logger_keys)}"
             )
 
+        _validate_rotation_settings(logger_config, f"loggers.{logger_name}.", allow_inheritance=True)
         log_file = logger_config.get("log_file")
         if log_file is not None and not isinstance(log_file, str):
             raise build_error(

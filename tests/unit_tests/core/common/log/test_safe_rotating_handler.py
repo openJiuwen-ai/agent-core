@@ -536,6 +536,44 @@ def test_failed_rotation_preserves_preexisting_backups_and_retries(log_file, mon
         handler.close()
 
 
+def test_expired_backup_deletion_is_retried_without_delaying_next_rotation(log_file, monkeypatch):
+    rotation_second = 0
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 12, 22, 9, 0, rotation_second).astimezone(tz)
+
+    monkeypatch.setattr(default_impl, "datetime", FixedTime)
+    active = Path(log_file)
+    expired = active.with_name("app_20000101_000000.log")
+    expired.write_text("old archive\n", encoding="utf-8")
+    os.utime(expired, (946684800, 946684800))
+    handler = _make_handler(log_file)
+    try:
+        payload = "x" * (handler.maxBytes - 1)
+        first = logging.LogRecord("app", logging.INFO, __file__, 1, payload, (), None)
+        next_line = logging.LogRecord("app", logging.INFO, __file__, 1, "next line", (), None)
+        handler.handle(first)
+        with patch.object(handler, "_remove_backup", side_effect=PermissionError("archive is in use")) as remove:
+            handler.handle(next_line)
+        remove.assert_called_once_with(str(expired))
+
+        first_archive = active.with_name("app_20261222_090000.log")
+        assert first_archive.read_text(encoding="utf-8") == payload + "\n"
+        assert active.read_text(encoding="utf-8") == "next line\n"
+        assert expired.exists()
+
+        rotation_second += 1
+        handler.handle(first)
+        remaining = _only_archive(log_file)
+        assert remaining.name == "app_20261222_090001.log"
+        assert remaining.read_text(encoding="utf-8") == "next line\n"
+        assert active.read_text(encoding="utf-8") == payload + "\n"
+    finally:
+        handler.close()
+
+
 def test_rotation_counts_utf8_bytes_and_line_endings(log_file):
     handler = _make_handler(log_file)
     try:

@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from typing import (
@@ -591,8 +591,10 @@ class SafeRotatingFileHandler(RotatingFileHandler):
                 rollback.callback(self._remove_backup, newest)
                 active.truncate(0)
                 rollback.pop_all()
+            # The active file is already archived and truncated. Retry any
+            # failed deletions during the next rotation.
             for backup in expired:
-                if os.path.exists(backup):
+                with suppress(OSError):
                     self._remove_backup(backup)
         finally:
             if os.path.exists(staged):
