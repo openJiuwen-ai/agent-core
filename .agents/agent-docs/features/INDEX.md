@@ -14,29 +14,8 @@ generated: true
 
 | 模块 |
 |---|
-| [agent_evolving/ttse](#module-agent_evolving-ttse) |
 | [agent_teams](#module-agent_teams) |
-| [core/context_engine](#module-core-context_engine) |
-| [core/foundation/llm](#module-core-foundation-llm) |
-| [core/foundation/tool/mcp](#module-core-foundation-tool-mcp) |
-| [core/runner](#module-core-runner) |
-| [core/session](#module-core-session) |
-| [core/single_agent](#module-core-single_agent) |
-| [extensions/observability](#module-extensions-observability) |
 | [harness](#module-harness) |
-| [harness/moa](#module-harness-moa) |
-| [harness/rails](#module-harness-rails) |
-| [harness/rails/security](#module-harness-rails-security) |
-| [harness/security](#module-harness-security) |
-
-<a id="module-agent_evolving-ttse"></a>
-
-## agent_evolving/ttse
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261029_1036_ttse-consult-prerequisites](F_20261029_1036_ttse-consult-prerequisites.md) | F | TTSE 经验检索前置提示词约束 | xinyang_bali | 无独立 D：根据用户明确要求加强复杂任务及使用 skill 前的经验检索提示词，属于局部提示词调整，无独立设计。 |
-| [F_20261031_1022_ttse-unbounded-bank](F_20261031_1022_ttse-unbounded-bank.md) | F | 移除 TTSE 经验库条数上限 | xinyang_bali | 无独立 D：用户明确要求取消 max_facts 和 max_tips 上限，属于局部配置和写入策略调整，无独立设计。 |
 
 <a id="module-agent_teams"></a>
 
@@ -44,30 +23,12 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_100_team-extension-wiring](agent_teams/F_100_team-extension-wiring.md) | F | Team 扩展机制接入（契约层 + 成员侧接线） | zhanglongmin | [D-20261125-1951-team-extension-mechanism](../designs/archive/D_20261125_1951_team-extension-mechanism/design.md) |
-| [F_101_portable-skills-for-external-harnesses](agent_teams/F_101_portable-skills-for-external-harnesses.md) | F | 三方 Harness 的 Portable Skills | alan_cheng | 待核实 |
-| [F_109_send-message-recipient-parameter-split](agent_teams/F_109_send-message-recipient-parameter-split.md) | F | `send_message` 收件参数分离 | alan_cheng | 待核实 |
-| [F_10_temporary-leader-clean-team-stream-end](agent_teams/F_10_temporary-leader-clean-team-stream-end.md) | F | 临时团队 leader clean_team 后确定性结束自身 stream | alan_cheng | 待核实 |
-| [F_110_swarmflow-team-runtime-binding](agent_teams/F_110_swarmflow-team-runtime-binding.md) | F | Swarmflow stop_all 与 progress script_path（team runtime binding 的 agent-core 侧） | chenchunzhou | 待核实 |
-| [F_112_group-conversation-and-delegation](agent_teams/F_112_group-conversation-and-delegation.md) | F | 群消息文件归档与成员通知 | openJiuwen-bot | 待核实 |
-| [F_113_swarmflow-worker-progressive-tool](agent_teams/F_113_swarmflow-worker-progressive-tool.md) | F | Swarmflow worker 渐进式工具暴露（team 级 opt-in） | chenchunzhou | 待核实 |
-| [F_115_external-session-fork](agent_teams/F_115_external-session-fork.md) | F | 外部 swarmflow 会话的 fork（provider 原生分支） | chenchunzhou | 待核实 |
-| [F_115_swarmflow-model-hint-fail-fast](agent_teams/F_115_swarmflow-model-hint-fail-fast.md) | F | Swarmflow Model Hint Fail-Fast（options-bag 值治理） | wangcan103 | 待核实 |
-| [F_11_leader-member-status-tracking](agent_teams/F_11_leader-member-status-tracking.md) | F | Leader Member Status Tracking | alan_cheng | 待核实 |
-| [F_120_autonomous-completion-summary-and-note](agent_teams/F_120_autonomous-completion-summary-and-note.md) | F | 自主模式接入完成摘要与详情，两种模式统一取消完成汇报 | alan_cheng | 待核实 |
-| [F_126_scheduled-member-peer-messaging](agent_teams/F_126_scheduled-member-peer-messaging.md) | F | 调度模式：可配置的成员间通信 | alan_cheng | 待核实 |
-| [F_127_merge-spawn-external-cli-into-spawn-teammate](agent_teams/F_127_merge-spawn-external-cli-into-spawn-teammate.md) | F | `spawn_external_cli` 并入 `spawn_teammate` | alan_cheng | 待核实 |
-| [F_12_multicast-full-roster-rejection](agent_teams/F_12_multicast-full-roster-rejection.md) | F | 禁止覆盖全员的组播，强制改用广播 | alan_cheng | 待核实 |
 | [F_15_human-agent-role-persistence](agent_teams/F_15_human-agent-role-persistence.md) | F | Human Agent — Persist Role on Member Row | alan_cheng | 待核实 |
 | [F_16_by-model-name-allocator-list-serialisation](agent_teams/F_16_by-model-name-allocator-list-serialisation.md) | F | ByModelNameAllocator List Serialisation | alan_cheng | 待核实 |
 | [F_17_spawn-member-visibility-contract](agent_teams/F_17_spawn-member-visibility-contract.md) | F | spawn_member — Public / Private Visibility Contract in Tool Description | alan_cheng | 待核实 |
 | [F_18_hide-human-agent-role-from-teammate](agent_teams/F_18_hide-human-agent-role-from-teammate.md) | F | Hide Human-Agent Role from Teammate Prompts (Switchable) | alan_cheng | 待核实 |
 | [F_19_monitor-hide-dm-switch](agent_teams/F_19_monitor-hide-dm-switch.md) | F | Monitor `hide_dm` Switch | alan_cheng | 待核实 |
 | [F_20261030_2012_teammate-swarmflow-orchestration](agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md) | F | 集群模式teammate支持swarmflow工具（agent-core 侧实现） | @xiajing | [SDD-0031](../designs/proposals/D_20261027_teammate-swarmflow-orchestration/design.md) |
-| [F_20261104_1721_session-execution-settings](F_20261104_1721_session-execution-settings.md) | F | 成员执行环境与会话设置持久化 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
-| [F_20261110_1851_leader-external-harness](F_20261110_1851_leader-external-harness.md) | F | Leader 三方 Harness 插拔实施与决策归档 | alan_cheng | [D-20261110-1839-leader-external-harness](../designs/active/D_20261110_1839_leader-external-harness/design.md) |
-| [F_20261203_2023_external-leader-native-fork](F_20261203_2023_external-leader-native-fork.md) | F | 外部 Leader 下从原生队友 fork | alan_cheng | [D-20261110-1839-leader-external-harness](../designs/active/D_20261110_1839_leader-external-harness/design.md) |
-| [F_20261221_1706_team-session-model-switch](F_20261221_1706_team-session-model-switch.md) | F | 团队跟随本次请求的会话模型：重建时换模型、原地替换、失败告警不再循环 | hh0205 | 无独立 D：方案已在工作区外的设计文档中由需求方逐项确认（集群模式切换模型 设计方案，2026-12-14），未在本仓库登记独立设计；本记录归档 agent-core 侧的实际实施与决策。 |
 | [F_20_human-agent-mailbox-unread-flip](agent_teams/F_20_human-agent-mailbox-unread-flip.md) | F | Human-Agent Mailbox: Flip Auto-Read Off | alan_cheng | 待核实 |
 | [F_21_external-agent-access](agent_teams/F_21_external-agent-access.md) | F | External Agent Access: skill+cli / mcp Wrappers | alan_cheng | 待核实 |
 | [F_21_team-completion-auto-pause](agent_teams/F_21_team-completion-auto-pause.md) | F | Team Completion Auto-Pause | alan_cheng | 待核实 |
@@ -163,62 +124,6 @@ generated: true
 | [F_98_native-checkpoint-and-endpoint-recovery](agent_teams/F_98_native-checkpoint-and-endpoint-recovery.md) | F | NativeHarness 冷恢复与原端点重连恢复 | alan_cheng | 待核实 |
 | [F_99_dsh-composition-capabilities](agent_teams/F_99_dsh-composition-capabilities.md) | F | DSH 启动能力适配与 SDK 升级 | alan_cheng | 待核实 |
 
-<a id="module-core-context_engine"></a>
-
-## core/context_engine
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
-
-<a id="module-core-foundation-llm"></a>
-
-## core/foundation/llm
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
-
-<a id="module-core-foundation-tool-mcp"></a>
-
-## core/foundation/tool/mcp
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261204_1654_mcp-server-tls](F_20261204_1654_mcp-server-tls.md) | F | MCP 传输按服务校验证书 | hemxzp | 无独立 D：按公仓 issue 7795 确认的范围直接实施。 |
-
-<a id="module-core-runner"></a>
-
-## core/runner
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261221_1706_team-session-model-switch](F_20261221_1706_team-session-model-switch.md) | F | 团队跟随本次请求的会话模型：重建时换模型、原地替换、失败告警不再循环 | hh0205 | 无独立 D：方案已在工作区外的设计文档中由需求方逐项确认（集群模式切换模型 设计方案，2026-12-14），未在本仓库登记独立设计；本记录归档 agent-core 侧的实际实施与决策。 |
-
-<a id="module-core-session"></a>
-
-## core/session
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
-
-<a id="module-core-single_agent"></a>
-
-## core/single_agent
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
-
-<a id="module-extensions-observability"></a>
-
-## extensions/observability
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
-
 <a id="module-harness"></a>
 
 ## harness
@@ -254,8 +159,6 @@ generated: true
 | [F_17_browser-runtime-reduction](harness/F_17_browser-runtime-reduction.md) | F | Browser runtime reduction | 待确认 | 待核实 |
 | [F_18_browser-receipts-and-local-continuity](harness/F_18_browser-receipts-and-local-continuity.md) | F | Browser receipts, observation reuse and local continuity | 待确认 | 待核实 |
 | [F_19_browser-observation-first-results](harness/F_19_browser-observation-first-results.md) | F | Browser observation-first results | 待确认 | 待核实 |
-| [F_20261130_0350_tool-undo](F_20261130_0350_tool-undo.md) | F | 工具操作撤销清单实施与决策归档 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
-| [F_20261208_1655_revert-session-purge](F_20261208_1655_revert-session-purge.md) | F | 按会话持有和回收撤销数据 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [F_20_react-iteration-limit](harness/F_20_react-iteration-limit.md) | F | F_20 ReAct 迭代耗尽后的结构化结果 | openJiuwen-bot | 待核实 |
 | [F_21_browser-decision-observation-handoff](harness/F_21_browser-decision-observation-handoff.md) | F | Browser decision observation and local handoff | 待确认 | 待核实 |
 | [F_21_cua-desktop-subagent](harness/F_21_cua-desktop-subagent.md) | F | cua_agent desktop subagent | kwangyyinc | 待核实 |
@@ -273,35 +176,3 @@ generated: true
 | [F_28_browser-source-and-local-continuity](harness/F_28_browser-source-and-local-continuity.md) | F | Browser source retention and local continuity after develop integration | ShowHsiang | 待核实 |
 | [F_28_subagent-registration-event-bridge](harness/F_28_subagent-registration-event-bridge.md) | F | agent.register 启动 SubAgent 登记桥接 | 待确认 | 待核实 |
 | [F_29_browser-shared-state-and-source-delivery](harness/F_29_browser-shared-state-and-source-delivery.md) | F | Browser shared-state lifecycle and complete retained-source delivery | ShowHsiang | 待核实 |
-
-<a id="module-harness-moa"></a>
-
-## harness/moa
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
-
-<a id="module-harness-rails"></a>
-
-## harness/rails
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261217_0952_responses-shared-building-blocks](F_20261217_0952_responses-shared-building-blocks.md) | F | Responses phase 2: complete streams, saved reply items and provider settings | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
-
-<a id="module-harness-rails-security"></a>
-
-## harness/rails/security
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261204_1224_permission-engine-p4-final-removal](F_20261204_1224_permission-engine-p4-final-removal.md) | F | P4 第二批收尾：ask_presentation 宿主化与 permission_engine 整目录删除 | GYHHelloworld | 无独立 D：无独立 D：主 agent 裁决走方案 a（ask_presentation 原样迁宿主侧换 shield 数据源），延续 F_20261204_1005 的既定删除清单。 |
-
-<a id="module-harness-security"></a>
-
-## harness/security
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261204_1224_permission-engine-p4-final-removal](F_20261204_1224_permission-engine-p4-final-removal.md) | F | P4 第二批收尾：ask_presentation 宿主化与 permission_engine 整目录删除 | GYHHelloworld | 无独立 D：无独立 D：主 agent 裁决走方案 a（ask_presentation 原样迁宿主侧换 shield 数据源），延续 F_20261204_1005 的既定删除清单。 |

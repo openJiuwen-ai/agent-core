@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chenchunzhou1@huawei.com
+path_date: '2026-09-21'
+path_topic: external-session-fork
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_115_external-session-fork.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_115_external-session-fork.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 2a4e20aff9e0e86aed7fcd1c262d063f6a49f68a
+  migration_sha256: db36baa236a32ca5e23c96c5fe52be0e7c2920100050dc72faacfba72d92e20d
+- migration_source: .agents/agent-docs/features/agent_teams/F_115_external-session-fork.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 2a4e20aff9e0e86aed7fcd1c262d063f6a49f68a
+  migration_sha256: db36baa236a32ca5e23c96c5fe52be0e7c2920100050dc72faacfba72d92e20d
+migration_source: .agents/agent-docs/features/agent_teams/F_115_external-session-fork.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 2a4e20aff9e0e86aed7fcd1c262d063f6a49f68a
+migration_sha256: db36baa236a32ca5e23c96c5fe52be0e7c2920100050dc72faacfba72d92e20d
 ---
 
 # 外部 swarmflow 会话的 fork（provider 原生分支）

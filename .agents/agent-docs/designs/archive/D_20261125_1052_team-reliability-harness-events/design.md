@@ -28,7 +28,7 @@ legacy_blob: 92411880c60e8606a269545f1a7911adcc364bac
 ## 1. 设计定位与阅读说明
 
 从 [D-20261125-1951-team-extension-mechanism](../D_20261125_1951_team-extension-mechanism/design.md) 拆出（母设计，其已落地部分由
-[F_100](../../../features/agent_teams/F_100_team-extension-wiring.md) 实施归档），并按
+[F_100](../../../feature-impl/F_20261024_team-extension-mechanism_team-extension-wiring.md) 实施归档），并按
 2026-11 的代码现状校准接入点。本设计自包含：事件契约以本文为准，母设计正文作为历史方案
 资产不再回改。实施归档将落在新的 feature 文档。
 

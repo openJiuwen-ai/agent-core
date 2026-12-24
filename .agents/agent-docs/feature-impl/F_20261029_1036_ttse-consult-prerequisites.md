@@ -10,6 +10,25 @@ files:
   - openjiuwen/agent_evolving/ttse/consult.py
 designs: []
 design_note: 根据用户明确要求加强复杂任务及使用 skill 前的经验检索提示词，属于局部提示词调整，无独立设计。
+path_date: '2026-10-29'
+path_topic: ttse-consult-prerequisites
+path_date_note: 原稿 .agents/agent-docs/features/F_20261029_1036_ttse-consult-prerequisites.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '10:36'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261029_1036_ttse-consult-prerequisites.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 02053d08e8fe332aefe4c387505ebe1ebde7e083
+  migration_sha256: eae2af241f7c1384bc26ee28eb53d5e584af236d64bc0c62f614d6f36e247873
+- migration_source: .agents/agent-docs/features/F_20261029_1036_ttse-consult-prerequisites.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 02053d08e8fe332aefe4c387505ebe1ebde7e083
+  migration_sha256: eae2af241f7c1384bc26ee28eb53d5e584af236d64bc0c62f614d6f36e247873
+migration_source: .agents/agent-docs/features/F_20261029_1036_ttse-consult-prerequisites.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 02053d08e8fe332aefe4c387505ebe1ebde7e083
+migration_sha256: eae2af241f7c1384bc26ee28eb53d5e584af236d64bc0c62f614d6f36e247873
 ---
 
 # TTSE 经验检索前置提示词约束

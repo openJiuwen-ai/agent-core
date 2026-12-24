@@ -81,6 +81,6 @@ FACT 和 TIP 分别维护经验记录。写入仍执行相应的去重、合并�
 
 ## 11. 参考与交接
 
-- 实施记录 [TTSE 经验检索前置提示词约束](../../../features/F_20261029_1036_ttse-consult-prerequisites.md)。
-- 实施记录 [移除 TTSE 经验库条数上限](../../../features/F_20261031_1022_ttse-unbounded-bank.md)。
+- 实施记录 [TTSE 经验检索前置提示词约束](../../../feature-impl/F_20261029_1036_ttse-consult-prerequisites.md)。
+- 实施记录 [移除 TTSE 经验库条数上限](../../../feature-impl/F_20261031_1022_ttse-unbounded-bank.md)。
 - 通用装配与回滚见[文件 Rail D 的构造与部分失败](../D_20261111_1704_ttse-plugin-lifecycle/design.md#51-构造与部分失败)。插件适配的历史验证见[TTSE 插件实施 F 的验证与交接](../../../feature-impl/F_20261027_1810_ttse-plugin-runtime.md#验证与交接)。

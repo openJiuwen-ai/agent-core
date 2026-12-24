@@ -11,6 +11,25 @@ files:
   - openjiuwen/agent_teams/harness/native_harness.py
 designs: []
 design_note: 无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。
+path_date: '2026-11-04'
+path_topic: session-execution-settings
+path_date_note: 原稿 .agents/agent-docs/features/F_20261104_1721_session-execution-settings.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '17:21'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261104_1721_session-execution-settings.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: ac053c471f0528149564df90a09ed685424690af
+  migration_sha256: 0f580a9e2eb67043c06ab54a22056bca81531e18946c9520ef1d982148366cbe
+- migration_source: .agents/agent-docs/features/F_20261104_1721_session-execution-settings.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: ac053c471f0528149564df90a09ed685424690af
+  migration_sha256: 0f580a9e2eb67043c06ab54a22056bca81531e18946c9520ef1d982148366cbe
+migration_source: .agents/agent-docs/features/F_20261104_1721_session-execution-settings.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: ac053c471f0528149564df90a09ed685424690af
+migration_sha256: 0f580a9e2eb67043c06ab54a22056bca81531e18946c9520ef1d982148366cbe
 ---
 
 # 成员执行环境与会话设置持久化

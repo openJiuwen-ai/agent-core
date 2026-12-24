@@ -248,8 +248,8 @@ documents:
     references:
       openjiuwen/core/foundation/tool: {disposition: mapped, targets: [tooling], reason: 新增 tooling，父级 agent-foundation，负责公共工具定义、调用与执行契约；MCP 的逻辑归属单独确认。}
       openjiuwen/core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
-  features/F_20261204_1654_mcp-server-tls.md:
-    source_sha256: c5cf68b6826c49378adc795e5de43e723ec5d1c14bb332502b90209afdbff387
+  feature-impl/F_20261204_1654_mcp-server-tls.md:
+    source_sha256: 6ccb1f1ac1a00cf72c169dbc8442172fecb5c2204e31060e942adfb54c70da59
     references:
       openjiuwen/core/foundation/tool/mcp: {disposition: mapped, targets: [mcp], reason: 新增 mcp，父级 tooling，负责 MCP 工具服务的连接、协议适配与传输安全。}
   specs/core_runtime/S_02_session-step-checkpoints.md:

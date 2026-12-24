@@ -10,6 +10,25 @@ files:
   - openjiuwen/core/foundation/tool/mcp/client/mcp_client.py
 designs: []
 design_note: 按公仓 issue 7795 确认的范围直接实施。
+path_date: '2026-12-04'
+path_topic: mcp-server-tls
+path_date_note: 原稿 .agents/agent-docs/features/F_20261204_1654_mcp-server-tls.md 的原日期；固定
+  Git 来源见 migration_revision / migration_blob。
+path_time: '16:54'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261204_1654_mcp-server-tls.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f562a91e35795bdf0eb0ec63384ff27344a0dfc3
+  migration_sha256: c5cf68b6826c49378adc795e5de43e723ec5d1c14bb332502b90209afdbff387
+- migration_source: .agents/agent-docs/features/F_20261204_1654_mcp-server-tls.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f562a91e35795bdf0eb0ec63384ff27344a0dfc3
+  migration_sha256: c5cf68b6826c49378adc795e5de43e723ec5d1c14bb332502b90209afdbff387
+migration_source: .agents/agent-docs/features/F_20261204_1654_mcp-server-tls.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: f562a91e35795bdf0eb0ec63384ff27344a0dfc3
+migration_sha256: c5cf68b6826c49378adc795e5de43e723ec5d1c14bb332502b90209afdbff387
 ---
 
 # MCP 传输按服务校验证书

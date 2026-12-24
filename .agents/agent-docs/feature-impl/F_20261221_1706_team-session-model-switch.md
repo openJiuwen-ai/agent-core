@@ -22,6 +22,24 @@ files:
 - openjiuwen/core/runner/team_runner.py
 - tests/unit_tests/agent_teams/test_session_model_switch.py
 - tests/unit_tests/agent_teams/harness/test_replace_model.py
+path_date: '2026-12-21'
+path_topic: team-session-model-switch
+path_date_note: 保留原文件名、稳定 ID 或正文建档日期；固定 Git 原稿见 migration_revision / migration_blob。
+path_time: '17:06'
+path_time_note: 保留原稳定 ID 和原文件名的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261221_1706_team-session-model-switch.md
+  migration_revision: 6dca98904ea812d1a267894586781fa31055cd9f
+  migration_blob: 214b29d1ebc18c386513f43641c109aa545a1a8c
+  migration_sha256: 911b0196df6afc4913333d56b9827f8bb15e8fea2034d03285f5889fef5953ab
+- migration_source: .agents/agent-docs/features/F_20261221_1706_team-session-model-switch.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 214b29d1ebc18c386513f43641c109aa545a1a8c
+  migration_sha256: 911b0196df6afc4913333d56b9827f8bb15e8fea2034d03285f5889fef5953ab
+migration_source: .agents/agent-docs/features/F_20261221_1706_team-session-model-switch.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 214b29d1ebc18c386513f43641c109aa545a1a8c
+migration_sha256: 911b0196df6afc4913333d56b9827f8bb15e8fea2034d03285f5889fef5953ab
 ---
 
 # 团队跟随本次请求的会话模型

@@ -127,7 +127,7 @@ Runner 在流的 `finally` 中调用 `TeamRuntimeManager.finalize()`。常规持
 
 章节背景
 
-- F_10 的决策第 1、2 节说明[清理成功同步置位](../../../features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md#1-在-clean_team-完成处同步置位而非依赖-teamcleanedevent-事件)和[轮末关流](../../../features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md#2-round-end-判断作为最高优先级终止条件)。
+- F_10 的决策第 1、2 节说明[清理成功同步置位](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md#1-在-clean_team-完成处同步置位而非依赖-teamcleanedevent-事件)和[轮末关流](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md#2-round-end-判断作为最高优先级终止条件)。
 - F_02 的 [TeamOutputSchema](../../../feature-impl/F_20260509_member-attributed-streaming.md#teamoutputschema新增)及[决策第 4 节](../../../feature-impl/F_20260509_member-attributed-streaming.md#4-none-sentinel-不跨成员传播)说明成员输出归属和结束哨兵的边界。
 
 后续如调整完成条件或收尾时序，按第 6 节的责任边界和第 8 节的通过条件验证，实际实施与验证记录归关联 F。

@@ -14,6 +14,25 @@ files:
   - openjiuwen/agent_teams/tools/locales/
 designs: [D-20261110-1839-leader-external-harness]
 design_note: 放开 D-20261110-1839 D-02 中"外部 Leader 不带 fork"的限制，只保留以 Leader 自身为来源这一项不支持。
+path_date: '2026-12-03'
+path_topic: leader-external-harness_external-leader-native-fork
+path_date_note: 原稿 .agents/agent-docs/features/F_20261203_2023_external-leader-native-fork.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '20:23'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261203_2023_external-leader-native-fork.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 0aa5f7c6a5ece7a15630ea249fc8b288c9755846
+  migration_sha256: d633f7fe10b333465790bbe7fd61ed5c1aa7af470457cdebd9f1c03935932d0c
+- migration_source: .agents/agent-docs/features/F_20261203_2023_external-leader-native-fork.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 0aa5f7c6a5ece7a15630ea249fc8b288c9755846
+  migration_sha256: d633f7fe10b333465790bbe7fd61ed5c1aa7af470457cdebd9f1c03935932d0c
+migration_source: .agents/agent-docs/features/F_20261203_2023_external-leader-native-fork.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 0aa5f7c6a5ece7a15630ea249fc8b288c9755846
+migration_sha256: d633f7fe10b333465790bbe7fd61ed5c1aa7af470457cdebd9f1c03935932d0c
 ---
 
 # 外部 Leader 下从原生队友 fork

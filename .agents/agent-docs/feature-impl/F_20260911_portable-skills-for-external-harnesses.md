@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-11'
+path_topic: portable-skills-for-external-harnesses
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_101_portable-skills-for-external-harnesses.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_101_portable-skills-for-external-harnesses.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: a251fa11086ed80ac00866f455dee8cb1f8bd6ab
+  migration_sha256: a9a58b76bc9dcc218c8c6a2485757f3239f5159388e138d55601446aa11b79e9
+- migration_source: .agents/agent-docs/features/agent_teams/F_101_portable-skills-for-external-harnesses.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: a251fa11086ed80ac00866f455dee8cb1f8bd6ab
+  migration_sha256: a9a58b76bc9dcc218c8c6a2485757f3239f5159388e138d55601446aa11b79e9
+migration_source: .agents/agent-docs/features/agent_teams/F_101_portable-skills-for-external-harnesses.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: a251fa11086ed80ac00866f455dee8cb1f8bd6ab
+migration_sha256: a9a58b76bc9dcc218c8c6a2485757f3239f5159388e138d55601446aa11b79e9
 ---
 
 # 三方 Harness 的 Portable Skills

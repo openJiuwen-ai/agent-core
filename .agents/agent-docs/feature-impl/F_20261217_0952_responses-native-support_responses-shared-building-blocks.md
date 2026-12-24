@@ -38,6 +38,24 @@ files:
   - openjiuwen/extensions/observability/callback_handler.py
   - openjiuwen/harness/rails/model_anomaly_detection_rail.py
   - openjiuwen/harness/moa/proposal.py
+path_date: '2026-12-17'
+path_topic: responses-native-support_responses-shared-building-blocks
+path_date_note: 保留原日期；固定 Git 原稿见 migration_revision / migration_blob。
+path_time: 09:52
+path_time_note: 保留原稳定 ID 和原文件名的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261217_0952_responses-shared-building-blocks.md
+  migration_revision: 8054ab9ba02c1e3aad2514582e5be83a7816010b
+  migration_blob: a13c521baf74fb3ad7e1b3698db13f947fcd9709
+  migration_sha256: 3decfae90d1db7b05f3647c622ff9ee2aba07bf32ca1732cca122219f7486b9c
+- migration_source: .agents/agent-docs/features/F_20261217_0952_responses-shared-building-blocks.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: a13c521baf74fb3ad7e1b3698db13f947fcd9709
+  migration_sha256: 3decfae90d1db7b05f3647c622ff9ee2aba07bf32ca1732cca122219f7486b9c
+migration_source: .agents/agent-docs/features/F_20261217_0952_responses-shared-building-blocks.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: a13c521baf74fb3ad7e1b3698db13f947fcd9709
+migration_sha256: 3decfae90d1db7b05f3647c622ff9ee2aba07bf32ca1732cca122219f7486b9c
 ---
 
 # Responses phase 2: complete streams, saved reply items and provider settings

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chenchunzhou1@huawei.com
+path_date: '2026-09-20'
+path_topic: swarmflow-worker-progressive-tool
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_113_swarmflow-worker-progressive-tool.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_113_swarmflow-worker-progressive-tool.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 161fd4f02df49e0134a6b7a8a966be84a32ba7b1
+  migration_sha256: 7de6cec71150896eea90efeea5d883b9d9fcfcdee89fbbf24e834d5aa0592982
+- migration_source: .agents/agent-docs/features/agent_teams/F_113_swarmflow-worker-progressive-tool.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 161fd4f02df49e0134a6b7a8a966be84a32ba7b1
+  migration_sha256: 7de6cec71150896eea90efeea5d883b9d9fcfcdee89fbbf24e834d5aa0592982
+migration_source: .agents/agent-docs/features/agent_teams/F_113_swarmflow-worker-progressive-tool.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 161fd4f02df49e0134a6b7a8a966be84a32ba7b1
+migration_sha256: 7de6cec71150896eea90efeea5d883b9d9fcfcdee89fbbf24e834d5aa0592982
 ---
 
 # Swarmflow worker 渐进式工具暴露（team 级 opt-in）
