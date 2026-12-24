@@ -26,6 +26,29 @@ files:
 - tests/unit_tests/core/session/checkpointer/test_step_resume_e2e.py
 - tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py
 - tests/unit_tests/harness/rails/test_task_planning_step_todo.py
+path_date: '2026-11-24'
+path_topic: checkpoint-step-resume-develop
+path_date_note: 原稿 .agents/agent-docs/features/F_20261124_1707_checkpoint-step-resume-develop.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '17:07'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261124_1707_checkpoint-step-resume-develop.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: e295a35ac90f5897c448963510966ff7c34e6020
+  migration_sha256: 5aa9bd1a5f32589c7edea0eb782af35d4249b01eb274b437f5d610dc7ab44b31
+- migration_source: .agents/agent-docs/features/F_20261124_1707_checkpoint-step-resume-develop.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: e295a35ac90f5897c448963510966ff7c34e6020
+  migration_sha256: 5aa9bd1a5f32589c7edea0eb782af35d4249b01eb274b437f5d610dc7ab44b31
+- migration_source: .agents/agent-docs/features/F_20261124_1707_checkpoint-step-resume-develop.md
+  migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+  migration_blob: e295a35ac90f5897c448963510966ff7c34e6020
+  migration_sha256: 5aa9bd1a5f32589c7edea0eb782af35d4249b01eb274b437f5d610dc7ab44b31
+migration_source: .agents/agent-docs/features/F_20261124_1707_checkpoint-step-resume-develop.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 77afc46bda8f7a89dd42f72c6f26dcb81d22b9a0
+migration_sha256: d7fc74f27925e580f9dd949dc7650cb9de8ff83a3732de49cf0199fc37dcf92f
 ---
 
 # 单 Agent 按 Step 断点续跑移植到 develop 实施记录

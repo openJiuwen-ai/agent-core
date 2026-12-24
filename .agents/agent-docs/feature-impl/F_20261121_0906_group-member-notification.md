@@ -7,6 +7,25 @@ author_email: weichenhao3@huawei.com
 modules: [openjiuwen/agent_teams]
 files: [openjiuwen/agent_teams/tools/team.py, openjiuwen/agent_teams/tools/database/message_dao.py, openjiuwen/agent_teams/tools/models.py, openjiuwen/agent_teams/tools/database/engine.py, openjiuwen/agent_teams/schema/conversation.py]
 designs: [D-20261121-0832-group-member-notification]
+path_date: '2026-11-21'
+path_topic: group-member-notification
+path_date_note: 原稿 .agents/agent-docs/features/F_20261121_0906_group-member-notification.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: 09:06
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261121_0906_group-member-notification.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 53e189ed5f94577e79d594badaf39ea50a836226
+  migration_sha256: faabbf8b0141dc5b42513695c31e7bf4e6664f8c1692b5f53edbc4efcb9d5ee3
+- migration_source: .agents/agent-docs/features/F_20261121_0906_group-member-notification.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 53e189ed5f94577e79d594badaf39ea50a836226
+  migration_sha256: faabbf8b0141dc5b42513695c31e7bf4e6664f8c1692b5f53edbc4efcb9d5ee3
+migration_source: .agents/agent-docs/features/F_20261121_0906_group-member-notification.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 53e189ed5f94577e79d594badaf39ea50a836226
+migration_sha256: faabbf8b0141dc5b42513695c31e7bf4e6664f8c1692b5f53edbc4efcb9d5ee3
 ---
 
 # 群聊成员通知入口实施记录

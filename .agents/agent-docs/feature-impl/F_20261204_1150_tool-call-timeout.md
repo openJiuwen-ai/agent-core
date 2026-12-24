@@ -18,6 +18,25 @@ files:
   - openjiuwen/harness/subagent_runtime/session_manager.py
 designs: []
 design_note: 依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。
+path_date: '2026-12-04'
+path_topic: tool-call-timeout
+path_date_note: 原稿 .agents/agent-docs/features/F_20261204_1150_tool-call-timeout.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '11:50'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261204_1150_tool-call-timeout.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 1b7422a25e097cd8cca415154f91d10ca05d2f6c
+  migration_sha256: e0a65411476218ad1962e7ffdff7fa7edd0010371b45a2fe07f00de2517a327f
+- migration_source: .agents/agent-docs/features/F_20261204_1150_tool-call-timeout.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 1b7422a25e097cd8cca415154f91d10ca05d2f6c
+  migration_sha256: e0a65411476218ad1962e7ffdff7fa7edd0010371b45a2fe07f00de2517a327f
+migration_source: .agents/agent-docs/features/F_20261204_1150_tool-call-timeout.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 1b7422a25e097cd8cca415154f91d10ca05d2f6c
+migration_sha256: e0a65411476218ad1962e7ffdff7fa7edd0010371b45a2fe07f00de2517a327f
 ---
 
 # 实施与决策

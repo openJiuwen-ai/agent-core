@@ -18,6 +18,25 @@ files:
 - openjiuwen/agent_teams/external/client.py
 designs: []
 design_note: The meeting RFC is tracked in agent-core issue 1951. The feature record describes the SDK implementation and the agreed host publication boundary.
+path_date: '2026-11-06'
+path_topic: meeting-audio-queue
+path_date_note: 原稿 .agents/agent-docs/features/F_20261106_1222_meeting-audio-queue.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '12:22'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261106_1222_meeting-audio-queue.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 357c6112e9ebeb4a9f5fb51fbe9d9ce5a822ad88
+  migration_sha256: de9a6e1c96a5fca50c86e7786d5949168cfbef09d4ac3c0ae497f0ce150ffc8e
+- migration_source: .agents/agent-docs/features/F_20261106_1222_meeting-audio-queue.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 357c6112e9ebeb4a9f5fb51fbe9d9ce5a822ad88
+  migration_sha256: de9a6e1c96a5fca50c86e7786d5949168cfbef09d4ac3c0ae497f0ce150ffc8e
+migration_source: .agents/agent-docs/features/F_20261106_1222_meeting-audio-queue.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 357c6112e9ebeb4a9f5fb51fbe9d9ce5a822ad88
+migration_sha256: de9a6e1c96a5fca50c86e7786d5949168cfbef09d4ac3c0ae497f0ce150ffc8e
 ---
 
 # Meeting audio queue and host publication controls

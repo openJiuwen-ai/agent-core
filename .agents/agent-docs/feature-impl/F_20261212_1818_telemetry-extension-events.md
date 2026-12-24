@@ -19,6 +19,24 @@ files:
   - tests/unit_tests/extensions/observability/test_telemetry_logs.py
   - tests/unit_tests/core/events/test_events_contract.py
 designs: [D-20261210-1020-telemetry-extension-events]
+path_date: '2026-12-12'
+path_topic: telemetry-extension-events
+path_date_note: 保留原文件名、稳定 ID 或正文建档日期；固定 Git 原稿见 migration_revision / migration_blob。
+path_time: '18:18'
+path_time_note: 保留原稳定 ID 和原文件名的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261212_1818_telemetry-extension-events.md
+  migration_revision: 4cab76da58e07e865b5425385f11385ee5222dc7
+  migration_blob: 915cd871dad29b942d830f99e7beddf6946d933a
+  migration_sha256: 26eee7093a6b0c67ef6010ae7b2a4f37bb857f1e4d1c0e829a18734c63826f9d
+- migration_source: .agents/agent-docs/features/F_20261212_1818_telemetry-extension-events.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 915cd871dad29b942d830f99e7beddf6946d933a
+  migration_sha256: 26eee7093a6b0c67ef6010ae7b2a4f37bb857f1e4d1c0e829a18734c63826f9d
+migration_source: .agents/agent-docs/features/F_20261212_1818_telemetry-extension-events.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: ea68cce908d754aed974507ae137c20b617aa98f
+migration_sha256: ac5ee81f7e6d6820e7090aae7992b1fed8e36767d7dbd83939772050c5c9d760
 ---
 
 # 遥测 Event 与 Ops 扩展实施

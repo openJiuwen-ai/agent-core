@@ -12,6 +12,25 @@ files:
 - openjiuwen/harness/schema/deep_agent_spec.py
 designs: []
 design_note: 依据跨仓 docs_design/F-极简模式开发/02_方案/01_JiuwenSwarm极简模式方案.md v2，未另分配仓内 D 编号。
+path_date: '2026-11-26'
+path_topic: minimal-read-file
+path_date_note: 原稿 .agents/agent-docs/features/F_20261126_1111_minimal-read-file.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '11:11'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261126_1111_minimal-read-file.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: c7a1fa4bc191034c4f4273573a07e0bacfea6b18
+  migration_sha256: 5eb41f258ef655f5817e1815ff273e48c01644eeaccc1f426ea078f356651528
+- migration_source: .agents/agent-docs/features/F_20261126_1111_minimal-read-file.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: c7a1fa4bc191034c4f4273573a07e0bacfea6b18
+  migration_sha256: 5eb41f258ef655f5817e1815ff273e48c01644eeaccc1f426ea078f356651528
+migration_source: .agents/agent-docs/features/F_20261126_1111_minimal-read-file.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: c7a1fa4bc191034c4f4273573a07e0bacfea6b18
+migration_sha256: 5eb41f258ef655f5817e1815ff273e48c01644eeaccc1f426ea078f356651528
 ---
 
 # Minimal 所需公共工具修复

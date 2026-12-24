@@ -21,6 +21,15 @@ files:
 designs: []
 design_note: 按 JiuwenSwarm 仓库的《日志整改方案-第一二步》实施（用户已确认的方案，未在本仓登记设计文档），无独立设计。
 id: F_20261208_0105_log-category-file-and-multi-process-rotation
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261208_0105_log-category-file-and-multi-process-rotation.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 7fe000fb255c8e6faa24087a3df27e2051be1167
+  migration_sha256: 2a53ded69423dc111fbf285d4522ea18411d7f18f316ccac27756765948d6cdb
+migration_source: .agents/agent-docs/features/F_20261208_0105_log-category-file-and-multi-process-rotation.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 7fe000fb255c8e6faa24087a3df27e2051be1167
+migration_sha256: 2a53ded69423dc111fbf285d4522ea18411d7f18f316ccac27756765948d6cdb
 ---
 
 # 日志类别独立文件、多进程安全写入与统一行格式（F_20261208_0105）

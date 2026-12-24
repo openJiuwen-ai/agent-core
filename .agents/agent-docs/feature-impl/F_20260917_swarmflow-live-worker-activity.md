@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: cla@openjiuwen.com
+path_date: '2026-09-17'
+path_topic: swarmflow-live-worker-activity
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_112_swarmflow-live-worker-activity.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_112_swarmflow-live-worker-activity.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 34c64091303652dedfc1eaccacb566610dcea4f7
+  migration_sha256: 3da2a8c04329c6c7988fc88f4bc477e25176432bafe227c0deab2c2daa32889e
+- migration_source: .agents/agent-docs/features/agent_teams/F_112_swarmflow-live-worker-activity.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 34c64091303652dedfc1eaccacb566610dcea4f7
+  migration_sha256: 3da2a8c04329c6c7988fc88f4bc477e25176432bafe227c0deab2c2daa32889e
+migration_source: .agents/agent-docs/features/agent_teams/F_112_swarmflow-live-worker-activity.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 34c64091303652dedfc1eaccacb566610dcea4f7
+migration_sha256: 3da2a8c04329c6c7988fc88f4bc477e25176432bafe227c0deab2c2daa32889e
 ---
 
 # Swarmflow 单轮 worker 实时活动（agent_activity）

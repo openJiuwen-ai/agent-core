@@ -274,5 +274,5 @@ class TeamHarnessCreateOutput:
   creator 概念）；creator 绑定机制随之移除，链尾（CORE）即"无供给"的显式失败。
 
 - 2026-11-25 归档：两个扩展点均已实施——可靠性见
-  [F_20261125_1727](../../../features/F_20261125_1727_team-build-reliability-event.md)，
-  harness 创建见 [F_20261125_1927](../../../features/F_20261125_1927_team-create-harness-event.md)。
+  [F_20261125_1727](../../../feature-impl/F_20261125_1727_team-reliability-harness-events_team-build-reliability-event.md)，
+  harness 创建见 [F_20261125_1927](../../../feature-impl/F_20261125_1927_team-reliability-harness-events_team-create-harness-event.md)。

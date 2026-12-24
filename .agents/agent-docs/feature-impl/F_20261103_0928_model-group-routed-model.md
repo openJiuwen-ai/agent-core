@@ -24,6 +24,25 @@ files:
 - openjiuwen/agent_teams/team_context.py
 designs: []
 design_note: issue #5985 驱动的跨仓特性，无独立 D 设计；jiuwenswarm 侧配套改动在其仓库另行归档
+path_date: '2026-11-03'
+path_topic: model-group-routed-model
+path_date_note: 原稿 .agents/agent-docs/features/F_20261103_0928_model-group-routed-model.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: 09:28
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261103_0928_model-group-routed-model.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 50baead05a46ca2b735c4dc8d6bdf0bc7b7a0efc
+  migration_sha256: 14b47ee9d24145b8b42f89d2eea56cd5ad69363f0be36e00cdf034045a251fb6
+- migration_source: .agents/agent-docs/features/F_20261103_0928_model-group-routed-model.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 50baead05a46ca2b735c4dc8d6bdf0bc7b7a0efc
+  migration_sha256: 14b47ee9d24145b8b42f89d2eea56cd5ad69363f0be36e00cdf034045a251fb6
+migration_source: .agents/agent-docs/features/F_20261103_0928_model-group-routed-model.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 50baead05a46ca2b735c4dc8d6bdf0bc7b7a0efc
+migration_sha256: 14b47ee9d24145b8b42f89d2eea56cd5ad69363f0be36e00cdf034045a251fb6
 ---
 
 # 模型组路由模型的全程命名与可观测 实施与决策归档

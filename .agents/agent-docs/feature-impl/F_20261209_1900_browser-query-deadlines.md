@@ -14,6 +14,25 @@ files:
   - openjiuwen/harness/browser_task_deadline.py
   - openjiuwen/harness/tools/subagent/task_tool.py
   - openjiuwen/harness/tools/browser_move/playwright_runtime/runtime.py
+path_date: '2026-12-09'
+path_topic: browser-query-deadlines
+path_date_note: 原稿 .agents/agent-docs/features/F_20261209_1900_browser-query-deadlines.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '19:00'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261209_1900_browser-query-deadlines.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 259c6a9d470e211851b9356d3a452f02cafff6af
+  migration_sha256: 5a1cc415b1ac45392ab43b99021ae581744b8595197835fd926d05cb259d64a5
+- migration_source: .agents/agent-docs/features/F_20261209_1900_browser-query-deadlines.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 259c6a9d470e211851b9356d3a452f02cafff6af
+  migration_sha256: 5a1cc415b1ac45392ab43b99021ae581744b8595197835fd926d05cb259d64a5
+migration_source: .agents/agent-docs/features/F_20261209_1900_browser-query-deadlines.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 259c6a9d470e211851b9356d3a452f02cafff6af
+migration_sha256: 5a1cc415b1ac45392ab43b99021ae581744b8595197835fd926d05cb259d64a5
 ---
 # 决策与验证
 

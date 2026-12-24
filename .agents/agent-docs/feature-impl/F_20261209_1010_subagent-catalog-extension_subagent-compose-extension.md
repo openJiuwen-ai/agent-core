@@ -26,6 +26,25 @@ files:
   - tests/unit_tests/harness/test_subagent_compose.py
 designs: [D-20261204-1106-subagent-catalog-extension]
 design_note: null
+path_date: '2026-12-09'
+path_topic: subagent-catalog-extension_subagent-compose-extension
+path_date_note: 原稿 .agents/agent-docs/features/F_20261209_1010_subagent-compose-extension.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '10:10'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261209_1010_subagent-compose-extension.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 05475cc315ca2cf85ca3c9ba743b81989b43cda0
+  migration_sha256: 8ea1d7151661e8539c1374d8ad54514e1bd7ec87868f46cef4df136ca314e3e8
+- migration_source: .agents/agent-docs/features/F_20261209_1010_subagent-compose-extension.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 05475cc315ca2cf85ca3c9ba743b81989b43cda0
+  migration_sha256: 8ea1d7151661e8539c1374d8ad54514e1bd7ec87868f46cef4df136ca314e3e8
+migration_source: .agents/agent-docs/features/F_20261209_1010_subagent-compose-extension.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 05475cc315ca2cf85ca3c9ba743b81989b43cda0
+migration_sha256: 8ea1d7151661e8539c1374d8ad54514e1bd7ec87868f46cef4df136ca314e3e8
 ---
 
 # 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 实施与决策归档

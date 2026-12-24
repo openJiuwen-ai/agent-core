@@ -10,6 +10,25 @@ files:
   - openjiuwen/agent_teams/agent/agent_configurator.py
 designs: []
 design_note: 无独立 D；把 F_20261104_1720 的成员执行环境扩展到三方 harness 成员，沿用既有 BuildContext 扩展点与 HarnessContext.env 协议字段。
+path_date: '2026-11-23'
+path_topic: external-member-execution-environment
+path_date_note: 原稿 .agents/agent-docs/features/F_20261123_1059_external-member-execution-environment.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '10:59'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261123_1059_external-member-execution-environment.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 346e1700e202f94236d7ff0d51561464bce34033
+  migration_sha256: 9772d41f11f5ea39c33390f11d66bdd6c1eb0a4cc1851e70aaba65607e5e99aa
+- migration_source: .agents/agent-docs/features/F_20261123_1059_external-member-execution-environment.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 346e1700e202f94236d7ff0d51561464bce34033
+  migration_sha256: 9772d41f11f5ea39c33390f11d66bdd6c1eb0a4cc1851e70aaba65607e5e99aa
+migration_source: .agents/agent-docs/features/F_20261123_1059_external-member-execution-environment.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 346e1700e202f94236d7ff0d51561464bce34033
+migration_sha256: 9772d41f11f5ea39c33390f11d66bdd6c1eb0a4cc1851e70aaba65607e5e99aa
 ---
 
 # 三方 harness 成员的执行环境注入

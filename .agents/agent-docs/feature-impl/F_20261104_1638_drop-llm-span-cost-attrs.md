@@ -19,6 +19,25 @@ files:
   - tests/unit_tests/extensions/observability/test_callback_handler.py
 designs: []
 design_note: 纯删减类变更（去掉一处已定属性的发射），无方案级取舍需要独立设计；键的引入背景与命名迁移见 #1833。
+path_date: '2026-11-04'
+path_topic: drop-llm-span-cost-attrs
+path_date_note: 原稿 .agents/agent-docs/features/F_20261104_1638_drop-llm-span-cost-attrs.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '16:38'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261104_1638_drop-llm-span-cost-attrs.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f9aae46405c92a2b15f1ff378f3f88bcae04cac9
+  migration_sha256: 0c693ae8c5f5c90d1ef23cc0a52f589fdbcabc84105659427fd5531176e29dd6
+- migration_source: .agents/agent-docs/features/F_20261104_1638_drop-llm-span-cost-attrs.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f9aae46405c92a2b15f1ff378f3f88bcae04cac9
+  migration_sha256: 0c693ae8c5f5c90d1ef23cc0a52f589fdbcabc84105659427fd5531176e29dd6
+migration_source: .agents/agent-docs/features/F_20261104_1638_drop-llm-span-cost-attrs.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: f9aae46405c92a2b15f1ff378f3f88bcae04cac9
+migration_sha256: 0c693ae8c5f5c90d1ef23cc0a52f589fdbcabc84105659427fd5531176e29dd6
 ---
 
 # LLM span 去掉 usage cost 属性

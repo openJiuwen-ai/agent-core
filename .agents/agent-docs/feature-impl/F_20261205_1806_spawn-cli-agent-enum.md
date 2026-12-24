@@ -15,13 +15,32 @@ files:
 designs: []
 design_note: 设计在本特性对话内定稿（enum vs 动态描述行 vs STRINGS 插值的取舍见拒绝方案），动机源于 F_20261125_1927 的插件供给场景，无独立设计文档。
 id: F_20261205_1806_spawn-cli-agent-enum
+path_date: '2026-12-05'
+path_topic: spawn-cli-agent-enum
+path_date_note: 原稿 .agents/agent-docs/features/F_20261205_1806_spawn-cli-agent-enum.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '18:06'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261205_1806_spawn-cli-agent-enum.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: adf30dd5e161c66e60604a7a72458dd83e0ae183
+  migration_sha256: 48484875fd58b8493bb45199669f65fb80706da968e627891c2d2181004d25b4
+- migration_source: .agents/agent-docs/features/F_20261205_1806_spawn-cli-agent-enum.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: adf30dd5e161c66e60604a7a72458dd83e0ae183
+  migration_sha256: 48484875fd58b8493bb45199669f65fb80706da968e627891c2d2181004d25b4
+migration_source: .agents/agent-docs/features/F_20261205_1806_spawn-cli-agent-enum.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: adf30dd5e161c66e60604a7a72458dd83e0ae183
+migration_sha256: 48484875fd58b8493bb45199669f65fb80706da968e627891c2d2181004d25b4
 ---
 
 # spawn_teammate 与内联成员的 cli_agent 枚举（F_20261205_1806）
 
 - 日期：2026-12-05
 - 设计：无独立 D——设计在本特性对话内定稿（见 design_note）
-- design_note：动机源于 [F_20261125_1927](F_20261125_1927_team-create-harness-event.md)
+- design_note：动机源于 [F_20261125_1927](F_20261125_1927_team-reliability-harness-events_team-create-harness-event.md)
   的插件供给场景——队长需要在调用前知道当前团队声明的 Agent 类型（含插件供给的
   `acme.my_agent`）。方案取舍（enum vs 动态描述行 vs STRINGS 插值）在对话内
   完成并记入拒绝方案，无独立设计文档。
