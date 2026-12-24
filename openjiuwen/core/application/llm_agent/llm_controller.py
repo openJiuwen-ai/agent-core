@@ -807,10 +807,16 @@ class LLMController(BaseController):
 
     async def _get_model(self, session=None):
         """Get model instance"""
+        model_info = self.config.model.model_info
+        verify_ssl = getattr(model_info, "verify_ssl", True)
+        verify_ssl = True if verify_ssl is None else verify_ssl
+        ssl_cert = getattr(model_info, "ssl_cert", None)
         model_id = generate_key(
-            self.config.model.model_info.api_key,
-            self.config.model.model_info.api_base,
-            self.config.model.model_provider
+            model_info.api_key,
+            model_info.api_base,
+            self.config.model.model_provider,
+            verify_ssl=verify_ssl,
+            ssl_cert=ssl_cert,
         )
 
         model = await Runner.resource_mgr.get_model(
@@ -823,18 +829,18 @@ class LLMController(BaseController):
             model_client_config = ModelClientConfig(
                 client_id=model_id,
                 client_provider=self.config.model.model_provider,
-                api_key=self.config.model.model_info.api_key,
-                api_base=self.config.model.model_info.api_base,
-                timeout=self.config.model.model_info.timeout,
-                verify_ssl=False,
-                ssl_cert=None,
-                custom_headers=getattr(self.config.model.model_info, "custom_headers", None),
+                api_key=model_info.api_key,
+                api_base=model_info.api_base,
+                timeout=model_info.timeout,
+                verify_ssl=verify_ssl,
+                ssl_cert=ssl_cert,
+                custom_headers=getattr(model_info, "custom_headers", None),
             )
             model_request_config = ModelRequestConfig(
-                model=self.config.model.model_info.model_name,
-                temperature=self.config.model.model_info.temperature,
-                top_p=self.config.model.model_info.top_p,
-                **(self.config.model.model_info.model_extra or {})
+                model=model_info.model_name,
+                temperature=model_info.temperature,
+                top_p=model_info.top_p,
+                **(model_info.model_extra or {})
             )
 
             def model_provider():

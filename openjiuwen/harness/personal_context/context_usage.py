@@ -10,7 +10,7 @@ import math
 import os
 import posixpath
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping
@@ -37,6 +37,7 @@ def usage_lock(home: Path) -> FileLock:
 
 
 async def _acquire_context_lock(lock: FileLock, deadline: float, cancelled: Callable[[], bool] | None) -> None:
+    last_check = time.monotonic()
     while True:
         if cancelled is not None and cancelled():
             raise asyncio.CancelledError
@@ -44,9 +45,31 @@ async def _acquire_context_lock(lock: FileLock, deadline: float, cancelled: Call
             lock.acquire(timeout=0)
             break
         except Timeout:
+            # An optional maintenance commit is already atomic at this point.
+            # Wait for its finite disk write rather than fail normal collection
+            # on its ordinary lock-contention budget. The OS lease disappears
+            # on process exit; stale state cannot keep extending this budget.
+            stamp = time.monotonic()
+            lease = FileLock(lock.lock_file.replace("context_arrange.lock", "context_maintenance_commit.lock")
+                             .replace("context_update.lock", "context_maintenance_commit.lock"))
+            try:
+                lease.acquire(timeout=0)
+            except Timeout:
+                if deadline > last_check:
+                    deadline += stamp - last_check
+            else:
+                lease.release()
             if time.monotonic() >= deadline:
                 raise
             await asyncio.sleep(0.01)
+            last_check = stamp
+
+
+@contextmanager
+def maintenance_commit_lease(home: Path):
+    """Signal only a prepared, non-model atomic background publication."""
+    with FileLock(_state_path(home, "context_maintenance_commit.lock"), timeout=0, thread_local=False):
+        yield
 
 
 @asynccontextmanager
@@ -156,22 +179,31 @@ def _save_usage(home: Path, value: dict) -> None:
 def _fingerprint(
     root: Path, relative: str, relocations: Mapping[str, str], *, markdown: str | None = None,
 ) -> str:
-    from openjiuwen.harness.personal_context.context_pipeline import (
-        _MARKDOWN_LINK_TOKEN,
-        _RELATED_END,
-        _RELATED_START,
-        _TOPIC_LINKS_END,
-        _TOPIC_LINKS_START,
-        _extended_path,
-        _managed_block_bounds,
-        _split_markdown_destination,
-    )
+    from .context_pipeline import _extended_path
+    from .publication_cache import derived
 
     if markdown is None:
         markdown = _extended_path(root / relative).read_text(encoding="utf-8")
     else:
         # Graph reads preserve line endings; match read_text's newline handling.
         markdown = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    if relocations:
+        return _body_digest(relative, relocations, markdown)
+    key = ("body", relative, hashlib.sha256(markdown.encode()).digest())
+    return derived(key, lambda: _body_digest(relative, {}, markdown))
+
+
+def _body_digest(relative: str, relocations: Mapping[str, str], markdown: str) -> str:
+    from openjiuwen.harness.personal_context.context_pipeline import (
+        _MARKDOWN_LINK_TOKEN,
+        _RELATED_END,
+        _RELATED_START,
+        _TOPIC_LINKS_END,
+        _TOPIC_LINKS_START,
+        _managed_block_bounds,
+        _split_markdown_destination,
+    )
+
     # Program-generated related/navigation links do not represent a body edit.
     for start, end in (
         (_RELATED_START, _RELATED_END),

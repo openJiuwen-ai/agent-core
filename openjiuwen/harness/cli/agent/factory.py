@@ -416,6 +416,7 @@ def _load_vision_config(cfg: CLIConfig) -> Any:
         return VisionModelConfig(
             api_key=cfg.api_key,
             base_url=cfg.api_base,
+            verify_ssl=os.getenv("VISION_SSL_VERIFY", "true").strip().lower() not in ("0", "false", "no"),
         )
     except Exception:  # noqa: BLE001
         logger.debug(

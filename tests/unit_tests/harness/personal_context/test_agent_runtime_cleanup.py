@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -36,19 +38,75 @@ async def test_run_personal_context_agent_unclosed_tool_group_skips_in_place_rep
             tool_calls=[ToolCall(id="call-1", type="function", name="read", arguments="{}")],
         ),
     ]
+    stale_proof = {"."}
     errors = iter([["invalid"], []])
+
+    def validate(_text, _path):
+        error = next(errors)
+        if not error:
+            assert not stale_proof
+        return error
 
     output = await agent_support.run_personal_context_agent(
         model_client=cast(Any, object()),
         model_request=cast(Any, object()),
         sandbox_path=sandbox,
         messages=messages,
-        validate_result=lambda _text, _path: next(errors),
+        validate_result=validate,
+        sandbox_reset_hook=stale_proof.clear,
     )
 
     assert output == "clean"
     assert len(created["agents"]) == 2
     assert [type(message) for message in messages] == [UserMessage, AssistantMessage]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_clean_redo_restores_files_and_relocations(tmp_path, monkeypatch):
+    _patch_agent_runtime(
+        monkeypatch, outputs_by_agent=[[AssistantMessage(content="bad"), AssistantMessage(content="bad")]],
+        events=[], materialize_context_workspace=True,
+    )
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    moves = {"a": "b"}
+    loop = asyncio.get_running_loop()
+    owner = threading.get_ident()
+    restore = agent_support._restore_sandbox
+    remove = agent_support._remove_tree
+    cleaned = []
+    scopes = set()
+
+    def check_cleanup(path, **kwargs):
+        if path.name.startswith("agent-context-"):
+            cleaned.append(threading.get_ident())
+        remove(path, **kwargs)
+
+    def cancel_after_restore(path, baseline):
+        assert threading.get_ident() != owner
+        restore(path, baseline)
+        loop.call_soon_threadsafe(task.cancel)
+
+    def invalid(_text, path):
+        moves["a"] = "changed"
+        scopes.add("draft scope")
+        (path / "draft.md").write_text("draft", encoding="utf-8")
+        return ["invalid"]
+
+    monkeypatch.setattr(agent_support, "_restore_sandbox", cancel_after_restore)
+    monkeypatch.setattr(agent_support, "_remove_tree", check_cleanup)
+    task = asyncio.create_task(agent_support.run_personal_context_agent(
+        model_client=cast(Any, object()), model_request=cast(Any, object()),
+        sandbox_path=sandbox, messages=[UserMessage(content="summarize")],
+        validate_result=invalid, relocations=moves, sandbox_reset_hook=scopes.clear,
+    ))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cleaned and owner not in cleaned
+    assert not (sandbox / "draft.md").exists()
+    assert moves == {"a": "b"}
+    assert not scopes
+    assert not list(tmp_path.glob("agent-baseline-*"))
 
 
 @pytest.mark.asyncio
@@ -274,3 +332,45 @@ async def test_register_agent_callbacks_without_progress_hook_still_counts_turns
     await cast(Any, iteration_callback)(cast(Any, ctx))
 
     assert state["turn_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_collection_review_uses_isolated_read_only_agent_and_repairs_original_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, Any]] = []
+    def reply(verdict: str, *, previous: bool = False) -> AssistantMessage:
+        items = [{"id": "input:0", "verdict": verdict, "reason": "Read full input and candidate."}]
+        if previous:
+            items.append({"id": "previous:input:0", "verdict": verdict, "reason": "Rechecked fixed content."})
+        return AssistantMessage(content=json.dumps({"checklist": items}))
+    created = _patch_agent_runtime(monkeypatch, events=events, outputs_by_agent=[
+        [AssistantMessage(content="draft"), AssistantMessage(content="fixed")],
+        [reply("missing"), reply("pass", previous=True)],
+    ])
+    sandbox = tmp_path / "sandbox"
+    (sandbox / "context").mkdir(parents=True)
+    validation_calls, histories, phases = [], [], []
+    outcome = {}
+    result = await agent_support.run_personal_context_agent(
+        model_client=cast(Any, object()), model_request=cast(Any, object()),
+        sandbox_path=sandbox, messages=[UserMessage(content="organize")],
+        validate_result=lambda text, path: validation_calls.append(text) or [],
+        audit_sources=[{"logical_id": "a", "revision_id": "v1"}], audit_outcome=outcome,
+        phase_hook=lambda phase, percent: phases.append((phase, percent)), history_sink=histories.append,
+    )
+    assert result == "fixed" and validation_calls == ["draft", "fixed"]
+    writer, reviewer = created["agents"]
+    assert len(writer.invocations) == 2 and len(reviewer.invocations) == 2
+    assert writer.invocations[0][1] is writer.invocations[1][1]
+    assert reviewer.invocations[0][1] is reviewer.invocations[1][1]
+    assert writer.invocations[0][1] is not reviewer.invocations[0][1]
+    options = [value for key, value in events if key == "create_agent"][1]
+    assert [tool.card.name for tool in options["tools"]] == ["inspect_files"]
+    assert options["subagents"] == [] and not options["enable_skill_discovery"]
+    assert options["skills"] == [] and not options["add_general_purpose_agent"]
+    assert outcome["completed"] and not outcome["failed_ids"]
+    assert phases == [("reviewing", 60), ("repairing_1", 71), ("reviewing_1", 75)]
+    assert len(histories) == 1
+    agent_support.validate_personal_context_messages(histories[0])
+    assert [event[0] for event in events].count("clear_session") == 2
