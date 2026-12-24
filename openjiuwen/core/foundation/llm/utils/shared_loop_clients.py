@@ -66,12 +66,11 @@ class SharedLoopClients(Generic[_Client]):
                 self._clients.clear()
             else:
                 dropped = [self._clients.pop(key) for key in set(keys) if key in self._clients]
-            retiring = [
-                (owner, self._retire(owner, client))
-                for clients in dropped
-                for owner, client in clients.items()
-                if not owner.is_closed()
-            ]
+            retiring = []
+            for clients in dropped:
+                for owner, client in clients.items():
+                    if not owner.is_closed():
+                        retiring.append((owner, self._retire(owner, client)))
         closed = 0
         local_tasks = []
         for owner, retirement in retiring:
