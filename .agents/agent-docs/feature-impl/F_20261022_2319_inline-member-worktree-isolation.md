@@ -14,6 +14,25 @@ files:
 - openjiuwen/agent_teams/tools/locales/descs/en/fragments/create_task_inline_member.md
 designs: []
 design_note: 对 F_118 内联成员参数遗漏的小范围补齐，复用既有 `isolation` 契约，无独立设计
+path_date: '2026-10-22'
+path_topic: inline-member-worktree-isolation
+path_date_note: 原稿 .agents/agent-docs/features/F_20261022_2319_inline-member-worktree-isolation.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '23:19'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261022_2319_inline-member-worktree-isolation.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 7cb18f7e83e31a39925ab6c5cfb2634678f4d1ea
+  migration_sha256: 58ac3084ecde14aad022a4e5d65fd26b75cc5b2a893fd598f9be32625b508014
+- migration_source: .agents/agent-docs/features/F_20261022_2319_inline-member-worktree-isolation.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 7cb18f7e83e31a39925ab6c5cfb2634678f4d1ea
+  migration_sha256: 58ac3084ecde14aad022a4e5d65fd26b75cc5b2a893fd598f9be32625b508014
+migration_source: .agents/agent-docs/features/F_20261022_2319_inline-member-worktree-isolation.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 7cb18f7e83e31a39925ab6c5cfb2634678f4d1ea
+migration_sha256: 58ac3084ecde14aad022a4e5d65fd26b75cc5b2a893fd598f9be32625b508014
 ---
 
 # 调度模式内联成员支持 worktree 隔离

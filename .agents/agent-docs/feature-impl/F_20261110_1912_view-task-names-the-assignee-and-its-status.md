@@ -13,6 +13,25 @@ files:
   - openjiuwen/agent_teams/tools/locales/descs/en/task/view_task.md
 designs: []
 design_note: 小范围渲染与读取增强，方案在会话中与需求方确认，未单独立 D 文档
+path_date: '2026-11-10'
+path_topic: view-task-names-the-assignee-and-its-status
+path_date_note: 原稿 .agents/agent-docs/features/F_20261110_1912_view-task-names-the-assignee-and-its-status.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '19:12'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261110_1912_view-task-names-the-assignee-and-its-status.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 931e0e7044e85be7dc64af76a68281d12049bd96
+  migration_sha256: 3e9e88c2248e18c53fd9e896f88386e93f79cbe0a93f2a7f99a0a01980f7220b
+- migration_source: .agents/agent-docs/features/F_20261110_1912_view-task-names-the-assignee-and-its-status.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 931e0e7044e85be7dc64af76a68281d12049bd96
+  migration_sha256: 3e9e88c2248e18c53fd9e896f88386e93f79cbe0a93f2a7f99a0a01980f7220b
+migration_source: .agents/agent-docs/features/F_20261110_1912_view-task-names-the-assignee-and-its-status.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 931e0e7044e85be7dc64af76a68281d12049bd96
+migration_sha256: 3e9e88c2248e18c53fd9e896f88386e93f79cbe0a93f2a7f99a0a01980f7220b
 ---
 
 # view_task 点名负责人及其成员状态

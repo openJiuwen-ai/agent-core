@@ -8,6 +8,25 @@ modules: [openjiuwen/harness/rails, openjiuwen/agent_teams/memory, openjiuwen/ag
 files: []
 designs: []
 design_note: 依据 D-20261113-2017-jiuwen-memory-team-upgrade 及已确认的跨仓 Team 方案。
+path_date: '2026-11-18'
+path_topic: team-document-memory
+path_date_note: 原稿 .agents/agent-docs/features/F_20261118_1150_team-document-memory.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '11:50'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261118_1150_team-document-memory.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: d5c6d95b94f1c6eed736d0c28b3d6648968b1c96
+  migration_sha256: da00c3e594cacfaaf4662e9060bce15763b333577825f56a61bd03e513c190e9
+- migration_source: .agents/agent-docs/features/F_20261118_1150_team-document-memory.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: d5c6d95b94f1c6eed736d0c28b3d6648968b1c96
+  migration_sha256: da00c3e594cacfaaf4662e9060bce15763b333577825f56a61bd03e513c190e9
+migration_source: .agents/agent-docs/features/F_20261118_1150_team-document-memory.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: d5c6d95b94f1c6eed736d0c28b3d6648968b1c96
+migration_sha256: da00c3e594cacfaaf4662e9060bce15763b333577825f56a61bd03e513c190e9
 ---
 
 # Team 接入 Jiuwen 文档记忆

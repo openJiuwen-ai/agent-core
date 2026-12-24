@@ -21,6 +21,25 @@ files:
   - tests/unit_tests/extensions/observability/test_runtime.py
   - docs/zh/2.开发指南/API文档/openjiuwen.harness/rails/evolution/trajectory_rail.md
   - docs/en/2.Development Guide/API Docs/openjiuwen.harness/rails/evolution/trajectory_rail.md
+path_date: '2026-11-23'
+path_topic: observability-export-gate
+path_date_note: 原稿 .agents/agent-docs/features/F_20261123_1804_observability-export-gate.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '18:04'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261123_1804_observability-export-gate.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 4541b2dd8cddeca71fa3de32c13dc05f0e32926e
+  migration_sha256: 04d939588cda0d230d0ac591b648d4fc790de1bce12652a191fb5dc5f45b714a
+- migration_source: .agents/agent-docs/features/F_20261123_1804_observability-export-gate.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 4541b2dd8cddeca71fa3de32c13dc05f0e32926e
+  migration_sha256: 04d939588cda0d230d0ac591b648d4fc790de1bce12652a191fb5dc5f45b714a
+migration_source: .agents/agent-docs/features/F_20261123_1804_observability-export-gate.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 4541b2dd8cddeca71fa3de32c13dc05f0e32926e
+migration_sha256: 04d939588cda0d230d0ac591b648d4fc790de1bce12652a191fb5dc5f45b714a
 ---
 
 # 采集需求与导出需求拆分：observability 导出闸门

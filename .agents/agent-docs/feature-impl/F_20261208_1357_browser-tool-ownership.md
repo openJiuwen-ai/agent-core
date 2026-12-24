@@ -14,6 +14,25 @@ files:
   - tests/unit_tests/harness/tools/browser_move/test_create_browser_agent.py
 designs: []
 design_note: 按用户确认的 jiuwenswarm issue 14233 现场分析修复现有所有权与任务清理契约，无独立设计。
+path_date: '2026-12-08'
+path_topic: browser-tool-ownership
+path_date_note: 原稿 .agents/agent-docs/features/F_20261208_1357_browser-tool-ownership.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '13:57'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261208_1357_browser-tool-ownership.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 43035bf365b0f6565d4fecda846e908a90cd0351
+  migration_sha256: 49a3fe8246eb3a813ac0fafa2267a8c5c3447fb3904d94976b70e5da796ae767
+- migration_source: .agents/agent-docs/features/F_20261208_1357_browser-tool-ownership.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 43035bf365b0f6565d4fecda846e908a90cd0351
+  migration_sha256: 49a3fe8246eb3a813ac0fafa2267a8c5c3447fb3904d94976b70e5da796ae767
+migration_source: .agents/agent-docs/features/F_20261208_1357_browser-tool-ownership.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 43035bf365b0f6565d4fecda846e908a90cd0351
+migration_sha256: 49a3fe8246eb3a813ac0fafa2267a8c5c3447fb3904d94976b70e5da796ae767
 ---
 
 # 并发浏览器子代理工具所有权隔离

@@ -11,6 +11,25 @@ files:
   - openjiuwen/harness/security/models.py
 designs: []
 design_note: "无独立 D：删除范围与裁决依据外部文档《shield整合-任务规划.md》P4 表 / 3.3 节完成标准 / 第 6 章硬约束与《P1-shield整合设计.md》§4.2 目标布局，属 P4 既定方案实施。"
+path_date: '2026-12-04'
+path_topic: permission-engine-p4-partial-removal
+path_date_note: 原稿 .agents/agent-docs/features/F_20261204_1005_permission-engine-p4-partial-removal.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '10:05'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261204_1005_permission-engine-p4-partial-removal.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 2ea5069dff8a27dd9d7e224772caca6825aa56a0
+  migration_sha256: 506499b79e2df4164a09525350c912411fa3b205f259f831953c9b23b8549cf2
+- migration_source: .agents/agent-docs/features/F_20261204_1005_permission-engine-p4-partial-removal.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 2ea5069dff8a27dd9d7e224772caca6825aa56a0
+  migration_sha256: 506499b79e2df4164a09525350c912411fa3b205f259f831953c9b23b8549cf2
+migration_source: .agents/agent-docs/features/F_20261204_1005_permission-engine-p4-partial-removal.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 2ea5069dff8a27dd9d7e224772caca6825aa56a0
+migration_sha256: 506499b79e2df4164a09525350c912411fa3b205f259f831953c9b23b8549cf2
 ---
 
 # P4 第二批删除旧内嵌权限引擎（部分完成，两处存活调用方停批）

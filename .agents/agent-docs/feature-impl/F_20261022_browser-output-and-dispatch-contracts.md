@@ -16,6 +16,23 @@ files:
   - openjiuwen/harness/tools/browser_move/playwright_runtime/phase_contract.py
   - openjiuwen/harness/tools/browser_move/playwright_runtime/policy_page_action.py
   - tests/unit_tests/harness/tools/browser_move/test_browser_contract_compatibility.py
+path_date: '2026-10-22'
+path_topic: browser-output-and-dispatch-contracts
+path_date_note: 原稿 .agents/agent-docs/features/F_30_browser-output-and-dispatch-contracts.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_30_browser-output-and-dispatch-contracts.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 0423e516e6b43bd7ae54df7e894adc00ba81b897
+  migration_sha256: 0e3937ecaeadd64af6a549263617048035b5d159dfd11fcedfe7d62ff4acc6c8
+- migration_source: .agents/agent-docs/features/F_30_browser-output-and-dispatch-contracts.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 0423e516e6b43bd7ae54df7e894adc00ba81b897
+  migration_sha256: 0e3937ecaeadd64af6a549263617048035b5d159dfd11fcedfe7d62ff4acc6c8
+migration_source: .agents/agent-docs/features/F_30_browser-output-and-dispatch-contracts.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 0423e516e6b43bd7ae54df7e894adc00ba81b897
+migration_sha256: 0e3937ecaeadd64af6a549263617048035b5d159dfd11fcedfe7d62ff4acc6c8
 ---
 
 # Browser output limits and local dispatch contracts

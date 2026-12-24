@@ -152,8 +152,8 @@ Session 的状态更新会递归合并字典，计量器先清空专用键，再
 - [F_22_browser-receipts-and-local-recovery](../../../features/harness/F_22_browser-receipts-and-local-recovery.md)。回执、来源绑定与本地恢复。
 - [F_24_browser-dispatch-facts-and-local-recovery](../../../features/harness/F_24_browser-dispatch-facts-and-local-recovery.md)。派发前失败与过期目标的恢复边界。
 - [F_25_browser-local-capabilities-and-recovery](../../../features/harness/F_25_browser-local-capabilities-and-recovery.md)。执行事实、现有截止时间和局部恢复。
-- [F_30_browser-output-and-dispatch-contracts](../../../features/F_30_browser-output-and-dispatch-contracts.md)。结构化失败、阶段绑定、原语回执与注册能力。
-- [F_20261029_1852_optional-handoff-and-resume](../../../features/F_20261029_1852_optional-handoff-and-resume.md)。可选移交、恢复授权与调用退出清理。
+- [F_30_browser-output-and-dispatch-contracts](../../../feature-impl/F_20261022_browser-output-and-dispatch-contracts.md)。结构化失败、阶段绑定、原语回执与注册能力。
+- [F_20261029_1852_optional-handoff-and-resume](../../../feature-impl/F_20261029_1852_optional-handoff-and-resume.md)。可选移交、恢复授权与调用退出清理。
 
 ### 完成与结果交付
 

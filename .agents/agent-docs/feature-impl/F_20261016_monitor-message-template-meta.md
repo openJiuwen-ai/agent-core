@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-16'
+path_topic: monitor-message-template-meta
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_124_monitor-message-template-meta.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_124_monitor-message-template-meta.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 76acb5e3f5dbff1986d37a12991b8f35b7e58bb7
+  migration_sha256: b8ec203af9f7b917e743c7aaa552e3f29b803527014a68dc5853a53253bc8817
+- migration_source: .agents/agent-docs/features/agent_teams/F_124_monitor-message-template-meta.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 76acb5e3f5dbff1986d37a12991b8f35b7e58bb7
+  migration_sha256: b8ec203af9f7b917e743c7aaa552e3f29b803527014a68dc5853a53253bc8817
+migration_source: .agents/agent-docs/features/agent_teams/F_124_monitor-message-template-meta.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 76acb5e3f5dbff1986d37a12991b8f35b7e58bb7
+migration_sha256: b8ec203af9f7b917e743c7aaa552e3f29b803527014a68dc5853a53253bc8817
 ---
 
 # Monitor 透出框架模板消息的 meta

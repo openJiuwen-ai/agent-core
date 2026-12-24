@@ -18,6 +18,25 @@ files:
   - tests/unit_tests/extensions/tracer_otel/test_handler.py
 designs: []
 design_note: 方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。
+path_date: '2026-11-05'
+path_topic: otel-decorator-llm-telemetry
+path_date_note: 原稿 .agents/agent-docs/features/F_20261105_1405_otel-decorator-llm-telemetry.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '14:05'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261105_1405_otel-decorator-llm-telemetry.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 9d4dcb3c7c5699df67055e31dbf03a2d726b02a9
+  migration_sha256: 6cb765d358f369674e445d8700c46fd2ffb2f9a68aa25c88af74bdbbde7b36bc
+- migration_source: .agents/agent-docs/features/F_20261105_1405_otel-decorator-llm-telemetry.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 9d4dcb3c7c5699df67055e31dbf03a2d726b02a9
+  migration_sha256: 6cb765d358f369674e445d8700c46fd2ffb2f9a68aa25c88af74bdbbde7b36bc
+migration_source: .agents/agent-docs/features/F_20261105_1405_otel-decorator-llm-telemetry.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 9d4dcb3c7c5699df67055e31dbf03a2d726b02a9
+migration_sha256: 6cb765d358f369674e445d8700c46fd2ffb2f9a68aa25c88af74bdbbde7b36bc
 ---
 
 # 装饰器 llm span 遥测纯新增（弃外保内）实施与决策归档

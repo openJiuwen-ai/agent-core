@@ -13,6 +13,25 @@ files:
   - tests/unit_tests/extensions/tracer_otel/test_handler.py
 designs: []
 design_note: 键名纠错类变更；"one fact, one key / no reader fallback chain" 的规范依据为 observability/semconv.py 成文评注（b0134c30d 引入、544ea2838 重申），无独立方案取舍需要设计文档。
+path_date: '2026-11-04'
+path_topic: converge-tpot-attr-key
+path_date_note: 原稿 .agents/agent-docs/features/F_20261104_2034_converge-tpot-attr-key.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '20:34'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261104_2034_converge-tpot-attr-key.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 101a597ef37163725da117d370ec741e4384cf77
+  migration_sha256: 5ad97f0f278b420dd4aacd8148b70f3c07d5f141856794c879c2040b8c1e4c2d
+- migration_source: .agents/agent-docs/features/F_20261104_2034_converge-tpot-attr-key.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 101a597ef37163725da117d370ec741e4384cf77
+  migration_sha256: 5ad97f0f278b420dd4aacd8148b70f3c07d5f141856794c879c2040b8c1e4c2d
+migration_source: .agents/agent-docs/features/F_20261104_2034_converge-tpot-attr-key.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 101a597ef37163725da117d370ec741e4384cf77
+migration_sha256: 5ad97f0f278b420dd4aacd8148b70f3c07d5f141856794c879c2040b8c1e4c2d
 ---
 
 # TPOT 属性键收敛（inter_token_latency_ms → tpot_ms）

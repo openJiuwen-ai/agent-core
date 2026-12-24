@@ -7,6 +7,25 @@ author_email: weichenhao3@huawei.com
 modules: [openjiuwen/agent_teams]
 files: [openjiuwen/agent_teams/tools/team.py, openjiuwen/agent_teams/group_chat/message_handler.py, openjiuwen/agent_teams/schema/team.py]
 designs: [jiuwenclaw/D-20261116-1201-colleague-swarmchat-membership]
+path_date: '2026-11-17'
+path_topic: host-managed-group-member
+path_date_note: 原稿 .agents/agent-docs/features/F_20261117_1752_host-managed-group-member.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '17:52'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261117_1752_host-managed-group-member.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: e61acb369c9c6823ec2a5af613d349c430f881fb
+  migration_sha256: afc00b9103ba49102b9401a2406bf3a4fe525d913facdf79b37be5c1ea329991
+- migration_source: .agents/agent-docs/features/F_20261117_1752_host-managed-group-member.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: e61acb369c9c6823ec2a5af613d349c430f881fb
+  migration_sha256: afc00b9103ba49102b9401a2406bf3a4fe525d913facdf79b37be5c1ea329991
+migration_source: .agents/agent-docs/features/F_20261117_1752_host-managed-group-member.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: e61acb369c9c6823ec2a5af613d349c430f881fb
+migration_sha256: afc00b9103ba49102b9401a2406bf3a4fe525d913facdf79b37be5c1ea329991
 ---
 
 # 宿主管理群成员角色

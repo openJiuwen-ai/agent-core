@@ -11,6 +11,25 @@ files:
   - openjiuwen/harness/rails/evolution/ttse_rail.py
 designs: []
 design_note: 用户确认执行外部 TTSE Rail 插件适配方案，原文位于 D:/files/自演进/方案/ttse适配code agent。
+path_date: '2026-10-27'
+path_topic: ttse-plugin-runtime
+path_date_note: 原稿 .agents/agent-docs/features/F_20261027_1810_ttse-plugin-runtime.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '18:10'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261027_1810_ttse-plugin-runtime.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 742a9511bc09c2790a71a36822ea24a505af8f8c
+  migration_sha256: ca3d05c5f5ab377ef5ec34c6650d3eb80f964042313ee5ae230f12ec7bc2e5c0
+- migration_source: .agents/agent-docs/features/F_20261027_1810_ttse-plugin-runtime.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 742a9511bc09c2790a71a36822ea24a505af8f8c
+  migration_sha256: ca3d05c5f5ab377ef5ec34c6650d3eb80f964042313ee5ae230f12ec7bc2e5c0
+migration_source: .agents/agent-docs/features/F_20261027_1810_ttse-plugin-runtime.md
+migration_revision: 487ba93977ef912a238b2eb166dc93c762e8f809
+migration_blob: 742a9511bc09c2790a71a36822ea24a505af8f8c
+migration_sha256: ca3d05c5f5ab377ef5ec34c6650d3eb80f964042313ee5ae230f12ec7bc2e5c0
 ---
 
 # TTSE 插件构造上下文与关闭生命周期
