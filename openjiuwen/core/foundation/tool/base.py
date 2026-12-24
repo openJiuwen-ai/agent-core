@@ -7,7 +7,7 @@ from abc import ABCMeta, abstractmethod
 from functools import wraps
 from typing import Any, AsyncIterator, Dict, Type
 from typing import TypeVar
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from openjiuwen.core.common import BaseCard
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -21,6 +21,7 @@ Output = TypeVar('Output', contravariant=True)
 
 
 class ToolCard(BaseCard):
+    _exposure_declared: bool | None = PrivateAttr(default=None)
     input_params: Dict[str, Any] | Type[BaseModel] = Field(default_factory=dict)
     properties: Dict[str, Any] = Field(default_factory=dict)
     parallel_safe: bool = Field(
@@ -53,6 +54,14 @@ class ToolCard(BaseCard):
 
     def tool_info(self):
         return ToolInfo(name=self.name, description=self.description, parameters=self.input_params)
+
+    def get_exposure_declared(self) -> bool | None:
+        """Return whether registration already resolved this card's exposure."""
+        return self._exposure_declared
+
+    def set_exposure_declared(self, value: bool | None) -> None:
+        """Record that the registration policy has inspected this card."""
+        self._exposure_declared = value
 
 
 class _ToolMeta(ABCMeta):

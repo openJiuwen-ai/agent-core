@@ -101,13 +101,13 @@ class Session:
         return self._inner.config().get_envs()
 
     def get_agent_id(self):
-        return self._card.id
+        return self._card.id if self._card is not None else None
 
     def get_agent_name(self):
-        return self._card.name
+        return self._card.name if self._card is not None else None
 
     def get_agent_description(self):
-        return self._card.description
+        return self._card.description if self._card is not None else None
 
     def set_team_cache_scope(self, *, team_id: str, agent_id: str) -> None:
         """Bind the Team scope used to derive this member Session's cache id."""
