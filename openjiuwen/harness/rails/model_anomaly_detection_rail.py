@@ -268,7 +268,8 @@ Latest-round tool results:
 **Please break out of the repeated tool calls**
 """
 
-_TOOL_LOOP_BAILOUT_MESSAGE = (
+_TOOL_LOOP_BAILOUT_REASON_CN = "检测到模型陷入重复工具调用，已自动中止本次任务。"
+_TOOL_LOOP_BAILOUT_REASON_EN = (
     "Detected that the model fell into repeated tool calls; "
     "this task has been automatically aborted."
 )
@@ -276,6 +277,30 @@ _TOOL_LOOP_BAILOUT_MESSAGE = (
 _TOOL_LOOP_WARNING_TEMPLATES = {
     "cn": _TOOL_LOOP_WARNING_TEMPLATE_CN,
     "en": _TOOL_LOOP_WARNING_TEMPLATE_EN,
+}
+
+# User-facing abort copy. The English template stays identical to
+# StatusCode.CONTEXT_EXECUTION_ERROR; Chinese is the localized counterpart.
+# Other context-execution errors keep the global English StatusCode text.
+_CONTEXT_EXECUTION_ERROR_USER_TEMPLATES = {
+    "cn": "上下文执行错误，原因: {error_msg}",
+    "en": StatusCode.CONTEXT_EXECUTION_ERROR.errmsg,
+}
+
+_TOOL_LOOP_BAILOUT_REASONS = {
+    "cn": _TOOL_LOOP_BAILOUT_REASON_CN,
+    "en": _TOOL_LOOP_BAILOUT_REASON_EN,
+}
+
+# User-facing model-call copy. English stays identical to StatusCode.MODEL_CALL_FAILED.
+_MODEL_CALL_FAILED_USER_TEMPLATES = {
+    "cn": "模型调用失败，原因: {error_msg}",
+    "en": StatusCode.MODEL_CALL_FAILED.errmsg,
+}
+
+_REPEAT_STREAM_USER_REASONS = {
+    "cn": "检测到模型重复输出，已停止重试。",
+    "en": "Detected repeated model output; retries have stopped.",
 }
 
 
@@ -341,6 +366,7 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         tool_loop_compact: ToolLoopCompactConfig | Dict[str, Any] | None = None,
         transient_max_retries: int = _DEFAULT_TRANSIENT_MAX_RETRIES,
         transient_base_delay_seconds: float = _DEFAULT_TRANSIENT_BASE_DELAY_SECONDS,
+        ui_language: str | None = None,
     ) -> None:
         super().__init__()
         if max_retries < 0:
@@ -390,6 +416,11 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         # Per-session, per-invoke counters. Keyed by session id because the same
         # rail instance may be shared across concurrent sessions.
         self._tool_loop_compact_counts: Dict[str, int] = {}
+        self._ui_language = ui_language
+
+    def set_ui_language(self, language: str | None) -> None:
+        """Update the UI language used for user-facing tool-loop abort copy."""
+        self._ui_language = language
 
     @staticmethod
     def _normalize_tool_loop_compact_config(
@@ -450,7 +481,7 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
             text = getattr(chunk, field_name, None)
             if not text:
                 continue
-            self._append_and_check(state, field_name, str(text))
+            self._append_and_check(state, field_name, str(text), ctx)
 
     async def on_model_exception(self, ctx: AgentCallbackContext) -> None:
         """Retry selected model-call failures."""
@@ -481,7 +512,13 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         if decision.retryable:
             self._request_transient_retry(ctx, decision)
 
-    def _append_and_check(self, state: Dict[str, str], field_name: str, text: str) -> None:
+    def _append_and_check(
+        self,
+        state: Dict[str, str],
+        field_name: str,
+        text: str,
+        ctx: AgentCallbackContext | None = None,
+    ) -> None:
         tail = (state.get(field_name, "") + text)[-self.repeat_window_chars:]
         state[field_name] = tail
         detected = self._detect_repeated_suffix(tail)
@@ -489,12 +526,17 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
             return
 
         repeated_unit, repeat_count = detected
+        diagnostic = (
+            f"{_REPEAT_ERROR_MARKER}: field={field_name}, "
+            f"unit={self._format_unit(repeated_unit)!r}, repeat_count={repeat_count}"
+        )
+        language = self._resolve_user_facing_language(ctx)
         raise build_error(
             StatusCode.MODEL_CALL_FAILED,
-            error_msg=(
-                f"{_REPEAT_ERROR_MARKER}: field={field_name}, "
-                f"unit={self._format_unit(repeated_unit)!r}, repeat_count={repeat_count}"
+            msg=_build_model_call_failed_message(
+                language, _REPEAT_STREAM_USER_REASONS[language]
             ),
+            error_msg=diagnostic,
         )
 
     def _detect_repeated_suffix(self, text: str) -> Optional[Tuple[str, int]]:
@@ -615,13 +657,13 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
 
     @staticmethod
     def _is_repeat_exception(exc: Optional[BaseException]) -> bool:
-        return exc is not None and _REPEAT_ERROR_MARKER in str(exc)
+        return exc is not None and _REPEAT_ERROR_MARKER in _exception_diagnostic_text(exc)
 
     @staticmethod
     def _is_stream_timeout_exception(exc: Optional[BaseException]) -> bool:
         if exc is None:
             return False
-        message = str(exc)
+        message = _exception_diagnostic_text(exc)
         return any(marker in message for marker in _STREAM_TIMEOUT_MARKERS)
 
     @staticmethod
@@ -693,7 +735,11 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         language = self._resolve_tool_loop_warning_language(ctx)
         if config.bailout_threshold > 0 and next_count >= config.bailout_threshold:
             self._reset_tool_loop_compact_counter(ctx)
-            bailout_msg = _TOOL_LOOP_BAILOUT_MESSAGE
+            ui_language = self._resolve_tool_loop_bailout_language(ctx)
+            bailout_reason = _TOOL_LOOP_BAILOUT_REASONS.get(
+                ui_language, _TOOL_LOOP_BAILOUT_REASON_CN
+            )
+            bailout_msg = _build_tool_loop_bailout_message(ui_language)
             logger.warning(
                 "[ModelAnomalyDetectionRail] tool-loop bailout: "
                 "next_compaction=%d >= threshold=%d; %s",
@@ -705,7 +751,8 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
                 bailout_msg,
                 cause=build_error(
                     StatusCode.CONTEXT_EXECUTION_ERROR,
-                    error_msg=bailout_msg,
+                    msg=bailout_msg,
+                    error_msg=bailout_reason,
                 ),
             )
 
@@ -737,6 +784,18 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         builder = getattr(agent, "system_prompt_builder", None) if agent is not None else None
         language = getattr(builder, "language", None) if builder is not None else None
         return _normalize_language(language)
+
+    def _resolve_tool_loop_bailout_language(self, ctx: AgentCallbackContext) -> str:
+        """User-facing abort language: UI locale first, then prompt language."""
+        return self._resolve_user_facing_language(ctx)
+
+    def _resolve_user_facing_language(self, ctx: AgentCallbackContext | None) -> str:
+        """User-facing copy language: UI locale first, then prompt language."""
+        if self._ui_language:
+            return _normalize_language(self._ui_language)
+        if ctx is None:
+            return "cn"
+        return self._resolve_tool_loop_warning_language(ctx)
 
 
 def _find_tool_loop_compact_range(
@@ -886,6 +945,51 @@ def _build_tool_loop_warning_content(
         tool_calls=tool_calls,
         tool_results=tool_results,
     ).strip()
+
+
+def _build_tool_loop_bailout_message(language: str) -> str:
+    normalized = _normalize_language(language)
+    reason = _TOOL_LOOP_BAILOUT_REASONS.get(normalized, _TOOL_LOOP_BAILOUT_REASON_CN)
+    template = _CONTEXT_EXECUTION_ERROR_USER_TEMPLATES.get(
+        normalized, _CONTEXT_EXECUTION_ERROR_USER_TEMPLATES["cn"]
+    )
+    return template.format(error_msg=reason)
+
+
+def _build_model_call_failed_message(language: str, reason: str) -> str:
+    normalized = _normalize_language(language)
+    template = _MODEL_CALL_FAILED_USER_TEMPLATES.get(
+        normalized, _MODEL_CALL_FAILED_USER_TEMPLATES["cn"]
+    )
+    return template.format(error_msg=reason)
+
+
+def _exception_diagnostic_text(exc: Optional[BaseException]) -> str:
+    """Collect diagnostic text used for retry detection.
+
+    User-facing ``str(exc)`` may already be localized, so retry matching also
+    reads the StatusCode template and ``error_msg`` parameter.
+    """
+    parts: List[str] = []
+    seen: set[int] = set()
+    for item in _exception_chain(exc):
+        item_id = id(item)
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        parts.append(str(item))
+        template = getattr(item, "_template_message", None)
+        if isinstance(template, str) and template:
+            parts.append(template)
+        params = getattr(item, "params", None)
+        if isinstance(params, dict):
+            error_msg = params.get("error_msg")
+            if error_msg:
+                parts.append(str(error_msg))
+        message = getattr(item, "message", None)
+        if isinstance(message, str) and message:
+            parts.append(message)
+    return "\n".join(parts)
 
 
 def _parse_tool_arguments(raw: Any) -> Any:
