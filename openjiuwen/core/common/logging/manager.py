@@ -11,6 +11,9 @@ no additional thread synchronization mechanism is needed.
 Note: If used in multi-threaded environments, additional synchronization mechanisms may be required.
 """
 
+import logging
+from collections.abc import Callable, Mapping
+from os import PathLike
 from typing import (
     Any,
     Dict,
@@ -71,6 +74,116 @@ class LogManager:
             )
 
         cls._initialized = True
+
+    @staticmethod
+    def create_file_handler(
+        path: str | PathLike[str],
+        *,
+        level: int = logging.NOTSET,
+        max_bytes: int = 20 * 1024 * 1024,
+        backup_count: int = 20,
+        lock_path: str | PathLike[str] | None = None,
+        log_lock_dir: str | PathLike[str] | None = None,
+        lock_on_log_file: bool = False,
+        formatter: logging.Formatter | None = None,
+        owner_only: bool = False,
+    ) -> logging.FileHandler:
+        """Build a Core file sink for a standard-library logger.
+
+        The caller attaches and closes the handler. The handler follows the
+        source logger's lifetime across Core category configuration changes.
+        Writers sharing a log can use the same ``log_lock_dir`` to coordinate
+        appends and rotation through one lock file. Use ``lock_on_log_file``
+        on all writers to coordinate directly on the active file.
+        """
+        from openjiuwen.core.common.logging.default.default_impl import SafeRotatingFileHandler
+
+        handler = SafeRotatingFileHandler(
+            filename=path,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+            errors="backslashreplace",
+            lock_path=lock_path,
+            log_lock_dir=log_lock_dir,
+            lock_on_log_file=lock_on_log_file,
+            owner_only=owner_only,
+        )
+        handler.setLevel(level)
+        handler.setFormatter(formatter)
+        return handler
+
+    @classmethod
+    def attach_file_handler(
+        cls,
+        logger: logging.Logger,
+        path: str | PathLike[str],
+        *,
+        level: int,
+        max_bytes: int,
+        backup_count: int,
+        lock_path: str | PathLike[str] | None = None,
+        log_lock_dir: str | PathLike[str] | None = None,
+        lock_on_log_file: bool = False,
+        privacy_filter: logging.Filter | None = None,
+        owner_only: bool = False,
+    ) -> logging.FileHandler:
+        """Replace the Core file sink, lowering the logger threshold if needed."""
+        formatter = logging.Formatter(
+            "%(asctime)s.%(msecs)03d | %(levelname)s | %(name)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+        handler = cls.create_file_handler(
+            path,
+            level=level,
+            max_bytes=max_bytes,
+            backup_count=backup_count,
+            lock_path=lock_path,
+            log_lock_dir=log_lock_dir,
+            lock_on_log_file=lock_on_log_file,
+            formatter=formatter,
+            owner_only=owner_only,
+        )
+        if privacy_filter is not None:
+            handler.addFilter(privacy_filter)
+        name = f"{logger.name}.file"
+        for previous in logger.handlers[:]:
+            if previous.get_name() == name:
+                logger.removeHandler(previous)
+                previous.close()
+        handler.set_name(name)
+        logger.addHandler(handler)
+        if handler.level != logging.NOTSET and handler.level < logger.getEffectiveLevel():
+            logger.setLevel(handler.level)
+        return handler
+
+    @staticmethod
+    def resolve_file_rotation(
+        settings: Mapping[str, Any],
+        service: str | None = None,
+        *,
+        warn: Callable[[str], None] | None = None,
+    ) -> dict[str, int]:
+        """Resolve each service's rotation setting over the application defaults."""
+        from openjiuwen.core.common.logging.default.constant import DEFAULT_INNER_LOG_CONFIG
+
+        result = {key: DEFAULT_INNER_LOG_CONFIG[key] for key in ("max_bytes", "backup_count")}
+        scoped = settings.get(service) if service is not None else None
+        sections = [(settings, "logging")]
+        if isinstance(scoped, Mapping):
+            sections.append((scoped, f"logging.{service}"))
+        for section, prefix in sections:
+            for key, fallback in result.items():
+                value = section.get(key)
+                if value is None:
+                    continue
+                minimum = 1 if key == "max_bytes" else 0
+                if type(value) is not int or value < minimum:
+                    if warn:
+                        warn(f"invalid {prefix}.{key}; using {fallback}")
+                else:
+                    result[key] = value
+        return result
 
     @classmethod
     def register_logger(cls, log_type: str, logger: LoggerProtocol) -> None:

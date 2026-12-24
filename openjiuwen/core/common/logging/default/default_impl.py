@@ -17,32 +17,37 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from typing import (
+    IO,
     Any,
     Dict,
-    IO,
+    Iterator,
     Optional,
 )
 
 import portalocker
 from portalocker.exceptions import AlreadyLocked, LockException
 
-from openjiuwen.core.common.logging.browser_context import is_browser_agent_log_context
-from openjiuwen.core.common.logging.base_impl import (
-    format_log_filename,
-    resolve_log_type_label,
-    StructuredLoggerMixin,
-)
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.logging.base_impl import (
+    StructuredLoggerMixin,
+    format_log_filename,
+    resolve_log_type_label,
+)
+from openjiuwen.core.common.logging.browser_context import is_browser_agent_log_context
 from openjiuwen.core.common.logging.events import (
     LogLevel,
 )
 from openjiuwen.core.common.logging.protocol import LoggerProtocol
 from openjiuwen.core.common.logging.utils import (
+    get_log_lock_file,
     get_log_max_bytes,
     get_session_id,
     normalize_and_validate_log_path,
@@ -159,9 +164,8 @@ class _RotationLock:
     """
     Cross-process lock taken only while a log file is being rotated.
 
-    Several processes may append to the same log file. Ordinary writes do not
-    need this lock; it only serializes rotation, so that one process copies and
-    truncates the file while the others keep appending.
+    This lock elects a rotator without holding up appends. A separate lock
+    protects writes while the rotator takes the snapshot and truncates it.
     """
 
     def __init__(self, path: str) -> None:
@@ -176,9 +180,8 @@ class _RotationLock:
         Returns:
             False when another process keeps holding the lock, so the caller
             must not rotate now. True otherwise; :attr:`held` tells whether this
-            process owns the lock. When locking is unavailable on this file
-            system the caller goes ahead without it, as it did before locks
-            existed, instead of letting the log file grow without limit.
+            process owns the lock. If this lock is unavailable, the write lock
+            still protects the file during rotation.
         """
         deadline = time.monotonic() + _ROTATION_LOCK_TIMEOUT_SECONDS
         try:
@@ -222,6 +225,34 @@ class _RotationLock:
             self._stream = None
 
 
+class _WindowsLogFileLocker:
+    """Lock a byte beyond the log contents so Windows readers can still read them."""
+
+    def __init__(self) -> None:
+        import pywintypes
+
+        self._region = pywintypes.OVERLAPPED()
+        self._region.OffsetHigh = 0x40000000  # Byte 2**62, beyond any log file.
+
+    def lock(self, descriptor: int, flags: portalocker.LockFlags) -> None:
+        import msvcrt
+        import pywintypes
+        import win32con
+        import win32file
+
+        mode = win32con.LOCKFILE_EXCLUSIVE_LOCK if flags & portalocker.LOCK_EX else 0
+        try:
+            win32file.LockFileEx(msvcrt.get_osfhandle(descriptor), mode, 0, 1, self._region)
+        except pywintypes.error as error:
+            raise LockException(str(error)) from error
+
+    def unlock(self, descriptor: int) -> None:
+        import msvcrt
+        import win32file
+
+        win32file.UnlockFileEx(msvcrt.get_osfhandle(descriptor), 0, 1, self._region)
+
+
 class SafeRotatingFileHandler(RotatingFileHandler):
     """
     Secure log file rotation handler
@@ -233,19 +264,21 @@ class SafeRotatingFileHandler(RotatingFileHandler):
     - Backup file permission management
     - Safe use by several processes writing the same file
 
-    On Windows the log file is opened with append access only, so concurrent
-    writers append instead of overwriting each other. Rotation is serialized
-    across processes with a lock file, and lines other processes wrote while
-    the backup was being copied are kept in the backup.
+    Copy/truncate keeps the active file open for Windows readers. Writes and
+    rotation share a lock so no record can be appended to the copied segment
+    after the snapshot was taken.
     """
 
     def __init__(
         self,
-        filename: str,
+        filename: str | os.PathLike[str],
         *args: Any,
         log_file_pattern: Optional[str] = None,
         backup_file_pattern: Optional[str] = None,
-        lock_path: Optional[str] = None,
+        lock_path: str | os.PathLike[str] | None = None,
+        log_lock_dir: str | os.PathLike[str] | None = None,
+        lock_on_log_file: bool = False,
+        owner_only: bool = False,
         **kwargs: Any,
     ) -> None:
         """
@@ -255,14 +288,27 @@ class SafeRotatingFileHandler(RotatingFileHandler):
             filename: Log file path
             *args: Other positional arguments for RotatingFileHandler
             log_file_pattern: Log file name pattern (supports {name}, {ext}, {pid}, {timestamp}, etc.)
-            backup_file_pattern: Backup file name pattern
+            backup_file_pattern: Explicit numbered pattern. By default, archives use the local rotation time.
             lock_path: Directory for the rotation lock file. The lock file is
                 named ``<log file name>.lock``; without a directory it is placed
                 next to the log file.
+            log_lock_dir: Directory for a single lock per canonical log file.
+                In this mode the same lock coordinates appends and rotations.
+            lock_on_log_file: Take the lock on the active file itself. Writers
+                using this mode must keep that file in place during rollover.
+            owner_only: Restrict existing and new files to the owner on Linux.
             **kwargs: Other keyword arguments for RotatingFileHandler
         """
+        filename = os.path.abspath(os.path.expanduser(filename))
         if log_file_pattern:
             filename = self._format_filename(filename, log_file_pattern)
+        normalize_and_validate_log_path(filename)
+        unified_lock_file = None
+        if log_lock_dir is not None and not lock_on_log_file:
+            unified_lock_file = get_log_lock_file(filename, log_lock_dir)
+        if lock_path:
+            lock_path = normalize_and_validate_log_path(os.path.expanduser(lock_path))
+        self._owner_only = owner_only and sys.platform.startswith("linux")
 
         # Ensure log file directory exists
         log_dir = os.path.dirname(filename)
@@ -274,31 +320,53 @@ class SafeRotatingFileHandler(RotatingFileHandler):
                 pass
 
         super().__init__(filename, *args, **kwargs)
-        self.backup_file_pattern = backup_file_pattern or "{baseFilename}.{index}"
-        self.lock_file = (
-            os.path.join(lock_path, os.path.basename(self.baseFilename) + ".lock")
-            if lock_path
-            else self.baseFilename + ".lock"
-        )
-        # Rollover throttle: when the backup copy keeps failing (ENOSPC, file
-        # lock), the active file is never truncated and stdlib
-        # RotatingFileHandler.emit would re-run doRollover for every record
-        # (O(file) copy attempt per log line). Skip rollover attempts until
-        # the active file has grown past this size again; reset on success.
+        self.backup_file_pattern = backup_file_pattern
+        self._lock_on_log_file = lock_on_log_file
+        if lock_on_log_file:
+            self.lock_file = self._write_lock_file = self.baseFilename
+        elif unified_lock_file is not None:
+            self.lock_file = unified_lock_file
+            self._write_lock_file = self.lock_file
+        else:
+            self.lock_file = (
+                os.path.join(lock_path, os.path.basename(self.baseFilename) + ".lock")
+                if lock_path
+                else self.baseFilename + ".lock"
+            )
+            self._write_lock_file = self.lock_file.removesuffix(".lock") + ".write.lock"
+        self._write_lock_stream: Optional[IO[Any]] = None
+        self._write_lock_pid = os.getpid()
+        self._lock_write_file = portalocker.lock
+        self._unlock_write_file = portalocker.unlock
+        if os.name == "nt":
+            from portalocker.portalocker import Win32Locker
+
+            # The default msvcrt locker polls for an exclusive lock on Windows.
+            # LockFileEx lets the OS wait and permits appenders to share the lock.
+            locker = _WindowsLogFileLocker() if lock_on_log_file else Win32Locker()
+            self._lock_write_file = locker.lock
+            self._unlock_write_file = locker.unlock
+        # Back off after a failed rotation to avoid copying a full file for every record.
         self._rollover_failed_size: Optional[int] = None
         # After a wait for the rotation lock ran out, the time of the next attempt.
         self._rotation_retry_at: Optional[float] = None
         # The size of the active file when it was found to be full, until it is rotated.
         self._size_when_found_full: Optional[int] = None
+        if self._owner_only:
+            if os.path.exists(self.baseFilename):
+                self._restrict_permissions(self.baseFilename)
+            try:
+                for archive in self._timestamped_archives():
+                    self._restrict_permissions(archive)
+            except OSError:
+                pass
 
-        # Set log file permissions
+    @staticmethod
+    def _restrict_permissions(path: str) -> None:
         try:
-            os.chmod(self.baseFilename, 0o640)
-        except OSError as e:
-            raise build_error(
-                StatusCode.COMMON_LOG_EXECUTION_RUNTIME_ERROR,
-                error_msg=f"failed to set file permissions: {e}"
-            ) from e
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
     def _format_filename(self, base_filename: str, pattern: str) -> str:
         """Format filename according to pattern."""
@@ -312,9 +380,80 @@ class SafeRotatingFileHandler(RotatingFileHandler):
         elsewhere the standard append mode already appends every write. Another
         mode is left to the standard library.
         """
-        if os.name != "nt" or "a" not in self.mode:
-            return super()._open()
-        return _open_append_only(self.baseFilename, self.encoding, self.errors)
+        if os.name == "nt" and "a" in self.mode:
+            stream = _open_append_only(self.baseFilename, self.encoding, self.errors)
+        elif self._owner_only:
+            fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.close(fd)
+            stream = super()._open()
+            self._restrict_permissions(self.baseFilename)
+            return stream
+        else:
+            stream = super()._open()
+        try:
+            os.chmod(self.baseFilename, 0o640)
+        except OSError as exc:
+            stream.close()
+            raise build_error(
+                StatusCode.COMMON_LOG_EXECUTION_RUNTIME_ERROR,
+                error_msg=f"failed to set file permissions: {exc}",
+            ) from exc
+        return stream
+
+    @contextmanager
+    def _lock_writes(self, *, exclusive: bool = False) -> Iterator[bool]:
+        """Share the lock for atomic appends and take it exclusively for rotation."""
+        # Take this lock even with rotation disabled, since another handler
+        # on the same path may have rotation enabled.
+        pid = os.getpid()
+        if self._write_lock_pid != pid and self._write_lock_stream is not None:
+            # On POSIX a lock on an inherited descriptor belongs to the same
+            # open file description. Open a new one in the child.
+            self._write_lock_stream.close()
+            self._write_lock_stream = None
+        try:
+            if self._write_lock_stream is None:
+                if self._lock_on_log_file:
+                    self._write_lock_stream = open(self.baseFilename, "r+b", buffering=0)
+                else:
+                    os.makedirs(os.path.dirname(self._write_lock_file), mode=0o750, exist_ok=True)
+                    self._write_lock_stream = open(self._write_lock_file, "a+b", buffering=0)
+                self._write_lock_pid = pid
+            descriptor = self._write_lock_stream.fileno()
+            flags = portalocker.LOCK_EX if exclusive else portalocker.LOCK_SH
+            self._lock_write_file(descriptor, flags)
+        except (LockException, OSError):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            self._unlock_write_file(descriptor)
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            if self._write_lock_stream is not None:
+                self._write_lock_stream.close()
+                self._write_lock_stream = None
+            super().close()
+        finally:
+            self.release()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if self.stream is None:
+                self.stream = self._open()
+            line = self.format(record) + self.terminator
+            for after_rollover_attempt in (False, True):
+                with self._lock_writes() as locked:
+                    if after_rollover_attempt or not locked or not self._needs_rollover(line):
+                        self.stream.write(line)
+                        self.flush()
+                        return
+                self.doRollover()
+        except Exception:
+            self.handleError(record)
 
     def shouldRollover(self, record: logging.LogRecord) -> int:
         """
@@ -326,181 +465,138 @@ class SafeRotatingFileHandler(RotatingFileHandler):
         """
         if self.stream is None:
             self.stream = self._open()
-        if self.maxBytes > 0:
-            message = f"{self.format(record)}\n"
-            self.stream.seek(0, 2)
-            size = self.stream.tell()
-            if size + len(message) >= self.maxBytes:
-                self._size_when_found_full = size
-                return 1
-        return 0
+        return int(self._needs_rollover(self.format(record) + self.terminator))
+
+    def _needs_rollover(self, line: str) -> bool:
+        self._size_when_found_full = None
+        if self.maxBytes <= 0 or self.backupCount <= 0:
+            return False
+        size = os.fstat(self.stream.fileno()).st_size
+        if not size:
+            return False
+        encoded_size = len(line.replace("\n", os.linesep).encode(self.stream.encoding, self.stream.errors))
+        if size + encoded_size >= self.maxBytes:
+            self._size_when_found_full = size
+            return True
+        return False
 
     def doRollover(self) -> None:
-        """
-        Perform log rotation
+        """Rotate the active file without closing other processes' append handles."""
+        self.acquire()
+        try:
+            if self.backupCount > 0:
+                self._rotate_backups()
+        finally:
+            self.release()
 
-        Uses copy + truncate for the active log to handle Windows file locks (WinError 32).
-        Backup file permissions are set during rotation for security.
-        """
+    def _rotate_backups(self) -> None:
+        size_before = self._size_when_found_full or self._file_size()
+        self._size_when_found_full = None
+        if not size_before:
+            return
         if self._rotation_retry_at is not None:
             if time.monotonic() < self._rotation_retry_at:
-                # Another process held the rotation lock until the last wait ran out.
-                # Until the next attempt, lines are written without waiting for it again.
                 return
             self._rotation_retry_at = None
 
-        # Throttle repeated attempts while the backup copy keeps failing:
-        # stdlib emit() calls doRollover for every record once the active
-        # file stays over maxBytes (it is no longer truncated on failure),
-        # which would turn each log line into a full copy attempt.
-        if self._rollover_failed_size is not None:
-            try:
-                current_size = os.path.getsize(self.baseFilename)
-            except OSError:
-                current_size = None
-            if current_size is not None and current_size <= self._rollover_failed_size * 2:
-                # The active file has not grown enough to justify another
-                # attempt; keep appending and reopen the stream.
-                if not self.delay:
-                    self.stream = self._open()
-                return
-            self._rollover_failed_size = None
-
-        if self.stream:
-            self.stream.close()
-            self.stream = None  # type: ignore[assignment]
-
-        if self.backupCount > 0:
-            self._rotate_backups()
-
-        # Reopen stream
-        if not self.delay:
-            self.stream = self._open()
-
-        # Apply read-only permissions to backup files
-        for i in range(self.backupCount, 0, -1):
-            sfn = self.backup_file_pattern.format(baseFilename=self.baseFilename, index=i)
-            if os.path.exists(sfn):
-                try:
-                    os.chmod(sfn, 0o440)
-                except OSError as e:
-                    raise build_error(
-                        StatusCode.COMMON_LOG_EXECUTION_RUNTIME_ERROR,
-                        error_msg=f"failed to set backup file permissions: {e}"
-                    ) from e
-
-        # Apply write permission to active log
-        try:
-            os.chmod(self.baseFilename, 0o640)
-        except OSError as e:
-            raise build_error(
-                StatusCode.COMMON_LOG_EXECUTION_RUNTIME_ERROR,
-                error_msg=f"failed to set log file permissions: {e}"
-            ) from e
-
-    def _rotate_backups(self) -> None:
-        """
-        Shift the backups and move the active log into the newest one.
-
-        The archives are only changed while this process holds the rotation
-        lock. Another process may be rotating the same file: when the lock
-        cannot be taken in time, or the file became smaller because its holder
-        already rotated it, nothing is changed here and the next record
-        rotates again.
-        """
-        size_before = self._file_size()
-        size_when_found_full = self._size_when_found_full
-        self._size_when_found_full = None
-        lock = _RotationLock(self.lock_file)
-        if not lock.acquire():
-            # The lock stayed with another process for the whole wait. The lines keep
-            # being written; the next attempt is made after a pause, so that no line
-            # waits for the lock again right away.
-            self._rotation_retry_at = time.monotonic() + _ROTATION_RETRY_SECONDS
+        if self._rollover_failed_size is not None and size_before <= self._rollover_failed_size * 2:
             return
+        with ExitStack() as locks:
+            if self._write_lock_file != self.lock_file:
+                lock = _RotationLock(self.lock_file)
+                if not lock.acquire():
+                    self._rotation_retry_at = time.monotonic() + _ROTATION_RETRY_SECONDS
+                    return
+                locks.callback(lock.release)
+            if not locks.enter_context(self._lock_writes(exclusive=True)):
+                return
+            size = self._file_size()
+            if size is None or size < size_before:
+                return
+            try:
+                self._archive_active_file()
+            except OSError:
+                self._rollover_failed_size = size
+            else:
+                self._rollover_failed_size = None
+
+    def _backup_name(self, index: int) -> str:
+        return self.backup_file_pattern.format(baseFilename=self.baseFilename, index=index)
+
+    def _timestamped_backup(self) -> Optional[tuple[str, list[str]]]:
+        directory, filename = os.path.split(self.baseFilename)
+        stem, extension = os.path.splitext(filename)
+        now = datetime.now(timezone.utc).astimezone()
+        timestamp = now.strftime("%Y%m%d_%H%M%S")
+        backup = os.path.join(directory, f"{stem}_{timestamp}{extension}")
+        if os.path.lexists(backup):
+            # Continue appending without reacquiring the rotation lock this second.
+            self._rotation_retry_at = time.monotonic() + (1_000_000 - now.microsecond) / 1_000_000
+            return None
+
+        archives = self._timestamped_archives()
+        excess = max(0, len(archives) + 1 - self.backupCount)
+        return backup, archives[:excess]
+
+    def _timestamped_archives(self) -> list[str]:
+        directory, filename = os.path.split(self.baseFilename)
+        stem, extension = os.path.splitext(filename)
+        pattern = re.compile(rf"{re.escape(stem)}_[0-9]{{8}}_[0-9]{{6}}{re.escape(extension)}")
+        # Archive names can span time zones, so order by the on-disk modification time.
+        archives = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                    try:
+                        archives.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.path))
+                    except FileNotFoundError:
+                        continue
+        return [path for _, path in sorted(archives)]
+
+    @staticmethod
+    def _remove_backup(path: str) -> None:
+        if os.name == "nt":
+            os.chmod(path, 0o640)
+        os.unlink(path)
+
+    def _shift_numbered_backups(self, rollback: ExitStack) -> None:
+        # Keep the oldest existing archive until the truncate succeeds.
+        oldest = self._backup_name(self.backupCount + 1)
+        if os.path.exists(oldest):
+            self._remove_backup(oldest)
+        for index in range(self.backupCount, 0, -1):
+            source, target = self._backup_name(index), self._backup_name(index + 1)
+            if os.path.exists(source):
+                os.replace(source, target)
+                rollback.callback(os.replace, target, source)
+
+    def _archive_active_file(self) -> None:
+        if self.backup_file_pattern:
+            newest = self._backup_name(1)
+            expired = [self._backup_name(self.backupCount + 1)]
+        else:
+            timestamped = self._timestamped_backup()
+            if timestamped is None:
+                return
+            newest, expired = timestamped
+        fd, staged = tempfile.mkstemp(prefix=f".{os.path.basename(newest)}.", dir=os.path.dirname(newest) or ".")
+        os.close(fd)
         try:
-            size_after = self._file_size()
-            if size_before is not None and size_after is not None and size_after < size_before:
-                return
-            # The file was emptied by another process after this process found it full
-            # and before the lock was taken: that process rotated it.
-            if size_when_found_full is not None and size_after is not None and size_after < size_when_found_full:
-                return
-
-            # Restore write permission on oldest backup before deletion
-            oldest_backup = self.backup_file_pattern.format(
-                baseFilename=self.baseFilename, index=self.backupCount
-            )
-            if os.path.exists(oldest_backup):
-                try:
-                    os.chmod(oldest_backup, 0o640)
-                except OSError:  # File may be locked
-                    pass
-
-            # Shift existing backups: .1 -> .2, .2 -> .3, etc.
-            for i in range(self.backupCount - 1, 0, -1):
-                sfn = self.backup_file_pattern.format(baseFilename=self.baseFilename, index=i)
-                dfn = self.backup_file_pattern.format(baseFilename=self.baseFilename, index=i + 1)
-                if os.path.exists(sfn):
-                    if os.path.exists(dfn):
-                        try:
-                            os.remove(dfn)
-                        except OSError:  # Try chmod fallback
-                            try:
-                                os.chmod(dfn, 0o640)
-                                os.remove(dfn)
-                            except OSError:  # File locked, skip
-                                pass
-                    try:
-                        os.rename(sfn, dfn)
-                    except OSError:  # Rename failed, try copy + delete
-                        try:
-                            shutil.copy2(sfn, dfn)
-                            os.chmod(sfn, 0o640)
-                            os.remove(sfn)
-                        except OSError:  # Skip on failure
-                            pass
-
-            # Copy active log to .1 backup (Windows-safe)
-            dfn = self.backup_file_pattern.format(baseFilename=self.baseFilename, index=1)
-            if os.path.exists(dfn):
-                try:
-                    os.remove(dfn)
-                except OSError:  # Try chmod fallback
-                    try:
-                        os.chmod(dfn, 0o640)
-                        os.remove(dfn)
-                    except OSError:  # File locked, skip
-                        pass
-
-            copied = False
-            if os.path.exists(self.baseFilename):
-                try:
-                    shutil.copy2(self.baseFilename, dfn)
-                    copied = True
-                except OSError:  # Copy failed (e.g. ENOSPC): keep the active
-                    pass      # file intact or the only copy is destroyed.
-
-                # Truncate active log file only when the backup copy exists.
-                if copied:
-                    self._copy_tail_to_backup(dfn)
-                    try:
-                        with open(self.baseFilename, "r+b") as f:
-                            f.seek(0)
-                            f.truncate(0)
-                    except OSError:  # Truncate failed, continue
-                        pass
-
-            # Record the failure so the next doRollover (which stdlib emit()
-            # re-triggers on every record while the file stays over maxBytes)
-            # is throttled until the active file grows past the recorded size.
-            if not copied:
-                try:
-                    self._rollover_failed_size = os.path.getsize(self.baseFilename)
-                except OSError:
-                    self._rollover_failed_size = None
+            shutil.copy2(self.baseFilename, staged)
+            os.chmod(staged, 0o600 if self._owner_only else 0o440)
+            with open(self.baseFilename, "r+b", buffering=0) as active, ExitStack() as rollback:
+                if self.backup_file_pattern:
+                    self._shift_numbered_backups(rollback)
+                os.replace(staged, newest)
+                rollback.callback(self._remove_backup, newest)
+                active.truncate(0)
+                rollback.pop_all()
+            for backup in expired:
+                if os.path.exists(backup):
+                    self._remove_backup(backup)
         finally:
-            lock.release()
+            if os.path.exists(staged):
+                self._remove_backup(staged)
 
     def _file_size(self) -> Optional[int]:
         """Return the size of the active log file, or ``None`` when it cannot be read."""
@@ -508,26 +604,6 @@ class SafeRotatingFileHandler(RotatingFileHandler):
             return os.path.getsize(self.baseFilename)
         except OSError:
             return None
-
-    def _copy_tail_to_backup(self, backup_file: str) -> None:
-        """
-        Add to the new backup what other processes appended while it was copied.
-
-        The backup holds the start of the active file up to the moment the copy
-        ended; whatever was appended after that point is still at the end of
-        the active file and would be lost when it is truncated.
-
-        It runs while the rotation lock is held, right before the active file is
-        emptied, so it does nothing else: :meth:`doRollover` reopens the stream and
-        sets the permissions afterwards.
-        """
-        try:
-            copied_size = os.path.getsize(backup_file)
-            with open(self.baseFilename, "rb") as source, open(backup_file, "ab") as target:
-                source.seek(copied_size)
-                shutil.copyfileobj(source, target)
-        except OSError:
-            pass  # The tail stays in the active file only when it cannot be read
 
 
 class ContextFilter(logging.Filter):
@@ -730,6 +806,8 @@ class DefaultLogger(DefaultStructuredLoggerMixin, LoggerProtocol):
                 log_file_pattern=log_file_pattern,
                 backup_file_pattern=backup_file_pattern,
                 lock_path=lock_path,
+                log_lock_dir=self.config.get("log_lock_dir"),
+                lock_on_log_file=self.config.get("lock_on_log_file", False),
             )
             file_handler.addFilter(ContextFilter(self.log_type))
             file_handler.setFormatter(self._get_formatter())

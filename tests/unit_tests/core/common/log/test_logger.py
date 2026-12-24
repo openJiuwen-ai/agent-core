@@ -229,6 +229,33 @@ class TestThreadSafety:
 class TestLogManager:
     """Test the log manager"""
 
+    def test_attaching_file_handler_preserves_existing_console_thresholds(self, tmp_path):
+        root = logging.RootLogger(logging.WARNING)
+        source = logging.Logger("runtime", logging.DEBUG)
+        source.parent = root
+        console = StringIO()
+        source.addHandler(logging.StreamHandler(console))
+        runtime_log = tmp_path / "runtime.log"
+        runtime_handler = LogManager.attach_file_handler(
+            source, runtime_log, level=logging.ERROR, max_bytes=1024, backup_count=1,
+        )
+        root_handler = LogManager.attach_file_handler(
+            root, tmp_path / "root.log", level=logging.ERROR, max_bytes=1024, backup_count=1,
+        )
+        try:
+            source.debug("console debug")
+            source.error("file error")
+            assert root.getEffectiveLevel() == logging.WARNING
+            assert "console debug" in console.getvalue()
+            log_text = runtime_log.read_text(encoding="utf-8")
+            assert "file error" in log_text
+            assert "console debug" not in log_text
+        finally:
+            source.removeHandler(runtime_handler)
+            runtime_handler.close()
+            root.removeHandler(root_handler)
+            root_handler.close()
+
     def test_custom_logger_registration_and_usage(self, initialized_logger, capsys):
         """Test the registration and usage of the custom logger"""
 
