@@ -26,7 +26,7 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.interrupt.state import RESUME_USER_INPUT_KEY
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 
 
 def _tool_call() -> ToolCall:
@@ -104,6 +104,42 @@ async def test_tool_check_resume_answer_is_consumed_without_retriggering() -> No
 
     assert result is None
     assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_tool_check_deny_records_error_message_and_context() -> None:
+    async def deny(event: Event, ops: EventHandlerOps | None, event_next: EventNext) -> object:
+        del event, ops, event_next
+        return ToolCheckOutput(decision="deny", reason="blocked by policy")
+
+    bus = await _bus(deny)
+    previous = Runner.get_extension_bus()
+    Runner.set_extension_bus(bus)
+    tool_call = _tool_call()
+    ctx = AgentCallbackContext(
+        agent=SimpleNamespace(card=SimpleNamespace(id="agent-1")),
+        inputs=ToolCallInputs(
+            tool_call=tool_call,
+            tool_name=tool_call.name,
+            tool_args=tool_call.arguments,
+        ),
+        session=None,
+    )
+    manager = AbilityManager(owner_id="test")
+    try:
+        result, message = await manager._execute_single_with_batch_slot(
+            ctx,
+            tool_call,
+            session=None,
+        )
+    finally:
+        Runner.set_extension_bus(previous)
+
+    assert result == "[PERMISSION_DENIED] blocked by policy"
+    assert message.content == result
+    assert message.metadata.get("is_error") is True
+    assert ctx.inputs.tool_result == result
+    assert ctx.inputs.tool_msg is message
 
 
 @pytest.mark.asyncio

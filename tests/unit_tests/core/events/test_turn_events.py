@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 
 import pytest
 
@@ -196,6 +197,17 @@ def test_apply_turn_step_output_only_rewrites_selected_public_field(field: str) 
     assert result.completion_token_ids is original.completion_token_ids
     assert result.logprobs is original.logprobs
     assert result.provider_metadata is original.provider_metadata
+    if field == "answer":
+        assert result.content == updates["answer"]
+    elif field == "tool_uses":
+        assert result.tool_calls[0].arguments == json.dumps(
+            updates["tool_uses"][0].arguments,
+            ensure_ascii=False,
+        )
+    elif field == "stop_reason":
+        assert result.finish_reason == updates["stop_reason"]
+    else:
+        assert result.usage_metadata == UsageMetadata(**updates["usage"])
     if field != "tool_uses":
         assert result.tool_calls[0] is original.tool_calls[0]
     else:
