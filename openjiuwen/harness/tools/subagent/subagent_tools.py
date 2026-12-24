@@ -175,27 +175,86 @@ class SubagentSpawnTool(Tool):
 
         session = kwargs.get("session")
         browser_capabilities = _parse_browser_capabilities(payload, create_type)
-        result = await control.spawn(
-            create_type,
-            str(task_description),
-            display_name=str(display_name),
-            role=str(role),
-            browser_capabilities=browser_capabilities,
-            create_options=SubagentCreateOptions.from_dict(payload),
-            caller_id=caller_id,
-            caller_depth=caller_depth,
-            caller_kind=caller_kind,
-            caller_agent=self._parent_agent,
-            caller_session_id=_caller_session_id(session),
-        )
-        await control.emit_status_update(result.subagent_id, session=kwargs.get("session"))
+        create_options = SubagentCreateOptions.from_dict(payload)
+        caller_session_id = _caller_session_id(session)
+
+        from openjiuwen.core.runner import Runner
+
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            result = await control.spawn(
+                create_type,
+                str(task_description),
+                display_name=str(display_name),
+                role=str(role),
+                browser_capabilities=browser_capabilities,
+                create_options=create_options,
+                caller_id=caller_id,
+                caller_depth=caller_depth,
+                caller_kind=caller_kind,
+                caller_agent=self._parent_agent,
+                caller_session_id=caller_session_id,
+            )
+            await control.emit_status_update(result.subagent_id, session=session)
+            subagent_id = result.subagent_id
+            status = result.status.kind.value
+        else:
+            from openjiuwen.core.events import Event
+            from openjiuwen.core.events.builtins.event_types.agent_spawn import (
+                AGENT_SPAWN,
+                AgentSpawnInput,
+                AgentSpawnOutput,
+                AgentSpawnTriggerContext,
+            )
+
+            allowed_subagent_types = (
+                None
+                if self._allowed_subagent_types is None
+                else frozenset(canonicalize_subagent_type(name) for name in self._allowed_subagent_types)
+            )
+            event_context = AgentSpawnTriggerContext(
+                control=control,
+                allowed_subagent_types=allowed_subagent_types,
+                browser_capabilities=browser_capabilities,
+                spawn_kwargs={
+                    "create_options": create_options,
+                    "caller_id": caller_id,
+                    "caller_depth": caller_depth,
+                    "caller_kind": caller_kind,
+                    "caller_agent": self._parent_agent,
+                    "caller_session_id": caller_session_id,
+                },
+                status_session=session,
+            )
+            output = await bus.trigger(
+                Event(
+                    AGENT_SPAWN,
+                    AgentSpawnInput(
+                        subagent_type=create_type,
+                        task_description=str(task_description),
+                        display_name=str(display_name),
+                        role=str(role),
+                    ),
+                ),
+                session,
+                trigger_context=event_context,
+            )
+            if not isinstance(output, AgentSpawnOutput) or event_context.raw_result is None:
+                raise build_error(
+                    StatusCode.EVENTS_STATE_INVALID,
+                    reason="agent.spawn did not create a subagent",
+                )
+            result = event_context.raw_result
+            subagent_id = output.subagent_id
+            status = output.status
+
         return ToolOutput(
             success=True,
             data={
-                "subagent_id": result.subagent_id,
-                "sub_session_id": result.subagent_id,
+                "subagent_id": subagent_id,
+                "sub_session_id": subagent_id,
                 "task_id": result.task_id,
-                "status": result.status.kind.value,
+                "status": status,
             },
         )
 

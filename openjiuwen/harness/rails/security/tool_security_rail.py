@@ -14,7 +14,7 @@ import weakref
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Iterable, Optional, cast
+from typing import TYPE_CHECKING, Any, Iterable, Optional, cast
 
 from agent_shield.tool_permission import get_permission_manager
 from agent_shield.tool_permission.toolguard.shell_ast import parse_shell_for_permission
@@ -48,6 +48,9 @@ from openjiuwen.harness.security.patterns import (
 )
 from openjiuwen.harness.security.permission_key import DEFAULT_KEY
 from openjiuwen.harness.security.permission_checks import fail_closed_permission_callback
+
+if TYPE_CHECKING:
+    from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
 
 _MISSING = object()
 
@@ -969,6 +972,30 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             self._confirm_path_label(),
         )
         return self.reject(tool_result=payload.feedback or "[PERMISSION_REJECTED] User rejected the request.")
+
+    async def execute_tool_check(
+        self,
+        ctx: AgentCallbackContext,
+    ) -> tuple[PermissionResult, "ToolCheckOutput"]:
+        """Execute the side-effect-free first check for an event CORE handler."""
+        from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
+
+        tool_call = ctx.inputs.tool_call
+        tool_name = ctx.inputs.tool_name
+        result = await self._check_tool_permission(
+            self._normalize_tool_name(tool_name),
+            self.parse_tool_args(tool_call),
+            ctx,
+        )
+        permission = PermissionLevel(result.permission).value
+        if permission not in ("allow", "ask", "deny"):
+            # The public event contract has only these three decisions. An
+            # undetermined host result must stay fail-closed and ask.
+            permission = "ask"
+        return result, ToolCheckOutput(
+            decision=permission,
+            reason=result.reason,
+        )
 
     @staticmethod
     def parse_tool_args(tool_call: Optional[ToolCall]) -> dict:
