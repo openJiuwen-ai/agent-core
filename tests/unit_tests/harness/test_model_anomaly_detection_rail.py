@@ -27,7 +27,6 @@ from openjiuwen.core.single_agent.rail.base import (
 )
 from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
 
-
 _DEFAULT_ABC_REPEAT_COUNT = 54
 
 
@@ -143,8 +142,16 @@ async def test_repeated_stream_output_raises_model_error():
 
 
 @pytest.mark.asyncio
-async def test_single_char_repetition_raises_model_error():
+@pytest.mark.parametrize(
+    "ui_language, expected",
+    [
+        (None, "检测到模型重复输出，已停止重试。"),
+        ("en-GB", "Detected repeated model output; retries have stopped."),
+    ],
+)
+async def test_single_char_repetition_raises_model_error(ui_language, expected):
     rail = ModelAnomalyDetectionRail()
+    rail.set_ui_language(ui_language)
     ctx = _make_ctx()
 
     await rail.before_model_call(ctx)
@@ -155,7 +162,7 @@ async def test_single_char_repetition_raises_model_error():
 
     message = str(exc_info.value)
     diagnostic = getattr(exc_info.value, "_template_message", "")
-    assert "检测到模型重复输出，已停止重试。" in message
+    assert expected in message
     assert "LLM repeated stream output detected" in diagnostic
     assert "field=content" in diagnostic
     assert "repeat_count=100" in diagnostic

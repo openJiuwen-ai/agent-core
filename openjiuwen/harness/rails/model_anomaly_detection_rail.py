@@ -422,7 +422,7 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         self._ui_language = ui_language
 
     def set_ui_language(self, language: str | None) -> None:
-        """Update the UI language used for user-facing tool-loop abort copy."""
+        """Set the display language for anomaly messages, including locales such as en-US and en_GB."""
         self._ui_language = language
 
     @staticmethod
@@ -1027,7 +1027,7 @@ def _normalize_language(language: str | None) -> str:
     normalized = (language or "cn").strip().lower()
     if normalized.startswith("zh") or normalized == "cn":
         return "cn"
-    if normalized == "en":
+    if normalized == "en" or normalized.startswith(("en-", "en_")):
         return "en"
     return "cn"
 
