@@ -29,7 +29,7 @@
 - **mailbox 自动转发**：`agent/coordination/handlers/message.py:_bridge_deliverable_for` 把入站团队消息按 `mailbox_inject_mode`（`PASSTHROUGH` / `REPHRASE`）包装后调 `adapter.relay`，把"原消息 + 远程回复"组合后 deliver 进 avatar context。bridge avatar 自身无任何"咨询远程"工具——通信通道唯一就是自动转发。
 - **spec 层**：`BridgeMemberSpec(TeamMemberSpec)` 子类，`enable_bridge` 是 capability ceiling（与 `enable_hitt` 平行），dynamic spawn 走 `SpawnMemberTool(role_type='bridge_agent')` → `TeamBackend.spawn_bridge_agent`。
 
-详见 `agent_teams/.agents/agent-docs/features/agent_teams/F_07_bridge-agent.md`。
+详见 `.agents/agent-docs/feature-impl/F_20260513_bridge-agent.md`。
 
 ## HITT（Human in the Team）
 
@@ -58,7 +58,7 @@
   （avatar 绝不代标，F_20）。
 - **透传仅 passive**：avatar 型 sender 传入 tool call 被拒
   （`tool_passthrough_avatar_not_supported`，治理链完整性）。
-- 详见 `agent_teams/.agents/agent-docs/features/agent_teams/F_111_passive-human-member.md`。
+- 详见 `.agents/agent-docs/feature-impl/F_20260911_passive-human-member.md`。
 
 ### 一致性约束（`TeamAgentSpec.build()` 时 fail-fast）
 

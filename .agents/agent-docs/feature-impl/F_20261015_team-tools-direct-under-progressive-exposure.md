@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-15'
+path_topic: team-tools-direct-under-progressive-exposure
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_123_team-tools-direct-under-progressive-exposure.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_123_team-tools-direct-under-progressive-exposure.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: d6dbe6ba78e1c8fe1254b2af4e5ef40a15336fbc
+  migration_sha256: b6c66ed59aff221d014a61992243277f3bfd99c16226e922502f2f417aa96ff3
+- migration_source: .agents/agent-docs/features/agent_teams/F_123_team-tools-direct-under-progressive-exposure.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: d6dbe6ba78e1c8fe1254b2af4e5ef40a15336fbc
+  migration_sha256: b6c66ed59aff221d014a61992243277f3bfd99c16226e922502f2f417aa96ff3
+migration_source: .agents/agent-docs/features/agent_teams/F_123_team-tools-direct-under-progressive-exposure.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: d6dbe6ba78e1c8fe1254b2af4e5ef40a15336fbc
+migration_sha256: b6c66ed59aff221d014a61992243277f3bfd99c16226e922502f2f417aa96ff3
 ---
 
 # 团队协作工具在渐进式工具暴露下保持直达

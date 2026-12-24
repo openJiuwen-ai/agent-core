@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-13'
+path_topic: name-old-session-recover
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_06_name-old-session-recover.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_06_name-old-session-recover.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: df69c69054962d0c4d9b55779194f1fc4c6ce457
+  migration_sha256: 613c11f39284773954fa89b6ba94f7254b31d1a72d09e12c227fea927b634c8b
+- migration_source: .agents/agent-docs/features/agent_teams/F_06_name-old-session-recover.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: df69c69054962d0c4d9b55779194f1fc4c6ce457
+  migration_sha256: 613c11f39284773954fa89b6ba94f7254b31d1a72d09e12c227fea927b634c8b
+migration_source: .agents/agent-docs/features/agent_teams/F_06_name-old-session-recover.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: df69c69054962d0c4d9b55779194f1fc4c6ce457
+migration_sha256: 613c11f39284773954fa89b6ba94f7254b31d1a72d09e12c227fea927b634c8b
 ---
 
 # run_agent_team* input contract collapse to `spec+new_session` / `name+old_session`

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-15'
+path_topic: team-stream-logging
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_09_team-stream-logging.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_09_team-stream-logging.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 013b8ca5305511c9dbd825a265c219a4b44e1fb2
+  migration_sha256: a2583e5c7fc5d9338480b8af28fe49f418654f515512d00d7ce80d21f0ee1d92
+- migration_source: .agents/agent-docs/features/agent_teams/F_09_team-stream-logging.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 013b8ca5305511c9dbd825a265c219a4b44e1fb2
+  migration_sha256: a2583e5c7fc5d9338480b8af28fe49f418654f515512d00d7ce80d21f0ee1d92
+migration_source: .agents/agent-docs/features/agent_teams/F_09_team-stream-logging.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 013b8ca5305511c9dbd825a265c219a4b44e1fb2
+migration_sha256: a2583e5c7fc5d9338480b8af28fe49f418654f515512d00d7ce80d21f0ee1d92
 ---
 
 # Team Stream Logging

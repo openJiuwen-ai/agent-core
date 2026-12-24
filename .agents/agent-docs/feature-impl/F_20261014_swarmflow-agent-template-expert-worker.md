@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chenchunzhou1@huawei.com
+path_date: '2026-10-14'
+path_topic: swarmflow-agent-template-expert-worker
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_118_swarmflow-agent-template-expert-worker.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_118_swarmflow-agent-template-expert-worker.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 96d7b6523f56cfef144e3426ebc1a2a6a477be1e
+  migration_sha256: a4108d49b1667f9d805ab63a28584d15121524247c50bd56f6afb80174ce12ae
+- migration_source: .agents/agent-docs/features/agent_teams/F_118_swarmflow-agent-template-expert-worker.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 96d7b6523f56cfef144e3426ebc1a2a6a477be1e
+  migration_sha256: a4108d49b1667f9d805ab63a28584d15121524247c50bd56f6afb80174ce12ae
+migration_source: .agents/agent-docs/features/agent_teams/F_118_swarmflow-agent-template-expert-worker.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 96d7b6523f56cfef144e3426ebc1a2a6a477be1e
+migration_sha256: a4108d49b1667f9d805ab63a28584d15121524247c50bd56f6afb80174ce12ae
 ---
 
 # Swarmflow 专家 worker：`agent_template` 复用专家团成员

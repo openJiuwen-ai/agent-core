@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-14'
+path_topic: default-team-mode-hybrid
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_08_default-team-mode-hybrid.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_08_default-team-mode-hybrid.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 6a8ac2eeed6431de5b082f357e440554b56c1f51
+  migration_sha256: 6fb5993ee1098503c5bb7d0f97edb3dab6615750a18a37280be9ff0cca2867ca
+- migration_source: .agents/agent-docs/features/agent_teams/F_08_default-team-mode-hybrid.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 6a8ac2eeed6431de5b082f357e440554b56c1f51
+  migration_sha256: 6fb5993ee1098503c5bb7d0f97edb3dab6615750a18a37280be9ff0cca2867ca
+migration_source: .agents/agent-docs/features/agent_teams/F_08_default-team-mode-hybrid.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 6a8ac2eeed6431de5b082f357e440554b56c1f51
+migration_sha256: 6fb5993ee1098503c5bb7d0f97edb3dab6615750a18a37280be9ff0cca2867ca
 ---
 
 # 默认 team_mode 从 predefined 改为 hybrid

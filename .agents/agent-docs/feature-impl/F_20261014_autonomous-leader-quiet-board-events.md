@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-14'
+path_topic: autonomous-leader-quiet-board-events
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_121_autonomous-leader-quiet-board-events.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_121_autonomous-leader-quiet-board-events.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: a3049fad0259ab832c7afcd98540bb2fd5baed9c
+  migration_sha256: edf450c308d02c381d98b0b89302dff728f43e21555baa0b1e8f0769e898a53d
+- migration_source: .agents/agent-docs/features/agent_teams/F_121_autonomous-leader-quiet-board-events.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: a3049fad0259ab832c7afcd98540bb2fd5baed9c
+  migration_sha256: edf450c308d02c381d98b0b89302dff728f43e21555baa0b1e8f0769e898a53d
+migration_source: .agents/agent-docs/features/agent_teams/F_121_autonomous-leader-quiet-board-events.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: a3049fad0259ab832c7afcd98540bb2fd5baed9c
+migration_sha256: edf450c308d02c381d98b0b89302dff728f43e21555baa0b1e8f0769e898a53d
 ---
 
 # 自主模式 leader 只为需要它决策的看板事件醒来

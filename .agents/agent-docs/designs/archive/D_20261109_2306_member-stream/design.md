@@ -51,8 +51,8 @@ Team 的 Leader、成员和框架标记共用面向调用方的一条流。调�
 | `SpawnManager` → Leader 队列 | 对持有成员 Agent 引用的句柄登记观察者，将已标注的 chunk 转发给 Leader。 | 成员内容与 Leader 内容汇流，来源随输出保留。 |
 | Runner → 调用方与日志器 | Leader 流直接供调用方消费，已注入的 `TeamStreamLogger` 同时接收 ready 标记和后续 chunk，结束时刷写并关闭。 | 文件按成员与角色汇总诊断内容，调用方仍获得原流的 chunk。 |
 
-- **标注放在 Team 层。** `TeamOutputSchema` 扩展既有输出结构，单 Agent 路径保持原 schema。进程内观察者复用已经带标签的 chunk，省去消息总线再分发，覆盖范围取决于 Agent 引用和队列是否可用。 [F_02 的取舍](../../../features/agent_teams/F_02_member-attributed-streaming.md#决策)
-- **日志器按来源独立维护聚合。** 若只使用一个聚合游标，Leader 与成员交错输出会反复打断彼此的 token 片段。按 `(成员, 角色)` 维护缓冲和去重状态，代价是诊断文件中的聚合记录会在该来源切换内容类型或结束刷写时出现。 [F_09 的取舍](../../../features/agent_teams/F_09_team-stream-logging.md#决策)
+- **标注放在 Team 层。** `TeamOutputSchema` 扩展既有输出结构，单 Agent 路径保持原 schema。进程内观察者复用已经带标签的 chunk，省去消息总线再分发，覆盖范围取决于 Agent 引用和队列是否可用。 [F_02 的取舍](../../../feature-impl/F_20260509_member-attributed-streaming.md#决策)
+- **日志器按来源独立维护聚合。** 若只使用一个聚合游标，Leader 与成员交错输出会反复打断彼此的 token 片段。按 `(成员, 角色)` 维护缓冲和去重状态，代价是诊断文件中的聚合记录会在该来源切换内容类型或结束刷写时出现。 [F_09 的取舍](../../../feature-impl/F_20260515_team-stream-logging.md#决策)
 
 ## 5. 详细设计
 
@@ -108,8 +108,8 @@ Team 的 Leader、成员和框架标记共用面向调用方的一条流。调�
 
 ## 11. 参考与交接
 
-- [F_02 成员归属流式输出](../../../features/agent_teams/F_02_member-attributed-streaming.md)保留来源字段、观察者转发、哨兵和历史验证。
-- [F_09 Team 流日志](../../../features/agent_teams/F_09_team-stream-logging.md)保留按来源聚合、可选注入和日志写入异常隔离的实施与验证记录。
+- [F_02 成员归属流式输出](../../../feature-impl/F_20260509_member-attributed-streaming.md)保留来源字段、观察者转发、哨兵和历史验证。
+- [F_09 Team 流日志](../../../feature-impl/F_20260515_team-stream-logging.md)保留按来源聚合、可选注入和日志写入异常隔离的实施与验证记录。
 
 - [F_25 Runtime](../../../features/agent_teams/F_25_external-cli-hardening-and-gemini.md#runtimeexternalruntimepy)仅作旧外部 CLI 产出实时 chunk、接入成员流转发的章节背景。现行汇流规则见 §5.1。
 
