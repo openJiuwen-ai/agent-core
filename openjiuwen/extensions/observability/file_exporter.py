@@ -79,6 +79,7 @@ class TraceFileExporter(SpanExporter):
         The file is opened lazily, after the first encodable line: an empty
         batch neither creates a stub file nor refreshes the day file's mtime,
         which retention measures.
+        File I/O errors are logged and reported as FAILURE to the processor.
         Called asynchronously by BatchSpanProcessor.
         """
         file_path = os.path.join(self.root_dir, f"traces-{time.strftime('%Y-%m-%d')}.jsonl")
@@ -108,9 +109,12 @@ class TraceFileExporter(SpanExporter):
                         handle.close()
         except OSError as exc:
             team_logger.warning("file_exporter: append failed to {} - {}", file_path, exc)
+            result = SpanExportResult.FAILURE
+        else:
+            result = SpanExportResult.SUCCESS
 
         self._maybe_cleanup()
-        return SpanExportResult.SUCCESS
+        return result
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         """No-op: export() writes straight to disk, nothing buffered to flush."""
