@@ -122,6 +122,10 @@ async def run_demo() -> Dict[str, Any]:
             _call_stock("stock:2", "B"),
         )
 
+        # Keep the completed observations on the host, separate from model inputs.
+        snapshot = evidence_rail.snapshot()
+        await invoke_ctx.fire(AgentCallbackEvent.AFTER_INVOKE)
+
         # 1) Supported claims (exact counts + allowed decimal rounding 98.537% -> 98.54%)
         pass_report = evidence_rail.verify_claims(
             [
@@ -135,7 +139,8 @@ async def run_demo() -> Dict[str, Any]:
                     fact="Zone B has 3 items.",
                     quote="Zone B has 3 items",
                 ),
-            ]
+            ],
+            snapshot=snapshot,
         )
 
         # 2) Cross-call mis-citation: claims "3 items" while citing stock:1 (which says 13)
@@ -154,12 +159,12 @@ async def run_demo() -> Dict[str, Any]:
                     source_id="stock:99",
                     fact="Zone C has 5 items.",
                 ),
-            ]
+            ],
+            snapshot=snapshot,
         )
 
-        await invoke_ctx.fire(AgentCallbackEvent.AFTER_INVOKE)
         return {
-            "recorded_source_ids": list(evidence_rail.recorded_source_ids()),
+            "recorded_source_ids": list(evidence_rail.recorded_source_ids(snapshot=snapshot)),
             "pass_case": pass_report.to_dict(),
             "review_case": review_report.to_dict(),
         }
