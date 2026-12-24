@@ -89,7 +89,10 @@ class ShellProcessRegistry:
         with self._lock:
             self._pending.discard(ticket)
 
-    def adopt(self, ticket: PendingShellSpawn, proc: ProcessHandle, owner: ProcessOwner | None) -> None:
+    def adopt(
+        self, ticket: PendingShellSpawn, proc: ProcessHandle, owner: ProcessOwner | None, *, start: bool = True,
+    ) -> None:
+        """Register a new process and its owner; pass start=False when a host launcher resumes the process."""
         with self._lock:
             if ticket.cancelled:
                 raise asyncio.CancelledError("Session stopped while its shell command was starting")
@@ -100,7 +103,8 @@ class ShellProcessRegistry:
             # Windows commands are still suspended. Make starting and stopping
             # a session mutually exclusive, including the spawn/registration gap.
             if owner is not None:
-                owner.start()
+                if start:
+                    owner.start()
                 if self._reaper is None:
                     self._reaper = threading.Thread(target=self._reap_loop, name="jiuwen-shell-reaper", daemon=True)
                     self._reaper.start()
@@ -287,8 +291,10 @@ def reserve_shell_spawn() -> PendingShellSpawn:
     return SHELL_PROCESS_REGISTRY.reserve(resolve_shell_session_id())
 
 
-def adopt_shell_process(ticket: PendingShellSpawn, proc: ProcessHandle, owner: ProcessOwner | None) -> None:
-    SHELL_PROCESS_REGISTRY.adopt(ticket, proc, owner)
+def adopt_shell_process(
+    ticket: PendingShellSpawn, proc: ProcessHandle, owner: ProcessOwner | None, *, start: bool = True,
+) -> None:
+    SHELL_PROCESS_REGISTRY.adopt(ticket, proc, owner, start=start)
 
 
 def finish_shell_spawn(ticket: PendingShellSpawn) -> None:

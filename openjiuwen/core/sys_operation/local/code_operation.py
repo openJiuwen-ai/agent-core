@@ -15,7 +15,7 @@ from openjiuwen.core.sys_operation._process_owner import (
     loop_supports_process_group_kwarg,
     wrap_posix_command,
 )
-from openjiuwen.core.sys_operation.local.process_launcher import create_process, get_process_launcher
+from openjiuwen.core.sys_operation.local.process_launcher import get_process_launcher
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
 from openjiuwen.core.sys_operation.managed_shell import wait_for_cleanup
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
@@ -97,40 +97,49 @@ class CodeOperation(BaseCodeOperation):
     async def _spawn_process(cmd: List[str], env: Dict[str, str], cwd: Optional[str]) -> asyncio.subprocess.Process:
         """Start the interpreter in an owned process tree.
 
-        Timeout and cancellation then also stop the processes the code started.
-        Ownership is the same one shell commands use: a Job Object on Windows and a
-        process group on POSIX. A bound host launcher keeps owning process startup.
+        Timeout, cancellation and session stop then also end the processes the code
+        started. Ownership is the same one shell commands use: a Job Object on Windows
+        and a process group on POSIX. A bound host launcher still decides whether and
+        when the interpreter runs; the process it creates is owned before it returns
+        to the host.
         """
-        pipes = {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE}
-        if get_process_launcher() is not None:
-            return await create_process(asyncio.create_subprocess_exec, *cmd, env=env, cwd=cwd, **pipes)
-
+        launcher = get_process_launcher()
         ticket = reserve_shell_spawn()
         owner = creation = process = None
-        try:
-            owner = create_process_owner()
-            options = owner.spawn_options() if owner is not None else {}
-            process_group = options.get("process_group")
+
+        async def spawn(*argv: str, **options: Any) -> asyncio.subprocess.Process:
+            nonlocal creation, process
+            ownership = owner.spawn_options() if owner is not None else {}
+            process_group = ownership.get("process_group")
             if process_group is not None:
                 # The helper execs without a PATH lookup, so resolve names such as "node" here.
-                executable = shutil.which(cmd[0], path=env.get("PATH", os.defpath))
+                executable = shutil.which(argv[0], path=env.get("PATH", os.defpath))
                 if executable is None:
-                    raise FileNotFoundError(cmd[0])
-                cmd = wrap_posix_command([executable, *cmd[1:]], process_group=process_group)
+                    raise FileNotFoundError(argv[0])
+                argv = wrap_posix_command([executable, *argv[1:]], process_group=process_group)
                 if not loop_supports_process_group_kwarg():
-                    options = {}
+                    ownership = {}
+            elif launcher is not None:
+                ownership = {}  # On Windows the host passes its own creation flags.
             # Shielded so that cancellation cannot lose a process before it has an owner.
-            creation = asyncio.create_task(
-                asyncio.create_subprocess_exec(*cmd, env=env, cwd=cwd, **pipes, **options)
-            )
+            creation = asyncio.create_task(asyncio.create_subprocess_exec(*argv, **options, **ownership))
             process = await asyncio.shield(creation)
             if owner is not None:
-                if process_group is not None and not options:
+                if process_group is not None and not ownership:
                     await await_posix_process_group(process.pid, process_group)
                 owner.attach(process.pid)
-                # Also resumes the command, which is created suspended on Windows.
-                adopt_shell_process(ticket, process, owner)
+                # Without a host, this also resumes the command, which is created suspended on Windows.
+                adopt_shell_process(ticket, process, owner, start=launcher is None)
             return process
+
+        try:
+            owner = create_process_owner()
+            options = {
+                "env": env, "cwd": cwd, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
+            }
+            if launcher is None:
+                return await spawn(*cmd, **options)
+            return await launcher(spawn, *cmd, **options)
         except BaseException:
             # A second cancellation would end a bare await and skip the rest; wait_for_cleanup outlasts it.
             if creation is not None and process is None:

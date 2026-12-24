@@ -11,8 +11,9 @@ import pytest
 
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
 from openjiuwen.core.sys_operation import shell_process_registry as registry_module
-from openjiuwen.core.sys_operation._process_owner import ProcessOwner
+from openjiuwen.core.sys_operation._process_owner import ProcessOwner, create_process_owner
 from openjiuwen.core.sys_operation.local import code_operation as code_module
+from openjiuwen.core.sys_operation.local.process_launcher import bind_process_launcher
 
 # The descendant appends one byte every 50 ms and gives up by itself, so a failing run leaks nothing for long.
 _DESCENDANT = """
@@ -51,6 +52,33 @@ async def _assert_stopped(heartbeat) -> None:
     assert heartbeat.stat().st_size == size, "descendant process is still running"
 
 
+@pytest.fixture(params=["direct", "host-launcher"])
+def code_launcher(request):
+    """Run the code directly, or through a host that creates it suspended and resumes it after its own checks."""
+    if request.param == "direct":
+        yield
+        return
+
+    # Keep the host's Job open through the assertions so only the runtime can stop the tree.
+    host = create_process_owner() if sys.platform == "win32" else None
+
+    async def launch(factory, *args, **options):
+        if host is None:
+            return await factory(*args, **options)
+        child = await factory(*args, **options, **host.spawn_options())
+        host.attach(child.pid)
+        host.start()
+        return child
+
+    try:
+        with bind_process_launcher(launch):
+            yield
+    finally:
+        if host is not None:
+            host.close()
+
+
+@pytest.mark.usefixtures("code_launcher")
 @pytest.mark.asyncio
 async def test_execute_code_timeout_stops_descendants(tmp_path):
     heartbeat = tmp_path / "beat"
@@ -65,6 +93,7 @@ async def test_execute_code_timeout_stops_descendants(tmp_path):
     await _assert_stopped(heartbeat)
 
 
+@pytest.mark.usefixtures("code_launcher")
 @pytest.mark.asyncio
 async def test_execute_code_cancel_stops_descendants(tmp_path):
     heartbeat = tmp_path / "beat"
@@ -78,6 +107,25 @@ async def test_execute_code_cancel_stops_descendants(tmp_path):
     await _assert_stopped(heartbeat)
 
 
+@pytest.mark.usefixtures("code_launcher")
+@pytest.mark.asyncio
+async def test_session_stop_stops_descendants(tmp_path):
+    heartbeat = tmp_path / "beat"
+    token = registry_module.set_shell_session_id("code_process_tree")
+    try:
+        task = asyncio.create_task(_code_operation().execute_code(_parent_code(heartbeat), timeout=60))
+        await _wait_for_heartbeat(heartbeat)
+
+        assert registry_module.kill_shell_processes_for_session("code_process_tree") == 1
+
+        await asyncio.wait_for(task, timeout=10)
+        await _assert_stopped(heartbeat)
+    finally:
+        registry_module.consume_shell_session_cancelled("code_process_tree")
+        registry_module.reset_shell_session_id(token)
+
+
+@pytest.mark.usefixtures("code_launcher")
 @pytest.mark.asyncio
 async def test_execute_code_stream_timeout_stops_descendants(tmp_path):
     heartbeat = tmp_path / "beat"
@@ -151,6 +199,36 @@ async def test_repeated_cancel_during_process_creation_reclaims_new_process(spaw
     owner.close.assert_called_once()
     process.kill.assert_called_once()
     assert reaped == [process.pid]
+    assert not registry._pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [False, True])
+async def test_launcher_process_is_owned_before_host_resume(spawn_runtime, monkeypatch, denied):
+    registry, owner, process = spawn_runtime
+    monkeypatch.setattr(code_module.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+
+    async def launch(factory, *args, **options):
+        child = await factory(*args, **options)
+        owner.attach.assert_called_once_with(child.pid)
+        assert registry._processes == {"session": {child}}
+        assert registry._owners == {child: owner}
+        if denied:
+            raise PermissionError("host denied startup")
+        return child
+
+    with bind_process_launcher(launch):
+        if denied:
+            with pytest.raises(PermissionError, match="host denied startup"):
+                await code_module.CodeOperation._spawn_process(["unused"], {}, None)
+            owner.close.assert_called()
+            process.wait.assert_awaited_once()
+            assert not registry._owners
+            assert not registry._processes
+        else:
+            assert await code_module.CodeOperation._spawn_process(["unused"], {}, None) is process
+            owner.close.assert_not_called()
+    owner.start.assert_not_called()  # Only the host may resume the process.
     assert not registry._pending
 
 

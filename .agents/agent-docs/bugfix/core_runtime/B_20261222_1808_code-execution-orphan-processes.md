@@ -8,6 +8,7 @@ modules:
 - openjiuwen/core/sys_operation
 files:
 - openjiuwen/core/sys_operation/local/code_operation.py
+- openjiuwen/core/sys_operation/shell_process_registry.py
 - tests/unit_tests/core/sys_operation/local/test_code_process_tree.py
 designs: []
 design_note: 让代码执行复用 shell 执行已有的进程树归属机制，属明确修复，无独立设计。
@@ -29,7 +30,11 @@ design_note: 让代码执行复用 shell 执行已有的进程树归属机制，
 
 shell 执行在启动时取得进程树归属（Windows Job Object、POSIX 进程组守护），代码执行直接调用
 `create_process`，没有归属者。终止入口 `terminate_shell_process` 对无归属进程只能结束直接子进程。
-修复为代码执行在启动时取得同一种归属。绑定了宿主 launcher 时保持原启动路径。
+修复为代码执行在启动时取得同一种归属。
+
+绑定宿主 launcher 时同样取得归属。宿主仍决定是否启动、何时恢复；子进程由传给宿主的启动函数创建，在交还宿主之前
+就已归属并登记到会话，因此宿主检查期间停止会话也能回收它。恢复进程是宿主的职责，登记时用 `start=False` 跳过，
+避免绕过宿主检查，也避免子进程已经退出时把恢复失败误报成启动失败。宿主拒绝启动时，创建方关闭归属并回收子进程。
 
 未采用 `taskkill /T` 或仅加 `start_new_session`：前者依赖父进程仍存活，后者不覆盖 Windows，
 且与现有归属机制形成两套规则。
@@ -47,6 +52,10 @@ Debian 容器，CPython 3.11）。Linux 另在 asyncio 与 uvloop 下核对进�
 CPython 3.11，Debian 容器 CPython 3.12）。同样两个环境中（Linux 含 asyncio 与 uvloop），用真实解释器在创建过程中
 和创建刚完成时各取消两次：原写法分别留下未关闭的归属和仍在运行的子进程，现都被回收。
 
+绑定宿主 launcher 时，超时、取消、流式超时和停止会话四项在保持原启动路径的写法上失败，现通过。Windows 用例让宿主
+以挂起方式创建进程、加入宿主自己的 Job 后再恢复，并在断言期间保持该 Job 打开，单独验证 SDK 的回收。
+另有替身用例核对归属和登记早于宿主恢复，以及宿主拒绝启动时的清理。未用真实的宿主安全组件验证。
+
 macOS 未验证。
 
 ## 防错模式与资料同步
@@ -59,4 +68,5 @@ API 文档 `sys_operation/code.md` 已同步超时与取消行为。
 
 - 解释器先于后代正常退出、后代仍持有输出管道时，`execute_code` 仍会等待管道关闭，本次未改变。
 - 主动脱离进程组的程序不在 POSIX 归属范围内，与 shell 执行相同。
-- 宿主 launcher 路径的进程树回收由宿主负责。
+- 宿主 launcher 不经传入的启动函数而自行创建进程时，SDK 无法取得归属，只能结束直接子进程。
+- POSIX 下宿主 launcher 不应再给启动函数传 `start_new_session`：子进程要加入同一会话内的归属进程组。
