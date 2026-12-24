@@ -1,4 +1,4 @@
-# coding: utf-8
+﻿# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """The DSL primitives: ``agent / parallel / pipeline / map_parallel /
@@ -1741,13 +1741,10 @@ class AgentSession:
                 model_cls=model_cls,
                 correlation_id=correlation_id,
             )
-<<<<<<< HEAD
             commit_ctx = _TurnCommitContext(
                 key=ks, sig=sig, prompt=prompt, opts=opts, model_cls=model_cls,
             )
             call_result = await self._drive(rt, req, commit_ctx=commit_ctx)
-=======
-            call_result = await self._drive(rt, req)
             if self._sid is not None and plan:
                 can_discard = getattr(rt.backend, "discard_unsubmitted_session", None)
                 if not call_result.succeeded and callable(can_discard) and await can_discard(self._sid):
@@ -1757,7 +1754,6 @@ class AgentSession:
                     rt.spawn_count -= 1
                 else:
                     self._remember(opts)
->>>>>>> 2092dafed (feat(swarm): resolve workflow experts through the host catalog)
             if not call_result.succeeded:
                 who = "human" if self._human else "agent"
                 label = opts.get("label") or who
