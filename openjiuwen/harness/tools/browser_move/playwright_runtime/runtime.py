@@ -414,6 +414,32 @@ def _contains_any_token(value: str, tokens: Iterable[str]) -> bool:
     return False
 
 
+def _model_failure_diagnostic_text(exception: Exception | None) -> str:
+    """Collect diagnostic text that may be hidden behind a localized user message."""
+    parts: list[str] = []
+    current: BaseException | None = exception
+    visited: set[int] = set()
+    while isinstance(current, BaseException) and id(current) not in visited:
+        visited.add(id(current))
+        parts.append(str(current))
+        template = getattr(current, "_template_message", None)
+        if isinstance(template, str) and template:
+            parts.append(template)
+        params = getattr(current, "params", None)
+        if isinstance(params, dict):
+            error_msg = params.get("error_msg")
+            if error_msg:
+                parts.append(str(error_msg))
+        message = getattr(current, "message", None)
+        if isinstance(message, str) and message:
+            parts.append(message)
+        cause = getattr(current, "cause", None)
+        if not isinstance(cause, BaseException):
+            cause = current.__cause__
+        current = cause if isinstance(cause, BaseException) else None
+    return "\n".join(parts)
+
+
 def _has_non_empty_mapping_value(
     value: Dict[str, Any],
     keys: Iterable[str],
@@ -3233,7 +3259,11 @@ class BrowserRuntimeRail(AgentRail):
                             "retryable": True, "finish_reason": details["finish_reason"],
                             "output_tokens": details["output_tokens"]}
             current = getattr(current, "cause", None) or current.__cause__
-        if "llm repeated stream output detected" in message:
+        diagnostic = _model_failure_diagnostic_text(exception).lower()
+        if (
+            "llm repeated stream output detected" in message
+            or "llm repeated stream output detected" in diagnostic
+        ):
             code, source, stage, retryable = "model_repeated_output", "model", "stream", False
         elif "first_chunk" in message or "first_token" in message:
             code, source, stage, retryable = "model_first_chunk_timeout", "client", "first_chunk", True
