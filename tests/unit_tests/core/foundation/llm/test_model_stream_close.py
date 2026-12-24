@@ -213,13 +213,14 @@ async def test_chat_stream_stopped_early_closes_response_but_keeps_shared_client
     await OpenAIModelClient.aclose()
     model = _build_model()
     try:
+        shared_client = model._client._create_async_openai_client()
         async with aclosing(model.stream(messages=[UserMessage(content="hi")])) as chunks:
             async for _ in chunks:
                 break
 
         # Closed at once, not when the abandoned stream is garbage collected.
         assert bodies[0].closed is True
-        (shared_client,) = OpenAIModelClient._client_cache.values()
+        assert model._client._create_async_openai_client() is shared_client
         assert shared_client.is_closed() is False
     finally:
         await OpenAIModelClient.aclose()
