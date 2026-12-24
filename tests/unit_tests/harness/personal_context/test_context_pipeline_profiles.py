@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, cast
@@ -105,12 +106,18 @@ def _processing_batch(item_count: int) -> FetchBatch:
     return FetchBatch(batch_id="batch-processing", items=items)
 
 
-def _exhausted_agent_result(sandbox_path: Path, validate_result: Any) -> None:
+def _exhausted_agent_result(sandbox_path: Path, validate_result: Any, sources: list[dict]) -> None:
     """Simulate the runner boundary after its correction budget is exhausted.
 
-    The real runner's same-session repair and clean redo are tested separately.
-    These pipeline routing fixtures still require an actual quality validator.
+    The real runner's same-session repair, clean redo and no-change semantic
+    review are tested separately. This creates an actual, source-attributable
+    invalid page so the validator exercises the existing downgrade routing.
     """
+    folder = sandbox_path / "context" / "invalid-fixture"
+    folder.mkdir(exist_ok=True)
+    links = "\n".join(f"[source](../../source-meta/{item['source_id']}.md)" for item in sources)
+    (folder / "invalid.md").write_text(f"# Draft\n\n{links}\n\n# Duplicate H1\n", encoding="utf-8")
+    context_pipeline._render_context_navigation(sandbox_path / "context")
     errors = validate_result("done", sandbox_path)
     assert errors
     raise build_error(
@@ -1153,7 +1160,7 @@ async def test_agent_publication_does_not_prepend_source_title_to_agent_page_h1(
 
 
 @pytest.mark.asyncio
-async def test_filesystem_agent_noop_for_non_empty_run_is_repairable_and_falls_back(
+async def test_filesystem_agent_noop_reaches_independent_review_without_forced_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1175,7 +1182,10 @@ async def test_filesystem_agent_noop_for_non_empty_run_is_repairable_and_falls_b
     validation_errors: list[str] = []
 
     async def noop_agent(*, sandbox_path: Path, validate_result: Any, **kwargs: object) -> str:
-        del kwargs
+        assert {key: value for key, value in kwargs["audit_sources"][0].items() if key != "source_id"} == {
+            "logical_id": "notes/one", "revision_id": "rev-1", "title": "One",
+        }
+        kwargs["audit_outcome"].update(started=True, completed=True, failed_ids=set())
         errors = validate_result("done", sandbox_path)
         validation_errors.extend(errors)
         if errors:
@@ -1223,11 +1233,10 @@ async def test_filesystem_agent_noop_for_non_empty_run_is_repairable_and_falls_b
         batch=_batch(),
     )
 
-    assert result == "balanced"
-    assert len(validation_errors) == 1
-    assert validation_errors[0].endswith("agent did not add or update any Context knowledge page")
-    source_page = next(iter(context_pipeline._managed_pages_by_source(sandbox / "context").values()))
-    assert "Balanced filesystem summary." in source_page.read_text(encoding="utf-8")
+    assert result == "agent"
+    assert validation_errors == []
+    assert not _FakeDirectModel.instances
+    assert (sandbox / "context" / "topics" / "existing.md").read_text(encoding="utf-8") == "# Existing\n\nExisting knowledge.\n"
 
 
 @pytest.mark.asyncio
@@ -1819,7 +1828,7 @@ async def test_filesystem_production_prompt_bounds_deleted_ids_documents_and_tit
         assert "Do not leave links to planned pages that you did not create" in prompt
         assert "perform one lightweight check of the internal Context links" in prompt
         assert "exactly one top-level # heading outside fenced code blocks" in prompt
-        assert "Use only read_file, write_file, edit_file, glob, list_files, grep, and move_path" in prompt
+        assert "Use only read_file, write_file, edit_file, glob, list_files, grep, move_path, and recluster_context" in prompt
         assert "Only description.md and directories may exist directly under context/" in prompt
         assert "Before choosing or creating a page path, use list_files" in prompt
         assert "Organize knowledge by topic across providers" in prompt
@@ -3622,7 +3631,7 @@ async def test_agent_to_balanced_cannot_move_new_readable_page_back_into_full_le
     )
 
     async def failed_agent(**kwargs: object) -> str:
-        _exhausted_agent_result(kwargs["sandbox_path"], kwargs["validate_result"])
+        _exhausted_agent_result(kwargs["sandbox_path"], kwargs["validate_result"], kwargs["audit_sources"])
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     _FakeDirectModel.instances.clear()
@@ -3726,7 +3735,7 @@ async def test_agent_to_balanced_keeps_legal_rules_route_instead_of_leaving_empt
     assert ranked[0][1] < context_pipeline._SEMANTIC_ACCEPT_FLOOR
 
     async def failed_agent(**kwargs: object) -> str:
-        _exhausted_agent_result(kwargs["sandbox_path"], kwargs["validate_result"])
+        _exhausted_agent_result(kwargs["sandbox_path"], kwargs["validate_result"], kwargs["audit_sources"])
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     _FakeDirectModel.instances.clear()
@@ -4543,7 +4552,7 @@ async def test_agent_originated_fallback_preserves_over_capacity_existing_paths(
     )
 
     async def failed_agent(*, sandbox_path: Path, **kwargs: object) -> str:
-        _exhausted_agent_result(sandbox_path, kwargs["validate_result"])
+        _exhausted_agent_result(sandbox_path, kwargs["validate_result"], kwargs["audit_sources"])
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     _FakeDirectModel.instances.clear()
@@ -5085,7 +5094,7 @@ async def test_agent_fallback_preserves_every_baseline_path_and_uses_page_metada
     monkeypatch.setattr(context_pipeline, "_validate_context_partition_integrity", track_partition_validation)
 
     async def failed_agent(*, sandbox_path: Path, **kwargs: object) -> str:
-        _exhausted_agent_result(sandbox_path, kwargs["validate_result"])
+        _exhausted_agent_result(sandbox_path, kwargs["validate_result"], kwargs["audit_sources"])
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     _FakeDirectModel.instances.clear()
@@ -5403,7 +5412,7 @@ async def test_filesystem_rules_fallback_discards_failed_candidate(
             "failed Agent candidate\n[[ref:0]]\n",
             encoding="utf-8",
         )
-        _exhausted_agent_result(sandbox_path, kwargs["validate_result"])
+        _exhausted_agent_result(sandbox_path, kwargs["validate_result"], kwargs["audit_sources"])
 
     async def failed_balanced(**kwargs: object) -> tuple[set[str], int]:
         del kwargs
@@ -6254,7 +6263,7 @@ async def test_materialized_source_is_copied_once_and_not_exposed_to_balanced_fa
         for _ in range(2):
             observed_contents.append((sandbox_path / "materialized-source" / "README.md").read_bytes())
             validate_result("invalid", sandbox_path)
-        _exhausted_agent_result(sandbox_path, validate_result)
+        _exhausted_agent_result(sandbox_path, validate_result, kwargs["audit_sources"])
 
     original_balanced = service._filesystem_balanced_model_attempt
     _FakeDirectModel.instances.clear()
@@ -6285,12 +6294,14 @@ async def test_materialized_source_is_copied_once_and_not_exposed_to_balanced_fa
     monkeypatch.setattr(context_pipeline, "_materialize_candidate_source", materialize_once)
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", fail_agent_with_two_validations)
     monkeypatch.setattr(service, "_filesystem_balanced_model_attempt", balanced_success)
+    source_id = _write_atomic_source(service._source_meta_root, locator="file:///notes/one")
 
     profile = await service._filesystem_with_fallback(
         run_id="run-progress",
         processed=processed,
         sandbox=sandbox,
         batch=batch,
+        source_ids_by_logical_id={"notes/one": source_id},
     )
 
     assert profile == "balanced"
@@ -6973,7 +6984,11 @@ async def test_pcs_migration_partial_publish_cursor_rechecks_only_unfinished_fil
         })
         _pcs_migration_move_group(kwargs)
         (root / "主题丙" / "description.md").write_text("# 主题丙\n\n- [旧页](旧页.md)\n", encoding="utf-8")
-        kwargs["validate_result"]("done", kwargs["sandbox_path"])
+        try:
+            kwargs["validate_result"]("done", kwargs["sandbox_path"])
+        except BaseError as error:
+            assert kwargs["recover_result"](error)
+        kwargs["audit_outcome"].update(started=True, completed=True, failed_ids={retry_id})
         return "done"
 
     async def repair(**kwargs: Any) -> str:
@@ -7054,7 +7069,11 @@ async def test_pcs_migration_rollback_cannot_acknowledge_a_restored_deletion(
             "主题乙/description.md": "# 主题乙\n\n- [新页](新页.md)\n",
             "主题乙/新页.md": "# 新页\n\n独立采集成果。[[ref:0]]\n",
         })
-        kwargs["validate_result"]("done", kwargs["sandbox_path"])
+        try:
+            kwargs["validate_result"]("done", kwargs["sandbox_path"])
+        except BaseError as error:
+            assert kwargs["recover_result"](error)
+        kwargs["audit_outcome"].update(started=True, completed=True, failed_ids=set())
         return "done"
 
     prepare = service._prepare_run_finish_io
@@ -7080,6 +7099,64 @@ async def test_pcs_migration_rollback_cannot_acknowledge_a_restored_deletion(
     assert deleted in (context / "主题甲" / "托管页.md").read_text(encoding="utf-8")
     assert not (context / "主题丙").exists()
     assert (context / "主题乙" / "新页.md").is_file()
+
+
+@pytest.mark.asyncio
+async def test_pipeline_requests_loop_turn_only_from_background(monkeypatch) -> None:
+    loop = asyncio.get_running_loop()
+    owner = threading.get_ident()
+    calls = []
+    original = loop.call_soon_threadsafe
+
+    def record(callback, *args, **kwargs):
+        if isinstance(getattr(callback, "__self__", None), threading.Event):
+            calls.append(threading.get_ident())
+        return original(callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_soon_threadsafe", record)
+    checkpoint = context_pipeline._make_background_turn()
+    checkpoint()
+    assert not calls
+    token = context_pipeline._background_turn.set(checkpoint)
+    try:
+        await asyncio.to_thread(
+            context_pipeline._capacity_constrained_clusters,
+            {"a": {"word": 1.0}, "b": {"word": 1.0}}, max_members=2, target_members=2,
+        )
+    finally:
+        context_pipeline._background_turn.reset(token)
+    assert calls and owner not in calls
+
+
+def test_description_split_preserves_navigation_sources_only_on_verified_pages(tmp_path: Path) -> None:
+    start = _pcs_migration_context(tmp_path / "original", ("主题甲", "主题乙"))
+    sources = start.parent / "source-meta"
+    source = _write_atomic_source(sources, locator="file:///notes/old.md")
+    page = "主题甲/原页.md"
+    moved = "主题乙/新页.md"
+    description = "主题甲/description.md"
+    link = _source_link(page_relative=page, final_context_root=start, source_root=sources, source_id=source)
+    nav = f"{context_pipeline._DIRECTORY_DESCRIPTION_START}\n[原页](原页.md)\n{context_pipeline._DIRECTORY_DESCRIPTION_END}"
+    _write_context_pages(start, {description: f"# 甲\n\n{nav}\n", page: f"# 原页\n\n{link}\n"})
+    candidate = tmp_path / "candidate"
+    _write_context_pages(candidate, {description: "# 甲\n", moved: f"# 新页\n\n{link}\n"})
+    args = dict(
+        baseline_root=start, context_root=candidate, final_context_root=start, source_root=sources,
+        original_relative=description, target=description, moves={page: moved},
+    )
+    assert context_pipeline._agent_move_keeps_sources(**args)
+    _write_context_pages(candidate, {page: f"# 原页\n\n{link}\n"})
+    assert not context_pipeline._agent_move_keeps_sources(**{**args, "moves": {"other.md": moved}})
+    (candidate / page).unlink()
+    other = "主题甲/推荐.md"
+    related = f"{context_pipeline._RELATED_START}\n[推荐](推荐.md)\n{context_pipeline._RELATED_END}"
+    _write_context_pages(start, {description: f"# 甲\n\n{nav}\n\n{related}\n", other: f"# 推荐\n\n{link}\n"})
+    assert not context_pipeline._agent_move_keeps_sources(**{**args, "moves": {other: moved}})
+    (start / description).write_text(f"# 甲\n\n{link}\n\n{nav}\n", encoding="utf-8")
+    assert not context_pipeline._agent_move_keeps_sources(**args)
+    (start / description).write_text(f"# 甲\n\n{nav}\n", encoding="utf-8")
+    (candidate / moved).write_text("# 新页\n", encoding="utf-8")
+    assert not context_pipeline._agent_move_keeps_sources(**args)
 
 
 def test_pcs_migration_source_attribution_cannot_be_bypassed_by_a_move_record(tmp_path: Path) -> None:
@@ -7114,3 +7191,60 @@ def test_pcs_migration_source_attribution_cannot_be_bypassed_by_a_move_record(tm
     with pytest.raises(BaseError, match="lost the sources") as raised:
         _pcs_migration_candidate(start, candidate, sources, moves=moves)
     assert raised.value.details["organization_diagnostic"]["reason"] == "move_sources_lost"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["rules", "balanced", "agent"])
+async def test_publication_allows_loop_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str,
+) -> None:
+    from openjiuwen.harness.personal_context import _publication, context_guidance
+
+    service = ContextPipelineService(home=tmp_path, config=_config(profile), input_queue=asyncio.Queue())
+    sandbox = tmp_path / "sandbox"
+    root = sandbox / "context"
+    (root / "topic").mkdir(parents=True)
+    source_root = tmp_path / "workspace" / "source-meta"
+    source_id = _write_atomic_source(source_root)
+    link = _source_link(
+        page_relative="topic/note.md", final_context_root=tmp_path / "workspace" / "context",
+        source_root=source_root, source_id=source_id,
+    )
+    (root / "description.md").write_text("# Context\n\n- [Topic](topic/description.md)\n", encoding="utf-8")
+    (root / "topic/description.md").write_text("# Topic\n\n- [Note](note.md)\n", encoding="utf-8")
+    (root / "topic/note.md").write_text(f"# Note\n\nBody.\n\n{link}\n", encoding="utf-8")
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    observed = set()
+
+    def guard(module: Any, name: str) -> None:
+        original = getattr(module, name)
+
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            # Check before waiting so a direct call on the loop fails immediately.
+            assert threading.get_ident() != loop_thread, name
+            if name not in observed:
+                heartbeat = threading.Event()
+                loop.call_soon_threadsafe(heartbeat.set)
+                heartbeat.wait()
+                observed.add(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, checked)
+
+    checks = {
+        context_pipeline: ("_related_page_fields", "_related_rankings", "_render_context_navigation",
+                           "_validate_candidate", "_validate_reference_graph"),
+        context_guidance: ("try_refresh_guidance",),
+        _publication: ("commit_publication",),
+    }
+    for module, names in checks.items():
+        for name in names:
+            guard(module, name)
+    await service._publish_processed(
+        service_id="local", run_id="publish", batch=_batch(), sandbox=sandbox, alias_targets={},
+        processed={"_filesystem_candidate_prepared": True, "_filesystem_candidate_profile": profile,
+                   "_agent_changed_context_paths": {"topic/note.md", "topic/description.md", "description.md"}},
+    )
+    assert observed == {name for names in checks.values() for name in names}
+    assert "Body." in (tmp_path / "workspace" / "context" / "topic/note.md").read_text(encoding="utf-8")

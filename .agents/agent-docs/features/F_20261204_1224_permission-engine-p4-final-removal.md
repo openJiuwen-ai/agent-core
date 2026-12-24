@@ -20,7 +20,7 @@ design_note: "无独立 D：主 agent 裁决走方案 a（ask_presentation 原�
 
 ## 关联依据
 
-- 上批：[F_20261204_1005_permission-engine-p4-partial-removal](F_20261204_1005_permission-engine-p4-partial-removal.md)
+- 上批：[F_20261204_1005_permission-engine-p4-partial-removal](../feature-impl/F_20261204_1005_permission-engine-p4-partial-removal.md)
   的停止项 1（ask_presentation）、停止项 3（patterns 过渡块）本批全部完成。
 - 日期：2026-12-04。分支 restruct_dev_1203，未提交。
 - 方案裁决：主 agent 选方案 a——ask_presentation 原样迁入 core 宿主侧，只换数据

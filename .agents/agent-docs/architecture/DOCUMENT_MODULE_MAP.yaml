@@ -220,16 +220,16 @@ documents:
     references:
       openjiuwen/extensions/tracer_otel: {disposition: mapped, targets: *id002, reason: legacy-tracing 作为 observability 的逻辑子模块。observability 表达观测能力分类；父子关系不表示两套观测栈实现合并或共用 provider。}
       openjiuwen/harness_providers: {disposition: mapped, targets: [harness], reason: 原登记已把共享 factory/io_adapter/telemetry 等文件归 harness，具体 Claude/Codex/DSH 归 external-harness。可按本文正文与 files 做文档级拆分，不能把整个根目录做成单一全局别名。}
-  features/F_20261104_1720_tool-execution-environment.md:
-    source_sha256: 4529f26cff01b60804ddc4f4884ee70545090b2e923ed85cee7ba9522c443dfa
+  feature-impl/F_20261104_1720_tool-execution-environment.md:
+    source_sha256: 2e229035e8a0ff5560b551179519b4ba6ad240a771bc68db3c88fea88fb5edec
     references:
       core/sys_operation: {disposition: mapped, targets: [system-operations], reason: 新增 system-operations，父级 agent-foundation；负责统一文件、命令和代码执行接口及本地、沙箱执行环境适配。local/ 与 sandbox/ 作为实现范围，不另设逻辑子模块。}
-  features/F_20261104_2034_converge-tpot-attr-key.md:
-    source_sha256: 5ad97f0f278b420dd4aacd8148b70f3c07d5f141856794c879c2040b8c1e4c2d
+  feature-impl/F_20261104_2034_converge-tpot-attr-key.md:
+    source_sha256: fdfc5d656f0bbafa9fc9c89a28a43518516b77b030e4034eeb3a3bc135267f3b
     references:
       openjiuwen/extensions/tracer_otel: {disposition: mapped, targets: *id002, reason: legacy-tracing 作为 observability 的逻辑子模块。observability 表达观测能力分类；父子关系不表示两套观测栈实现合并或共用 provider。}
-  features/F_20261105_1405_otel-decorator-llm-telemetry.md:
-    source_sha256: 6cb765d358f369674e445d8700c46fd2ffb2f9a68aa25c88af74bdbbde7b36bc
+  feature-impl/F_20261105_1405_otel-decorator-llm-telemetry.md:
+    source_sha256: 82f640d2c94b1f9fab9485d772e3d7c0102c9074fe7bd145e876fa693b93f453
     references:
       core.session.tracer: {disposition: mapped, targets: [session], reason: 正文与 files 明确是 openjiuwen/core/session/tracer/decorator.py；可先归一化 Python 命名空间，再复用原 session 目录登记。仅作为历史关联，不合并两套 OTel 栈。}
       core.runner.resources_manager: {disposition: mapped, targets: [resource-management], reason: 新增 resource-management，父级 agent-foundation，承接 Runner 公共运行资源的注册、获取、移除与标签管理；相关遥测文档中的资源管理声明关联此模块。}

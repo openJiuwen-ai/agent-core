@@ -56,8 +56,51 @@ def test_vision_request_ignores_system_proxy(monkeypatch):
 
     assert result == "visible text"
     assert captured["http_options"]["trust_env"] is False
+    assert captured["http_options"]["verify"] is True
     assert isinstance(captured["http_options"]["timeout"], httpx.Timeout)
     assert isinstance(captured["openai_options"]["http_client"], FakeHttpClient)
+
+
+def test_vision_request_honors_verify_ssl_false(monkeypatch):
+    captured = {}
+
+    class FakeHttpClient:
+        def __init__(self, **kwargs):
+            captured["http_options"] = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def fake_openai(**_kwargs):
+        return SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **_kwargs: SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content="visible text"))]
+                    )
+                )
+            )
+        )
+
+    monkeypatch.setattr("httpx.Client", FakeHttpClient)
+    monkeypatch.setattr("openjiuwen.harness.tools.multimodal.vision.OpenAI", fake_openai)
+    config = VisionModelConfig(
+        api_key="test-key",
+        base_url="https://example.com/v1",
+        model="mock-model",
+        verify_ssl=False,
+    )
+
+    _invoke_chat_completion(
+        config,
+        "Read this",
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+    )
+
+    assert captured["http_options"]["verify"] is False
 
 
 def test_visual_tool_optional_async_caller_preserves_tool_flow(monkeypatch):
@@ -291,9 +334,20 @@ def test_vision_model_config_from_env(monkeypatch):
     monkeypatch.setenv("VISION_BASE_URL", "https://openrouter.ai/api/v1")
     monkeypatch.delenv("VISION_MODEL", raising=False)
     monkeypatch.delenv("VISION_MODEL_NAME", raising=False)
+    monkeypatch.delenv("VISION_SSL_VERIFY", raising=False)
 
     config = VisionModelConfig.from_env()
 
     assert config.api_key == "vision-key"
     assert config.base_url == "https://openrouter.ai/api/v1"
     assert config.model == "google/gemini-2.5-pro"
+    assert config.verify_ssl is True
+
+
+def test_vision_model_config_from_env_can_disable_ssl_verify(monkeypatch):
+    monkeypatch.setenv("VISION_API_KEY", "vision-key")
+    monkeypatch.setenv("VISION_SSL_VERIFY", "false")
+
+    config = VisionModelConfig.from_env()
+
+    assert config.verify_ssl is False

@@ -2988,3 +2988,147 @@ async def test_has_open_tasks_counts_only_non_terminal_tasks(task_manager):
         ]
     )
     assert await task_manager.has_open_tasks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.usefixtures("member2")
+@pytest.mark.parametrize(
+    "departed_status",
+    [MemberStatus.SHUTDOWN.value, MemberStatus.SHUTDOWN_REQUESTED.value],
+)
+async def test_claim_rejects_departed_member_and_keeps_task_pending(
+    task_manager, db, message_bus, departed_status
+):
+    """Shut-down or shutting-down members cannot claim new tasks (#4132)."""
+    task = await task_manager.add(title="job", content="work")
+    assert await db.member.update_member_status(
+        "member1", "test_team", MemberStatus.SHUTDOWN_REQUESTED.value
+    )
+    if departed_status == MemberStatus.SHUTDOWN.value:
+        assert await db.member.update_member_status("member1", "test_team", departed_status)
+
+    result = await task_manager.claim(task.task_id)
+    assert not result.ok
+    assert departed_status in result.reason
+
+    after = await task_manager.get(task.task_id)
+    assert after.status == TaskStatus.PENDING.value
+    assert after.assignee is None
+
+    # Another active member can still claim the untouched task.
+    other_manager = TeamTaskManager(
+        team_name="test_team",
+        member_name="member2",
+        db=db,
+        messager=message_bus,
+    )
+    other_claim = await other_manager.claim(task.task_id)
+    assert other_claim.ok, other_claim.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize(
+    "departed_status",
+    [MemberStatus.SHUTDOWN.value, MemberStatus.SHUTDOWN_REQUESTED.value],
+)
+async def test_start_task_and_assigned_claim_reject_departed_member(
+    task_manager, db, departed_status
+):
+    """Pre-assigned PENDING tasks cannot be started or claimed after member shutdown (#4132)."""
+    graph = await task_manager.add_graph(
+        [TaskGraphSpec(title="scheduled", content="c", task_id="sched-1", assignee="member1")]
+    )
+    assert graph.ok
+    assert await db.member.update_member_status(
+        "member1", "test_team", MemberStatus.SHUTDOWN_REQUESTED.value
+    )
+    if departed_status == MemberStatus.SHUTDOWN.value:
+        assert await db.member.update_member_status("member1", "test_team", departed_status)
+
+    start_res = await task_manager.start_task("sched-1")
+    assert not start_res.ok
+    assert departed_status in start_res.reason
+
+    claim_res = await task_manager.claim("sched-1")
+    assert not claim_res.ok
+    assert departed_status in claim_res.reason
+
+    after = await task_manager.get("sched-1")
+    assert after.status == TaskStatus.PENDING.value
+    assert after.assignee == "member1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_start_task_still_allows_dormant_member(task_manager, db):
+    """DORMANT members are not departed and remain eligible for scheduled start_task."""
+    graph = await task_manager.add_graph(
+        [TaskGraphSpec(title="wake", content="c", task_id="wake-1", assignee="member1")]
+    )
+    assert graph.ok
+    assert await db.member.update_member_status(
+        "member1", "test_team", MemberStatus.SHUTDOWN_REQUESTED.value
+    )
+    assert await db.member.update_member_status(
+        "member1", "test_team", MemberStatus.DORMANT.value
+    )
+
+    start_res = await task_manager.start_task("wake-1")
+    assert start_res.ok, start_res.reason
+    after = await task_manager.get("wake-1")
+    assert after.status == TaskStatus.IN_PROGRESS.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_claim_rejects_when_shutdown_requested_interleaves_before_cas(
+    task_manager, db, monkeypatch
+):
+    """Atomic DAO guard blocks claim if SHUTDOWN_REQUESTED lands after get_member."""
+    task = await task_manager.add(title="race-job", content="unassigned work")
+    orig_claim_task = db.task.claim_task
+
+    async def interleaving_claim(task_id: str, member_name: str, **kwargs):
+        assert await db.member.update_member_status(
+            "member1", "test_team", MemberStatus.SHUTDOWN_REQUESTED.value
+        )
+        return await orig_claim_task(task_id, member_name, **kwargs)
+
+    monkeypatch.setattr(db.task, "claim_task", interleaving_claim)
+    res = await task_manager.claim(task.task_id)
+    assert not res.ok
+    assert MemberStatus.SHUTDOWN_REQUESTED.value in res.reason
+
+    after = await task_manager.get(task.task_id)
+    assert after.status == TaskStatus.PENDING.value
+    assert after.assignee is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_start_task_and_assigned_claim_reject_interleaved_shutdown_request(
+    task_manager, db, monkeypatch
+):
+    """Atomic DAO guard blocks start_task and pre-assigned claim under interleaved shutdown."""
+    graph = await task_manager.add_graph(
+        [TaskGraphSpec(title="race-sched", content="c", task_id="race-sched-1", assignee="member1")]
+    )
+    assert graph.ok
+    orig_start_task = db.task.start_task
+
+    async def interleaving_start(task_id: str, member_name: str, **kwargs):
+        assert await db.member.update_member_status(
+            "member1", "test_team", MemberStatus.SHUTDOWN_REQUESTED.value
+        )
+        return await orig_start_task(task_id, member_name, **kwargs)
+
+    monkeypatch.setattr(db.task, "start_task", interleaving_start)
+    start_res = await task_manager.start_task("race-sched-1")
+    assert not start_res.ok
+    assert MemberStatus.SHUTDOWN_REQUESTED.value in start_res.reason
+
+    after = await task_manager.get("race-sched-1")
+    assert after.status == TaskStatus.PENDING.value
+    assert after.assignee == "member1"

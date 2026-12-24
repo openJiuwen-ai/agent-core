@@ -1836,3 +1836,48 @@ async def test_fs_read_default_encoding_stays_utf8(sys_op, work_dir):
     result = await sys_op.fs().read_file(path=file_path)
     assert result.code != StatusCode.SUCCESS.code
     assert "utf-8" in result.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_fs_transfer_rejects_sandbox_escape_on_local_side(sys_op, work_dir, tmp_path):
+    """upload/download must enforce restrict_to_sandbox on the local-side path too."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_src = outside_dir / "secret.txt"
+    outside_src.write_text("SECRET", encoding="utf-8")
+
+    upload_res = await sys_op.fs().upload_file(local_path=str(outside_src), target_path="leak.txt")
+    assert upload_res.code == StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR.code
+    assert "Access denied" in upload_res.message
+    assert not (Path(work_dir) / "leak.txt").exists()
+
+    stream_upload_chunks = []
+    async for chunk in sys_op.fs().upload_file_stream(
+        local_path=str(outside_src), target_path="leak_stream.txt"
+    ):
+        stream_upload_chunks.append(chunk)
+    assert len(stream_upload_chunks) == 1
+    assert stream_upload_chunks[0].code == StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR.code
+    assert "Access denied" in stream_upload_chunks[0].message
+    assert not (Path(work_dir) / "leak_stream.txt").exists()
+
+    await sys_op.fs().write_file("source.txt", "sandbox content", prepend_newline=False)
+    outside_nested = outside_dir / "nested" / "target.txt"
+    download_res = await sys_op.fs().download_file(
+        source_path="source.txt", local_path=str(outside_nested), create_parent_dirs=True
+    )
+    assert download_res.code == StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR.code
+    assert "Access denied" in download_res.message
+    assert not outside_nested.exists()
+    assert not outside_nested.parent.exists()
+
+    stream_download_chunks = []
+    async for chunk in sys_op.fs().download_file_stream(
+        source_path="source.txt", local_path=str(outside_nested), create_parent_dirs=True
+    ):
+        stream_download_chunks.append(chunk)
+    assert len(stream_download_chunks) == 1
+    assert stream_download_chunks[0].code == StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR.code
+    assert "Access denied" in stream_download_chunks[0].message
+    assert not outside_nested.exists()
+    assert not outside_nested.parent.exists()

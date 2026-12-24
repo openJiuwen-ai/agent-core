@@ -107,7 +107,7 @@ class VideoUnderstandingTool(Tool):
                 api_key=vision_model_config.api_key,
                 api_base=vision_model_config.base_url,
                 max_retries=vision_model_config.max_retries,
-                verify_ssl=False,
+                verify_ssl=vision_model_config.verify_ssl,
             )
 
     async def invoke(

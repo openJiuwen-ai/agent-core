@@ -29,6 +29,7 @@ from openjiuwen.agent_evolving import (
     SingleDimUpdater,
     Trainer,
     TuneConstant,
+    require_higher_mean_score,
 )
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.single_agent import ReActAgentEvolve, ReActAgentConfig, AgentCard
@@ -204,6 +205,8 @@ def main() -> None:
         resume_from=os.path.join(ckpt_dir, "latest.json"),
         checkpoint_every_n_epochs=1,
         checkpoint_on_improve=True,
+        # Keep an update only when the mean validation score improves.
+        admission=require_higher_mean_score,
     )
 
     # =========================================================

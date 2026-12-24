@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
@@ -1471,6 +1473,97 @@ def test_resolve_deep_agent_parts_adds_rl_online_rail_from_env(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("env_value", [None, "", "0", "false", "off", "no"])
+async def test_deep_agent_skips_online_rail_import_and_warning_when_disabled(
+    monkeypatch,
+    env_value: Optional[str],
+) -> None:
+    """When USE_RL_ONLINE_RAIL is disabled, DeepAgent must not import agent_rl or warn."""
+    from openjiuwen.harness import deep_agent as deep_agent_mod
+
+    if env_value is None:
+        monkeypatch.delenv("USE_RL_ONLINE_RAIL", raising=False)
+    else:
+        monkeypatch.setenv("USE_RL_ONLINE_RAIL", env_value)
+
+    for mod_name in list(sys.modules):
+        if mod_name == "openjiuwen.agent_evolving.agent_rl.online" or mod_name.startswith(
+            "openjiuwen.agent_evolving.agent_rl.online."
+        ):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    real_import = builtins.__import__
+    blocked_attempts: List[str] = []
+
+    def _blocking_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+        if name == "openjiuwen.agent_evolving.agent_rl.online" or name.startswith(
+            "openjiuwen.agent_evolving.agent_rl.online."
+        ):
+            blocked_attempts.append(name)
+            raise ModuleNotFoundError("No module named 'redis'", name="redis")
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_import)
+    deep_warning = MagicMock()
+    monkeypatch.setattr(deep_agent_mod.logger, "warning", deep_warning)
+
+    agent = create_deep_agent(
+        model=_create_dummy_model(),
+        enable_sys_operation=False,
+        enable_security_rail=False,
+        enable_model_anomaly_detection_rail=False,
+        enable_tool_resilience_rail=False,
+        enable_read_image_multimodal=False,
+        enable_task_loop=False,
+        auto_create_workspace=False,
+    )
+    await agent.ensure_initialized()
+    await agent.ensure_initialized()
+
+    assert blocked_attempts == []
+    deep_warning.assert_not_called()
+
+
+def test_deep_agent_warns_when_online_training_enabled_but_factory_unavailable(
+    monkeypatch,
+) -> None:
+    """When USE_RL_ONLINE_RAIL is enabled and optional deps are missing, DeepAgent warns."""
+    from openjiuwen.harness import deep_agent as deep_agent_mod
+
+    monkeypatch.setenv("USE_RL_ONLINE_RAIL", "1")
+    for mod_name in list(sys.modules):
+        if mod_name == "openjiuwen.agent_evolving.agent_rl.online" or mod_name.startswith(
+            "openjiuwen.agent_evolving.agent_rl.online."
+        ):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    real_import = builtins.__import__
+
+    def _blocking_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+        if name == "openjiuwen.agent_evolving.agent_rl.online" or name.startswith(
+            "openjiuwen.agent_evolving.agent_rl.online."
+        ):
+            raise ModuleNotFoundError("No module named 'redis'", name="redis")
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_import)
+    deep_warning = MagicMock()
+    monkeypatch.setattr(deep_agent_mod.logger, "warning", deep_warning)
+
+    agent = DeepAgent(AgentCard(name="deep", description="test"))
+    agent.configure(
+        DeepAgentConfig(
+            enable_task_loop=False,
+            enable_read_image_multimodal=False,
+            auto_create_workspace=False,
+        )
+    )
+
+    deep_warning.assert_called_once()
+    assert "online training rail factory unavailable" in deep_warning.call_args[0][0]
+
+
+@pytest.mark.asyncio
 async def test_hot_reconfigure_preserves_task_tool_from_subagent_rail() -> None:
     tool = _build_tool_card("factory_tool")
     subagent = SubAgentConfig(
@@ -1905,6 +1998,45 @@ def test_create_subagent_forks_stateful_observability_rail_per_instance(tmp_path
     assert first_rail is not template_rail
     assert second_rail is not template_rail
     assert first_rail is not second_rail
+
+
+def test_create_subagent_forks_inherited_skill_use_rail(tmp_path) -> None:
+    """GP sub-agents must not share the parent SkillUseRail scan and prompt state."""
+    from openjiuwen.harness.rails.skills.skill_use_rail import SkillUseRail
+
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    template_rail = SkillUseRail(skills_dir=str(skills_dir), include_tools=False)
+    parent = create_deep_agent(
+        model=_create_dummy_model(),
+        card=AgentCard(name="parent", description="parent"),
+        workspace=Workspace(root_path=str(tmp_path / "parent_workspace")),
+        rails=[template_rail],
+        add_general_purpose_agent=True,
+    )
+
+    first = parent.create_subagent("general-purpose", "sub_session_1")
+    second = parent.create_subagent("general-purpose", "sub_session_2")
+    first_rail = next(
+        rail for rail in first.configured_rails()
+        if isinstance(rail, SkillUseRail)
+    )
+    second_rail = next(
+        rail for rail in second.configured_rails()
+        if isinstance(rail, SkillUseRail)
+    )
+    parent_rail = next(
+        rail for rail in parent.configured_rails()
+        if isinstance(rail, SkillUseRail)
+    )
+
+    assert parent_rail is template_rail
+    assert first_rail is not template_rail
+    assert second_rail is not template_rail
+    assert first_rail is not second_rail
+    assert type(first_rail) is SkillUseRail
+    assert first_rail.skills_dir == template_rail.skills_dir
+    assert first_rail.include_tools is False
 
 
 def test_create_subagent_can_override_parent_image_multimodal_setting(tmp_path) -> None:
