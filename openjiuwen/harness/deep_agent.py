@@ -1438,6 +1438,8 @@ class DeepAgent(BaseAgent):
 
     def _build_online_training_rail_from_env(self) -> AgentRail | None:
         """Build the env-selected online training Rail without duplicating existing rails."""
+        if os.getenv("USE_RL_ONLINE_RAIL", "").strip().lower() not in {"1", "true", "yes", "on"}:
+            return None
 
         try:
             from openjiuwen.agent_evolving.agent_rl.online.core.rail_factory import (
