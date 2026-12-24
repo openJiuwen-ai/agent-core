@@ -3,11 +3,13 @@
 
 """Team-session budget: whole-session ceilings on rounds / messages / tokens.
 
-An autonomous team whose chat never matches the debate pattern
-(member→leader reports, leader broadcasts) slips past every existing cap —
-``max_debate_rounds`` never counts it, ``max_iterations`` is overridden to
-``sys.maxsize`` by the task loop — so a runaway discussion grows unbounded
-until the gateway drops the connection and the team is torn down mid-flight.
+An autonomous team whose chat is mostly Leader→teammate traffic, or that
+never enrolled a debate with ``debate_invite``, can slip past the per-
+teammate cap: ``max_debate_rounds`` counts teammate peer and ordinary
+member→Leader sends inside an enrolled round, and never counts Leader
+sends to members. ``max_iterations`` is overridden to ``sys.maxsize`` by
+the task loop, so a runaway discussion can grow unbounded until the
+gateway drops the connection and the team is torn down mid-flight.
 
 This rail mounts a *session-level* budget on top of the per-teammate debate
 cap. It counts every delivery shape with no leader/report exemption:
@@ -290,9 +292,9 @@ class SessionBudgetRail(DeepAgentRail):
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
         """Count one successful send_message — session level, no exemptions.
 
-        Unlike the debate cap there is no leader/report carve-out here: the
-        runaway mode was *precisely* the shape the debate cap
-        exempted (member→leader reports and leader broadcasts).
+        Unlike the debate cap there is no leader/report carve-out here:
+        Leader→teammate traffic is outside ``max_debate_rounds``, and an
+        unenrolled discussion never enters that cap at all.
         """
         if not self._is_send_message(ctx.inputs.tool_name):
             return

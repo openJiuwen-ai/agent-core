@@ -933,8 +933,9 @@ def test_configurator_does_not_mount_debate_rail_for_scheduled_mode(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# Relay-shape coverage — member→leader speech, leader relays,
-# hard rejection after the first cap notice, capped-member convergence.
+# Member→leader speech still counts toward the teammate cap.
+# Leader→member sends (unicast, multicast, broadcast) are not counted.
+# Hard rejection after the first cap notice; capped-member convergence.
 # ---------------------------------------------------------------------------
 
 
@@ -1037,73 +1038,27 @@ async def _start_leader_round(rail: DebateRoundCapRail, call_id: str = "call-a")
 
 
 @pytest.mark.asyncio
-async def test_leader_relay_counts_and_breaches_notice_then_reject() -> None:
-    rail = _leader_rail(cap=2)
-    await _start_leader_round(rail)
-    assert rail._count == 0  # the enrollment batch is exempt
-
-    for _ in range(2):
-        relay = _context(to="member-a", result=ToolOutput(success=True))
-        await rail.before_tool_call(relay)
-        assert "_team_debate_meta" not in relay.inputs.tool_args
-        await rail.after_tool_call(relay)
-    assert rail._count == 2
-
-    # a send to the user is not a relay
-    await rail.after_tool_call(
-        _context(to="user", result=ToolOutput(success=True)),
-    )
-    assert rail._count == 2
-
-    breach = _context(to="member-b")
-    await rail.before_tool_call(breach)
-    assert breach.extra.get("_skip_tool") is None
-    assert "reached its limit" in breach.inputs.tool_args["content"]
-    assert normalize_debate_meta(breach.inputs.tool_args["_team_debate_meta"])[
-        "message_role"
-    ] == "cap_notice"
-    breach.inputs.tool_result = ToolOutput(success=True)
-    breach.inputs.tool_msg = ToolMessage(content="sent", tool_call_id="call-1")
-    await rail.after_tool_call(breach)
-    assert rail._count == 2  # the wrap-up notice is uncounted
-    assert "relay limit" in breach.inputs.tool_msg.content
-
-    retry = _context(to="member-b")
-    await rail.before_tool_call(retry)
-    assert retry.extra["_skip_tool"] is True
-    assert "was rejected" in retry.inputs.tool_result["error"]
-
-
-@pytest.mark.asyncio
-async def test_leader_relay_count_resets_on_a_new_round() -> None:
-    rail = _leader_rail(cap=2)
-    await _start_leader_round(rail)
-    relay = _context(to="member-a", result=ToolOutput(success=True))
-    await rail.before_tool_call(relay)
-    await rail.after_tool_call(relay)
-    assert rail._count == 1
-
-    await rail._debate.begin_round({"call-b": {"member-a"}})
-    fresh = _context(to="member-a", result=ToolOutput(success=True))
-    await rail.before_tool_call(fresh)
-    await rail.after_tool_call(fresh)
-
-    assert rail._count == 1
-    assert rail._leader_capped is False
-
-
-@pytest.mark.asyncio
-async def test_leader_relay_to_unreadable_roster_fails_open() -> None:
+async def test_leader_member_sends_are_not_counted_or_capped() -> None:
     rail = _leader_rail(cap=1)
     await _start_leader_round(rail)
-    rail._team.list_members.side_effect = RuntimeError("roster unavailable")
-
-    relay = _context(to="member-a", result=ToolOutput(success=True))
-    await rail.before_tool_call(relay)
-    await rail.after_tool_call(relay)
-
     assert rail._count == 0
-    assert relay.extra.get("_skip_tool") is None
+
+    for target in ("member-a", ["member-a", "member-b"], "*"):
+        send = _context(to=target, result=ToolOutput(success=True))
+        await rail.before_tool_call(send)
+        assert send.extra.get("_skip_tool") is None
+        assert send.inputs.tool_args["content"] == "message"
+        assert "_team_debate_meta" not in send.inputs.tool_args
+        await rail.after_tool_call(send)
+        assert send.extra.get("_skip_tool") is None
+
+    # well past the cap, Leader traffic still goes through unchanged
+    overflow = _context(to="member-b", result=ToolOutput(success=True))
+    await rail.before_tool_call(overflow)
+    await rail.after_tool_call(overflow)
+    assert overflow.extra.get("_skip_tool") is None
+    assert overflow.inputs.tool_args["content"] == "message"
+    assert rail._count == 0
 
 
 @pytest.mark.asyncio

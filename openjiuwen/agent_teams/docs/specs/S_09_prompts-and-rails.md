@@ -6,7 +6,7 @@
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/prompts/`, `openjiuwen/agent_teams/rails/` |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-24 |
 | 关联 feature | `F_18_hide-human-agent-role-from-teammate.md`、`F_25_external-cli-hardening-and-gemini.md`、`F_50_hitt-contract-roster-split-and-finish-md-externalization.md`、`F_51_external-cli-inbound-xml-and-tag-notice-relocation.md`、`F_52_unify-member-roster-and-static-sections.md`、`F_68_member-identity-out-of-prompt-prefix.md`、`F_70_team-context-into-history.md`、`F_72_nested-team-note-inside-annotated-block.md`、`F_73_team-debate-single-wrapup.md` |
 
 ## 范围 / 边界
@@ -101,7 +101,7 @@
 17. **`uninit` 必须把自己写入 builder 的 section 全部清掉**：`TeamPolicyRail.uninit` 删除 `_static_sections` 里的每个 section（HITT 契约 / bridge 自契约都在其中）。团队状态写在成员自己的对话历史里，那是它的历史、不由 rail 清理。rail 卸载后 builder 不得残留团队 section。
 18. **`team_backend is None` 时状态通道退化**：单测可只关心 static 内容；缺 backend 时 `team_info` / 名册两条通道整体跳过，只剩恒定的 identity 通道（它不需要 backend）。
 
-18b. **`DebateRoundCapRail` 只在 autonomous 且 `max_debate_rounds` 有效时装配，思辨轮的两端都以显式声明定界**（F_73，2026-12 修订）：**开轮是 opt-in**——只有 autonomous leader 在 `send_message` 上携带 `debate_invite=true` 的调用才会 `begin_round()`（思辨协议与参数描述双面教学；"看板无开放任务"仅作负向卫兵，禁止单独构成登记条件——收口广播、任务通知等业务消息永不登记，2026-12 三起幻影登记事故的根因即以板面状态当正信号）；**闭轮靠显式最终汇报**——成员发给 Leader 的普通消息不算完成，只有 autonomous teammate 传 `final_report=true`、`to` 是名册中 Leader 的真实 `member_name` 字符串（`leader` 不作为 scheduled 式角色别名，仅在它确实是该 `member_name` 时有效）、当前已有 invite 激活的 `round_id` 且工具调用成功时，rail 才注入 final-report 元数据并清除该成员轮次；数组和广播目标不算最终汇报。**分支互斥自愈**：思辨分支禁止 `create_task`，Leader 侧 rail 在 `before_tool_call` 见到活跃轮内的 `create_task` 调用即 `abandon_round()`——同响应竞态（`after_model_call` 先于工具执行）与任务收尾时 invitee 触发的重新武装都被这一个问题点的自愈覆盖。Leader 已 `finalized` 后，内部总结轮的 `after_model_call` 不得重新 `begin_round()`，rail 随 harness 重建也必须保留该状态；下一条实际投给 Leader 的外部输入由 coordination/runtime 边界负责重置。scheduled 模式不挂本 rail（其派单经邮箱持久化，同理不暴露 `debate_invite`）。
+18b. **`DebateRoundCapRail` 只在 autonomous 且 `max_debate_rounds` 有效时装配，思辨轮的两端都以显式声明定界**（F_73，2026-12 修订）：**开轮是 opt-in**——只有 autonomous leader 在 `send_message` 上携带 `debate_invite=true` 的调用才会 `begin_round()`（思辨协议与参数描述双面教学；"看板无开放任务"仅作负向卫兵，禁止单独构成登记条件——收口广播、任务通知等业务消息永不登记，2026-12 三起幻影登记事故的根因即以板面状态当正信号）；**计次对象是 teammate 自己的发言**——同一轮内，成员发给其他成员的 peer / multicast / broadcast 各计一次，发给 Leader 的普通消息也计入该成员自己的上限；`final_report=true` 不计次。Leader 发给成员的单发、多播、广播都不计入 `max_debate_rounds`，也不被该上限改写或拒绝。看板有开放任务时上述计次全部跳过。**闭轮靠显式最终汇报**——成员发给 Leader 的普通消息不算完成，只有 autonomous teammate 传 `final_report=true`、`to` 是名册中 Leader 的真实 `member_name` 字符串（`leader` 不作为 scheduled 式角色别名，仅在它确实是该 `member_name` 时有效）、当前已有 invite 激活的 `round_id` 且工具调用成功时，rail 才注入 final-report 元数据并清除该成员轮次；数组和广播目标不算最终汇报。**分支互斥自愈**：思辨分支禁止 `create_task`，Leader 侧 rail 在 `before_tool_call` 见到活跃轮内的 `create_task` 调用即 `abandon_round()`——同响应竞态（`after_model_call` 先于工具执行）与任务收尾时 invitee 触发的重新武装都被这一个问题点的自愈覆盖。Leader 已 `finalized` 后，内部总结轮的 `after_model_call` 不得重新 `begin_round()`，rail 随 harness 重建也必须保留该状态；下一条实际投给 Leader 的外部输入由 coordination/runtime 边界负责重置。scheduled 模式不挂本 rail（其派单经邮箱持久化，同理不暴露 `debate_invite`）。
 
 ### `FirstIterationGate`
 
