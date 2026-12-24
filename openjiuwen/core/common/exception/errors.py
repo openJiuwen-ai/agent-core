@@ -233,9 +233,15 @@ class ToolError(ExecutionError):
     ):
         if card:
             self._card = deepcopy(card)
+            # Create a new dict instead of modifying the input details
             if details is None:
                 details = {}
-            details = details.update({"card": self._card})
+            elif isinstance(details, dict):
+                details = dict(details)  # Copy to avoid pollution
+            else:
+                # Wrap non-dict details in a dict
+                details = {"details": details}
+            details["card"] = self._card
         else:
             self._card = None
         super().__init__(status=status, msg=msg, details=details, cause=cause, card=card, **kwargs)
