@@ -20,6 +20,9 @@ def test_manifest_with_utf8_bom_loads(tmp_path: Path) -> None:
         "package": {"id": "bom-package", "version": "1.0.0", "displayName": "BOM Package"},
         "extensions": [{"id": "ext", "runtime": "backend", "module": "extensions/ext/extension.py"}],
     }
+    module = tmp_path / "extensions" / "ext" / "extension.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("VALUE = 1" + chr(10), encoding="utf-8")
     (tmp_path / "manifest.json").write_bytes(_BOM + json.dumps(payload).encode("utf-8"))
 
     manifest = load_manifest(tmp_path)
