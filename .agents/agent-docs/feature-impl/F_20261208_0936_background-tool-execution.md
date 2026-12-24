@@ -25,6 +25,15 @@ files:
   - openjiuwen/harness/prompts/tools/powershell.py
 designs: []
 design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261208_0936_background-tool-execution.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 5ad4483715788655430833087d85dab032d51f59
+  migration_sha256: bad75c47005bebce26f2c39706facd038cc531fb05a11e392f5839f83be9bdc0
+migration_source: .agents/agent-docs/features/F_20261208_0936_background-tool-execution.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 5ad4483715788655430833087d85dab032d51f59
+migration_sha256: bad75c47005bebce26f2c39706facd038cc531fb05a11e392f5839f83be9bdc0
 ---
 
 # 后台工具执行实施记录

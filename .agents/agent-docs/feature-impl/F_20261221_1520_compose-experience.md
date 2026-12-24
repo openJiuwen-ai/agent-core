@@ -15,6 +15,24 @@ files:
   - tests/unit_tests/symphony/test_task_tier_routing.py
   - openjiuwen/symphony/README.md
 designs: [D-20261221-1454-compose-experience]
+path_date: '2026-12-21'
+path_topic: compose-experience
+path_date_note: 保留原文件名、稳定 ID 或正文建档日期；固定 Git 原稿见 migration_revision / migration_blob。
+path_time: '15:20'
+path_time_note: 保留原稳定 ID 和原文件名的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261221_1520_compose-experience.md
+  migration_revision: 0b0f253130d2b5d740661f2d6e62c51f5430825f
+  migration_blob: e5ab89ed6d5a80f3521af52861b897b0cdac996d
+  migration_sha256: 5aff8dcb9f969a4666960167a1849b206385dd3744ce4368cb911d1a6b4e825b
+- migration_source: .agents/agent-docs/features/F_20261221_1520_compose-experience.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: e5ab89ed6d5a80f3521af52861b897b0cdac996d
+  migration_sha256: 5aff8dcb9f969a4666960167a1849b206385dd3744ce4368cb911d1a6b4e825b
+migration_source: .agents/agent-docs/features/F_20261221_1520_compose-experience.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: e5ab89ed6d5a80f3521af52861b897b0cdac996d
+migration_sha256: 5aff8dcb9f969a4666960167a1849b206385dd3744ce4368cb911d1a6b4e825b
 ---
 
 # 编排经验与普通策略共用一次路由

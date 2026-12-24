@@ -18,6 +18,25 @@ files:
   - tests/unit_tests/core/extension/test_install_state.py
 designs: []
 design_note: 依据已确认的仓外《内置系统插件设计》，本仓没有单独的设计编号。
+path_date: '2026-12-15'
+path_topic: builtin-system-plugins
+path_date_note: 原稿 .agents/agent-docs/features/F_20261215_2310_builtin_system_plugins.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '23:10'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261215_2310_builtin_system_plugins.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 0ce78105900edb6cfd8d48d8d2ebfa426c135008
+  migration_sha256: 3dd8e7d20ce636274627bfc075e114b999726148e378b2a95ed7e401fbd6da27
+- migration_source: .agents/agent-docs/features/F_20261215_2310_builtin_system_plugins.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 0ce78105900edb6cfd8d48d8d2ebfa426c135008
+  migration_sha256: 3dd8e7d20ce636274627bfc075e114b999726148e378b2a95ed7e401fbd6da27
+migration_source: .agents/agent-docs/features/F_20261215_2310_builtin_system_plugins.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 0ce78105900edb6cfd8d48d8d2ebfa426c135008
+migration_sha256: 3dd8e7d20ce636274627bfc075e114b999726148e378b2a95ed7e401fbd6da27
 ---
 
 # 系统插件开关与只读安装目录

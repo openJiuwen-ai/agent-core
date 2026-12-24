@@ -22,18 +22,37 @@ files:
 - openjiuwen/extensions/ops_build_handlers/team.py
 designs: [D-20261125-1052-team-reliability-harness-events]
 id: F_20261125_1727_team-build-reliability-event
+path_date: '2026-11-25'
+path_topic: team-reliability-harness-events_team-build-reliability-event
+path_date_note: 原稿 .agents/agent-docs/features/F_20261125_1727_team-build-reliability-event.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '17:27'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261125_1727_team-build-reliability-event.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 1b597b04f7b901614f78e78da28abecfd99a2ca0
+  migration_sha256: ae1d065cda3decd706d513d7955d75d6cf253a9afc93982fb776e981cc5d420c
+- migration_source: .agents/agent-docs/features/F_20261125_1727_team-build-reliability-event.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 1b597b04f7b901614f78e78da28abecfd99a2ca0
+  migration_sha256: ae1d065cda3decd706d513d7955d75d6cf253a9afc93982fb776e981cc5d420c
+migration_source: .agents/agent-docs/features/F_20261125_1727_team-build-reliability-event.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 1b597b04f7b901614f78e78da28abecfd99a2ca0
+migration_sha256: ae1d065cda3decd706d513d7955d75d6cf253a9afc93982fb776e981cc5d420c
 ---
 
 # Team 可靠性检测器构建事件（F_20261125_1727）
 
 - 日期：2026-11-25
-- 设计：[D-20261125-1052-team-reliability-harness-events](../../../designs/archive/D-20261125-1052-team-reliability-harness-events/design.md)（该设计同时覆盖 `team.create_harness`，拆分自母设计 D-20261125-1951）
+- 设计：[D-20261125-1052-team-reliability-harness-events](../designs/archive/D_20261125_1052_team-reliability-harness-events/design.md)（该设计同时覆盖 `team.create_harness`，拆分自母设计 D-20261125-1951）
 - 需求来源：成员可靠性检测器此前由静态 `DetectorsConfig` 配置驱动，插件无法追加或替换检测逻辑
 
 ## 背景
 
 Team 扩展机制已交付 `team.monitor_event` / `team.build_policy` / Ops 查询
-（[F_100](../agent_teams/F_100_team-extension-wiring.md)）。成员构建链上
+（[F_100](../features/agent_teams/F_100_team-extension-wiring.md)）。成员构建链上
 "可靠性检测器集合"是最后一个纯配置驱动的环节：`build_member_detectors(config.detectors)`
 一比一映射配置，没有扩展点。本特性把它变成事件：`team.build_reliability`。
 
@@ -72,7 +91,7 @@ Team 扩展机制已交付 `team.monitor_event` / `team.build_policy` / Ops 查�
 
 ## 设计偏差与修正
 
-按 [决策归属](../../../skills/jw-dev/references/decision-records.md) 记录，均已同步设计文档修订：
+按 [决策归属](../../skills/jw-design/references/decision-records.md) 记录，均已同步设计文档修订：
 
 1. **接入方式**（设计初稿误记 `setup_agent` 为异步）：统一为惰性构建门（`TeamPolicyRail` 的既有形态），事件链挂 `before_invoke`。
 2. **Handler 异常语义**（初稿写"成员准备失败"）：框架事件链对 handler 抛错的既有
@@ -108,7 +127,7 @@ Team 扩展机制已交付 `team.monitor_event` / `team.build_policy` / Ops 查�
 ## 已知遗留
 
 - **`team.create_harness`**：设计已批准待开发，见
-  [D-20261125-1052](../../../designs/archive/D-20261125-1052-team-reliability-harness-events/design.md)。
+  [D-20261125-1052](../designs/archive/D_20261125_1052_team-reliability-harness-events/design.md)。
 - **跨进程 teammate 的 fallback 路径不走事件**：同步 fallback（无 bus 场景）行为
   与现状一致；跨进程成员要接事件链需统一框架的"进程分发"（与 F_100 的同项遗留）。
 - **`TeamDetectorContext.signal_kinds`** 当前对进程内成员传全集（rail 生命周期信号

@@ -17,6 +17,25 @@ files:
   - openjiuwen/agent_evolving/trajectory/messages.py
   - openjiuwen/agent_evolving/trajectory/spans.py
 designs: [D-20261112-1120-goal-assessment-isolation]
+path_date: '2026-11-12'
+path_topic: goal-assessment-isolation
+path_date_note: 原稿 .agents/agent-docs/features/F_20261112_1120_goal-assessment-isolation.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '11:20'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261112_1120_goal-assessment-isolation.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 9bf96c9d7090699ad13e3ddf29090c8c594a030d
+  migration_sha256: cedc5bf0ae80cb42f1f60435c289708583852f016b7a4d23080a15711b315b19
+- migration_source: .agents/agent-docs/features/F_20261112_1120_goal-assessment-isolation.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 9bf96c9d7090699ad13e3ddf29090c8c594a030d
+  migration_sha256: cedc5bf0ae80cb42f1f60435c289708583852f016b7a4d23080a15711b315b19
+migration_source: .agents/agent-docs/features/F_20261112_1120_goal-assessment-isolation.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 9bf96c9d7090699ad13e3ddf29090c8c594a030d
+migration_sha256: cedc5bf0ae80cb42f1f60435c289708583852f016b7a4d23080a15711b315b19
 ---
 
 # Goal 评估调用的观测隔离实施

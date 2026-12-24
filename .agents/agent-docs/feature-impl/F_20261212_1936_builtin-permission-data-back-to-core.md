@@ -14,6 +14,25 @@ files:
   - .agents/agent-docs/specs/harness/S_08_security-engine.md
 designs: []
 design_note: "无独立 D：用户口头确认架构定位——agent_shield 只做计算，内置权限数据与读取入口留在 core，宿主经 PermissionManager 的 config 传数据取结果。"
+path_date: '2026-12-12'
+path_topic: builtin-permission-data-back-to-core
+path_date_note: 原稿 .agents/agent-docs/features/F_20261212_1936_builtin-permission-data-back-to-core.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '19:36'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261212_1936_builtin-permission-data-back-to-core.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 3a445c903b8895224839d45949760fa6d8ffcf0c
+  migration_sha256: 34eb62a2b225737ce679c84888cc024f06cb38ef0ef2de888259da6c7294d036
+- migration_source: .agents/agent-docs/features/F_20261212_1936_builtin-permission-data-back-to-core.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 3a445c903b8895224839d45949760fa6d8ffcf0c
+  migration_sha256: 34eb62a2b225737ce679c84888cc024f06cb38ef0ef2de888259da6c7294d036
+migration_source: .agents/agent-docs/features/F_20261212_1936_builtin-permission-data-back-to-core.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 3a445c903b8895224839d45949760fa6d8ffcf0c
+migration_sha256: 34eb62a2b225737ce679c84888cc024f06cb38ef0ef2de888259da6c7294d036
 ---
 
 # 内置权限数据归回 core：loader 恢复与发布副本附带

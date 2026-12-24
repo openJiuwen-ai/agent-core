@@ -28,6 +28,25 @@ files:
   - openjiuwen/harness/rails/evolution/review/runtime.py
 designs: []
 design_note: 依据用户在本次任务中提供并要求执行的方案，无独立 D 文件。
+path_date: '2026-11-23'
+path_topic: trajectory-sequence-store
+path_date_note: 原稿 .agents/agent-docs/features/F_20261123_1139_trajectory-sequence-store.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '11:39'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261123_1139_trajectory-sequence-store.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: ffcf98a93b2b201b94dd3c230278667e7e54acc1
+  migration_sha256: c3f1f727e9059875e1d44019a8591455e2e0ff2c3de1d11ff6a21eccacfc80f2
+- migration_source: .agents/agent-docs/features/F_20261123_1139_trajectory-sequence-store.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: ffcf98a93b2b201b94dd3c230278667e7e54acc1
+  migration_sha256: c3f1f727e9059875e1d44019a8591455e2e0ff2c3de1d11ff6a21eccacfc80f2
+migration_source: .agents/agent-docs/features/F_20261123_1139_trajectory-sequence-store.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: ffcf98a93b2b201b94dd3c230278667e7e54acc1
+migration_sha256: c3f1f727e9059875e1d44019a8591455e2e0ff2c3de1d11ff6a21eccacfc80f2
 ---
 
 # 演进轨迹消息序列共享

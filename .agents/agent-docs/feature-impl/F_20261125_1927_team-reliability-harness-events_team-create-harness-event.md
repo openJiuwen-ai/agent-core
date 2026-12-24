@@ -19,18 +19,37 @@ files:
 - openjiuwen/agent_teams/tools/team.py
 designs: [D-20261125-1052-team-reliability-harness-events]
 id: F_20261125_1927_team-create-harness-event
+path_date: '2026-11-25'
+path_topic: team-reliability-harness-events_team-create-harness-event
+path_date_note: 原稿 .agents/agent-docs/features/F_20261125_1927_team-create-harness-event.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '19:27'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261125_1927_team-create-harness-event.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 475bb9a07d51660a0b8953d2ed2a6659ffa9e699
+  migration_sha256: f4faa2664b78a23ef5e02efce43c150f7a29f371221b6f95d90e9f8ac1d1a1a7
+- migration_source: .agents/agent-docs/features/F_20261125_1927_team-create-harness-event.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 475bb9a07d51660a0b8953d2ed2a6659ffa9e699
+  migration_sha256: f4faa2664b78a23ef5e02efce43c150f7a29f371221b6f95d90e9f8ac1d1a1a7
+migration_source: .agents/agent-docs/features/F_20261125_1927_team-create-harness-event.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 475bb9a07d51660a0b8953d2ed2a6659ffa9e699
+migration_sha256: f4faa2664b78a23ef5e02efce43c150f7a29f371221b6f95d90e9f8ac1d1a1a7
 ---
 
 # Team 成员 Harness 创建事件（F_20261125_1927）
 
 - 日期：2026-11-25
-- 设计：[D-20261125-1052-team-reliability-harness-events](../../../designs/archive/D-20261125-1052-team-reliability-harness-events/design.md)
+- 设计：[D-20261125-1052-team-reliability-harness-events](../designs/archive/D_20261125_1052_team-reliability-harness-events/design.md)
 - 需求来源：插件以扩展形式供给新 Agent 种类缺少声明式入口——进程级 provider 注册不经扩展框架的 Handler 生命周期管理（卸载 / 重载后名字残留），spec 声明的插件名字也无事件可挂
 
 ## 背景
 
-Team 扩展机制（[F_100](../agent_teams/F_100_team-extension-wiring.md)）已交付事件订阅、协作规则改写与 Ops 查询；
-可靠性检测器构建见 [F_20261125_1727](F_20261125_1727_team-build-reliability-event.md)。插件供给新
+Team 扩展机制（[F_100](../features/agent_teams/F_100_team-extension-wiring.md)）已交付事件订阅、协作规则改写与 Ops 查询；
+可靠性检测器构建见 [F_20261125_1727](F_20261125_1727_team-reliability-harness-events_team-build-reliability-event.md)。插件供给新
 Agent 种类缺少声明式入口（见需求来源）。本特性提供 `team.create_harness`：spec 声明
 且无已知后端的名字经该事件由插件 Handler 供给实例；SDK / adapter / 注册 provider
 三类已知后端均不经事件、本地构造为唯一路径（理由见拒绝的方案）。

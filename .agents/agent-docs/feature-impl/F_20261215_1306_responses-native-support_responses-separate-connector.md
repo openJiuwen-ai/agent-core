@@ -28,6 +28,29 @@ files:
   - openjiuwen/core/single_agent/agents/react_agent.py
   - tests/unit_tests/fixtures/fake_llm_servers.py
   - tests/unit_tests/conftest.py
+path_date: '2026-12-15'
+path_topic: responses-native-support_responses-separate-connector
+path_date_note: 原稿 .agents/agent-docs/features/F_20261215_1306_responses-separate-connector.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '13:06'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261215_1306_responses-separate-connector.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 7ae7d13f8424abbdfa939fadbc18e40fe6c01d97
+  migration_sha256: 46cbb09683d4d895571610b4c41bdc67b61cd2b749813c98e11eaf44ae87c843
+- migration_source: .agents/agent-docs/features/F_20261215_1306_responses-separate-connector.md
+  migration_revision: 8054ab9ba02c1e3aad2514582e5be83a7816010b
+  migration_blob: 79dbcde894185309864fb7dd2f8c0b4fae70e4fc
+  migration_sha256: 8a4f92d73cc165d83203f00d7edd1661d41a4844c78ca279cf39fcb6fc0652cf
+- migration_source: .agents/agent-docs/features/F_20261215_1306_responses-separate-connector.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 79dbcde894185309864fb7dd2f8c0b4fae70e4fc
+  migration_sha256: 8a4f92d73cc165d83203f00d7edd1661d41a4844c78ca279cf39fcb6fc0652cf
+migration_source: .agents/agent-docs/features/F_20261215_1306_responses-separate-connector.md
+migration_revision: 719e49cdb05c2bfa988c4ddcae158da2125cd54d
+migration_blob: 79dbcde894185309864fb7dd2f8c0b4fae70e4fc
+migration_sha256: 8a4f92d73cc165d83203f00d7edd1661d41a4844c78ca279cf39fcb6fc0652cf
 ---
 
 # Responses phase 1: a separate ResponsesModelClient
