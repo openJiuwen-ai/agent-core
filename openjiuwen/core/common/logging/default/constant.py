@@ -13,6 +13,7 @@ DEFAULT_INNER_LOG_CONFIG = {
     "log_file": "run/jiuwen.log",
     "propagate": True,
     "output": ["console", "file"],
+    "console_stream": None,
     "interface_log_file": "interface/jiuwen_interface.log",
     "interface_output": ["console", "file"],
     "prompt_builder_interface_log_file": "interface/jiuwen_prompt_builder_interface.log",
