@@ -11,8 +11,10 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
+from openjiuwen.agent_teams.context import reset_session_id, set_session_id
 from openjiuwen.agent_teams.messager.base import MessagerTransportConfig
 from openjiuwen.agent_teams.messager.inprocess import InProcessMessager
 from openjiuwen.agent_teams.organization.db import OrgSessionConflictError
@@ -45,12 +47,14 @@ from openjiuwen.agent_teams.organization.schema import (
     OrgAssignmentType,
     OrgSummaryExecutionStatus,
     OrgSummaryTeamStatus,
+    OrgTask,
     OrgTaskAggregationMode,
     OrgTaskFailureCode,
     OrgTaskReviewStatus,
     OrgTaskStatus,
     OrgUnclaimedTaskPolicy,
 )
+from openjiuwen.agent_teams.organization.notifications import OrganizationSubscriptions, resolve_process_org_messager
 from openjiuwen.agent_teams.organization.summary_team import SummaryTeamLauncher
 from openjiuwen.agent_teams.organization.task_pool import (
     OrgTaskManager,
@@ -301,6 +305,12 @@ class OrganizationWakeRejected(Exception):
     """An organization wake cannot be delivered in this session mode."""
 
 
+@dataclass
+class _TeamNotificationState:
+    capabilities: set[str]
+    task_versions: dict[str, tuple[OrgTaskStatus, int]] = field(default_factory=dict)
+
+
 class OrganizationRuntimeManager:
     """Create organizations and bind active leaders without restarting teams."""
 
@@ -311,6 +321,8 @@ class OrganizationRuntimeManager:
         self._subscribed_topics: set[tuple[str, str, str, OrgTopic, int]] = set()
         self._org_subscribers: dict[tuple[str, str, str], Any] = {}
         self._org_subscriber_sources: dict[tuple[str, str, str], int] = {}
+        self._shared_org_subscriptions = OrganizationSubscriptions()
+        self._distributed_org_teams: dict[tuple[str, str, str], _TeamNotificationState] = {}
         self._team_organizations: dict[tuple[str, str], str] = {}
         self._leader_turn_queues: dict[tuple[str, str], deque[object]] = {}
         self._leader_turn_workers: dict[tuple[str, str], asyncio.Task[Any]] = {}
@@ -1263,6 +1275,8 @@ class OrganizationRuntimeManager:
                 manager,
                 notify,
                 organization.unclaimed_task_policy.scan_interval_seconds,
+                reconcile=(lambda: self._reconcile_org_notifications(manager, session_id))
+                if resolve_process_org_messager(session_id) is not None else None,
             )
             self._unclaimed_services[key] = service
         service.start()
@@ -1463,7 +1477,9 @@ class OrganizationRuntimeManager:
         relying only on past events.
         """
 
-        await self._resume_claimed_tasks(manager=manager, team_id=team_id, session_id=session_id)
+        distributed = (session_id, manager.organization_id, team_id) in self._distributed_org_teams
+        if not distributed:
+            await self._resume_claimed_tasks(manager=manager, team_id=team_id, session_id=session_id)
         await self._resume_summary_executions(manager=manager, team_id=team_id, session_id=session_id)
         for notice in await manager.task_pool.ensure_root_completion_notices(team_id=team_id):
             self._schedule_root_completion_delivery_turn(
@@ -1474,36 +1490,19 @@ class OrganizationRuntimeManager:
             team_id=team_id,
             unread_only=True,
         ):
-            if message["from_team_id"] == "__organization__":
-                # The deadline scanner replays these with phase-aware prompts.
-                continue
             metadata = message.get("metadata") or {}
             if metadata.get("kind") == "root_completed":
                 # All pending root notices, including those beyond this inbox page, are scheduled above.
                 continue
-            if metadata.get("kind") == "summary_completed":
-                self._schedule_summary_completion_delivery_turn(
-                    team_id=team_id,
-                    session_id=session_id,
-                    message_id=message["message_id"],
-                    organization_id=manager.organization_id,
-                    metadata=metadata,
-                )
-                continue
-            self._schedule_leader_message_turn(
+            self._schedule_persisted_inbox(manager.organization_id, session_id, team_id, message)
+        if not distributed:
+            await self._schedule_matching_open_claims(
+                manager=manager,
                 team_id=team_id,
                 session_id=session_id,
-                message_id=message["message_id"],
-                from_team_id=message["from_team_id"],
-                organization_id=manager.organization_id,
+                capabilities=capabilities,
+                completed_task_id=None,
             )
-        await self._schedule_matching_open_claims(
-            manager=manager,
-            team_id=team_id,
-            session_id=session_id,
-            capabilities=capabilities,
-            completed_task_id=None,
-        )
         await self._resume_parent_followups(
             manager=manager,
             team_id=team_id,
@@ -1698,6 +1697,16 @@ class OrganizationRuntimeManager:
             if is_root and is_summary_aggregation and aggregation.summary_task_id:
                 # A Summary Execution already owns final delivery for this root.
                 continue
+            # A distributed scan can run between root creation and delegation.
+            # A standalone root may complete, but has no child acceptance to announce.
+            if (
+                is_root
+                and (session_id, organization_id, team_id) in self._distributed_org_teams
+                and not await manager.task_pool.list_child_tasks(
+                    parent_task_id=parent_task_id, creator_team_id=team_id,
+                )
+            ):
+                continue
             if not await manager.task_pool.can_complete_parent_task(
                 parent_task_id=parent_task_id,
                 team_id=team_id,
@@ -1710,6 +1719,92 @@ class OrganizationRuntimeManager:
                 organization_id=organization_id,
             )
 
+    async def _reconcile_org_notifications(self, manager: Any, session_id: str) -> None:
+        """Recover committed task assignments and unread mail even if the broker missed their events."""
+        organization_id = manager.organization_id
+        for key, state in tuple(self._distributed_org_teams.items()):
+            bound_session, bound_org, team_id = key
+            if (bound_session, bound_org) != (session_id, organization_id):
+                continue
+            if self._team_organizations.get((session_id, team_id)) != organization_id:
+                continue
+            entry = await self._team_runtime_manager.pool.get(team_id)
+            if entry is None or entry.current_session_id != session_id:
+                continue
+            old_versions = dict(state.task_versions)
+            observed = set()
+            after_id = ""
+            while True:
+                tasks = await manager.task_pool.list_notification_tasks(team_id, after_id=after_id)
+                if not tasks:
+                    break
+                for task in tasks:
+                    observed.add(task.task_id)
+                    await self._schedule_distributed_task(manager, key, task)
+                after_id = tasks[-1].task_id
+            for task_id in old_versions.keys() - observed:
+                if state.task_versions.get(task_id) == old_versions[task_id]:
+                    del state.task_versions[task_id]
+
+            after_id = ""
+            while True:
+                messages = await manager.message_service.list_leader_messages(
+                    team_id=team_id, unread_only=True, after_id=after_id,
+                )
+                if not messages or self._distributed_org_teams.get(key) is not state:
+                    break
+                for message in messages:
+                    try:
+                        self._schedule_persisted_inbox(organization_id, session_id, team_id, message)
+                    except Exception:
+                        # Leave this receipt unread for retry without starving the rest of the scan.
+                        logger.exception(
+                            "Failed to schedule organization message {} for team {}", message["message_id"], team_id,
+                        )
+                after_id = messages[-1]["message_id"]
+            if self._distributed_org_teams.get(key) is state:
+                turn_key = (session_id, team_id)
+                if not self._leader_turn_queues.get(turn_key) and turn_key not in self._leader_turn_workers:
+                    await self._resume_parent_followups(manager=manager, team_id=team_id, session_id=session_id)
+                self._ensure_leader_turn_worker(team_id, session_id)
+
+    async def _schedule_distributed_task(self, manager: Any, key: tuple[str, str, str], task: OrgTask | None) -> None:
+        state = self._distributed_org_teams.get(key)
+        if state is None or task is None:
+            return
+        session_id, organization_id, team_id = key
+        version = (task.status, task.updated_at)
+        if state.task_versions.get(task.task_id) == version:
+            return
+        execution = None
+        if self._is_unassigned_open_task(task):
+            if task.created_by.team_id == team_id or task.task_type == "organization.summary":
+                return
+            required = set(task.required_capabilities)
+            if not required or not required.issubset(state.capabilities):
+                return
+            schedule = self._schedule_claim_turn
+        elif task.assignment.team_id == team_id and task.status is OrgTaskStatus.CLAIMED:
+            schedule = self._schedule_claimed_task_execution_turn
+        elif task.assignment.team_id == team_id and task.status is OrgTaskStatus.DELEGATED:
+            schedule = self._schedule_delegated_turn
+            if task.task_type == "organization.summary":
+                execution = await manager.task_pool.get_summary_execution(summary_task_id=task.task_id)
+                if execution is None or execution.status != OrgSummaryExecutionStatus.RUNNING.value:
+                    return
+        else:
+            return
+        if self._distributed_org_teams.get(key) is not state or state.task_versions.get(task.task_id) == version:
+            return
+        state.task_versions[task.task_id] = version
+        target = dict(team_id=team_id, session_id=session_id, task_id=task.task_id, organization_id=organization_id)
+        if execution is not None:
+            self.schedule_summary_execution(
+                **target, execution_id=execution.execution_id, root_task_id=execution.root_task_id,
+            )
+        else:
+            schedule(**target)
+
     async def _subscribe_team_events(
         self,
         backend: TeamBackend,
@@ -1718,7 +1813,8 @@ class OrganizationRuntimeManager:
         *,
         capabilities: set[str],
     ) -> None:
-        backend_messager = backend.messager
+        shared_messager = resolve_process_org_messager(session_id)
+        backend_messager = shared_messager if shared_messager is not None else backend.messager
         if backend_messager is None:
             return
         subscriber_key = (session_id, manager.organization_id, backend.team_name)
@@ -1743,6 +1839,13 @@ class OrganizationRuntimeManager:
 
         async def _on_task_event(message: Any) -> None:
             event = OrgEventMessage.model_validate(message.model_dump()).get_payload()
+            if shared_messager is not None and isinstance(
+                event, (OrgTaskCreatedEvent, OrgTaskDescriptionRevisedEvent, OrgTaskClaimedEvent),
+            ):
+                await self._schedule_distributed_task(
+                    manager, subscriber_key, await manager.task_pool.get_task(event.task_id),
+                )
+                return
             if isinstance(event, (OrgTaskCreatedEvent, OrgTaskDescriptionRevisedEvent)):
                 if event.team_id == backend.team_name:
                     return
@@ -1773,13 +1876,14 @@ class OrganizationRuntimeManager:
                 # Completion is a second durable opportunity to claim matching
                 # OPEN tasks and wake a parent review if its separate review
                 # event was not delivered.
-                await self._schedule_matching_open_claims(
-                    manager=manager,
-                    team_id=backend.team_name,
-                    session_id=session_id,
-                    capabilities=capabilities,
-                    completed_task_id=event.task_id,
-                )
+                if shared_messager is None:
+                    await self._schedule_matching_open_claims(
+                        manager=manager,
+                        team_id=backend.team_name,
+                        session_id=session_id,
+                        capabilities=capabilities,
+                        completed_task_id=event.task_id,
+                    )
                 task = await manager.task_pool.get_task(event.task_id)
                 if task is None:
                     return
@@ -1880,6 +1984,9 @@ class OrganizationRuntimeManager:
                 if not isinstance(event, OrgTaskDelegatedEvent):
                     return
                 task = await manager.task_pool.get_task(event.task_id)
+                if shared_messager is not None:
+                    await self._schedule_distributed_task(manager, subscriber_key, task)
+                    return
                 if task is not None and task.task_type == "organization.summary":
                     execution = await manager.task_pool.get_summary_execution(summary_task_id=event.task_id)
                     if execution is None:
@@ -1914,75 +2021,76 @@ class OrganizationRuntimeManager:
                 )
                 if persisted is None or persisted["handled_at"] is not None:
                     return
-                metadata = persisted.get("metadata") or {}
-                if metadata.get("kind") == "root_completed":
-                    self._schedule_root_completion_delivery_turn(
-                        team_id=backend.team_name, session_id=session_id,
-                        task_id=metadata["root_task_id"], organization_id=manager.organization_id,
-                        message_id=message_id,
-                    )
-                    return
-                if metadata.get("kind") == "summary_submission_blocked":
-                    message_key = (session_id, backend.team_name, message_id)
-                    self._scheduled_leader_messages.add(message_key)
-                    self._schedule_leader_turn(
-                        team_id=backend.team_name,
-                        session_id=session_id,
-                        prompt=(f"Summary submission blocker notice {message_id} arrived. "
-                                "Read it with org_get_leader_message, acknowledge it with org_ack_leader_message, "
-                                "and report the concrete blocker to the user now. Do not claim completion, "
-                                "poll, restart the Summary Team or launch new research."),
-                        message_key=message_key,
-                        relay_source="org_root_delivery",
-                    )
-                    return
-                if metadata.get("kind") == "summary_completed":
-                    self._schedule_summary_completion_delivery_turn(
-                        team_id=backend.team_name,
-                        session_id=session_id,
-                        message_id=message_id,
-                        organization_id=manager.organization_id,
-                        metadata=metadata,
-                    )
-                    return
-                self._schedule_leader_message_turn(
-                    team_id=backend.team_name,
-                    session_id=session_id,
-                    message_id=message_id,
-                    from_team_id=str(payload.get("from_team_id") or message.sender_id or ""),
-                    organization_id=manager.organization_id,
-                )
+                self._schedule_persisted_inbox(manager.organization_id, session_id, backend.team_name, persisted)
 
-        await self._subscribe_once(
-            messager=messager,
-            topic=OrgTopic.TASK,
-            session_id=session_id,
-            organization_id=manager.organization_id,
-            team_id=backend.team_name,
-            handler=_on_task_event,
-        )
-        await self._subscribe_once(
-            messager=messager,
-            topic=OrgTopic.TEAM_INBOX,
-            session_id=session_id,
-            organization_id=manager.organization_id,
-            team_id=backend.team_name,
-            handler=_on_inbox_event,
-        )
+        if shared_messager is not None:
+            state = self._distributed_org_teams.setdefault(subscriber_key, _TeamNotificationState(capabilities))
+            state.capabilities = capabilities
+        try:
+            for topic, handler in ((OrgTopic.TASK, _on_task_event), (OrgTopic.TEAM_INBOX, _on_inbox_event)):
+                await self._subscribe_once(
+                    messager=messager,
+                    topic=topic,
+                    session_id=session_id,
+                    organization_id=manager.organization_id,
+                    team_id=backend.team_name,
+                    handler=handler,
+                    shared=shared_messager is not None,
+                )
+        except BaseException:
+            await self._release_org_subscriber(manager.organization_id, session_id, backend.team_name)
+            raise
+
+    def _schedule_persisted_inbox(
+        self, organization_id: str, session_id: str, team_id: str, message: dict[str, Any],
+    ) -> None:
+        if OrgUnclaimedTaskService.handles(message):
+            return
+        metadata = message.get("metadata") or {}
+        message_id = message["message_id"]
+        message_key = (session_id, team_id, message_id)
+        if message_key in self._scheduled_leader_messages:
+            self._ensure_leader_turn_worker(team_id, session_id)
+            return
+        target = dict(team_id=team_id, session_id=session_id, organization_id=organization_id, message_id=message_id)
+        # Leader tools accept arbitrary metadata. An incomplete notice is still a readable message.
+        root_id = metadata.get("root_task_id")
+        if metadata.get("kind") == "root_completed" and isinstance(root_id, str) and root_id.strip():
+            self._schedule_root_completion_delivery_turn(**target, task_id=root_id)
+        elif metadata.get("kind") == "summary_submission_blocked":
+            self._scheduled_leader_messages.add(message_key)
+            self._schedule_leader_turn(
+                team_id=team_id,
+                session_id=session_id,
+                prompt=(f"Summary submission blocker notice {message_id} arrived. "
+                        "Read it with org_get_leader_message, acknowledge it with org_ack_leader_message, "
+                        "and report the concrete blocker to the user now. Do not claim completion, "
+                        "poll, restart the Summary Team or launch new research."),
+                message_key=message_key,
+                relay_source="org_root_delivery",
+            )
+        elif metadata.get("kind") == "summary_completed":
+            self._schedule_summary_completion_delivery_turn(**target, metadata=metadata)
+        else:
+            self._schedule_leader_message_turn(**target, from_team_id=message["from_team_id"])
 
     async def _release_org_subscriber(self, organization_id: str, session_id: str, team_id: str) -> None:
         """Unsubscribe one team's organization-only listener without touching its Team transport."""
-        messager = self._org_subscribers.pop((session_id, organization_id, team_id), None)
-        self._org_subscriber_sources.pop((session_id, organization_id, team_id), None)
+        subscriber_key = (session_id, organization_id, team_id)
+        messager = self._org_subscribers.pop(subscriber_key, None)
+        self._org_subscriber_sources.pop(subscriber_key, None)
+        shared = self._distributed_org_teams.pop(subscriber_key, None) is not None
         for subscribed in tuple(self._subscribed_topics):
             subscribed_org, subscribed_session, subscribed_team, topic, messager_id = subscribed
             if (subscribed_org, subscribed_session, subscribed_team) != (organization_id, session_id, team_id):
                 continue
             unsubscribe = getattr(messager, "unsubscribe", None)
             if callable(unsubscribe) and messager_id == id(messager):
-                await unsubscribe(
-                    topic.build(session_id, organization_id, team_id if topic is OrgTopic.TEAM_INBOX else None)
-                )
+                topic_id = topic.build(session_id, organization_id, team_id if topic is OrgTopic.TEAM_INBOX else None)
+                if shared:
+                    await self._shared_org_subscriptions.unsubscribe(messager, topic_id, team_id)
+                else:
+                    await unsubscribe(topic_id)
             self._subscribed_topics.discard(subscribed)
 
     @staticmethod
@@ -2005,12 +2113,14 @@ class OrganizationRuntimeManager:
         organization_id: str,
         team_id: str,
         handler: Any,
+        shared: bool = False,
     ) -> None:
         key = (organization_id, session_id, team_id, topic, id(messager))
-        if key in self._subscribed_topics:
-            return
         topic_id = topic.build(session_id, organization_id, team_id if topic is OrgTopic.TEAM_INBOX else None)
-        await messager.subscribe(topic_id, handler)
+        if shared:
+            await self._shared_org_subscriptions.subscribe(messager, topic_id, team_id, handler)
+        elif key not in self._subscribed_topics:
+            await messager.subscribe(topic_id, handler)
         self._subscribed_topics.add(key)
 
     async def _schedule_matching_open_claims(
@@ -2549,6 +2659,12 @@ class OrganizationRuntimeManager:
         """
 
         key = (session_id, team_id)
+        # Shared notifications and reconciliation can start this worker outside the
+        # team's session. The idle probe selects its local task table from context.
+        organization_id = self._team_organizations.get(key)
+        token = None
+        if organization_id is not None and (session_id, organization_id, team_id) in self._distributed_org_teams:
+            token = set_session_id(session_id)
         try:
             queue = self._leader_turn_queues.setdefault(key, deque())
             while queue:
@@ -2732,6 +2848,8 @@ class OrganizationRuntimeManager:
                     if not turn_failed and not summary_requeued and summary_key is not None:
                         self._scheduled_summary_executions.discard(summary_key)
         finally:
+            if token is not None:
+                reset_session_id(token)
             self._leader_turn_workers.pop(key, None)
             if not self._leader_turn_queues.get(key):
                 self._leader_turn_queues.pop(key, None)

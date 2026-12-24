@@ -1205,6 +1205,28 @@ class OrgTaskManager:
     async def list_open_tasks(self, *, limit: int = 50) -> list[OrgTask]:
         return await self.list_tasks(status=OrgTaskStatus.OPEN, limit=limit)
 
+    async def list_notification_tasks(self, team_id: str, *, after_id: str = "", limit: int = 100) -> list[OrgTask]:
+        """Read eligible tasks for a notification scan without skipping older rows."""
+        await self.initialize()
+        stmt = (
+            select(OrgTaskRecord)
+            .where(
+                col(OrgTaskRecord.organization_id) == self.organization_id,
+                col(OrgTaskRecord.task_id) > after_id,
+                or_(
+                    (col(OrgTaskRecord.status) == OrgTaskStatus.OPEN.value)
+                    & (col(OrgTaskRecord.assignment_type) == OrgAssignmentType.UNASSIGNED.value)
+                    & self._unclaimed_assignment_allowed(get_current_time()),
+                    (col(OrgTaskRecord.assigned_team_id) == team_id)
+                    & col(OrgTaskRecord.status).in_((OrgTaskStatus.DELEGATED.value, OrgTaskStatus.CLAIMED.value)),
+                ),
+            )
+            .order_by(col(OrgTaskRecord.task_id))
+            .limit(limit)
+        )
+        async with self._read() as session:
+            return [self._to_task(row) for row in (await session.execute(stmt)).scalars().all()]
+
     async def list_tasks_for_team(self, team_id: str, *, include_open: bool = True, limit: int = 50) -> list[OrgTask]:
         await self.initialize()
         stmt = select(OrgTaskRecord).where(col(OrgTaskRecord.organization_id) == self.organization_id)

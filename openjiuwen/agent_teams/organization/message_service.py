@@ -138,6 +138,7 @@ class OrgMessageService:
             await session.commit()
         data = self._message_dict(row)
         delivered: list[str] = []
+        failed: list[str] = []
         if self.messager is not None and self.session_id:
             transport = TransportAPI(
                 organization_id=self.organization_id,
@@ -158,7 +159,8 @@ class OrgMessageService:
                         recipient_team_id,
                         result.reason,
                     )
-                    return OrgMessageOpResult(ok=False, reason=result.reason or "message delivery failed", data=data)
+                    failed.append(recipient_team_id)
+                    continue
                 delivered.append(recipient_team_id)
         elif self.messager is None:
             logger.warning(
@@ -173,6 +175,12 @@ class OrgMessageService:
                 self.organization_id,
             )
         data["delivered_to"] = delivered
+        if failed:
+            data["failed_to"] = failed
+            return OrgMessageOpResult(
+                ok=False, data=data,
+                reason=f"Message {message_id} was saved but notification failed for: {', '.join(failed)}",
+            )
         return OrgMessageOpResult(ok=True, data=data)
 
     async def list_leader_messages(
@@ -183,7 +191,9 @@ class OrgMessageService:
         unread_only: bool = False,
         limit: int = 50,
         offset: int = 0,
+        after_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        """List receipts in display order, or scan by ascending ID with ``after_id``."""
         await self.initialize()
         stmt = (
             select(OrgLeaderMessageRecord, OrgLeaderMessageReceiptRecord)
@@ -201,16 +211,17 @@ class OrgMessageService:
             stmt = stmt.where(col(OrgLeaderMessageRecord.to_team_id) == team_id)
         if unread_only:
             stmt = stmt.where(col(OrgLeaderMessageReceiptRecord.handled_at).is_(None))
-        stmt = (
-            stmt.order_by(
+        if after_id is not None:
+            stmt = stmt.where(col(OrgLeaderMessageRecord.message_id) > after_id).order_by(
+                col(OrgLeaderMessageRecord.message_id)
+            )
+        else:
+            stmt = stmt.order_by(
                 col(OrgLeaderMessageRecord.created_at).desc(),
                 col(OrgLeaderMessageRecord.message_id).desc(),
-            )
-            .offset(offset)
-            .limit(limit)
-        )
+            ).offset(offset)
         async with self._read() as session:
-            rows = (await session.execute(stmt)).all()
+            rows = (await session.execute(stmt.limit(limit))).all()
             return [self._message_dict(message, receipt) for message, receipt in rows]
 
     async def get_leader_message(self, *, message_id: str, team_id: str) -> dict[str, Any] | None:
@@ -310,7 +321,8 @@ class OrgMessageService:
                 message = await session.get(OrgLeaderMessageRecord, message_id)
                 if message is not None and message.from_team_id == "__organization__":
                     metadata = json_loads(message.metadata_json, {})
-                    task = await session.get(OrgTaskRecord, metadata["task_id"])
+                    task_id = metadata.get("task_id")
+                    task = await session.get(OrgTaskRecord, task_id) if task_id else None
                     if self._requires_description_revision(metadata, task, now):
                         logger.warning(
                             "ack_leader_message blocked: revision required before ack (message=%s task=%s)",

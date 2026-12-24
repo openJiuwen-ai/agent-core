@@ -71,6 +71,34 @@ async def drain(runtime):
 
 
 @pytest.mark.asyncio
+async def test_rebind_recovers_summary_notice_without_replaying_deadline_as_mail(bound_runtime):
+    runtime, pool, service, session_id, clock, turns = bound_runtime
+    clock[0] += 10_000
+    await pool.advance_unclaimed_tasks(now=clock[0])
+    messages = service.manager.message_service
+    revision, = await messages.list_pending_system_notifications()
+    messages.messager = None
+    notice = await messages.send_leader_message(
+        from_team_id="__organization__", from_leader_id="__organization__", to_team_id="team-a",
+        content="blocked", metadata={"kind": "summary_submission_blocked", "task_id": "summary"},
+    )
+    assert notice.ok
+    await runtime._resume_assignable_tasks(
+        manager=service.manager, team_id="team-a", session_id=session_id, capabilities=set(),
+    )
+    await drain(runtime)
+    # Rebinding also restores unrelated parent task follow-ups.
+    prompts = [turn["inputs"]["query"] for turn in turns]
+    assert sum(notice.data["message_id"] in prompt for prompt in prompts) == 1
+    assert not any(revision["message_id"] in prompt for prompt in prompts)
+    turns.clear()
+    await service.scan_once()
+    await drain(runtime)
+    assert len(turns) == 1
+    assert 'action="revise_description"' in turns[0]["inputs"]["query"]
+
+
+@pytest.mark.asyncio
 async def test_revision_wakes_creator_and_retries_until_handled(bound_runtime):
     runtime, pool, service, session_id, clock, turns = bound_runtime
     clock[0] += 10_000

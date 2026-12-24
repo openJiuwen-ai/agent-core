@@ -7,6 +7,7 @@ from openjiuwen.agent_teams.organization.db import PostgresOrgDbContext
 from openjiuwen.agent_teams.organization.expert_adapters import (
     LaunchedExpertTeam,
 )
+from openjiuwen.agent_teams.organization.notifications import set_process_org_messager_resolver
 from openjiuwen.agent_teams.organization.manager import TeamOrganizationManager
 from openjiuwen.agent_teams.organization.message_service import (
     OrgMessageOpResult,
@@ -51,6 +52,7 @@ __all__ = [
     "OrgUnclaimedPhase",
     "OrgUnclaimedTaskPolicy",
     "OrgUnclaimedTaskState",
+    "set_process_org_messager_resolver",
     "LaunchedExpertTeam",
     "LaunchedSummaryTeam",
     "NegotiationRequest",

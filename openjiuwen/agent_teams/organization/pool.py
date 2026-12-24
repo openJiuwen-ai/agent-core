@@ -10,6 +10,7 @@ from collections.abc import Callable
 from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.organization.db import PostgresOrgDbContext
 from openjiuwen.agent_teams.organization.manager import TeamOrganizationManager
+from openjiuwen.agent_teams.organization.notifications import resolve_process_org_messager
 from openjiuwen.agent_teams.tools.database import TeamDatabase
 
 _MANAGERS: dict[tuple[str, str, str | None], TeamOrganizationManager] = {}
@@ -47,6 +48,8 @@ def get_process_org_manager(
     context = resolve_process_org_db_context(session_id)
     key = (_db_registry_key(db, context), organization_id, session_id)
     manager = _MANAGERS.get(key)
+    organization_messager = resolve_process_org_messager(session_id)
+    messager = organization_messager if organization_messager is not None else messager
     if manager is None:
         manager = TeamOrganizationManager(
             organization_id=organization_id,
@@ -60,10 +63,9 @@ def get_process_org_manager(
         raise ValueError(f"organization database name is already bound to a different context: {context.name}")
     elif manager.messager is None and messager is not None:
         # A read-only caller may have populated the registry before activation.
-        # Preserve existing service references held by tools and team backends.
-        manager.messager = messager
-        manager.task_pool.messager = messager
-        manager.message_service.messager = messager
+        manager.set_messager(messager)
+    if organization_messager is not None and manager.messager is not organization_messager:
+        manager.set_messager(organization_messager)
     return manager
 
 
