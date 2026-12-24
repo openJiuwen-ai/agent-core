@@ -156,10 +156,19 @@ class TaskManager:
             if event_type:
                 await self._trigger_event(event_type, task)
 
+        # Emit TASK_CREATED before scheduling execution so subscribers observe
+        # lifecycle events in strict created -> running -> terminal order.
+        try:
+            await self._trigger_event(TaskManagerEvents.TASK_CREATED, task)
+        except BaseException:
+            self.registry.remove_unsafe(task_id)
+            if hasattr(coro, "close"):
+                coro.close()
+            raise
+
         # Use task.execute() to run the coroutine
         tg.start_soon(task.execute, coro, callback_trigger, catch_exceptions)
 
-        await self._trigger_event(TaskManagerEvents.TASK_CREATED, task)
         logger.debug("Created task", event_type=LogEventType.CORO_MANAGER_TASK_STATUS_CHANGED,
                      metadata={"task_id": task_id, "name": name, "parent": task.parent_task_id,
                                "previous_status": "pending", "current_status": "running"})
