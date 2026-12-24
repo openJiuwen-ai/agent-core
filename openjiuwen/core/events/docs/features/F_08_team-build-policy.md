@@ -7,12 +7,14 @@
 | 类型、编号 | feature，`F_08 / team-build-policy` |
 | 建档日期 | 2026-10-31 |
 | 范围 | Events 的 `team.build_policy` 事件契约、统一构建入口与三种成员类型的构建点；追加与完全替换两种使用方式 |
-| 方案成熟度 | 已确认；实现与端到端验证完成 |
-| 计划条目 | 无对应 EV 条目；team 扩展整体接线与进度见 [F_100](../../../../agent_teams/docs/features/F_100_team-extension-wiring.md) |
+| 方案成熟度 | 上游完整实现与端到端验证已完成；本次迁移仅保留契约说明 |
+| 计划条目 | 无对应 EV 条目；team 扩展整体接线与进度见 F_100（未纳入本次迁移） |
 | 设计依据 | [S_01 Events 公共契约](../specs/S_01_events-contract.md)（注册、匹配、分发与容错语义均沿用）；[S_09 Prompts 与 Rails](../../../../agent_teams/docs/specs/S_09_prompts-and-rails.md)（PromptSection 与默认 Sections 体系的主责规约） |
-| 关联 feature | [F_100 Team 扩展机制接入](../../../../agent_teams/docs/features/F_100_team-extension-wiring.md)（契约层实现与成员接线）；[F_07 team.monitor_event](F_07_team-monitor-event.md)；[F_76 Leader 渐进披露](../../../../agent_teams/docs/features/F_76_leader-progressive-policy-disclosure.md)（leader 前缀白名单的出处） |
-| 验证摘要 | 追加 / 替换两种模式、三种成员类型与 Pattern 筛选经单元及端到端验证，见第 8 节 |
+| 关联 feature | F_100 Team 扩展机制接入（未纳入本次迁移）；[F_07 team.monitor_event](F_07_team-monitor-event.md)；[F_76 Leader 渐进披露](../../../../agent_teams/docs/features/F_76_leader-progressive-policy-disclosure.md)（leader 前缀白名单的出处） |
+| 验证摘要 | 上游完整实现的追加 / 替换两种模式、三种成员类型与 Pattern 筛选经单元及端到端验证，见第 8 节；本次迁移未包含事件实现与成员接线 |
 | Refs | #2163 |
+
+> **本次迁移范围**：0.2.11 迁移系列未包含 `team.build_policy` 的事件实现、策略构建或成员接线。以下实现与验证记录保留上游完整设计上下文，不代表本系列已提供该能力。
 
 ## 2. 背景、目标与范围
 
@@ -117,7 +119,7 @@ Handler 可经 `next_handler` 取得 CORE 构建的默认 Sections 再追加，�
 - 选择与依据：成员启动 / 冷恢复 / 运行时重建时各构建一次；普通模型迭代与压缩重投递
   不重新触发（历史文本原样重注入）。
 - 代价：运行中修改 Pattern 或插件配置需等成员重建才生效。
-- 实现体现：rail 惰性构建门（lock + 双检幂等，实现细节见 F_100）。
+- 实现体现：rail 惰性构建门（lock + 双检幂等，实现细节见上游 F_100；未纳入本次迁移）。
 
 ### 4.3 替代方案与排除理由
 
@@ -318,6 +320,8 @@ async def replace_entire_policy(event, ops, next_handler):
 
 ### 8.2 实际执行与证据
 
+以下记录来自上游完整实现的验证，不代表本次迁移包含该事件、策略构建或成员接线。
+
 | 日期、范围 | 环境与入口 | 实际结果 |
 | --- | --- | --- |
 | 2026-10-30，契约与接线单测 | `tests/unit_tests/agent_teams/extensions/`（真 bus 端到端：链 / 短路 / 校验器 / 容错；leader rail 惰性构建与前缀视图；披露经链；外部 CLI 构建路径） | 全部通过 |
@@ -326,20 +330,21 @@ async def replace_entire_policy(event, ops, next_handler):
 
 ### 8.3 验证结论
 
-- 已证明范围：追加与替换两种模式、三种成员类型构建点、Pattern 筛选、失败传播、
+- 上游完整实现已证明范围：追加与替换两种模式、三种成员类型构建点、Pattern 筛选、失败传播、
   无插件零变化。
 - 未覆盖项：无。
-- 可支持的交付判断：本事件契约满足"插件可追加或完全替换团队协作规则"的承诺。
+- 上游实现的交付判断：该事件契约满足"插件可追加或完全替换团队协作规则"的承诺；本次迁移不交付事件实现或成员接线。
 
 ## 9. 已知遗留
 
 | 遗留项 | 未处理原因 | 影响与现有处置 |
 | --- | --- | --- |
+| 团队协作规则构建事件与接线 | 未纳入 0.2.11 迁移范围 | 本次迁移不触发 `team.build_policy`，成员使用本地默认提示词 |
 | 子进程 teammate | 依赖统一框架的"进程分发"（spawn payload 携带扩展加载指令 + 子进程自 init），单侧不可闭环 | 当前走本地默认构建，行为正确 |
 
 ## 10. 参考资料
 
-- 事件契约实现：`openjiuwen/agent_teams/extensions/models.py`、`events.py`、`policy.py`
-- 成员接线：`openjiuwen/agent_teams/rails/team_policy_rail.py`、`tools/tool_team.py`、`spawn/external_cli_spawn.py`
+- 事件契约实现（上游完整实现，未纳入本次迁移）：`openjiuwen/agent_teams/extensions/models.py`、`events.py`、`policy.py`
+- 成员接线（未纳入本次迁移）：`openjiuwen/agent_teams/rails/team_policy_rail.py`、`tools/tool_team.py`、`spawn/external_cli_spawn.py`
 - 默认 Sections 与 PromptSection 体系：[S_09](../../../../agent_teams/docs/specs/S_09_prompts-and-rails.md)
-- 整体接线：[F_100](../../../../agent_teams/docs/features/F_100_team-extension-wiring.md)；监控事件侧：[F_07](F_07_team-monitor-event.md)
+- 整体接线（未纳入本次迁移）：F_100 Team 扩展机制接入；监控事件侧：[F_07](F_07_team-monitor-event.md)

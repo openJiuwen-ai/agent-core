@@ -7,12 +7,14 @@
 | 类型、编号 | feature，`F_07 / team-monitor-event` |
 | 建档日期 | 2026-10-31 |
 | 范围 | Events 的 `team.monitor_event` 事件契约、监控通知桥接的行为边界与宿主接入面 |
-| 方案成熟度 | 已确认；实现与端到端验证完成 |
-| 计划条目 | 无对应 EV 条目；team 扩展整体接线与进度见 [F_100](../../../../agent_teams/docs/features/F_100_team-extension-wiring.md) |
+| 方案成熟度 | 上游完整实现与端到端验证已完成；本次迁移仅保留契约说明与注入占位 |
+| 计划条目 | 无对应 EV 条目；team 扩展整体接线与进度见 F_100（未纳入本次迁移） |
 | 设计依据 | [S_01 Events 公共契约](../specs/S_01_events-contract.md)（注册、匹配、分发与容错语义均沿用）；[S_14 Monitor 模型](../../../../agent_teams/docs/specs/S_14_monitor-and-observability.md)（`MonitorEvent` / `MonitorEventType` 的主责规约） |
-| 关联 feature | [F_100 Team 扩展机制接入](../../../../agent_teams/docs/features/F_100_team-extension-wiring.md)（契约层实现与成员接线）；[F_08 team.build_policy](F_08_team-build-policy.md)（同批事件的策略构建侧） |
-| 验证摘要 | 事件契约、Pattern 筛选与桥接全生命周期经单元及端到端验证，见第 7 节 |
+| 关联 feature | F_100 Team 扩展机制接入（未纳入本次迁移）；[F_08 team.build_policy](F_08_team-build-policy.md)（同批事件的策略构建侧） |
+| 验证摘要 | 上游完整实现的事件契约、Pattern 筛选与桥接全生命周期经单元及端到端验证，见第 7 节；本次迁移未包含桥接与接线 |
 | Refs | #2163 |
+
+> **本次迁移范围**：0.2.11 迁移系列未包含 `team.monitor_event` 的事件实现、监控桥接或 `TeamRuntimeManager` 接线。`Runner.set_team_extension_bus` 只是前向兼容注入点：只保存总线，不注册事件、不创建桥接，也不向 `TeamRuntimeManager` 注入消费方。以下实现与验证记录保留上游完整设计上下文，不代表本系列已提供该能力。
 
 ## 2. 背景、目标与范围
 
@@ -38,7 +40,7 @@ Team 需要一个把公开监控通知投递给扩展 Handler 的事件入口。
 
 - 本次包含：`team.monitor_event` 的事件契约（触发位置、输入 / 输出、Pattern 字段）、
   桥接的行为边界（队列、丢弃、顺序）、宿主接入面。
-- 本次不包含：桥接与成员接线的实现细节（[F_100](../../../../agent_teams/docs/features/F_100_team-extension-wiring.md) 管辖）；
+- 本次不包含：桥接与成员接线的实现细节（上游由 F_100 管辖；该接线未纳入本次迁移）。
   任何写入或干预团队状态的能力——通知是事后只读投递，不参与原操作决策。
 
 ## 3. 设计约束与已核实前提
@@ -190,9 +192,10 @@ event_bus.register_event_handler(
 - **非 monitor 链无团队绑定**：`ui.press` 等前端事件链中调用 `ops.team` 查询须显式传
   `team_name`。
 
-宿主接入面：`register_team_event_types(bus)` 注册事件 + CORE + 校验器，
-`Runner.set_team_extension_bus(bus)` 注入桥接所需总线——接线细节与生命周期见
-[F_100](../../../../agent_teams/docs/features/F_100_team-extension-wiring.md)。
+宿主接入面（本系列未实现）：上游由 `register_team_event_types(bus)` 注册事件 + CORE + 校验器，
+并由 `Runner.set_team_extension_bus(bus)` 注入桥接所需总线；本次迁移未迁入团队扩展接线，
+`set_team_extension_bus` 仅保存总线，不注册事件、不创建桥接，也不向
+`TeamRuntimeManager` 注入消费方。
 
 ## 7. 验证设计、执行记录与结论
 
@@ -204,9 +207,11 @@ event_bus.register_event_handler(
 | F_07-V-02 | 插件订阅 `task_created`，建队并建任务 | Handler 收到事件；桥接全程不阻塞团队操作 |
 | F_07-V-03 | Pattern 筛选 `team_created` | 仅建队事件到达 Handler，其余不进入 |
 | F_07-V-04 | 团队启动 / 停止 / 暂停 | 桥接随冷构建挂载、stop 路径拆除、pause 保留；stop 日志出现 |
-| F_07-V-05 | 宿主接线后 bus 到达 TeamRuntimeManager | manager 持有同一 bus 实例（宿主接线单测） |
+| F_07-V-05 | 本次迁移不适用；上游要求宿主接线后 bus 到达 TeamRuntimeManager | 本次迁移未注册团队事件且不注入消费方；仅保留 `Runner.set_team_extension_bus` 的存储占位 |
 
 ### 7.2 实际执行与证据
+
+以下记录来自上游完整实现的验证，不代表本次迁移包含上述事件、桥接或接线能力。
 
 | 日期、范围 | 环境与入口 | 实际结果 |
 | --- | --- | --- |
@@ -216,18 +221,20 @@ event_bus.register_event_handler(
 
 ### 7.3 验证结论
 
-- 已证明范围：事件契约（输入 / 输出 / Pattern 三字段）、桥接生命周期、无插件零变化、
+- 上游完整实现已证明范围：事件契约（输入 / 输出 / Pattern 三字段）、桥接生命周期、无插件零变化、
   宿主接线与端到端通知投递。
 - 未覆盖项：跨进程部署下的投递顺序（行为边界本就不保证，见 D-01）。
-- 可支持的交付判断：本事件契约满足"插件可订阅团队公开监控通知"的承诺。
+- 上游实现的交付判断：该事件契约满足"插件可订阅团队公开监控通知"的承诺；本次迁移不交付事件桥接与宿主接线。
 
 ## 8. 已知遗留
 
-无。
+| 遗留项 | 未处理原因 | 影响与现有处置 |
+| --- | --- | --- |
+| 团队监控事件桥接与接线 | 未纳入 0.2.11 迁移范围 | `Runner.set_team_extension_bus` 仅保存总线，不注册 `team.monitor_event`，不产生团队通知 |
 
 ## 9. 参考资料
 
-- 事件契约实现：`openjiuwen/agent_teams/extensions/events.py`、`models.py`、`matching.py`
-- 桥接实现：`openjiuwen/agent_teams/extensions/monitor_event_bridge.py`
+- 事件契约实现（上游完整实现，未纳入本次迁移）：`openjiuwen/agent_teams/extensions/events.py`、`models.py`、`matching.py`
+- 桥接实现（未纳入本次迁移）：`openjiuwen/agent_teams/extensions/monitor_event_bridge.py`
 - 通知模型：`openjiuwen/agent_teams/monitor/models.py`（规约见 S_14）
-- 整体接线：[F_100 Team 扩展机制接入](../../../../agent_teams/docs/features/F_100_team-extension-wiring.md)
+- 整体接线（未纳入本次迁移）：F_100 Team 扩展机制接入
