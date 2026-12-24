@@ -3,10 +3,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 import asyncio
-import contextlib
 import importlib
-import os
-import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,6 +26,11 @@ from tests.unit_tests.core.runner.mock_agents import (
     MockShutdownIgnoringAgent,
     MockTreeSpawningAgent,
 )
+from tests.unit_tests.core.runner.process_tree_support import kill_if_running, process_is_running
+
+# A spawned agent imports the whole SDK before it can report anything; give it room on a busy host.
+_GRANDCHILD_PID_TIMEOUT = 60.0
+_GRANDCHILD_PID_POLL_INTERVAL = 0.05
 
 
 def _class_agent_config(agent_cls: type, **init_kwargs: Any) -> ClassAgentSpawnConfig:
@@ -39,34 +41,14 @@ def _class_agent_config(agent_cls: type, **init_kwargs: Any) -> ClassAgentSpawnC
     )
 
 
-def _process_is_running(pid: int) -> bool:
-    """Return whether *pid* is a live process; on Linux a process awaiting reaping does not count."""
-    if sys.platform.startswith("linux"):
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
-        except (FileNotFoundError, ProcessLookupError):
-            return False
-        return stat.rsplit(")", 1)[1].split()[0] not in {"Z", "X"}
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-def _kill_if_running(pid: int | None) -> None:
-    """Safety net so that a failing assertion never leaks a process."""
-    if pid is not None and _process_is_running(pid):
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
-
-
 async def _wait_for_grandchild_pid(pid_file: Path) -> int:
     """Wait until the spawned agent reports the PID of the process it started."""
-    for _ in range(500):
-        if pid_file.exists() and pid_file.read_text().strip():
-            return int(pid_file.read_text().strip())
-        await asyncio.sleep(0.02)
+    for _ in range(int(_GRANDCHILD_PID_TIMEOUT / _GRANDCHILD_PID_POLL_INTERVAL)):
+        if pid_file.exists():
+            reported = pid_file.read_text().strip()
+            if reported:
+                return int(reported)
+        await asyncio.sleep(_GRANDCHILD_PID_POLL_INTERVAL)
     raise AssertionError(f"Spawned agent did not report its grandchild PID in {pid_file}")
 
 
@@ -432,20 +414,25 @@ class TestForceKillReclaimsProcessTree:
             agent_config=_class_agent_config(MockTreeSpawningAgent, pid_file=str(pid_file)),
             inputs={"query": "test"},
         )
-        return handle, await _wait_for_grandchild_pid(pid_file)
+        try:
+            return handle, await _wait_for_grandchild_pid(pid_file)
+        except BaseException:
+            # A missing report must not leave the agent and its grandchild behind.
+            await handle.force_kill()
+            raise
 
     async def test_force_kill_terminates_grandchild(self, runner, tmp_path):
         handle, grandchild_pid = await self._spawn_tree(runner, tmp_path)
         try:
             assert handle.is_alive
-            assert _process_is_running(grandchild_pid)
+            assert process_is_running(grandchild_pid)
 
             await handle.force_kill()
 
             assert not handle.is_alive
-            assert not _process_is_running(grandchild_pid)
+            assert not process_is_running(grandchild_pid)
         finally:
-            _kill_if_running(grandchild_pid)
+            kill_if_running(grandchild_pid)
             if handle.is_alive:
                 await handle.force_kill()
 
@@ -453,14 +440,14 @@ class TestForceKillReclaimsProcessTree:
         handle, grandchild_pid = await self._spawn_tree(runner, tmp_path)
         try:
             assert handle.is_alive
-            assert _process_is_running(grandchild_pid)
+            assert process_is_running(grandchild_pid)
 
             graceful = await handle.shutdown(timeout=0.5)
 
             assert graceful is False
             assert not handle.is_alive
-            assert not _process_is_running(grandchild_pid)
+            assert not process_is_running(grandchild_pid)
         finally:
-            _kill_if_running(grandchild_pid)
+            kill_if_running(grandchild_pid)
             if handle.is_alive:
                 await handle.force_kill()

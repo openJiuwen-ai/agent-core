@@ -78,16 +78,23 @@ class WindowsProcessJobTree:
     """
 
     def __init__(self, job: "WindowsProcessJob") -> None:
-        self._job = job
+        self._job: Optional["WindowsProcessJob"] = job
 
     def signal(self, sig: int) -> None:
-        self._job.close()
+        """End the whole job; Windows cannot deliver *sig* to a process tree on its own."""
+        logger.debug("Ending the Windows job that owns a spawned agent", signal=sig)
+        self.release()
 
     def has_live_members(self) -> bool:
+        if self._job is None:
+            # Closing a job that kills on close already ended every member.
+            return False
         return not self._job.is_empty()
 
     def release(self) -> None:
-        self._job.close()
+        job, self._job = self._job, None
+        if job is not None:
+            job.close()
 
 
 def _tree_ownership_enabled() -> bool:
@@ -593,12 +600,14 @@ class SpawnedProcessHandle:
 
     def _signal_process_tree(self, sig: int) -> None:
         """Deliver *sig* to the agent process together with every process it started."""
-        if self._process_tree is None:
+        # Bound once: a concurrent release may drop the tree while this runs.
+        tree = self._process_tree
+        if tree is None:
             self._signal_process(sig)
             return
 
         try:
-            self._process_tree.signal(sig)
+            tree.signal(sig)
         except ProcessLookupError:
             raise
         except OSError as exc:
@@ -651,11 +660,13 @@ class SpawnedProcessHandle:
 
     async def _wait_tree_members_exit(self) -> None:
         """Return once no process of the tree runs any more; members awaiting reaping do not count."""
-        if self._process_tree is None:
+        # Bound once: a concurrent release may drop the tree while this polls.
+        tree = self._process_tree
+        if tree is None:
             return
 
         try:
-            while await asyncio.to_thread(self._process_tree.has_live_members):
+            while await asyncio.to_thread(tree.has_live_members):
                 await asyncio.sleep(_TREE_POLL_INTERVAL)
         except OSError as exc:
             logger.warning(

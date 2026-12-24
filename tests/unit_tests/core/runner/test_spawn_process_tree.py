@@ -5,11 +5,9 @@
 """The force paths of a spawned agent handle end every process the agent started."""
 
 import asyncio
-import contextlib
 import os
 import signal
 import sys
-from pathlib import Path
 from typing import Any, Optional
 
 import pytest
@@ -21,6 +19,7 @@ from openjiuwen.core.runner.spawn.process_manager import (
     SpawnedProcessHandle,
     WindowsProcessJobTree,
 )
+from tests.unit_tests.core.runner.process_tree_support import kill_if_running, process_is_running
 
 # Starts a long-lived grandchild, reports its PID and keeps running.
 _TREE_SCRIPT = (
@@ -53,28 +52,6 @@ _EXITING_TREE_SCRIPT = (
 )
 
 
-def _is_running(pid: int) -> bool:
-    """Return whether *pid* is a live process; on Linux a process awaiting reaping does not count."""
-    if sys.platform.startswith("linux"):
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
-        except (FileNotFoundError, ProcessLookupError):
-            return False
-        return stat.rsplit(")", 1)[1].split()[0] not in {"Z", "X"}
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-def _kill_if_running(pid: Optional[int]) -> None:
-    """Safety net so that a failing assertion never leaks a process."""
-    if pid is not None and _is_running(pid):
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
-
-
 async def _spawn_tree(script: str, *, wait_for_ready: bool = False) -> tuple[SpawnedProcessHandle, int]:
     """Start a process tree through the same options and owner the spawner uses."""
     process = await asyncio.create_subprocess_exec(
@@ -88,9 +65,14 @@ async def _spawn_tree(script: str, *, wait_for_ready: bool = False) -> tuple[Spa
     )
     handle = SpawnedProcessHandle(process_id="tree_under_test", process=process)
     handle._process_tree = process_manager._adopt_process_tree(process)
-    grandchild_pid = int((await asyncio.wait_for(process.stdout.readline(), timeout=30)).decode())
-    if wait_for_ready:
-        assert (await asyncio.wait_for(process.stdout.readline(), timeout=30)).strip() == b"ready"
+    try:
+        grandchild_pid = int((await asyncio.wait_for(process.stdout.readline(), timeout=30)).decode())
+        if wait_for_ready:
+            assert (await asyncio.wait_for(process.stdout.readline(), timeout=30)).strip() == b"ready"
+    except BaseException:
+        # A failed handshake must not leave the started tree behind.
+        await handle.force_kill()
+        raise
     return handle, grandchild_pid
 
 
@@ -148,7 +130,11 @@ class _FakeProcess:
 
 
 class _FakeJob:
-    """Minimal stand-in for the Windows Job Object that ends its member when closed."""
+    """Minimal stand-in for the Windows Job Object that ends its member when closed.
+
+    Like a real handle that is gone, it refuses to be closed twice and to be queried
+    once closed, so a second close or a late query shows up as a failure.
+    """
 
     instances: list["_FakeJob"] = []
     fail_attach: bool = False
@@ -172,10 +158,15 @@ class _FakeJob:
         self.calls.append(("start",))
 
     def is_empty(self) -> bool:
-        return self.closed
+        self.calls.append(("is_empty",))
+        if self.closed:
+            raise OSError("job handle is already closed")
+        return False
 
     def close(self) -> None:
         self.calls.append(("close",))
+        if self.closed:
+            raise OSError("job handle is already closed")
         self.closed = True
         if _FakeJob.member is not None:
             _FakeJob.member.returncode = 1
@@ -238,22 +229,41 @@ class _UninspectableTree:
         return None
 
 
+class _ReleasingTree:
+    """Tree owner that is dropped by another coroutine while it is still being polled."""
+
+    def __init__(self, handle: SpawnedProcessHandle) -> None:
+        self._handle = handle
+        self.polls = 0
+
+    def signal(self, sig: int) -> None:
+        self._handle.process.returncode = -9
+
+    def has_live_members(self) -> bool:
+        self.polls += 1
+        self._handle._release_process_tree()
+        return self.polls < 2
+
+    def release(self) -> None:
+        return None
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 class TestForcePathsEndProcessTree:
     async def test_force_kill_ends_grandchild(self):
         handle, grandchild_pid = await _spawn_tree(_TREE_SCRIPT)
         try:
-            assert _is_running(grandchild_pid)
+            assert process_is_running(grandchild_pid)
             assert os.getpgid(grandchild_pid) == handle.pid
 
             await handle.force_kill()
 
             assert not handle.is_alive
-            assert not _is_running(grandchild_pid)
+            assert not process_is_running(grandchild_pid)
             assert handle._process_tree is None
         finally:
-            _kill_if_running(grandchild_pid)
+            kill_if_running(grandchild_pid)
             if handle.is_alive:
                 await handle.force_kill()
 
@@ -263,9 +273,9 @@ class TestForcePathsEndProcessTree:
             assert await handle.shutdown(timeout=0.5) is False
 
             assert not handle.is_alive
-            assert not _is_running(grandchild_pid)
+            assert not process_is_running(grandchild_pid)
         finally:
-            _kill_if_running(grandchild_pid)
+            kill_if_running(grandchild_pid)
             if handle.is_alive:
                 await handle.force_kill()
 
@@ -279,9 +289,9 @@ class TestForcePathsEndProcessTree:
 
             assert recording_tree.signals == [signal.SIGTERM, signal.SIGKILL]
             assert not handle.is_alive
-            assert not _is_running(grandchild_pid)
+            assert not process_is_running(grandchild_pid)
         finally:
-            _kill_if_running(grandchild_pid)
+            kill_if_running(grandchild_pid)
             if handle.is_alive:
                 await handle.force_kill()
 
@@ -296,7 +306,7 @@ class TestForcePathsEndProcessTree:
 
             assert group.has_live_members() is False
         finally:
-            _kill_if_running(grandchild_pid)
+            kill_if_running(grandchild_pid)
             if handle.is_alive:
                 await handle.force_kill()
 
@@ -307,7 +317,7 @@ class TestForcePathsEndProcessTree:
 
             assert handle._process_tree is None
         finally:
-            _kill_if_running(grandchild_pid)
+            kill_if_running(grandchild_pid)
 
 
 @pytest.mark.asyncio
@@ -357,6 +367,19 @@ class TestWindowsJobObject:
         assert not handle.is_alive
         assert handle._process_tree is None
         assert jobs[0].closed is True
+        # The job is closed once and never queried again.
+        assert jobs[0].calls == [("attach", 4242), ("start",), ("close",)]
+
+    async def test_forced_terminate_closes_job_once(self, monkeypatch):
+        member = _FakeProcess(pid=4242)
+        jobs = _use_windows_job(monkeypatch, member)
+        handle, _ = await _spawn_fake_process(monkeypatch, member)
+
+        assert await handle._force_terminate() is False
+
+        assert not handle.is_alive
+        assert handle._process_tree is None
+        assert jobs[0].calls == [("attach", 4242), ("start",), ("close",)]
 
     async def test_completion_releases_job(self, monkeypatch):
         member = _FakeProcess(pid=4242)
@@ -367,6 +390,7 @@ class TestWindowsJobObject:
 
         assert handle._process_tree is None
         assert jobs[0].closed is True
+        assert jobs[0].calls == [("attach", 4242), ("start",), ("close",)]
 
     async def test_refused_job_assignment_kills_suspended_agent(self, monkeypatch):
         member = _FakeProcess(pid=4242)
@@ -378,6 +402,7 @@ class TestWindowsJobObject:
 
         assert member.signals == ["kill"]
         assert jobs[0].closed is True
+        assert jobs[0].calls == [("attach", 4242), ("close",)]
 
 
 @pytest.mark.asyncio
@@ -412,5 +437,17 @@ class TestSignalFallbacks:
 
         await handle.force_kill()
 
+        assert not handle.is_alive
+        assert handle._process_tree is None
+
+    async def test_tree_dropped_between_polls_does_not_break_the_kill(self):
+        process = _FakeProcess()
+        handle = SpawnedProcessHandle(process_id="concurrent", process=process)
+        tree = _ReleasingTree(handle)
+        handle._process_tree = tree
+
+        await handle.force_kill()
+
+        assert tree.polls == 2
         assert not handle.is_alive
         assert handle._process_tree is None

@@ -7,6 +7,7 @@
 import asyncio
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator, List, Optional
 
@@ -150,7 +151,11 @@ class MockShutdownIgnoringAgent(BaseAgent):
 
 
 class MockTreeSpawningAgent(BaseAgent):
-    """Mock agent that starts a long-lived grandchild process, reports its PID and then blocks."""
+    """Mock agent that starts a long-lived grandchild process, reports its PID and then blocks.
+
+    The blocking sleep keeps the child event loop busy, so the agent cannot answer the
+    shutdown protocol and the parent has to end the tree through its forced path.
+    """
 
     def __init__(self, pid_file: str, duration: float = 60.0):
         card = AgentCard(id="mock_tree_spawning_agent")
@@ -173,7 +178,7 @@ class MockTreeSpawningAgent(BaseAgent):
             stderr=subprocess.DEVNULL,
         )
         Path(self._pid_file).write_text(str(grandchild.pid))
-        await asyncio.sleep(self._duration)
+        time.sleep(self._duration)
         return {"grandchild_pid": grandchild.pid}
 
     async def stream(
