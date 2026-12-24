@@ -57,12 +57,13 @@ _DEFAULT_ALLOWED_ROOT_KEYS = {
     "log_file_pattern",
     "backup_file_pattern",
     "lock_path",
+    "log_lock_dir",
+    "lock_on_log_file",
     "propagate",
     "loggers",
 }
-# A category may also carry its own ``log_file`` and ``output``; they override the
-# shared settings from the root of the configuration.
-_DEFAULT_ALLOWED_LOGGER_KEYS = {"level", "log_file", "output"}
+# A category can override the shared output and rotation settings.
+_DEFAULT_ALLOWED_LOGGER_KEYS = {"level", "log_file", "output", "max_bytes", "backup_count"}
 
 
 def normalize_default_logging_config(logging_config: Any, default_level: int = WARNING) -> dict[str, Any]:
@@ -75,6 +76,8 @@ def normalize_default_logging_config(logging_config: Any, default_level: int = W
         normalized_config.get("level", DEFAULT_INNER_LOG_CONFIG.get("level", default_level)),
         default_level,
     )
+    if normalized_config.get("log_lock_dir") is not None:
+        normalized_config["log_lock_dir"] = normalize_and_validate_log_path(normalized_config["log_lock_dir"])
 
     loggers_config = normalized_config.get("loggers")
     if loggers_config is None:
@@ -104,6 +107,12 @@ def validate_default_backend_config(logging_config: Dict[str, Any]) -> None:
         raise build_error(
             StatusCode.COMMON_LOG_CONFIG_INVALID,
             error_msg=f"default backend config has unsupported keys: {sorted(unknown_keys)}"
+        )
+
+    if not isinstance(logging_config.get("lock_on_log_file", False), bool):
+        raise build_error(
+            StatusCode.COMMON_LOG_CONFIG_INVALID,
+            error_msg="default backend config 'lock_on_log_file' must be a boolean"
         )
 
     loggers_config = logging_config.get("loggers")
@@ -191,6 +200,10 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
     }
     if isinstance(logging_config.get("propagate"), bool):
         config["propagate"] = logging_config["propagate"]
+    if "log_lock_dir" in logging_config:
+        config["log_lock_dir"] = logging_config["log_lock_dir"]
+    if "lock_on_log_file" in logging_config:
+        config["lock_on_log_file"] = logging_config["lock_on_log_file"]
 
     logger_config = _get_logger_config(logging_config, log_type)
     if logger_config:
@@ -200,6 +213,9 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
             config["log_file"] = _resolve_log_file(log_path, logger_config["log_file"])
         if logger_config.get("output") is not None:
             config["output"] = copy.deepcopy(logger_config["output"])
+        for key in ("max_bytes", "backup_count"):
+            if logger_config.get(key) is not None:
+                config[key] = logger_config[key]
 
     level_override = _get_logger_level_override(logging_config, log_type)
     if level_override is not None:

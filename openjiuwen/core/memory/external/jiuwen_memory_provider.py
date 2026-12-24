@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any
 
@@ -545,12 +546,14 @@ class _SDKBackend:
         self,
         *,
         config_dict: dict[str, Any] | None = None,
+        log_handler: logging.Handler | None = None,
         tenant_id: str = "default",
         user_id: str = "",
         infer_turns: bool = True,
         save_assistant_turns: bool = False,
     ):
         self._config_dict = config_dict
+        self._log_handler = log_handler
         self._tenant_id = tenant_id or "default"
         self._user_id = user_id
         self._infer_turns = infer_turns
@@ -624,7 +627,10 @@ class _SDKBackend:
             )
 
         try:
-            self._api = assemble(config=cfg)
+            if self._log_handler is None:
+                self._api = assemble(config=cfg)
+            else:
+                self._api = assemble(config=cfg, log_handler=self._log_handler)
         except Exception as exc:
             raise RuntimeError(f"JiuwenMemory kernel assembly failed: {exc}") from exc
 
@@ -830,6 +836,8 @@ class JiuwenMemoryProvider(MemoryProvider):
         config_dict: JiuwenMemory assembly config (two-level namespace dict).
             SDK mode only; None → built-in in-memory defaults. Runtime policy
             overrides go under ``config_dict["globals"]["policies"]``.
+        log_handler: Optional host log handler for SDK mode. Configure the SDK's
+            business log output to use it.
         tenant_id: the org axis of ``Scope``. Defaults to ``"default"``.
         user_id: the per-user/per-session axis (mem2 ``scope``).
         identity_org / identity_user: server mode only — the org/user of the
@@ -861,6 +869,7 @@ class JiuwenMemoryProvider(MemoryProvider):
         read_timeout: float = _READ_TIMEOUT,
         write_timeout: float = _WRITE_TIMEOUT,
         config_dict: dict[str, Any] | None = None,
+        log_handler: logging.Handler | None = None,
         infer_turns: bool = True,
         save_assistant_turns: bool = False,
     ):
@@ -884,6 +893,7 @@ class JiuwenMemoryProvider(MemoryProvider):
         else:
             self._backend = _SDKBackend(
                 config_dict=config_dict,
+                log_handler=log_handler,
                 tenant_id=tenant_id,
                 user_id=user_id,
                 infer_turns=infer_turns,

@@ -9,6 +9,7 @@ Uses contextvars instead of threading.local() to support async context isolation
 """
 
 import contextvars
+import hashlib
 import os
 from typing import (
     Any,
@@ -83,7 +84,7 @@ def get_log_max_bytes(max_bytes_config: Any) -> int:
         ) from e
 
     default_log_max_bytes = 100 * 1024 * 1024
-    if max_bytes <= 0 or max_bytes > default_log_max_bytes:
+    if max_bytes <= 0:
         max_bytes = default_log_max_bytes
 
     return max_bytes
@@ -125,3 +126,11 @@ def normalize_and_validate_log_path(path_value: Any) -> str:
         )
 
     return real_path
+
+
+def get_log_lock_file(log_file: str | os.PathLike[str], lock_dir: str | os.PathLike[str]) -> str:
+    """Identify a log by its canonical path when several files share a lock directory."""
+    log_path = os.path.normcase(normalize_and_validate_log_path(os.path.expanduser(log_file)))
+    lock_path = normalize_and_validate_log_path(os.path.expanduser(lock_dir))
+    digest = hashlib.sha256(os.fsencode(log_path)).hexdigest()[:24]
+    return os.path.join(lock_path, f"{os.path.basename(log_path)}-{digest}.lock")
