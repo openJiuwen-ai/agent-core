@@ -1230,3 +1230,25 @@ class TestSimpleMemoryIndexVariableLengthIds:
             )
         assert await idx.get_by_id(_UID, _SID, bad_id) is None
         assert await kv.get(idx._kv_ids_key(_UID, _SID)) is None
+
+    @pytest.mark.asyncio
+    async def test_update_rejects_mixed_batch_with_delimiter_without_deleting_valid(
+        self, kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding
+    ) -> None:
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        valid_id = "valid-note-1"
+        bad_id = f"bad{SimpleMemoryIndex._ID_DELIMITER}id"
+        await idx.add_memories(
+            _UID, _SID, [MemoryDoc(id=valid_id, text="original", type="episodic_memory")]
+        )
+        with pytest.raises(BaseError):
+            await idx.update_memories(
+                _UID, _SID,
+                [
+                    MemoryDoc(id=valid_id, text="updated", type="episodic_memory"),
+                    MemoryDoc(id=bad_id, text="bad", type="episodic_memory"),
+                ],
+            )
+        kept = await idx.get_by_id(_UID, _SID, valid_id)
+        assert kept is not None and kept.text == "original"
+        assert [doc.id for doc in await idx.list_memories(_UID, _SID)] == [valid_id]

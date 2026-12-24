@@ -425,13 +425,7 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
 
-        for m in memories:
-            if self._ID_DELIMITER in m.id:
-                raise build_error(
-                    StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
-                    memory_type="tracking index",
-                    error_msg=f"memory id must not contain delimiter character {self._ID_DELIMITER!r}",
-                )
+        self._validate_ids([m.id for m in memories])
 
         old_types_by_id: dict[str, str] = {}
         for m in memories:
@@ -565,11 +559,23 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         results.sort(key=lambda x: x[1], reverse=True)
         return results[:top_k]
 
+    @classmethod
+    def _validate_ids(cls, ids: list[str]) -> None:
+        """Reject memory IDs containing the tracking-key delimiter before mutation."""
+        for mem_id in ids:
+            if cls._ID_DELIMITER in mem_id:
+                raise build_error(
+                    StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+                    memory_type="tracking index",
+                    error_msg=f"memory id must not contain delimiter character {cls._ID_DELIMITER!r}",
+                )
+
     async def update_memories(self, user_id: str, scope_id: str, memories: list[MemoryDoc]) -> None:
         """Update memories by deleting old ones then adding new ones."""
         if not memories:
             return
         ids = [m.id for m in memories]
+        self._validate_ids(ids)
         await self._preflight_tracking(
             user_id, scope_id, {memory.type for memory in memories}, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
         )
