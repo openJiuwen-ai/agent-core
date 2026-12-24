@@ -67,7 +67,7 @@ def read_bundle_json(root: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file() or path.stat().st_size > MANIFEST_LIMIT:
             return None
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     return document if isinstance(document, Mapping) else None
