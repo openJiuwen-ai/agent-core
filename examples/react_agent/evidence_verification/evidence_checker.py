@@ -276,6 +276,7 @@ class _RunLedger:
     closed: bool = False
     per_tool_seq: Dict[str, int] = field(default_factory=dict)
     active_frames: Dict[Tuple[Any, ...], str] = field(default_factory=dict)
+    failed_frames: Dict[Tuple[Any, ...], str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -297,8 +298,9 @@ class ToolEvidenceRail(AgentRail):
     Correlates each successful tool execution with its unique invocation ID
     (preferring ``tool_call.id`` so parallel out-of-order completions remain
     accurately keyed, falling back to ``<tool_name>:<seq>``). Failed or
-    blocked calls are excluded from the ledger. Reused IDs are invalid for the
-    whole invocation. Take a host snapshot once all tools finish and before
+    blocked calls are excluded from the ledger. Retries keep their original
+    ID. Independent calls sharing an ID invalidate it for the entire run.
+    Take a host snapshot once all tools finish and before
     AFTER_INVOKE if verification will happen outside the active context.
     """
 
@@ -355,6 +357,13 @@ class ToolEvidenceRail(AgentRail):
         ledger = self._current_ledger()
         if ledger is None:
             return
+        frame = self._frame_key(ctx)
+        previous = ledger.failed_frames.pop(frame, None)
+        if ctx.retry_attempt > 0 and previous is not None:
+            # @rail repeats BEFORE on the same context, skipping AFTER between attempts.
+            if previous not in ledger.ambiguous_ids:
+                ledger.active_frames[frame] = previous
+            return
         tool_name = str(getattr(ctx.inputs, "tool_name", "") or "tool")
         explicit_id = self._extract_call_id(ctx)
         if explicit_id is None:
@@ -366,20 +375,23 @@ class ToolEvidenceRail(AgentRail):
         else:
             source_id = explicit_id
         if source_id in ledger.seen_ids:
-            # Neither completion order nor a retry can disambiguate this citation.
+            # Independent calls sharing an ID cannot be disambiguated by completion order.
             ledger.ambiguous_ids.add(source_id)
             ledger.observations.pop(source_id, None)
             self._publish_metadata(ctx, ledger)
             return
         ledger.seen_ids.add(source_id)
-        ledger.active_frames[self._frame_key(ctx)] = source_id
+        ledger.active_frames[frame] = source_id
 
     async def on_tool_exception(self, ctx: AgentCallbackContext) -> None:
-        """Discard the in-flight frame so failed tool calls cannot be cited."""
+        """Keep only the ID for a possible retry, never the failed observation."""
         ledger = self._current_ledger()
         if ledger is None:
             return
-        ledger.active_frames.pop(self._frame_key(ctx), None)
+        frame = self._frame_key(ctx)
+        source_id = ledger.active_frames.pop(frame, None)
+        if source_id is not None:
+            ledger.failed_frames[frame] = source_id
         self._publish_metadata(ctx, ledger)
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
@@ -387,7 +399,9 @@ class ToolEvidenceRail(AgentRail):
         ledger = self._current_ledger()
         if ledger is None:
             return
-        source_id = ledger.active_frames.pop(self._frame_key(ctx), None)
+        frame = self._frame_key(ctx)
+        ledger.failed_frames.pop(frame, None)
+        source_id = ledger.active_frames.pop(frame, None)
         if source_id is None or source_id in ledger.ambiguous_ids:
             # Call was blocked before execution or already dropped on exception.
             return
@@ -407,6 +421,7 @@ class ToolEvidenceRail(AgentRail):
             return
         ledger.closed = True
         ledger.active_frames.clear()
+        ledger.failed_frames.clear()
         self._publish_metadata(ctx, ledger)
         self._ledger_var.set(None)
 

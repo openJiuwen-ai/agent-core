@@ -22,7 +22,10 @@ If the model claims `"Zone A has 3 items"` and cites `stock:1`:
 Start each invocation in its own async task. Create parallel tool tasks after
 `BEFORE_INVOKE` so they inherit that run's context. Every invocation starts
 empty. Only successful results with unambiguous call IDs can support claims.
-Reusing an ID invalidates it for the run, even if the first call has already
+When `@rail` retries the same call, it keeps its original ID (explicit or
+generated). Only the final successful result can support a claim. If all
+attempts fail, the ID remains reserved but has no evidence. Two independent
+calls sharing an ID invalidate it for the run, even if the first has already
 finished. Generated IDs skip previously assigned IDs.
 
 While a run is active, call `rail.verify_claims(claims)` in that context.

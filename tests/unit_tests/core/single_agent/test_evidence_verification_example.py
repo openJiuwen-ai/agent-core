@@ -132,6 +132,74 @@ def test_parallel_out_of_order_calls_and_cross_call_miscitation() -> None:
     asyncio.run(_run())
 
 
+class _RetryOnce(AgentRail):
+    async def on_tool_exception(self, ctx: AgentCallbackContext) -> None:
+        if ctx.retry_attempt == 0:
+            ctx.request_retry()
+
+
+@pytest.mark.parametrize("call_id", ["explicit", ""])
+def test_rail_retry_records_only_the_success_under_the_original_id(call_id: str) -> None:
+    async def _run() -> None:
+        harness = DemoReActHarness()
+        evidence = ToolEvidenceRail()
+        await harness.register_rail(evidence)
+        await harness.register_rail(_RetryOnce())
+        try:
+            invoke = AgentCallbackContext(agent=harness, inputs=InvokeInputs(query="stock"))
+            await invoke.fire(AgentCallbackEvent.BEFORE_INVOKE)
+            tool = _tool_ctx(harness, call_id, "stock", {})
+            attempts = []
+
+            def flaky(_args):
+                attempts.append(tool.retry_attempt)
+                if len(attempts) == 1:
+                    tool.inputs.tool_result = "13 items"
+                    raise TimeoutError("partial response")
+                return "3 items"
+
+            await harness.run_tool(tool, flaky)
+            assert attempts == [0, 1]
+            source = call_id or "stock:1"
+            assert evidence.snapshot() == {source: "3 items"}
+            report = evidence.verify_claims([EvidenceClaim(source, "3 items"), EvidenceClaim(source, "13 items")])
+            assert [check.status for check in report.checks] == ["ok", "missing_numbers"]
+            await invoke.fire(AgentCallbackEvent.AFTER_INVOKE)
+        finally:
+            await harness.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_exhausted_retry_does_not_release_the_id_for_an_independent_call() -> None:
+    async def _run() -> None:
+        harness = DemoReActHarness()
+        evidence = ToolEvidenceRail()
+        await harness.register_rail(evidence)
+        await harness.register_rail(_RetryOnce())
+        try:
+            invoke = AgentCallbackContext(agent=harness, inputs=InvokeInputs(query="stock"))
+            await invoke.fire(AgentCallbackEvent.BEFORE_INVOKE)
+            failed = _tool_ctx(harness, "shared", "stock", {})
+
+            def fail(_args):
+                failed.inputs.tool_result = "13 items"
+                raise TimeoutError("partial response")
+
+            with pytest.raises(TimeoutError, match="partial response"):
+                await harness.run_tool(failed, fail)
+            assert failed.retry_attempt == 1
+            assert not evidence.snapshot()
+            other = _tool_ctx(harness, "shared", "stock", {})
+            await harness.run_tool(other, lambda _args: "3 items")
+            assert evidence.verify_claims([EvidenceClaim("shared", "3 items")]).checks[0].status == "unknown_source"
+            await invoke.fire(AgentCallbackEvent.AFTER_INVOKE)
+        finally:
+            await harness.cleanup()
+
+    asyncio.run(_run())
+
+
 def test_rejects_failed_unknown_and_previous_run_invocations() -> None:
     async def _run() -> None:
         harness = DemoReActHarness()
