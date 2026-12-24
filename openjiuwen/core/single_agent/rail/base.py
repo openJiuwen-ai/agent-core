@@ -354,33 +354,50 @@ class ToolCallInputs:
         Args:
             value: Replacement structured tool result.
             render: Optional custom renderer mapping ``value`` to the string
-                stored in ``tool_msg.content``. Defaults to
-                ``render_tool_output`` for ``ToolOutput`` instances, the value
-                itself for strings, and ``str(value)`` otherwise.
+                stored in ``tool_msg.content``. Defaults match
+                ``Tool.render_for_llm``: ``str`` values pass through,
+                ``ToolOutput`` / ``McpToolResult`` use ``render_tool_output``,
+                plain dicts containing a ``multimodal`` list strip that list
+                via ``render_payload_text``, and other values use ``str(value)``.
         """
-        self.tool_result = value
         if render is not None:
             content = render(value)
         elif isinstance(value, str):
             content = value
         else:
-            from openjiuwen.core.foundation.tool.base import render_tool_output
+            from openjiuwen.core.foundation.tool.base import (
+                EMPTY_SUCCESS_TEXT,
+                render_payload_text,
+                render_tool_output,
+            )
+            from openjiuwen.core.foundation.tool.mcp.base import McpToolResult
             from openjiuwen.core.foundation.tool.schema import ToolOutput
 
-            content = render_tool_output(value) if isinstance(value, ToolOutput) else str(value)
+            if isinstance(value, (ToolOutput, McpToolResult)):
+                content = render_tool_output(value)
+            elif isinstance(value, dict) and isinstance(value.get("multimodal"), list):
+                text_only = {k: v for k, v in value.items() if k != "multimodal"}
+                content = render_payload_text(text_only) or EMPTY_SUCCESS_TEXT
+            else:
+                content = str(value)
 
+        new_msg = self.tool_msg
         if self.tool_msg is not None:
             if hasattr(self.tool_msg, "model_copy"):
-                self.tool_msg = self.tool_msg.model_copy(update={"content": content})
+                new_msg = self.tool_msg.model_copy(update={"content": content}, deep=True)
+            elif isinstance(self.tool_msg, dict):
+                new_msg = {**self.tool_msg, "content": content}
             else:
                 self.tool_msg.content = content
-            return
+        else:
+            call_id = getattr(self.tool_call, "id", None)
+            if call_id is not None:
+                from openjiuwen.core.foundation.llm import ToolMessage
 
-        call_id = getattr(self.tool_call, "id", None)
-        if call_id is not None:
-            from openjiuwen.core.foundation.llm import ToolMessage
+                new_msg = ToolMessage(content=content, tool_call_id=call_id)
 
-            self.tool_msg = ToolMessage(content=content, tool_call_id=call_id)
+        self.tool_result = value
+        self.tool_msg = new_msg
 
 
 @dataclass
