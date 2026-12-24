@@ -39,7 +39,7 @@ _CN_BAILOUT = (
     "\u5df2\u81ea\u52a8\u4e2d\u6b62\u672c\u6b21\u4efb\u52a1\u3002"
 )
 _EN_BAILOUT = (
-    "context execution execution error, reason: "
+    "context execution error, reason: "
     "Detected that the model fell into repeated tool calls; "
     "this task has been automatically aborted."
 )
