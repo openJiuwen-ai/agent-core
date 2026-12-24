@@ -66,6 +66,7 @@ generated: true
 | [harness/tools/subagent](#module-harness-tools-subagent) |
 | [harness/tools/worktree](#module-harness-tools-worktree) |
 | [harness_providers](#module-harness_providers) |
+| [llm](#module-llm) |
 | [observability](#module-observability) |
 | [session](#module-session) |
 | [symphony](#module-symphony) |
@@ -256,7 +257,6 @@ generated: true
 | [B_20261211_2017_model-stream-cancellation-race](core_runtime/B_20261211_2017_model-stream-cancellation-race.md) | B | 模型流读取在 chunk 就绪与外部取消重叠时丢失取消 | zhanglongmin | 无独立 D：修复现有模型流的外部取消传播，沿用首个输出和空闲超时预算。 |
 | [B_20261216_1309_responses-session-header](core_runtime/B_20261216_1309_responses-session-header.md) | B | Agent runs in Responses mode never sent the session id | AlbertYulius | 无独立 D：No design covers this fix. The bug was found while working on the Responses API (issue #2898), and this fix is separate from that work. |
 | [B_20261224_2015_openai-loop-client-pooling](openjiuwen/core/foundation/llm/B_20261224_2015_openai-loop-client-pooling.md) | B | OpenAI 异步客户端跨事件循环复用 | yangzequ | 无独立 D：修复既有异步 HTTP 连接生命周期与事件循环归属问题，沿用 Responses 的连接身份和循环隔离设计，无独立设计文档。 |
-| [B_20261223_1118_llm-log-content-in-sensitive-mode](llm/B_20261223_1118_llm-log-content-in-sensitive-mode.md) | B | 敏感模式下模型客户端日志仍记录对话内容 | yangchunwanwusheng | 无独立 D：让调用日志遵守请求日志已有的敏感模式约定，无新增公开接口。 |
 
 <a id="module-core-foundation-llm-model_clients"></a>
 
@@ -603,6 +603,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261203_2052_claude-split-assistant-duplicate-output](harness/B_20261203_2052_claude-split-assistant-duplicate-output.md) | B | Claude Code 把一条消息拆成多条 AssistantMessage 时整段文本重复输出 | alan_cheng | 无独立 D：映射层的标识修正，协议与 IO adapter 契约不变，无需独立设计。 |
 | [B_20261203_2125_external-leader-reply-never-committed](agent_teams/B_20261203_2125_external-leader-reply-never-committed.md) | B | 外部 Leader 的回复没有收尾 answer，宿主不提交最后一段回复 | alan_cheng | 无独立 D：补齐外部 Leader 与原生 Leader 相同的回合收尾输出，协议不变，无需独立设计。 |
+
+<a id="module-llm"></a>
+
+## llm
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261223_1118_llm-log-content-in-sensitive-mode](llm/B_20261223_1118_llm-log-content-in-sensitive-mode.md) | B | 敏感模式下模型客户端日志仍记录对话内容 | yangchunwanwusheng | 无独立 D：让调用日志遵守请求日志已有的敏感模式约定，无新增公开接口。 |
 
 <a id="module-observability"></a>
 
