@@ -5,7 +5,7 @@
 import asyncio
 import importlib
 import json
-from typing import Any
+from typing import Any, Callable, Optional, cast
 
 import pytest
 import pytest_asyncio
@@ -37,7 +37,7 @@ def _class_agent_config(agent_cls: type, **init_kwargs: Any) -> ClassAgentSpawnC
     )
 
 
-async def _wait_until(condition, timeout: float = 10.0) -> None:
+async def _wait_until(condition: Callable[[], bool], timeout: float = 10.0) -> None:
     """Poll ``condition`` until it holds; fail instead of hanging past ``timeout``."""
     deadline = asyncio.get_running_loop().time() + timeout
     while not condition():
@@ -274,14 +274,23 @@ class _FakeProcess:
     def __init__(self) -> None:
         self.stdout = asyncio.StreamReader()
         self.stdin = _FakeStdin()
-        self.returncode = None
+        self.returncode: Optional[int] = None
         self.pid = 0
 
     def emit(self, message: Message) -> None:
         self.stdout.feed_data(json.dumps(message.to_dict()).encode("utf-8") + b"\n")
 
     async def wait(self) -> int:
-        return self.returncode
+        return self.returncode if self.returncode is not None else 0
+
+
+def _fake_handle(process: _FakeProcess, config: Optional[SpawnConfig] = None) -> SpawnedProcessHandle:
+    """Build a handle around the in-memory fake process."""
+    return SpawnedProcessHandle(
+        process_id="fake",
+        process=cast(asyncio.subprocess.Process, process),
+        config=config if config is not None else SpawnConfig(),
+    )
 
 
 @pytest.mark.asyncio
@@ -290,7 +299,7 @@ class TestStdoutDemultiplexing:
 
     async def test_health_check_reply_is_routed_to_its_request(self):
         process = _FakeProcess()
-        handle = SpawnedProcessHandle(process_id="fake", process=process)
+        handle = _fake_handle(process)
 
         receive_task = asyncio.create_task(handle.receive_message())
         await asyncio.sleep(0)
@@ -318,11 +327,7 @@ class TestStdoutDemultiplexing:
 
     async def test_stale_health_check_reply_does_not_satisfy_next_check(self):
         process = _FakeProcess()
-        handle = SpawnedProcessHandle(
-            process_id="fake",
-            process=process,
-            config=SpawnConfig(health_check_timeout=0.1),
-        )
+        handle = _fake_handle(process, SpawnConfig(health_check_timeout=0.1))
 
         assert await handle._perform_health_check() is False
         stale_reply_id = process.stdin.messages[0].message_id
@@ -334,6 +339,7 @@ class TestStdoutDemultiplexing:
         process.emit(Message(type=MessageType.OUTPUT, payload={"marker": True}))
         marker_task = asyncio.create_task(handle.receive_message())
         marker = await asyncio.wait_for(marker_task, timeout=5.0)
+        assert marker is not None
         assert marker.payload == {"marker": True}
         assert not health_task.done()
 
@@ -349,7 +355,7 @@ class TestStdoutDemultiplexing:
 
     async def test_eof_releases_every_pending_receiver(self):
         process = _FakeProcess()
-        handle = SpawnedProcessHandle(process_id="fake", process=process)
+        handle = _fake_handle(process)
         process.emit(Message(type=MessageType.OUTPUT, payload={"seq": 1}))
         process.emit(Message(type=MessageType.OUTPUT, payload={"seq": 2}))
         receive_tasks = [asyncio.create_task(handle.receive_message()) for _ in range(3)]

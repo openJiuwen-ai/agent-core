@@ -168,7 +168,14 @@ class SpawnedProcessHandle:
             )
 
     async def _stdout_reader_loop(self, stdout: asyncio.StreamReader) -> None:
-        """Read child stdout until EOF and route every message to its consumer."""
+        """Read child stdout until EOF and route every message to its consumer.
+
+        Only stream level failures are handled here: a broken pipe raises
+        ``OSError`` and a line above the reader limit raises ``ValueError``.
+        Malformed lines are already skipped by
+        :func:`deserialize_message_from_stream`; any other error surfaces on
+        the background task while ``finally`` still releases every waiter.
+        """
         try:
             while True:
                 message = await deserialize_message_from_stream(stdout)
@@ -177,7 +184,7 @@ class SpawnedProcessHandle:
                 self._route_message(message)
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except (OSError, ValueError) as e:
             logger.error(
                 f"Error reading stdout of process {self.process_id}",
                 process_id=self.process_id,
