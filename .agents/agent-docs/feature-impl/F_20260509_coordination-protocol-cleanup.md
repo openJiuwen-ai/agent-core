@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-09'
+path_topic: coordination-protocol-cleanup
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_01_coordination-protocol-cleanup.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_01_coordination-protocol-cleanup.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: d316f83b2b402ab3c5ead5a566580350cb968866
+  migration_sha256: e5481a27a03a334af532fd1e6f7200b762dc37cd77935a2ce3a1daa9f14c1f25
+- migration_source: .agents/agent-docs/features/agent_teams/F_01_coordination-protocol-cleanup.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: d316f83b2b402ab3c5ead5a566580350cb968866
+  migration_sha256: e5481a27a03a334af532fd1e6f7200b762dc37cd77935a2ce3a1daa9f14c1f25
+migration_source: .agents/agent-docs/features/agent_teams/F_01_coordination-protocol-cleanup.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: d316f83b2b402ab3c5ead5a566580350cb968866
+migration_sha256: e5481a27a03a334af532fd1e6f7200b762dc37cd77935a2ce3a1daa9f14c1f25
 ---
 
 # Coordination Protocol Cleanup

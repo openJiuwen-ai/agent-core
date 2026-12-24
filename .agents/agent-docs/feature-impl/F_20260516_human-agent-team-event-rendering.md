@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-16'
+path_topic: human-agent-team-event-rendering
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_14_human-agent-team-event-rendering.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_14_human-agent-team-event-rendering.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 3f615fd03dc7c6b543d6d8736564392f01c354c6
+  migration_sha256: 73f5ee3e797ccfc4b5fd3796ba3eda9b16c910ab4c81ff426526c5f839842cec
+- migration_source: .agents/agent-docs/features/agent_teams/F_14_human-agent-team-event-rendering.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 3f615fd03dc7c6b543d6d8736564392f01c354c6
+  migration_sha256: 73f5ee3e797ccfc4b5fd3796ba3eda9b16c910ab4c81ff426526c5f839842cec
+migration_source: .agents/agent-docs/features/agent_teams/F_14_human-agent-team-event-rendering.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 3f615fd03dc7c6b543d6d8736564392f01c354c6
+migration_sha256: 73f5ee3e797ccfc4b5fd3796ba3eda9b16c910ab4c81ff426526c5f839842cec
 ---
 
 # Human Agent — Role-Aware Team Event Rendering

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: changzeze@huawei.com
+path_date: '2026-10-07'
+path_topic: team-organization-develop-integration
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_115_team-organization-develop-integration.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_115_team-organization-develop-integration.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 9ccc60f7822b1991a2c7ff201e725f3e1472cd7d
+  migration_sha256: ec68deb966e789493b26ebe0f303ba10a75f0c6e5d1d4bc0bd4caf80185000fd
+- migration_source: .agents/agent-docs/features/agent_teams/F_115_team-organization-develop-integration.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 9ccc60f7822b1991a2c7ff201e725f3e1472cd7d
+  migration_sha256: ec68deb966e789493b26ebe0f303ba10a75f0c6e5d1d4bc0bd4caf80185000fd
+migration_source: .agents/agent-docs/features/agent_teams/F_115_team-organization-develop-integration.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 9ccc60f7822b1991a2c7ff201e725f3e1472cd7d
+migration_sha256: ec68deb966e789493b26ebe0f303ba10a75f0c6e5d1d4bc0bd4caf80185000fd
 ---
 
 # Team Organization 合入 develop

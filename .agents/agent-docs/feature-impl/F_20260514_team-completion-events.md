@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-14'
+path_topic: team-completion-events
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_07_team-completion-events.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_07_team-completion-events.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: cebfafab302e88e446e537560eac62c3d01eef8b
+  migration_sha256: bb1bf1565fe3ad9a5f566cd85b6376fe591725cbeb367e3af82470bf04153c66
+- migration_source: .agents/agent-docs/features/agent_teams/F_07_team-completion-events.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: cebfafab302e88e446e537560eac62c3d01eef8b
+  migration_sha256: bb1bf1565fe3ad9a5f566cd85b6376fe591725cbeb367e3af82470bf04153c66
+migration_source: .agents/agent-docs/features/agent_teams/F_07_team-completion-events.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: cebfafab302e88e446e537560eac62c3d01eef8b
+migration_sha256: bb1bf1565fe3ad9a5f566cd85b6376fe591725cbeb367e3af82470bf04153c66
 ---
 
 # Team Completion Events

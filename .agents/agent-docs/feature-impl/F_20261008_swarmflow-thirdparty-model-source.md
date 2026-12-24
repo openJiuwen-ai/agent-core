@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chenchunzhou1@huawei.com
+path_date: '2026-10-08'
+path_topic: swarmflow-thirdparty-model-source
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_116_swarmflow-thirdparty-model-source.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_116_swarmflow-thirdparty-model-source.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 09a39a00620fb8cbc362fa92416764ffa37a18d9
+  migration_sha256: 1eaaa8f18eb775a00a763799b144476baddedf486bbd5ee57ad29601e7309c22
+- migration_source: .agents/agent-docs/features/agent_teams/F_116_swarmflow-thirdparty-model-source.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 09a39a00620fb8cbc362fa92416764ffa37a18d9
+  migration_sha256: 1eaaa8f18eb775a00a763799b144476baddedf486bbd5ee57ad29601e7309c22
+migration_source: .agents/agent-docs/features/agent_teams/F_116_swarmflow-thirdparty-model-source.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 09a39a00620fb8cbc362fa92416764ffa37a18d9
+migration_sha256: 1eaaa8f18eb775a00a763799b144476baddedf486bbd5ee57ad29601e7309c22
 ---
 
 # Swarmflow 三方节点的模型来源解析（`model` / `builtin_model` / `effort`，无回退）

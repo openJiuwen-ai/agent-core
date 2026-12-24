@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-11'
+path_topic: passive-human-member
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_111_passive-human-member.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_111_passive-human-member.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 655e82300331b90dc38267413cadf6c69b2799b5
+  migration_sha256: a32dca60c6b0cf5395bff83bd31dd60a5130db423671b23810f0081cbe1ed7a3
+- migration_source: .agents/agent-docs/features/agent_teams/F_111_passive-human-member.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 655e82300331b90dc38267413cadf6c69b2799b5
+  migration_sha256: a32dca60c6b0cf5395bff83bd31dd60a5130db423671b23810f0081cbe1ed7a3
+migration_source: .agents/agent-docs/features/agent_teams/F_111_passive-human-member.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 655e82300331b90dc38267413cadf6c69b2799b5
+migration_sha256: a32dca60c6b0cf5395bff83bd31dd60a5130db423671b23810f0081cbe1ed7a3
 ---
 
 # F_111 — 被动人类成员与 tool call 透传协议

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-09'
+path_topic: drop-factory-lifecycle-wrappers
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_03_drop-factory-lifecycle-wrappers.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_03_drop-factory-lifecycle-wrappers.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 8fabad24d2ffb7a450a95c320b83ea05d4c46c0c
+  migration_sha256: 4f08509d719c280df203e25dc952d3229a1ee24554fc5d7aa07b92ce443c30cd
+- migration_source: .agents/agent-docs/features/agent_teams/F_03_drop-factory-lifecycle-wrappers.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 8fabad24d2ffb7a450a95c320b83ea05d4c46c0c
+  migration_sha256: 4f08509d719c280df203e25dc952d3229a1ee24554fc5d7aa07b92ce443c30cd
+migration_source: .agents/agent-docs/features/agent_teams/F_03_drop-factory-lifecycle-wrappers.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 8fabad24d2ffb7a450a95c320b83ea05d4c46c0c
+migration_sha256: 4f08509d719c280df203e25dc952d3229a1ee24554fc5d7aa07b92ce443c30cd
 ---
 
 # Drop factory.py: lifecycle wrappers fold into runtime/

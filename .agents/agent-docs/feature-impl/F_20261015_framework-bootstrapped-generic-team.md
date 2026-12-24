@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-15'
+path_topic: framework-bootstrapped-generic-team
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_122_framework-bootstrapped-generic-team.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_122_framework-bootstrapped-generic-team.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 2fd6ca8f9660358ee62d92fd7e09341c2d0cedc2
+  migration_sha256: b4f0869ecac970da6fa447e671a9f599bbc1a96da9c8e2612417b85318700517
+- migration_source: .agents/agent-docs/features/agent_teams/F_122_framework-bootstrapped-generic-team.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 2fd6ca8f9660358ee62d92fd7e09341c2d0cedc2
+  migration_sha256: b4f0869ecac970da6fa447e671a9f599bbc1a96da9c8e2612417b85318700517
+migration_source: .agents/agent-docs/features/agent_teams/F_122_framework-bootstrapped-generic-team.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 2fd6ca8f9660358ee62d92fd7e09341c2d0cedc2
+migration_sha256: b4f0869ecac970da6fa447e671a9f599bbc1a96da9c8e2612417b85318700517
 ---
 
 # 调度模式：会话启动即由框架建队（通用团队，任务驱动组员）

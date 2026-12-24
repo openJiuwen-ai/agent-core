@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: xiajing22@huawei.com
+path_date: '2026-09-18'
+path_topic: swarmflow-verify-fork-progress-events
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 8991ac83ba78366650c48d1fbbf84dc7ee2913c4
+  migration_sha256: 5459297b511eb6cc1e9a84aa1e5ae2bf6bf29206797ebcd55a2361265dbd1711
+- migration_source: .agents/agent-docs/features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 8991ac83ba78366650c48d1fbbf84dc7ee2913c4
+  migration_sha256: 5459297b511eb6cc1e9a84aa1e5ae2bf6bf29206797ebcd55a2361265dbd1711
+migration_source: .agents/agent-docs/features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 8991ac83ba78366650c48d1fbbf84dc7ee2913c4
+migration_sha256: 5459297b511eb6cc1e9a84aa1e5ae2bf6bf29206797ebcd55a2361265dbd1711
 ---
 
 # Swarmflow verify/fork 结构化进度事件（VERIFY_STARTED/COMPLETED + fork 父标识）

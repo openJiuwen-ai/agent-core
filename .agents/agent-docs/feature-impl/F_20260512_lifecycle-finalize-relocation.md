@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-12'
+path_topic: lifecycle-finalize-relocation
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_05_lifecycle-finalize-relocation.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_05_lifecycle-finalize-relocation.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 0301e08c2f4cfc570aad9e1089cc0c077a5a5489
+  migration_sha256: c924cab34ef9714f3f7e3583eace2785bca1c24062519e4ba50463de5cd76fb7
+- migration_source: .agents/agent-docs/features/agent_teams/F_05_lifecycle-finalize-relocation.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 0301e08c2f4cfc570aad9e1089cc0c077a5a5489
+  migration_sha256: c924cab34ef9714f3f7e3583eace2785bca1c24062519e4ba50463de5cd76fb7
+migration_source: .agents/agent-docs/features/agent_teams/F_05_lifecycle-finalize-relocation.md
+migration_revision: 3870f17801870294c8ebd18e61d7e481906344d6
+migration_blob: 0301e08c2f4cfc570aad9e1089cc0c077a5a5489
+migration_sha256: c924cab34ef9714f3f7e3583eace2785bca1c24062519e4ba50463de5cd76fb7
 ---
 
 # Lifecycle Finalize Relocation: kernel → runtime manager + warm-path removal

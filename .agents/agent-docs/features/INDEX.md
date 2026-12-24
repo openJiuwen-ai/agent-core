@@ -44,44 +44,20 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_01_coordination-protocol-cleanup](agent_teams/F_01_coordination-protocol-cleanup.md) | F | Coordination Protocol Cleanup | alan_cheng | 待核实 |
-| [F_02_member-attributed-streaming](agent_teams/F_02_member-attributed-streaming.md) | F | Member-Attributed Streaming | alan_cheng | 待核实 |
-| [F_03_drop-factory-lifecycle-wrappers](agent_teams/F_03_drop-factory-lifecycle-wrappers.md) | F | Drop factory.py: lifecycle wrappers fold into runtime/ | alan_cheng | 待核实 |
-| [F_04_hitt-human-in-the-team](agent_teams/F_04_hitt-human-in-the-team.md) | F | HITT — Human in the Team | alan_cheng | 待核实 |
-| [F_05_lifecycle-finalize-relocation](agent_teams/F_05_lifecycle-finalize-relocation.md) | F | Lifecycle Finalize Relocation: kernel → runtime manager + warm-path removal | alan_cheng | 待核实 |
-| [F_06_name-old-session-recover](agent_teams/F_06_name-old-session-recover.md) | F | run_agent_team* input contract collapse to `spec+new_session` / `name+old_session` | alan_cheng | 待核实 |
-| [F_07_bridge-agent](agent_teams/F_07_bridge-agent.md) | F | Bridge Agent — 桥接外部独立 Agent | 待确认 | 待核实 |
-| [F_07_team-completion-events](agent_teams/F_07_team-completion-events.md) | F | Team Completion Events | alan_cheng | 待核实 |
-| [F_08_default-team-mode-hybrid](agent_teams/F_08_default-team-mode-hybrid.md) | F | 默认 team_mode 从 predefined 改为 hybrid | alan_cheng | 待核实 |
-| [F_09_team-stream-logging](agent_teams/F_09_team-stream-logging.md) | F | Team Stream Logging | alan_cheng | 待核实 |
-| [F_100_swarmflow-verify-fork-progress-events](agent_teams/F_100_swarmflow-verify-fork-progress-events.md) | F | Swarmflow verify/fork 结构化进度事件（VERIFY_STARTED/COMPLETED + fork 父标识） | hwxiajing | 待核实 |
 | [F_100_team-extension-wiring](agent_teams/F_100_team-extension-wiring.md) | F | Team 扩展机制接入（契约层 + 成员侧接线） | zhanglongmin | [D-20261125-1951-team-extension-mechanism](../designs/archive/D_20261125_1951_team-extension-mechanism/design.md) |
 | [F_101_portable-skills-for-external-harnesses](agent_teams/F_101_portable-skills-for-external-harnesses.md) | F | 三方 Harness 的 Portable Skills | alan_cheng | 待核实 |
 | [F_109_send-message-recipient-parameter-split](agent_teams/F_109_send-message-recipient-parameter-split.md) | F | `send_message` 收件参数分离 | alan_cheng | 待核实 |
 | [F_10_temporary-leader-clean-team-stream-end](agent_teams/F_10_temporary-leader-clean-team-stream-end.md) | F | 临时团队 leader clean_team 后确定性结束自身 stream | alan_cheng | 待核实 |
-| [F_110_genai-semconv-canonicalization](agent_teams/F_110_genai-semconv-canonicalization.md) | F | GenAI Semantic Conventions 全链路统一 | alan_cheng | 待核实 |
 | [F_110_swarmflow-team-runtime-binding](agent_teams/F_110_swarmflow-team-runtime-binding.md) | F | Swarmflow stop_all 与 progress script_path（team runtime binding 的 agent-core 侧） | chenchunzhou | 待核实 |
-| [F_111_passive-human-member](agent_teams/F_111_passive-human-member.md) | F | F_111 — 被动人类成员与 tool call 透传协议 | alan_cheng | 待核实 |
 | [F_112_group-conversation-and-delegation](agent_teams/F_112_group-conversation-and-delegation.md) | F | 群消息文件归档与成员通知 | openJiuwen-bot | 待核实 |
 | [F_113_swarmflow-worker-progressive-tool](agent_teams/F_113_swarmflow-worker-progressive-tool.md) | F | Swarmflow worker 渐进式工具暴露（team 级 opt-in） | chenchunzhou | 待核实 |
-| [F_114_team-tool-namespace-declaration](agent_teams/F_114_team-tool-namespace-declaration.md) | F | F_114 团队工具的命名空间声明：裸名归谁 | alan_cheng | 待核实 |
 | [F_115_external-session-fork](agent_teams/F_115_external-session-fork.md) | F | 外部 swarmflow 会话的 fork（provider 原生分支） | chenchunzhou | 待核实 |
 | [F_115_swarmflow-model-hint-fail-fast](agent_teams/F_115_swarmflow-model-hint-fail-fast.md) | F | Swarmflow Model Hint Fail-Fast（options-bag 值治理） | wangcan103 | 待核实 |
-| [F_115_team-organization-develop-integration](agent_teams/F_115_team-organization-develop-integration.md) | F | Team Organization 合入 develop | ZezeChang | 待核实 |
-| [F_116_summary-submission-closeout](agent_teams/F_116_summary-submission-closeout.md) | F | Summary Submission Closeout | ZezeChang | 待核实 |
-| [F_116_swarmflow-thirdparty-model-source](agent_teams/F_116_swarmflow-thirdparty-model-source.md) | F | Swarmflow 三方节点的模型来源解析（`model` / `builtin_model` / `effort`，无回退） | chenchunzhou | 待核实 |
-| [F_118_swarmflow-agent-template-expert-worker](agent_teams/F_118_swarmflow-agent-template-expert-worker.md) | F | Swarmflow 专家 worker：`agent_template` 复用专家团成员 | chenchunzhou | 待核实 |
-| [F_119_scheduled-completion-handoff-via-note](agent_teams/F_119_scheduled-completion-handoff-via-note.md) | F | 调度模式完成交接改走任务行：成员不再汇报完成，完成说明拆为摘要与详情 | alan_cheng | 待核实 |
 | [F_11_leader-member-status-tracking](agent_teams/F_11_leader-member-status-tracking.md) | F | Leader Member Status Tracking | alan_cheng | 待核实 |
 | [F_120_autonomous-completion-summary-and-note](agent_teams/F_120_autonomous-completion-summary-and-note.md) | F | 自主模式接入完成摘要与详情，两种模式统一取消完成汇报 | alan_cheng | 待核实 |
-| [F_121_autonomous-leader-quiet-board-events](agent_teams/F_121_autonomous-leader-quiet-board-events.md) | F | 自主模式 leader 只为需要它决策的看板事件醒来 | alan_cheng | 待核实 |
-| [F_122_framework-bootstrapped-generic-team](agent_teams/F_122_framework-bootstrapped-generic-team.md) | F | 调度模式：会话启动即由框架建队（通用团队，任务驱动组员） | alan_cheng | 待核实 |
-| [F_123_team-tools-direct-under-progressive-exposure](agent_teams/F_123_team-tools-direct-under-progressive-exposure.md) | F | 团队协作工具在渐进式工具暴露下保持直达 | alan_cheng | 待核实 |
 | [F_126_scheduled-member-peer-messaging](agent_teams/F_126_scheduled-member-peer-messaging.md) | F | 调度模式：可配置的成员间通信 | alan_cheng | 待核实 |
 | [F_127_merge-spawn-external-cli-into-spawn-teammate](agent_teams/F_127_merge-spawn-external-cli-into-spawn-teammate.md) | F | `spawn_external_cli` 并入 `spawn_teammate` | alan_cheng | 待核实 |
 | [F_12_multicast-full-roster-rejection](agent_teams/F_12_multicast-full-roster-rejection.md) | F | 禁止覆盖全员的组播，强制改用广播 | alan_cheng | 待核实 |
-| [F_13_human-agent-send-message](agent_teams/F_13_human-agent-send-message.md) | F | Human Agent — User-Driven `send_message` Relay | alan_cheng | 待核实 |
-| [F_14_human-agent-team-event-rendering](agent_teams/F_14_human-agent-team-event-rendering.md) | F | Human Agent — Role-Aware Team Event Rendering | alan_cheng | 待核实 |
 | [F_15_human-agent-role-persistence](agent_teams/F_15_human-agent-role-persistence.md) | F | Human Agent — Persist Role on Member Row | alan_cheng | 待核实 |
 | [F_16_by-model-name-allocator-list-serialisation](agent_teams/F_16_by-model-name-allocator-list-serialisation.md) | F | ByModelNameAllocator List Serialisation | alan_cheng | 待核实 |
 | [F_17_spawn-member-visibility-contract](agent_teams/F_17_spawn-member-visibility-contract.md) | F | spawn_member — Public / Private Visibility Contract in Tool Description | alan_cheng | 待核实 |

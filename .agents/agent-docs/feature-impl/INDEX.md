@@ -81,17 +81,41 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_01_coordination-protocol-cleanup](F_20260509_coordination-protocol-cleanup.md) | F | Coordination Protocol Cleanup | alan_cheng | 待核实 |
+| [F_02_member-attributed-streaming](F_20260509_member-attributed-streaming.md) | F | Member-Attributed Streaming | alan_cheng | 待核实 |
+| [F_03_drop-factory-lifecycle-wrappers](F_20260509_drop-factory-lifecycle-wrappers.md) | F | Drop factory.py: lifecycle wrappers fold into runtime/ | alan_cheng | 待核实 |
+| [F_04_hitt-human-in-the-team](F_20260512_hitt-human-in-the-team.md) | F | HITT — Human in the Team | alan_cheng | 待核实 |
+| [F_05_lifecycle-finalize-relocation](F_20260512_lifecycle-finalize-relocation.md) | F | Lifecycle Finalize Relocation: kernel → runtime manager + warm-path removal | alan_cheng | 待核实 |
+| [F_06_name-old-session-recover](F_20260513_name-old-session-recover.md) | F | run_agent_team* input contract collapse to `spec+new_session` / `name+old_session` | alan_cheng | 待核实 |
+| [F_07_bridge-agent](F_20260513_bridge-agent.md) | F | Bridge Agent — 桥接外部独立 Agent | 待确认 | 待核实 |
+| [F_07_team-completion-events](F_20260514_team-completion-events.md) | F | Team Completion Events | alan_cheng | 待核实 |
+| [F_08_default-team-mode-hybrid](F_20260514_default-team-mode-hybrid.md) | F | 默认 team_mode 从 predefined 改为 hybrid | alan_cheng | 待核实 |
+| [F_09_team-stream-logging](F_20260515_team-stream-logging.md) | F | Team Stream Logging | alan_cheng | 待核实 |
 | [F_100_harness-system-prompt-modes](F_20260911_harness-system-prompt-modes.md) | F | Codex / DSH 系统提示词保留与替换模式 | alan_cheng | 待核实 |
+| [F_100_swarmflow-verify-fork-progress-events](F_20260918_swarmflow-verify-fork-progress-events.md) | F | Swarmflow verify/fork 结构化进度事件（VERIFY_STARTED/COMPLETED + fork 父标识） | hwxiajing | 待核实 |
+| [F_110_genai-semconv-canonicalization](F_20260903_genai-semconv-canonicalization.md) | F | GenAI Semantic Conventions 全链路统一 | alan_cheng | 待核实 |
+| [F_111_passive-human-member](F_20260911_passive-human-member.md) | F | F_111 — 被动人类成员与 tool call 透传协议 | alan_cheng | 待核实 |
 | [F_112_harness-protocol-trajectory-observation](F_20260917_harness-protocol-trajectory-observation.md) | F | F_112 三方 harness 成员的轨迹观测：协议事件驱动 | alan_cheng | 待核实 |
 | [F_112_swarmflow-live-worker-activity](F_20260917_swarmflow-live-worker-activity.md) | F | Swarmflow 单轮 worker 实时活动（agent_activity） | openJiuwen-bot | 待核实 |
 | [F_113_external-harness-builtin-model-selection](F_20260918_external-harness-builtin-model-selection.md) | F | F_113 三方 harness 成员的内置模型切换与 effort 调整 | alan_cheng | 待核实 |
 | [F_114_swarmflow-thirdparty-agent](F_20260921_swarmflow-thirdparty-agent.md) | F | Swarmflow 三方 Agent 接入（`options.agent_type` → Claude Code / Codex） | chenchunzhou | 待核实 |
+| [F_114_team-tool-namespace-declaration](F_20260922_team-tool-namespace-declaration.md) | F | F_114 团队工具的命名空间声明：裸名归谁 | alan_cheng | 待核实 |
+| [F_115_team-organization-develop-integration](F_20261007_team-organization-develop-integration.md) | F | Team Organization 合入 develop | ZezeChang | 待核实 |
+| [F_116_summary-submission-closeout](F_20261008_summary-submission-closeout.md) | F | Summary Submission Closeout | ZezeChang | 待核实 |
+| [F_116_swarmflow-thirdparty-model-source](F_20261008_swarmflow-thirdparty-model-source.md) | F | Swarmflow 三方节点的模型来源解析（`model` / `builtin_model` / `effort`，无回退） | chenchunzhou | 待核实 |
 | [F_117_third-party-harness-provider-members](F_20261012_third-party-harness-provider-members.md) | F | F_117 三方 harness provider 作为团队外部成员 | alan_cheng | 待核实 |
+| [F_118_swarmflow-agent-template-expert-worker](F_20261014_swarmflow-agent-template-expert-worker.md) | F | Swarmflow 专家 worker：`agent_template` 复用专家团成员 | chenchunzhou | 待核实 |
 | [F_118_task-scoped-member-lifetime](F_20261013_task-scoped-member-lifetime.md) | F | 调度模式：任务内联成员与成员退场策略（短生命周期成员） | alan_cheng | 待核实 |
+| [F_119_scheduled-completion-handoff-via-note](F_20261014_scheduled-completion-handoff-via-note.md) | F | 调度模式完成交接改走任务行：成员不再汇报完成，完成说明拆为摘要与详情 | alan_cheng | 待核实 |
+| [F_121_autonomous-leader-quiet-board-events](F_20261014_autonomous-leader-quiet-board-events.md) | F | 自主模式 leader 只为需要它决策的看板事件醒来 | alan_cheng | 待核实 |
+| [F_122_framework-bootstrapped-generic-team](F_20261015_framework-bootstrapped-generic-team.md) | F | 调度模式：会话启动即由框架建队（通用团队，任务驱动组员） | alan_cheng | 待核实 |
+| [F_123_team-tools-direct-under-progressive-exposure](F_20261015_team-tools-direct-under-progressive-exposure.md) | F | 团队协作工具在渐进式工具暴露下保持直达 | alan_cheng | 待核实 |
 | [F_124_monitor-message-template-meta](F_20261016_monitor-message-template-meta.md) | F | Monitor 透出框架模板消息的 meta | alan_cheng | 待核实 |
 | [F_125_team-expert-catalog-and-spawn](F_20261020_team-expert-catalog-and-spawn.md) | F | Team 专家目录与按模板拉起专家成员 | alan_cheng | 待核实 |
 | [F_128_scheduled-member-subtasks](F_20261023_scheduled-member-subtasks.md) | F | 调度模式：成员拆分子任务（父任务挂起 / 恢复） | alan_cheng | 待核实 |
 | [F_129_task-revision-and-staleness](F_20261025_task-revision-and-staleness.md) | F | 任务版本与过期感知：任务被修改后，执行者一定能知道 | alan_cheng | 待核实 |
+| [F_13_human-agent-send-message](F_20260515_human-agent-send-message.md) | F | Human Agent — User-Driven `send_message` Relay | alan_cheng | 待核实 |
+| [F_14_human-agent-team-event-rendering](F_20260516_human-agent-team-event-rendering.md) | F | Human Agent — Role-Aware Team Event Rendering | alan_cheng | 待核实 |
 | [F_20261022_2319_inline-member-worktree-isolation](F_20261022_2319_inline-member-worktree-isolation.md) | F | 调度模式内联成员支持 worktree 隔离 | alan_cheng | 无独立 D：对 F_118 内联成员参数遗漏的小范围补齐，复用既有 `isolation` 契约，无独立设计 |
 | [F_20261103_0928_model-group-routed-model](F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
 | [F_20261106_1222_meeting-audio-queue](F_20261106_1222_meeting-audio-queue.md) | F | Meeting audio queue and host publication controls | Chu Phan Hien | 无独立 D：The meeting RFC is tracked in agent-core issue 1951. The feature record describes the SDK implementation and the agreed host publication boundary. |
