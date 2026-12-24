@@ -77,7 +77,7 @@ def get_member_id() -> str:
 def get_log_max_bytes(max_bytes_config: Any) -> int:
     try:
         max_bytes = int(max_bytes_config)
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, OverflowError) as e:
         raise build_error(
             StatusCode.COMMON_LOG_CONFIG_INVALID,
             error_msg=f"invalid max_bytes configuration: {max_bytes_config}, error: {e}"
