@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import re
+import weakref
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable, Iterable, Mapping
@@ -242,7 +243,10 @@ class PromptAttachmentManager:
         self._items: dict[str, dict[str, PromptAttachment]] = {}
         self._lock = asyncio.Lock()
         self._event_lock = asyncio.Lock()
-        self._event_cache: dict[tuple[str, str], tuple[tuple[str | None, int, str], PromptAttachment | None]] = {}
+        self._event_cache: dict[
+            tuple[str, str],
+            tuple[tuple[str | None, str], weakref.ReferenceType[Any], PromptAttachment | None],
+        ] = {}
         self.language = language
         self.event_bus = event_bus
         self.group_after_user_message = group_after_user_message
@@ -578,19 +582,25 @@ class PromptAttachmentManager:
             return prompt_attachments
 
         async with self._event_lock:
-            bus_id = id(event_bus)
+            try:
+                bus_ref = weakref.ref(event_bus)
+            except TypeError:
+                # Non-weakrefable test doubles are not cached; identity cannot be tracked safely.
+                bus_ref = None
             current_keys: set[tuple[str, str]] = set()
             results: list[PromptAttachment | None] = []
             for item in prompt_attachments:
                 cache_key = (session_id, item.id)
                 current_keys.add(cache_key)
-                signature = (agent_id, bus_id, hash_prompt_attachment(item))
+                signature = (agent_id, hash_prompt_attachment(item))
                 cached = self._event_cache.get(cache_key)
-                if cached is not None and cached[0] == signature:
-                    results.append(cached[1].model_copy(deep=True) if cached[1] is not None else None)
-                    continue
+                if cached is not None and bus_ref is not None:
+                    if cached[0] == signature and cached[1]() is event_bus:
+                        results.append(cached[2].model_copy(deep=True) if cached[2] is not None else None)
+                        continue
                 updated = await self._run_attachment_event(item, session_id, agent_id, event_bus)
-                self._event_cache[cache_key] = (signature, updated)
+                if bus_ref is not None:
+                    self._event_cache[cache_key] = (signature, bus_ref, updated)
                 results.append(updated)
             for cache_key in list(self._event_cache):
                 if cache_key[0] == session_id and cache_key not in current_keys:

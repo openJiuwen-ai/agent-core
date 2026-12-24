@@ -132,7 +132,13 @@ class _TeamRunnerMixin:
         return self._team_runtime_manager
 
     def set_team_extension_bus(self, bus: object) -> None:
-        """Inject the host extension bus into the team runtime manager when supported."""
+        """Store the host extension bus for forward-compatible team event wiring.
+
+        The current migration does not include the team monitor event bridge or
+        a ``TeamRuntimeManager.set_extension_bus`` consumer, so this setter only
+        records the bus and does not enable team events. Hosts must not rely on
+        team event delivery until that bridge is migrated.
+        """
         self._team_extension_bus = bus
         manager = self._team_runtime_manager
         if manager is not None:
@@ -141,6 +147,7 @@ class _TeamRunnerMixin:
                 setter(bus)
 
     def get_team_extension_bus(self) -> object:
+        """Return the bus stored by :meth:`set_team_extension_bus`."""
         return getattr(self, "_team_extension_bus", None)
 
     @staticmethod
@@ -1184,7 +1191,7 @@ class _TeamRunnerClassMixin:
 
     @classmethod
     def set_team_extension_bus(cls, bus: object) -> None:
-        """Inject the host extension bus into the team runtime manager when supported."""
+        """Store the host extension bus for future team event wiring."""
         _global_runner().set_team_extension_bus(bus)
 
     @classmethod

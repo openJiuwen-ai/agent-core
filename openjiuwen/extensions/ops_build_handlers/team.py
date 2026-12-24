@@ -331,6 +331,11 @@ def _build_team_methods(resolver: TeamResourceResolver) -> dict[str, Any]:
         descending. Neither this query nor :func:`message` marks anything
         read.
 
+        The current view backend loads the team's full message history before
+        applying filters and pagination. Callers with very large histories
+        should account for this full-load boundary until the view layer
+        supports pushed-down paging.
+
         Raises:
             BaseError: ``AGENT_TEAM_CONFIG_INVALID`` when ``limit`` is out
                 of range or the cursor is invalid or bound to different

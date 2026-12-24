@@ -1948,6 +1948,37 @@ class AbilityManager:
             )
         return None
 
+    @staticmethod
+    async def _answer_denied_tool_call(
+        ctx: AgentCallbackContext,
+        tool_call: ToolCall,
+        denied: str,
+    ) -> Tuple[Any, ToolMessage]:
+        """Answer an extension admission denial with the normal veto bookkeeping."""
+        ctx.mark_tool_skipped("extension.tool_check")
+        if isinstance(ctx.inputs, ToolCallInputs):
+            ctx.inputs.tool_result = denied
+            ctx.inputs.tool_msg = ToolMessage(
+                content=denied,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+                metadata={"is_error": True},
+            )
+        ctx.consume_tool_skip()
+        result, message = AbilityManager._answer_skipped_tool_call(ctx, tool_call)
+        try:
+            from openjiuwen.core.runner import Runner
+            from openjiuwen.core.runner.callback.events import ToolCallEvents
+
+            await Runner.callback_framework.trigger(
+                ToolCallEvents.TOOL_CALL_ERROR,
+                tool_name=getattr(tool_call, "name", ""),
+                tool_id=getattr(tool_call, "id", ""),
+                error=denied,
+            )
+        except Exception as exc:  # pragma: no cover - observability is optional
+            logger.warning(f"Failed to trigger TOOL_CALL_ERROR event: {exc}")
+        return result, message
+
     async def _execute_single_with_batch_slot(
             self,
             ctx: AgentCallbackContext,
@@ -1963,7 +1994,7 @@ class AbilityManager:
 
         denied = await self._check_tool_call(ctx, tool_call)
         if denied is not None:
-            return denied, ToolMessage(content=denied, tool_call_id=tool_call.id)
+            return await self._answer_denied_tool_call(ctx, tool_call, denied)
 
         async def _run_railed() -> Tuple[Any, ToolMessage]:
             return await self._railed_execute_single_tool_call(

@@ -2889,16 +2889,20 @@ class ReActAgent(BaseAgent):
         if isinstance(tool_result, WorkflowOutput) and isinstance(tool_result.result, list):
             ids = []
             for item in tool_result.result:
-                if (hasattr(item, "type") and item.type == "__interaction__" and
-                        hasattr(item, "payload") and hasattr(item.payload, "id")):
-                    ids.append(item.payload.id)
+                if getattr(item, "type", None) != "__interaction__":
+                    continue
+                payload = getattr(item, "payload", None)
+                if hasattr(payload, "id"):
+                    ids.append(payload.id)
             return sorted(ids)
         if isinstance(tool_result, list):
             ids = []
             for item in tool_result:
-                if (hasattr(item, "type") and item.type == "__interaction__" and
-                        hasattr(item, "payload") and isinstance(item.payload, dict)):
-                    ids.append(item.payload.get("component_id", ""))
+                if getattr(item, "type", None) != "__interaction__":
+                    continue
+                payload = getattr(item, "payload", None)
+                if isinstance(payload, dict):
+                    ids.append(payload.get("component_id", ""))
             return sorted(ids)
         return []
 
