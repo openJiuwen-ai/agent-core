@@ -18,7 +18,7 @@ import pytest_asyncio
 
 from openjiuwen.agent_teams.context import reset_session_id, set_session_id
 from openjiuwen.agent_teams.messager import Messager
-from openjiuwen.agent_teams.schema.status import MemberMode, MemberStatus
+from openjiuwen.agent_teams.schema.status import MemberMode, MemberStatus, TaskStatus
 from openjiuwen.agent_teams.tools.database import (
     DatabaseConfig,
     DatabaseType,
@@ -189,6 +189,50 @@ async def test_create_task_accepts_dormant_assignee(db):
     result = await tool.invoke({"tasks": [{"title": "T1", "content": "C1", "assignee": DEV_1}]})
 
     assert result.success is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("dispatch_mode", ["autonomous", "scheduled"])
+@pytest.mark.parametrize("edit_content", [False, True])
+async def test_update_pending_task_with_same_assignee(
+    db: TeamDatabase,
+    edit_content: bool,
+    dispatch_mode: str,
+) -> None:
+    """Repeating the current assignee leaves the task pending under that owner."""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+    from openjiuwen.agent_teams.tools.tool_task import UpdateTaskTool
+
+    backend = _leader_backend(db, AsyncMock(), dispatch_mode=dispatch_mode)
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T1", content="C1", task_id="t1", assignee=DEV_1)],
+    )
+    assert graph.ok
+    original = await backend.task_manager.get("t1")
+    assert original is not None
+    assert original.status == TaskStatus.PENDING.value
+
+    tool = UpdateTaskTool(backend, make_translator("cn"), dispatch_mode=dispatch_mode)
+    inputs = {"task_id": "t1", "assignee": DEV_1}
+    if edit_content:
+        inputs["content"] = "C1 edited"
+    result = await tool.invoke(inputs)
+
+    assert result.success, result.error
+    assert result.data["status"] == ("updated" if edit_content else "unchanged")
+    assert result.data["updated_fields"] == (["content"] if edit_content else [])
+    message = tool.render_for_llm(result)
+    if edit_content:
+        assert message.startswith(f"Task #t1 updated (now r{original.revision + 1})")
+    else:
+        assert result.data["assignee"] == DEV_1
+        assert message == f"Task #t1 is already assigned to {DEV_1}. No changes made."
+    task = await backend.task_manager.get("t1")
+    assert task is not None
+    assert (task.status, task.assignee) == (TaskStatus.PENDING.value, DEV_1)
+    assert task.content == ("C1 edited" if edit_content else original.content)
+    assert task.revision == original.revision + int(edit_content)
 
 
 @pytest.mark.asyncio
