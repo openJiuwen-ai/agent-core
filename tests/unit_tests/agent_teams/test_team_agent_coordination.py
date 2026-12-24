@@ -877,7 +877,8 @@ async def test_human_agent_inbound_callback_fires_on_message_event():
 
 @pytest.mark.asyncio
 @pytest.mark.level0
-async def test_tool_approval_event_resumes_interrupt():
+@pytest.mark.parametrize("system_denial", [False, True])
+async def test_tool_approval_event_resumes_interrupt(system_denial):
     """Tool approval result event should resume teammate HITL with InteractiveInput."""
     team_spec = TeamSpec(
         team_name="test-team",
@@ -900,18 +901,21 @@ async def test_tool_approval_event_resumes_interrupt():
             team_name="test-team",
             member_name="dev-1",
             tool_call_id="call-1",
-            approved=True,
-            feedback="ok",
-            auto_confirm=True,
+            approved=not system_denial,
+            feedback="ok" if not system_denial else "timeout",
+            auto_confirm=not system_denial,
+            system_denial=system_denial,
         )
     )
     await _dispatch(agent, event)
 
     agent.resume_interrupt.assert_awaited_once()
     interactive_input = agent.resume_interrupt.await_args.args[0]
-    assert interactive_input.user_inputs["call-1"]["approved"] is True
-    assert interactive_input.user_inputs["call-1"]["feedback"] == "ok"
-    assert interactive_input.user_inputs["call-1"]["auto_confirm"] is True
+    answer = interactive_input.user_inputs["call-1"]
+    assert answer["approved"] is (not system_denial)
+    assert answer["feedback"] == ("timeout" if system_denial else "ok")
+    assert answer["auto_confirm"] is (not system_denial)
+    assert answer["system_denial"] is system_denial
 
 
 @pytest.mark.level0
@@ -930,6 +934,7 @@ def test_build_approval_interactive_input_wraps_payload():
         "approved": True,
         "feedback": "ok",
         "auto_confirm": True,
+        "system_denial": False,
     }
 
 
@@ -1040,6 +1045,7 @@ async def test_mailbox_scans_past_plain_to_admit_approval_under_interrupt():
                 "tool_call_id": "call-stuck",
                 "approved": False,
                 "feedback": "approval timed out; denied by system",
+                "system_denial": True,
                 "auto_confirm": False,
             }
         ),
@@ -1057,6 +1063,7 @@ async def test_mailbox_scans_past_plain_to_admit_approval_under_interrupt():
     interactive = host.resume_interrupt.await_args.args[0]
     assert "call-stuck" in interactive.user_inputs
     assert interactive.user_inputs["call-stuck"]["approved"] is False
+    assert interactive.user_inputs["call-stuck"]["system_denial"] is True
     host.deliver_input.assert_not_awaited()
     mm.mark_message_read.assert_any_await("approve-1", "worker-a")
 

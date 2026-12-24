@@ -114,6 +114,7 @@ class AgentLifecycleHandler(BaseCoordinationHandler):
             approved=payload.approved,
             feedback=payload.feedback,
             auto_confirm=payload.auto_confirm,
+            system_denial=payload.system_denial,
         )
         if interactive_input is None:
             team_logger.error(

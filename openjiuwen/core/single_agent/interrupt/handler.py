@@ -28,6 +28,7 @@ from openjiuwen.core.single_agent.interrupt.state import (
     ToolInterruptionState,
     RESUME_START_ITERATION_KEY, INTERRUPT_AUTO_CONFIRM_KEY,
     RESUME_BATCH_ALLOW_KEYS,
+    APPROVAL_OWNER, HOST_PERMISSION_OWNER, RESUME_PERMISSION_CALL_IDS,
 )
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, InvokeInputs
@@ -394,6 +395,15 @@ class ToolInterruptHandler:
 
         try:
             if tools_to_execute:
+                # Unlike the input keys, ownership must not spread across a mixed batch.
+                permission_call_ids = set()
+                for call_id, entry in state.interrupted_tools.items():
+                    if entry.is_sub_agent or call_id != entry.tool_call.id:
+                        continue
+                    request = entry.interrupt_requests.get(call_id)
+                    if request is not None and request.metadata.get(APPROVAL_OWNER) == HOST_PERMISSION_OWNER:
+                        permission_call_ids.add(call_id)
+                ctx.extra[RESUME_PERMISSION_CALL_IDS] = frozenset(permission_call_ids)
                 execute_tool_call = resume_ctx.execute_tool_call
                 async with AbilityManager.tool_batch_scope(session):
                     results = await execute_tool_call(
@@ -405,6 +415,7 @@ class ToolInterruptHandler:
             for resume_user_input_key in resume_user_input_keys:
                 ctx.extra.pop(resume_user_input_key, None)
             ctx.extra.pop(RESUME_BATCH_ALLOW_KEYS, None)
+            ctx.extra.pop(RESUME_PERMISSION_CALL_IDS, None)
 
         new_interrupted_tools, sub_agent_outputs, auto_confirm_mapping = self._collect_interrupts(
             results, tools_to_execute

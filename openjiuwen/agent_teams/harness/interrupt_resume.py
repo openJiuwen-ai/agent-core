@@ -19,6 +19,7 @@ def build_approval_interactive_input(
     approved: Any,
     feedback: str = "",
     auto_confirm: bool = False,
+    system_denial: bool = False,
 ) -> InteractiveInput | None:
     """Build the HITL resume payload for one leader tool-approval decision.
 
@@ -36,6 +37,7 @@ def build_approval_interactive_input(
             "approved": approved,
             "feedback": feedback or "",
             "auto_confirm": auto_confirm,
+            "system_denial": system_denial,
         },
     )
     return interactive_input
