@@ -1789,10 +1789,11 @@ class UpdateTaskTool(TeamTool):
         task = await self.task_manager.get(task_id)
         if not task:
             return ToolOutput(success=False, error="Task not found")
+        same_assignee = bool(assignee) and assignee == task.assignee
         # Before any edit lands: a rejected reassignment must not leave a
         # half-applied update behind. Only a real hand-over is checked — a
         # cancel, or naming the current owner again, hands nothing to anyone.
-        if assignee and assignee != task.assignee and status != "cancelled":
+        if assignee and not same_assignee and status != "cancelled":
             error = _retired_assignee_error(
                 task_id,
                 assignee,
@@ -1875,7 +1876,7 @@ class UpdateTaskTool(TeamTool):
         # Reassignment of executing work writes directed pending atomically.
         # Only the replacement can start it, even if it misses the claim event.
         # The former owner receives TASK_REVOKED. Same-owner assignment is idempotent.
-        if assignee:
+        if assignee and not same_assignee:
             # One active task per member: reject before any state change so a
             # rejected assign never disturbs the current owner or this task.
             busy_task_id = await self.task_manager.get_other_active_task_id(assignee, task_id)
@@ -1887,7 +1888,7 @@ class UpdateTaskTool(TeamTool):
                         f"wait for it to complete before assigning another."
                     ),
                 )
-            if task.assignee and task.assignee != assignee:
+            if task.assignee:
                 if await self._is_human_agent_locked(task):
                     return ToolOutput(
                         success=False,
@@ -1961,6 +1962,16 @@ class UpdateTaskTool(TeamTool):
             updated.append("blocked_by")
 
         if not updated:
+            if same_assignee:
+                return ToolOutput(
+                    success=True,
+                    data={
+                        "task_id": task_id,
+                        "status": "unchanged",
+                        "updated_fields": [],
+                        "assignee": task.assignee,
+                    },
+                )
             return ToolOutput(
                 success=False,
                 error=(
@@ -2018,6 +2029,8 @@ class UpdateTaskTool(TeamTool):
         d = output.data
         if "cancelled_count" in d:
             return f"Cancelled {d['cancelled_count']} tasks"
+        if d["status"] == "unchanged":
+            return f"Task #{d['task_id']} is already assigned to {d['assignee']}. No changes made."
         lines = [f"Task #{d['task_id']} {d['status']}"]
         if d.get("revision") is not None:
             lines[0] += f" (now r{d['revision']})"
