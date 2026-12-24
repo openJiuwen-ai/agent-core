@@ -1633,6 +1633,209 @@ async def test_plan_mode_submit_plan_claims_unassigned_pending_task(db, message_
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_plan_mode_submit_plan_rejects_second_active_task(db, message_bus, tmp_path):
+    """A plan-mode member holding an active task cannot plan a second one.
+
+    Mirrors the claim tool: the second submission is refused with a readable
+    reason, leaves the second task untouched and records nothing, while
+    re-planning the task already held (re-submit after a reject) still works.
+    """
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    first = await manager.add(title="First task", content="Do the first work")
+    second = await manager.add(title="Second task", content="Do the second work")
+    assert first.ok and second.ok
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    submitted = await manager.submit_plan(
+        first.task_id, plan_path=str(plan_path), plan_id="plan-first", work_config=LocalWorkConfig()
+    )
+    assert submitted["success"] is True
+    assert submitted["status"] == TaskStatus.PLANNING.value
+
+    refused = await manager.submit_plan(
+        second.task_id, plan_path=str(plan_path), plan_id="plan-second", work_config=LocalWorkConfig()
+    )
+
+    assert refused["success"] is False
+    assert "already has an active task" in refused["message"]
+    assert first.task_id in refused["message"]
+    assert "submitting a plan" in refused["message"]
+    assert refused["status"] == TaskStatus.PENDING.value
+    second_task = await manager.get(second.task_id)
+    assert second_task.status == TaskStatus.PENDING.value
+    assert second_task.assignee is None
+    plan_index = json.loads((tmp_path / "plans" / "index.json").read_text(encoding="utf-8"))
+    assert second.task_id not in plan_index["tasks"]
+    assert "plan-second" not in plan_index["task_plans"]
+    assert len(_published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST)) == 1
+    leader_messages = await db.message.get_messages("plan_team", "leader")
+    assert len(leader_messages) == 1
+
+    rejection = await manager.approve_plan(plan_id="plan-first", approved=False, leader_name="leader")
+    assert rejection.ok
+    replanned = await manager.submit_plan(
+        first.task_id, plan_path=str(plan_path), plan_id="plan-first-v2", work_config=LocalWorkConfig()
+    )
+    assert replanned["success"] is True
+    assert replanned["status"] == TaskStatus.PLANNING.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_reopens_once_active_task_completes(db, message_bus, tmp_path):
+    """The refusal tracks the active set: an approved task blocks a new plan
+    until it is completed, after which the next task can be planned."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    first = await manager.add(title="First task", content="Do the first work")
+    second = await manager.add(title="Second task", content="Do the second work")
+    assert first.ok and second.ok
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    submitted = await manager.submit_plan(
+        first.task_id, plan_path=str(plan_path), plan_id="plan-first", work_config=LocalWorkConfig()
+    )
+    assert submitted["success"] is True
+    approved = await manager.approve_plan(plan_id="plan-first", approved=True, leader_name="leader")
+    assert approved.ok
+    in_progress = await manager.get(first.task_id)
+    assert in_progress.status == TaskStatus.IN_PROGRESS.value
+
+    while_busy = await manager.submit_plan(
+        second.task_id, plan_path=str(plan_path), plan_id="plan-second", work_config=LocalWorkConfig()
+    )
+    assert while_busy["success"] is False
+    assert "already has an active task" in while_busy["message"]
+    assert first.task_id in while_busy["message"]
+    second_task = await manager.get(second.task_id)
+    assert second_task.status == TaskStatus.PENDING.value
+    assert second_task.assignee is None
+
+    completed = await manager.complete(first.task_id)
+    assert completed.ok
+    after_completion = await manager.submit_plan(
+        second.task_id, plan_path=str(plan_path), plan_id="plan-second", work_config=LocalWorkConfig()
+    )
+    assert after_completion["success"] is True
+    assert after_completion["status"] == TaskStatus.PLANNING.value
+    planned_second = await manager.get(second.task_id)
+    assert planned_second.status == TaskStatus.PLANNING.value
+    assert planned_second.assignee == "member1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_approve_plan_rejects_second_active_task(db, message_bus, tmp_path):
+    """Approving a plan is refused while its owner already holds another
+    active task, so the owner never ends up with two active tasks.
+
+    A plan rejection stays allowed because it changes no task status; once the
+    other task leaves the active set the owner can re-plan and be approved.
+    The second active task is created through leader-side ``assign`` (the
+    leader tool checks the invariant at its own boundary, the manager does not)
+    to reach the state the approval guard has to defend.
+    """
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    planned = await manager.add(title="Planned task", content="Do the planned work")
+    other = await manager.add(title="Other task", content="Do the other work")
+    assert planned.ok and other.ok
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    submitted = await manager.submit_plan(
+        planned.task_id, plan_path=str(plan_path), plan_id="plan-a", work_config=LocalWorkConfig()
+    )
+    assert submitted["success"] is True
+    assigned = await manager.assign(other.task_id, "member1")
+    assert assigned.ok
+    other_task = await manager.get(other.task_id)
+    assert other_task.status == TaskStatus.PLANNING.value
+    assert other_task.assignee == "member1"
+
+    refused = await manager.approve_plan(plan_id="plan-a", approved=True, leader_name="leader")
+
+    assert not refused.ok
+    assert "already has an active task" in refused.reason
+    assert other.task_id in refused.reason
+    assert "approving the plan" in refused.reason
+    still_planning = await manager.get(planned.task_id)
+    assert still_planning.status == TaskStatus.PLANNING.value
+    plan_index = json.loads((tmp_path / "plans" / "index.json").read_text(encoding="utf-8"))
+    assert plan_index["task_plans"]["plan-a"]["decision"] == "pending"
+    assert _published_events(message_bus, TeamEvent.TASK_PLAN_RESPONSE) == []
+
+    rejection = await manager.approve_plan(plan_id="plan-a", approved=False, leader_name="leader")
+    assert rejection.ok
+    rejected_index = json.loads((tmp_path / "plans" / "index.json").read_text(encoding="utf-8"))
+    assert rejected_index["task_plans"]["plan-a"]["decision"] == "reject"
+    after_rejection = await manager.get(planned.task_id)
+    assert after_rejection.status == TaskStatus.PLANNING.value
+
+    cancelled = await manager.cancel(other.task_id)
+    assert cancelled is not None
+    assert cancelled.status == TaskStatus.CANCELLED.value
+    replanned = await manager.submit_plan(
+        planned.task_id, plan_path=str(plan_path), plan_id="plan-b", work_config=LocalWorkConfig()
+    )
+    assert replanned["success"] is True
+    approved = await manager.approve_plan(plan_id="plan-b", approved=True, leader_name="leader")
+    assert approved.ok
+    approved_task = await manager.get(planned.task_id)
+    assert approved_task.status == TaskStatus.IN_PROGRESS.value
+    assert approved_task.assignee == "member1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_plan_mode_submit_plan_rejects_source_outside_allowed_roots(db, message_bus, tmp_path, tmp_path_factory):
     """submit_plan must not snapshot host files the member could not write.
 
