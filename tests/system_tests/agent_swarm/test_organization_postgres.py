@@ -20,6 +20,8 @@ from openjiuwen.agent_teams.organization import (
     OrgTaskCreator,
     OrgTeamPlacementSource,
     OrgTeamPlacementState,
+    OrgTurnRoute,
+    OrgTurnRoutes,
     OrganizationRuntimeManager,
     PostgresOrgDbContext,
     TeamOrganizationManager,
@@ -51,6 +53,64 @@ async def postgres_url():
                 await conn.execute(text(f'DROP DATABASE "{name}"'))
     finally:
         await admin.dispose()
+
+
+@pytest.mark.asyncio
+async def test_turn_routing_across_process_connections(postgres_url):
+    owner = PostgresOrgDbContext(postgres_url, name="owner", initialize_schema=True)
+    worker = PostgresOrgDbContext(postgres_url, name="worker")
+    try:
+        org = TeamOrganizationManager(organization_id="org", session_id="s", db_context=owner)
+        await org.initialize()
+        a, b = OrgTurnRoutes(owner), OrgTurnRoutes(worker)
+        route = OrgTurnRoute(session_id="s", organization_id="org", team_id="B", node_id="b",
+                             turn_request_id="r", source="direct")
+        await org.placements.reserve(team_id="B", node_id="b", source=OrgTeamPlacementSource.EXISTING)
+        await org.register_leader(team_id="B", leader_id="leader-b")
+        with pytest.raises(ValueError, match="not ready"):
+            await b.start(route)
+        await org.placements.mark_ready(team_id="B", node_id="b")
+        with pytest.raises(ValueError, match="not ready"):
+            await b.start(route.model_copy(update={"node_id": "a"}))
+        await b.start(route)
+        with pytest.raises(ValueError, match="duplicate"):
+            await b.start(route)
+        with pytest.raises(ValueError, match="sequence"):
+            await b.question(route, "ask", "i", 0)
+        await b.question(route, "ask", "i", 1)
+        assert await a.find("other", interaction_id="ask") is None
+        with pytest.raises(OrgSessionConflictError):
+            await a.active("other", organization_id="org")
+        with pytest.raises(OrgSessionConflictError):
+            await a.finish(route.model_copy(update={"session_id": "other"}))
+        assert [r.team_id for r in await a.active("s")] == ["B"]
+        pending = await a.find("s", interaction_id="ask")
+        assert pending.node_id == "b" and pending.turn_request_id == "r"
+        with pytest.raises(ValueError, match="expired"):
+            await b.resume(pending, "ask", "wrong")
+        results = await asyncio.gather(a.resume(pending, "ask", "i"), b.resume(pending, "ask", "i"),
+                                       return_exceptions=True)
+        assert results.count(None) == 1 and sum(isinstance(r, ValueError) for r in results) == 1
+        with pytest.raises(ValueError, match="expired"):
+            await b.question(route, "replay", "i", 1)
+        async with a.history(route, 5) as first:
+            assert first
+        async with a.history(route, 5) as duplicate:
+            assert not duplicate
+        await b.finish(route)
+        assert not await a.active("s")
+        assert await a.find("s", team_id="B") is None
+        await b.start(route.model_copy(update={"turn_request_id": "new"}))
+        await b.expire_node("a")
+        assert (await a.find("s", team_id="B")).turn_request_id == "new"
+        await b.expire_node("b")
+        assert await a.find("s", team_id="B") is None
+        await worker.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            await b.active("s")
+    finally:
+        await worker.close()
+        await owner.close()
 
 
 @pytest.mark.asyncio
@@ -302,6 +362,12 @@ async def test_shared_placement_controls_routing_and_recovery(postgres_url, acti
             to_team_id=team, content="Summary Team provisioning failed",
         )).ok
 
+        routes = OrgTurnRoutes(storage)
+        route = OrgTurnRoute(session_id=session_id, organization_id="org", team_id=team, node_id="node-b",
+                             turn_request_id="r", source="direct")
+        await routes.start(route)
+        await routes.question(route, "ask", "i", 1)
+        await routes.start(route.model_copy(update={"turn_request_id": "background", "source": "background"}))
         finish = getattr(owner_runtime, cleanup)
         args = dict(organization_id="org", owner_team_id=owner, session_id=session_id)
         scanner = owner_runtime._unclaimed_services[session_id, "org"]
@@ -309,7 +375,18 @@ async def test_shared_placement_controls_routing_and_recovery(postgres_url, acti
             await finish(**args)
         assert (await placement.get(owner)).state == OrgTeamPlacementState.READY
         assert not (await manager.get_organization()).metadata.get("membership_dissolving")
+        pending = await routes.find(session_id, organization_id="org", interaction_id="ask")
+        assert pending is not None
         await placement.begin_detach()
+        assert not await routes.active(session_id, organization_id="org")
+        assert await routes.find(session_id, organization_id="org", interaction_id="ask") is None
+        with pytest.raises(ValueError, match="expired"):
+            await routes.resume(pending, "ask", "i")
+        with pytest.raises(ValueError, match="not ready"):
+            await routes.start(route.model_copy(update={"turn_request_id": "late"}))
+        async with storage.sessions.read() as db:
+            states = await db.scalars(text("SELECT status FROM org_turn_route WHERE organization_id = 'org'"))
+            assert states.all() == ["expired", "expired"]
         with pytest.raises(ValueError, match="remote teams awaiting detachment"):
             await finish(**args)
         assert agents[owner].team_backend.org_task_manager is manager.task_pool
@@ -329,6 +406,9 @@ async def test_shared_placement_controls_routing_and_recovery(postgres_url, acti
         if cleanup == "release_membership":
             released = await manager.get_organization()
             assert released.owner_team_id is None and not released.metadata.get("membership_dissolving")
+            assert not await routes.active(session_id, organization_id="org")
+            with pytest.raises(ValueError, match="not ready"):
+                await routes.start(route.model_copy(update={"turn_request_id": "after-release"}))
             assert await manager.task_pool.get_task(delegated.task.task_id) is not None
             await manager.dissolve_organization()
         await owner_runtime.release_membership(organization_id="org", owner_team_id=owner, session_id=session_id)
