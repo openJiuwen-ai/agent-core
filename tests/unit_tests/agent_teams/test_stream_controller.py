@@ -537,6 +537,70 @@ async def test_finished_round_clears_last_failed_text_so_later_400_can_retry() -
     assert len(runtime.sent) == 2
 
 
+_SENSITIVE_403_TEXT = (
+    "[181001] model call failed, reason: openAI API async stream error: "
+    "PermissionDeniedError: Error code: 403 - Input text may contain sensitive information. "
+    "Modify the request and try again."
+)
+_IMAGE_SENSITIVE_403_TEXT = (
+    "[181001] model call failed, reason: openAI API async stream error: "
+    "PermissionDeniedError: Error code: 403 - Input image may contain sensitive information"
+)
+_MODELARTS_81011_403_TEXT = (
+    "[181001] model call failed, reason: openAI API async stream error: "
+    "PermissionDeniedError: Error code: 403 - ModelArts.81011"
+)
+_BARE_403_TEXT = (
+    "[181001] model call failed, reason: openAI API async stream error: "
+    "PermissionDeniedError: Error code: 403"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_handle_retry_stops_on_first_403_sensitive_audit() -> None:
+    """403 内容审核失败是确定性错误：第一次就透传 task_failed，不走 181001 重试。"""
+    runtime = _FakeRuntime()
+    sc = _make_controller(runtime)
+
+    consumed = await sc._handle_retry(_task_failed_chunk(_SENSITIVE_403_TEXT))
+
+    assert consumed is False
+    assert runtime.sent == []
+    assert sc._retry_attempt == 0
+    assert sc._swallow_failed_round is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+@pytest.mark.parametrize("text", [_IMAGE_SENSITIVE_403_TEXT, _MODELARTS_81011_403_TEXT])
+async def test_handle_retry_stops_on_existing_403_audit_wording(text: str) -> None:
+    """已有审核措辞（图片审核 / ModelArts.81011）同样首次失败即透传。"""
+    runtime = _FakeRuntime()
+    sc = _make_controller(runtime)
+
+    consumed = await sc._handle_retry(_task_failed_chunk(text))
+
+    assert consumed is False
+    assert runtime.sent == []
+    assert sc._retry_attempt == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_handle_retry_still_retries_403_without_audit_wording() -> None:
+    """裸 403 仍按 181001 瞬态重试，避免把鉴权或代理失败一并停掉。"""
+    runtime = _FakeRuntime()
+    sc = _make_controller(runtime)
+
+    first = await sc._handle_retry(_task_failed_chunk(_BARE_403_TEXT))
+    second = await sc._handle_retry(_task_failed_chunk(_BARE_403_TEXT))
+
+    assert first is True
+    assert second is True
+    assert runtime.sent == [(_RETRY_QUERY, False), (_RETRY_QUERY, False)]
+
+
 # ----------------------------------------------------------------------
 # Phase → MemberStatus mapping
 # ----------------------------------------------------------------------
