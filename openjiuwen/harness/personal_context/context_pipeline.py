@@ -14782,6 +14782,55 @@ def _maintenance_workspace_recluster_hooks(sandbox, source, moved, config):
     return plan, apply
 
 
+def _maintenance_workspace_structure_inventory(root: Path, scope: str, *, limit: int):
+    """Use the existing validated inventory and shared semantic records, with a caller-supplied cap."""
+    roots = _agent_recluster_scope_roots(root, [scope])
+    scope_items = _agent_recluster_items(root, roots).get(roots[0])
+    if scope_items is None:
+        raise ValueError("structure scope inventory is unavailable")
+    directories, pages, _ = scope_items
+    items = []
+    for directory in directories[:limit]:
+        relative, (title, headings, preview) = _agent_recluster_directory_record(root, directory)
+        items.append((relative, "directory", title, headings, preview))
+    for page in pages[:max(0, limit - len(items))]:
+        relative, (title, headings, preview) = _context_page_semantic_record(root, page)
+        items.append((relative, "page", title, headings, preview))
+    return items
+
+
+def _maintenance_workspace_structure_label_is_readable(label: str) -> bool:
+    return bool(_readable_topic_identity(label))
+
+
+def _maintenance_workspace_reserve_structure_group(label: str, members: Sequence[str], used_names: set[str]) -> str:
+    """Generate, reserve and validate a portable unique directory name in a single operation."""
+    name = _unique_recluster_directory_name(_safe_semantic_name(label), members, used_names)
+    if not _semantic_context_segment_is_safe(name, markdown_file=False):
+        raise ValueError("invalid structure group name")
+    return name
+
+
+def _maintenance_workspace_structure_description_content(markdown: str) -> str:
+    """Normalize only generated blocks and their seams; retain actual authored introduction content."""
+    for start, end in (
+        _GUIDANCE_BLOCK,
+        (_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
+        (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END),
+    ):
+        bounds = _managed_block_bounds(markdown, start=start, end=end)
+        if bounds is not None:
+            markdown = markdown[:bounds[0]] + markdown[bounds[1]:]
+    # Native navigation inserts blank separators at managed block seams.
+    # Collapse only excess blank lines in reference prose, not code or comments.
+
+    def blank_seams(text):
+        return re.sub(r"(?:\r?\n){3,}",
+                      lambda m: "\r\n\r\n" if m.group(0).startswith("\r\n") else "\n\n", text)
+
+    return rewrite_reference_prose(markdown, blank_seams).strip("\r\n")
+
+
 # Only these operations are shared with maintenance. Collection owns the validation,
 # navigation and identity contracts; callers own I/O scheduling and lock lifetimes.
 maintenance_workspace = SimpleNamespace(
@@ -14805,4 +14854,10 @@ maintenance_workspace = SimpleNamespace(
     validate=_maintenance_workspace_validate,
     check_source_owners=_maintenance_workspace_check_source_owners,
     recluster_hooks=_maintenance_workspace_recluster_hooks,
+    structure_inventory=_maintenance_workspace_structure_inventory,
+    structure_label_is_readable=_maintenance_workspace_structure_label_is_readable,
+    reserve_structure_group=_maintenance_workspace_reserve_structure_group,
+    structure_description_content=_maintenance_workspace_structure_description_content,
+    rewrite_markdown_links=_rewrite_context_markdown_links,
+    program_only_navigation=_program_only_navigation_description,
 )

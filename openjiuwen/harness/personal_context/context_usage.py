@@ -282,11 +282,24 @@ def _reconcile(value: dict, pages: Mapping[str, tuple[str, float]]) -> None:
 def publish_with_usage(
     home: Path, candidate: Path, relocations: Mapping[str, str], *,
     snapshots: tuple[dict, dict] | None = None,
+    transaction: Callable[[Callable[[], None]], None] | None = None,
 ) -> None:
-    """Publish independently of best-effort accounting; caller fences writers."""
+    """Publish independently of best-effort accounting; caller fences writers.
+
+    Maintenance may supply its full content/level/state transaction around the
+    body publisher. Only a successful transaction can update the usage ledger.
+    Usage itself remains optional, not part of crash-recovery publication.
+    """
     from openjiuwen.harness.personal_context.context_pipeline import _commit_context_tree
 
     root = home / "workspace" / "context"
+
+    def publish():
+        if transaction is None:
+            _commit_context_tree(candidate, root)
+        else:
+            transaction(lambda: _commit_context_tree(candidate, root))
+
     prepared = None
     try:
         if snapshots is None:
@@ -313,7 +326,7 @@ def publish_with_usage(
             lock = None
             logger.warning("PersonalContext publication usage lock unavailable (%s)", type(exc).__name__)
     if lock is None:
-        _commit_context_tree(candidate, root)
+        publish()
         return
     try:
         value = None
@@ -352,7 +365,7 @@ def publish_with_usage(
             logger.warning("PersonalContext publication usage accounting failed (%s)", type(exc).__name__)
         # Readers never wait for this lock. While paths change they can still
         # read files, but may omit a timestamp instead of mixing page identities.
-        _commit_context_tree(candidate, root)
+        publish()
         if value is not None:
             try:
                 _save_usage(home, value)

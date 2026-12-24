@@ -64,8 +64,9 @@ async def test_same_version_conflict_discards_whole_batch_without_overwriting_co
 
     def checked_statements(text):
         assert threading.get_ident() != owner
+        # The worker-thread assertion proves offloading. The callback is
+        # queued before the worker completion, so no blocking wait is needed.
         loop.call_soon_threadsafe(callback_ran.set)
-        callback_ran.wait()
         return statements(text)
 
     monkeypatch.setattr(maintenance, "_statements", checked_statements)
@@ -181,13 +182,15 @@ async def test_cancellation_waits_for_owned_batch_io_before_releasing_sandbox(tm
     released = []
 
     def cancel():
-        task.cancel()
-        gate.set()
+        try:
+            task.cancel()
+        finally:
+            gate.set()
 
     def block_then_finish(*args, **kwargs):
         assert threading.get_ident() != owner
         loop.call_soon_threadsafe(cancel)
-        gate.wait()
+        assert gate.wait(timeout=10), "cancellation handshake not delivered"
         value = original(*args, **kwargs)
         finished.set()
         return value
@@ -221,7 +224,7 @@ async def test_cancellation_waits_for_owned_batch_io_before_releasing_sandbox(tm
 
 
 @pytest.mark.asyncio
-async def test_repair_reloads_witness_from_current_candidate(tmp_path, monkeypatch):
+async def test_repair_reviews_current_candidate_and_rejects_stale_evidence(tmp_path, monkeypatch):
     root = _library(tmp_path)
     path = "研发/资料0.md"
     config = _config()
@@ -249,41 +252,71 @@ async def test_repair_reloads_witness_from_current_candidate(tmp_path, monkeypat
 
     @asynccontextmanager
     async def reviewer(**_):
-        async def check(_query):
+        async def check(query):
             idx = len(checks)
             checks.append(idx)
-            return json.dumps({"checks": [{"id": witness_id, "passed": False, "score": 8,
+            group, = json.loads(query.rsplit("\n", 1)[1])["concerns"]
+            assert fact in group["original_markdown"]
+            assert (first if idx == 0 else second) in group["final_markdown"][path]
+            return json.dumps({"checks": [{"id": group["id"], "passed": idx > 0, "score": 8,
                                           "reason": "condition checked", "path": path,
-                                          "quote": first if idx == 0 else second}]})
+                                          "quote": first if idx < 2 else second,
+                                          "facts_preserved": True, "conditions_preserved": idx > 0,
+                                          "sources_preserved": True, "no_new_contradictions": True}]})
         yield check
 
-    witness_id = None
     async def writer(**kwargs):
-        nonlocal witness_id
         sandbox = kwargs["sandbox_path"]
         page = fs._extended_path(sandbox / "context" / path)
         response = {"completed": True, "reviewed": [path]}
+
         async def validate():
             return await kwargs["validate_result"](json.dumps(response), sandbox)
+
         page.write_text(original.replace(fact, first), encoding="utf-8")
-        errors = await validate()
-        missing = json.loads(errors[0].split("witness. ", 1)[1])
-        witness_id, = [key for key, value in missing.items() if value == fact]
-        witness = {"id": witness_id, "path": path, "quote": first, "reason": "permission retained"}
-        response["witnesses"] = [witness]
         assert "Independent semantic review" in (await validate())[0]
         page.write_text(original.replace(fact, second), encoding="utf-8")
-        assert "not in final visible content" in (await validate())[0]
-        witness["quote"] = second
+        assert "not visible in this original" in (await validate())[0]
         assert await validate() == []
 
     monkeypatch.setattr(maintenance, "readonly_knowledge_review", reviewer)
     monkeypatch.setattr(maintenance, "run_personal_context_agent", writer)
     result = await maintenance.run_batch(home=tmp_path, config=config, pipeline=_pipeline(tmp_path, config),
                                          directory=directory, documents=directory["documents"], structure=False)
-    assert checks == [0, 1] and len(baseline_scans) == 1
+    assert checks == [0, 1, 2] and len(baseline_scans) == 1
     # Navigation is regenerated when the ordinary page changes.
-    assert len(diff_scopes) == 2
+    assert len(diff_scopes) == 3
     assert all(path in scope and scope <= {path, "description.md", "研发/description.md"} for scope in diff_scopes)
     assert result["status"] == "completed" and result["saved"]
     assert second in (root / path).read_text(encoding="utf-8")
+
+@pytest.mark.asyncio
+async def test_semantic_writer_receives_only_selected_processing_levels(tmp_path, monkeypatch):
+    _library(tmp_path, 2)
+    config = _config()
+    directory = maintenance.scan(tmp_path, config)[0]
+    document = directory["documents"][0]
+    selected = document["path"]
+
+    async def writer(**kwargs):
+        prompt, raw_records = kwargs["messages"][-1].content.rsplit("\n", 1)
+        records = json.loads(raw_records)
+        assert records["original_levels"] == {selected: "rules"}
+        assert records["selected_read_paths"] == [f"context/{selected}"]
+        assert set(records["selected_source_paths"]) == {selected}
+        sources = records["selected_source_paths"][selected]
+        assert len(sources) == 1 and sources[0].startswith("materialized-source/")
+        assert fs._extended_path(kwargs["sandbox_path"] / sources[0]).is_file()
+        assert "Do not list or grep the whole library" in prompt
+        assert "For each long document split by meaning" not in prompt
+        assert kwargs["recluster_plan"] is None and kwargs["recluster_apply"] is None
+        output = json.dumps({"completed": True, "reviewed": [selected]})
+        assert await kwargs["validate_result"](output, kwargs["sandbox_path"]) == []
+        return output
+
+    monkeypatch.setattr(maintenance, "run_personal_context_agent", writer)
+    result = await maintenance.run_batch(home=tmp_path, config=config, pipeline=_pipeline(tmp_path, config),
+        directory=directory, documents=[document], structure=False)
+    assert result["saved"] and result["reviewed"] == [selected]
+    levels = context_levels.read_levels(tmp_path)
+    assert levels[selected] == "agent" and list(levels.values()).count("rules") == 1

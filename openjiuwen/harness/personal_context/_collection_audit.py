@@ -66,7 +66,8 @@ def context_diff(before: Path, after: Path, *, changed_paths: set[str] | None = 
 
 
 def inspection_tools(sandbox: Path, baseline: Path, changes: dict[str, str],
-                     observer: Callable[[str, str], None] | None = None) -> list[Any]:
+                     observer: Callable[[str, str], None] | None = None,
+                     read_observer: Callable[[str, str, int, int], None] | None = None) -> list[Any]:
     """Expose bounded, pageable inspection without a general filesystem executor."""
 
     def inspect(action: str, tree: str = "candidate", path: str = "", start: int = 1,
@@ -105,6 +106,10 @@ def inspection_tools(sandbox: Path, baseline: Path, changes: dict[str, str],
         content = "\n".join(lines[offset:offset + size])
         column = max(0, char_offset or 0)
         chunk = content[column:column + 16000]
+        if read_observer is not None and action == "read":
+            if offset < len(lines) and column < len(content):
+                first = sum(len(line) + 1 for line in lines[:offset]) + column
+                read_observer(tree, path, first, first + len(chunk))
         return {"total_lines": len(lines), "start": offset + 1, "content": chunk,
                 "next_char_offset": column + len(chunk) if column + len(chunk) < len(content) else None}
 
