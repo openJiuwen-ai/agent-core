@@ -2,10 +2,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import codecs
 import datetime
 import hashlib
 import os
 import pathlib
+import sys
 import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -1473,6 +1475,24 @@ class FsOperation(BaseFsOperation):
                 current_line += 1
 
     @staticmethod
+    async def _tail_chunk_encoding(file, encoding: str) -> str:
+        """Use the file's byte order without reading or writing a BOM inside the file."""
+        codec = codecs.lookup(encoding).name
+        if codec == "utf-8-sig":
+            return "utf-8"
+        if codec not in ("utf-16", "utf-32"):
+            return encoding
+
+        await file.seek(0)
+        bom = await file.read(2 if codec == "utf-16" else 4)
+        if bom in (codecs.BOM_UTF16_BE, codecs.BOM_UTF32_BE):
+            return f"{codec}-be"
+        if bom in (codecs.BOM_UTF16_LE, codecs.BOM_UTF32_LE):
+            return f"{codec}-le"
+        # Match bytes.decode() for input without a byte order mark.
+        return f"{codec}-le" if sys.byteorder == "little" else f"{codec}-be"
+
+    @staticmethod
     async def _read_tail(
             file_path: pathlib.Path,
             tail: int,
@@ -1498,6 +1518,9 @@ class FsOperation(BaseFsOperation):
         async with aiofiles.open(file_path, mode="rb") as f:
             await f.seek(0, os.SEEK_END)
             current_pos = await f.tell()
+            chunk_encoding = encoding
+            if current_pos > TAIL_CHUNK_SIZE:
+                chunk_encoding = await FsOperation._tail_chunk_encoding(f, encoding)
 
             while current_pos > 0 and len(lines_found) < tail:
                 read_size = min(TAIL_CHUNK_SIZE, current_pos)
@@ -1509,7 +1532,7 @@ class FsOperation(BaseFsOperation):
 
                 try:
                     # Attempt to decode. UnicodeDecodeError occurs if a char is split across chunks.
-                    text = byte_buffer.decode(encoding)
+                    text = byte_buffer.decode(chunk_encoding if current_pos > 0 else encoding)
                 except UnicodeDecodeError as e:
                     sys_operation_logger.debug(
                         "Unicode decode error occurred while parsing byte buffer",
@@ -1527,7 +1550,7 @@ class FsOperation(BaseFsOperation):
 
                 # If not at the start, the first line segment is partial (belongs to an earlier block).
                 if current_pos > 0 and lines:
-                    byte_buffer = lines.pop(0).encode(encoding)
+                    byte_buffer = lines.pop(0).encode(chunk_encoding)
                 else:
                     byte_buffer = b""
 
