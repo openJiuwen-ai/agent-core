@@ -22,26 +22,34 @@ Index Structure:
 """
 
 import asyncio
-from typing import (
-    Callable, Dict, List, Union, Set, Optional,
-)
 from collections import defaultdict
+from typing import (
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Union,
+)
+
 from pydantic import BaseModel, model_validator
 from typing_extensions import Literal
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
-from openjiuwen.core.controller.schema import Task, TaskStatus
 from openjiuwen.core.controller.config import ControllerConfig
+from openjiuwen.core.controller.schema import Task, TaskStatus
 
 # DeepAgent round tasks; conversation history lives in ContextEngine, so terminal
 # payloads can be dropped without affecting multi-turn model context.
 _DEEP_AGENT_TASK_TYPE = "deep_agent_task"
-_TERMINAL_TASK_STATUSES = frozenset({
-    TaskStatus.COMPLETED,
-    TaskStatus.FAILED,
-    TaskStatus.CANCELED,
-})
+_TERMINAL_TASK_STATUSES = frozenset(
+    {
+        TaskStatus.COMPLETED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELED,
+    }
+)
 
 
 class TaskManagerState(BaseModel):
@@ -49,6 +57,7 @@ class TaskManagerState(BaseModel):
 
     Used for serialization and restoration of task manager state.
     """
+
     tasks: Dict[str, Task]
     priority_index: Dict[int, List[str]]
     parent_to_children: Dict[str, Set[str]]
@@ -91,16 +100,16 @@ class TaskFilter(BaseModel):
     with_children: bool = False
     is_root: bool = False
 
-    @model_validator(mode='after')
+    @model_validator(mode="after")
     def validate_at_least_one_filter(self):
         """Validate that at least one filter parameter is not None
-        
+
         Ensures that at least one of the filter parameters (task_id, session_id,
         user_id, priority, status, statuses, or is_root) is set to a non-None value.
-        
+
         Returns:
             TaskFilter: The validated TaskFilter instance
-            
+
         Raises:
             BaseError: If all filter parameters are None
         """
@@ -113,23 +122,19 @@ class TaskFilter(BaseModel):
             self.statuses,
         ]
 
-        all_params_empty = (
-                all(param is None for param in params_to_check) and
-                not self.is_root
-        )
+        all_params_empty = all(param is None for param in params_to_check) and not self.is_root
         if all_params_empty:
             raise build_error(
                 StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
                 error_msg="At least one filter parameter (task_id, session_id, "
-                          "user_id, priority, status, statuses, or is_root) must be provided"
+                "user_id, priority, status, statuses, or is_root) must be provided",
             )
         if self.statuses is not None and len(self.statuses) == 0:
             raise build_error(
                 StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
-                error_msg="statuses must be a non-empty list when provided"
+                error_msg="statuses must be a non-empty list when provided",
             )
         return self
-
 
 
 class TaskManager:
@@ -172,13 +177,9 @@ class TaskManager:
 
         # Synchronous callback invoked (outside lock)
         # when a task enters SUBMITTED status.
-        self._on_task_submitted: Optional[
-            Callable[[], None]
-        ] = None
+        self._on_task_submitted: Optional[Callable[[], None]] = None
 
-    def set_on_task_submitted(
-        self, callback: Optional[Callable[[], None]]
-    ) -> None:
+    def set_on_task_submitted(self, callback: Optional[Callable[[], None]]) -> None:
         """Register callback for task-submitted events.
 
         Args:
@@ -189,7 +190,8 @@ class TaskManager:
         self._on_task_submitted = callback
 
     def _notify_if_submitted(
-        self, tasks: List[Task],
+        self,
+        tasks: List[Task],
     ) -> None:
         """Fire callback if any task is SUBMITTED.
 
@@ -210,7 +212,7 @@ class TaskManager:
     def config(self):
         """Get configuration"""
         return self._config
-    
+
     @config.setter
     def config(self, config: ControllerConfig):
         """Update configuration"""
@@ -305,7 +307,7 @@ class TaskManager:
                 priority_index=dict(self._priority_index),
                 parent_to_children={k: v.copy() for k, v in self._parent_to_children.items()},
                 children_to_parent=self._child_to_parent.copy(),
-                root_tasks=self._root_tasks.copy()
+                root_tasks=self._root_tasks.copy(),
             )
 
     async def get_session_state(self, session_id: str) -> TaskManagerState:
@@ -319,8 +321,7 @@ class TaskManager:
                     priority_index[priority] = session_ids
             return TaskManagerState(
                 tasks={
-                    task_id: task.model_copy(deep=True)
-                    for task_id, task in self.tasks.items() if task_id in task_ids
+                    task_id: task.model_copy(deep=True) for task_id, task in self.tasks.items() if task_id in task_ids
                 },
                 priority_index=priority_index,
                 parent_to_children={
@@ -329,7 +330,8 @@ class TaskManager:
                     if parent in task_ids
                 },
                 children_to_parent={
-                    child: parent for child, parent in self._child_to_parent.items()
+                    child: parent
+                    for child, parent in self._child_to_parent.items()
                     if child in task_ids and parent in task_ids
                 },
                 root_tasks=self._root_tasks & task_ids,
@@ -343,30 +345,33 @@ class TaskManager:
                 for task_id, task in (state.tasks.items() if state is not None else ())
                 if task.session_id == session_id
             }
-            other_tasks = {
-                task_id: task for task_id, task in self.tasks.items()
-                if task.session_id != session_id
-            }
+            other_tasks = {task_id: task for task_id, task in self.tasks.items() if task.session_id != session_id}
             collision = restored.keys() & other_tasks.keys()
             if collision:
                 raise build_error(
                     StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
-                    error_msg=f"Task ID already belongs to another session: {next(iter(collision))}"
+                    error_msg=f"Task ID already belongs to another session: {next(iter(collision))}",
                 )
 
             # Keep the existing priority order of other sessions, then append
             # this session's saved order. Older snapshots may contain other
             # sessions' tasks, so only use IDs from `restored`.
-            priority_index = defaultdict(list, {
-                priority: [task_id for task_id in ids if task_id in other_tasks]
-                for priority, ids in self._priority_index.items()
-            })
+            priority_index = defaultdict(
+                list,
+                {
+                    priority: [task_id for task_id in ids if task_id in other_tasks]
+                    for priority, ids in self._priority_index.items()
+                },
+            )
             restored_ids = set()
             if state is not None:
                 for priority, ids in state.priority_index.items():
                     for task_id in ids:
-                        if (task_id in restored and task_id not in restored_ids
-                                and restored[task_id].priority == priority):
+                        if (
+                            task_id in restored
+                            and task_id not in restored_ids
+                            and restored[task_id].priority == priority
+                        ):
                             priority_index[priority].append(task_id)
                             restored_ids.add(task_id)
             for task_id, task in restored.items():
@@ -400,7 +405,7 @@ class TaskManager:
 
     async def clear_state(self) -> None:
         """Clear all task manager state
-        
+
         Clears all tasks and internal index structures.
         Used when no saved state exists or state restoration fails.
         """
@@ -424,8 +429,7 @@ class TaskManager:
                 # Add task to dictionary
                 if t.task_id in self.tasks:
                     raise build_error(
-                        StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
-                        error_msg=f"{t.task_id} already exists!"
+                        StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR, error_msg=f"{t.task_id} already exists!"
                     )
                 self.tasks[t.task_id] = t.model_copy(deep=True)
 
@@ -447,10 +451,10 @@ class TaskManager:
         self._notify_if_submitted(tasks)
 
     async def get_task(
-            self,
-            task_filter: Optional[TaskFilter] = None,
-            *,
-            deep_copy: bool = True,
+        self,
+        task_filter: Optional[TaskFilter] = None,
+        *,
+        deep_copy: bool = True,
     ) -> List["Task"]:
         """Query tasks
 
@@ -489,7 +493,7 @@ class TaskManager:
                     if task_filter.priority == "highest":
                         raise build_error(
                             StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
-                            error_msg="Priority 'highest' is not supported in get_task, use pop_task instead"
+                            error_msg="Priority 'highest' is not supported in get_task, use pop_task instead",
                         )
 
                     if isinstance(task_filter.priority, int) and task_filter.priority in self._priority_index:
@@ -501,10 +505,12 @@ class TaskManager:
 
                 # If no primary query conditions are specified (task_id, session_id, priority, is_root),
                 # but status/statuses or user_id filters are provided, we need to check all tasks
-                has_primary_filter = (task_filter.task_id is not None or
-                                     task_filter.session_id is not None or
-                                     task_filter.priority is not None or
-                                     task_filter.is_root)
+                has_primary_filter = (
+                    task_filter.task_id is not None
+                    or task_filter.session_id is not None
+                    or task_filter.priority is not None
+                    or task_filter.is_root
+                )
 
                 # If we only have status or user_id filters (no primary filters), check all tasks
                 if not has_primary_filter and self._has_secondary_filter(task_filter):
@@ -546,8 +552,8 @@ class TaskManager:
             return [task.model_copy(deep=True) for task in result_tasks]
 
     async def list_task_views(
-            self,
-            task_filter: Optional[TaskFilter] = None,
+        self,
+        task_filter: Optional[TaskFilter] = None,
     ) -> List[TaskView]:
         """Return lightweight projections for read-only scheduler/cancel paths."""
         tasks = await self.get_task(task_filter, deep_copy=False)
@@ -563,10 +569,10 @@ class TaskManager:
         ]
 
     async def prune_finished(
-            self,
-            *,
-            keep_last: Optional[int] = None,
-            session_id: Optional[str] = None,
+        self,
+        *,
+        keep_last: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> int:
         """Drop oldest terminal tasks beyond keep_last.
 
@@ -617,8 +623,8 @@ class TaskManager:
                 self._collect_all_children(child_id, children_set)
 
     async def pop_task(
-            self,
-            task_filter: Optional[TaskFilter],
+        self,
+        task_filter: Optional[TaskFilter],
     ) -> List["Task"]:
         """Pop tasks (query and remove)
 
@@ -632,10 +638,9 @@ class TaskManager:
         """
         if task_filter is None:
             raise build_error(
-                StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
-                error_msg="task_filter cannot be None in pop_task"
+                StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR, error_msg="task_filter cannot be None in pop_task"
             )
-        
+
         async with self._lock:
             # Handle the highest priority
             if task_filter.priority is not None and task_filter.priority == "highest":
@@ -667,8 +672,8 @@ class TaskManager:
         return []
 
     def _query_tasks_locked(
-            self,
-            task_filter: TaskFilter,
+        self,
+        task_filter: TaskFilter,
     ) -> List["Task"]:
         """Collect tasks matching ``task_filter`` (caller must hold the lock).
 
@@ -703,10 +708,12 @@ class TaskManager:
 
         # If no primary query conditions are specified (task_id, session_id, priority, is_root),
         # but status/statuses or user_id filters are provided, we need to check all tasks
-        has_primary_filter = (task_filter.task_id is not None or
-                              task_filter.session_id is not None or
-                              task_filter.priority is not None or
-                              task_filter.is_root)
+        has_primary_filter = (
+            task_filter.task_id is not None
+            or task_filter.session_id is not None
+            or task_filter.priority is not None
+            or task_filter.is_root
+        )
 
         # If we only have status or user_id filters (no primary filters), check all tasks
         if not has_primary_filter and self._has_secondary_filter(task_filter):
@@ -828,8 +835,8 @@ class TaskManager:
         return all_success
 
     async def remove_task(
-            self,
-            task_filter: Optional[TaskFilter],
+        self,
+        task_filter: Optional[TaskFilter],
     ):
         """Remove task(s)
 
@@ -843,8 +850,7 @@ class TaskManager:
         """
         if task_filter is None:
             raise build_error(
-                StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
-                error_msg="task_filter cannot be None in remove_task"
+                StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR, error_msg="task_filter cannot be None in remove_task"
             )
 
         async with self._lock:
@@ -856,10 +862,10 @@ class TaskManager:
                 if task_filter.priority == "highest":
                     raise build_error(
                         StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
-                        error_msg="Priority 'highest' is not supported in remove_task"
+                        error_msg="Priority 'highest' is not supported in remove_task",
                     )
                 priority_value = int(task_filter.priority)
-            
+
             filter_for_get = TaskFilter(
                 task_id=task_filter.task_id,
                 session_id=task_filter.session_id,
@@ -868,9 +874,9 @@ class TaskManager:
                 status=task_filter.status,
                 statuses=task_filter.statuses,
                 with_children=task_filter.with_children,
-                is_root=task_filter.is_root
+                is_root=task_filter.is_root,
             )
-            
+
             # Inline get_task logic since we're already in lock
             if filter_for_get is None:
                 tasks_to_remove = list(self.tasks.values())
@@ -903,11 +909,13 @@ class TaskManager:
 
                 # If no primary query conditions are specified (task_id, session_id, priority, is_root),
                 # but status/statuses or user_id filters are provided, we need to check all tasks
-                has_primary_filter = (filter_for_get.task_id is not None or 
-                                     filter_for_get.session_id is not None or 
-                                     filter_for_get.priority is not None or 
-                                     filter_for_get.is_root)
-                
+                has_primary_filter = (
+                    filter_for_get.task_id is not None
+                    or filter_for_get.session_id is not None
+                    or filter_for_get.priority is not None
+                    or filter_for_get.is_root
+                )
+
                 # If we only have status or user_id filters (no primary filters), check all tasks
                 if not has_primary_filter and self._has_secondary_filter(filter_for_get):
                     candidate_ids = set(self.tasks.keys())
@@ -951,9 +959,9 @@ class TaskManager:
             self._remove_task_ids_locked(task_ids_to_remove)
 
     async def get_child_task(
-            self,
-            task_id: Union[str, List[str]],
-            is_recursive: bool = False,
+        self,
+        task_id: Union[str, List[str]],
+        is_recursive: bool = False,
     ):
         """Get child tasks
 
@@ -994,13 +1002,29 @@ class TaskManager:
             task.status = TaskStatus.WORKING
             return True
 
+    async def try_pause_task(self, task_id: str) -> bool:
+        """Atomically pause a task unless it has reached a terminal state.
+
+        Returns ``False`` — leaving the status untouched — when the task no
+        longer exists or already reached a terminal status (COMPLETED /
+        FAILED / CANCELED). This closes the race where a task fails (e.g.
+        via task_timeout) while a pause request is in flight: the terminal
+        outcome must never be overwritten by ``paused``.
+        """
+        async with self._lock:
+            task = self.tasks.get(task_id)
+            if task is None or task.status in _TERMINAL_TASK_STATUSES:
+                return False
+            task.status = TaskStatus.PAUSED
+            return True
+
     async def update_task_status(
-            self,
-            task_id: Union[str, List[str]],
-            new_status: "TaskStatus",
-            with_children: bool = False,
-            is_recursive: bool = False,
-            error_message: Optional[str] = None,
+        self,
+        task_id: Union[str, List[str]],
+        new_status: "TaskStatus",
+        with_children: bool = False,
+        is_recursive: bool = False,
+        error_message: Optional[str] = None,
     ):
         """Update task status
 
@@ -1046,11 +1070,11 @@ class TaskManager:
 
     # ==================== Task Priority Management ====================
     async def set_priority(
-            self,
-            task_id: Union[str, List[str]],
-            new_priority: Union[int, str],
-            with_children: bool = False,
-            is_recursive: bool = False,
+        self,
+        task_id: Union[str, List[str]],
+        new_priority: Union[int, str],
+        with_children: bool = False,
+        is_recursive: bool = False,
     ):
         """Set task priority
 
