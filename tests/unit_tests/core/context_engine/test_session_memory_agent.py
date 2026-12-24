@@ -558,6 +558,52 @@ def test_context_processor_rail_follows_second_switch():
     assert rail._session_memory_mgr.config.model is second_model
 
 
+def test_context_processor_rail_follows_second_switch_without_shared_config():
+    """A second switch propagates even when the processor config is not shared.
+
+    ``test_context_processor_rail_follows_second_switch`` keeps the processor
+    config and the manager config as one object, so the manager's own
+    ``rebind_model`` covers the second switch and hides whether the rail
+    advanced ``_default_model_binding``. With two independent configs only that
+    advancement can keep the follow-on switch working.
+    """
+    from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+        SessionMemoryCompressorConfig,
+    )
+    from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
+
+    default_model, default_client = _model_pair("glm-52")
+    processor_memory = SessionMemoryConfig()
+    compressor_cfg = SessionMemoryCompressorConfig(enabled=True, memory=processor_memory)
+    manager_memory = SessionMemoryConfig()
+
+    rail = ContextProcessorRail(preset=False)
+    rail._all_processors = [("SessionMemoryCompressor", compressor_cfg)]
+    rail._default_model_binding = (default_model, default_client)
+    rail._session_memory_mgr = SessionMemoryManager(manager_memory)
+    rail._session_memory_mgr.bind_model_defaults(default_model, default_client)
+
+    assert compressor_cfg.memory is not rail._session_memory_mgr.config
+
+    first_model, first_client = _model_pair("dsv41")
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=first_model,
+                                                            model_client_config=first_client))
+    )
+    rail._sync_session_memory_model()
+    assert compressor_cfg.memory.model is first_model
+    assert compressor_cfg.memory.model_client is first_client
+
+    second_model, second_client = _model_pair("glm5.3")
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=second_model,
+                                                            model_client_config=second_client))
+    )
+    rail._sync_session_memory_model()
+    assert compressor_cfg.memory.model is second_model
+    assert compressor_cfg.memory.model_client is second_client
+
+
 def test_context_processor_rail_keeps_explicit_memory_model_with_live_manager():
     """Explicit ``memory.model`` survives the switch on the real production path.
 
