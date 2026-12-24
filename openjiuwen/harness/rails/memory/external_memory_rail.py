@@ -43,6 +43,7 @@ from openjiuwen.harness.prompts.sections.external_memory import (
 from openjiuwen.harness.rails.base import DeepAgentRail
 
 EXTERNAL_MEMORY_PREFETCH_SECTION = "external_memory_prefetch"
+_PREFETCH_SPAN_NAME = "jiuwen.memory.prefetch"
 _PREFETCH_TOKENS_KEY = "_external_memory_prefetch_tokens"
 
 _SYNC_BREAKER_THRESHOLD = 5
@@ -120,8 +121,8 @@ def _memory_span(name: str, root: Optional[trace.Span]):
                 OJ_REQUEST_ID: source.get(OJ_REQUEST_ID) or get_current_request_id(),
                 OJ_AGENT_MODE: source.get(OJ_AGENT_MODE, ""),
             }
-            if name == "search_memory":
-                attrs[GEN_AI_OPERATION_NAME] = name
+            if name == _PREFETCH_SPAN_NAME:
+                attrs[GEN_AI_OPERATION_NAME] = "search_memory"
             from openjiuwen.extensions.observability.setup import get_tracer
 
             candidate = stack.enter_context(
@@ -429,7 +430,7 @@ class ExternalMemoryRail(DeepAgentRail):
         root = _memory_root(request_id)
 
         async def _prefetch():
-            with _memory_span("search_memory", root) as span:
+            with _memory_span(_PREFETCH_SPAN_NAME, root) as span:
                 return await self._prefetch_with_retry(query, request_id=request_id, span=span)
 
         state.task = asyncio.create_task(_prefetch())
