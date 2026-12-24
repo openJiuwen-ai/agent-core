@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-14'
+path_topic: leader-member-status-tracking
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_11_leader-member-status-tracking.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_11_leader-member-status-tracking.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: fba840e3f5f582fb90525b01d62a5256604be0ac
+  migration_sha256: 4f2edbd2786a34a76bb7a01f333c1a21f10bdb6119a79516a8f24a2ad358146a
+- migration_source: .agents/agent-docs/features/agent_teams/F_11_leader-member-status-tracking.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: fba840e3f5f582fb90525b01d62a5256604be0ac
+  migration_sha256: 4f2edbd2786a34a76bb7a01f333c1a21f10bdb6119a79516a8f24a2ad358146a
+migration_source: .agents/agent-docs/features/agent_teams/F_11_leader-member-status-tracking.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: fba840e3f5f582fb90525b01d62a5256604be0ac
+migration_sha256: 4f2edbd2786a34a76bb7a01f333c1a21f10bdb6119a79516a8f24a2ad358146a
 ---
 
 # Leader Member Status Tracking

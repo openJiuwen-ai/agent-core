@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-22'
+path_topic: merge-spawn-external-cli-into-spawn-teammate
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_127_merge-spawn-external-cli-into-spawn-teammate.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_127_merge-spawn-external-cli-into-spawn-teammate.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 57315069287be547d147994880c6ae1492ae4fa5
+  migration_sha256: eeb4f464413140b5629efd203f08d83f2bcfa99c6314295e63286a72e1452a29
+- migration_source: .agents/agent-docs/features/agent_teams/F_127_merge-spawn-external-cli-into-spawn-teammate.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 57315069287be547d147994880c6ae1492ae4fa5
+  migration_sha256: eeb4f464413140b5629efd203f08d83f2bcfa99c6314295e63286a72e1452a29
+migration_source: .agents/agent-docs/features/agent_teams/F_127_merge-spawn-external-cli-into-spawn-teammate.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 57315069287be547d147994880c6ae1492ae4fa5
+migration_sha256: eeb4f464413140b5629efd203f08d83f2bcfa99c6314295e63286a72e1452a29
 ---
 
 # `spawn_external_cli` 并入 `spawn_teammate`

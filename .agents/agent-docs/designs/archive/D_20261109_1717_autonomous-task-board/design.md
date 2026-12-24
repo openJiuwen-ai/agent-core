@@ -129,7 +129,7 @@ Leader 从任务行获得完成结果，再决定是否调整计划。成员优�
 
 ### 直接实施
 
-- [F_120 自主完成摘要与详情（F_20261107_1732_agent-teams-autonomous-completion-summary-and-note）](../../../features/agent_teams/F_120_autonomous-completion-summary-and-note.md)。对应自主模式任务行完成交接、Leader 完成提示和下游认领摘要。
+- [F_120 自主完成摘要与详情（F_20261107_1732_agent-teams-autonomous-completion-summary-and-note）](../../../feature-impl/F_20261014_autonomous-completion-summary-and-note.md)。对应自主模式任务行完成交接、Leader 完成提示和下游认领摘要。
 - [F_121 Leader 看板事件过滤（F_20261107_1732_agent-teams-autonomous-leader-quiet-board-events）](../../../feature-impl/F_20261014_autonomous-leader-quiet-board-events.md)。对应自主模式 Leader 普通看板的唤醒过滤和任务解锁分流。
 - [F_65 运行时空闲时钟（F_20261107_1732_agent-teams-runtime-idle-clock-stall-nudge）](../../../features/agent_teams/F_65_runtime-idle-clock-stall-nudge.md)。对应自主模式的运行时空闲计时、恢复重置、自催节流和升级。
 - [F_53 自催归属与后续输入（F_20261107_1732_agent-teams-self-only-stale-nudge-minimal-and-append）](../../../features/agent_teams/F_53_self-only-stale-nudge-minimal-and-append.md)。对应任务承担者自催、精简载荷及非 steer 投递。

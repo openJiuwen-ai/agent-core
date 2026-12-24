@@ -167,7 +167,7 @@ Team 可显式下发模式。当前 Team 的 Codex 专用成员构造在未设�
 - [F_99 DSH 启动能力适配](../../../features/agent_teams/F_99_dsh-composition-capabilities.md#已落地能力) 对应 §5.3 的启动时 MCP 装配。
 - [F_100 系统提示词模式](../../../feature-impl/F_20260911_harness-system-prompt-modes.md#接口) 对应 §5.3 的追加和替换行为。
 
-- [F_101 Portable Skills](../../../features/agent_teams/F_101_portable-skills-for-external-harnesses.md)落实 §5.3 的技能配置、启动前复制及冲突策略。
+- [F_101 Portable Skills](../../../feature-impl/F_20260911_portable-skills-for-external-harnesses.md)落实 §5.3 的技能配置、启动前复制及冲突策略。
 
 - [Harness F_05 Claude 投递回执与回合边界（F_20261107_1732_harness-claude-turn-boundary-from-delivery-receipts）](../../../features/harness/F_05_claude-turn-boundary-from-delivery-receipts.md) 对应 §5.1 的 `STEER` 消息标识与同一公共 Turn 的终态边界。
 

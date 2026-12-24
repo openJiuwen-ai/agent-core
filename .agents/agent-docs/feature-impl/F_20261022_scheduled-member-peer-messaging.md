@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-22'
+path_topic: scheduled-member-peer-messaging
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_126_scheduled-member-peer-messaging.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_126_scheduled-member-peer-messaging.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f64efc9ad414be513c3e81bf1d3ec0d3ad78067f
+  migration_sha256: 4fc48ac7c2dd43d4ad9d125bc159cb28b80dd85f8f77297e4d11b890397afd45
+- migration_source: .agents/agent-docs/features/agent_teams/F_126_scheduled-member-peer-messaging.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f64efc9ad414be513c3e81bf1d3ec0d3ad78067f
+  migration_sha256: 4fc48ac7c2dd43d4ad9d125bc159cb28b80dd85f8f77297e4d11b890397afd45
+migration_source: .agents/agent-docs/features/agent_teams/F_126_scheduled-member-peer-messaging.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: f64efc9ad414be513c3e81bf1d3ec0d3ad78067f
+migration_sha256: 4fc48ac7c2dd43d4ad9d125bc159cb28b80dd85f8f77297e4d11b890397afd45
 ---
 
 # 调度模式：可配置的成员间通信

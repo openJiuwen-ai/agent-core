@@ -139,7 +139,7 @@ flowchart LR
 
 - [F_22 外部 CLI 登记与 MCP 注入](../../../features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md)记录外部成员的早期静态配置校验、SDK 依赖检查和 MCP 接入。现行队友入口及后端分派见 §5.1。
 
-- [F_127 外部 CLI 入口并入 spawn_teammate](../../../features/agent_teams/F_127_merge-spawn-external-cli-into-spawn-teammate.md#决策) 对应 §5.1 的队友登记与分派。
+- [F_127 外部 CLI 入口并入 spawn_teammate](../../../feature-impl/F_20261022_merge-spawn-external-cli-into-spawn-teammate.md#决策) 对应 §5.1 的队友登记与分派。
 
 ### 背景与跨范围引用
 

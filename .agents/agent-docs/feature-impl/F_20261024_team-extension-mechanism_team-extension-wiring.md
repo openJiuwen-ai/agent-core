@@ -10,6 +10,23 @@ modules:
 files: []
 designs: [D-20261125-1951-team-extension-mechanism]
 design_note: 设计 D-20261125-1951 于 2026-11-25 迁入；方案与取舍记录在本文档正文
+path_date: '2026-10-24'
+path_topic: team-extension-mechanism_team-extension-wiring
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_100_team-extension-wiring.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_100_team-extension-wiring.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: a01cf5bf0c6e2eec8dbf7e95cc6c567a634d1ca6
+  migration_sha256: 6f0d5f8d8e59c0e71eee17d9357ef9931931e28746d27fbfc4ba0fe2901342d6
+- migration_source: .agents/agent-docs/features/agent_teams/F_100_team-extension-wiring.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: a01cf5bf0c6e2eec8dbf7e95cc6c567a634d1ca6
+  migration_sha256: 6f0d5f8d8e59c0e71eee17d9357ef9931931e28746d27fbfc4ba0fe2901342d6
+migration_source: .agents/agent-docs/features/agent_teams/F_100_team-extension-wiring.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: a01cf5bf0c6e2eec8dbf7e95cc6c567a634d1ca6
+migration_sha256: 6f0d5f8d8e59c0e71eee17d9357ef9931931e28746d27fbfc4ba0fe2901342d6
 ---
 
 # Team 扩展机制接入（契约层 + 成员侧接线）
@@ -17,7 +34,7 @@ design_note: 设计 D-20261125-1951 于 2026-11-25 迁入；方案与取舍记�
 - 日期：2026-10-24
 - 范围：`agent_teams/extensions/`（新包）、`extensions/ops_build_handlers/`（平台目录）、`agent_teams/rails/`、`agent_teams/runtime/`、`agent_teams/tools/`、`agent_teams/spawn/`
 - 需求来源：接入统一扩展框架（`core/events` 的 ExtensionEventBus + `core/extension` 的 Registry）的 Team 扩展机制——两个业务事件（`team.monitor_event` 监控事件通知、`team.build_policy` 协作规则构建）+ 只读 Team Ops 查询，并把各成员的构建与消费接到真实链路；工具扩展复用通用 `tool.call`（harness 侧尚不存在），本仓库无 Team 工具事件
-- 事件契约文档：两个事件的插件侧契约手册（含使用方式与验证）见 core events 侧 [F_07 team.monitor_event](../../../../openjiuwen/core/events/docs/features/F_07_team-monitor-event.md) 与 [F_08 team.build_policy](../../../../openjiuwen/core/events/docs/features/F_08_team-build-policy.md)
+- 事件契约文档：两个事件的插件侧契约手册（含使用方式与验证）见 core events 侧 [F_07 team.monitor_event](../../../openjiuwen/core/events/docs/features/F_07_team-monitor-event.md) 与 [F_08 team.build_policy](../../../openjiuwen/core/events/docs/features/F_08_team-build-policy.md)
 
 ## 背景 / Why
 

@@ -14,13 +14,32 @@ files:
   - openjiuwen/harness/rails/security/tool_security_rail.py
 designs: []
 design_note: "无独立 D：主 agent 裁决走方案 a（ask_presentation 原样迁宿主侧换 shield 数据源），延续 F_20261204_1005 的既定删除清单。"
+path_date: '2026-12-04'
+path_topic: permission-engine-p4-final-removal
+path_date_note: 原稿 .agents/agent-docs/features/F_20261204_1224_permission-engine-p4-final-removal.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '12:24'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261204_1224_permission-engine-p4-final-removal.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 5163eb7efa075afd1c80e21edf072f2be9fa93b2
+  migration_sha256: 879346b9c7a2c3c3e2ed8f568f6e411cffd7063081c8e14fc0b135f53e21a1d7
+- migration_source: .agents/agent-docs/features/F_20261204_1224_permission-engine-p4-final-removal.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 5163eb7efa075afd1c80e21edf072f2be9fa93b2
+  migration_sha256: 879346b9c7a2c3c3e2ed8f568f6e411cffd7063081c8e14fc0b135f53e21a1d7
+migration_source: .agents/agent-docs/features/F_20261204_1224_permission-engine-p4-final-removal.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 18820a511f3e5514d2edab74bf74e4c6cf2f15e9
+migration_sha256: a8dd8dce1c72d8e009faedbc24518ba9e03bb72f911e5f4302c6aac6a787086f
 ---
 
 # P4 第二批收尾：ask_presentation 宿主化与 permission_engine 整目录删除
 
 ## 关联依据
 
-- 上批：[F_20261204_1005_permission-engine-p4-partial-removal](../feature-impl/F_20261204_1005_permission-engine-p4-partial-removal.md)
+- 上批：[F_20261204_1005_permission-engine-p4-partial-removal](F_20261204_1005_permission-engine-p4-partial-removal.md)
   的停止项 1（ask_presentation）、停止项 3（patterns 过渡块）本批全部完成。
 - 日期：2026-12-04。分支 restruct_dev_1203，未提交。
 - 方案裁决：主 agent 选方案 a——ask_presentation 原样迁入 core 宿主侧，只换数据

@@ -19,6 +19,25 @@ files:
   - openjiuwen/agent_teams/schema/team.py
 designs: [D-20261110-1839-leader-external-harness]
 design_note: null
+path_date: '2026-11-10'
+path_topic: leader-external-harness
+path_date_note: 原稿 .agents/agent-docs/features/F_20261110_1851_leader-external-harness.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '18:51'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261110_1851_leader-external-harness.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 8701233c2c2e2dfe01638db1ac0a52de68f4d63f
+  migration_sha256: d7aca89a55c7baf50c42c1529a8679e1c9cd272fbdfa4688b5c7c8c9d4211638
+- migration_source: .agents/agent-docs/features/F_20261110_1851_leader-external-harness.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 8701233c2c2e2dfe01638db1ac0a52de68f4d63f
+  migration_sha256: d7aca89a55c7baf50c42c1529a8679e1c9cd272fbdfa4688b5c7c8c9d4211638
+migration_source: .agents/agent-docs/features/F_20261110_1851_leader-external-harness.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 8701233c2c2e2dfe01638db1ac0a52de68f4d63f
+migration_sha256: d7aca89a55c7baf50c42c1529a8679e1c9cd272fbdfa4688b5c7c8c9d4211638
 ---
 
 # Leader 三方 Harness 插拔实施与决策归档

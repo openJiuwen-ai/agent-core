@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-14'
+path_topic: autonomous-completion-summary-and-note
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_120_autonomous-completion-summary-and-note.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_120_autonomous-completion-summary-and-note.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 36e2c714bfb7aa8e4acad83c3521a1611538a626
+  migration_sha256: d17cf692e230a3efdc93b426829c4329282eadde9dd556b1e8784cc0d44e4d10
+- migration_source: .agents/agent-docs/features/agent_teams/F_120_autonomous-completion-summary-and-note.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 36e2c714bfb7aa8e4acad83c3521a1611538a626
+  migration_sha256: d17cf692e230a3efdc93b426829c4329282eadde9dd556b1e8784cc0d44e4d10
+migration_source: .agents/agent-docs/features/agent_teams/F_120_autonomous-completion-summary-and-note.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 36e2c714bfb7aa8e4acad83c3521a1611538a626
+migration_sha256: d17cf692e230a3efdc93b426829c4329282eadde9dd556b1e8784cc0d44e4d10
 ---
 
 # 自主模式接入完成摘要与详情，两种模式统一取消完成汇报

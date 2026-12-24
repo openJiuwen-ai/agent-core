@@ -11,6 +11,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chenchunzhou1@huawei.com
+path_date: '2026-09-07'
+path_topic: swarmflow-team-runtime-binding
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_110_swarmflow-team-runtime-binding.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_110_swarmflow-team-runtime-binding.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f10f4a7f7d6dd2babe3b8a9d411be60ea920e60c
+  migration_sha256: 8cdac6ec188c4ec4cbbea7c1c6488f428fd58180a6c92413363127dd9b0ede13
+- migration_source: .agents/agent-docs/features/agent_teams/F_110_swarmflow-team-runtime-binding.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f10f4a7f7d6dd2babe3b8a9d411be60ea920e60c
+  migration_sha256: 8cdac6ec188c4ec4cbbea7c1c6488f428fd58180a6c92413363127dd9b0ede13
+migration_source: .agents/agent-docs/features/agent_teams/F_110_swarmflow-team-runtime-binding.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: f10f4a7f7d6dd2babe3b8a9d411be60ea920e60c
+migration_sha256: 8cdac6ec188c4ec4cbbea7c1c6488f428fd58180a6c92413363127dd9b0ede13
 ---
 
 # Swarmflow stop_all 与 progress script_path（team runtime binding 的 agent-core 侧）

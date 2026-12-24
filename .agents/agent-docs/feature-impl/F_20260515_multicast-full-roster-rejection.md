@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-15'
+path_topic: multicast-full-roster-rejection
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_12_multicast-full-roster-rejection.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_12_multicast-full-roster-rejection.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: a778632b17e4acbcc87c668ce35443d8a48c20b0
+  migration_sha256: 60bc3d60f828f5a40b09fe0ce5b20bdfbcff8f2b5bdb4c2c1544abb50ccea688
+- migration_source: .agents/agent-docs/features/agent_teams/F_12_multicast-full-roster-rejection.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: a778632b17e4acbcc87c668ce35443d8a48c20b0
+  migration_sha256: 60bc3d60f828f5a40b09fe0ce5b20bdfbcff8f2b5bdb4c2c1544abb50ccea688
+migration_source: .agents/agent-docs/features/agent_teams/F_12_multicast-full-roster-rejection.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: a778632b17e4acbcc87c668ce35443d8a48c20b0
+migration_sha256: 60bc3d60f828f5a40b09fe0ce5b20bdfbcff8f2b5bdb4c2c1544abb50ccea688
 ---
 
 # 禁止覆盖全员的组播，强制改用广播

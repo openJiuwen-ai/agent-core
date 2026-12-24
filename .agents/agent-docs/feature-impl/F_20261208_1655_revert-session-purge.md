@@ -8,6 +8,24 @@ designs: [D-20261129-1937-tool-undo]
 author: Song Haoran
 author_email: song.haoran@h-partners.com
 
+path_date: '2026-12-08'
+path_topic: revert-session-purge
+path_date_note: 保留原文件名、稳定 ID 或正文建档日期；固定 Git 原稿见 migration_revision / migration_blob。
+path_time: '16:55'
+path_time_note: 保留原稳定 ID 和原文件名的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261208_1655_revert-session-purge.md
+  migration_revision: 4cab76da58e07e865b5425385f11385ee5222dc7
+  migration_blob: 388f37990060815892d5d62c3e8b4222cc8029c2
+  migration_sha256: 1702d63cbe108a8dc2615db9bfbea5751fa79759095cc15c4bddd92f71855831
+- migration_source: .agents/agent-docs/features/F_20261208_1655_revert-session-purge.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 388f37990060815892d5d62c3e8b4222cc8029c2
+  migration_sha256: 1702d63cbe108a8dc2615db9bfbea5751fa79759095cc15c4bddd92f71855831
+migration_source: .agents/agent-docs/features/F_20261208_1655_revert-session-purge.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: 388f37990060815892d5d62c3e8b4222cc8029c2
+migration_sha256: 1702d63cbe108a8dc2615db9bfbea5751fa79759095cc15c4bddd92f71855831
 ---
 
 # 按会话持有和回收撤销数据

@@ -23,7 +23,7 @@ legacy_blob: d0d45954fb6314d296ed2b838f95c516409c920d
 # Team 扩展机制设计（事件 + Ops + 成员接入）
 
 > 迁入本仓（2026-11-25）。已落地部分由
-> [F_100_team-extension-wiring](../../../features/agent_teams/F_100_team-extension-wiring.md)
+> [F_100_team-extension-wiring](../../../feature-impl/F_20261024_team-extension-mechanism_team-extension-wiring.md)
 > 实施归档；后续扩展点已拆分至
 > [D-20261125-1052-team-reliability-harness-events](../D_20261125_1052_team-reliability-harness-events/design.md)
 > 并按现状校准，两个扩展点的实施见 F_20261125_1727 / F_20261125_1927。

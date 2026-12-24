@@ -14,6 +14,25 @@ files:
   - tests/unit_tests/harness/rails/evolution/test_ttse_rail.py
 designs: []
 design_note: 用户明确要求取消 max_facts 和 max_tips 上限，属于局部配置和写入策略调整，无独立设计。
+path_date: '2026-10-31'
+path_topic: ttse-unbounded-bank
+path_date_note: 原稿 .agents/agent-docs/features/F_20261031_1022_ttse-unbounded-bank.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '10:22'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/F_20261031_1022_ttse-unbounded-bank.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: bc6360a235ee030b88b671e1b57a1898f18fe89b
+  migration_sha256: 08cb4d781cb7166b89674683ec494efbef42eba9172401f6e898eca976089cd6
+- migration_source: .agents/agent-docs/features/F_20261031_1022_ttse-unbounded-bank.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: bc6360a235ee030b88b671e1b57a1898f18fe89b
+  migration_sha256: 08cb4d781cb7166b89674683ec494efbef42eba9172401f6e898eca976089cd6
+migration_source: .agents/agent-docs/features/F_20261031_1022_ttse-unbounded-bank.md
+migration_revision: 517d3dffb1a7368ed02e4a32b9d00109243743d0
+migration_blob: bc6360a235ee030b88b671e1b57a1898f18fe89b
+migration_sha256: 08cb4d781cb7166b89674683ec494efbef42eba9172401f6e898eca976089cd6
 ---
 
 # 移除 TTSE 经验库条数上限
