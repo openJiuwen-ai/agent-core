@@ -19,6 +19,7 @@ generated: true
 | [agent_teams](#module-agent_teams) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
+| [agent_teams/rails](#module-agent_teams-rails) |
 | [agent_teams/tools](#module-agent_teams-tools) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
 | [context-engine](#module-context-engine) |
@@ -53,6 +54,7 @@ generated: true
 | [harness/prompts/tools](#module-harness-prompts-tools) |
 | [harness/rails](#module-harness-rails) |
 | [harness/rails/memory](#module-harness-rails-memory) |
+| [harness/rails/skills](#module-harness-rails-skills) |
 | [harness/security](#module-harness-security) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/task_loop](#module-harness-task_loop) |
@@ -90,6 +92,7 @@ generated: true
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 | [B_20261220_1542_reassigned-work-claimable](agent_teams/B_20261220_1542_reassigned-work-claimable.md) | B | 执行中任务改派后替补未开工 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
 | [B_20261220_1541_resume-owned-team-work](agent_teams/B_20261220_1541_resume-owned-team-work.md) | B | 团队暂停恢复后原成员未续跑在手任务 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
+| [B_20261222_1605_async-task-cancel-swarmflow-idle-deadlock](agent_teams/B_20261222_1605_async-task-cancel-swarmflow-idle-deadlock.md) | B | async_task_cancel 绕过 BackgroundTaskController 取消 swarmflow 导致未发 WORKFLOW_STOPPED、会话永久卡在处理中 | weichenhao | 无独立 D：日常明确缺陷修复，未新增工具或改变公开契约，依据现有 S_18 / S_20 与 BackgroundTaskController 三步终止契约直接进入 jw-dev 修复；宿主侧 jiuwenswarm（WorkflowMonitorHandler + TeamHelpers）核实已支持 WORKFLOW_STOPPED 收敛与释放 held_idle，无需配套改动。关联 issue：jiuwenswarm#8742。 |
 
 <a id="module-agent-teams"></a>
 
@@ -160,6 +163,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261201_1222_steer-settle-race](agent_teams/B_20261201_1222_steer-settle-race.md) | B | steer 晚到撞上回合收尾被滞留共享队列，报数团队永久静止（#7296） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（交接复用 follow-up 准入、pause 不动、PAUSING 一律排队、abort 对称丢弃），无独立 D。队列语义依据见 openjiuwen/agent_teams/harness/AGENTS.md「输入队列」段与 S_18。关联 issue：jiuwenswarm#7296（<https://gitcode.com/openJiuwen/jiuwenswarm/issues/7296>），分析归档于 D:\issues\jiiuwenswarm\7296\analysis.md。 |
+
+<a id="module-agent_teams-rails"></a>
+
+## agent_teams/rails
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261221_1642_skill-refresh-shared-subagent-rail](harness/B_20261221_1642_skill-refresh-shared-subagent-rail.md) | B | 子代理共享 SkillUseRail 导致 Skill 刷新失败 | william9200000 | 无独立 D：用户确认跳过独立设计，按现有 create_subagent 的 fork_for_agent 分发做最小修复。 |
 
 <a id="module-agent_teams-tools"></a>
 
@@ -470,6 +481,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261210_1429_capacity-worker-cancellation](harness/B_20261210_1429_capacity-worker-cancellation.md) | B | PersonalContext 容量维护须向调用方传播取消 | ShowHsiang | 无独立 D：恢复现有取消与子进程回收契约，不改变维护策略或浏览器任务时限。 |
+| [B_20261223_0101_personal-context-fetch-limit](harness/B_20261223_0101_personal-context-fetch-limit.md) | B | PersonalContext 无法区分服务数超限和其他配置错误 | Rio Yu | 无独立 D：沿用现有服务数上限与配置错误类型，修复诊断信息丢失。 |
 
 <a id="module-harness-prompts-tools"></a>
 
@@ -495,6 +507,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261127_1458_jiuwen-memory-uninit-event-loop](harness/B_20261127_1458_jiuwen-memory-uninit-event-loop.md) | B | JiuwenMemoryRail 卸载阻塞事件循环修复 | Wang Tao | 无独立 D：按已确认的最小方案修复卸载实现，补充 Work Rail 的等待收尾入口，不改变通用生命周期机制。 |
+
+<a id="module-harness-rails-skills"></a>
+
+## harness/rails/skills
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261221_1642_skill-refresh-shared-subagent-rail](harness/B_20261221_1642_skill-refresh-shared-subagent-rail.md) | B | 子代理共享 SkillUseRail 导致 Skill 刷新失败 | william9200000 | 无独立 D：用户确认跳过独立设计，按现有 create_subagent 的 fork_for_agent 分发做最小修复。 |
 
 <a id="module-harness-security"></a>
 

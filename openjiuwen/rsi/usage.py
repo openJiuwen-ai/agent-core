@@ -51,7 +51,11 @@ def usage_tokens(usage: Any) -> RsiUsageTokens:
     # Legacy cache_tokens can mean cache writes; do not label it as a hit.
     cache = _counter(usage, "cache_read_tokens", "prompt_cache_hit_tokens", "cache_hit")
     if cache is None:
+        # Chat Completions nests hits under prompt_tokens_details; Responses API
+        # uses input_tokens_details for the same counter.
         cache = _counter(_field(usage, "prompt_tokens_details"), "cached_tokens")
+    if cache is None:
+        cache = _counter(_field(usage, "input_tokens_details"), "cached_tokens")
     return RsiUsageTokens(
         input=_counter(usage, "input_tokens", "prompt_tokens", "input"),
         output=_counter(usage, "output_tokens", "completion_tokens", "output"),

@@ -688,23 +688,26 @@ async def agent(
 
     gate = _resolve_agent_gate(rt)
 
+    spec = _BackendCallSpec(
+        prompt=prompt,
+        opts=opts,
+        json_schema=json_schema,
+        model=model_cls,
+        agent_id=ks,
+        call_key=ks,
+    )
     async with gate.acquire():
-        rt.spawn_count += 1
-        # ``ks`` (the journal key) rides into the spec twice: as ``agent_id`` so
-        # the backend can tag live activity events, and as ``call_key`` so
-        # backend-side per-call identity (worker member names) is deterministic
-        # across replays.
-        call_result = await _call_backend(
-            rt,
-            _BackendCallSpec(
-                prompt=prompt,
-                opts=opts,
-                json_schema=json_schema,
-                model=model_cls,
-                agent_id=ks,
-                call_key=ks,
-            ),
+        _check_abort(rt)
+        _check_budget(rt)
+        call_result = await _run_and_persist_agent(rt, spec, sig)
+
+    if call_result is None:
+        rt.log_sink(f"[wf] spawn limit {rt.spawn_limit} reached; skipping {opts.get('label')!r}")
+        _emit_agent_failed(
+            rt, opts, f"spawn limit {rt.spawn_limit} reached; skipping {opts.get('label')!r}",
+            agent_id=ks, tokens=None, budget_snapshot=_budget_snapshot(rt.budget),
         )
+        return None
 
     if not call_result.succeeded:
         label = opts.get("label") or "agent"
@@ -720,35 +723,6 @@ async def agent(
         )
         return None
 
-    _check_abort(rt)  # pre-journal guard: a call finished mid-pause does not persist
-
-    await rt.journal.use(
-        ks,
-        _make_record(
-            _JournalRecordInput(
-                key=ks,
-                sig=sig,
-                opts=opts,
-                result=call_result.result,
-                model=model_cls,
-                raw_text=call_result.raw_text,
-                run_id=rt.run_id,
-                tokens=call_result.tokens,
-                cache_tokens=call_result.cache_tokens,
-                input_tokens=call_result.input_tokens,
-                output_tokens=call_result.output_tokens,
-            )
-        ),
-    )
-    outcome_text = _outcome_from_result(call_result.raw_text, call_result.result)
-    _emit_agent_completed(
-        rt, opts, outcome_text, agent_id=ks,
-        tokens=call_result.tokens, budget_snapshot=_budget_snapshot(rt.budget),
-        cache_tokens=call_result.cache_tokens,
-        token_input=call_result.input_tokens,
-        token_output=call_result.output_tokens,
-        model=call_result.model,
-    )
     return call_result.result
 
 
@@ -769,6 +743,47 @@ class _BackendCallSpec:
     # The engine's structural call-path key, forwarded to ``backend.run`` as the
     # ``call_key`` kwarg so backends derive per-call identity deterministically.
     call_key: str | None = None
+
+
+async def _run_and_persist_agent(
+    rt, spec: _BackendCallSpec, sig: str
+) -> _BackendCallResult | None:
+    """Execute one admitted ``agent()`` call and persist succeeded work before releasing its slot."""
+    if rt.spawn_count >= rt.spawn_limit:
+        return None
+    rt.spawn_count += 1
+    call_result = await _call_backend(rt, spec)
+    if not call_result.succeeded:
+        return call_result
+    _check_abort(rt)  # pre-journal guard: a call finished mid-pause does not persist
+    await rt.journal.use(
+        spec.agent_id,
+        _make_record(
+            _JournalRecordInput(
+                key=spec.agent_id,
+                sig=sig,
+                opts=spec.opts,
+                result=call_result.result,
+                model=spec.model,
+                raw_text=call_result.raw_text,
+                run_id=rt.run_id,
+                tokens=call_result.tokens,
+                cache_tokens=call_result.cache_tokens,
+                input_tokens=call_result.input_tokens,
+                output_tokens=call_result.output_tokens,
+            )
+        ),
+    )
+    outcome_text = _outcome_from_result(call_result.raw_text, call_result.result)
+    _emit_agent_completed(
+        rt, spec.opts, outcome_text, agent_id=spec.agent_id,
+        tokens=call_result.tokens, budget_snapshot=_budget_snapshot(rt.budget),
+        cache_tokens=call_result.cache_tokens,
+        token_input=call_result.input_tokens,
+        token_output=call_result.output_tokens,
+        model=call_result.model,
+    )
+    return call_result
 
 
 async def _call_backend(rt, spec: _BackendCallSpec) -> _BackendCallResult:
@@ -1460,6 +1475,17 @@ class _TurnRequest:
     correlation_id: str | None
 
 
+@dataclass
+class _TurnCommitContext:
+    """Journal and history commit metadata for a live session turn."""
+
+    key: str
+    sig: str
+    prompt: str
+    opts: dict
+    model_cls: Any
+
+
 class AgentSession:
     """A stateful, multi-turn handle over one agent — or one human.
 
@@ -1559,7 +1585,11 @@ class AgentSession:
         json_schema, model_cls = resolve_schema(opts.get("schema"))
 
         ks = key_str(_path.get() + (("call", _next_ordinal()),))
-        sig = call_signature(prompt, opts, json_schema, history=self._history)
+        sig = call_signature(
+            prompt, opts, json_schema,
+            history=self._history,
+            instructions=self._instructions,
+        )
 
         correlation_id = self._correlation_id(opts)
 
@@ -1623,7 +1653,10 @@ class AgentSession:
                 model_cls=model_cls,
                 correlation_id=correlation_id,
             )
-            call_result = await self._drive(rt, req)
+            commit_ctx = _TurnCommitContext(
+                key=ks, sig=sig, prompt=prompt, opts=opts, model_cls=model_cls,
+            )
+            call_result = await self._drive(rt, req, commit_ctx=commit_ctx)
             if not call_result.succeeded:
                 who = "human" if self._human else "agent"
                 label = opts.get("label") or who
@@ -1639,38 +1672,7 @@ class AgentSession:
                 )
                 return None
 
-            result = call_result.result
-            _check_abort(rt)  # pre-journal guard: an interrupted turn does not persist
-            await rt.journal.use(
-                ks,
-                _make_record(
-                    _JournalRecordInput(
-                        key=ks,
-                        sig=sig,
-                        opts=opts,
-                        result=result,
-                        model=model_cls,
-                        raw_text=call_result.raw_text,
-                        run_id=rt.run_id,
-                        tokens=call_result.tokens,
-                        cache_tokens=call_result.cache_tokens,
-                        input_tokens=call_result.input_tokens,
-                        output_tokens=call_result.output_tokens,
-                    )
-                ),
-            )
-            self._append_history(prompt, result, model_cls)
-            self._completed_turns += 1  # a live turn landed; the model lock is now "used"
-            outcome_text = _outcome_from_result(call_result.raw_text, result)
-            _emit_agent_completed(
-                rt, opts, outcome_text, agent_id=ks,
-                tokens=call_result.tokens, budget_snapshot=_budget_snapshot(rt.budget),
-                cache_tokens=call_result.cache_tokens,
-                token_input=call_result.input_tokens,
-                token_output=call_result.output_tokens,
-                model=call_result.model,
-            )
-            return None if notify else result
+            return None if notify else call_result.result
         finally:
             self._in_flight = False
 
@@ -1748,7 +1750,48 @@ class AgentSession:
             _parent_session_id=self._member_name,
         )
 
-    async def _drive(self, rt, req: _TurnRequest):
+    async def _commit_turn(
+        self, rt, commit_ctx: _TurnCommitContext, call_result: _BackendCallResult
+    ) -> None:
+        """Persist a succeeded turn to WAL/journal and update session history."""
+        _check_abort(rt)  # pre-journal guard: an interrupted turn does not persist
+        await rt.journal.use(
+            commit_ctx.key,
+            _make_record(
+                _JournalRecordInput(
+                    key=commit_ctx.key,
+                    sig=commit_ctx.sig,
+                    opts=commit_ctx.opts,
+                    result=call_result.result,
+                    model=commit_ctx.model_cls,
+                    raw_text=call_result.raw_text,
+                    run_id=rt.run_id,
+                    tokens=call_result.tokens,
+                    cache_tokens=call_result.cache_tokens,
+                    input_tokens=call_result.input_tokens,
+                    output_tokens=call_result.output_tokens,
+                )
+            ),
+        )
+        self._append_history(commit_ctx.prompt, call_result.result, commit_ctx.model_cls)
+        self._completed_turns += 1  # a live turn landed; the model lock is now "used"
+        outcome_text = _outcome_from_result(call_result.raw_text, call_result.result)
+        _emit_agent_completed(
+            rt, commit_ctx.opts, outcome_text, agent_id=commit_ctx.key,
+            tokens=call_result.tokens, budget_snapshot=_budget_snapshot(rt.budget),
+            cache_tokens=call_result.cache_tokens,
+            token_input=call_result.input_tokens,
+            token_output=call_result.output_tokens,
+            model=call_result.model,
+        )
+
+    async def _drive(
+        self,
+        rt,
+        req: _TurnRequest,
+        *,
+        commit_ctx: _TurnCommitContext | None = None,
+    ):
         """Open the session lazily, then run one turn through the retry helper.
 
         Agent turns mirror ``agent()`` (spawn-budget gate + LLM permit); human
@@ -1756,15 +1799,27 @@ class AgentSession:
         """
         if self._human:
             await self._ensure_open(rt, req.opts)
-            return await self._turn(rt, req)
+            call_result = await self._turn(rt, req)
+            if call_result.succeeded and commit_ctx is not None:
+                await self._commit_turn(rt, commit_ctx, call_result)
+            return call_result
         if rt.spawn_count >= rt.spawn_limit:
             detail = f"spawn limit {rt.spawn_limit} reached"
             rt.log_sink(f"[wf] {detail}; skipping {req.opts.get('label')!r}")
             return _BackendCallResult(result=None, succeeded=False, error_detail=detail)
         gate = _resolve_agent_gate(rt)
         async with gate.acquire():
+            _check_abort(rt)
+            _check_budget(rt)
+            if self._sid is None and rt.spawn_count >= rt.spawn_limit:
+                detail = f"spawn limit {rt.spawn_limit} reached"
+                rt.log_sink(f"[wf] {detail}; skipping {req.opts.get('label')!r}")
+                return _BackendCallResult(result=None, succeeded=False, error_detail=detail)
             await self._ensure_open(rt, req.opts)
-            return await self._turn(rt, req)
+            call_result = await self._turn(rt, req)
+            if call_result.succeeded and commit_ctx is not None:
+                await self._commit_turn(rt, commit_ctx, call_result)
+            return call_result
 
     async def _turn(self, rt, req: _TurnRequest):
         """Run one ``send_turn`` (the prior history is what the backend may replay)."""

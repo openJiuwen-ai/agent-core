@@ -27,6 +27,8 @@ from openjiuwen.core.common.logging import (
 )
 from openjiuwen.core.common.logging.default import DefaultLogger
 
+_PROPAGATION_LOGGERS = ("common", "interface", "prompt_builder", "performance", "runner", "audit_late")
+
 
 def thread_function(session_id, log_list, stdout_capture):
     """Thread function, used for testing thread isolation"""
@@ -731,6 +733,30 @@ class TestLogConfig:
         assert agent_config["output"] == ["console"]
         assert agent_config["log_file"] == os.path.join(temp_config_dir.name, "agent.log")
 
+    @pytest.mark.parametrize("log_type", _PROPAGATION_LOGGERS)
+    @pytest.mark.parametrize("propagate", [False, True])
+    def test_default_provider_passes_through_propagate(self, tmp_path, log_type, propagate):
+        from openjiuwen.core.common.logging.default.config_provider import build_default_logger_config
+
+        config = {
+            "log_path": str(tmp_path),
+            "level": "INFO",
+            "propagate": propagate,
+            "loggers": {log_type: {"level": "DEBUG"}},
+        }
+        derived = build_default_logger_config(config, log_type)
+
+        assert derived["propagate"] is propagate
+        assert derived["level"] == logging.DEBUG
+
+    @pytest.mark.parametrize("options", [{}, {"propagate": None}, {"propagate": 0}, {"propagate": "false"}])
+    def test_default_provider_omits_missing_or_non_bool_propagate(self, tmp_path, options):
+        from openjiuwen.core.common.logging.default.config_provider import build_default_logger_config
+
+        for log_type in _PROPAGATION_LOGGERS:
+            derived = build_default_logger_config({"log_path": str(tmp_path), **options}, log_type)
+            assert "propagate" not in derived
+
     def test_invalid_per_logger_level_falls_back_to_warning(self, temp_config_dir):
         """Invalid per-logger levels should fall back to WARNING."""
         from openjiuwen.core.common.logging.log_config import LogConfig
@@ -753,6 +779,64 @@ class TestLogConfig:
 
 
 class TestPerLoggerBehavior:
+    def test_configure_log_config_reconfigures_propagate(self, tmp_path, capsys, monkeypatch):
+        from openjiuwen.core.common.logging.log_config import configure_log_config, get_log_config_snapshot
+
+        snapshot = {
+            "backend": "default",
+            "level": "INFO",
+            "output": ["console"],
+            "interface_output": ["console"],
+            "performance_output": ["console"],
+            "log_path": str(tmp_path),
+        }
+        previous_snapshot = get_log_config_snapshot()
+        previous_settings = {}
+        for name in _PROPAGATION_LOGGERS:
+            logger = logging.getLogger(name)
+            previous_settings[logger] = (logger.propagate, logger.level)
+            # Keep reconfiguration from closing handlers installed before this test.
+            monkeypatch.setattr(logger, "handlers", [])
+
+        root_messages = []
+
+        class RootHandler(logging.Handler):
+            def emit(self, record):
+                if record.name in _PROPAGATION_LOGGERS:
+                    root_messages.append(record.getMessage())
+
+        root = logging.getLogger()
+        handler = RootHandler()
+        root.addHandler(handler)
+        try:
+            for config, expected in (
+                ({**snapshot, "propagate": False}, False),
+                (snapshot, True),
+                ({**snapshot, "propagate": True}, True),
+            ):
+                configure_log_config(config)
+                assert {"runner", "audit_late"}.isdisjoint(LogManager.get_all_loggers())
+                root_messages.clear()
+                markers = []
+                for name in _PROPAGATION_LOGGERS:
+                    managed = LogManager.get_logger(name)
+                    assert managed.logger().propagate is expected
+                    marker = f"propagate-{name}"
+                    markers.append(marker)
+                    managed.info(marker)
+
+                output = capsys.readouterr().out
+                for marker in markers:
+                    assert output.count(marker) == 1
+                assert root_messages == (markers if expected else [])
+        finally:
+            root.removeHandler(handler)
+            handler.close()
+            configure_log_config(previous_snapshot)
+            for logger, (propagate, level) in previous_settings.items():
+                logger.propagate = propagate
+                logger.setLevel(level)
+
     def test_agent_debug_override_does_not_enable_common_debug(self, temp_config_dir, capsys):
         """Agent DEBUG override should not change the global/common logger level."""
         config_file_path = os.path.join(temp_config_dir.name, "per_logger_behavior.yaml")

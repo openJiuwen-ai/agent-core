@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,5 +35,34 @@ def test_simple_eval_call_aggregate(monkeypatch):
     assert result["score_avg"] == pytest.approx(65.0)
     assert result["fn_call_accuracy"] == pytest.approx(50.0)
     assert result["output_effectiveness"] == pytest.approx(75.0)
+
+
+def test_generate_function_call_normalizes_verify_ssl(monkeypatch):
+    captured = []
+
+    def fake_model_client_config(**kwargs):
+        captured.append(kwargs)
+        return kwargs
+
+    class FakeClient:
+        def __init__(self, model_config, model_client_config):
+            self.model_client_config = model_client_config
+
+        async def invoke(self, messages, tools):
+            return SimpleNamespace(tool_calls=[SimpleNamespace(name="f", arguments="{}")])
+
+    monkeypatch.setattr(ce, "ModelClientConfig", fake_model_client_config)
+    monkeypatch.setattr(ce, "OpenAIModelClient", FakeClient)
+
+    for verify_ssl, expected in ((None, True), (False, False)):
+        config = {"eval_model_id": "gpt-test", "llm_api_key": "key", "verify_ssl": verify_ssl}
+        evaluator = ce.SimpleEval(config=config)
+        result = evaluator._generate_function_call({"name": "f"}, "desc", "instruction")
+        assert result == {"name": "f", "arguments": "{}"}
+        assert captured[-1]["verify_ssl"] is expected
+
+    evaluator = ce.SimpleEval(config={"eval_model_id": "gpt-test", "llm_api_key": "key"})
+    evaluator._generate_function_call({"name": "f"}, "desc", "instruction")
+    assert captured[-1]["verify_ssl"] is True
 
 

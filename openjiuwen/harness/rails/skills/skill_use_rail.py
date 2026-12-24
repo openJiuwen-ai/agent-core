@@ -327,6 +327,30 @@ class SkillUseRail(DeepAgentRail):
         """Return all managed skills."""
         return list(self.skills)
 
+    def fork_for_agent(self) -> "SkillUseRail":
+        """Return a separate rail for one sub-agent run.
+
+        Sub-agent specs are reusable templates. Reusing this rail object would
+        also reuse its scan cache, pending refresh and prompt-builder binding,
+        so concurrent parent and child model calls could overwrite each other's
+        skill view. Copy only construction settings; runtime state starts empty.
+        """
+        skills_dir = list(self.skills_dir) if isinstance(self.skills_dir, list) else self.skills_dir
+        return SkillUseRail(
+            skills_dir=skills_dir,
+            skill_mode=self.skill_mode,
+            list_skill_model=self.list_skill_model,
+            enable_cache=self.enable_cache,
+            include_tools=self.include_tools,
+            enabled_skills=sorted(self.enabled_skills) or None,
+            disabled_skills=sorted(self.disabled_skills),
+            evolution_store=self.evolution_store,
+            multimodal_skill_mode=self.multimodal_skill_mode,
+            max_skills=self.max_skills,
+            max_total_chars=self.max_total_chars,
+            catalog_attachment=self._catalog_attachment,
+        )
+
     async def _refresh_view(self) -> Optional[Tuple[int, int]]:
         """Scan the skill roots, fetch the evolution texts and stamp the signature.
 

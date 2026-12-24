@@ -19,7 +19,7 @@ import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from openjiuwen.agent_teams.team_workspace.session_file_store import SessionFileStore
 
 from openjiuwen.agent_teams.schema.status import (
+    MEMBER_DEPARTED_STATUSES,
     TASK_REASSIGNABLE_STATUSES,
     TASK_TRANSITIONS,
     TaskStatus,
@@ -45,6 +46,7 @@ from openjiuwen.agent_teams.tools.database.graph import (
     detect_cycle_in_adjacency,
 )
 from openjiuwen.agent_teams.tools.models import (
+    TeamMember,
     TeamTaskBase,
     TeamTaskDependencyBase,
     TeamTaskReviewVoteBase,
@@ -82,6 +84,24 @@ _RESETTABLE_STATUSES = (
     TaskStatus.IN_PROGRESS.value,
     TaskStatus.IN_REVIEW.value,
 )
+
+_DEPARTED_MEMBER_STATUSES = tuple(
+    sorted(
+        {status.value for status in MEMBER_DEPARTED_STATUSES}
+        | {status.name for status in MEMBER_DEPARTED_STATUSES}
+    )
+)
+
+
+def _member_not_departed(team_task_model, member_name: str):
+    """Atomic SQL predicate rejecting claim/start once the member has entered a departed status."""
+    return ~exists(
+        select(1).where(
+            TeamMember.team_name == team_task_model.team_name,
+            TeamMember.member_name == member_name,
+            or_(*(TeamMember.status == status for status in _DEPARTED_MEMBER_STATUSES)),
+        )
+    )
 
 # Predecessor statuses from which a task may legally move to a terminal status.
 # Used by the CAS termination helper to ensure only the current holder/round can
@@ -945,6 +965,7 @@ class TaskDao:
                     team_task_model.task_id == task_id,
                     team_task_model.assignee == member_name,
                     team_task_model.status == TaskStatus.PENDING.value,
+                    _member_not_departed(team_task_model, member_name),
                 )
                 # A resume is consumed by the start it marks (F_128).
                 .values(status=to_status.value, resume_pending=False, updated_at=now)
@@ -1004,6 +1025,7 @@ class TaskDao:
                     team_task_model.task_id == task_id,
                     team_task_model.assignee.is_(None),
                     team_task_model.status == TaskStatus.PENDING.value,
+                    _member_not_departed(team_task_model, member_name),
                 )
                 .values(
                     status=to_status.value,

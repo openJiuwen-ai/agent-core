@@ -498,13 +498,17 @@ async def test_agent_fallback_uses_same_snapshot_after_concurrent_retirement(
 
     async def failed_agent(**kwargs):
         assert (kwargs["sandbox_path"] / "context" / old).is_file()
+        # Unchanged knowledge can legitimately cover an input. Force a real
+        # quality failure before retiring the published page.
+        with (kwargs["sandbox_path"] / "context" / old).open("a", encoding="utf-8") as page:
+            page.write("\n\n# Duplicate heading\n")
         errors = kwargs["validate_result"]("done", kwargs["sandbox_path"])
         assert errors
         async with context_update_lock(tmp_path):
             retire_page(tmp_path, old)
             pipeline._render_context_navigation(live)
         attempted.append("agent")
-        raise pipeline.quality_error("no_body_change", errors[0], exhausted=True)
+        raise pipeline.quality_error("body_heading", errors[0], exhausted=True)
 
     async def failed_balanced(**kwargs):
         assert (kwargs["sandbox"] / "context" / old).is_file()

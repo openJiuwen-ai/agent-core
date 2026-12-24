@@ -590,7 +590,7 @@ class FsOperation(BaseFsOperation):
             method_params=method_params
         ))
         try:
-            src = pathlib.Path(local_path).expanduser().resolve()
+            src = self._resolve_path(local_path)
             dst = self._resolve_path(target_path, create_parent=create_parent_dirs)
             if not src.is_file():
                 return self._create_error_result("upload_file", f"Source not found: {src}", UploadFileResult,
@@ -661,7 +661,7 @@ class FsOperation(BaseFsOperation):
         ))
 
         try:
-            src = pathlib.Path(local_path).expanduser().resolve()
+            src = self._resolve_path(local_path)
             dst = self._resolve_path(target_path, create_parent=create_parent_dirs)
             if not src.is_file():
                 yield self._create_error_result("upload_file_stream", f"Source not found: {src}",
@@ -748,7 +748,7 @@ class FsOperation(BaseFsOperation):
         ))
         try:
             src = self._resolve_path(source_path)
-            dst = pathlib.Path(local_path).expanduser().resolve()
+            dst = self._resolve_path(local_path)
             if not src.is_file():
                 return self._create_error_result("download_file", f"Source not found: {src}",
                                                  DownloadFileResult,
@@ -823,7 +823,7 @@ class FsOperation(BaseFsOperation):
 
         try:
             src = self._resolve_path(source_path)
-            dst = pathlib.Path(local_path).expanduser().resolve()
+            dst = self._resolve_path(local_path)
             if not src.is_file():
                 yield self._create_error_result("download_file_stream", f"Source not found: {src}",
                                                 DownloadFileStreamResult,

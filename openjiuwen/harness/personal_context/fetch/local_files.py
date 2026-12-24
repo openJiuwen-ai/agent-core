@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import io
 import os
 import re
 import stat as stat_module
 import threading
 import zipfile
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -23,21 +24,44 @@ from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context.config import PersonalContextFetchServiceConfig
 from openjiuwen.harness.personal_context.fetch.base import ContextFetchService
 from openjiuwen.harness.personal_context.fetch.cursor_selection import (
+    _failure_resource_prefix,
+    _selection_copy,
     candidate_in_time_range,
+    pending_candidate_resources,
     select_latest_candidates,
 )
 from openjiuwen.harness.personal_context.fetch.local_markdown import (
     EXTENSIONS as _MARKDOWN_EXTENSIONS,
     OFFICE_EXTENSIONS,
     convert_document,
+    render_document,
 )
 from openjiuwen.harness.personal_context.fetch.retry import classify_file_error, retry_provider_read
 from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
 
-_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
-_SUPPORTED_EXTENSIONS = {".md", ".txt", ".json", ".pdf", ".docx"} | _MARKDOWN_EXTENSIONS | _IMAGE_EXTENSIONS
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif"}
+_PASSTHROUGH_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+_NORMALIZED_IMAGE_FORMATS = {
+    ".webp": "WEBP", ".bmp": "BMP", ".tiff": "TIFF", ".tif": "TIFF", ".gif": "GIF",
+}
+_MAX_IMAGE_PIXELS = 20_000_000
+_AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".amr"}
+_AUDIO_MAX_SIZE = 200 * 1024 * 1024
+_VIDEO_EXTENSIONS = {
+    ".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".flv", ".wmv", ".mpeg", ".mpg", ".ts",
+}
+_VIDEO_MAX_SIZE = 2 * 1024 * 1024 * 1024
+_VIDEO_SUBTITLE_EXTENSIONS = (".srt", ".vtt", ".ass", ".ssa", ".lrc")
+_SUPPORTED_EXTENSIONS = (
+    {".md", ".txt", ".json", ".pdf", ".docx"}
+    | _MARKDOWN_EXTENSIONS
+    | _IMAGE_EXTENSIONS
+    | _AUDIO_EXTENSIONS
+    | _VIDEO_EXTENSIONS
+)
 _SKIPPED_DIRECTORIES = {".git", ".venv", "node_modules", "__pycache__", ".personal_context"}
+FILE_CONVERSION_INVALID = "PCS_LOCAL_FILE_CONVERSION_INVALID"
 _BATCH_SIZE = 20
 _DEFAULT_MAX_ITEMS = 100
 _TEXT_MAX_SIZE = 1 * 1024 * 1024
@@ -52,6 +76,21 @@ _READ_CHUNK_SIZE = 64 * 1024
 class LocalFilesFetchService(ContextFetchService):
     """Scan one configured local directory and emit file changes."""
 
+    def __init__(self, config: PersonalContextFetchServiceConfig, *, home: Path) -> None:
+        super().__init__(config, home=home)
+        self._audio_transcriber: Callable[..., Awaitable[dict[str, object]]] | None = None
+        self._subtitle_dependencies: dict[tuple[str, str, str], str] = {}
+
+    def subtitle_dependency(self, candidate: Mapping[str, object]) -> str | None:
+        key = _candidate_version_key(candidate)
+        return self._subtitle_dependencies.get(key) if key is not None else None
+
+    def set_audio_transcriber(
+        self, audio_transcriber: Callable[..., Awaitable[dict[str, object]]] | None
+    ) -> None:
+        """Set the optional host-injected local audio transcriber."""
+        self._audio_transcriber = audio_transcriber
+
     async def prepare_run(
         self,
         *,
@@ -61,6 +100,7 @@ class LocalFilesFetchService(ContextFetchService):
         include_failed: bool = False,
     ) -> tuple[dict[str, object], ...]:
         del run_id
+        self._subtitle_dependencies.clear()
         try:
             _validate_selection_cursor(cursor)
             root = await asyncio.to_thread(_root_dir, self._config)
@@ -90,9 +130,14 @@ class LocalFilesFetchService(ContextFetchService):
                 if candidate_in_time_range(candidate_time, self._config.time_range, run_started_at):
                     candidates.append(candidate)
             limit = self._config.max_items_per_run or _DEFAULT_MAX_ITEMS
-            return select_latest_candidates(
-                tuple(candidates), cursor, limit, retry_quarantined=include_failed
-            )
+            documents = tuple(item for item in candidates
+                              if item.get("extension") not in _AUDIO_EXTENSIONS | _VIDEO_EXTENSIONS)
+            media = tuple(item for item in candidates
+                          if item.get("extension") in _AUDIO_EXTENSIONS | _VIDEO_EXTENSIONS)
+            selected = select_latest_candidates(documents, cursor, limit, retry_quarantined=include_failed)
+            remaining = limit - len(selected)
+            return selected + (select_latest_candidates(media, cursor, remaining,
+                retry_quarantined=include_failed) if remaining else ())
         except asyncio.CancelledError:
             raise
         except BaseError:
@@ -111,6 +156,7 @@ class LocalFilesFetchService(ContextFetchService):
         cursor: dict[str, object] | None,
         candidates: tuple[dict[str, object], ...],
     ) -> AsyncIterator[FetchBatch]:
+        self._subtitle_dependencies.clear()
         next_cursor = dict(cursor) if cursor is not None else {}
         try:
             root = await asyncio.to_thread(_root_dir, self._config)
@@ -118,8 +164,17 @@ class LocalFilesFetchService(ContextFetchService):
                 yield FetchBatch(batch_id="batch-0", items=(), next_cursor=next_cursor)
                 return
             batch_index = 0
-            for start in range(0, len(candidates), _BATCH_SIZE):
-                end = start + _BATCH_SIZE
+            completed_keys = _completed_version_keys(cursor)
+            read_subtitles: dict[tuple[str, str, str], str] = {}
+            pending = pending_candidate_resources(cursor)
+            start = 0
+            while start < len(candidates):
+                end = start + 1
+                if candidates[start].get("extension") not in _AUDIO_EXTENSIONS | _VIDEO_EXTENSIONS:
+                    while end < min(start + _BATCH_SIZE, len(candidates)) and (
+                        candidates[end].get("extension") not in _AUDIO_EXTENSIONS | _VIDEO_EXTENSIONS
+                    ):
+                        end += 1
                 chunk = candidates[start:end]
                 items: list[RawChangeItem] = []
                 success_offsets: list[int] = []
@@ -127,12 +182,31 @@ class LocalFilesFetchService(ContextFetchService):
                 failures: list[dict[str, object]] = []
                 for offset, candidate in enumerate(chunk):
                     item_ref = _candidate_item_ref(candidate, root=root)
-                    if candidate.get("extension") in _IMAGE_EXTENSIONS and not self._vision_enabled:
+                    extension = candidate.get("extension")
+                    is_audio = extension in _AUDIO_EXTENSIONS
+                    is_video = extension in _VIDEO_EXTENSIONS
+                    is_media = is_audio or is_video
+                    if extension in _IMAGE_EXTENSIONS and not self._vision_enabled:
                         skipped_offsets.append(offset)
                         continue
+                    if is_video:
+                        subtitle_key = await asyncio.to_thread(_matching_subtitle_key, candidate, root=root)
+                        if subtitle_key in completed_keys:
+                            skipped_offsets.append(offset)
+                            continue
+                        if subtitle_key in read_subtitles and _failure_resource_prefix(candidate) not in pending:
+                            key = _candidate_version_key(candidate)
+                            if key is not None:
+                                self._subtitle_dependencies[key] = read_subtitles[subtitle_key]
+                                skipped_offsets.append(offset)
+                                continue
                     try:
                         materialize = partial(_materialize_async, candidate)
-                        if candidate.get("extension") in _IMAGE_EXTENSIONS:
+                        if is_media:
+                            materialize = partial(
+                                _materialize_audio_async, candidate, transcriber=self._audio_transcriber
+                            )
+                        elif extension in _IMAGE_EXTENSIONS:
                             materialize = partial(_materialize_image_async, candidate, home=self._home,
                                                   service_id=self._config.service_id, run_id=run_id)
                         materialized = await retry_provider_read(
@@ -144,7 +218,13 @@ class LocalFilesFetchService(ContextFetchService):
                     except BaseError as exc:
                         if exc.code != StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code:
                             raise
-                        failures.append(_file_failure(offset, item_ref))
+                        failure = _file_failure(offset, item_ref)
+                        if is_media:
+                            prefix = "视频转写失败" if is_video else "音频转写失败"
+                            detail = _error_reason(exc) or prefix
+                            message = detail if detail.startswith(prefix) else f"{prefix}：{detail}"
+                            failure["message"] = message[:256]
+                        failures.append(failure)
                         continue
                     content = materialized.get("content")
                     if not isinstance(content, str):
@@ -224,20 +304,31 @@ class LocalFilesFetchService(ContextFetchService):
                     try:
                         item = _change_item(root, materialized)
                     except ValidationError:
-                        failures.append(_file_failure(offset, item_ref))
+                        failures.append({
+                            "offset": offset,
+                            "item_ref": safe_file_item_ref(item_ref) or f"item-{start + offset + 1}",
+                            "code": StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code,
+                            "message": FILE_CONVERSION_INVALID,
+                        })
                         continue
                     items.append(item)
                     success_offsets.append(offset)
+                    if extension in _VIDEO_SUBTITLE_EXTENSIONS:
+                        key = _candidate_version_key(candidate)
+                        if key is not None:
+                            read_subtitles[key] = item.logical_id
+                outcomes = sorted(zip(success_offsets, items), key=lambda pair: pair[0])
                 yield FetchBatch(
                     batch_id=f"batch-{batch_index}",
-                    items=tuple(items),
+                    items=tuple(item for _, item in outcomes),
                     attempted_count=len(chunk),
-                    success_offsets=tuple(success_offsets),
-                    skipped_offsets=tuple(skipped_offsets),
+                    success_offsets=tuple(offset for offset, _ in outcomes),
+                    skipped_offsets=tuple(sorted(skipped_offsets)),
                     failures=tuple(failures),
                     next_cursor=next_cursor,
                 )
                 batch_index += 1
+                start = end
         except asyncio.CancelledError:
             raise
         except BaseError:
@@ -248,6 +339,8 @@ class LocalFilesFetchService(ContextFetchService):
                 error_msg="local files fetch failed",
                 cause=exc,
             ) from None
+        finally:
+            self._subtitle_dependencies.clear()
 
 
 def _file_failure(offset: int, item_ref: str) -> dict[str, object]:
@@ -287,6 +380,18 @@ def _validate_selection_cursor(cursor: dict[str, object] | None) -> None:
 def _integer(value: object, *, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"cursor {name} is invalid")
+    return value
+
+
+def safe_file_item_ref(value: object) -> str | None:
+    """Return an exact, display-safe path relative to an already-validated source root."""
+
+    if not isinstance(value, str) or not value.strip() or len(value) > 256:
+        return None
+    if re.search(r'[\\:\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', value):
+        return None
+    if any(part in {"", ".", ".."} for part in value.split("/")):
+        return None
     return value
 
 
@@ -361,6 +466,8 @@ def _scan_files(root: Path) -> list[dict[str, Any]]:
                     raise _file_error("local files metadata read failed", exc) from None
                 if not stat_module.S_ISREG(stat.st_mode):
                     continue
+                if resolved.suffix.casefold() == ".ts" and not _is_transport_stream(resolved):
+                    continue
                 relative_path = resolved.relative_to(root).as_posix()
                 candidates.append(
                     {
@@ -380,10 +487,33 @@ def _scan_files(root: Path) -> list[dict[str, Any]]:
     return candidates
 
 
+def _is_transport_stream(path: Path) -> bool:
+    """Distinguish MPEG transport streams from TypeScript using bounded headers."""
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(5 * 204)
+    except OSError:
+        return False
+    # Standard TS, M2TS timestamps and RS-protected TS packets.
+    for stride, start in ((188, 0), (192, 4), (204, 0)):
+        if all(
+            len(header) > offset + 3
+            and header[offset] == 0x47
+            and header[offset + 3] & 0x30
+            for offset in (start, start + stride, start + 2 * stride)
+        ):
+            return True
+    return False
+
+
 def _max_size(extension: str) -> int:
     normalized = extension.casefold()
     if normalized in _IMAGE_EXTENSIONS:
         return 8 * 1024 * 1024
+    if normalized in _AUDIO_EXTENSIONS:
+        return _AUDIO_MAX_SIZE
+    if normalized in _VIDEO_EXTENSIONS:
+        return _VIDEO_MAX_SIZE
     if normalized == ".pdf":
         return _PDF_MAX_SIZE
     if normalized == ".docx":
@@ -391,6 +521,96 @@ def _max_size(extension: str) -> int:
     if normalized in OFFICE_EXTENSIONS:
         return 20 * 1024 * 1024
     return _TEXT_MAX_SIZE
+
+
+def _candidate_version_key(candidate: Mapping[str, object]) -> tuple[str, str, str] | None:
+    lane = candidate.get("resource_lane")
+    stable_id = candidate.get("stable_id")
+    revision_id = candidate.get("revision_id")
+    if not all(isinstance(value, str) and value for value in (lane, stable_id, revision_id)):
+        return None
+    return str(lane), str(stable_id), str(revision_id)
+
+
+def _completed_version_keys(cursor: Mapping[str, object] | None) -> set[tuple[str, str, str]]:
+    try:
+        completed = _selection_copy(cursor).get("completed", [])
+    except Exception:
+        return set()
+    keys: set[tuple[str, str, str]] = set()
+    if isinstance(completed, list):
+        for receipt in completed:
+            if isinstance(receipt, Mapping):
+                key = _candidate_version_key(receipt)
+                if key is not None:
+                    keys.add(key)
+    return keys
+
+
+def _matching_subtitle_key(
+    candidate: Mapping[str, Any],
+    *,
+    root: Path,
+) -> tuple[str, str, str] | None:
+    """Return the version of a complete, valid same-name sibling subtitle."""
+    try:
+        video_path = Path(str(candidate["path"]))
+        video_stat = video_path.stat()
+        if not stat_module.S_ISREG(video_stat.st_mode):
+            return None
+        if video_stat.st_size > _VIDEO_MAX_SIZE:
+            return None
+        if video_stat.st_mtime_ns != candidate.get("mtime_ns") or video_stat.st_size != candidate.get("size"):
+            return None
+        stem = video_path.stem.casefold()
+        matches: list[tuple[int, str, str, Path, str]] = []
+        with os.scandir(video_path.parent) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith("~$"):
+                    continue
+                path = Path(entry.path)
+                subtitle_extension = path.suffix.casefold()
+                if subtitle_extension not in _VIDEO_SUBTITLE_EXTENSIONS:
+                    continue
+                if path.stem.casefold() != stem or entry.is_symlink():
+                    continue
+                resolved = path.resolve()
+                if not _inside(resolved, root):
+                    continue
+                try:
+                    stat = resolved.stat()
+                except OSError:
+                    continue
+                if not stat_module.S_ISREG(stat.st_mode):
+                    continue
+                priority = _VIDEO_SUBTITLE_EXTENSIONS.index(subtitle_extension)
+                matches.append((priority, name.casefold(), name, resolved, subtitle_extension))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: (item[0], item[1], item[2]))
+        _, _, _, subtitle_path, subtitle_extension = matches[0]
+        before = subtitle_path.stat()
+        if before.st_size > _max_size(subtitle_extension):
+            return None
+        raw = _read_checked(subtitle_path, extension=subtitle_extension)
+        rendered = render_document(raw, subtitle_extension, str(subtitle_path), _MAX_CONTENT_CHARS)
+        content = rendered.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return None
+        metadata = rendered.get("conversion_metadata")
+        if rendered.get("content_truncated") or (
+            isinstance(metadata, Mapping) and metadata.get("conversion_degraded")
+        ):
+            return None
+        after = subtitle_path.stat()
+        if after.st_mtime_ns != before.st_mtime_ns or after.st_size != before.st_size:
+            return None
+        revision_id = hashlib.sha256(f"{before.st_mtime_ns}:{before.st_size}".encode()).hexdigest()
+        key = ("file", os.path.normcase(str(subtitle_path)), revision_id)
+        return key
+    except Exception:
+        return None
 
 
 def _visual_markers(content: str, images: tuple[dict[str, object], ...]) -> str:
@@ -403,7 +623,65 @@ def _store_image(candidate: Mapping[str, Any], *, home: Path, service_id: str, r
     data = _read_checked(Path(str(candidate["path"])), extension=str(candidate["extension"]))
     if _revision_id(data) != candidate["content_revision_id"]:
         raise ValueError("image changed during visual extraction")
+    extension = str(candidate["extension"]).casefold()
+    if extension not in _PASSTHROUGH_IMAGE_EXTENSIONS:
+        data = _normalize_image(data, extension)
     return store_visual_asset(data, home=home, service_id=service_id, run_id=run_id, image_id="image-0")
+
+
+def _normalize_image(data: bytes, extension: str) -> bytes:
+    """Decode one newly supported image and re-encode it as PNG or JPEG.
+
+    Animated and multi-page inputs keep only the first frame or the primary image.
+    Cancellation is checked around every expensive stage, and every intermediate
+    image is released before returning or raising.
+    """
+    from PIL import Image, ImageOps
+
+    from openjiuwen.harness.personal_context import visual_assets
+    from openjiuwen.harness.personal_context.visual_io import check_visual_io
+
+    expected = _NORMALIZED_IMAGE_FORMATS.get(extension)
+    if expected is None:
+        raise ValueError("image format is not normalized")
+    source = image = converted = None
+    try:
+        check_visual_io()
+        with io.BytesIO(data) as stream, Image.open(stream) as source:
+            if source.format != expected:
+                raise ValueError("image content does not match its extension")
+            if source.width * source.height > _MAX_IMAGE_PIXELS:
+                raise ValueError("image dimensions exceed limit")
+            check_visual_io()
+            source.load()
+            if source.width * source.height > _MAX_IMAGE_PIXELS:
+                raise ValueError("image dimensions exceed limit")
+            check_visual_io()
+            image = ImageOps.exif_transpose(source)
+            if image is None:
+                image = source
+            check_visual_io()
+            transparent = image.mode in {"RGBA", "LA", "PA"} or (
+                image.mode == "P" and image.info.get("transparency") is not None
+            )
+            converted = image.convert("RGBA" if transparent else "RGB")
+            check_visual_io()
+            with io.BytesIO() as output:
+                if transparent:
+                    converted.save(output, format="PNG")
+                else:
+                    converted.save(output, format="JPEG", quality=90)
+                result = output.getvalue()
+            check_visual_io()
+    except Image.DecompressionBombError as exc:
+        raise ValueError("image dimensions exceed limit") from exc
+    finally:
+        for handle in (converted, image if image is not source else None, source):
+            if handle is not None:
+                handle.close()
+    if len(result) > visual_assets.MAX_IMAGE_BYTES:
+        raise ValueError("image exceeds size limit")
+    return result
 
 
 async def _materialize_image_async(candidate: Mapping[str, Any], *, home: Path, service_id: str, run_id: str):
@@ -416,6 +694,140 @@ async def _materialize_image_async(candidate: Mapping[str, Any], *, home: Path, 
         return await run_visual_io(materialize, home=home, service_id=service_id, run_id=run_id)
     except ValueError as exc:
         raise _file_error("local image read failed", exc) from None
+
+
+async def _materialize_audio_async(
+    candidate: Mapping[str, Any],
+    *,
+    transcriber: Callable[..., Awaitable[dict[str, object]]] | None,
+) -> dict[str, Any]:
+    """Transcribe one bounded local audio or video file through the host-injected seam."""
+    path = Path(str(candidate["path"]))
+    extension = str(candidate["extension"])
+    is_video = extension.casefold() in _VIDEO_EXTENSIONS
+    noun = "视频" if is_video else "音频"
+    prefix = f"{noun}转写失败"
+    try:
+        content_revision_id = await asyncio.to_thread(_hash_checked, path, extension=extension)
+    except BaseError as exc:
+        raise _file_error(f"{prefix}：{_audio_read_detail(exc, noun=noun)}", exc) from None
+    except Exception as exc:
+        raise _file_error(f"{prefix}：无法读取{noun}文件", exc) from None
+    try:
+        current = await asyncio.to_thread(path.stat)
+        if current.st_mtime_ns != candidate["mtime_ns"] or current.st_size != candidate["size"]:
+            raise _file_error(f"{prefix}：{noun}文件在读取后发生变化")
+        if transcriber is None:
+            raise _file_error(f"{prefix}：未配置语音识别服务")
+        try:
+            result = await transcriber(path, extension=extension, expected_revision_id=content_revision_id)
+        except asyncio.CancelledError:
+            raise
+        except BaseError:
+            raise
+        except Exception as exc:
+            raise _file_error(f"{prefix}：{_audio_error_detail(exc)}", exc) from None
+        if not isinstance(result, Mapping):
+            raise _file_error(f"{prefix}：转写结果格式无效")
+        content = result.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise _file_error(f"{prefix}：未识别到可转写的{noun}内容")
+        content_truncated = len(content) > _MAX_CONTENT_CHARS
+        if content_truncated:
+            content = content[:_MAX_CONTENT_CHARS]
+        metadata_prefix = "video" if is_video else "audio"
+        conversion_metadata: dict[str, object] = {
+            f"{metadata_prefix}_transcription": True,
+            f"{metadata_prefix}_extension": extension.casefold(),
+        }
+        for key in ("segment_count", "duration_seconds"):
+            value = result.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                conversion_metadata[key] = value
+        model = result.get("model")
+        if isinstance(model, str) and model.strip():
+            conversion_metadata["model"] = model.strip()[:256]
+        post_revision = await asyncio.to_thread(_hash_checked, path, extension=extension)
+        if post_revision != content_revision_id:
+            raise _file_error(f"{prefix}：{noun}文件在转写期间发生变化")
+        final = await asyncio.to_thread(path.stat)
+        if final.st_mtime_ns != candidate["mtime_ns"] or final.st_size != candidate["size"]:
+            raise _file_error(f"{prefix}：{noun}文件在转写期间发生变化")
+        return {
+            **candidate,
+            "content_revision_id": content_revision_id,
+            "content": content,
+            "raw_snapshot": None,
+            "content_truncated": content_truncated,
+            "conversion_metadata": conversion_metadata,
+        }
+    except asyncio.CancelledError:
+        raise
+    except BaseError:
+        raise
+    except Exception as exc:
+        raise _file_error(f"{prefix}：本地{noun}读取或校验失败", exc) from None
+
+
+def _audio_error_detail(exc: BaseException) -> str:
+    """Return one bounded, single-line detail for an audio transcription failure."""
+    detail = getattr(exc, "detail", None)
+    text = detail if isinstance(detail, str) and detail.strip() else str(exc)
+    text = " ".join(text.split())
+    return text[:240] or "未知错误"
+
+
+def _error_reason(exc: BaseError) -> str:
+    """Return the raw reason of one Core error without its status prefix."""
+    params = getattr(exc, "params", None)
+    if isinstance(params, Mapping):
+        raw = params.get("error_msg")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return str(exc.message or "").strip()
+
+
+def _audio_read_detail(exc: BaseError, *, noun: str = "音频") -> str:
+    """Return one Chinese reason for a failed bounded read of a local audio or video file."""
+    cause = getattr(exc, "cause", None)
+    if isinstance(cause, ValueError):
+        return f"{noun}文件超过大小上限"
+    if isinstance(cause, OSError) and getattr(cause, "errno", None) == getattr(errno, "ESTALE", 116):
+        return f"{noun}文件在读取期间发生变化"
+    return f"无法读取{noun}文件"
+
+
+def _hash_checked(path: Path, *, extension: str) -> str:
+    """Hash one bounded file in chunks while checking its metadata before/after."""
+
+    try:
+        before = path.stat()
+        maximum = _max_size(extension)
+        if before.st_size > maximum:
+            raise ValueError("file exceeds the provider size limit")
+
+        digest = hashlib.sha256()
+        total = 0
+        with path.open("rb") as stream:
+            while True:
+                remaining = maximum - total
+                chunk = stream.read(min(_READ_CHUNK_SIZE, remaining + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > maximum:
+                    raise ValueError("file exceeds the provider size limit")
+                digest.update(chunk)
+        after = path.stat()
+        if after.st_mtime_ns != before.st_mtime_ns or after.st_size != before.st_size or total != before.st_size:
+            raise OSError(getattr(errno, "ESTALE", 116), "file changed while it was being read")
+        return digest.hexdigest()
+    except asyncio.CancelledError:
+        raise
+    except BaseError:
+        raise
+    except Exception as exc:
+        raise _file_error("local file read failed", exc) from None
 
 
 def _read_checked(path: Path, *, extension: str) -> bytes:

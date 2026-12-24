@@ -604,3 +604,16 @@ def test_call_signature_folds_agent_template_when_set():
         "prompt", {**base, "agent_template": "scene"}, None
     )
     assert call_signature("prompt", {**base, "agent_template": None}, None) == legacy
+
+
+def test_call_signature_folds_instructions_when_set():
+    """Session instructions re-key cached turns; absent / None / empty keeps legacy bytes."""
+    base = {"label": "convert", "phase": None, "model": None}
+    legacy = call_signature("1 metre", base, None)
+    sig_cm = call_signature("1 metre", base, None, instructions="use cm")
+    sig_mm = call_signature("1 metre", base, None, instructions="use mm")
+    assert sig_cm != legacy
+    assert sig_mm != legacy
+    assert sig_cm != sig_mm
+    assert call_signature("1 metre", base, None, instructions=None) == legacy
+    assert call_signature("1 metre", base, None, instructions="") == legacy

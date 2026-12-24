@@ -172,7 +172,7 @@ flowchart LR
 
 - 直接实施 [成员权限系统 F_38](../../../features/agent_teams/F_38_team-permission-system.md)。
 - 直接实施 [成员 worktree 隔离 F_38](../../../features/agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md)。
-- [调度内联成员隔离 F 的「决策」](../../../features/F_20261022_2319_inline-member-worktree-isolation.md#决策)说明调度工具如何复用成员隔离入口。
+- [调度内联成员隔离 F 的「决策」](../../../feature-impl/F_20261022_2319_inline-member-worktree-isolation.md#决策)说明调度工具如何复用成员隔离入口。
 - [Team 成员权限与执行隔离](../D_20261111_1704_member-execution-boundaries/design.md)保留合并前设计和稳定标识。
 
 <a id="related-bugfix-records"></a>
