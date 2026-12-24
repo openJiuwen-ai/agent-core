@@ -100,7 +100,7 @@ async def test_prefetch_retries_caches_and_exports_native_fields(traces):
     await asyncio.wait_for(rail._sync_task, timeout=2)
     assert plugin.prefetch.await_count == 3
     plugin.sync_turn.assert_awaited_once()
-    (search,) = _spans(exporter, "search_memory")
+    (search,) = _spans(exporter, "jiuwen.memory.prefetch")
     (sync_span,) = _spans(exporter, "jiuwen.memory.sync_turn")
     assert search.parent == sync_span.parent == root.context
     assert dict(search.attributes) == {
@@ -128,7 +128,7 @@ async def test_only_exhausted_prefetch_marks_an_empty_result_as_failed(traces, t
     await rail.before_invoke(ctx)
     assert await rail._get_prefetched_context(ctx) is None
     assert plugin.prefetch.await_count == (rail.PREFETCH_MAX_ATTEMPTS if timeout else 1)
-    (span,) = _spans(exporter, "search_memory")
+    (span,) = _spans(exporter, "jiuwen.memory.prefetch")
     assert span.parent == root.context
     assert (span.status.status_code == trace.StatusCode.ERROR) == timeout
     assert not span.events and not root.events
@@ -161,7 +161,7 @@ async def test_foreground_budget_is_not_a_query_timeout(traces, cancel):
     else:
         gate.set()
         assert await task == "answer"
-    (span,) = _spans(exporter, "search_memory")
+    (span,) = _spans(exporter, "jiuwen.memory.prefetch")
     assert span.parent == root.context and not span.events
     assert (span.status.status_code == trace.StatusCode.ERROR) == cancel
     plugin.prefetch.assert_awaited_once()
@@ -274,9 +274,9 @@ async def test_unavailable_operation_span_masks_request_and_current_span(traces,
     finally:
         await rail.discard_prepared_recall(request_id)
     assert seen == [(None, trace.INVALID_SPAN)]
-    assert created == (["search_memory"] if target in ("not_sampled", "activation_failure") else [])
+    assert created == (["jiuwen.memory.prefetch"] if target in ("not_sampled", "activation_failure") else [])
     assert exited == ([True] if target == "not_sampled" else [])
-    assert not root.events and not _spans(exporter, "search_memory")
+    assert not root.events and not _spans(exporter, "jiuwen.memory.prefetch")
 
 
 @pytest.mark.parametrize("has_tool_span", [True, False])
@@ -359,7 +359,7 @@ async def test_prepared_recall_reuses_one_search_only_under_the_matching_root(tr
     assert await rail._get_prefetched_context(model) == "Memory context for: hello"
     assert await rail._get_prefetched_context(model) == "Memory context for: hello"
     assert [call["query"] for call in provider.prefetch_calls] == ["hello"]
-    searches = _spans(exporter, "search_memory")
+    searches = _spans(exporter, "jiuwen.memory.prefetch")
     if has_root and request_id == "A":
         assert seen == [(request_id, root)]
         (search_span,) = searches
@@ -385,6 +385,6 @@ async def test_root_without_request_id_backfills_only_on_matching_evidence(trace
             await entry.init
             await asyncio.wait_for(entry.state.task, timeout=2)
             await rail.discard_prepared_recall(request_id)
-        (search,) = _spans(exporter, "search_memory")
+        (search,) = _spans(exporter, "jiuwen.memory.prefetch")
         assert search.parent == root.context
         assert search.attributes[OJ_REQUEST_ID] == "A"

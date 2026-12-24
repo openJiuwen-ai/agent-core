@@ -4,17 +4,17 @@
 
 | 方法 | 写入目标 | 获取方式 |
 |---|---|---|
-| `prefetch` | 每个预取任务一条 `search_memory`，重试共用同一条 | `trace.get_current_span()` |
+| `prefetch` | 每个预取任务一条 `jiuwen.memory.prefetch`，重试共用同一条 | `trace.get_current_span()` |
 | `sync_turn` | 实际执行后台保存时创建的 `jiuwen.memory.sync_turn` | `trace.get_current_span()` |
 | `handle_tool_call` | 框架已建立的工具 Span | 调用 `openjiuwen.extensions.observability.span_context.get_current_tool_span()` 并校验工具名与请求归属 |
 
-Rail 在调度时保留本轮请求根，在执行时用它指定父级。预取和保存的 Span 携带请求编号、会话编号和 Agent 模式。预取还设置 `gen_ai.operation.name=search_memory`。插件可以直接写事件。需要单独计时时，使用共享的 `get_tracer(MEMORY_TRACER_NAME)` 创建并结束自己的子 Span。
+Rail 在调度时保留本轮请求根，在执行时用它指定父级。预取和保存的 Span 携带请求编号、会话编号和 Agent 模式。预取 Span 的名称为 `jiuwen.memory.prefetch`，操作属性仍为 `gen_ai.operation.name=search_memory`。插件可以直接写事件。需要单独计时时，使用共享的 `get_tracer(MEMORY_TRACER_NAME)` 创建并结束自己的子 Span。
 
 ## 在当前操作上写事件
 
 | 插件方法 | 目标 Span | 取得方式 | 建议补充的业务信息 |
 |---|---|---|---|
-| `prefetch` | `search_memory` | `trace.get_current_span()` | 查询命中、未命中、内部失败或业务跳过 |
+| `prefetch` | `jiuwen.memory.prefetch` | `trace.get_current_span()` | 查询命中、未命中、内部失败或业务跳过 |
 | `handle_tool_call` | 对应的 `tool.<工具名>` | `get_current_tool_span()`，按工具名、Trace 和请求编号校验 | 实际召回条数、筛选后保留条数 |
 | `sync_turn` | `jiuwen.memory.sync_turn` | `trace.get_current_span()` | 是否发起提交、是否收到回执、跳过或失败 |
 
