@@ -4,6 +4,9 @@
 """Tests for the PEP 562 lazy re-exports of openjiuwen.agent_teams."""
 
 import importlib
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +16,20 @@ import openjiuwen.agent_teams.workflow as workflow
 EXPORT_MODULES = (
     pytest.param(agent_teams, id="agent_teams"),
     pytest.param(workflow, id="agent_teams.workflow"),
+)
+
+# Entry modules that used to fail when they were the first import of a fresh
+# interpreter: the eager package __init__ masked import-order cycles between
+# agent_teams submodules, lazy re-exports made every submodule a possible entry.
+FRESH_IMPORT_MODULES = (
+    "openjiuwen.agent_teams",
+    "openjiuwen.agent_teams.extensions.events",
+    "openjiuwen.agent_teams.external",
+    "openjiuwen.agent_teams.group_chat.message_handler",
+    "openjiuwen.agent_teams.team_workspace.layout",
+    "openjiuwen.agent_teams.tools.database.message_dao",
+    "openjiuwen.agent_teams.tools.models",
+    "openjiuwen.agent_teams.workflow.runner",
 )
 
 
@@ -74,3 +91,18 @@ def test_unknown_attribute_raises_attribute_error(module):
     """Accessing an undeclared attribute must still raise AttributeError."""
     with pytest.raises(AttributeError, match="has no attribute 'definitely_not_an_export'"):
         getattr(module, "definitely_not_an_export")
+
+
+@pytest.mark.level0
+@pytest.mark.parametrize("dotted", FRESH_IMPORT_MODULES)
+def test_submodule_imports_cleanly_as_first_import_of_fresh_interpreter(dotted):
+    """Every entry module must import cleanly as the very first openjiuwen import of a process."""
+    repo_root = Path(__file__).resolve().parents[3]
+    result = subprocess.run(
+        [sys.executable, "-c", f"import {dotted}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, f"import {dotted} failed in fresh interpreter:\n{result.stderr}"
