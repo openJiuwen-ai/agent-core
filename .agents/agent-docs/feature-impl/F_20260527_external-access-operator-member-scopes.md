@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-27'
+path_topic: external-access-operator-member-scopes
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_26_external-access-operator-member-scopes.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_26_external-access-operator-member-scopes.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 0b8542ef4baee9843e03a68f7f1806d76648da27
+  migration_sha256: 0bab15aa3f5499c8647ad786b899b05c6d26a8cf42bdc088211ab6a4161f46bf
+- migration_source: .agents/agent-docs/features/agent_teams/F_26_external-access-operator-member-scopes.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 0b8542ef4baee9843e03a68f7f1806d76648da27
+  migration_sha256: 0bab15aa3f5499c8647ad786b899b05c6d26a8cf42bdc088211ab6a4161f46bf
+migration_source: .agents/agent-docs/features/agent_teams/F_26_external-access-operator-member-scopes.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: 0b8542ef4baee9843e03a68f7f1806d76648da27
+migration_sha256: 0bab15aa3f5499c8647ad786b899b05c6d26a8cf42bdc088211ab6a4161f46bf
 ---
 
 # External Access Splits Into operator / member Scopes; member Reuses Real TeamTools

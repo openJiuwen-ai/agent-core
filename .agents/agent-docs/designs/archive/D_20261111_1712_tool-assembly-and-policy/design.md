@@ -88,18 +88,18 @@ Leader 自建团队时，系统提示保留启动引导，`build_team` 的成功
 ## 11. 参考与交接
 
 - 直接实施 [F_08 团队模式派生](../../../feature-impl/F_20260514_default-team-mode-hybrid.md)。
-- 直接实施 [F_26 按角色拆分扩员工具](../../../features/agent_teams/F_26_spawn-tools-split-by-role.md)。
+- 直接实施 [F_26 按角色拆分扩员工具](../../../feature-impl/F_20260601_spawn-tools-split-by-role.md)。
 - 直接实施 [F_123 渐进暴露下保持协作工具直达](../../../feature-impl/F_20261015_team-tools-direct-under-progressive-exposure.md)。
 - 直接实施 [F_76 Leader 准则披露](../../../features/agent_teams/F_76_leader-progressive-policy-disclosure.md)。
-- [F_17「决策」](../../../features/agent_teams/F_17_spawn-member-visibility-contract.md#决策)记录旧工具文案的公开和私有字段说明。
+- [F_17「决策」](../../../feature-impl/F_20260516_spawn-member-visibility-contract.md#决策)记录旧工具文案的公开和私有字段说明。
 - [F_57「决策」第 1、2、4 项](../../../features/agent_teams/F_57_tool-variants-and-templated-descriptions.md#决策)记录本设计的构造期变体与文案模板。任务图同事务落库另见调度 D。
 - [F_114「划定区域」](../../../feature-impl/F_20260922_team-tool-namespace-declaration.md#采用划定区域--两处互不引用的声明)用于说明外部 CLI 中团队工具与内置工具的命名提示。
 
 ### 实施归属补充
 
-- [spawn_member — Public / Private Visibility Contract in Tool Description](../../../features/agent_teams/F_17_spawn-member-visibility-contract.md)。工具描述和参数说明暴露公开 `desc` 与私有 `prompt` 的边界，当前名册与身份上下文分别消费。
+- [spawn_member — Public / Private Visibility Contract in Tool Description](../../../feature-impl/F_20260516_spawn-member-visibility-contract.md)。工具描述和参数说明暴露公开 `desc` 与私有 `prompt` 的边界，当前名册与身份上下文分别消费。
 - [F_114 团队工具的命名空间声明：裸名归谁](../../../feature-impl/F_20260922_team-tool-namespace-declaration.md)。团队工具区域声明和外部 CLI 提示词命名。Claude MCP 和 Codex Dynamic Tools 的后端形态按现行 Provider 契约分别解释。
-- [Tool Variants + Templated Descriptions（dispatch_mode 进入工具装配）](../../../features/agent_teams/F_57_tool-variants-and-templated-descriptions.md)。构造期按角色与调度模式选择工具形态、渲染描述以及外部装配入口。任务图原子落库的原始第 3 项和对应验证见 [F_55](../../../features/agent_teams/F_55_create-task-atomic-graph-and-depended-by-contract.md)。
+- [Tool Variants + Templated Descriptions（dispatch_mode 进入工具装配）](../../../features/agent_teams/F_57_tool-variants-and-templated-descriptions.md)。构造期按角色与调度模式选择工具形态、渲染描述以及外部装配入口。任务图原子落库的原始第 3 项和对应验证见 [F_55](../../../feature-impl/F_20260708_create-task-atomic-graph-and-depended-by-contract.md)。
 
 当前实现入口 [tool_factory.py](../../../../../openjiuwen/agent_teams/tools/tool_factory.py) · [cn.py](../../../../../openjiuwen/agent_teams/tools/locales/cn.py) · [options.py](../../../../../openjiuwen/harness_providers/claudecode/options.py) · [options.py](../../../../../openjiuwen/harness_providers/codex/options.py)。
 

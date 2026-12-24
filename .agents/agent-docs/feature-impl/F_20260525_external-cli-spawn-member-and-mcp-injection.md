@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-25'
+path_topic: external-cli-spawn-member-and-mcp-injection
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: b849ad28f280d1daa2a5a5166b34de01323f7279
+  migration_sha256: a8154d1d4f76b002167e7a519b24b649554f98fcd8284f06c15dc49d16320ccc
+- migration_source: .agents/agent-docs/features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: b849ad28f280d1daa2a5a5166b34de01323f7279
+  migration_sha256: a8154d1d4f76b002167e7a519b24b649554f98fcd8284f06c15dc49d16320ccc
+migration_source: .agents/agent-docs/features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: b849ad28f280d1daa2a5a5166b34de01323f7279
+migration_sha256: a8154d1d4f76b002167e7a519b24b649554f98fcd8284f06c15dc49d16320ccc
 ---
 
 # External-CLI as a spawn_member Role + Static Spec Config + MCP Auto-Injection

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-16'
+path_topic: by-model-name-allocator-list-serialisation
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_16_by-model-name-allocator-list-serialisation.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_16_by-model-name-allocator-list-serialisation.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: b507cd48d07d8ddbe1dd98a3e752a86a5944e3bc
+  migration_sha256: 04f326af6a1e2dbe928d1c53c35d5ade365d3da4f93ee17d3b2befed6b6e7e45
+- migration_source: .agents/agent-docs/features/agent_teams/F_16_by-model-name-allocator-list-serialisation.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: b507cd48d07d8ddbe1dd98a3e752a86a5944e3bc
+  migration_sha256: 04f326af6a1e2dbe928d1c53c35d5ade365d3da4f93ee17d3b2befed6b6e7e45
+migration_source: .agents/agent-docs/features/agent_teams/F_16_by-model-name-allocator-list-serialisation.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: b507cd48d07d8ddbe1dd98a3e752a86a5944e3bc
+migration_sha256: 04f326af6a1e2dbe928d1c53c35d5ade365d3da4f93ee17d3b2befed6b6e7e45
 ---
 
 # ByModelNameAllocator List Serialisation

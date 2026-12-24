@@ -111,6 +111,6 @@ Team 的 Leader、成员和框架标记共用面向调用方的一条流。调�
 - [F_02 成员归属流式输出](../../../feature-impl/F_20260509_member-attributed-streaming.md)保留来源字段、观察者转发、哨兵和历史验证。
 - [F_09 Team 流日志](../../../feature-impl/F_20260515_team-stream-logging.md)保留按来源聚合、可选注入和日志写入异常隔离的实施与验证记录。
 
-- [F_25 Runtime](../../../features/agent_teams/F_25_external-cli-hardening-and-gemini.md#runtimeexternalruntimepy)仅作旧外部 CLI 产出实时 chunk、接入成员流转发的章节背景。现行汇流规则见 §5.1。
+- [F_25 Runtime](../../../feature-impl/F_20260527_external-cli-hardening-and-gemini.md#runtimeexternalruntimepy)仅作旧外部 CLI 产出实时 chunk、接入成员流转发的章节背景。现行汇流规则见 §5.1。
 
 后续若调整流标签、转发或日志写入，按第 6 节的责任边界和第 8 节的通过条件核对，实际实施与验证记录归关联 F。

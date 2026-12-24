@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: weichenhao3@huawei.com
+path_date: '2026-05-27'
+path_topic: team-plan
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_21_team-plan.md 的原日期；固定
+  Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_21_team-plan.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 603cc19cdd874bb409c9fdeda76acf05ea5efdec
+  migration_sha256: ad66cd6093f38e184b94fa3d11874757801eb39934118e9088d70dfad817673c
+- migration_source: .agents/agent-docs/features/agent_teams/F_21_team-plan.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 603cc19cdd874bb409c9fdeda76acf05ea5efdec
+  migration_sha256: ad66cd6093f38e184b94fa3d11874757801eb39934118e9088d70dfad817673c
+migration_source: .agents/agent-docs/features/agent_teams/F_21_team-plan.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: 603cc19cdd874bb409c9fdeda76acf05ea5efdec
+migration_sha256: ad66cd6093f38e184b94fa3d11874757801eb39934118e9088d70dfad817673c
 ---
 
 # Team.plan 团队计划模式

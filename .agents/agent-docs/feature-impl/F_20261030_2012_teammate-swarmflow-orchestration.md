@@ -12,6 +12,25 @@ designs:
 - SDD-0031
 design_note: 设计依据见 SDD-0031
 author_email: xiajing22@huawei.com
+path_date: '2026-10-30'
+path_topic: teammate-swarmflow-orchestration
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+path_time: '20:12'
+path_time_note: 保留原文件名中的分钟精度。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: a1a2cc8f49ac5cfc3bf641db2ed40eb0a570ab35
+  migration_sha256: 6b9885328f43d1ed5643dc3c7c47afa46dd6f1d1f3075fcf1b565e252583f504
+- migration_source: .agents/agent-docs/features/agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: a1a2cc8f49ac5cfc3bf641db2ed40eb0a570ab35
+  migration_sha256: 6b9885328f43d1ed5643dc3c7c47afa46dd6f1d1f3075fcf1b565e252583f504
+migration_source: .agents/agent-docs/features/agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: a1a2cc8f49ac5cfc3bf641db2ed40eb0a570ab35
+migration_sha256: 6b9885328f43d1ed5643dc3c7c47afa46dd6f1d1f3075fcf1b565e252583f504
 ---
 
 # 集群模式teammate支持swarmflow工具（agent-core 侧实现）

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-08'
+path_topic: create-task-atomic-graph-and-depended-by-contract
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_55_create-task-atomic-graph-and-depended-by-contract.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_55_create-task-atomic-graph-and-depended-by-contract.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 8c48f0cd996eb7fc7bc9affb65ee1c062b07335b
+  migration_sha256: 6046c9b0cbdfdda0e315c45e50039fca5be15a691d8bfe5471a62f6f82464610
+- migration_source: .agents/agent-docs/features/agent_teams/F_55_create-task-atomic-graph-and-depended-by-contract.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 8c48f0cd996eb7fc7bc9affb65ee1c062b07335b
+  migration_sha256: 6046c9b0cbdfdda0e315c45e50039fca5be15a691d8bfe5471a62f6f82464610
+migration_source: .agents/agent-docs/features/agent_teams/F_55_create-task-atomic-graph-and-depended-by-contract.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: 8c48f0cd996eb7fc7bc9affb65ee1c062b07335b
+migration_sha256: 6046c9b0cbdfdda0e315c45e50039fca5be15a691d8bfe5471a62f6f82464610
 ---
 
 # create_task 原子图创建 + depended_by 仅指已有任务的契约

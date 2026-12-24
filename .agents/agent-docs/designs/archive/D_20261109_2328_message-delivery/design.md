@@ -95,7 +95,7 @@ related_sources:
 
 普通交互绑定 Team backend 时，字符串先解析为 payload。由解析产生或直接传入的 `OperatorMessage` 和 `HumanAgentMessage` 共用收件人解析。实际成员名按当前名册精确匹配，`None`、`all` 和 `*` 沿各消息类型及输入形式的规则分派。已知目标按原顺序保留，未知目标合并成一条默认输入，保留未知提及文本并附在已匹配项之后。`#` 通道折回 Leader，`$sender` 通道折回 sender 的 avatar 驱动路径，仍受该路径的成员能力与可用性校验。分段输入折回时取首条未知目标的正文。运行时按解析后的顺序逐项交付，首个失败会结束本批投递并返回其失败结果，前面已成功的投递保留。
 
-绕过运行时分派直接调用 `HumanAgentInbox` 定向发送时，由该入口校验名册，未知目标返回 `unknown_member:<target>`。`UserInbox.direct` 的名册校验由调用方负责，未取得消息 ID 时返回 `send_failed:<target>`。内部 `send_message` 的收件参数和群聊显式 `mentions` 沿各自规则。本节对应 [F_23「决策」](../../../features/agent_teams/F_23_strict-recipient-match-fold-unknown-mentions.md#决策)。 [Interaction Views S](../../../specs/agent_teams/S_07_interaction-views-and-hitt.md) · [字符串路由](../../../../../openjiuwen/agent_teams/interaction/router.py) · [运行时分派](../../../../../openjiuwen/agent_teams/runtime/manager.py)
+绕过运行时分派直接调用 `HumanAgentInbox` 定向发送时，由该入口校验名册，未知目标返回 `unknown_member:<target>`。`UserInbox.direct` 的名册校验由调用方负责，未取得消息 ID 时返回 `send_failed:<target>`。内部 `send_message` 的收件参数和群聊显式 `mentions` 沿各自规则。本节对应 [F_23「决策」](../../../feature-impl/F_20260526_strict-recipient-match-fold-unknown-mentions.md#决策)。 [Interaction Views S](../../../specs/agent_teams/S_07_interaction-views-and-hitt.md) · [字符串路由](../../../../../openjiuwen/agent_teams/interaction/router.py) · [运行时分派](../../../../../openjiuwen/agent_teams/runtime/manager.py)
 
 ## 6. 影响面与实施设计
 
