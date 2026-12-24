@@ -1903,7 +1903,14 @@ class UpdateTaskTool(TeamTool):
 
         # Reassignment of executing work writes directed pending atomically.
         # Only the replacement can start it, even if it misses the claim event.
-        # The former owner receives TASK_REVOKED. Same-owner assignment is idempotent.
+        # The former owner receives TASK_REVOKED. Naming the current owner again
+        # is a no-op, not an assignment (B_2928): assign() would either drive the
+        # task into the member's entry gate (PLANNING / IN_PROGRESS) or bounce off
+        # claim_task's unassigned-only CAS, so a pre-assigned task resting at
+        # PENDING must skip the assignment state machine entirely and keep its
+        # status — its existing start flow (scheduler dispatch or self claim)
+        # stays in charge.
+        assignee_unchanged = False
         if assignee:
             # One active task per member: reject before any state change so a
             # rejected assign never disturbs the current owner or this task.
@@ -1928,10 +1935,17 @@ class UpdateTaskTool(TeamTool):
                         ),
                     )
                 assign_result = await self.task_manager.reassign(task_id, assignee)
+                if not assign_result.ok:
+                    return ToolOutput(success=False, error=assign_result.reason)
+            elif task.assignee == assignee:
+                # Same owner named again (e.g. the leader repeats the assignee
+                # while editing the body): nothing to hand over, so no claim,
+                # no gate transition, no notification. Succeed and say so.
+                assignee_unchanged = True
             else:
                 assign_result = await self.task_manager.assign(task_id, assignee)
-            if not assign_result.ok:
-                return ToolOutput(success=False, error=assign_result.reason)
+                if not assign_result.ok:
+                    return ToolOutput(success=False, error=assign_result.reason)
             updated.append("assignee")
 
         # Set / clear verify-gate reviewers. A leader may (re)assign reviewers
@@ -2005,6 +2019,9 @@ class UpdateTaskTool(TeamTool):
                 "status": "updated",
                 "updated_fields": updated,
                 **(revision_info if title or content else {}),
+                # Repeat of the current assignee: report that nothing was
+                # handed over so the leader does not read it as a (re)assign.
+                **({"assignee_unchanged": True, "assignee": assignee} if assignee_unchanged else {}),
             },
         )
 
@@ -2058,6 +2075,11 @@ class UpdateTaskTool(TeamTool):
             lines.append(
                 f"Its open subtasks {subtasks} are now stale against it; {d.get('subtask_owner') or 'its owner'} "
                 "is asked to review them. You may also edit or cancel them directly."
+            )
+        if d.get("assignee_unchanged"):
+            lines.append(
+                f"{d.get('assignee')} already owns this task; no reassignment happened and the task keeps "
+                "its current status."
             )
         return "\n".join(lines)
 
