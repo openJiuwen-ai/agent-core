@@ -298,6 +298,7 @@ class MessageHandler(BaseCoordinationHandler):
                                 approved=approval_data.get("approved"),
                                 feedback=approval_data.get("feedback") or "",
                                 auto_confirm=bool(approval_data.get("auto_confirm", False)),
+                                system_denial=approval_data.get("system_denial", False),
                             )
                             if interactive_input is None:
                                 team_logger.error(

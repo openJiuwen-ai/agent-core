@@ -1869,10 +1869,8 @@ class AbilityManager:
     ) -> str | None:
         """Apply extension admission before host tool rails run.
 
-        The local 0.1.16 interrupt system routes a resumed answer through the
-        per-call ``ctx.extra`` input rather than the newer interrupt-owner map.
-        A check therefore skips its event on replay, and only consumes an
-        explicit answer when that answer belongs to this tool call.
+        Only explicitly owned host permission rejections go through host rails.
+        Extension and legacy denials still terminate here, without replaying the event.
         """
         from openjiuwen.core.events import Event
         from openjiuwen.core.events.builtins.event_types.tool_check import (
@@ -1885,6 +1883,8 @@ class AbilityManager:
         from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
         from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
         from openjiuwen.core.single_agent.interrupt.state import (
+            APPROVAL_OWNER,
+            RESUME_PERMISSION_CALL_IDS,
             RESUME_BATCH_ALLOW_KEYS,
             RESUME_USER_INPUT_KEY,
         )
@@ -1904,6 +1904,15 @@ class AbilityManager:
                 payload = PermissionInterruptRail.parse_confirm_payload(value)
                 if payload is not None:
                     if payload.approved:
+                        return None
+                    if tool_call.id in extra.get(RESUME_PERMISSION_CALL_IDS, ()):
+                        # Let the owning rail process the original answer. Keep a
+                        # per-call veto even if the rail was removed during resume.
+                        ctx.mark_tool_skipped("permission.resume")
+                        if isinstance(ctx.inputs, ToolCallInputs):
+                            ctx.inputs.tool_result = (
+                                payload.feedback or "[PERMISSION_REJECTED] User rejected the request."
+                            )
                         return None
                     return f"[PERMISSION_DENIED] {payload.feedback or 'User rejected the request.'}"
             return None
@@ -1943,6 +1952,7 @@ class AbilityManager:
                 request=InterruptRequest(
                     message=output.reason or f"Approve tool call: {tool_call.name}?",
                     payload_schema=ConfirmPayload.to_schema(),
+                    metadata={APPROVAL_OWNER: "extension.tool_check"},
                 ),
                 tool_call=tool_call,
             )

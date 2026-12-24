@@ -23,6 +23,8 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
 from openjiuwen.core.single_agent.interrupt.state import (
+    APPROVAL_OWNER,
+    HOST_PERMISSION_OWNER,
     INTERRUPT_AUTO_CONFIRM_KEY,
     RESUME_BATCH_ALLOW_KEYS,
 )
@@ -871,11 +873,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                         "[PermissionEngine] permission.user.decision tool=%s confirm_path=hosted decision=deny",
                         tool_name,
                     )
-                    return self.reject(
-                        tool_result=(
-                            confirm_payload.feedback or "[PERMISSION_REJECTED] User rejected the request."
-                        ),
-                    )
+                    return self._reject_confirmation(confirm_payload)
 
             logger.info(
                 "[PermissionEngine] permission.interrupt.ask tool=%s matched_rule=%s",
@@ -886,6 +884,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             return self.interrupt(InterruptRequest(
                 message=message,
                 payload_schema=ConfirmPayload.to_schema(),
+                metadata={APPROVAL_OWNER: HOST_PERMISSION_OWNER},
             ))
 
         logger.info("[PermissionEngine] permission.rail.user_response tool=%s", tool_name)
@@ -899,6 +898,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             return self.interrupt(InterruptRequest(
                 message=message,
                 payload_schema=ConfirmPayload.to_schema(),
+                metadata={APPROVAL_OWNER: HOST_PERMISSION_OWNER},
             ))
 
         approved_result: PermissionResult | None = None
@@ -971,7 +971,17 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             tool_name,
             self._confirm_path_label(),
         )
-        return self.reject(tool_result=payload.feedback or "[PERMISSION_REJECTED] User rejected the request.")
+        return self._reject_confirmation(payload)
+
+    def _reject_confirmation(self, payload: PermissionConfirmResponse):
+        """Keep the decision source separate from arbitrary display text."""
+        fallback = (
+            "[PERMISSION_DENIED] Permission request failed."
+            if payload.system_denial else "[PERMISSION_REJECTED] User rejected the request."
+        )
+        decision = self.reject(tool_result=payload.feedback or fallback)
+        decision.user_rejected = not payload.system_denial
+        return decision
 
     async def execute_tool_check(
         self,
@@ -1019,6 +1029,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         if isinstance(user_input, ConfirmPayload):
             return PermissionConfirmResponse(
                 approved=user_input.approved,
+                system_denial=user_input.system_denial,
                 feedback=user_input.feedback,
                 auto_confirm=user_input.auto_confirm,
                 persist_allow=user_input.persist_allow,
@@ -1032,6 +1043,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 return None
             return PermissionConfirmResponse(
                 approved=payload.approved,
+                system_denial=payload.system_denial,
                 feedback=payload.feedback,
                 auto_confirm=payload.auto_confirm,
                 persist_allow=payload.persist_allow,

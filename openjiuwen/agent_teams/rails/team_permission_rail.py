@@ -249,6 +249,7 @@ class TeamApprovalOrchestrator:
                 "approved": False,
                 "feedback": feedback,
                 "auto_confirm": False,
+                "system_denial": True,
             }
         )
         await self._message_manager.send_message(
@@ -269,6 +270,7 @@ class TeamApprovalOrchestrator:
                     approved=False,
                     feedback=feedback,
                     auto_confirm=False,
+                    system_denial=True,
                 )
             )
             event_message = event_message.model_copy(
@@ -357,6 +359,7 @@ class TeamPermissionRail(PermissionInterruptRail):
                     approved=user_input.approved,
                     feedback=user_input.feedback,
                     auto_confirm=user_input.auto_confirm,
+                    system_denial=user_input.system_denial,
                     decided_by="leader",
                 )
             return user_input
@@ -366,6 +369,7 @@ class TeamPermissionRail(PermissionInterruptRail):
                 approved=user_input.approved,
                 feedback=user_input.feedback,
                 auto_confirm=user_input.auto_confirm,
+                system_denial=user_input.system_denial,
                 decided_by="leader",
             )
 
@@ -376,6 +380,7 @@ class TeamPermissionRail(PermissionInterruptRail):
                 approved=user_input.approved,
                 feedback=user_input.feedback,
                 auto_confirm=user_input.auto_confirm,
+                system_denial=user_input.system_denial,
                 decided_by="leader",
             )
 
@@ -384,6 +389,7 @@ class TeamPermissionRail(PermissionInterruptRail):
                 approved=user_input.approved,
                 feedback=user_input.feedback,
                 auto_confirm=user_input.auto_confirm,
+                system_denial=user_input.system_denial,
                 decided_by="leader",
             )
 
@@ -399,6 +405,7 @@ class TeamPermissionRail(PermissionInterruptRail):
                 approved=payload.approved,
                 feedback=payload.feedback,
                 auto_confirm=payload.auto_confirm,
+                system_denial=payload.system_denial,
                 decided_by="leader",
             )
 

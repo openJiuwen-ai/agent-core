@@ -81,6 +81,44 @@ async def test_tool_check_event_ask_creates_a_local_tool_interrupt() -> None:
         Runner.set_extension_bus(previous)
 
     assert raised.value.request.message == "confirm it"
+    assert raised.value.request.metadata["approval_owner"] == "extension.tool_check"
+
+
+@pytest.mark.asyncio
+async def test_mixed_resume_routes_only_host_denial_to_rails():
+    from openjiuwen.core.foundation.llm import AssistantMessage
+    from openjiuwen.core.session import InteractiveInput
+    from openjiuwen.core.single_agent.interrupt.handler import ResumeContext, ToolInterruptHandler
+    from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
+    from openjiuwen.core.single_agent.interrupt.state import (
+        RESUME_PERMISSION_CALL_IDS, ToolInterruptionState, ToolInterruptEntry,
+    )
+
+    entries = {}
+    answers = InteractiveInput()
+    for key, owner in (("host", "permission_rail"), ("ext", "extension.tool_check"), ("legacy", None)):
+        call = _tool_call().model_copy(update={"id": key})
+        request = InterruptRequest(metadata={"approval_owner": owner} if owner else {})
+        entries[key] = ToolInterruptEntry(tool_call=call, interrupt_requests={key: request})
+        answers.update(key, {"approved": False, "feedback": "denied"})
+    state = ToolInterruptionState(ai_message=AssistantMessage(content=""), iteration=0, interrupted_tools=entries)
+    ctx = _context()
+
+    async def replay(parent, calls, session, context):
+        for call in calls:
+            local = _context(extra=parent.extra)
+            denial = await AbilityManager._check_tool_call(local, call)
+            if call.id == "host":
+                assert denial is None
+                assert local.tool_skipped  # No rail installed: still fail closed.
+            else:
+                assert denial == "[PERMISSION_DENIED] denied"
+        return []
+
+    await ToolInterruptHandler(None).handle_resume(
+        ResumeContext(state, answers, ctx, None, execute_tool_call=replay)
+    )
+    assert RESUME_PERMISSION_CALL_IDS not in ctx.extra
 
 
 @pytest.mark.asyncio

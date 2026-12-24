@@ -13,12 +13,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from openjiuwen.agent_teams.rails.confirm_payload import TeamConfirmPayload, TeamPermissionConfirmResponse
 from openjiuwen.agent_teams.rails.team_permission_rail import (
     TIMEOUT_DENY_FEEDBACK,
     TeamApprovalOrchestrator,
+    TeamPermissionRail,
 )
 from openjiuwen.agent_teams.schema.events import ToolApprovalResultEvent
 from openjiuwen.agent_teams.tools.message_manager import DirectMessageOptions
+from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmPayload
+from openjiuwen.harness.rails.interrupt.interrupt_base import RejectResult
+from openjiuwen.harness.security.models import PermissionConfirmResponse
 
 
 def _make_request(*, tool_call_id: str = "call_timeout_1", tool_name: str = "bash") -> Any:
@@ -88,6 +94,7 @@ async def test_timeout_delivers_approve_tool_false_equivalent() -> None:
         "tool_call_id": "call_timeout_1",
         "approved": False,
         "feedback": TIMEOUT_DENY_FEEDBACK,
+        "system_denial": True,
         "auto_confirm": False,
     }
 
@@ -104,6 +111,30 @@ async def test_timeout_delivers_approve_tool_false_equivalent() -> None:
     assert event.tool_call_id == "call_timeout_1"
     assert event.approved is False
     assert event.feedback == TIMEOUT_DENY_FEEDBACK
+    assert event.system_denial is True
+
+
+@pytest.mark.parametrize("response_type", [
+    TeamPermissionConfirmResponse, PermissionConfirmResponse, TeamConfirmPayload, ConfirmPayload,
+])
+def test_team_parse_preserves_system_denial(response_type):
+    response = response_type(approved=False, system_denial=True)
+    assert TeamPermissionRail.parse_confirm_payload(response).system_denial is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_denial", [True, False, None])
+async def test_team_rejection_source_is_independent_of_feedback(system_denial):
+    answer = {"approved": False, "feedback": TIMEOUT_DENY_FEEDBACK}
+    if system_denial is not None:
+        answer["system_denial"] = system_denial
+    call = ToolCall(id="call-1", type="function", name="bash", arguments="{}")
+    decision = await TeamPermissionRail().resolve_interrupt(
+        ctx=MagicMock(), tool_call=call, user_input=answer, auto_confirm_config={},
+    )
+    assert isinstance(decision, RejectResult)
+    assert decision.user_rejected is (not system_denial)
+    assert decision.tool_result == TIMEOUT_DENY_FEEDBACK
 
 
 @pytest.mark.asyncio
