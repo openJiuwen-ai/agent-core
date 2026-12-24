@@ -28,11 +28,12 @@ from __future__ import annotations
 import copy
 import json
 import uuid
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from openjiuwen.agent_teams.schema.deep_agent_spec import TeamModelConfig
+if TYPE_CHECKING:
+    from openjiuwen.agent_teams.schema.deep_agent_spec import TeamModelConfig
 
 
 class ModelPoolEntry(BaseModel):
@@ -104,6 +105,7 @@ class ModelPoolEntry(BaseModel):
         always override same-named keys in metadata so the explicit
         column wins over the optional bag.
         """
+        from openjiuwen.agent_teams.schema.deep_agent_spec import TeamModelConfig
         from openjiuwen.core.foundation.llm import (
             ModelClientConfig,
             ModelRequestConfig,

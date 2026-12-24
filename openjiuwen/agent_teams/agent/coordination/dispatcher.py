@@ -45,7 +45,6 @@ from openjiuwen.agent_teams.agent.coordination.handlers import (
     WorkflowHandler,
 )
 from openjiuwen.agent_teams.agent.infra import TeamInfra
-from openjiuwen.agent_teams.group_chat.message_handler import GroupMessageHandler
 from openjiuwen.agent_teams.interaction.payload import DeliverResult
 from openjiuwen.agent_teams.schema.events import TeamEvent
 from openjiuwen.agent_teams.schema.status import MemberStatus
@@ -267,6 +266,11 @@ class EventDispatcher:
         self.lifecycle = AgentLifecycleHandler(host, blueprint, infra, poll_ctrl)
         self.member = MemberHandler(host, blueprint, infra, poll_ctrl)
         self.message = MessageHandler(host, blueprint, infra, poll_ctrl)
+        # Imported lazily: group_chat.message_handler imports this package's
+        # coordination handler module, so a module-level import would re-enter
+        # this file while it is still initializing when group_chat is imported first.
+        from openjiuwen.agent_teams.group_chat.message_handler import GroupMessageHandler
+
         self.group_message = GroupMessageHandler(host, blueprint, infra, poll_ctrl)
         # task_board / stale_task are the dispatch-mode-owned handler pair
         # (F_62): the mode is static spec configuration, so the variant is

@@ -16,8 +16,6 @@ from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from openjiuwen.agent_teams.context import get_session_id
-from openjiuwen.agent_teams.schema.status import MemberStatus
-from openjiuwen.agent_teams.tools.database.session_settings_dao import SessionSettingsDao
 from openjiuwen.agent_teams.tools.database.config import (
     DatabaseConfig as DatabaseConfig,
 )
@@ -67,6 +65,7 @@ from openjiuwen.agent_teams.tools.database.member_dao import (
     MemberExecutionUpdateResult as MemberExecutionUpdateResult,
 )
 from openjiuwen.agent_teams.tools.database.message_dao import MessageDao as MessageDao
+from openjiuwen.agent_teams.tools.database.session_settings_dao import SessionSettingsDao
 from openjiuwen.agent_teams.tools.database.task_dao import TaskDao as TaskDao
 from openjiuwen.agent_teams.tools.database.team_dao import TeamDao as TeamDao
 from openjiuwen.agent_teams.tools.models import (
@@ -130,6 +129,8 @@ class TeamDatabase:
         self, team_name: str, member_name: str, leader: str, expected_ids: frozenset[str],
     ) -> bool:
         """Atomically claim a stopped teammate whose mail is still approval-only."""
+        from openjiuwen.agent_teams.schema.status import MemberStatus
+
         async with self._sessions.write() as session:
             claimed = await self.member.claim_restart_in_session(
                 session, member_name, team_name, MemberStatus.STOPPED, role="teammate",

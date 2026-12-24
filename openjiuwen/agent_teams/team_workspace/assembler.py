@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-
 from typing import TYPE_CHECKING
 
 from openjiuwen.agent_teams.paths import team_workspace_dir
@@ -46,11 +45,17 @@ from openjiuwen.agent_teams.team_workspace.frontmatter import (
 )
 from openjiuwen.agent_teams.team_workspace.layout import WorkspaceLayout
 from openjiuwen.agent_teams.team_workspace.workspace_store import WorkspaceStore
-from openjiuwen.agent_teams.tools.database.engine import get_current_time
 from openjiuwen.core.common.logging import team_logger
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.team_workspace.workspace_cache import WorkspaceCache
+
+
+def _now_ms() -> int:
+    """Return current epoch milliseconds (engine import deferred to avoid an import cycle)."""
+    from openjiuwen.agent_teams.tools.database.engine import get_current_time
+
+    return get_current_time()
 
 
 class WorkspaceAssembler:
@@ -285,7 +290,7 @@ class WorkspaceAssembler:
             "language": language,
             "baseline_sha256": body_sha256(body),
             "evolved": False,
-            "updated_at": now if now is not None else get_current_time(),
+            "updated_at": now if now is not None else _now_ms(),
         }
 
     @staticmethod
@@ -399,7 +404,7 @@ class WorkspaceAssembler:
             "language": language,
             "baseline_sha256": body_sha256(body),
             "evolved": False,
-            "updated_at": now if now is not None else get_current_time(),
+            "updated_at": now if now is not None else _now_ms(),
         }
 
     def _write_tool_params(self, tools_dir: Path, language: str) -> None:
@@ -446,7 +451,7 @@ class WorkspaceAssembler:
             "language": language,
             "baseline_sha256": body_sha256(body),
             "evolved": False,
-            "updated_at": get_current_time(),
+            "updated_at": _now_ms(),
         }
         atomic_write(target, write_frontmatter(meta, body))
         self._fill_tool_params(strings)
