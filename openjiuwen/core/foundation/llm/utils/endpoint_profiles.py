@@ -10,8 +10,8 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.foundation.llm.reasoning import provider_key
 from openjiuwen.core.foundation.llm.schema.config import (
-    LLMAuthMode,
     LLMApiMode,
+    LLMAuthMode,
     ModelClientConfig,
     ProviderType,
 )
@@ -145,8 +145,11 @@ LEGACY_PROVIDER_ALIASES: dict[str, dict[str, Any]] = {
     ProviderType.InferenceAffinity.value: {
         "client_provider": ProviderType.OpenAI.value,
         "endpoint_profile": "openai_compatible",
+        # InferenceAffinity is the non-affinity (plain inference) flavor of the
+        # affinity provider family: no KV-cache affinity. "none" is the schema's
+        # way to express that; the schema's Literal only allows "none"/"affinity".
         "extensions": {
-            "kv_cache": {"mode": "release"},
+            "kv_cache": {"mode": "none"},
         },
     },
     ProviderType.AscendAffinity.value: {
@@ -213,9 +216,7 @@ def _is_implicit_openai_account_default(provider: str, key: str, current: Any) -
 def normalize_model_client_config(config: ModelClientConfig) -> ModelClientConfig:
     """Return a normalized config carrying protocol/profile/auth/api-mode metadata."""
     provider = (
-        config.client_provider.value
-        if isinstance(config.client_provider, ProviderType)
-        else config.client_provider
+        config.client_provider.value if isinstance(config.client_provider, ProviderType) else config.client_provider
     )
     provider = str(provider or "").strip()
     alias = LEGACY_PROVIDER_ALIASES.get(provider)
@@ -261,8 +262,7 @@ def resolve_endpoint_profile(config: ModelClientConfig) -> EndpointProfile:
         return ENDPOINT_PROFILES[str(profile_name)]
     except KeyError as exc:
         raise build_error(
-            StatusCode.MODEL_SERVICE_CONFIG_ERROR,
-            error_msg=f"unknown endpoint_profile: {profile_name}"
+            StatusCode.MODEL_SERVICE_CONFIG_ERROR, error_msg=f"unknown endpoint_profile: {profile_name}"
         ) from exc
 
 
@@ -290,9 +290,6 @@ def apply_message_transforms(config: ModelClientConfig, messages: list[dict]) ->
     for name in profile.message_transforms:
         transform = MESSAGE_TRANSFORMS.get(name)
         if transform is None:
-            raise build_error(
-                StatusCode.MODEL_SERVICE_CONFIG_ERROR,
-                error_msg=f"unknown message transform: {name}"
-            )
+            raise build_error(StatusCode.MODEL_SERVICE_CONFIG_ERROR, error_msg=f"unknown message transform: {name}")
         transformed = transform(transformed)
     return transformed
