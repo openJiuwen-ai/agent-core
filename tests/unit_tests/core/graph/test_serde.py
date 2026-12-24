@@ -14,11 +14,10 @@ import uuid
 import pytest
 
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
-from openjiuwen.core.graph.store import RestrictedUnpicklingError, create_state, create_serializer
+from openjiuwen.core.graph.store import RestrictedUnpicklingError, create_serializer, create_state
 from openjiuwen.core.graph.store.serde import _RestrictedUnpickler
 from openjiuwen.core.session.checkpointer.step_delta import RangeDelta, StepRecord
 from openjiuwen.core.session.vcs.models import MessageDelta, StateDelta
-
 
 _SERDE = create_serializer("pickle")
 
@@ -299,10 +298,39 @@ def test_restricted_unpickler_round_trips_legacy_task_enums():
     assert _round_trip(DependencyType.SEQUENTIAL) is DependencyType.SEQUENTIAL
 
 
+def test_restricted_unpickler_round_trips_controller_event_type():
+    """多工作流中断恢复：controller schema 的 EventType 成员随 checkpoint 落盘必须能往返。"""
+    from openjiuwen.core.controller.schema.event import EventType
+
+    state = {
+        "last_event_type": EventType.TASK_COMPLETION,
+        "pending_event_types": [EventType.TASK_INTERACTION, EventType.INPUT, EventType.FOLLOW_UP],
+    }
+
+    loaded = _round_trip(state)
+
+    assert loaded == state
+    assert loaded["last_event_type"] is EventType.TASK_COMPLETION
+    assert all(
+        loaded["pending_event_types"][i] is member
+        for i, member in enumerate([EventType.TASK_INTERACTION, EventType.INPUT, EventType.FOLLOW_UP])
+    )
+
+
+def test_restricted_unpickler_rejects_event_model_not_in_allowlist():
+    """EventType 入白名单不等于其宿主 Event 模型放行，白名单外的类仍必须被拒绝。"""
+    from openjiuwen.core.controller.schema.event import Event, EventType
+
+    payload = pickle.dumps(Event(event_id="e1", event_type=EventType.TASK_COMPLETION))
+    with pytest.raises(RestrictedUnpicklingError, match="Forbidden pickle global"):
+        _SERDE.loads_typed(("pickle", payload))
+
+
 _CHECKPOINT_STATE_TYPES = [
     ("openjiuwen.core.single_agent.interrupt.state", "ToolInterruptionState"),
     ("openjiuwen.core.workflow.components.llm.questioner_comp", "ExecutionStatus"),
     ("openjiuwen.core.controller.schema.task", "TaskStatus"),
+    ("openjiuwen.core.controller.schema.event", "EventType"),
     ("openjiuwen.core.single_agent.agents.react_agent", "InterruptionState"),
     ("openjiuwen.core.common.constants.enums", "TaskType"),
     ("openjiuwen.core.context_engine.schema.messages", "OffloadUserMessage"),
@@ -326,8 +354,7 @@ _CHECKPOINT_STATE_TYPES = [
 ]
 
 
-@pytest.mark.parametrize("module,name", _CHECKPOINT_STATE_TYPES,
-                         ids=[name for _, name in _CHECKPOINT_STATE_TYPES])
+@pytest.mark.parametrize("module,name", _CHECKPOINT_STATE_TYPES, ids=[name for _, name in _CHECKPOINT_STATE_TYPES])
 def test_restricted_unpickler_loads_checkpoint_state_globals(module, name):
     """中断恢复状态里真实出现的类必须能被 find_class 解析，否则 checkpoint 会被静默丢弃。
 
@@ -336,6 +363,4 @@ def test_restricted_unpickler_loads_checkpoint_state_globals(module, name):
     中断恢复用例覆盖。
     """
     payload = f"c{module}\n{name}\n.".encode()
-    assert _RestrictedUnpickler(io.BytesIO(payload)).load() is getattr(
-        importlib.import_module(module), name
-    )
+    assert _RestrictedUnpickler(io.BytesIO(payload)).load() is getattr(importlib.import_module(module), name)
