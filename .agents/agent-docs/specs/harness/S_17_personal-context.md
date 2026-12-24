@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/personal_context/` |
-| 最近一次修订日期 | 2026-09-24 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联 feature | N/A |
 
 ## 范围 / 边界
@@ -55,7 +55,7 @@ author_email: yangzequ1@huawei.com
 1. **公开面唯一**:`personal_context/__init__.py` 只导出 `PersonalContext`；一切
    配置 / 状态 / 图访问都经这个门面。
 2. **配置唯一入口**:`set_configuration(config: PersonalContextConfig)` 幂等设置；
-   `PersonalContextConfig` 字段：`enabled` / `fetching_enabled` / `strategy_profile`
+   `PersonalContextConfig` 字段：`collection_enabled` / `agent_use_enabled` / `strategy_profile`
    （`"rules" | "balanced" | "agent"`）/ `model_client` / `model_request` /
    `fetch_services: tuple[PersonalContextFetchServiceConfig, ...]`。
 3. **获取服务声明**:`PersonalContextFetchServiceConfig`：`service_id` / `provider`
@@ -81,8 +81,8 @@ author_email: yangzequ1@huawei.com
 7. **安全面**:`_assert_no_symlink_chain(path)` 拒绝符号链接链（context 根必须是真实目录）；
    `_redact_text(value, limit=512)` 清洗日志/错误文本；`_source_fingerprint(config)` 源指纹；
    凭证 `repr=False`。
-8. **状态模型**:`PersonalContextStatus`（`pydantic`）：`configured` / `enabled` /
-   `fetching_enabled` / `state` / `pipeline_running` / `pipeline_queue_size` /
+8. **状态模型**:`PersonalContextStatus`（`pydantic`）：`configured` / `collection_enabled` /
+   `agent_use_enabled` / `state` / `pipeline_running` / `pipeline_queue_size` /
    `fetch_service_states` / `fetch_service_errors` / `context_root`（`min_length=1`）/
    `context_ready` / `last_error`。
 
@@ -105,8 +105,8 @@ class PersonalContext:
     async def deactivate_runtime(self, *, timeout_seconds: float = 30.0) -> None
 
 class PersonalContextConfig(BaseModel):
-    enabled: bool
-    fetching_enabled: bool
+    collection_enabled: bool = False
+    agent_use_enabled: bool = False
     strategy_profile: Literal["rules", "balanced", "agent"]
     model_client: ModelClientConfig | None = Field(default=None, repr=False)
     model_request: ModelRequestConfig | None = None
@@ -114,6 +114,10 @@ class PersonalContextConfig(BaseModel):
 ```
 
 错误 / 返回语义：
+
+- `PersonalContext.Config.from_dict` 拒绝同一 provider 超过 20 条的 `fetch_services`。
+  此时错误码仍为 `154000`，`details` 提供 `reason="fetch_service_limit"`、`provider`、
+  该 provider 的总条数 `count` 与上限 `limit`。不截断配置，不附带原始输入或异常链。
 
 - 授权失败 / 设备码超时 → `_error(status: StatusCode, ...)` 建 `BaseError`（`status_codes.py`
   定义码）。

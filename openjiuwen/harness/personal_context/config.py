@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any, Literal, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.security.path_checker import is_sensitive_path
@@ -31,6 +32,7 @@ Provider = Literal[
     "rss_feed",
 ]
 
+_MAX_FETCH_SERVICES_PER_PROVIDER = 20
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WINDOWS_SENSITIVE_PATH = re.compile(r"^[a-z]:\\windows\\(?:system32|syswow64|system)(?:\\|$)", re.IGNORECASE)
 _REPOSITORY_RESOURCES = ("readme", "issues", "pull_requests", "commits", "code")
@@ -415,15 +417,17 @@ class PersonalContextConfig(BaseModel):
             if not isinstance(config, dict):
                 raise TypeError("PersonalContext configuration must be a dictionary")
             result = cls.model_validate(deepcopy(config))
-        except BaseError:
+        except Exception as exc:
+            message = "invalid PersonalContext configuration"
+            details = None
+            if isinstance(exc, ValidationError) and exc.error_count() == 1:
+                # Only expose the known limit error, never raw configuration or credentials.
+                error = exc.errors(include_input=False)[0]
+                if error["type"] == "fetch_service_limit" and not error["loc"]:
+                    message = error["msg"]
+                    details = {"reason": error["type"], **error["ctx"]}
             safe_error = build_error(
-                StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID,
-                error_msg="invalid PersonalContext configuration",
-            )
-        except Exception:
-            safe_error = build_error(
-                StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID,
-                error_msg="invalid PersonalContext configuration",
+                StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID, error_msg=message, details=details,
             )
         if safe_error is not None:
             raise safe_error from None
@@ -458,8 +462,13 @@ class PersonalContextConfig(BaseModel):
                     raise ValueError("a Bilibili UP profile may define only one fetch service")
                 bilibili_profiles.add(profile)
             provider_counts[service.provider] = provider_counts.get(service.provider, 0) + 1
-            if provider_counts[service.provider] > 20:
-                raise ValueError(f"{service.provider} may define at most 20 fetch services")
+            if provider_counts[service.provider] > _MAX_FETCH_SERVICES_PER_PROVIDER:
+                count = sum(item.provider == service.provider for item in self.fetch_services)
+                raise PydanticCustomError(
+                    "fetch_service_limit",
+                    "{provider} may define at most {limit} fetch services (got {count})",
+                    {"provider": service.provider, "count": count, "limit": _MAX_FETCH_SERVICES_PER_PROVIDER},
+                )
         has_client = self.model_client is not None
         if self.vision_model_request is not None and self.vision_model_client is None:
             raise ValueError("vision_model_request requires vision_model_client")
