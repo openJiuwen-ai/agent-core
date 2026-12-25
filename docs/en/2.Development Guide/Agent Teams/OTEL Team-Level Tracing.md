@@ -20,12 +20,14 @@ team.<team_name>
 
 | Span | Description |
 |------|-------------|
-| `team.<team_name>` | Root span for a team run, including team context and member/message events |
+| `team.<team_name>` | Root span for one user turn, including team context and member/message events |
 | `agent.<member_name>` | Execution window for a Leader or Teammate |
 | `llm.call` | Model request, response, token usage, and time to first token |
 | `llm.reasoning` | Reasoning content and duration returned by the model |
 | `tool.<tool_name>` | Tool arguments, result, error, and duration |
 | `task.<task_id>` | Team task lifetime and status transitions |
+
+At a quiescent team boundary, each user turn gets its own `team.<team_name>` root span, finalized by session when the turn ends and flushed for export; follow-up input arriving while the team is still running keeps the current root span. External serving request identity is carried in `openjiuwen.gateway.request_id` (the Team root also mirrors it in `openjiuwen.request.id`), alongside `openjiuwen.run.id` and `enduser.id` when the request route provides it; agent, tool, LLM, and trajectory context spans copy `openjiuwen.gateway.request_id`, `openjiuwen.run.id`, and `enduser.id`. On an LLM span, `openjiuwen.request.id` retains its internal call-id compatibility meaning, and the internal call id is also recorded as `openjiuwen.llm.request.id`.
 
 ## Install Dependencies
 
@@ -172,12 +174,12 @@ config = ObservabilityConfig(
 
 ## Finalize Traces
 
-Runner normally finalizes the team lifecycle automatically. A custom Host that operates the low-level team runtime can explicitly finalize one team trace:
+Runner normally finalizes the team lifecycle automatically at the end of each user turn. A custom Host that operates the low-level team runtime can explicitly finalize the current turn's trace for one team:
 
 ```python
 from openjiuwen.agent_teams.observability import finalize_team_trace
 
-finalize_team_trace("review_team")
+finalize_team_trace("review_team", session_id="demo_session")
 ```
 
 The process must still call `shutdown_observability()` before exiting. It unregisters callbacks, closes unfinished spans, flushes the exporter, and shuts down the Provider. Initialize and shut down the global Provider once per application lifecycle, not once per task round.

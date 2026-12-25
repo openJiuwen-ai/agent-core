@@ -18,8 +18,8 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/monitor/`、`openjiuwen/agent_teams/observability/`（agent 层 span 在 `openjiuwen/harness/observability/`） |
-| 最近一次修订日期 | 2026-11-23 |
-| 关联 feature | F_09_team-stream-logging.md、F_37_observability-otel-trace.md、F_83_agent-tier-rail-split.md、F_110_genai-semconv-canonicalization.md、B_01_team-root-adopts-foreign-session-root.md、F_112_harness-protocol-trajectory-observation.md、F_124_monitor-message-template-meta.md、F_20261103_0928_model-group-routed-model.md、B_20261105_0911_swarmflow-thirdparty-trajectory.md |
+| 最近一次修订日期 | 2026-12-28 |
+| 关联 feature | F_09_team-stream-logging.md、F_37_observability-otel-trace.md、F_83_agent-tier-rail-split.md、F_110_genai-semconv-canonicalization.md、B_01_team-root-adopts-foreign-session-root.md、F_112_harness-protocol-trajectory-observation.md、F_124_monitor-message-template-meta.md、F_20261103_0928_model-group-routed-model.md、B_20261105_0911_swarmflow-thirdparty-trajectory.md、B_20261225_1355_team-turn-root-request-id-adx-identity.md |
 
 ## 范围 / 边界
 
@@ -77,6 +77,25 @@ author_email: chengshuo5@huawei.com
     节点和正文。仍被有效后继持有的前缀继续计入 registry 容量，仅由消费者持有的内容从 registry 账目移除。
     已取得的头在清理或 reset 后仍可读取。超容量或登记失败时，handler 保留原内联值。
 20. **窗口与 v2 顺序状态按主体归属。** Core 按 `(session_id, subject_id)` 分配 epoch 和序号。执行终态收尾用原令牌释放窗口，仍有生产者时延后。下一次执行从新 epoch 的基线继续。Core 配置或注入的 OTel exporter 跳过 `context.window.commit`，本地轨迹处理器继续接收。
+
+21. **Team trace 在空闲 turn 边界独立导出与收尾**。首轮在请求上下文创建
+    `team.<name>` root；interact 在成员、task board、后台 run 与 pending interrupt
+    均空闲且 route request id 变化时切换 root，组织/首轮流式入口开启新 root；
+    仍在运行中的 Team 收到后续输入沿用当前 root，避免强制关闭成员 span（重叠
+    工作共享当前 trace，属 session 级单 root registry 的已知边界）；该 round 的
+    `run_context` 或该 Team session 最近活跃的 route 身份会覆盖其 agent/Step/tool/
+    LLM 子 span 上的 request/run/enduser 属性，以区分重叠 turn。结束 root 时
+    按 `session_id` 解析 session registry（可跨 task），同时关闭 monitor task spans、
+    flush 该 trace 的子 span，支持 `finalize_trace(..., session_id=...,
+    expected_span=...)` 与 `finalize_team_trace(team_name, session_id=...)`，并拒绝
+    结束属于其他 team 的 root。team-idle 标记到达且 leader 空闲、无 pending
+    interrupt 与 active 后台 run 时收尾当前 turn root（不阻塞事件循环 force flush）。
+    root 及其成员 agent / tool / LLM / event / trajectory context span 复制
+    `openjiuwen.gateway.request_id`、`openjiuwen.request.id`、`openjiuwen.run.id`
+    （Team root 同时写同样值）与 `enduser.id`（可得时）；LLM span 另以
+    `openjiuwen.llm.request.id` 区分内部 call id，不得用内部 call id 充当 host
+    请求 ID；LLM 属性驱逐后恢复 gateway/propagated request 与 enduser。无 route
+    的后台 root 不继承上一 turn 身份。
 
 ## 接口契约
 
@@ -294,7 +313,19 @@ flush / close**，**不走 `team_logger`**。
   `openjiuwen.request.retry_count`；`openjiuwen.gen_ai.response.tpot_ms` 在首尾两个含输出的
   chunk 之间计算。以上耗时均以 LLM span 打开时刻为起点，属于客户端端到端测量。
 - request id、消息计数、reasoning wall-clock 等非标准信息使用 `openjiuwen.*`，不得占用
-  `gen_ai.*` 命名空间。
+  `gen_ai.*` 命名空间。外部 host 请求 ID 写入 `openjiuwen.gateway.request_id`（Team
+  root、agent、tool、LLM 与 trajectory context span 复制）；LLM span 的
+  `openjiuwen.request.id` 保留 call id 兼容语义并另写 `openjiuwen.llm.request.id`；
+  host route 的 `user_id` 透传为 `enduser.id`。
+
+#### 宿主请求身份输入契约
+
+宿主在 `RunContext.extra["jiuwenswarm.session_messaging_route.v1"]` 中提供当前用户轮次的
+session messaging route（`span_context.SESSION_MESSAGING_ROUTE_EXTRA_KEY`），字段为
+`session_id`、`request_id`、`user_id`。该键名是跨仓库宿主输入契约，不是可省略的内部实现细节；
+宿主必须使用该键传入请求身份。缺失或格式不合法时按无身份处理，不回退、不继承上一轮身份。
+解析后的身份仅用于写入 Team root 及其成员 agent / tool / LLM / event / trajectory context span
+的输出属性。
 
 #### 三方 Harness 的 Swarmflow 轨迹归属
 
