@@ -641,6 +641,7 @@ class BaseModelClient(ABC):
             "output_parser",
             "request_purpose",
             "context_operation_id",
+            "context_compression_processor",
             "_dynamic_tool_names",
         }
 

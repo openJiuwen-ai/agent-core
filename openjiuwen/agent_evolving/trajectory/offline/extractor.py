@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from copy import deepcopy
 from datetime import datetime
 from collections.abc import Mapping
@@ -13,6 +14,8 @@ from typing import Any
 from openjiuwen.core.common.logging import logger
 
 from openjiuwen.extensions.observability import semconv
+from openjiuwen.extensions.observability.callback_handler import _slim_tool_definitions_for_telemetry
+from openjiuwen.extensions.observability.trajectory_events import resolve_trajectory_payload_max_bytes
 
 from openjiuwen.agent_evolving.trajectory.offline.builder import TrajectoryBuilder
 from openjiuwen.agent_evolving.trajectory.schema import (
@@ -211,7 +214,23 @@ class TrajectoryExtractor:
                     attrs[semconv.GEN_AI_TOOL_CALLS] = valid_calls
             tools = params.get("tools")
             if tools:
-                attrs[semconv.GEN_AI_TOOL_DEFINITIONS] = to_json_compatible(tools)
+                tools_attr = to_json_compatible(tools)
+                # Mirror the online budget guard: raw definitions blow past
+                # the ~8192B attribute limits and get cut into invalid JSON.
+                budget = resolve_trajectory_payload_max_bytes()
+                try:
+                    encoded_tools = json.dumps(tools_attr, ensure_ascii=False, default=str).encode("utf-8")
+                except Exception:
+                    encoded_tools = b""
+                if 0 < budget and len(encoded_tools) > budget:
+                    attrs[semconv.GEN_AI_TOOL_DEFINITIONS_TRUNCATED] = True
+                    attrs[semconv.GEN_AI_TOOL_DEFINITIONS_SHA256] = hashlib.sha256(encoded_tools).hexdigest()
+                    slimmed = _slim_tool_definitions_for_telemetry(
+                        tools if isinstance(tools, list) else tools_attr, budget
+                    )
+                    attrs[semconv.GEN_AI_TOOL_DEFINITIONS] = json.loads(slimmed)
+                else:
+                    attrs[semconv.GEN_AI_TOOL_DEFINITIONS] = tools_attr
             usage = _usage(response, params)
             for source_keys, target in (
                 (("prompt_tokens", "input_tokens"), semconv.GEN_AI_USAGE_PROMPT_TOKENS),
