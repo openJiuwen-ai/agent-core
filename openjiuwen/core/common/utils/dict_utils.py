@@ -172,6 +172,8 @@ def rebuild_dict(path_value_pairs: Iterable[Tuple[List[str], Any]]) -> Any:
                     current = []
                     if parent is not None:
                         parent[parent_key] = current
+                    else:
+                        result = current
                 # Expand list to required length
                 while len(current) <= index:
                     current.append({})
@@ -195,6 +197,8 @@ def rebuild_dict(path_value_pairs: Iterable[Tuple[List[str], Any]]) -> Any:
                 current = []
                 if parent is not None:
                     parent[parent_key] = current
+                else:
+                    result = current
             while len(current) <= index:
                 current.append(None)
             current[index] = value
