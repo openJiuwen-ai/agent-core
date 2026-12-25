@@ -8,11 +8,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 from urllib.request import urlopen
 
 from ..playwright_runtime.profiles import BrowserProfile
@@ -166,6 +168,146 @@ def _is_chrome_identifier(value: str) -> bool:
     return "chrome" in Path(lowered).name
 
 
+def allocate_free_port() -> int:
+    """Reserve an OS-assigned free localhost TCP port for a managed Chrome launch."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _probe_cdp_payload(endpoint: str) -> Optional[dict]:
+    base = str(endpoint or "").strip().rstrip("/")
+    if not base:
+        return None
+    try:
+        with urlopen(f"{base}/json/version", timeout=1.5) as response:  # nosec B310
+            payload = json.loads(response.read().decode("utf-8", errors="ignore"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _endpoint_ready(payload: Optional[dict]) -> bool:
+    return bool(payload and (payload.get("webSocketDebuggerUrl") or payload.get("Browser")))
+
+
+def _is_electron_payload(payload: Optional[dict]) -> bool:
+    if not payload:
+        return False
+    browser = str(payload.get("Browser") or "").strip().lower()
+    user_agent = str(payload.get("User-Agent") or "").strip().lower()
+    return browser.startswith("electron") or "electron/" in user_agent
+
+
+def _normalize_for_match(value: str) -> str:
+    text = str(value or "").replace('"', "").replace("'", "").replace("\\", "/")
+    if os.name == "nt":
+        text = text.lower()
+    return text
+
+
+def _cmdline_has_token(cmdline: str, token: str) -> bool:
+    if not cmdline or not token:
+        return False
+    start = 0
+    while True:
+        index = cmdline.find(token, start)
+        if index < 0:
+            return False
+        end = index + len(token)
+        if (index == 0 or cmdline[index - 1].isspace()) and (
+            end == len(cmdline) or cmdline[end].isspace()
+        ):
+            return True
+        start = index + 1
+
+
+def _process_command_lines_for_port(port: int) -> list[str]:
+    """Return command lines of local processes advertising the given CDP port."""
+    if port <= 0:
+        return []
+    port_flag = f"--remote-debugging-port={port}"
+    if os.name == "nt":
+        powershell_bin = shutil.which("powershell") or shutil.which("pwsh")
+        if not powershell_bin:
+            return []
+        script = (
+            "$items = @(Get-CimInstance Win32_Process | "
+            f"Where-Object {{ $_.CommandLine -like '*{port_flag}*' }} | "
+            "ForEach-Object { $_.CommandLine }); "
+            "ConvertTo-Json -InputObject $items -Compress"
+        )
+        try:
+            result = subprocess.run(
+                [powershell_bin, "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                errors="ignore",
+                timeout=15,
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        if result.returncode != 0:
+            return []
+        try:
+            payload = json.loads(result.stdout.strip() or "[]")
+        except ValueError:
+            return []
+        if isinstance(payload, str):
+            payload = [payload]
+        elif isinstance(payload, dict):
+            payload = [payload]
+        return [str(item).strip() for item in payload or [] if str(item).strip()]
+
+    for args in (["ps", "-ax", "-o", "command="], ["ps", "-eo", "args="]):
+        ps_bin = shutil.which(args[0])
+        if not ps_bin:
+            continue
+        try:
+            result = subprocess.run([ps_bin, *args[1:]], capture_output=True, text=True, timeout=10)
+        except Exception:  # noqa: BLE001
+            continue
+        if result.returncode == 0:
+            return [line for line in result.stdout.splitlines() if port_flag in line]
+    return []
+
+
+def is_managed_endpoint_owned(profile: BrowserProfile) -> bool:
+    """Return True only when the CDP endpoint is launched with this profile's user-data-dir.
+
+    Readiness is not ownership: other Chromium apps (an Electron host included)
+    also expose /json/version on the same port.
+    """
+    endpoint = str(profile.cdp_url or "").strip().rstrip("/")
+    port = 0
+    if endpoint:
+        try:
+            port = int(urlparse(endpoint).port or 0)
+        except ValueError:
+            port = 0
+    if port <= 0:
+        port = int(profile.debug_port or 0)
+    if port <= 0:
+        return False
+    if not endpoint:
+        host = (profile.host or "127.0.0.1").strip() or "127.0.0.1"
+        endpoint = f"http://{host}:{port}"
+    raw_dir = str(profile.user_data_dir or "").strip()
+    if not raw_dir:
+        return False
+    expected_dir = _normalize_for_match(str(Path(raw_dir).expanduser()))
+    payload = _probe_cdp_payload(endpoint)
+    if not _endpoint_ready(payload) or _is_electron_payload(payload):
+        return False
+    port_flag = f"--remote-debugging-port={port}"
+    dir_flag = f"--user-data-dir={expected_dir}"
+    for cmdline in _process_command_lines_for_port(port):
+        normalized = _normalize_for_match(cmdline)
+        if _cmdline_has_token(normalized, port_flag) and _cmdline_has_token(normalized, dir_flag):
+            return True
+    return False
+
+
 class ManagedBrowserDriver:
     """Launch and manage a dedicated local Chrome process."""
 
@@ -185,6 +327,14 @@ class ManagedBrowserDriver:
 
     def is_endpoint_ready(self) -> bool:
         return self._is_endpoint_ready()
+
+    def is_endpoint_owned(self) -> bool:
+        """Return True only when the CDP endpoint belongs to this managed profile."""
+        return is_managed_endpoint_owned(self.profile)
+
+    def _reallocate_port(self) -> None:
+        self.profile.debug_port = allocate_free_port()
+        self.profile.cdp_url = self.cdp_endpoint
 
     def _resolve_binary(self) -> str:
         explicit = (self.profile.browser_binary or "").strip()
@@ -234,25 +384,27 @@ class ManagedBrowserDriver:
         return args
 
     def _is_endpoint_ready(self) -> bool:
-        endpoint = f"{self.cdp_endpoint}/json/version"
-        try:
-            with urlopen(endpoint, timeout=1.5) as response:  # nosec B310
-                payload = json.loads(response.read().decode("utf-8", errors="ignore"))
-                if isinstance(payload, dict):
-                    return bool(payload.get("webSocketDebuggerUrl") or payload.get("Browser"))
-        except (OSError, ValueError):
-            return False
-        return False
+        return _endpoint_ready(_probe_cdp_payload(self.cdp_endpoint))
 
-    def start(self, timeout_s: float = 30.0, kill_existing: bool = False) -> str:
+    def start(
+        self,
+        timeout_s: float = 30.0,
+        kill_existing: bool = False,
+        *,
+        allow_port_reallocation: bool = True,
+    ) -> str:
         if self._process is not None and self._process.poll() is None:
             if self._is_endpoint_ready():
                 return self.cdp_endpoint
 
         if self._is_endpoint_ready():
-            self._process = None
-            self._owns_process = False
-            return self.cdp_endpoint
+            if self.is_endpoint_owned():
+                self._process = None
+                self._owns_process = False
+                return self.cdp_endpoint
+            if not allow_port_reallocation:
+                raise RuntimeError(f"Managed browser endpoint {self.cdp_endpoint} is owned by another process")
+            self._reallocate_port()
 
         if kill_existing:
             user_data_dir = str(Path(self.profile.user_data_dir).expanduser())
@@ -261,29 +413,47 @@ class ManagedBrowserDriver:
             _cleanup_chrome_singleton_files(user_data_dir)
 
         binary = self._resolve_binary()
-        args = self._build_args(binary)
-        self._process = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
-        )
-        self._owns_process = True
+        attempts = 3 if allow_port_reallocation else 1
+        last_error = ""
+        for attempt in range(attempts):
+            if attempt > 0:
+                self._reallocate_port()
+            args = self._build_args(binary)
+            self._process = subprocess.Popen(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+            )
+            self._owns_process = True
 
-        deadline = time.time() + max(1.0, float(timeout_s))
-        while time.time() < deadline:
-            if self._process.poll() is not None:
+            deadline = time.time() + max(1.0, float(timeout_s))
+            while time.time() < deadline:
+                if self._process.poll() is not None:
+                    self._owns_process = False
+                    raise RuntimeError(
+                        f"Managed browser process exited early with code {self._process.returncode}"
+                    )
+                if self._is_endpoint_ready():
+                    if self.is_endpoint_owned():
+                        return self.cdp_endpoint
+                    last_error = (
+                        f"Managed browser port {int(self.profile.debug_port)} was taken by another CDP endpoint"
+                    )
+                    break
+                time.sleep(0.25)
+            else:
                 self._owns_process = False
                 raise RuntimeError(
-                    f"Managed browser process exited early with code {self._process.returncode}"
+                    f"Managed browser CDP endpoint not ready after {timeout_s:.1f}s: {self.cdp_endpoint}"
                 )
-            if self._is_endpoint_ready():
-                return self.cdp_endpoint
-            time.sleep(0.25)
 
-        self._owns_process = False
-        raise RuntimeError(f"Managed browser CDP endpoint not ready after {timeout_s:.1f}s: {self.cdp_endpoint}")
+            self.stop(wait_timeout_s=2.0)
+            if not allow_port_reallocation:
+                raise RuntimeError(last_error)
+
+        raise RuntimeError(last_error or f"Managed browser CDP endpoint not ready: {self.cdp_endpoint}")
 
     def stop(self, wait_timeout_s: float = 5.0) -> None:
         process = self._process

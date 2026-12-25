@@ -34,6 +34,7 @@ def _seed_live_profile(svc: BrowserService, *, port: int = 63668) -> None:
             name=svc._profile_name,
             driver_type="managed",
             cdp_url=f"http://127.0.0.1:{port}",
+            user_data_dir=f"/tmp/browser-profiles/{svc._profile_name}",
             debug_port=port,
         ),
         select=True,
@@ -106,13 +107,27 @@ def test_instance_driver_mode_overrides_env() -> None:
         assert svc._driver_mode == "managed"
 
 
-def test_legacy_no_instance_preserves_env_defaults() -> None:
-    with _isolated_env():
+def test_legacy_unkeyed_managed_profile_allocates_free_port() -> None:
+    with _isolated_env(), patch.object(BrowserService, "_allocate_free_port", return_value=47001):
         svc = _make_service(None)
         assert svc._profile_name == "jiuwenclaw"
         profile = svc._build_managed_profile()
 
-    assert profile.debug_port == 9333
+    assert profile.debug_port == 47001
+
+
+def test_legacy_unkeyed_honors_explicit_env_port() -> None:
+    with (
+        patch.dict(
+            os.environ,
+            {"BROWSER_MANAGED_PORT": "9444", "BROWSER_PROFILE_STORE_PATH": tempfile.mktemp(suffix=".json")},
+            clear=True,
+        ),
+        patch.object(BrowserService, "_allocate_free_port", side_effect=AssertionError("must not allocate")),
+    ):
+        profile = _make_service(None)._build_managed_profile()
+
+    assert profile.debug_port == 9444
 
 
 def test_keyed_auto_allocation_ignores_global_env_port() -> None:
@@ -174,7 +189,9 @@ def test_keyed_instance_reuses_its_own_live_profile() -> None:
     with _isolated_env():
         svc = _make_service(BrowserInstanceConfig(key="usd-sgd", driver_mode="managed"))
         _seed_live_profile(svc, port=63668)
-        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True):
+        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True), patch.object(
+            BrowserService, "_is_endpoint_owned", return_value=True
+        ):
             resolved = svc._resolve_existing_cdp_profile()
 
     assert resolved is not None
@@ -188,11 +205,27 @@ def test_legacy_instance_still_adopts_selected_profile() -> None:
         _seed_live_profile(seed, port=63668)
 
         legacy = _make_service(None)
-        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True):
+        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True), patch.object(
+            BrowserService, "_is_endpoint_owned", return_value=True
+        ):
             resolved = legacy._resolve_existing_cdp_profile()
 
     assert resolved is not None
     assert resolved.name == "usd-sgd"
+
+
+def test_resolve_existing_cdp_profile_rejects_foreign_endpoint() -> None:
+    with _isolated_env():
+        seed = _make_service(BrowserInstanceConfig(key="usd-sgd", driver_mode="managed"))
+        _seed_live_profile(seed, port=9333)
+
+        legacy = _make_service(None)
+        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True), patch.object(
+            BrowserService, "_is_endpoint_owned", return_value=False
+        ):
+            resolved = legacy._resolve_existing_cdp_profile()
+
+    assert resolved is None
 
 
 # ---------------------------------------------------------------------------
