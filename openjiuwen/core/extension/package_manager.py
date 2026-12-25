@@ -696,7 +696,7 @@ def _read_manifest_document(package_root: Path) -> dict[str, object]:
     """Read a validated package manifest as the mapping that will be updated."""
     path = package_root / "manifest.json"
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ExtensionFailure(
             StatusCode.EXTENSION_MANIFEST_INVALID,
