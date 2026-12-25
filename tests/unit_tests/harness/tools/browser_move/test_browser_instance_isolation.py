@@ -189,8 +189,9 @@ def test_keyed_instance_reuses_its_own_live_profile() -> None:
     with _isolated_env():
         svc = _make_service(BrowserInstanceConfig(key="usd-sgd", driver_mode="managed"))
         _seed_live_profile(svc, port=63668)
-        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True), patch.object(
-            BrowserService, "_is_endpoint_owned", return_value=True
+        with (
+            patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True),
+            patch.object(BrowserService, "_is_endpoint_owned", return_value=True),
         ):
             resolved = svc._resolve_existing_cdp_profile()
 
@@ -205,8 +206,9 @@ def test_legacy_instance_still_adopts_selected_profile() -> None:
         _seed_live_profile(seed, port=63668)
 
         legacy = _make_service(None)
-        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True), patch.object(
-            BrowserService, "_is_endpoint_owned", return_value=True
+        with (
+            patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True),
+            patch.object(BrowserService, "_is_endpoint_owned", return_value=True),
         ):
             resolved = legacy._resolve_existing_cdp_profile()
 
@@ -220,8 +222,9 @@ def test_resolve_existing_cdp_profile_rejects_foreign_endpoint() -> None:
         _seed_live_profile(seed, port=9333)
 
         legacy = _make_service(None)
-        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True), patch.object(
-            BrowserService, "_is_endpoint_owned", return_value=False
+        with (
+            patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True),
+            patch.object(BrowserService, "_is_endpoint_owned", return_value=False),
         ):
             resolved = legacy._resolve_existing_cdp_profile()
 

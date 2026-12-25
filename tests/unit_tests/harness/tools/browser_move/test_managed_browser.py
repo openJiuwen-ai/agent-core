@@ -10,6 +10,7 @@ import pytest
 
 from openjiuwen.harness.tools.browser_move.drivers.managed_browser import (
     ManagedBrowserDriver,
+    _process_command_lines_for_port,
     is_managed_endpoint_owned,
 )
 from openjiuwen.harness.tools.browser_move.playwright_runtime.profiles import (
@@ -34,11 +35,11 @@ def _make_driver() -> ManagedBrowserDriver:
 
 def test_start_reuses_existing_endpoint_without_spawning() -> None:
     driver = _make_driver()
-    with patch.object(driver, "_is_endpoint_ready", return_value=True), patch.object(
-        driver, "is_endpoint_owned", return_value=True
-    ), patch(
-        "openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.Popen"
-    ) as mock_popen:
+    with (
+        patch.object(driver, "_is_endpoint_ready", return_value=True),
+        patch.object(driver, "is_endpoint_owned", return_value=True),
+        patch("openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.Popen") as mock_popen,
+    ):
         endpoint = driver.start()
 
     assert endpoint == "http://127.0.0.1:9333"
@@ -77,14 +78,113 @@ def test_start_refuses_foreign_endpoint_when_port_is_pinned() -> None:
     with (
         patch.object(driver, "_is_endpoint_ready", return_value=True),
         patch.object(driver, "is_endpoint_owned", return_value=False),
-        patch(
-            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.Popen"
-        ) as mock_popen,
+        patch("openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.Popen") as mock_popen,
         pytest.raises(RuntimeError, match="owned by another process"),
     ):
         driver.start(allow_port_reallocation=False)
 
     mock_popen.assert_not_called()
+
+
+def test_start_retries_after_early_exit_when_reallocation_allowed() -> None:
+    driver = _make_driver()
+    exited = MagicMock()
+    exited.poll.return_value = 3
+    running = MagicMock()
+    running.poll.return_value = None
+    with (
+        patch.object(driver, "_is_endpoint_ready", side_effect=[False, True]),
+        patch.object(driver, "is_endpoint_owned", return_value=True),
+        patch.object(driver, "_resolve_binary", return_value="C:/stub/chrome.exe"),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.allocate_free_port",
+            return_value=9444,
+        ),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.Popen",
+            side_effect=[exited, running],
+        ) as mock_popen,
+    ):
+        endpoint = driver.start()
+
+    assert endpoint == "http://127.0.0.1:9444"
+    assert driver.profile.debug_port == 9444
+    assert driver.owns_process is True
+    assert mock_popen.call_count == 2
+    assert "--remote-debugging-port=9444" in mock_popen.call_args_list[1].args[0]
+
+
+def test_start_raises_after_retry_budget_exhausted() -> None:
+    driver = _make_driver()
+    processes = [MagicMock(), MagicMock(), MagicMock()]
+    for index, process in enumerate(processes):
+        process.poll.return_value = index + 1
+        process.returncode = index + 1
+    with (
+        patch.object(driver, "_is_endpoint_ready", return_value=False),
+        patch.object(driver, "_resolve_binary", return_value="C:/stub/chrome.exe"),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.allocate_free_port",
+            side_effect=[9444, 9555],
+        ),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.Popen",
+            side_effect=processes,
+        ) as mock_popen,
+        pytest.raises(RuntimeError, match="exited early with code 3"),
+    ):
+        driver.start()
+
+    assert mock_popen.call_count == 3
+    assert driver.owns_process is False
+    assert getattr(driver, "_process") is None
+
+
+def test_start_times_out_without_reallocation() -> None:
+    driver = _make_driver()
+    process = MagicMock()
+    process.poll.return_value = None
+    with (
+        patch.object(driver, "_is_endpoint_ready", return_value=False),
+        patch.object(driver, "_resolve_binary", return_value="C:/stub/chrome.exe"),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.time.time",
+            side_effect=[0.0, 0.0, 2.0],
+        ),
+        patch("openjiuwen.harness.tools.browser_move.drivers.managed_browser.time.sleep"),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.Popen",
+            return_value=process,
+        ),
+        pytest.raises(RuntimeError, match="not ready after"),
+    ):
+        driver.start(timeout_s=1.0, allow_port_reallocation=False)
+
+    process.terminate.assert_called_once()
+
+
+def test_process_command_lines_for_port_retries_ps_variant_when_first_empty() -> None:
+    first = MagicMock(returncode=0, stdout="other process\n")
+    second = MagicMock(
+        returncode=0,
+        stdout="chrome --remote-debugging-port=9444 --user-data-dir=/tmp/browser-profiles/test\n",
+    )
+    with (
+        patch("openjiuwen.harness.tools.browser_move.drivers.managed_browser.os.name", "posix"),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.shutil.which",
+            return_value="/usr/bin/ps",
+        ),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.run",
+            side_effect=[first, second],
+        ) as mock_run,
+    ):
+        lines = _process_command_lines_for_port(9444)
+
+    assert lines == ["chrome --remote-debugging-port=9444 --user-data-dir=/tmp/browser-profiles/test"]
+    assert mock_run.call_count == 2
+    assert all("-ww" in call.args[0] for call in mock_run.call_args_list)
 
 
 def test_is_managed_endpoint_owned_rejects_electron_payload() -> None:
@@ -94,12 +194,15 @@ def test_is_managed_endpoint_owned_rejects_electron_payload() -> None:
         "User-Agent": "Mozilla/5.0 Electron/32.0.0 Chrome/128.0.0.0 Safari/537.36",
     }
     cmdline = "chrome --remote-debugging-port=9333 --user-data-dir=/tmp/browser-profiles/test"
-    with patch(
-        "openjiuwen.harness.tools.browser_move.drivers.managed_browser._probe_cdp_payload",
-        return_value=payload,
-    ), patch(
-        "openjiuwen.harness.tools.browser_move.drivers.managed_browser._process_command_lines_for_port",
-        return_value=[cmdline],
+    with (
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser._probe_cdp_payload",
+            return_value=payload,
+        ),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser._process_command_lines_for_port",
+            return_value=[cmdline],
+        ),
     ):
         assert is_managed_endpoint_owned(_make_profile("/tmp/browser-profiles/test")) is False
 
@@ -127,6 +230,29 @@ def test_is_managed_endpoint_owned_requires_matching_user_data_dir() -> None:
             return_value=[owned_cmd],
         ):
             assert is_managed_endpoint_owned(profile) is True
+
+
+def test_is_managed_endpoint_owned_uses_requested_endpoint() -> None:
+    payload = {
+        "webSocketDebuggerUrl": "ws://127.0.0.1:9444/devtools/browser/x",
+        "Browser": "Chrome/128.0.0.0",
+        "User-Agent": "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36",
+    }
+    profile = _make_profile("/tmp/browser-profiles/test")
+    with (
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser._probe_cdp_payload",
+            return_value=payload,
+        ) as mock_probe,
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser._process_command_lines_for_port",
+            return_value=["chrome --remote-debugging-port=9444 --user-data-dir=/tmp/browser-profiles/test"],
+        ) as mock_lines,
+    ):
+        assert is_managed_endpoint_owned(profile, endpoint="http://127.0.0.1:9444") is True
+
+    mock_probe.assert_called_once_with("http://127.0.0.1:9444")
+    mock_lines.assert_called_once_with(9444)
 
 
 def test_stop_does_not_terminate_external_browser() -> None:

@@ -12,14 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.harness.tools.browser_move.playwright_runtime.config import (
     BrowserInstanceConfig,
     BrowserRunGuardrails,
 )
 from openjiuwen.harness.tools.browser_move.playwright_runtime.profiles import BrowserProfile
 from openjiuwen.harness.tools.browser_move.playwright_runtime.service import BrowserService
-
-from openjiuwen.core.foundation.tool import McpServerConfig
 
 
 def _make_service(*, retry_once: bool = False, runtime_cwd: str | None = None) -> BrowserService:
@@ -505,23 +504,22 @@ def test_ensure_managed_driver_started_rebuilds_foreign_persisted_profile() -> N
         new_driver.start.return_value = "http://127.0.0.1:9555"
         profile_store = getattr(service, "_profile_store")
 
-        with patch.dict(os.environ, {}, clear=True), patch.object(
-            service, "_resolve_existing_cdp_profile", return_value=None
-        ), patch.object(
-            service, "_is_cdp_endpoint_ready", return_value=True
-        ), patch.object(
-            service, "_is_endpoint_owned", return_value=False
-        ), patch.object(
-            BrowserService, "_allocate_free_port", return_value=9555
-        ), patch.object(
-            profile_store, "get_profile", return_value=profile
-        ), patch.object(
-            profile_store,
-            "upsert_profile",
-            side_effect=lambda browser_profile, select=False: browser_profile,
-        ), patch(
-            "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
-            return_value=new_driver,
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(service, "_resolve_existing_cdp_profile", return_value=None),
+            patch.object(service, "_is_cdp_endpoint_ready", return_value=True),
+            patch.object(service, "_is_endpoint_owned", return_value=False),
+            patch.object(BrowserService, "_allocate_free_port", return_value=9555),
+            patch.object(profile_store, "get_profile", return_value=profile),
+            patch.object(
+                profile_store,
+                "upsert_profile",
+                side_effect=lambda browser_profile, select=False: browser_profile,
+            ),
+            patch(
+                "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
+                return_value=new_driver,
+            ),
         ):
             await getattr(service, "_ensure_managed_driver_started")()
 
@@ -549,21 +547,21 @@ def test_ensure_managed_driver_started_reallocates_stale_persisted_port() -> Non
         new_driver.start.return_value = "http://127.0.0.1:9666"
         profile_store = getattr(service, "_profile_store")
 
-        with patch.dict(os.environ, {}, clear=True), patch.object(
-            service, "_resolve_existing_cdp_profile", return_value=None
-        ), patch.object(
-            service, "_is_cdp_endpoint_ready", return_value=False
-        ), patch.object(
-            BrowserService, "_allocate_free_port", return_value=9666
-        ), patch.object(
-            profile_store, "get_profile", return_value=profile
-        ), patch.object(
-            profile_store,
-            "upsert_profile",
-            side_effect=lambda browser_profile, select=False: browser_profile,
-        ), patch(
-            "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
-            return_value=new_driver,
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(service, "_resolve_existing_cdp_profile", return_value=None),
+            patch.object(service, "_is_cdp_endpoint_ready", return_value=False),
+            patch.object(BrowserService, "_allocate_free_port", return_value=9666),
+            patch.object(profile_store, "get_profile", return_value=profile),
+            patch.object(
+                profile_store,
+                "upsert_profile",
+                side_effect=lambda browser_profile, select=False: browser_profile,
+            ),
+            patch(
+                "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
+                return_value=new_driver,
+            ),
         ):
             await getattr(service, "_ensure_managed_driver_started")()
 
@@ -588,17 +586,16 @@ def test_ensure_managed_driver_started_rejects_foreign_persisted_endpoint_on_pin
             )
             profile_store = getattr(service, "_profile_store")
 
-            with patch.object(
-                service, "_resolve_existing_cdp_profile", return_value=None
-            ), patch.object(
-                service, "_is_cdp_endpoint_ready", return_value=True
-            ), patch.object(
-                service, "_is_endpoint_owned", return_value=False
-            ), patch.object(
-                profile_store, "get_profile", return_value=profile
-            ), patch(
-                "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver"
-            ) as mock_cls, pytest.raises(RuntimeError, match="occupied by another CDP endpoint"):
+            with (
+                patch.object(service, "_resolve_existing_cdp_profile", return_value=None),
+                patch.object(service, "_is_cdp_endpoint_ready", return_value=True),
+                patch.object(service, "_is_endpoint_owned", return_value=False),
+                patch.object(profile_store, "get_profile", return_value=profile),
+                patch(
+                    "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver"
+                ) as mock_cls,
+                pytest.raises(RuntimeError, match="occupied by another CDP endpoint"),
+            ):
                 await getattr(service, "_ensure_managed_driver_started")()
 
         mock_cls.assert_not_called()
@@ -626,13 +623,19 @@ def test_ensure_managed_driver_started_replaces_stale_driver() -> None:
         new_driver.start.return_value = "http://127.0.0.1:9333"
         profile_store = getattr(service, "_profile_store")
 
-        with patch.object(profile_store, "get_profile", return_value=profile), patch.object(
-            profile_store,
-            "upsert_profile",
-            side_effect=lambda browser_profile, select=False: browser_profile,
-        ), patch(
-            "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
-            return_value=new_driver,
+        with (
+            patch.object(service, "_is_cdp_endpoint_ready", return_value=False),
+            patch.object(BrowserService, "_allocate_free_port", return_value=9333),
+            patch.object(profile_store, "get_profile", return_value=profile),
+            patch.object(
+                profile_store,
+                "upsert_profile",
+                side_effect=lambda browser_profile, select=False: browser_profile,
+            ),
+            patch(
+                "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
+                return_value=new_driver,
+            ),
         ):
             await getattr(service, "_ensure_managed_driver_started")()
 
@@ -667,14 +670,21 @@ def test_ensure_runtime_ready_refreshes_mcp_binding_after_managed_browser_restar
         new_driver.start.return_value = "http://127.0.0.1:9333"
         profile_store = getattr(service, "_profile_store")
 
-        with patch.object(profile_store, "get_profile", return_value=profile), patch.object(
-            profile_store,
-            "upsert_profile",
-            side_effect=lambda browser_profile, select=False: browser_profile,
-        ), patch(
-            "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
-            return_value=new_driver,
-        ), patch.object(service, "_refresh_mcp_server_binding", AsyncMock()) as refresh_binding:
+        with (
+            patch.object(service, "_is_cdp_endpoint_ready", return_value=False),
+            patch.object(BrowserService, "_allocate_free_port", return_value=9333),
+            patch.object(profile_store, "get_profile", return_value=profile),
+            patch.object(
+                profile_store,
+                "upsert_profile",
+                side_effect=lambda browser_profile, select=False: browser_profile,
+            ),
+            patch(
+                "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
+                return_value=new_driver,
+            ),
+            patch.object(service, "_refresh_mcp_server_binding", AsyncMock()) as refresh_binding,
+        ):
             await service.ensure_runtime_ready()
 
         refresh_binding.assert_awaited_once()
@@ -748,21 +758,29 @@ def test_existing_profile_browser_binary_is_cleared_for_auto_detection() -> None
         new_driver.start.return_value = "http://127.0.0.1:9333"
         profile_store = getattr(service, "_profile_store")
 
-        with patch.dict(os.environ, {}, clear=True), patch.object(
-            service,
-            "_resolve_existing_cdp_profile",
-            return_value=None,
-        ), patch.object(
-            profile_store,
-            "get_profile",
-            return_value=profile,
-        ), patch.object(
-            profile_store,
-            "upsert_profile",
-            side_effect=lambda browser_profile, select=False: browser_profile,
-        ), patch(
-            "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
-            return_value=new_driver,
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                service,
+                "_resolve_existing_cdp_profile",
+                return_value=None,
+            ),
+            patch.object(service, "_is_cdp_endpoint_ready", return_value=False),
+            patch.object(BrowserService, "_allocate_free_port", return_value=9333),
+            patch.object(
+                profile_store,
+                "get_profile",
+                return_value=profile,
+            ),
+            patch.object(
+                profile_store,
+                "upsert_profile",
+                side_effect=lambda browser_profile, select=False: browser_profile,
+            ),
+            patch(
+                "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
+                return_value=new_driver,
+            ),
         ):
             await service._ensure_managed_driver_started()
 

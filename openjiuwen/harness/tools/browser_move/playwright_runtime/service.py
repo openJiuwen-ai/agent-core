@@ -18,6 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import urlparse
 from urllib.request import urlopen
 
 from openjiuwen.core.common.logging import logger
@@ -38,6 +39,7 @@ from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 from ..drivers.managed_browser import (
     ManagedBrowserDriver,
     _default_chrome_user_data_dir,
+    _endpoint_port,
     allocate_free_port,
     is_managed_endpoint_owned,
 )
@@ -628,9 +630,9 @@ class BrowserService:
             return False
         return False
 
-    def _is_endpoint_owned(self, profile: BrowserProfile) -> bool:
+    def _is_endpoint_owned(self, profile: BrowserProfile, endpoint: Optional[str] = None) -> bool:
         """Report whether a ready CDP endpoint belongs to this managed profile."""
-        return is_managed_endpoint_owned(profile)
+        return is_managed_endpoint_owned(profile, endpoint=endpoint)
 
     def _resolve_existing_cdp_profile(self) -> Optional[BrowserProfile]:
         # A keyed instance must only ever reuse a browser whose profile name
@@ -663,7 +665,7 @@ class BrowserService:
                 continue
             # A ready port is not proof of ownership: a foreign Chromium host
             # can hold the same port after a fixed-port collision.
-            if not self._is_endpoint_owned(profile):
+            if not self._is_endpoint_owned(profile, endpoint):
                 continue
             try:
                 self._profile_store.upsert_profile(profile, select=True)
@@ -737,12 +739,17 @@ class BrowserService:
         if not endpoint:
             endpoint = f"http://{host}:{int(profile.debug_port)}"
         if self._is_cdp_endpoint_ready(endpoint):
-            if self._is_endpoint_owned(profile):
+            if self._is_endpoint_owned(profile, endpoint):
+                parsed = urlparse(endpoint)
+                if parsed.hostname:
+                    profile.host = parsed.hostname
+                parsed_port = _endpoint_port(endpoint, profile.debug_port)
+                if parsed_port > 0:
+                    profile.debug_port = parsed_port
+                profile.cdp_url = endpoint
                 return
             if explicit_port is not None:
-                raise RuntimeError(
-                    f"Managed browser port {explicit_port} is occupied by another CDP endpoint"
-                )
+                raise RuntimeError(f"Managed browser port {explicit_port} is occupied by another CDP endpoint")
         elif explicit_port is not None:
             return
         profile.debug_port = self._allocate_free_port()
@@ -791,7 +798,7 @@ class BrowserService:
         if self._driver_mode != "managed":
             return False
         previous_endpoint = self._configured_cdp_endpoint()
-        reusable_profile = self._resolve_existing_cdp_profile()
+        reusable_profile = await asyncio.to_thread(self._resolve_existing_cdp_profile)
         if reusable_profile is not None:
             replaced_driver = False
             if self._should_replace_managed_driver(reusable_profile):
@@ -805,8 +812,7 @@ class BrowserService:
         if self._managed_driver is not None:
             ready = await asyncio.to_thread(self._managed_driver.is_endpoint_ready)
             if ready and (
-                self._managed_driver.owns_process
-                or await asyncio.to_thread(self._managed_driver.is_endpoint_owned)
+                self._managed_driver.owns_process or await asyncio.to_thread(self._managed_driver.is_endpoint_owned)
             ):
                 return False
             await self._stop_managed_driver()
@@ -823,7 +829,7 @@ class BrowserService:
         ):
             profile = self._build_managed_profile()
         else:
-            self._prepare_existing_managed_profile(profile, explicit_port)
+            await asyncio.to_thread(self._prepare_existing_managed_profile, profile, explicit_port)
         configured_binary = self._configured_browser_binary()
         profile.browser_binary = configured_binary
         self._profile_store.upsert_profile(profile, select=True)

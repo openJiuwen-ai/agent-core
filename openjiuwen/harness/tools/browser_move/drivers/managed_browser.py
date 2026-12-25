@@ -175,6 +175,14 @@ def allocate_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _endpoint_port(endpoint: str, fallback: int = 0) -> int:
+    try:
+        port = int(urlparse(str(endpoint or "")).port or 0)
+    except ValueError:
+        port = 0
+    return port or int(fallback or 0)
+
+
 def _probe_cdp_payload(endpoint: str) -> Optional[dict]:
     base = str(endpoint or "").strip().rstrip("/")
     if not base:
@@ -215,11 +223,65 @@ def _cmdline_has_token(cmdline: str, token: str) -> bool:
         if index < 0:
             return False
         end = index + len(token)
-        if (index == 0 or cmdline[index - 1].isspace()) and (
-            end == len(cmdline) or cmdline[end].isspace()
-        ):
+        if (index == 0 or cmdline[index - 1].isspace()) and (end == len(cmdline) or cmdline[end].isspace()):
             return True
         start = index + 1
+
+
+def _windows_process_command_lines(port_flag: str) -> list[str]:
+    powershell_bin = shutil.which("powershell") or shutil.which("pwsh")
+    if not powershell_bin:
+        return []
+    script = (
+        "$items = @(Get-CimInstance Win32_Process | "
+        f"Where-Object {{ $_.CommandLine -like '*{port_flag}*' }} | "
+        "ForEach-Object { $_.CommandLine }); "
+        "ConvertTo-Json -InputObject $items -Compress"
+    )
+    try:
+        result = subprocess.run(
+            [powershell_bin, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            check=False,
+            timeout=15,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    if result.returncode != 0:
+        return []
+    try:
+        payload = json.loads(result.stdout.strip() or "[]")
+    except ValueError:
+        return []
+    if isinstance(payload, str):
+        payload = [payload]
+    elif isinstance(payload, dict):
+        payload = [payload]
+    return [str(item).strip() for item in payload or [] if str(item).strip()]
+
+
+def _posix_process_command_lines(port_flag: str) -> list[str]:
+    for args in (["ps", "-ww", "-ax", "-o", "command="], ["ps", "-ww", "-eo", "args="]):
+        ps_bin = shutil.which(args[0])
+        if not ps_bin:
+            continue
+        try:
+            result = subprocess.run(
+                [ps_bin, *args[1:]],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if result.returncode == 0:
+            lines = [line for line in result.stdout.splitlines() if port_flag in line]
+            if lines:
+                return lines
+    return []
 
 
 def _process_command_lines_for_port(port: int) -> list[str]:
@@ -228,75 +290,28 @@ def _process_command_lines_for_port(port: int) -> list[str]:
         return []
     port_flag = f"--remote-debugging-port={port}"
     if os.name == "nt":
-        powershell_bin = shutil.which("powershell") or shutil.which("pwsh")
-        if not powershell_bin:
-            return []
-        script = (
-            "$items = @(Get-CimInstance Win32_Process | "
-            f"Where-Object {{ $_.CommandLine -like '*{port_flag}*' }} | "
-            "ForEach-Object { $_.CommandLine }); "
-            "ConvertTo-Json -InputObject $items -Compress"
-        )
-        try:
-            result = subprocess.run(
-                [powershell_bin, "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True,
-                text=True,
-                errors="ignore",
-                timeout=15,
-            )
-        except Exception:  # noqa: BLE001
-            return []
-        if result.returncode != 0:
-            return []
-        try:
-            payload = json.loads(result.stdout.strip() or "[]")
-        except ValueError:
-            return []
-        if isinstance(payload, str):
-            payload = [payload]
-        elif isinstance(payload, dict):
-            payload = [payload]
-        return [str(item).strip() for item in payload or [] if str(item).strip()]
-
-    for args in (["ps", "-ax", "-o", "command="], ["ps", "-eo", "args="]):
-        ps_bin = shutil.which(args[0])
-        if not ps_bin:
-            continue
-        try:
-            result = subprocess.run([ps_bin, *args[1:]], capture_output=True, text=True, timeout=10)
-        except Exception:  # noqa: BLE001
-            continue
-        if result.returncode == 0:
-            return [line for line in result.stdout.splitlines() if port_flag in line]
-    return []
+        return _windows_process_command_lines(port_flag)
+    return _posix_process_command_lines(port_flag)
 
 
-def is_managed_endpoint_owned(profile: BrowserProfile) -> bool:
+def is_managed_endpoint_owned(profile: BrowserProfile, endpoint: Optional[str] = None) -> bool:
     """Return True only when the CDP endpoint is launched with this profile's user-data-dir.
 
     Readiness is not ownership: other Chromium apps (an Electron host included)
     also expose /json/version on the same port.
     """
-    endpoint = str(profile.cdp_url or "").strip().rstrip("/")
-    port = 0
-    if endpoint:
-        try:
-            port = int(urlparse(endpoint).port or 0)
-        except ValueError:
-            port = 0
-    if port <= 0:
-        port = int(profile.debug_port or 0)
+    raw_endpoint = str(endpoint or profile.cdp_url or "").strip().rstrip("/")
+    port = _endpoint_port(raw_endpoint, profile.debug_port)
     if port <= 0:
         return False
-    if not endpoint:
+    if not raw_endpoint:
         host = (profile.host or "127.0.0.1").strip() or "127.0.0.1"
-        endpoint = f"http://{host}:{port}"
+        raw_endpoint = f"http://{host}:{port}"
     raw_dir = str(profile.user_data_dir or "").strip()
     if not raw_dir:
         return False
     expected_dir = _normalize_for_match(str(Path(raw_dir).expanduser()))
-    payload = _probe_cdp_payload(endpoint)
+    payload = _probe_cdp_payload(raw_endpoint)
     if not _endpoint_ready(payload) or _is_electron_payload(payload):
         return False
     port_flag = f"--remote-debugging-port={port}"
@@ -330,7 +345,7 @@ class ManagedBrowserDriver:
 
     def is_endpoint_owned(self) -> bool:
         """Return True only when the CDP endpoint belongs to this managed profile."""
-        return is_managed_endpoint_owned(self.profile)
+        return is_managed_endpoint_owned(self.profile, endpoint=self.cdp_endpoint)
 
     def _reallocate_port(self) -> None:
         self.profile.debug_port = allocate_free_port()
@@ -431,10 +446,8 @@ class ManagedBrowserDriver:
             deadline = time.time() + max(1.0, float(timeout_s))
             while time.time() < deadline:
                 if self._process.poll() is not None:
-                    self._owns_process = False
-                    raise RuntimeError(
-                        f"Managed browser process exited early with code {self._process.returncode}"
-                    )
+                    last_error = f"Managed browser process exited early with code {self._process.returncode}"
+                    break
                 if self._is_endpoint_ready():
                     if self.is_endpoint_owned():
                         return self.cdp_endpoint
@@ -444,10 +457,7 @@ class ManagedBrowserDriver:
                     break
                 time.sleep(0.25)
             else:
-                self._owns_process = False
-                raise RuntimeError(
-                    f"Managed browser CDP endpoint not ready after {timeout_s:.1f}s: {self.cdp_endpoint}"
-                )
+                last_error = f"Managed browser CDP endpoint not ready after {timeout_s:.1f}s: {self.cdp_endpoint}"
 
             self.stop(wait_timeout_s=2.0)
             if not allow_port_reallocation:
