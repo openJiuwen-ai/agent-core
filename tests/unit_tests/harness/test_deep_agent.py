@@ -36,7 +36,7 @@ from openjiuwen.core.single_agent.rail.base import (
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.harness import Workspace, create_deep_agent
-from openjiuwen.harness.deep_agent import DeepAgent
+from openjiuwen.harness.deep_agent import DeepAgent, _classify_round_error
 from openjiuwen.harness.observability.rail import AgentObservabilityRail
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.rails._multimodal import should_enable_read_image_multimodal
@@ -2213,4 +2213,22 @@ def test_create_subagent_wrapper_hooks_preserve_parent_session_id(tmp_path: Path
         assert mock_browser.call_args.kwargs["parent_session_id"] == "root-1"
     finally:
         DeepAgent.create_subagent = orig_cls_method  # type: ignore[method-assign]
+
+
+def test_classify_round_error_detects_rate_limit_in_message() -> None:
+    """Error messages containing 429/rate_limit signals are classified as rate_limit."""
+    assert _classify_round_error(RuntimeError("openai api error: status 429, rate limit")) == "rate_limit"
+
+
+def test_classify_round_error_follows_cause_chain() -> None:
+    """Rate-limit cause nested via exception chaining is still detected."""
+    cause = RuntimeError("upstream rate_limit")
+    wrapped = RuntimeError("round failed")
+    wrapped.__cause__ = cause
+    assert _classify_round_error(wrapped) == "rate_limit"
+
+
+def test_classify_round_error_falls_back_to_round_execution_error() -> None:
+    """Unrelated exceptions should still fold to round_execution_error."""
+    assert _classify_round_error(RuntimeError("something unrelated")) == "round_execution_error"
 

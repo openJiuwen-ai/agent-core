@@ -98,6 +98,37 @@ from openjiuwen.harness.task_loop.task_loop_event_handler import (
     TaskLoopEventHandler,
 )
 from openjiuwen.harness.tools import SessionToolkit, is_free_search_enabled, is_paid_search_enabled
+
+# Signals used to detect rate-limit errors that have been folded into a generic
+# ``round_execution_error`` exception.  We check the exception type name, message
+# and the full ``__cause__`` chain so that wrapped 429/rate_limit errors are
+# still recognized.
+_RATE_LIMIT_ERROR_SIGNALS = (
+    "rate_limit",
+    "ratelimit",
+    "rate limit",
+    "too many requests",
+    "429",
+)
+
+
+def _classify_round_error(exc: BaseException) -> str:
+    """Classify an interaction round failure into a structured error code.
+
+    The primary use case is to recover the original ``rate_limit`` cause from
+    round-level ``except Exception`` wrappers, preventing downstream consumers
+    from falling back to ``service_unavailable``.
+    """
+    exc_to_check: Optional[BaseException] = exc
+    while exc_to_check is not None:
+        exc_type_name = type(exc_to_check).__name__.lower()
+        exc_str = str(exc_to_check).lower()
+        combined = f"{exc_type_name} {exc_str}"
+        if any(signal in combined for signal in _RATE_LIMIT_ERROR_SIGNALS):
+            return "rate_limit"
+        exc_to_check = getattr(exc_to_check, "__cause__", None)
+    return "round_execution_error"
+
 from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.schema.interaction import (
@@ -3182,10 +3213,10 @@ class DeepAgent(BaseAgent):
             self.save_state(session)
             self.clear_state(session)
             return RoundOutcome(next_work=next_work)
-        except Exception:
+        except Exception as exc:
             logger.exception("[DeepAgent] interaction round execution failed")
             return RoundOutcome(
-                error_code="round_execution_error",
+                error_code=_classify_round_error(exc),
                 error_message="interaction round execution failed",
             )
         finally:
@@ -4071,11 +4102,11 @@ class DeepAgent(BaseAgent):
                 )
         except asyncio.CancelledError:
             logger.info("[DeepAgent] round cancelled")
-        except Exception:
+        except Exception as exc:
             logger.exception("[DeepAgent] round execution failed")
             self._emit_interaction_event(
                 InteractionEvent.execution_error(
-                    code="round_execution_error",
+                    code=_classify_round_error(exc),
                     message="round execution failed",
                 )
             )
