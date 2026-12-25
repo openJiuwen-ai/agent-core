@@ -162,9 +162,9 @@ author_email: chengshuo5@huawei.com
 
    **计划与事件**：backend `prepare_call` 返回计划，引擎将其放入 dict 子类的属性，不改原始 options 和 `call_signature`。`AGENT_STARTED` 沿用 `agent_template`、`display_name`、实际 CLI 等已有字段，前端沿用专家星标。不添加专家来源展示字段；来源与模板修订只供后端解析、会话锁定和 journal 恢复校验。
 
-   **恢复与多轮**：journal 保存不含部署凭据的 `worker_identity`。缓存读取前按当前目录重新核验模板来源、绑定上下文、修订、CLI 与模型身份；不可验证的旧专家记录要求新 run，普通 worker 记录保持兼容。会话成功或已经提交的调用锁定身份，后续 send/notify 不得切换；同一会话串行发送。fork 继承引用、独立建锁，三方分支延迟到实际发送预检后物化，重试复用已确认的分支指针。尚无运行态的空会话允许先 fork，真实发送再校验。
+   **恢复与多轮**：journal 保存不含部署凭据的 `worker_identity`。缓存读取前按当前目录重新核验模板来源、绑定上下文、修订、CLI 与模型身份；不可验证的旧专家记录要求新 run，普通 worker 记录保持兼容。重放成功记录或保留已打开的专家会话时锁定身份；首轮失败后，原生会话和已提交的外部会话仍保留身份，未提交的外部会话可由后端丢弃，后续 send/notify 不得切换；同一会话串行发送。fork 继承引用、独立建锁，三方分支延迟到实际发送预检后物化，重试复用已确认的分支指针。尚无运行态的空会话允许先 fork，真实发送再校验。
 
-   本期不提供 AI 同事调用、查询、创建或任务调度。实现与离线验证见 [F_20261222_1722_swarmflow-expert-catalog-targets](../../features/F_20261222_1722_swarmflow-expert-catalog-targets.md)。
+   实现与离线验证见 [F_20261222_1722_swarmflow-expert-catalog-targets](../../features/F_20261222_1722_swarmflow-expert-catalog-targets.md)。
 
 
 ## Resume Journal 持久化（`run_swarmflow`）

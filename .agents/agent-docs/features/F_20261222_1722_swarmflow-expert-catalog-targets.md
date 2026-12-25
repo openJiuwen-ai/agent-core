@@ -10,15 +10,14 @@ modules:
 files:
   - openjiuwen/agent_teams/agent/agent_configurator.py
   - openjiuwen/agent_teams/rails/team_context.py
-  - openjiuwen/agent_teams/schema/events.py
   - openjiuwen/agent_teams/tools/tool_expert.py
   - openjiuwen/agent_teams/tools/locales/descs/cn/workflow/swarmflow.md
   - openjiuwen/agent_teams/tools/locales/descs/en/workflow/swarmflow.md
   - openjiuwen/agent_teams/workflow/
   - tests/unit_tests/agent_teams/workflow/test_expert_targets.py
   - tests/unit_tests/agent_teams/workflow/test_worker_backend.py
-designs: []
-design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次方案移植；本仓未跟踪的旧方案草稿不作为本次有效契约，也不随本次提交。
+designs:
+  - D-20261218-1029-swarmflow-standalone-experts
 ---
 
 # SwarmFlow 运行时专家目录与来源身份
@@ -27,9 +26,9 @@ design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次
 
 日期：2026-12-22。Refs: #2829。
 
-本次将 JiuwenSwarm 本地 `.venv/Lib/site-packages/openjiuwen` 中与专家解析、执行计划和来源事件有关的改动移植到 core 源码。以本次确认的引用规则为准；旧版只支持绑定团裸成员名的限制由本记录替代。有效契约维护于 [S_18](../specs/agent_teams/S_18_swarmflow-engine-and-worker.md)。已有三方执行链的历史实现和证据见 [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md)，其中仅绑定团的范围说明不再适用。
+本次将 JiuwenSwarm 本地 `.venv/Lib/site-packages/openjiuwen` 中与专家解析、执行计划和恢复校验有关的改动移植到 core 源码。引用规则与方案设计见 [D-20261218-1029-swarmflow-standalone-experts](../designs/proposals/D-20261218-1029-swarmflow-standalone-experts/design.md)，有效契约维护于 [S_18](../specs/agent_teams/S_18_swarmflow-engine-and-worker.md)。已有三方执行链的历史实现和证据见 [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md)；其早期绑定限制由当前设计和契约取代。
 
-不移植安装包中无关的可靠性扩展、任务校验、会议事件等版本差异。AI 同事委派与三方 Harness 实际响应模型展示问题不在本次范围。
+不移植安装包中无关的可靠性扩展、任务校验、会议事件等版本差异。三方 Harness 实际响应模型展示问题不在本次范围。
 
 ## 实际决策
 
@@ -37,8 +36,8 @@ design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次
 - 模板解析复用 `ExpertTemplateResolver`，通过宿主 `ExpertCatalog` 按需读取，不反向依赖 JiuwenSwarm；团成员无需另装成独立包。预装成员声明团来源，避免将同名团成员误判为独立专家。成功结果在 run 内按来源缓存，并发读取共享一次加载；失败不缓存。
 - 运行计划与脚本 options 分离，包含来源身份、模板修订、人设及运行时/模型计划。模板选择原生或已启用的三方 Harness，三方继续复用既有执行器、技能合并、预算和清理；缺 SDK、未启用或互斥参数在执行前失败。模板不能扩大团队的 Codex 审批/沙箱策略。
 - journal 增加 `worker_identity`，恢复时重新解析当前目录并比较来源、绑定上下文、修订、运行时和模型身份。不以同名替换旧目标；旧专家记录无法证明身份时要求新 run，普通 worker 的旧记录维持原语义。
-- 多轮发送串行化，首个成功或已提交的调用锁定专家身份；后续 send/notify 不能切换来源或模型。fork 独立建锁，延迟物化三方分支，并保存分支凭据以供失败重试。尚无运行态的空会话仍可先 fork，实际发送时再校验。
-- 专家规范名、团名、来源类型与来源标识从 engine progress 透传到 `WorkflowProgressTeamEvent`；中英文工具正文告诉 Leader 使用现有 `view_experts` / `view_expert_groups` 查名称。
+- 多轮发送串行化，重放成功记录或保留已打开的专家会话时锁定身份，包括首轮失败后仍保留的原生会话和已提交的外部会话；后续 send/notify 不能切换来源或模型。fork 独立建锁，延迟物化三方分支，并保存分支凭据以供失败重试。尚无运行态的空会话仍可先 fork，实际发送时再校验。
+- 专家展示沿用 `agent_template` 和 `display_name`，不新增来源事件字段；中英文工具正文告诉 Leader 使用现有 `view_experts` / `view_expert_groups` 查名称。
 
 ## 拒绝的方案
 
@@ -46,7 +45,7 @@ design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次
 
 不把执行计划写进 options 或签名，也不通过显示名猜来源，否则同名独立专家与团成员会互相覆盖。失败不自动换专家，不为了执行节点创建真实团队队友。
 
-不在 core 导入 JiuwenSwarm，不接入尚未交付的 AI 同事查询、创建或调度。
+不在 core 导入 JiuwenSwarm。
 
 ## 验证
 
@@ -58,7 +57,7 @@ design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次
 
 覆盖裸名与显式来源、绑定/未绑定 × 原生/Codex/Claude 模板、同名来源隔离、团成员来源事件、并发一次加载、失败后重查、模板修订核验、真实脚本入口执行与 journal 重放不再派单，以及原有会话/fork/取消/预算/权限接线。空会话 fork 的运行态回归曾失败，已修正后纳入上述通过结果；新增 fixture 目录名与 manifest 名不一致的测试问题也已修正。两条警告来自既有 anyio/pytest 兼容及旧测试字符串转义。
 
-文档同步已运行 `sync_documents.py --document`，本次索引新增行来自生成器；同步器同时试图删除旧目录区块和去重旧条目，这些无关删除已撤回，仅保留本次新增行。不修改未跟踪的旧设计稿，也不宣称全仓索引完全等同生成结果。后续全仓 `--check` 返回 1，报告 44 项，包括保留旧索引造成的生成差异及旧跨仓链接缺失；未自动扩大范围清理这些资料。
+文档同步已运行 `sync_documents.py --document`，本次索引新增行来自生成器；同步器同时试图删除旧目录区块和去重旧条目，这些无关删除已撤回，仅保留本次新增行。后续全仓 `--check` 返回 1，报告 44 项，包括保留旧索引造成的生成差异及旧跨仓链接缺失；未自动扩大范围清理这些资料。
 
 按 `jw-review` 对当前工作区自检：核对宿主目录仅注入 Leader、共享 infra 传递团名、预装来源、engine 无业务导入、三方模型计划/恢复、事件 schema 与中英文说明。无独立代理检视或线上验收结论。安装包旧测试结果不作为当前候选通过证据。
 
@@ -69,7 +68,7 @@ design_note: 依据用户已确认并在 JiuwenSwarm 虚拟环境调试的本次
 
 ## 2026-12-22 展示字段收简
 
-用户要求前端沿用原有专家星标，取消本次为详细悬浮说明新增的四个展示字段。删除 engine progress、团队事件 schema、转换器中的 `expert_name/expert_group/expert_origin/expert_source`，同时删除仅供这些字段使用的 `describe_agent_identity` 与 `expert_progress_fields`。本条替代上文关于额外来源事件的实现描述；已有 `agent_template` / `display_name` 继续驱动前端标识。
+用户要求前端沿用原有专家星标，取消本次为详细悬浮说明新增的四个展示字段。删除 engine progress、团队事件 schema、转换器中的 `expert_name/expert_group/expert_origin/expert_source`，同时删除仅供这些字段使用的 `describe_agent_identity` 与 `expert_progress_fields`。已有 `agent_template` / `display_name` 继续驱动前端标识。
 
 内部运行计划和 journal 的来源身份仍用于同名专家隔离、会话锁定及恢复校验，保留这些实际执行数据，不再投影到消息。同步清理 JiuwenSwarm 的宿主透传、状态缓存、压缩摘要和本地安装包/overlay，core 不导入宿主代码。清理后重跑同一组源码回归：662 项通过（37.73 秒，2 条既有警告）；JiuwenSwarm 宿主及本地补丁 196 项通过（16.21 秒）。测试断言已有专家标识仍传递，四个展示字段不再出现在事件中；目录解析与 journal 重放覆盖继续通过。
 

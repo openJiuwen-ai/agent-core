@@ -57,6 +57,12 @@ generated: true
 
 ## agent-teams
 
+### 开发前 (proposals)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261218-1029-swarmflow-standalone-experts](proposals/D-20261218-1029-swarmflow-standalone-experts/design.md) | SwarmFlow 独立专家与第三方 Harness 接入方案 | draft | wangcan103 | core | 2026-12-24 |
+
 ### 开发后 (archive)
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
@@ -424,6 +430,12 @@ generated: true
 <a id="module-swarmflow"></a>
 
 ## swarmflow
+
+### 开发前 (proposals)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261218-1029-swarmflow-standalone-experts](proposals/D-20261218-1029-swarmflow-standalone-experts/design.md) | SwarmFlow 独立专家与第三方 Harness 接入方案 | draft | wangcan103 | core | 2026-12-24 |
 
 ### 开发后 (archive)
 
