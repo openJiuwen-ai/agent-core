@@ -36,11 +36,18 @@ class LogManager:
     _initialized = False
     _default_logger_class: Optional[Type[LoggerProtocol]] = None
     _selected_backend: Optional[str] = None
+    _default_logger_class_explicit = False
 
     @classmethod
     def set_default_logger_class(cls, logger_class: Type[LoggerProtocol]) -> None:
-        """Set default logger class"""
+        """Set default logger class.
+
+        The class set here is remembered until :meth:`reset` is called, so that a later backend
+        switch does not replace it. Classes merely derived from a backend are re-derived on every
+        resolution instead, so a failed initialization cannot leave a stale class behind.
+        """
         cls._default_logger_class = logger_class
+        cls._default_logger_class_explicit = True
 
     @classmethod
     def initialize(cls, backend: Optional[str] = None) -> None:
@@ -55,15 +62,13 @@ class LogManager:
 
         cls._selected_backend = backend.strip().lower() if isinstance(backend, str) and backend.strip() else None
         log_config = cls._get_log_config()
-        resolved_backend = cls._selected_backend
-        if resolved_backend is None and log_config is not None and hasattr(log_config, "get_backend"):
-            resolved_backend = log_config.get_backend()  # type: ignore[assignment,no-any-return]
+        resolved_backend = cls._resolve_backend()
 
         default_logger_class = cls._get_default_logger_class(resolved_backend)
 
         if log_config:
             all_configs: Dict[str, Dict[str, Any]] = log_config.get_all_configs(  # type: ignore[attr-defined]
-                backend=cls._selected_backend
+                backend=resolved_backend
             )
             for log_type, config in all_configs.items():  # type: ignore[misc]
                 if log_type not in cls._loggers:
@@ -221,12 +226,13 @@ class LogManager:
             cls.initialize()
 
         if log_type not in cls._loggers:
-            default_logger_class = cls._get_default_logger_class()
             log_config = cls._get_log_config()
+            resolved_backend = cls._resolve_backend()
+            default_logger_class = cls._get_default_logger_class(resolved_backend)
 
             if log_config:
                 config = log_config.get_custom_config(  # type: ignore[attr-defined]
-                    log_type, backend=cls._selected_backend
+                    log_type, backend=resolved_backend
                 )
             else:
                 raise RuntimeError(f"LogConfig not available. Cannot create logger for '{log_type}'.")
@@ -262,6 +268,7 @@ class LogManager:
         cls._loggers = {}
         cls._initialized = False
         cls._default_logger_class = None
+        cls._default_logger_class_explicit = False
         cls._selected_backend = None
         try:
             from openjiuwen.core.common.logging import reset_lazy_loggers
@@ -277,10 +284,22 @@ class LogManager:
 
     @classmethod
     def _get_default_logger_class(cls, backend: Optional[str] = None) -> Type[LoggerProtocol]:
-        resolved_backend = backend or cls._get_configured_backend()
+        resolved_backend = backend or cls._resolve_backend()
 
-        if resolved_backend:
+        if resolved_backend and not cls._default_logger_class_explicit:
+            # Derived from the backend, so re-derive on every call: a class cached before a failed
+            # initialize() must not outlive that failure and pair with a config of another backend.
             cls._default_logger_class = cls._get_logger_class_for_backend(resolved_backend)
+        elif resolved_backend and cls._is_builtin_logger_class(cls._default_logger_class):
+            # An explicitly set builtin class pins the backend it belongs to; pairing it with the
+            # config of another backend would silently lose sinks (e.g. DefaultLogger + loguru).
+            backend_logger_class = cls._get_logger_class_for_backend(resolved_backend)
+            if cls._default_logger_class is not backend_logger_class:
+                raise RuntimeError(
+                    f"Logger class set by set_default_logger_class() is incompatible with backend "
+                    f"'{resolved_backend}': expected {backend_logger_class.__name__}, "
+                    f"got {cls._default_logger_class.__name__}."  # type: ignore[union-attr]
+                )
 
         if cls._default_logger_class is None:
             try:
@@ -292,11 +311,36 @@ class LogManager:
         return cls._default_logger_class
 
     @classmethod
+    def _resolve_backend(cls) -> Optional[str]:
+        """
+        Resolve the effective logging backend from a single source.
+
+        Explicitly selected backend (initialize(backend=...)) wins; otherwise fall back to the
+        backend declared in the logging config. Logger class resolution and logger config
+        building must both use this value, so that a logger never ends up with a class from one
+        backend and a config from another.
+        """
+        return cls._selected_backend or cls._get_configured_backend()
+
+    @classmethod
     def _get_configured_backend(cls) -> Optional[str]:
         log_config = cls._get_log_config()
         if log_config is None or not hasattr(log_config, "get_backend"):
             return None
         return log_config.get_backend()  # type: ignore[no-any-return]
+
+    @classmethod
+    def _is_builtin_logger_class(cls, logger_class: Optional[Type[LoggerProtocol]]) -> bool:
+        """Tell whether ``logger_class`` is one of the builtin backend implementations."""
+        if logger_class is None:
+            return False
+        for backend_name in ("default", "loguru"):
+            try:
+                if cls._get_logger_class_for_backend(backend_name) is logger_class:
+                    return True
+            except RuntimeError:
+                continue
+        return False
 
     @classmethod
     def _get_logger_class_for_backend(cls, backend: str) -> Type[LoggerProtocol]:
