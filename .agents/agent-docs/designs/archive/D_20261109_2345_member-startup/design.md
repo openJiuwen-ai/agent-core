@@ -56,7 +56,7 @@ Leader 可以先登记成员，等到有任务或消息时再启动。专家成�
 | 按需启动 | 自主模式建图成功后尝试启动，Leader 轮末补偿。 | 启动路径用原子状态转换认领成员，启动回调构造运行时并建立订阅。 |
 | 输入投递 | 启动后的邮箱和任务巡视按当前模式投递工作。 | 空 query 跳过首轮用户输入，成员从真实消息、任务提醒或适用的恢复路径继续。 |
 
-- **登记时固化专家配置。** 启动读取成员行，避免在每次启动时重新定位专家包或选择最新模板。能力快照仍引用包内文件，保留资源依赖。 [F_125 的取舍](../../../features/agent_teams/F_125_team-expert-catalog-and-spawn.md#决策)
+- **登记时固化专家配置。** 启动读取成员行，避免在每次启动时重新定位专家包或选择最新模板。能力快照仍引用包内文件，保留资源依赖。 [F_125 的取舍](../../../feature-impl/F_20261020_team-expert-catalog-and-spawn.md#决策)
 - **建图和启动分别结算。** 自主任务已经写入后，再尽力启动成员。启动失败仍保留任务，轮末补偿可再次尝试。 [F_84 的方案](../../../features/agent_teams/F_84_task-creation-starts-members.md#方案)
 
 ## 5. 详细设计
@@ -123,7 +123,7 @@ Leader 轮末正常进入空闲时，由 `_reconcile_member_startup()` 聚合检
 
 直接实施记录及历史验证证据
 
-- [F_125 专家目录与成员登记](../../../features/agent_teams/F_125_team-expert-catalog-and-spawn.md)
+- [F_125 专家目录与成员登记](../../../feature-impl/F_20261020_team-expert-catalog-and-spawn.md)
 - [F_81 AgentTemplate 快照加载](../../../features/agent_teams/F_81_agent-template-snapshot-loading.md) 对应成员重建时的快照解析、基础 Rail 初始化和模板热挂载。
 - [F_84 创建任务后启动与轮末补偿](../../../features/agent_teams/F_84_task-creation-starts-members.md)
 - [spawn 只在首启注入初始消息，recover/resume 不再自动 send](../../../features/agent_teams/F_33_spawn-first-start-message-injection.md)。首启占位符移除、空 query 门控与重启避免重放。将私有 prompt 作为首启 query 属于历史阶段，当前使用身份上下文。

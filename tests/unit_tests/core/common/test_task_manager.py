@@ -8,6 +8,7 @@ Unit tests for CoroutineTaskManager
 import asyncio
 import gc
 import logging
+import time
 
 import pytest
 import pytest_asyncio
@@ -810,6 +811,39 @@ class TestWaitMethods:
 
         results = await manager.wait_group("grp")
         assert len(results) == 3
+
+    @pytest.mark.asyncio
+    async def test_wait_group_timeout(self, manager):
+        """wait_group raises TimeoutError when the group outlives the timeout"""
+        release = asyncio.Event()
+
+        async def blocked():
+            await release.wait()
+            return "done"
+
+        async with manager.task_group():
+            await manager.create_task(blocked(), group="slow")
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await manager.wait_group("slow", timeout=0.2)
+            elapsed = time.monotonic() - start
+            assert elapsed < 1.0
+            release.set()
+
+    @pytest.mark.asyncio
+    async def test_wait_group_finishes_within_timeout(self, manager):
+        """wait_group returns results when the group finishes before the timeout"""
+
+        async def produce(val):
+            await asyncio.sleep(0.05)
+            return val
+
+        async with manager.task_group():
+            await manager.create_task(produce(1), group="fast")
+            await manager.create_task(produce(2), group="fast")
+            results = await manager.wait_group("fast", timeout=2.0)
+
+        assert sorted(results) == [1, 2]
 
     @pytest.mark.asyncio
     async def test_wait_group_partial_failure(self, manager):

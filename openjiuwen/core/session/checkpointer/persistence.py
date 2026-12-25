@@ -68,7 +68,10 @@ from openjiuwen.core.session.checkpointer.step_storage import (
     encode_structured_value,
     loads_typed_with_fallback,
 )
-from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
+from openjiuwen.core.session.constants import (
+    FORCE_DEL_WORKFLOW_STATE_KEY,
+    WORKFLOW_STATE_CLEANUP_DISABLED_REASON,
+)
 from openjiuwen.core.session.checkpointer.base import Checkpointer
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.internal.workflow import NodeSession
@@ -1241,7 +1244,7 @@ class PersistenceCheckpointer(Checkpointer):
                 raise build_error(
                     StatusCode.CHECKPOINTER_PRE_WORKFLOW_EXECUTION_ERROR,
                     workflow=workflow_id,
-                    reason="workflow state exists but non-interactive input and cleanup is disabled"
+                    reason=WORKFLOW_STATE_CLEANUP_DISABLED_REASON
                 )
 
     async def post_workflow_execute(self, session: BaseSession, result, exception):

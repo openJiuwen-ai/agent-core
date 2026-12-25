@@ -10,6 +10,7 @@ Configuration for a vision-capable model used by image tools.
 - **base_url** (str, optional): Base URL. Default: `https://api.openai.com/v1`.
 - **model** (str, optional): Model name. Default: `gpt-4.1-mini`.
 - **max_retries** (int, optional): Maximum retry count. Default: `3`.
+- **verify_ssl** (bool, optional): Whether to verify HTTPS certificates. Set to `False` to disable verification (`from_env` reads `VISION_SSL_VERIFY`; `false` disables it). Default: `True`.
 
 ### classmethod from_env
 
@@ -18,7 +19,7 @@ Configuration for a vision-capable model used by image tools.
 from_env() -> VisionModelConfig
 ```
 
-Create a `VisionModelConfig` from environment variables (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, etc.).
+Create a `VisionModelConfig` from environment variables (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, etc.). `VISION_SSL_VERIFY` (default `true`) controls whether HTTPS certificates are verified.
 
 **Returns**:
 

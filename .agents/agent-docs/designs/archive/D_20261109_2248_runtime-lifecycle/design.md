@@ -196,18 +196,18 @@ Web/TUI 组合 Team 与工作流控制入口的历史设计见[SDD-0018 §4.6 �
 
 直接实施记录及历史验证证据
 
-- [F_03 公共生命周期入口收敛](../../../features/agent_teams/F_03_drop-factory-lifecycle-wrappers.md)
-- [F_06 团队名与旧会话恢复](../../../features/agent_teams/F_06_name-old-session-recover.md)
-- [F_05 生命周期收尾迁移](../../../features/agent_teams/F_05_lifecycle-finalize-relocation.md)
-- [F_10 临时团队清理后关流](../../../features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md)
+- [F_03 公共生命周期入口收敛](../../../feature-impl/F_20260509_drop-factory-lifecycle-wrappers.md)
+- [F_06 团队名与旧会话恢复](../../../feature-impl/F_20260513_name-old-session-recover.md)
+- [F_05 生命周期收尾迁移](../../../feature-impl/F_20260512_lifecycle-finalize-relocation.md)
+- [F_10 临时团队清理后关流](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md)
 - [F_81 显式解散边界](../../../features/agent_teams/F_81_disband-requires-explicit-intent.md)
 
-[F_01 的 Session 绑定状态](../../../features/agent_teams/F_01_coordination-protocol-cleanup.md#session-绑定状态)仅用于说明会话 ID 和会话对象的绑定范围。后续若调整运行入口、恢复或清理条件，按第 6 节的职责和第 8 节的通过条件核对，实际实施与验证记录归关联 F。
+[F_01 的 Session 绑定状态](../../../feature-impl/F_20260509_coordination-protocol-cleanup.md#session-绑定状态)仅用于说明会话 ID 和会话对象的绑定范围。后续若调整运行入口、恢复或清理条件，按第 6 节的职责和第 8 节的通过条件核对，实际实施与验证记录归关联 F。
 
 ### 实施归属补充
 
-- [Coordination Protocol Cleanup](../../../features/agent_teams/F_01_coordination-protocol-cleanup.md)。协调层在 `EventBus.start()` 绑定唤醒回调，`SessionManager` 分别处理绑定、释放和解绑。
-- [Leader Member Status Tracking](../../../features/agent_teams/F_11_leader-member-status-tracking.md)。运行装配建立成员句柄。成员行缺失时状态写入返回 false；仅实际状态变更走既有事件发布路径。
+- [Coordination Protocol Cleanup](../../../feature-impl/F_20260509_coordination-protocol-cleanup.md)。协调层在 `EventBus.start()` 绑定唤醒回调，`SessionManager` 分别处理绑定、释放和解绑。
+- [Leader Member Status Tracking](../../../feature-impl/F_20260514_leader-member-status-tracking.md)。运行装配建立成员句柄。成员行缺失时状态写入返回 false；仅实际状态变更走既有事件发布路径。
 
 当前实现入口 [session_manager.py](../../../../../openjiuwen/agent_teams/agent/session_manager.py) · [event_bus.py](../../../../../openjiuwen/agent_teams/agent/coordination/event_bus.py) · [team_agent.py](../../../../../openjiuwen/agent_teams/agent/team_agent.py) · [member.py](../../../../../openjiuwen/agent_teams/agent/member.py)。
 
@@ -215,12 +215,12 @@ Web/TUI 组合 Team 与工作流控制入口的历史设计见[SDD-0018 §4.6 �
 
 - [F_74 Leader 成员活动与团队空闲](../../../features/agent_teams/F_74_leader-member-activity-and-team-idle.md)
 - [F_77 团队空闲要求任务板结清](../../../features/agent_teams/F_77_team-idle-requires-a-settled-task-board.md)
-- [F_07 团队完成事件](../../../features/agent_teams/F_07_team-completion-events.md)
+- [F_07 团队完成事件](../../../feature-impl/F_20260514_team-completion-events.md)
 - [F_21 团队完成后自动暂停](../../../features/agent_teams/F_21_team-completion-auto-pause.md)
 - [原 Team 空闲、完成与自动暂停 D](../D_20261109_2238_idle-completion/design.md)保留原设计与验证条件。
 
-- F_10 的决策第 1、2 节说明[清理成功同步置位](../../../features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md#1-在-clean_team-完成处同步置位而非依赖-teamcleanedevent-事件)和[轮末关流](../../../features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md#2-round-end-判断作为最高优先级终止条件)。
-- F_02 的 [TeamOutputSchema](../../../features/agent_teams/F_02_member-attributed-streaming.md#teamoutputschema新增)及[决策第 4 节](../../../features/agent_teams/F_02_member-attributed-streaming.md#4-none-sentinel-不跨成员传播)说明成员输出归属和结束哨兵的边界。
+- F_10 的决策第 1、2 节说明[清理成功同步置位](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md#1-在-clean_team-完成处同步置位而非依赖-teamcleanedevent-事件)和[轮末关流](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md#2-round-end-判断作为最高优先级终止条件)。
+- F_02 的 [TeamOutputSchema](../../../feature-impl/F_20260509_member-attributed-streaming.md#teamoutputschema新增)及[决策第 4 节](../../../feature-impl/F_20260509_member-attributed-streaming.md#4-none-sentinel-不跨成员传播)说明成员输出归属和结束哨兵的边界。
 
 成员工作流的生命周期对照见 [Teammate SwarmFlow 编排 D（SDD-0031）](../../proposals/D_20261027_teammate-swarmflow-orchestration/design.md#3-run-生命周期与控制面)，历史验证见[Teammate SwarmFlow 实施记录](../../../features/agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md#验证结论)。
 

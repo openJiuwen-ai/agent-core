@@ -1,5 +1,10 @@
 # Agent Teams
 
+新 F 直接平铺于仓库根 `.agents/agent-docs/feature-impl/`，使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）；存量 F 在对应迁移批次前保留原位置、编号和入口。现行建档遵循根 `AGENTS.md`，原有关系声明保持。
+
+现有 `features/` 及业务目录中的 F 在对应迁移批次前保留原稿、旧路径和阅读入口，维护旧稿不强制迁移或重编号。迁移时保持稳定 ID、署名／邮箱、原时间精度和原 designs／modules／files，固定原 Git 路径、revision／blob／SHA256 并建立直接迁移映射。本文现有历史 F 链接仍指向实际旧位置；新目录不推断 D 所属、双链或模块关系。
+
+
 多智能体团队协作子系统。一个 Leader + 若干 Teammate，通过消息总线与任务数据库协同完成复杂任务。
 
 本文件是本模块的入口索引。深入细节时跳转到：
@@ -129,7 +134,7 @@ customizer 后处理）。
 | `tool_approval_rail.py` | `TeamToolApprovalRail`：teammate 调工具时通过消息向 leader 申请审批的中断 rail（`enable_permissions=False` 时使用） |
 | `team_tool_rail.py` / `team_plan_mode_rail.py` | `TeamToolRail`（协同工具注册；注册前对每张卡片 `declare_team_tool_direct`，成员开了渐进式工具暴露时协作工具仍直达，F_123）/ `TeamPlanModeRail`（plan mode 提示叠加） |
 | `team_goal_rail.py` | `TeamGoalRail`（manifest `core.team.goal`，仅开了 goal 的非 leader 成员挂）：`claim_task(claimed)` 成功后把该任务立为成员的 goal；完成工具（`claim_task(completed)` / `member_complete_task`）在任务落库**之前**过评估，不通过则工具不执行并把剩余工作作为工具结果返回。工具本身一行未改——外部 CLI 成员经 MCP 复用同一批工具，它们没有 harness。见 F_20261110_1922 |
-| `team_skill_use_rail.py` | `TeamSkillUseRail(SkillUseRail)` + `create_team_skill_use_rail`：Skill 实体唯一存放于 `paths.global_skills_dir()`，成员/团队各自只有一份 `skills-visibility.json`。**只覆写两个方法**——`_filter_skills`（先按声明重算 allow/deny 再调 `super()`）与 `_build_skills_snapshot_signature`（把合成后的授权本身并进签名，否则授权变了库里没动、提示词不刷新），另加 `get_skills_for_session` 复查（session 基线是持久化状态）。**单 agent 的 `harness/rails/skills/skill_use_rail.py` 一字未改**：team 行为靠继承 + `agent_configurator` 把 `skills=[]`/`enable_skill_discovery=False` 写进 `build_spec` 关掉通用 rail。见 F_79 |
+| `team_skill_use_rail.py` | `TeamSkillUseRail(SkillUseRail)` + `create_team_skill_use_rail`：Skill 实体唯一存放于 `paths.global_skills_dir()`，成员/团队各自只有一份 `skills-visibility.json`。覆写 `_filter_skills`（先按声明重算 allow/deny 再调 `super()`）、`_build_skills_snapshot_signature`（把合成后的授权本身并进签名，否则授权变了库里没动、提示词不刷新），以及 `fork_for_agent`（返回仍持有同一 `visibility_provider` 的 team rail，避免子代理丢掉成员授权）。另加 `get_skills_for_session` 复查（session 基线是持久化状态）。team 行为靠继承 + `agent_configurator` 把 `skills=[]`/`enable_skill_discovery=False` 写进 `build_spec` 关掉通用 rail。见 F_79 |
 | `elements.py` | 7 个 team rail 的 `@harness_element` 工厂 + `ConstructionInput`（`core.team.tool`/`core.team.policy`/`core.team.workspace`/`core.team.tool_approval`/`core.team.plan_mode`/`core.team.reliability`/`core.team.skill_use`/`core.team.observability`）。agent span 的 `core.observability` 是 harness 内置，不在这里声明。**没有 `core.team.permission`**——`TeamPermissionRail` 由平台（jiuwenswarm）自己挂，`enable_permissions=True` 时替代 `TeamToolApprovalRail`，agent_teams 下不声明它 |
 | `team_context.py` | `TeamHandleKey` + accessor + `inject_team_handles`：team live handle 经 `BuildContext.extras` 的 key 常量 + 类型化读取。rail 不缓存——需跨重建存活的状态（如 `reliability_components`）作为复用对象注入，由每轮新建的 rail 包装 |
 | `builtin_elements.py` | openjiuwen 内置 `core.*` rail/tool（`core.task_planning`/`core.skill_use`/`core.web_search` 等）名字常量的**薄再导出**——声明的真身已上移到 `harness/manifest/builtin_elements.py`，本文件只为保持既有 import 路径（对象 `is`-一致） |
@@ -238,7 +243,7 @@ Messager 是点对点 + broadcast 的统一抽象，**任何直接新建 socket 
 
 三种交互视角（`GodViewMessage` / `OperatorMessage` / `HumanAgentMessage`）+ `UserInbox` / `HumanAgentInbox` 的实现层，所有 HITT runtime 表面（`enable_hitt` 分层开关、人类成员来源、一致性约束、运行约束）也落在这里。
 
-Bridge Agent 把外部独立 agent（claudecode / codex / openclaw / hermes 等）以"团队成员"形式接入：`bridge_protocol.py` 定义纯文本 `BridgeProtocolAdapter`（connect / relay / close），`BridgeMemberSpec(TeamMemberSpec)` 子类 + `enable_bridge` 是 capability ceiling，dynamic spawn 走 `spawn_bridge_agent` 工具；bridge avatar 本地是完整 teammate，远程做实际工作，框架在 mailbox 路径自动转发原消息给远程并把回复组合进 avatar context（参见 `agent/coordination/handlers/message.py:_bridge_deliverable_for`）。详见 `.agents/agent-docs/features/agent_teams/F_07_bridge-agent.md`。
+Bridge Agent 把外部独立 agent（claudecode / codex / openclaw / hermes 等）以"团队成员"形式接入：`bridge_protocol.py` 定义纯文本 `BridgeProtocolAdapter`（connect / relay / close），`BridgeMemberSpec(TeamMemberSpec)` 子类 + `enable_bridge` 是 capability ceiling，dynamic spawn 走 `spawn_bridge_agent` 工具；bridge avatar 本地是完整 teammate，远程做实际工作，框架在 mailbox 路径自动转发原消息给远程并把回复组合进 avatar context（参见 `agent/coordination/handlers/message.py:_bridge_deliverable_for`）。详见 `.agents/agent-docs/feature-impl/F_20260513_bridge-agent.md`。
 
 详见 [`interaction/AGENTS.md`](interaction/AGENTS.md)。
 
@@ -416,7 +421,7 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
 所以本节的强制约束**只限于** `openjiuwen/agent_teams/` 子树，不上推到仓库其它模块。
 
 **前置铁律——文档先是设计的输入，才是提交的产出。** 动手改任何代码设计**之前**，先
-`grep` + 读相关的 `.agents/agent-docs/specs/agent_teams/S_NN_*`（现有契约 / 不变量 / 边界）与 `.agents/agent-docs/features/F_YYYYMMDD_HHMM_*`
+`grep` + 读相关的 `.agents/agent-docs/specs/agent_teams/S_NN_*`（现有契约 / 不变量 / 边界）与 `.agents/agent-docs/feature-impl/F_YYYYMMDD_HHMM_*`
 （为什么长这样、当初拒绝了哪些方案），拿它们校准方案——spec 说"系统是什么样"、feature 说
 "为什么这么改"，先读才不会撞坏既有契约、也不会重蹈已被拒绝的方案。方案定了**当场**同步改掉
 对应 S / F，让文档和方案一起成形。**先码后档、拖到提交前才补文档是把流程做反了**：那样文档
@@ -425,11 +430,11 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
 
 三条强制约束，提交时必查：
 
-1. **每次特性更新必须归档 feature 文档，且 `feat` 改动的特性代码、测试代码、文档拆成三个连续提交**：在 `.agents/agent-docs/features/`
+1. **每次特性更新必须归档 feature 文档，且 `feat` 改动的特性代码、测试代码、文档拆成三个连续提交**：在 `.agents/agent-docs/feature-impl/`
    下新增一份 `F_YYYYMMDD_HHMM_<slug>.md`，记录决策、拒绝的方案、验证基线、已知遗留。commit message 只写
    what，feature 文档负责写 why / why-not。`feat` 改动落地顺序**固定为三个紧邻的提交**——提交 1 落特性代码
    （`feat(swarm): ...`），提交 2 落本次新增/改动的单测（`test(swarm): ...`），提交 3
-   落本次涉及的全部文档：`.agents/agent-docs/features/F_YYYYMMDD_HHMM_*.md` 新增 + 下面 #2 要求的 `.agents/agent-docs/specs/agent_teams/S_NN_*.md`
+   落本次涉及的全部文档：`.agents/agent-docs/feature-impl/F_YYYYMMDD_HHMM_*.md` 新增 + 下面 #2 要求的 `.agents/agent-docs/specs/agent_teams/S_NN_*.md`
    修订（`docs(swarm): ...`）。特性代码、测试、文档不再混进同一次 commit——既不让大段文档 diff 淹没
    代码评审，也让测试改动独立可审，还避免文档归档拖延导致设计上下文随时间漂移。
    **只有 `feat` 拆**：`fix` / `refactor` / `perf` 等其它类型的改动，代码、测试、文档（含 `.agents/agent-docs/bugfix/agent_teams/B_YYYYMMDD_HHMM_*.md`、
@@ -466,4 +471,4 @@ footer 用 `Refs: #<issue>` 格式关联 issue。issue 号若无法从当前上�
 
 **只有 `feat` 改动拆提交**：涉及 `.agents/agent-docs/features/agent_teams/F_*` / `.agents/agent-docs/specs/agent_teams/S_*` 文档更新的 `feat` 改动，特性代码、测试代码、文档拆成三个连续提交（提交 1 特性代码 `feat(swarm)`，提交 2 单测 `test(swarm)`，提交 3 文档 `docs(swarm)`），细则见上文「设计文档归档与双向同步」约束 #1。`fix` / `refactor` 等其它类型一律不拆，代码、测试、文档合并为一个对应 type 的提交。
 
-新 F 文档直接放 `.agents/agent-docs/features/`，模块以 frontmatter modules 标注；历史子目录通过 features/INDEX.md 定位。作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 自动同步索引。
+新 F 文档直接放 `.agents/agent-docs/feature-impl/`，模块以 frontmatter modules 标注；历史记录继续通过原索引定位，迁移完成后使用 feature-impl/INDEX.md。作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 自动同步索引。

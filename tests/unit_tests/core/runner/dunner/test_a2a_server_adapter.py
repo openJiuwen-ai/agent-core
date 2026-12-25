@@ -1,22 +1,39 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+from contextlib import contextmanager
+
 import pytest
 
+from openjiuwen.core.runner import Runner
 from openjiuwen.core.runner.drunner import server_adapter as server_adapter_module
 from openjiuwen.core.runner.drunner.server_adapter import create_server_adapter
 from openjiuwen.core.runner.drunner.server_adapter.agent_adapter import AgentAdapter
-from openjiuwen.core.runner.runner_config import RunnerConfig, set_runner_config
-from openjiuwen.extensions.a2a.a2a_server_adapter import A2AServerAdapter
+from openjiuwen.core.runner.runner_config import (
+    DEFAULT_RUNNER_CONFIG,
+    RunnerConfig,
+    get_runner_config,
+    set_runner_config,
+)
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.extensions.a2a.a2a_server_adapter import A2AServerAdapter
 
 
 class TestA2AServerAdapter:
+    @staticmethod
+    @contextmanager
+    def _isolated_runner_config():
+        original_config = get_runner_config()
+        try:
+            set_runner_config(RunnerConfig())
+            yield
+        finally:
+            set_runner_config(original_config)
+
     @pytest.fixture(autouse=True)
     def reset_runner_config(self):
-        set_runner_config(RunnerConfig())
-        yield
-        set_runner_config(RunnerConfig())
+        with self._isolated_runner_config():
+            yield
 
     def test_agent_adapter_should_skip_a2a_server_adapter_when_disabled(self, monkeypatch):
         created = {}
@@ -318,3 +335,27 @@ class TestA2AServerAdapter:
 
         assert created["mq_stopped"] is True
         assert created["a2a_stopped"] is True
+
+
+@pytest.mark.asyncio
+async def test_reset_runner_config_restores_original_config_after_teardown():
+    """Fixture teardown must restore the prior runner config instead of leaving Pulsar active."""
+    previous_config = get_runner_config()
+    baseline_config = DEFAULT_RUNNER_CONFIG.model_copy(deep=True)
+    set_runner_config(baseline_config)
+    try:
+        with TestA2AServerAdapter._isolated_runner_config():
+            assert get_runner_config().distributed_mode is True
+            set_runner_config(RunnerConfig(enable_a2a=True))
+
+        restored = get_runner_config()
+        assert restored is baseline_config
+        assert restored.distributed_mode is False
+
+        await Runner.start()
+        try:
+            assert get_runner_config().distributed_mode is False
+        finally:
+            await Runner.stop()
+    finally:
+        set_runner_config(previous_config)

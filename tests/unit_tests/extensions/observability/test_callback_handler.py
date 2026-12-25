@@ -12,6 +12,7 @@ import pytest
 from tests.test_logger import logger
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.trace import Span, StatusCode, set_span_in_context
 from pydantic import BaseModel
 
@@ -45,6 +46,7 @@ from openjiuwen.extensions.observability.semconv import (
     GEN_AI_INPUT_MESSAGES,
     GEN_AI_OPERATION_NAME,
     GEN_AI_OUTPUT_MESSAGES,
+    GEN_AI_PROVIDER_NAME,
     GEN_AI_REQUEST_MODEL,
     GEN_AI_REQUEST_STREAM,
     GEN_AI_RESPONSE_FINISH_REASONS,
@@ -68,6 +70,11 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_GEN_AI_RESPONSE_PROVIDER_METADATA,
     OJ_GEN_AI_RESPONSE_PROMPT_TOKEN_IDS,
     OJ_INFERENCE_ID,
+    OJ_MODEL_REQUEST_BODY,
+    OJ_MODEL_REQUEST_DISPATCH_SEQUENCE,
+    OJ_MODEL_REQUEST_FAILURE_REASON,
+    OJ_MODEL_REQUEST_MANAGEMENT,
+    OJ_MODEL_REQUEST_OPERATION_STATUS,
     OJ_REQUEST_ID,
     OJ_REQUEST_NUMBER,
     OJ_RUN_ID,
@@ -155,6 +162,153 @@ def test_llm_span_omits_unknown_request_model(monkeypatch: pytest.MonkeyPatch) -
     span.end()
     root.end()
     provider.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_provider", [ProviderType.OpenAI, " OpenAI "])
+async def test_agent_hint_dispatch_creates_compact_model_request_span(model_provider: str) -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("model-request-test")
+    reset_state()
+    root = tracer.start_span(
+        "agent.root",
+        attributes={OJ_TRACE_ROOT: True, GEN_AI_CONVERSATION_ID: "session-a"},
+    )
+    set_root_span(root, session_id="session-a")
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="model-request-test"),
+        tracer=tracer,
+    )
+
+    try:
+        await handler.on_llm_request_dispatched(
+            dispatch_id="dispatch-1",
+            model_name="affinity-model",
+            model_provider=model_provider,
+            request_body={
+                "model": "affinity-model",
+                "stream": False,
+                "agent_hint": {
+                    "session_id": "session-a",
+                    "context_management": {
+                        "manage_request": True,
+                        "edits": [{"type": "offload", "target": "session"}],
+                    },
+                },
+            },
+        )
+        assert all(
+            span.attributes.get(OJ_TRAJECTORY_RECORD_KIND) != "model_request"
+            for span in exporter.get_finished_spans()
+        )
+        await handler.on_llm_request_completed(
+            dispatch_id="dispatch-1",
+            op_status=True,
+        )
+    finally:
+        root.end()
+        clear_root_span(session_id="session-a", expected_span=root)
+        reset_state()
+        provider.shutdown()
+
+    request_span = next(
+        span for span in exporter.get_finished_spans()
+        if span.attributes.get(OJ_TRAJECTORY_RECORD_KIND) == "model_request"
+    )
+    assert request_span.attributes[GEN_AI_CONVERSATION_ID] == "session-a"
+    assert request_span.attributes[GEN_AI_PROVIDER_NAME] == "openai"
+    assert request_span.attributes[OJ_MODEL_REQUEST_DISPATCH_SEQUENCE] == 1
+    assert request_span.attributes[OJ_MODEL_REQUEST_MANAGEMENT] is True
+    assert request_span.attributes[OJ_MODEL_REQUEST_OPERATION_STATUS] is True
+    assert OJ_MODEL_REQUEST_FAILURE_REASON not in request_span.attributes
+    assert json.loads(request_span.attributes[OJ_MODEL_REQUEST_BODY]) == {
+        "model": "affinity-model",
+        "stream": False,
+        "agent_hint": {
+            "session_id": "session-a",
+            "context_management": {
+                "manage_request": True,
+                "edits": [{"type": "offload", "target": "session"}],
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_failed_agent_hint_management_completion_records_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="model-request-failure-test"),
+        tracer=provider.get_tracer("model-request-failure-test"),
+    )
+
+    # The two callbacks can run within one system clock tick.
+    now_ns = 1_000_000_000
+    monkeypatch.setattr("opentelemetry.sdk.trace.time_ns", lambda: now_ns)
+    try:
+        await handler.on_llm_request_dispatched(
+            dispatch_id="dispatch-failed",
+            request_body={
+                "model": "affinity-model",
+                "stream": False,
+                "agent_hint": {
+                    "session_id": "session-a",
+                    "context_management": {
+                        "manage_request": True,
+                        "edits": [{"type": "prefetch", "target": "session"}],
+                    },
+                },
+            },
+        )
+        now_ns += 1_000_000
+        await handler.on_llm_request_completed(
+            dispatch_id="dispatch-failed",
+            op_status=False,
+            fail_reason="cache not found",
+        )
+    finally:
+        provider.shutdown()
+
+    request_span = next(
+        span for span in exporter.get_finished_spans()
+        if span.attributes.get(OJ_TRAJECTORY_RECORD_KIND) == "model_request"
+    )
+    assert request_span.attributes[OJ_MODEL_REQUEST_OPERATION_STATUS] is False
+    assert request_span.attributes[OJ_MODEL_REQUEST_FAILURE_REASON] == "cache not found"
+    assert request_span.status.status_code is StatusCode.ERROR
+    assert request_span.end_time - request_span.start_time == 1_000_000
+
+
+@pytest.mark.asyncio
+async def test_plain_dispatch_does_not_create_model_request_span() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="plain-request-test"),
+        tracer=provider.get_tracer("plain-request-test"),
+    )
+
+    try:
+        await handler.on_llm_request_dispatched(
+            model_name="plain-model",
+            model_provider="OpenAI",
+            request_body={
+                "model": "plain-model",
+                "stream": True,
+            },
+        )
+    finally:
+        provider.shutdown()
+
+    assert all(
+        span.attributes.get(OJ_TRAJECTORY_RECORD_KIND) != "model_request"
+        for span in exporter.get_finished_spans()
+    )
 
 
 def test_usage_does_not_fallback_to_legacy_cache_fields() -> None:
@@ -1119,7 +1273,8 @@ async def test_unified_and_legacy_llm_terminals_each_end_exactly_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_internal_probe_callback_flow_does_not_create_trajectory_span() -> None:
+@pytest.mark.parametrize("with_agent_hint", [False, True])
+async def test_internal_probe_callback_flow_does_not_create_trajectory_span(with_agent_hint: bool) -> None:
     exporter = InMemorySpanExporter()
     runtime = ObservabilityRuntime()
     runtime.initialize(
@@ -1145,6 +1300,12 @@ async def test_internal_probe_callback_flow_does_not_create_trajectory_span() ->
                 messages=[{"role": "user", "content": "image probe"}],
                 model="fake",
             )
+            if with_agent_hint:
+                await framework.trigger(
+                    LLMCallEvents.LLM_REQUEST_DISPATCHED,
+                    dispatch_id="probe-dispatch",
+                    request_body={"model": "fake", "agent_hint": {"session_id": "probe-session"}},
+                )
             await framework.trigger(
                 LLMCallEvents.LLM_INVOKE_OUTPUT,
                 result=AssistantMessage(content="red", finish_reason="stop"),

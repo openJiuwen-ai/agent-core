@@ -58,7 +58,7 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 | 流式 `team.completed` | 同一完成处理命中持久生命周期，且 Leader 流队列仍存在。 | Leader 先入队完成标记，再结束流。Runner 收尾后持久团队通常进入 `PAUSED`。 |
 
 - **空闲取自活动边沿。** 全员停止活动后再做一次任务板聚合查询，兼顾短暂轮间间隙和仍待推进的任务。代价是至少等待去抖窗口，任务板未结清时会放弃这次标记。
-- **整队完成由 Leader 独立评估。** 历史方案曾考虑收到 `TASK_LIST_DRAINED` 时只评估一次。最后一项任务落终态时，成员仍可能运行或持有未读输入，且随后转为可结算时任务板可能不再变化。保留周期评估，并在 Leader 轮末请求一次评估。 [F_07 方案取舍](../../../features/agent_teams/F_07_team-completion-events.md#拒绝的方案)
+- **整队完成由 Leader 独立评估。** 历史方案曾考虑收到 `TASK_LIST_DRAINED` 时只评估一次。最后一项任务落终态时，成员仍可能运行或持有未读输入，且随后转为可结算时任务板可能不再变化。保留周期评估，并在 Leader 轮末请求一次评估。 [F_07 方案取舍](../../../feature-impl/F_20260514_team-completion-events.md#拒绝的方案)
 - **关流与生命周期收尾各有责任方。** 完成处理器产出标记并关流，Runner 的收尾路径统一选择暂停或停止。调用方可以先读到完成标记，暂停状态则取决于收尾是否成功。
 
 ## 5. 详细设计
@@ -122,12 +122,12 @@ Runner 在流的 `finally` 中调用 `TeamRuntimeManager.finalize()`。常规持
 
 - [F_74 Leader 成员活动与团队空闲](../../../features/agent_teams/F_74_leader-member-activity-and-team-idle.md)
 - [F_77 团队空闲要求任务板结清](../../../features/agent_teams/F_77_team-idle-requires-a-settled-task-board.md)
-- [F_07 团队完成事件](../../../features/agent_teams/F_07_team-completion-events.md)
+- [F_07 团队完成事件](../../../feature-impl/F_20260514_team-completion-events.md)
 - [F_21 团队完成后自动暂停](../../../features/agent_teams/F_21_team-completion-auto-pause.md)
 
 章节背景
 
-- F_10 的决策第 1、2 节说明[清理成功同步置位](../../../features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md#1-在-clean_team-完成处同步置位而非依赖-teamcleanedevent-事件)和[轮末关流](../../../features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md#2-round-end-判断作为最高优先级终止条件)。
-- F_02 的 [TeamOutputSchema](../../../features/agent_teams/F_02_member-attributed-streaming.md#teamoutputschema新增)及[决策第 4 节](../../../features/agent_teams/F_02_member-attributed-streaming.md#4-none-sentinel-不跨成员传播)说明成员输出归属和结束哨兵的边界。
+- F_10 的决策第 1、2 节说明[清理成功同步置位](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md#1-在-clean_team-完成处同步置位而非依赖-teamcleanedevent-事件)和[轮末关流](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md#2-round-end-判断作为最高优先级终止条件)。
+- F_02 的 [TeamOutputSchema](../../../feature-impl/F_20260509_member-attributed-streaming.md#teamoutputschema新增)及[决策第 4 节](../../../feature-impl/F_20260509_member-attributed-streaming.md#4-none-sentinel-不跨成员传播)说明成员输出归属和结束哨兵的边界。
 
 后续如调整完成条件或收尾时序，按第 6 节的责任边界和第 8 节的通过条件验证，实际实施与验证记录归关联 F。

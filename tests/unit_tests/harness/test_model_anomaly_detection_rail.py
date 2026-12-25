@@ -135,9 +135,11 @@ async def test_repeated_stream_output_raises_model_error():
         await rail.inspect_stream_chunk(ctx, AssistantMessageChunk(reasoning_content="abc"))
 
     message = str(exc_info.value)
-    assert "LLM repeated stream output detected" in message
-    assert "field=reasoning_content" in message
-    assert f"repeat_count={_DEFAULT_ABC_REPEAT_COUNT}" in message
+    diagnostic = getattr(exc_info.value, "_template_message", "")
+    assert "检测到模型重复输出，已停止重试。" in message
+    assert "LLM repeated stream output detected" in diagnostic
+    assert "field=reasoning_content" in diagnostic
+    assert f"repeat_count={_DEFAULT_ABC_REPEAT_COUNT}" in diagnostic
 
 
 @pytest.mark.asyncio
@@ -152,9 +154,11 @@ async def test_single_char_repetition_raises_model_error():
         await rail.inspect_stream_chunk(ctx, AssistantMessageChunk(content="a"))
 
     message = str(exc_info.value)
-    assert "LLM repeated stream output detected" in message
-    assert "field=content" in message
-    assert "repeat_count=100" in message
+    diagnostic = getattr(exc_info.value, "_template_message", "")
+    assert "检测到模型重复输出，已停止重试。" in message
+    assert "LLM repeated stream output detected" in diagnostic
+    assert "field=content" in diagnostic
+    assert "repeat_count=100" in diagnostic
 
 
 @pytest.mark.asyncio
@@ -175,6 +179,26 @@ async def test_repeat_exception_retries_twice_then_resets():
     # Backoff applied before each retry (exact schedule).
     assert [call.kwargs["delay_seconds"] for call in ctx.request_retry.call_args_list] == [0.5, 1.0]
     assert rail.repeat_retry_count == 0
+
+
+@pytest.mark.asyncio
+async def test_localized_repeat_exception_still_retries():
+    rail = ModelAnomalyDetectionRail(
+        max_retries=1,
+        backoff_seconds=[0.0],
+        ui_language="en",
+    )
+    ctx = _make_ctx()
+    ctx.request_retry = MagicMock()
+    ctx.exception = build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        msg="model call failed, reason: Detected repeated model output; retries have stopped.",
+        error_msg="LLM repeated stream output detected: field=content",
+    )
+
+    await rail.on_model_exception(ctx)
+
+    ctx.request_retry.assert_called_once_with(delay_seconds=0.0)
 
 
 @pytest.mark.asyncio
@@ -265,7 +289,9 @@ async def test_rail_propagates_repeated_stream_output_after_retry_exhaustion():
     with pytest.raises(BaseError) as exc_info:
         await agent.invoke({"query": "loop always"}, _streaming=True)
 
-    assert "LLM repeated stream output detected" in str(exc_info.value)
+    diagnostic = getattr(exc_info.value, "_template_message", str(exc_info.value))
+    assert "LLM repeated stream output detected" in diagnostic
+    assert "检测到模型重复输出，已停止重试。" in str(exc_info.value)
     assert model.call_count == 3
 
 

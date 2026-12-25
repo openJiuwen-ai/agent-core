@@ -165,9 +165,9 @@ Team 可显式下发模式。当前 Team 的 Codex 专用成员构造在未设�
 - [F_09 认证回退作为协议能力（F_20261107_1732_harness-auth-fallback-as-a-protocol-capability）](../../../features/harness/F_09_auth-fallback-as-a-protocol-capability.md)。落实认证回退协议和共用骨架。
 
 - [F_99 DSH 启动能力适配](../../../features/agent_teams/F_99_dsh-composition-capabilities.md#已落地能力) 对应 §5.3 的启动时 MCP 装配。
-- [F_100 系统提示词模式](../../../features/agent_teams/F_100_harness-system-prompt-modes.md#接口) 对应 §5.3 的追加和替换行为。
+- [F_100 系统提示词模式](../../../feature-impl/F_20260911_harness-system-prompt-modes.md#接口) 对应 §5.3 的追加和替换行为。
 
-- [F_101 Portable Skills](../../../features/agent_teams/F_101_portable-skills-for-external-harnesses.md)落实 §5.3 的技能配置、启动前复制及冲突策略。
+- [F_101 Portable Skills](../../../feature-impl/F_20260911_portable-skills-for-external-harnesses.md)落实 §5.3 的技能配置、启动前复制及冲突策略。
 
 - [Harness F_05 Claude 投递回执与回合边界（F_20261107_1732_harness-claude-turn-boundary-from-delivery-receipts）](../../../features/harness/F_05_claude-turn-boundary-from-delivery-receipts.md) 对应 §5.1 的 `STEER` 消息标识与同一公共 Turn 的终态边界。
 
@@ -175,7 +175,7 @@ Team 可显式下发模式。当前 Team 的 Codex 专用成员构造在未设�
 
 - [F_95「固定 DSH 的外部 Turn 边界」](../../../features/agent_teams/F_95_dsh-external-harness-adapter.md#2-固定-dsh-的外部-turn-边界)和[「DSH SDK 保持 optional dependency」](../../../features/agent_teams/F_95_dsh-external-harness-adapter.md#4-dsh-sdk-保持-optional-dependency)记录首版 DSH 的回合定义与依赖边界。通用成员适配见 Team 外部 Harness 成员接入 D，当前 MCP 启动装配见 F_99。
 
-- [F_96 Provider 骨架与成员迁移](../../../features/agent_teams/F_96_protocol-harness-providers-and-member-migration.md#2-一个串行-turn-骨架)、[F_113 可选模型控制](../../../features/agent_teams/F_113_external-harness-builtin-model-selection.md#1-协议可选的-harnessmodelcontrolharness_protocol增量-minor) 及 [F_112 观测事件](../../../features/agent_teams/F_112_harness-protocol-trajectory-observation.md#1-协议modelrequestevent) 提供通用层细节，整份记录的实施归属见 [Team 外部 Harness 成员接入](../D_20261109_1431_external-harness-members/design.md)。
+- [F_96 Provider 骨架与成员迁移](../../../features/agent_teams/F_96_protocol-harness-providers-and-member-migration.md#2-一个串行-turn-骨架)、[F_113 可选模型控制](../../../feature-impl/F_20260918_external-harness-builtin-model-selection.md#1-协议可选的-harnessmodelcontrolharness_protocol增量-minor) 及 [F_112 观测事件](../../../feature-impl/F_20260917_harness-protocol-trajectory-observation.md#1-协议modelrequestevent) 提供通用层细节，整份记录的实施归属见 [Team 外部 Harness 成员接入](../D_20261109_1431_external-harness-members/design.md)。
 
 ### 实施归属补充
 

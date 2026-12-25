@@ -299,10 +299,11 @@ async def _exec_loaded(loaded, rt: Runtime) -> Any:
         raise
     except WorkflowAborted as exc:
         # Cooperative control signal: pause / early_return (edit & rerun) are
-        # resumable on the same run_id → pause record; stop is terminal → seal.
+        # resumable on the same run_id → pause record; stop / cancel are
+        # terminal → seal.
         if exc.reason in ("pause", "early_return"):
             await _write_pause_record(rt, pause_reason=exc.reason)
-        else:  # "stop"
+        else:  # "stop" / "cancel"
             await _write_seal_record(rt, terminal_status="stopped")
         raise
     except Exception as exc:
@@ -313,12 +314,13 @@ async def _exec_loaded(loaded, rt: Runtime) -> Any:
             message=f"Workflow failed, exception: {exc}"))
         raise
     except asyncio.CancelledError:
-        # controller.stop/pause cancels the task mid-LLM-call (no abort checkpoint
-        # was reached), so WorkflowAborted never fires and its record is never
-        # written. Seal a stop here so a later re-run forces a fresh run_id
-        # instead of resuming the terminated run. uncancel() lets the await
-        # below run to completion instead of re-raising immediately.
-        if rt.abort_event is not None and rt.abort_event.reason == "stop":
+        # controller.stop/pause/cancel cancels the task mid-LLM-call (no abort
+        # checkpoint was reached), so WorkflowAborted never fires and its record
+        # is never written. Seal a terminal stop/cancel here so a later re-run
+        # forces a fresh run_id instead of resuming the terminated run.
+        # uncancel() lets the await below run to completion instead of
+        # re-raising immediately.
+        if rt.abort_event is not None and rt.abort_event.reason in ("stop", "cancel"):
             task = asyncio.current_task()
             if task is not None:
                 task.uncancel()

@@ -3432,9 +3432,15 @@ def test_crlf_description_relocation_merge_does_not_mix_bare_lf(tmp_path: Path) 
     old_topic.mkdir(parents=True)
     new_topic.mkdir()
     (context_root / "description.md").write_bytes("# Context\r\n".encode())
-    (old_topic / "description.md").write_bytes("# 旧主题\r\n\r\n旧目录用户说明。\r\n".encode())
+    (old_topic / "description.md").write_bytes((
+        "# 旧主题\r\n\r\n旧目录用户说明。\r\n"
+        "<!-- personal-context:guidance:start -->\r\n旧指引\r\n<!-- personal-context:guidance:end -->\r\n"
+    ).encode())
     (old_topic / "页面.md").write_bytes("# 智能体记忆\r\n\r\n记忆与检索。\r\n".encode())
-    (new_topic / "description.md").write_bytes("# 新主题\r\n\r\n新目录用户说明。\r\n".encode())
+    (new_topic / "description.md").write_bytes((
+        "# 新主题\r\n\r\n新目录用户说明。\r\n"
+        "<!-- personal-context:guidance:start -->\r\n新指引\r\n<!-- personal-context:guidance:end -->\r\n"
+    ).encode())
     (new_topic / "保留页.md").write_bytes("# 智能体工具\r\n\r\n工具与工作流。\r\n".encode())
 
     context_pipeline._apply_context_reclustering(
@@ -3444,6 +3450,8 @@ def test_crlf_description_relocation_merge_does_not_mix_bare_lf(tmp_path: Path) 
     )
 
     merged = (new_topic / "description.md").read_bytes()
+    assert "旧指引".encode() not in merged
+    assert "新指引".encode() in merged
     assert "旧目录用户说明。".encode() in merged
     assert "新目录用户说明。".encode() in merged
     assert b"\r\n" in merged

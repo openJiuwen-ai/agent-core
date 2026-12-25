@@ -1,5 +1,10 @@
 # persistent_agent/docs
 
+新 F 直接平铺于仓库根 `.agents/agent-docs/feature-impl/`，使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）；存量 F 在对应迁移批次前保留原位置、编号和入口。现行建档遵循根 `AGENTS.md`，原有关系声明保持。
+
+现有 `features/` 及业务目录中的 F 在对应迁移批次前保留原稿、旧路径和阅读入口，维护旧稿不强制迁移或重编号。迁移时保持稳定 ID、署名／邮箱、原时间精度和原 designs／modules／files，固定原 Git 路径、revision／blob／SHA256 并建立直接迁移映射。本文现有历史 F 链接仍指向实际旧位置；新目录不推断 D 所属、双链或模块关系。
+
+
 本目录维护 Persistent Agent 的通用执行契约、整体设计、特性记录和开发计划。
 本文按 [Harness 公共文档规范](../../docs/AGENTS.md)的章节组织，通用要求引用相应章节，
 并保留本模块的目录、职责、架构确认和具体计划入口；代码行为以实现和测试为准。

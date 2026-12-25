@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import threading
+import uuid
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -78,6 +79,7 @@ from openjiuwen.core.foundation.llm.utils.request_encoding import create_encodin
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import json_arguments, sanitize_chat_request
 from openjiuwen.core.foundation.llm.utils.responses_transport import SharedResponsesClients
+from openjiuwen.core.foundation.llm.utils.shared_loop_clients import SharedLoopClients
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -414,19 +416,28 @@ def _parse_gateway_stream_line(
     )
 
 
+async def _close_async_openai_client(client: "openai.AsyncOpenAI") -> bool:
+    """Close an SDK client on the loop that owns its connections."""
+    try:
+        await client.close()
+    except Exception as exc:
+        logger.warning("Error closing cached AsyncOpenAI client: %s", exc)
+        return False
+    return True
+
+
 class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
     """OpenAI API client supporting GPT models and OpenAI-compatible services."""
     __client_name__ = [ProviderType.OpenAI.value]
     _PROTECTED_HEADERS = PROTECTED_HEADERS
     _MODEL_PARAM_RULES: tuple[ModelParamRule, ...] = _DEFAULT_MODEL_PARAM_RULES
 
-    # Process-wide cache of long-lived ``AsyncOpenAI`` clients, bucketed by
-    # tenant/connection config so different api_key/api_base never share a
-    # client. Each cached client keeps its own httpx keep-alive connection pool
-    # alive, so cache hits reuse established connections (no per-request
-    # build/close). Shared across subclasses (OpenRouter/DashScope/DeepSeek) on
-    # purpose: one cache per process.
-    _client_cache: Dict[Tuple, "openai.AsyncOpenAI"] = {}
+    # Async HTTP connections belong to their owner loop. Share across model
+    # instances and subclasses only within the same connection identity and loop.
+    _client_cache: SharedLoopClients["openai.AsyncOpenAI"] = SharedLoopClients(
+        _close_async_openai_client,
+        lambda client: client.is_closed(),
+    )
     # The Responses-mode cache, the one ResponsesModelClient holds. Both classes key
     # it by the same ``connection_key``, so ``aclose``/``aclose_connections``
     # here keep closing the Responses clients for a config as well.
@@ -556,6 +567,116 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         body.pop("extra_headers", None)
         return body
 
+    @staticmethod
+    def _agent_hint_request_snapshot(params: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+        """Return the compact wire view needed to replay one affinity request.
+
+        The OpenAI SDK accepts extension fields under ``extra_body`` but sends
+        them as top-level JSON.  Trajectories therefore store the actual wire
+        shape and intentionally omit messages, tools, headers and credentials.
+        """
+        agent_hint = params.get("agent_hint")
+        if not isinstance(agent_hint, Mapping):
+            extra_body = params.get("extra_body")
+            if isinstance(extra_body, Mapping):
+                agent_hint = extra_body.get("agent_hint")
+        if not isinstance(agent_hint, Mapping):
+            return None
+        return {
+            "model": params.get("model"),
+            "stream": bool(params.get("stream", False)),
+            "agent_hint": deepcopy(dict(agent_hint)),
+        }
+
+    async def _record_agent_hint_request_dispatch(self, params: Mapping[str, Any]) -> Optional[str]:
+        """Publish one best-effort event immediately before provider dispatch."""
+        snapshot = self._agent_hint_request_snapshot(params)
+        if snapshot is None:
+            return None
+        dispatch_id = uuid.uuid4().hex
+        try:
+            await trigger(
+                LLMCallEvents.LLM_REQUEST_DISPATCHED,
+                dispatch_id=dispatch_id,
+                model_name=snapshot.get("model"),
+                model_provider=self.model_client_config.client_provider,
+                request_body=snapshot,
+            )
+        except Exception as exc:
+            logger.warning("Failed to record agent_hint request dispatch: {}", exc)
+        return dispatch_id
+
+    async def _record_agent_hint_request_completion(
+            self,
+            dispatch_id: Optional[str],
+            *,
+            op_status: bool,
+            fail_reason: Optional[str] = None,
+    ) -> None:
+        """Close one best-effort management-request observation."""
+        if not dispatch_id:
+            return
+        try:
+            await trigger(
+                LLMCallEvents.LLM_REQUEST_COMPLETED,
+                dispatch_id=dispatch_id,
+                op_status=op_status,
+                fail_reason=fail_reason,
+            )
+        except Exception as exc:
+            logger.warning("Failed to record agent_hint request completion: {}", exc)
+
+    @staticmethod
+    def _response_extension(response: Any, field: str) -> Any:
+        """Read one OpenAI-compatible extension from dict or SDK response."""
+        if isinstance(response, Mapping):
+            return response.get(field)
+        value = getattr(response, field, None)
+        if value is not None:
+            return value
+        model_extra = getattr(response, "model_extra", None)
+        if isinstance(model_extra, Mapping) and field in model_extra:
+            return model_extra.get(field)
+        model_dump = getattr(response, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump()
+            except Exception:
+                dumped = None
+            if isinstance(dumped, Mapping):
+                return dumped.get(field)
+        return None
+
+    @classmethod
+    def _result_field(cls, result: Any, field: str) -> Any:
+        return cls._response_extension(result, field)
+
+    @classmethod
+    def _kv_cache_management_result(
+            cls,
+            response: Any,
+            *,
+            action: str,
+    ) -> tuple[bool, Optional[str]]:
+        """Validate the inference-side result for one management edit."""
+        hint_response = cls._response_extension(response, "agent_hint_response")
+        if hint_response is None:
+            return False, "missing agent_hint_response"
+        edit_results = cls._result_field(hint_response, "edit_results")
+        if not isinstance(edit_results, (list, tuple)):
+            return False, "missing agent_hint_response.edit_results"
+        matching = [
+            item for item in edit_results
+            if str(cls._result_field(item, "type") or "").lower() == action.lower()
+        ]
+        if not matching:
+            return False, f"missing {action} edit_result"
+        for item in matching:
+            if cls._result_field(item, "op_status") is not True:
+                reason = str(cls._result_field(item, "fail_reason") or "").strip()
+                return False, reason or f"provider reported {action} failure"
+        return True, None
+
     async def _iter_affinity_gateway_stream(
             self,
             params: dict,
@@ -580,6 +701,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 verify=verify,
                 timeout=final_timeout,
         ) as http_client:
+            await self._record_agent_hint_request_dispatch(body)
             async with http_client.stream("POST", url, headers=headers, json=body) as response:
                 if response.status_code != 200:
                     error_text = (await response.aread()).decode("utf-8", errors="replace")
@@ -916,6 +1038,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         last_error = None
         for attempt in range(attempts):
             async_client = None
+            dispatch_id = None
             try:
                 async_client = self._create_async_openai_client(timeout=timeout)
                 effective_timeout = (
@@ -923,10 +1046,32 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 )
                 if effective_timeout is not None:
                     params["timeout"] = effective_timeout
-                await async_client.chat.completions.create(**params)
-                return True
+                dispatch_id = await self._record_agent_hint_request_dispatch(params)
+                response = await async_client.chat.completions.create(**params)
+                succeeded, fail_reason = self._kv_cache_management_result(
+                    response,
+                    action=action,
+                )
+                await self._record_agent_hint_request_completion(
+                    dispatch_id,
+                    op_status=succeeded,
+                    fail_reason=fail_reason,
+                )
+                return succeeded
+            except asyncio.CancelledError:
+                await self._record_agent_hint_request_completion(
+                    dispatch_id,
+                    op_status=False,
+                    fail_reason="request cancelled",
+                )
+                raise
             except Exception as exc:
                 last_error = exc
+                await self._record_agent_hint_request_completion(
+                    dispatch_id,
+                    op_status=False,
+                    fail_reason=format_provider_exception(exc, include_exc_type=False),
+                )
                 if attempt < attempts - 1:
                     continue
             finally:
@@ -1177,14 +1322,8 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         if not self._use_shared_client():
             return self._build_async_openai_client(timeout=timeout)
 
-        # Shared path: build once per tenant/connection identity and reuse.
-        # Building is fully synchronous (no ``await``), so under a single-threaded
-        # asyncio event loop the get/build/set below is atomic and needs no lock.
-        key = self._client_cache_key()
-        client = self._client_cache.get(key)
-        if client is None:
+        def build() -> "openai.AsyncOpenAI":
             client = self._build_async_openai_client()
-            self._client_cache[key] = client
             llm_logger.info(
                 "Created shared long-lived AsyncOpenAI client.",
                 event_type=LogEventType.LLM_CALL_START,
@@ -1192,7 +1331,9 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 max_retries=0,
                 metadata=_async_client_log_context(client),
             )
-        return client
+            return client
+
+        return self._client_cache.get_or_create(self._client_cache_key(), build)
 
     def _build_async_openai_client(self, timeout: Optional[float] = None) -> "openai.AsyncOpenAI":
         """Build a fresh ``AsyncOpenAI`` client with its own httpx connection pool."""
@@ -1247,15 +1388,19 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         hot path: it tears down the shared client that other in-flight calls
         rely on. Covers both the Chat and the Responses caches.
         """
-        clients = list(cls._client_cache.values())
-        cls._client_cache.clear()
-
-        for client in clients:
-            try:
-                await client.close()
-            except Exception as e:  # pragma: no cover - defensive cleanup
-                logger.warning(f"Error closing cached AsyncOpenAI client: {e}")
+        await cls._client_cache.aclose()
         await cls._responses_client_cache.aclose()
+
+    @classmethod
+    async def aclose_current_loop(cls) -> None:
+        """Close only the Chat and Responses clients owned by this event loop."""
+        await cls._client_cache.aclose_current_loop()
+        await cls._responses_client_cache.aclose_current_loop()
+
+    @classmethod
+    def close_tasks_for_loop(cls, loop: asyncio.AbstractEventLoop) -> set[asyncio.Task]:
+        """Return model-client close tasks to preserve while the host cancels its loop tasks."""
+        return cls._client_cache.close_tasks_for_loop(loop) | cls._responses_client_cache.close_tasks_for_loop(loop)
 
     @classmethod
     async def aclose_connections(cls, configs: Iterable[ModelClientConfig]) -> None:
@@ -1267,22 +1412,12 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         removed/changed), so unrelated cached clients (used by other components
         sharing this process-wide cache) are never disturbed.
 
-        Closing is immediate even if a call is in flight: a model the user
-        removed should stop consuming tokens at once. An in-flight request on a
+        Closing runs on each client's owner loop even if a call is in flight. An in-flight request on a
         closed client surfaces as a normal model-call failure. ModelAnomalyDetectionRail
         may retry it when no user-visible output has been written.
         """
         keys = {cls.connection_key(cfg) for cfg in configs}
-        closed = 0
-        for key in keys:
-            client = cls._client_cache.pop(key, None)
-            if client is None:
-                continue
-            try:
-                await client.close()
-                closed += 1
-            except Exception as e:  # pragma: no cover - defensive cleanup
-                logger.warning(f"Error closing AsyncOpenAI client: {e}")
+        closed = await cls._client_cache.aclose(keys)
         if closed:
             logger.info(f"Closed {closed} AsyncOpenAI client(s) for removed/updated model config")
 
@@ -1434,6 +1569,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 async_client.chat.completions.create,
                 params,
                 is_stream=False,
+                before_attempt=self._record_agent_hint_request_dispatch,
             )
             llm_logger.info(
                 "OpenAI API response received.",
@@ -1652,6 +1788,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                     async_client.chat.completions.create,
                     params,
                     is_stream=True,
+                    before_attempt=self._record_agent_hint_request_dispatch,
                 )
                 # The awaited create returns once the response headers arrive.
                 failure_stage = _STREAM_STAGE_RESPONSE_STARTED

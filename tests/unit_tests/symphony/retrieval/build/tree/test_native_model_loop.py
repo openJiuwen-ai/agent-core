@@ -44,7 +44,6 @@ async def test_native_model_rejects_unbound_sync_build_and_keeps_owner_loop_conn
 
     monkeypatch.setattr(native.httpx, "AsyncClient", LocalHTTPClient)
     monkeypatch.setattr(native.UrlUtils, "get_global_proxy_url", lambda _: None)
-    monkeypatch.setattr(native.OpenAIModelClient, "_client_cache", {})
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
