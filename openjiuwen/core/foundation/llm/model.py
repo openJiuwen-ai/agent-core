@@ -5,7 +5,7 @@ import time
 from typing import AsyncIterator, List, Optional, Union
 
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import LogEventType, llm_logger
 from openjiuwen.core.foundation.llm.call_scope import LlmCallScope
 from openjiuwen.core.foundation.llm.model_clients import create_model_client
@@ -19,8 +19,30 @@ from openjiuwen.core.foundation.llm.schema.generation_response import (
 )
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage, UserMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.timeout import FIRST_CHUNK, IDLE_CHUNK, REQUEST
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
+
+
+def _request_timeout(exc, *, model, timeout, started_at, call_id, chunk_count=0):
+    """Preserve SDK error text and distinguish transport timeouts from our frame timer."""
+    cause = exc
+    seen = set()
+    while isinstance(cause, BaseError) and cause.__cause__ is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        cause = cause.__cause__
+    if not isinstance(cause, TimeoutError) and type(cause).__name__ not in {
+        "APITimeoutError", "ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout",
+    }:
+        return None
+    error = exc if isinstance(exc, BaseError) else build_error(
+        StatusCode.MODEL_CALL_FAILED, error_msg=f"LLM request timeout: {exc}",
+    )
+    error.details = dict(stage=REQUEST, model=model, call_id=call_id, chunk_count=chunk_count,
+                         timeout_seconds=timeout, elapsed_seconds=time.monotonic() - started_at,
+                         context_usage_percent=None, error_code=error.code,
+                         code="llm_request_timeout")
+    return error
 
 
 class Model:
@@ -131,19 +153,30 @@ class Model:
         # the client's own LLM_OUTPUT trigger, output event, error event) so
         # observers can attribute what they receive to this call and not to
         # another one running concurrently. See ``call_scope``.
-        with LlmCallScope(unified_completion=True):
-            return await self._client.invoke(
-                messages=messages,
-                stop=stop,
-                model=model,
-                tools=tools,
-                temperature=temperature,
-                top_p=top_p,
-                max_tokens=max_tokens,
-                output_parser=output_parser,
-                timeout=timeout,
-                **kwargs
-            )
+        with LlmCallScope(unified_completion=True) as scope:
+            started_at = time.monotonic()
+            try:
+                return await self._client.invoke(
+                    messages=messages,
+                    stop=stop,
+                    model=model,
+                    tools=tools,
+                    temperature=temperature,
+                    top_p=top_p,
+                    max_tokens=max_tokens,
+                    output_parser=output_parser,
+                    timeout=timeout,
+                    **kwargs
+                )
+            except Exception as exc:
+                error = _request_timeout(
+                    exc, model=model or getattr(self.model_config, "model_name", None),
+                    timeout=timeout if timeout is not None else getattr(self.model_client_config, "timeout", None),
+                    started_at=started_at, call_id=scope.call_id,
+                )
+                if error is not None and error is not exc:
+                    raise error from exc
+                raise
 
     async def stream(
             self,
@@ -186,7 +219,7 @@ class Model:
 
         # Bind one call id for the entire stream, including callbacks and
         # timeout/error reporting, and restore the caller's context on exit.
-        with LlmCallScope(unified_completion=True):
+        with LlmCallScope(unified_completion=True) as scope:
             stream_iterable = self._client.stream(
                 messages=messages,
                 stop=stop,
@@ -207,20 +240,44 @@ class Model:
             effective_model_name = model or getattr(self.model_config, "model_name", None)
 
             while True:
-                stage = "first_chunk" if chunk_count == 0 else "idle_chunk"
+                stage = FIRST_CHUNK if chunk_count == 0 else IDLE_CHUNK
                 next_timeout = first_chunk_timeout if chunk_count == 0 else idle_timeout
 
+                timer = asyncio.timeout(next_timeout)
                 try:
                     # wait_for can lose an external cancellation when its
                     # child completes concurrently on Python 3.11.
-                    async with asyncio.timeout(next_timeout):
+                    async with timer:
                         chunk = await stream_iterator.__anext__()
                 except StopAsyncIteration:
                     break
-                except asyncio.TimeoutError as exc:
+                except Exception as exc:
+                    if not isinstance(exc, TimeoutError) or not timer.expired():
+                        error = _request_timeout(
+                            exc, model=effective_model_name, call_id=scope.call_id, started_at=started_at,
+                            timeout=(
+                                timeout if timeout is not None else getattr(self.model_client_config, "timeout", None)
+                            ),
+                            chunk_count=chunk_count,
+                        )
+                        if error is not None and error is not exc:
+                            raise error from exc
+                        raise
                     close = getattr(stream_iterator, "aclose", None) or getattr(stream_iterable, "aclose", None)
                     if callable(close):
-                        await close()
+                        try:
+                            await close()
+                        except (Exception, asyncio.CancelledError) as cleanup_error:
+                            if isinstance(cleanup_error, asyncio.CancelledError):
+                                current = asyncio.current_task()
+                                if current is None or current.cancelling():
+                                    raise cleanup_error
+                            # Cleanup is secondary to the expired frame deadline.
+                            # External cancellation must still propagate.
+                            llm_logger.warning(
+                                "LLM stream cleanup failed after frame timeout: %s",
+                                type(cleanup_error).__name__,
+                            )
 
                     now = time.monotonic()
                     total_elapsed_seconds = now - started_at
@@ -255,7 +312,12 @@ class Model:
                     )
                     raise build_error(
                         StatusCode.MODEL_CALL_FAILED,
-                        error_msg=f"LLM stream timeout: {error_detail}"
+                        error_msg=f"LLM stream timeout: {error_detail}",
+                        details=dict(stage=stage, timeout_seconds=timeout_seconds, chunk_count=chunk_count,
+                                     elapsed_seconds=total_elapsed_seconds, model=effective_model_name,
+                                     call_id=scope.call_id, context_usage_percent=None,
+                                     error_code=StatusCode.MODEL_CALL_FAILED.code,
+                                     code=f"llm_{stage}_timeout"),
                     ) from exc
 
                 chunk_count += 1

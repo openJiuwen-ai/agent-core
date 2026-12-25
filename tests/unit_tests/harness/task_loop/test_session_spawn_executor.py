@@ -113,3 +113,72 @@ async def test_task_failed_non_empty_for_empty_str_exception() -> None:
     ):
         await scheduler._execute_task_wrapper("task-sched", session)  # pylint: disable=protected-access
     mock_failure.assert_awaited_once_with("task-sched", session, "MemoryError")
+
+
+@pytest.mark.asyncio
+async def test_executor_forwards_str_parent_session_id_only_for_browser() -> None:
+    def _make_executor(meta: dict) -> tuple[SessionSpawnExecutor, MagicMock]:
+        task_manager = MagicMock()
+        task_manager.get_task = AsyncMock(return_value=[SimpleNamespace(metadata=meta)])
+        subagent = MagicMock()
+        subagent.invoke = AsyncMock(return_value={"output": "done"})
+        subagent.prepare_task_resources = AsyncMock()
+        subagent.cleanup_task_resources = AsyncMock()
+        deep_agent = MagicMock()
+        deep_agent.create_subagent.return_value = subagent
+        deps = SimpleNamespace(
+            config=MagicMock(),
+            ability_manager=MagicMock(),
+            context_engine=MagicMock(),
+            task_manager=task_manager,
+            event_queue=MagicMock(),
+        )
+        return SessionSpawnExecutor(deps, deep_agent), deep_agent
+
+    # 1. browser_agent with parent_session_id from session.get_session_id()
+    ex1, da1 = _make_executor(
+        {
+            "subagent_type": "browser_agent",
+            "task_description": "open page",
+            "sub_session_id": "sub-1",
+            "browser_capabilities": ["vision"],
+        }
+    )
+    sess = MagicMock()
+    sess.get_session_id.return_value = "root-from-session"
+    [chunk async for chunk in ex1.execute_ability("t1", sess)]
+    da1.create_subagent.assert_called_once_with(
+        "browser_agent",
+        "sub-1",
+        browser_capabilities=["vision"],
+        parent_session_id="root-from-session",
+    )
+
+    # 2. browser_runtime with explicit parent_session_id in metadata
+    ex2, da2 = _make_executor(
+        {
+            "subagent_type": "browser_runtime",
+            "task_description": "open page",
+            "sub_session_id": "sub-2",
+            "parent_session_id": "root-from-meta",
+        }
+    )
+    [chunk async for chunk in ex2.execute_ability("t2", sess)]
+    da2.create_subagent.assert_called_once_with(
+        "browser_runtime",
+        "sub-2",
+        parent_session_id="root-from-meta",
+    )
+
+    # 3. Non-browser subagent must NOT receive parent_session_id
+    ex3, da3 = _make_executor(
+        {
+            "subagent_type": "general-purpose",
+            "task_description": "summarize",
+            "sub_session_id": "sub-3",
+            "parent_session_id": "root-from-meta",
+        }
+    )
+    [chunk async for chunk in ex3.execute_ability("t3", sess)]
+    da3.create_subagent.assert_called_once_with("general-purpose", "sub-3")
+

@@ -65,6 +65,13 @@ SUFFIX_CYCLE_MIN_PATTERN_LEN = 10
 SUFFIX_CYCLE_MAX_PATTERN_LEN = 150
 SUFFIX_CYCLE_TAIL_WINDOW = 600
 
+# --- L2 fuzzy tier guardrails (incident 23a3d8a4 / obs-wiki) ---
+# Exact canonical grouping runs first; fuzzy clustering is a fallback only,
+# and must clear: digit-preserving keys, min window coverage, and extra
+# evidence when the cluster differs in numbering alone.
+FUZZY_CLUSTER_MIN_COVERAGE = 0.4
+FUZZY_CLUSTER_MAX_CLAUSES = 200
+
 _CODE_FENCE_RE = re.compile(r"```[\w]*\n.*?```", re.DOTALL)
 _CLAUSE_SPLIT_RE = re.compile(r"[。！？\n]+")
 # Delete separators (underscore, punctuation, whitespace) — do NOT replace with
@@ -227,6 +234,65 @@ def _clause_canonical(clause: str) -> str:
     return normalize(clause).strip()
 
 
+def _fuzzy_clause_key(clause: str) -> str:
+    """Digit-preserving clause key for the L2 fuzzy tier.
+
+    Unlike ``_extract_lexical_key`` (which drops bare digits), order markers
+    and numbers stay in the key so ``第1步：检查配置`` and ``第2步：检查配置``
+    never collapse into the same token.
+    """
+    if not clause:
+        return ""
+    return re.sub(r"\s+", " ", clause.lower()).strip()
+
+
+def _digit_free_key(key: str) -> str:
+    return re.sub(r"[0-9]+", "", key)
+
+
+def _largest_fuzzy_cluster(
+    clauses: list[str],
+    sim_threshold: float,
+) -> Optional[list[int]]:
+    """Union-find near-duplicate clustering (L2 fuzzy tier).
+
+    Returns the largest connected component, or None when the window is too
+    large to bound the O(n^2) comparison cost.
+    """
+    if not clauses or len(clauses) > FUZZY_CLUSTER_MAX_CLAUSES:
+        return None
+    keys = [_fuzzy_clause_key(clause) for clause in clauses]
+    n = len(clauses)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(n):
+        ki = keys[i]
+        if len(ki) <= MIN_CLAUSE_LEN:
+            continue
+        for j in range(i + 1, n):
+            kj = keys[j]
+            if len(kj) <= MIN_CLAUSE_LEN:
+                continue
+            # ratio <= 2*min/(len_i+len_j); skip impossible pairs cheaply.
+            if 2 * min(len(ki), len(kj)) / (len(ki) + len(kj)) < sim_threshold:
+                continue
+            if SequenceMatcher(None, ki, kj).ratio() >= sim_threshold:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+
+    clusters: dict[int, list[int]] = {}
+    for i in range(n):
+        clusters.setdefault(find(i), []).append(i)
+    return max(clusters.values(), key=len) if clusters else None
+
+
 def _strategy_similar_clauses(
     text: str,
     threshold: int,
@@ -236,33 +302,46 @@ def _strategy_similar_clauses(
     if len(clauses) < threshold:
         return None
 
-    # Two-tier edges (incident 23a3d8a4): only byte-identical canonical
-    # clauses count toward the threshold — group clauses by canonical form
-    # and take the largest exact-identity group. Pairs differing only in
-    # digits / enumerating prefixes (enum-variant edges) and lexically
-    # similar paraphrases no longer trip L1/L2; those gray shapes are left
-    # to the L3 semantic judge (has_progress / novelty). ``sim_threshold``
-    # stays in the signature for config/deployment compatibility only.
+    # Tier 1 (exact, incident 23a3d8a4): only byte-identical canonical
+    # clauses count — enum variants and paraphrases must not fold here.
     groups: dict[str, list[int]] = {}
     for idx, clause in enumerate(clauses):
         canonical = _clause_canonical(clause)
         if not canonical:
             continue
         groups.setdefault(canonical, []).append(idx)
-    if not groups:
-        return None
+    best_group = max(groups.values(), key=len) if groups else []
+    if len(best_group) >= threshold:
+        positions = _clause_positions_in_text(text, clauses)
+        return DetectionResult(
+            detected=True,
+            start_pos=min(positions[i] for i in best_group),
+            mode="similar_clauses",
+            count=len(best_group),
+            threshold=threshold,
+        )
 
-    best_group = max(groups.values(), key=len)
-    if len(best_group) < threshold:
+    # Tier 2 (fuzzy): non-contiguous near-duplicates with digit-preserving
+    # keys. Guardrails: the cluster must cover a meaningful share of the
+    # window, and a cluster that differs only in numbering needs extra
+    # evidence (it may just be an enumerated list, not a loop).
+    cluster = _largest_fuzzy_cluster(clauses, sim_threshold)
+    if cluster is None or len(cluster) < threshold:
+        return None
+    if len(cluster) / len(clauses) < FUZZY_CLUSTER_MIN_COVERAGE:
+        return None
+    fuzzy_keys = [_fuzzy_clause_key(clauses[i]) for i in cluster]
+    if len({_digit_free_key(key) for key in fuzzy_keys}) == 1:
+        # Only numbering differs — an enumerated list, not a loop.
+        # Leave these gray shapes to the L3 semantic judge.
         return None
 
     positions = _clause_positions_in_text(text, clauses)
-    start_pos = min(positions[i] for i in best_group)
     return DetectionResult(
         detected=True,
-        start_pos=start_pos,
+        start_pos=min(positions[i] for i in cluster),
         mode="similar_clauses",
-        count=len(best_group),
+        count=len(cluster),
         threshold=threshold,
     )
 
@@ -285,16 +364,30 @@ class LoopDetector:
     """Literal loop detector — suffix_cycle → similar_clauses (stateless)."""
 
     min_text_length: int = 80
-    # Kept for config/deployment compatibility: similar_clauses now counts
-    # byte-identical canonical clauses only — this threshold no longer
-    # participates in tripping decisions.
+    # Applies to the L2 fuzzy fallback tier only; the exact canonical tier
+    # (which runs first) does not use it.
     similar_clause_sim_threshold: float = 0.95
+    tail_window_chars: int = SUFFIX_CYCLE_TAIL_WINDOW
+    min_pattern_chars: int = SUFFIX_CYCLE_MIN_PATTERN_LEN
+    max_pattern_chars: int = SUFFIX_CYCLE_MAX_PATTERN_LEN
     _strategies: list = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
         sim_th = self.similar_clause_sim_threshold
+        tail = self.tail_window_chars
+        min_p = self.min_pattern_chars
+        max_p = self.max_pattern_chars
         self._strategies = [
-            ("suffix_cycle", _strategy_suffix_cycle),
+            (
+                "suffix_cycle",
+                lambda text, threshold: _strategy_suffix_cycle(
+                    text,
+                    threshold,
+                    tail=tail,
+                    min_p=min_p,
+                    max_p=max_p,
+                ),
+            ),
             (
                 "similar_clauses",
                 lambda text, threshold: _strategy_similar_clauses(
@@ -332,30 +425,22 @@ class _TextRepetitionChannel:
     detection_latched: bool = False
 
 
-def _excerpt_clause_keys(text: str) -> set[str]:
-    """评估窗口的非空子句键集合（用于推进新颖度的程序化证据）。"""
-    keys: set[str] = set()
-    for clause in _split_clauses(text):
-        key = _extract_lexical_key(clause)
-        if key:
-            keys.add(key)
-    return keys
-
-
 @dataclass
 class _PlanExecutionChannel:
     buffer: str = ""
     total_length: int = 0
     last_evaluated_pos: int = 0
     last_evaluated_at: float = field(default_factory=time.monotonic)
+    # L3 首次判死锁时评估窗口的通道内绝对起点；后续 abnormal 不覆盖，
+    # 保证软停裁剪从「首次重复起点」开始而不是最后一个 10K 窗口。
+    # None 表示尚未记录：0 是合法偏移（首窗从 0 起），不能用 0 兼任哨兵；
+    # 复核推翻释放 latch 时一并复位，避免旧起点沿用到下一次真死锁。
+    repeat_start_abs: int | None = None
     model_call_start: float = field(default_factory=time.monotonic)
     eval_in_flight: bool = False
+    eval_task: asyncio.Task | None = None
     detection_latched: bool = False
-    # overthinking 推进豁免状态（随 channel 生命周期，即每模型调用重置）
-    seen_clause_keys: frozenset[str] = frozenset()
-    # 已并入 seen_clause_keys 的评估窗口数（novelty 基线计数）：首个评估窗口
-    # 基线为空时 novelty 恒为 1.0，不代表推进——复核 payload 据此甄别其信息量。
-    seen_window_count: int = 0
+    # 推进豁免状态（随 channel 生命周期，即每模型调用重置）
     progress_exempt_count: int = 0
     # L3 判官连续失败熔断（P2 观测性）：判官不可达时快速失败会以增量节奏
     # 反复重试（曾观测到一次任务内 13 次在途调用），烧钱且无告警。连续失败
@@ -372,6 +457,9 @@ class _SemanticEvalJob:
     chunk_type: str
     member: str
     generation: int
+    # 调度时的绝对偏移（buffer 可能被裁剪/继续增长，提交时不可重算）
+    excerpt_start_abs: int = 0
+    buffer_start_abs: int = 0
 
 
 class LlmThinkingLoopDetector:
@@ -464,6 +552,9 @@ class LlmThinkingLoopDetector:
         for ch in self._plan_exec.values():
             ch.detection_latched = False
             ch.eval_in_flight = False
+            # 被推翻的那次窗口起点不能留给下一次真死锁：否则软停会按旧起点
+            # 裁剪，误删两次起点之间的有效内容。
+            ch.repeat_start_abs = None
             ch.last_evaluated_pos = len(ch.buffer)
             ch.last_evaluated_at = now
 
@@ -479,6 +570,26 @@ class LlmThinkingLoopDetector:
         for task in list(self._eval_tasks):
             task.cancel()
         self._eval_tasks.clear()
+
+    @staticmethod
+    def _cancel_plan_exec_eval(
+        ch: _PlanExecutionChannel,
+        chunk_type: str,
+        member: str,
+    ) -> None:
+        """L1/L2 命中后取消本通道在跑的 L3 评估，避免同一次异常重复处置。"""
+        task = ch.eval_task
+        ch.eval_task = None
+        ch.eval_in_flight = False
+        if task is None or task.done():
+            return
+        task.cancel()
+        logger.info(
+            "[LlmThinkingLoopDetector] L3 semantic eval CANCELLED "
+            "member=%s chunk_type=%s reason=l1_l2_hit",
+            member,
+            chunk_type,
+        )
 
     async def aclose(self) -> None:
         """Cancel and join semantic evaluation tasks."""
@@ -569,11 +680,19 @@ class LlmThinkingLoopDetector:
         pos_markers = [max(0, p - overflow) for p in pos_markers]
         return buffer, pos_markers
 
-    @staticmethod
-    def _parse_skill_abnormal(result: Any) -> bool:
+    _SUPPORTED_FAULTS = frozenset(
+        {"none", "semantic_deadlock", "text_degradation"},
+    )
+
+    @classmethod
+    def _parse_skill_abnormal(cls, result: Any) -> bool:
         if not isinstance(result, dict):
             return False
-        return result.get("abnormal") is True
+        if result.get("abnormal") is not True:
+            return False
+        # 未识别的 primary_fault（如已下线的 overthinking）按 none 处理
+        fault = result.get("primary_fault")
+        return isinstance(fault, str) and fault in cls._SUPPORTED_FAULTS
 
     async def observe(self, signal: Signal) -> Optional[Anomaly]:
         try:
@@ -638,6 +757,11 @@ class LlmThinkingLoopDetector:
                 tr, chunk_type, signal.member_name, text,
             )
             if anomaly is not None:
+                if pe is not None:
+                    pe.detection_latched = True
+                    self._cancel_plan_exec_eval(
+                        pe, chunk_type, signal.member_name,
+                    )
                 return anomaly
 
         if (
@@ -646,9 +770,63 @@ class LlmThinkingLoopDetector:
             and pe.total_length >= start_chars
         ):
             return await self._maybe_invoke_semantic_skill(
-                pe, chunk_type, signal.member_name,
+                pe, chunk_type, signal.member_name, text,
             )
         return None
+
+    def _scan_step(self) -> int:
+        """Chars of new text between L1/L2 scans (window overlap support).
+
+        Scans still read the whole ``window_max_chars`` near-window; stepping
+        by ``window_max_chars * (1 - window_overlap_ratio)`` gives consecutive
+        scans a configurable overlap so repetitions straddling a window
+        boundary are seen intact by at least one scan.
+        """
+        ratio = self._config.window_overlap_ratio
+        return max(1, int(round(self._config.window_max_chars * (1.0 - ratio))))
+
+    def _literal_detector(self) -> LoopDetector:
+        return LoopDetector(
+            min_text_length=self._config.window_max_chars,
+            similar_clause_sim_threshold=self._config.similar_clause_sim_threshold,
+            tail_window_chars=self._config.l1_tail_window_chars,
+            min_pattern_chars=self._config.l1_min_pattern_chars,
+            max_pattern_chars=self._config.l1_max_pattern_chars,
+        )
+
+    def _detect_literal(self, text: str) -> Optional[DetectionResult]:
+        """Run L1/L2 on ``text`` without reading or writing channel state."""
+        result = self._literal_detector().detect(
+            text, threshold=self._config.loop_repeat_threshold,
+        )
+        return result if result.detected else None
+
+    @staticmethod
+    def _literal_evidence(
+        result: DetectionResult,
+        chunk_type: str,
+        *,
+        scanned_text: str,
+        scanned_start_abs: int,
+        total_length: int,
+        keep_len: int,
+    ) -> dict[str, Any]:
+        return {
+            "mode": result.mode,
+            "detection_layer": "L1" if result.mode == "suffix_cycle" else "L2",
+            "hit_type": result.mode,
+            "channel": "text_repetition",
+            "recovery_profile": "thinking_loop_text_rep",
+            "count": result.count,
+            "start_pos": result.start_pos,
+            "abs_start": scanned_start_abs + result.start_pos,
+            "buffer_start_abs": scanned_start_abs,
+            "threshold": result.threshold,
+            "buffer_len": total_length,
+            "chunk_type": chunk_type,
+            "scanned_text": scanned_text,
+            "stream_chunk_keep_len": keep_len,
+        }
 
     def _run_text_repetition(
         self,
@@ -658,16 +836,12 @@ class LlmThinkingLoopDetector:
         last_chunk_text: str,
     ) -> Optional[Anomaly]:
         pending = len(ch.buffer) - ch.last_scanned_pos
-        if pending < self._config.window_max_chars:
+        if pending < self._scan_step():
             return None
 
         ch.last_scanned_pos = len(ch.buffer)
-        detector = LoopDetector(
-            min_text_length=self._config.window_max_chars,
-            similar_clause_sim_threshold=self._config.similar_clause_sim_threshold,
-        )
-        result = detector.detect(ch.buffer, threshold=self._config.loop_repeat_threshold)
-        if not result.detected:
+        result = self._detect_literal(ch.buffer)
+        if result is None:
             return None
 
         logger.warning(
@@ -697,18 +871,14 @@ class LlmThinkingLoopDetector:
             AnomalyKind.LLM_THINKING_LOOP,
             severity,
             member,
-            {
-                "mode": result.mode,
-                "channel": "text_repetition",
-                "recovery_profile": "thinking_loop_text_rep",
-                "count": result.count,
-                "start_pos": result.start_pos,
-                "threshold": result.threshold,
-                "buffer_len": ch.total_length,
-                "chunk_type": chunk_type,
-                "scanned_text": ch.buffer,
-                "stream_chunk_keep_len": keep_len,
-            },
+            self._literal_evidence(
+                result,
+                chunk_type,
+                scanned_text=ch.buffer,
+                scanned_start_abs=ch.total_length - len(ch.buffer),
+                total_length=ch.total_length,
+                keep_len=keep_len,
+            ),
         )
 
     async def _maybe_invoke_semantic_skill(
@@ -716,6 +886,7 @@ class LlmThinkingLoopDetector:
         ch: _PlanExecutionChannel,
         chunk_type: str,
         member: str,
+        last_chunk_text: str = "",
     ) -> Optional[Anomaly]:
         if not self._config.semantic_content_enabled or ch.eval_in_flight or ch.eval_disabled:
             return None
@@ -729,6 +900,56 @@ class LlmThinkingLoopDetector:
             ch.last_evaluated_pos = len(ch.buffer)
             ch.last_evaluated_at = time.monotonic()
             return None
+
+        buffer_start_abs = ch.total_length - len(ch.buffer)
+        excerpt_start_abs = buffer_start_abs + ch.last_evaluated_pos
+
+        # L3 触发前对整段 excerpt 做一次无状态 L1/L2 预扫：常规 4096 窗口与
+        # 10K 送审节奏不对齐，尾巴可能尚未被字面检测覆盖。命中则直接按
+        # L1/L2 返回（不花模型调用），不推进 last_scanned_pos。
+        prescan = self._detect_literal(excerpt)
+        if prescan is not None:
+            ch.detection_latched = True
+            logger.warning(
+                "[LlmThinkingLoopDetector] L1/L2 text repetition DETECTED "
+                "member=%s chunk_type=%s mode=%s source=l3_prescan "
+                "total_chars=%d excerpt_chars=%d repeat_count=%d threshold=%d "
+                "content_snippet=%s",
+                member,
+                chunk_type,
+                prescan.mode,
+                ch.total_length,
+                len(excerpt),
+                prescan.count,
+                prescan.threshold,
+                _truncate_snippet(excerpt),
+            )
+            chunk_start = len(ch.buffer) - len(last_chunk_text)
+            hit_in_buffer = (
+                excerpt_start_abs - buffer_start_abs + prescan.start_pos
+            )
+            keep_len = (
+                max(0, hit_in_buffer - chunk_start)
+                if hit_in_buffer > chunk_start
+                else 0
+            )
+            return self._build_anomaly(
+                AnomalyKind.LLM_THINKING_LOOP,
+                (
+                    Severity.LOW
+                    if prescan.mode == "suffix_cycle"
+                    else Severity.MEDIUM
+                ),
+                member,
+                self._literal_evidence(
+                    prescan,
+                    chunk_type,
+                    scanned_text=excerpt,
+                    scanned_start_abs=excerpt_start_abs,
+                    total_length=ch.total_length,
+                    keep_len=keep_len,
+                ),
+            )
 
         ch.eval_in_flight = True
         trigger_buffer_len = len(ch.buffer)
@@ -757,12 +978,15 @@ class LlmThinkingLoopDetector:
                     chunk_type=chunk_type,
                     member=member,
                     generation=generation,
+                    excerpt_start_abs=excerpt_start_abs,
+                    buffer_start_abs=buffer_start_abs,
                 )
             ),
             context=contextvars.Context(),
         )
         self._eval_tasks.add(task)
         task.add_done_callback(self._eval_tasks.discard)
+        ch.eval_task = task
         return None
 
     async def _run_semantic_eval(self, job: _SemanticEvalJob) -> None:
@@ -875,20 +1099,6 @@ class LlmThinkingLoopDetector:
         if generation != self._generation:
             return
 
-        # 推进证据（程序化）：本窗口子句键相对此前所有评估窗口的新颖度。
-        # novelty 仅测字面重复度（换说法 ⇒ 全新键），语义死锁恰表现为高 novelty；
-        # 首窗基线为空时恒为 1.0，故同时携带基线窗口数供复核方甄别信息量。
-        window_keys = _excerpt_clause_keys(excerpt)
-        novelty_baseline_windows = ch.seen_window_count
-        novelty = (
-            len(window_keys - ch.seen_clause_keys) / len(window_keys)
-            if window_keys
-            else 0.0
-        )
-        if window_keys:
-            ch.seen_clause_keys = ch.seen_clause_keys | window_keys
-            ch.seen_window_count += 1
-
         if not abnormal:
             return
 
@@ -897,31 +1107,35 @@ class LlmThinkingLoopDetector:
         # semantic_deadlock 置信度门控（P0）：判官置信度不足的死锁判定降级为
         # 仅观察。历史误判事件中「长但有推进的思考」被误标死锁时置信度仅
         # 0.6-0.7；不门控时这些低把握判定会直接进入恢复链（软停 + 通知污染）。
-        # 置信度缺失/不可解析时不门控（保持既有行为，避免拦截老版判官）。
+        # 缺失/不可解析的 confidence 同属不完整判决（契约要求必填），同样
+        # 降级为仅观察；日志用 reason 区分 confidence_missing / low_confidence。
         raw_confidence = skill_result.get("confidence")
         try:
             verdict_confidence = float(raw_confidence)
         except (TypeError, ValueError):
             verdict_confidence = None
-        if (
-            primary_fault == "semantic_deadlock"
-            and verdict_confidence is not None
-            and verdict_confidence < self._config.semantic_deadlock_min_confidence
-        ):
+
+        gate_reason: Optional[str] = None
+        if primary_fault == "semantic_deadlock":
+            if verdict_confidence is None:
+                gate_reason = "confidence_missing"
+            elif verdict_confidence < self._config.semantic_deadlock_min_confidence:
+                gate_reason = "low_confidence"
+        if gate_reason is not None:
             ch.eval_in_flight = False
             ch.last_evaluated_pos = trigger_buffer_len
             ch.last_evaluated_at = time.monotonic()
             logger.warning(
-                "[LlmThinkingLoopDetector] L3 semantic_deadlock BELOW confidence "
-                "gate, observe-only member=%s chunk_type=%s confidence=%.2f "
-                "min_confidence=%.2f total_chars=%d novelty=%.2f has_progress=%s "
-                "rationale=%s",
+                "[LlmThinkingLoopDetector] L3 semantic_deadlock "
+                "OBSERVE-ONLY reason=%s member=%s chunk_type=%s "
+                "confidence=%s min_confidence=%.2f total_chars=%d "
+                "has_progress=%s rationale=%s",
+                gate_reason,
                 member,
                 chunk_type,
-                verdict_confidence,
+                raw_confidence,
                 self._config.semantic_deadlock_min_confidence,
                 ch.total_length,
-                novelty,
                 skill_result.get("has_progress"),
                 str(skill_result.get("rationale") or "")[:200],
             )
@@ -945,21 +1159,19 @@ class LlmThinkingLoopDetector:
                 "[LlmThinkingLoopDetector] L3 semantic_deadlock MISSING "
                 "has_progress (incomplete verdict), observe-only "
                 "member=%s chunk_type=%s confidence=%s "
-                "total_chars=%d novelty=%.2f rationale=%s",
+                "total_chars=%d rationale=%s",
                 member,
                 chunk_type,
                 skill_result.get("confidence"),
                 ch.total_length,
-                novelty,
                 str(skill_result.get("rationale") or "")[:200],
             )
             return
 
-        # 推进豁免（overthinking + semantic_deadlock）：有推进证据且未超上限
-        # → 仅观察，不软停。对 semantic_deadlock 而言，判官标死锁但程序化证据
-        # （has_progress + novelty 双门控）显示有推进，即为误判的强信号。
-        if primary_fault in ("overthinking", "semantic_deadlock") and self._exempt_progress(
-            ch, skill_result, novelty, fault=primary_fault,
+        # 推进豁免（semantic_deadlock）：判官自述 has_progress 且未超上限
+        # → 仅观察，不软停。
+        if primary_fault == "semantic_deadlock" and self._exempt_progress(
+            ch, skill_result,
         ):
             ch.progress_exempt_count += 1
             ch.eval_in_flight = False
@@ -968,20 +1180,26 @@ class LlmThinkingLoopDetector:
             logger.warning(
                 "[LlmThinkingLoopDetector] L3 %s EXEMPTED (progress) "
                 "member=%s chunk_type=%s exempt=%d/%d "
-                "total_chars=%d novelty=%.2f has_progress=%s confidence=%s",
+                "total_chars=%d has_progress=%s confidence=%s",
                 primary_fault,
                 member,
                 chunk_type,
                 ch.progress_exempt_count,
                 self._config.overthinking_progress_exempt_max,
                 ch.total_length,
-                novelty,
                 skill_result.get("has_progress"),
                 skill_result.get("confidence"),
             )
             return
 
         ch.detection_latched = True
+        # 首次判死锁窗口的绝对起点：后续 abnormal 不覆盖，避免每轮只裁最后
+        # 一个 10K 窗口、前面的重复仍留在上下文里。
+        if ch.repeat_start_abs is None:
+            ch.repeat_start_abs = job.excerpt_start_abs
+        abs_start = ch.repeat_start_abs
+        buffer_start_abs = ch.total_length - len(ch.buffer)
+        relative_start = max(0, abs_start - buffer_start_abs)
         logger.warning(
             "[LlmThinkingLoopDetector] L3 semantic ANOMALY DETECTED "
             "member=%s skill=%s "
@@ -1003,6 +1221,8 @@ class LlmThinkingLoopDetector:
             member,
             {
                 "mode": "plan_execution_loop_lock",
+                "detection_layer": "L3",
+                "hit_type": "plan_execution_loop_lock",
                 "channel": "plan_execution",
                 "recovery_profile": "thinking_loop_plan_exec",
                 "chunk_type": chunk_type,
@@ -1010,13 +1230,15 @@ class LlmThinkingLoopDetector:
                 "incremental_len": len(excerpt),
                 "thinking_excerpt": excerpt,
                 "scanned_text": ch.buffer,
+                "start_pos": relative_start,
+                "abs_start": abs_start,
+                "buffer_start_abs": buffer_start_abs,
+                "excerpt_start_abs": job.excerpt_start_abs,
                 "skill_name": detection_skill,
                 "fault_domain": FAULT_DOMAIN_LLM_THINKING_LOOP,
                 "stream_chunk_keep_len": 0,
                 "primary_fault": primary_fault,
                 "skill_has_progress": skill_result.get("has_progress"),
-                "progress_novelty": round(novelty, 4),
-                "progress_novelty_baseline_windows": novelty_baseline_windows,
                 "progress_exempt_count": ch.progress_exempt_count,
                 "skill_rationale": str(skill_result.get("rationale") or ""),
                 "skill_confidence": skill_result.get("confidence"),
@@ -1040,26 +1262,20 @@ class LlmThinkingLoopDetector:
         self,
         ch: _PlanExecutionChannel,
         skill_result: dict[str, Any],
-        novelty: float,
-        *,
-        fault: str = "overthinking",
     ) -> bool:
-        """判断 overthinking / semantic_deadlock 判定是否可按「有推进」豁免软停。
+        """判断 semantic_deadlock 判定是否可按「有推进」豁免软停。
 
-        双重门控：评审技能显式 ``has_progress``（SKILL.md 契约——overthinking 与
-        semantic_deadlock 均必填，判官须如实输出推进观察，即使与死锁判定矛盾）
-        + 窗口子句新颖度程序化证据；并受连续豁免次数与累计字符上限约束
-        （防伪推进/无界发散）。
-        对 semantic_deadlock：判官标死锁但程序化证据显示有推进，说明判定
-        自相矛盾（死锁的定义即无推进），按误判豁免。
-        fail-safe：老版判官对 deadlock 不输出 has_progress（旧契约）时本方法
-        返回 False 不豁免，由置信度门控兜底。
+        门控：评审技能显式 ``has_progress``（SKILL.md 契约——semantic_deadlock
+        必填，判官须如实输出推进观察，即使与死锁判定矛盾）；并受连续豁免
+        次数与累计字符上限约束（防伪推进/无界发散）。
+        fail-safe：老版判官不输出 has_progress（旧契约）时本方法返回 False
+        不豁免，由置信度门控兜底。
         """
         cfg = self._config
-        if fault == "semantic_deadlock":
-            if not cfg.semantic_deadlock_progress_exempt:
-                return False
-        elif not cfg.overthinking_progress_exempt:
+        if not (
+            cfg.overthinking_progress_exempt
+            and cfg.semantic_deadlock_progress_exempt
+        ):
             return False
         if cfg.overthinking_progress_exempt_max <= 0:
             return False
@@ -1075,9 +1291,7 @@ class LlmThinkingLoopDetector:
             isinstance(has_progress_raw, str)
             and has_progress_raw.strip().lower() == "true"
         )
-        if not has_progress:
-            return False
-        return novelty >= cfg.overthinking_progress_min_novelty
+        return has_progress
 
     @staticmethod
     def _build_anomaly(

@@ -13,11 +13,16 @@ from openjiuwen.core.context_engine.processor.forked.compressor.recall.archive i
     RECALL_DIR_NAME,
     directory_matches_memory_id,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.recall.bm25 import normalize_markdown, rank_bm25
+from openjiuwen.core.context_engine.processor.forked.compressor.recall.bm25 import (
+    normalize_markdown,
+    rank_bm25,
+    rank_bm25_weighted,
+)
 
 TURN_TOP_K = 2
 CHUNK_TOP_K = 2
 TURN_SCORE_MIN_RATIO = 0.3
+MAX_GLOBAL_MATCHED_TURNS = 8
 MAX_CONTENT_TOKENS_ENV = "OPENJIUWEN_RECALL_MAX_CONTENT_TOKENS"
 DEFAULT_MAX_CONTENT_TOKENS = 8_000
 _MEMORY_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -37,9 +42,10 @@ def recall_compressed_context(
     """Recall budget-capped chunks from compression archives of the current session.
 
     With ``memory_id`` the search is confined to that one archive (existing
-    behavior). Without it, every archive of the session is searched and the
-    results are merged with per-archive score normalization — raw BM25 scores
-    are corpus-dependent and not comparable across archives.
+    behavior). Without it, every archive of the session is searched as one
+    corpus: turns and chunks are ranked by a single weighted BM25 pass each
+    (shared IDF / average length) and normalized once against the global top
+    score, so scores stay comparable across archives.
     """
     if not workspace_dir:
         raise CompressionRecallError("compression recall requires a workspace directory")
@@ -173,32 +179,25 @@ def _raise_for_rejected_candidate(session_root: Path, memory_id: str, *, session
         raise CompressionRecallError("compression recall archive id does not match")
 
 
-def _normalized_scored(items: list[dict[str, Any]], *, keep_raw: bool) -> list[dict[str, Any]]:
-    """Normalize scores to the archive's own top item (raw BM25 scores are not
-    comparable across archives, so each archive's top scores 1.0)."""
-    top_score = max((entry["score"] for entry in items), default=0.0)
-    for entry in items:
-        if keep_raw:
-            entry["raw_score"] = entry["score"]
-        if top_score > 0:
-            entry["score"] = entry["score"] / top_score
-    return items
-
-
 def _recall_all_archives(archives: list[dict[str, Any]], *, query: str) -> dict[str, Any]:
-    merged_chunks: list[dict[str, Any]] = []
-    merged_turns: list[dict[str, Any]] = []
-    for item in archives:
-        sub = _search_archive(item["path"], memory_id=item["memory_id"], query=query)
-        merged_chunks.extend(_normalized_scored(sub["chunks"], keep_raw=True))
-        merged_turns.extend(_normalized_scored(sub["matched_turns"], keep_raw=False))
-    # Primary key is the per-archive normalized score; ties (each archive's top
-    # chunk normalizes to 1.0) fall back to the raw score, which still ranks a
-    # strongly matching archive above an incidentally matching one.
-    merged_chunks.sort(key=lambda chunk: (-chunk["score"], -chunk["raw_score"], chunk["chunk_id"]))
-    merged_turns.sort(key=lambda turn: (-turn["score"], turn["memory_id"], turn["turn_id"]))
+    """Search every archive as one corpus (shared IDF / avgdl, one global normalization)."""
+    matched = _select_global_turns(archives, query)
+    candidates = _collect_global_chunk_candidates(matched, query)
+    chunks, truncated, returned_tokens = _apply_budget(candidates, diversify_archives=True)
 
-    chunks, truncated, returned_tokens = _apply_budget(merged_chunks)
+    top_turn_score = max((entry["score"] for entry in matched), default=0.0)
+    merged_turns = [
+        {
+            "memory_id": entry["archive"]["memory_id"],
+            "turn_id": entry["turn"].get("turn_id"),
+            "query": entry["turn"].get("query", ""),
+            "answer": entry["turn"].get("answer", ""),
+            "score": entry["score"] / top_turn_score if top_turn_score > 0 else entry["score"],
+        }
+        for entry in matched
+    ]
+    merged_turns.sort(key=lambda turn: (-turn["score"], turn["memory_id"], str(turn["turn_id"])))
+
     matched_turn = merged_turns[0] if merged_turns else None
     archive_path = ""
     if chunks:
@@ -216,6 +215,97 @@ def _recall_all_archives(archives: list[dict[str, Any]], *, query: str) -> dict[
         "truncated": truncated,
         "returned_tokens": returned_tokens,
     }
+
+
+def _select_global_turns(archives: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    """Stage 1: one weighted BM25 pass over the turns of all archives.
+
+    Keeps positively scored turns within ``TURN_SCORE_MIN_RATIO`` of the global
+    best, at most ``TURN_TOP_K`` per archive and ``MAX_GLOBAL_MATCHED_TURNS`` overall.
+    """
+    entries: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    documents: list[str] = []
+    for item in archives:
+        archive_path = item["path"]
+        turns_path = _resolve_inside(archive_path / "turns.jsonl", archive_path, kind="turn index")
+        for turn in _read_json_lines(turns_path):
+            entries.append((item, turn))
+            documents.append(f"{turn.get('query', '')}\n{turn.get('answer', '')}")
+
+    scores = rank_bm25_weighted(query, documents)
+    ranked = sorted(
+        ((score, index) for index, score in enumerate(scores) if score > 0),
+        key=lambda pair: (-pair[0], pair[1]),
+    )
+    if not ranked:
+        return []
+
+    min_score = TURN_SCORE_MIN_RATIO * ranked[0][0]
+    per_archive: dict[str, int] = {}
+    selected: list[dict[str, Any]] = []
+    for score, index in ranked:
+        if score < min_score or len(selected) >= MAX_GLOBAL_MATCHED_TURNS:
+            break
+        archive, turn = entries[index]
+        if per_archive.get(archive["memory_id"], 0) >= TURN_TOP_K:
+            continue
+        per_archive[archive["memory_id"]] = per_archive.get(archive["memory_id"], 0) + 1
+        selected.append({"archive": archive, "turn": turn, "score": score})
+    return selected
+
+
+def _collect_global_chunk_candidates(matched: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    """Stage 2: one weighted BM25 pass over the chunks of every matched turn.
+
+    Keeps up to ``CHUNK_TOP_K`` positively scored chunks per matched turn and
+    normalizes ``score`` once against the global best (``raw_score`` is kept).
+    """
+    documents: list[str] = []
+    records: list[tuple[int, dict[str, Any]]] = []
+    for turn_index, entry in enumerate(matched):
+        archive_path = entry["archive"]["path"]
+        for relative_path in entry["turn"].get("chunk_paths") or []:
+            chunk_path = _resolve_relative_file(archive_path, relative_path)
+            try:
+                markdown = chunk_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise CompressionRecallError("compression recall chunk could not be read") from exc
+            documents.append(normalize_markdown(markdown))
+            records.append((turn_index, {"path": str(chunk_path), "content": markdown}))
+
+    scores = rank_bm25_weighted(query, documents)
+    per_turn: dict[int, list[tuple[float, int]]] = {}
+    for index, score in enumerate(scores):
+        if score > 0:
+            per_turn.setdefault(records[index][0], []).append((score, index))
+
+    candidates: list[dict[str, Any]] = []
+    for turn_index, scored in per_turn.items():
+        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        entry = matched[turn_index]
+        for score, index in scored[:CHUNK_TOP_K]:
+            record = records[index][1]
+            candidates.append(
+                {
+                    "chunk_id": Path(record["path"]).stem,
+                    "turn_id": entry["turn"].get("turn_id"),
+                    "score": score,
+                    "raw_score": score,
+                    "path": record["path"],
+                    "content": record["content"],
+                    "memory_id": entry["archive"]["memory_id"],
+                    "archive_path": str(entry["archive"]["path"]),
+                }
+            )
+
+    top_score = max((candidate["score"] for candidate in candidates), default=0.0)
+    if top_score > 0:
+        for candidate in candidates:
+            candidate["score"] = candidate["raw_score"] / top_score
+    candidates.sort(
+        key=lambda chunk: (-chunk["score"], -chunk["raw_score"], chunk["memory_id"], chunk["chunk_id"])
+    )
+    return candidates
 
 
 def _search_archive(archive_path: Path, *, memory_id: str, query: str) -> dict[str, Any]:
@@ -272,19 +362,53 @@ def _search_archive(archive_path: Path, *, memory_id: str, query: str) -> dict[s
     }
 
 
-def _apply_budget(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool, int]:
+def _apply_budget(
+    candidates: list[dict[str, Any]], *, diversify_archives: bool = False
+) -> tuple[list[dict[str, Any]], bool, int]:
+    """Cap candidates (already ranked) to the token budget.
+
+    With ``diversify_archives`` (cross-archive recall only) a first pass reserves
+    budget for the best chunk of every archive scoring at least
+    ``TURN_SCORE_MIN_RATIO``; a second pass fills what is left in rank order.
+    Returned chunks always keep their ranked order.
+    """
     budget = _max_content_tokens()
-    chunks: list[dict[str, Any]] = []
+    if not diversify_archives:
+        chunks: list[dict[str, Any]] = []
+        returned_tokens = 0
+        truncated = False
+        for candidate in candidates:
+            chunk_tokens = _estimate_tokens(candidate["content"])
+            if returned_tokens + chunk_tokens > budget:
+                truncated = True
+                continue
+            returned_tokens += chunk_tokens
+            chunks.append(candidate)
+        return chunks, truncated, returned_tokens
+
+    token_counts = [_estimate_tokens(candidate["content"]) for candidate in candidates]
+    selected: set[int] = set()
     returned_tokens = 0
+    seen_archives: set[str] = set()
+    for index, candidate in enumerate(candidates):
+        if candidate["score"] < TURN_SCORE_MIN_RATIO or candidate["memory_id"] in seen_archives:
+            continue
+        if returned_tokens + token_counts[index] > budget:
+            continue
+        selected.add(index)
+        seen_archives.add(candidate["memory_id"])
+        returned_tokens += token_counts[index]
+
     truncated = False
-    for candidate in candidates:
-        chunk_tokens = _estimate_tokens(candidate["content"])
-        if returned_tokens + chunk_tokens > budget:
+    for index, tokens in enumerate(token_counts):
+        if index in selected:
+            continue
+        if returned_tokens + tokens > budget:
             truncated = True
             continue
-        returned_tokens += chunk_tokens
-        chunks.append(candidate)
-    return chunks, truncated, returned_tokens
+        selected.add(index)
+        returned_tokens += tokens
+    return [candidate for index, candidate in enumerate(candidates) if index in selected], truncated, returned_tokens
 
 
 def _collect_chunk_candidates(

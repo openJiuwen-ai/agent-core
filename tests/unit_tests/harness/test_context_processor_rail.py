@@ -1168,9 +1168,10 @@ async def test_before_model_call_bailout_raises_when_threshold_reached(tmp_path:
         session=mock_session,
     )
 
-    with pytest.raises(AbortError):
+    with pytest.raises(AbortError) as exc_info:
         await rail.before_model_call(ctx)
 
+    assert exc_info.value.cause.details["code"] == "context_loop_guard_aborted"
     mock_session.update_state.assert_any_call({LOOP_COMPACT_BAILOUT_STATE_KEY: 0})
 
 

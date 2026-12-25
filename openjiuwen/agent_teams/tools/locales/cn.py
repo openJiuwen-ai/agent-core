@@ -25,11 +25,6 @@ STRINGS: dict[str, str] = {
         "predefined_members 中声明的 HUMAN_AGENT 成员也会被跳过。"
         "用户表达「我要加入团队」时设为 true；明确不需要人类协作时设为 false"
     ),
-    "build_team.enable_task_verification": (
-        "本团队实例是否要求任务校验。可选 true / false / 不传（继承 TeamAgentSpec 配置）。"
-        "开启后你在创建任务时应按自己的判断为任务指派 0~N 个 reviewer（关键交付必配、"
-        "琐碎任务可不配）；带 reviewer 的任务完成后进入验收，通过才算完成"
-    ),
     # ===== clean_team ==========================================================
     # clean_team._desc lives in descs/cn/clean_team.md
     # ===== spawn_teammate ======================================================
@@ -262,7 +257,11 @@ STRINGS: dict[str, str] = {
     "send_message.final_report": (
         "仅在思辨结束、以名册中 Leader 的真实 member_name 作为字符串收件人发送最终要点汇报时设为 true；"
         "不要把 'leader' 当作角色别名（仅当它确实是该 member_name 时才有效），也不要使用数组或广播，"
-        "普通沟通保持 false"
+        "普通沟通保持 false；该最终汇报不受思辨互发上限约束，触顶后仍可发送"
+    ),
+    "send_message.debate_invite": (
+        "仅思辨分支启动讨论时设为 true：系统据此显式登记思辨轮（邀请、计次与单次收束）。"
+        "任务派单、进度汇报、收口通报等一切业务消息保持 false"
     ),
     "send_message.error_leader_to_user": "Leader 不能 send_message 给 'user'。请直接用普通回复输出给用户。",
     "send_message.error_content_too_long": (

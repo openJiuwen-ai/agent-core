@@ -239,6 +239,8 @@ class ReasoningToolLoopCompactProcessor(ContextProcessor):
             messages_to_add: List[BaseMessage],
             **kwargs: Any,
     ) -> Tuple[ContextEvent | None, List[BaseMessage]]:
+        if not self.config.enabled:
+            return None, messages_to_add
         all_messages = context.get_messages() + messages_to_add
         compacted, kind = self._compact_messages(all_messages)
         if compacted is None or kind is None:

@@ -417,13 +417,18 @@ class TeamSkillEvolutionRail(_TeamTrajectoryCaptureMixin, SkillEvolutionRail):
         return self._generator
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
-        """Inject only the team-specific evolution protocol section."""
+        """Inject the team self-check only while review_trigger is on."""
         builder = getattr(getattr(ctx, "inputs", None), "system_prompt_builder", None)
         if builder is None:
             builder = getattr(getattr(ctx, "agent", None), "system_prompt_builder", None)
-        if builder is not None:
-            language = str(getattr(builder, "language", "") or self._language)
-            builder.add_section(build_team_evolution_protocol_section(language))
+        if builder is None:
+            return
+        self._system_prompt_builder = builder
+        if not self._review_trigger:
+            self._remove_self_check_protocol(builder)
+            return
+        language = str(getattr(builder, "language", "") or self._language)
+        builder.add_section(build_team_evolution_protocol_section(language))
 
     @property
     def record_llm_policy(self) -> LLMInvokePolicy:

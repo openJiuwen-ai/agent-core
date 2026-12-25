@@ -324,8 +324,21 @@ class BrowserStateContextProcessor(ContextProcessor):
             "page_position": state.get("page_position") or {},
             "dom_error": state.get("dom_error"),
         }
+        recreated_notice = str(state.get("recreated_notice") or "").strip()
+        notice_block = ""
+        if recreated_notice:
+            notice_block = (
+                "<browser_recreated_notice>\n"
+                f"{recreated_notice}\n"
+                "The previous cloud browser session expired and was recreated. "
+                "If the user asked to continue working on an existing page or draft, "
+                "verify whether that page/draft still exists first; if it is missing, "
+                "inform the user clearly and pause instead of guessing.\n"
+                "</browser_recreated_notice>\n"
+            )
         return (
             "<browser_state>\n"
+            f"{notice_block}"
             "This observation was captured initially or after the latest detected browser mutation and "
             "replaces any previous browser state. It is reused until another state-invalidating browser "
             "tool completes; element references may become stale if the page changes independently. "

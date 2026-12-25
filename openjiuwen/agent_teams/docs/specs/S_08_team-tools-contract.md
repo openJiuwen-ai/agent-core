@@ -192,7 +192,8 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     已直接展示给用户，写入 user pseudo-recipient mailbox 会产生无人标记已读的消息。
     teammate / human_agent 发给 `user` 的既有语义保持不变。
     autonomous teammate 的 `SendMessageTool` schema 额外带可选 `final_report: boolean=false`；
-    autonomous leader、scheduled teammate/leader 与 human-agent 都不暴露该参数。该标记只声明
+    autonomous leader 额外带可选 `debate_invite: boolean=false`（思辨开轮 opt-in，见 S_09 18b /
+    F_73）；scheduled teammate/leader 与 human-agent 都不暴露这两参。`final_report` 只声明
     "这是发给 Leader 的本轮最终汇报"；收件人必须是名册中 Leader 的真实 `member_name` 字符串，`leader` 不作为角色别名（仅在它确实是该 `member_name` 时有效），数组和广播均不算最终汇报。
     普通发给 Leader 的消息不隐式视为完成；真正的
     `coordination_meta` 由 debate rail 在当前轮内注入，工具本身不构造协议元数据。
@@ -233,9 +234,10 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
       源态 CAS）完成，阈值/轮数/停摆语义见 `S_22`。
     `view_task(action=in_review)` 是 reviewer 拉取待验证任务的入口。
 21. **dispatch_mode 是静态 spec 配置，`build_team` 不选择协调模式**（F_62）。系统提示词与
-    工具描述按模式在构建期装配、每套一份、互不混写；`build_team` 的运行时开关只有
-    `enable_hitt` / `enable_task_verification`（后者是提示词驱动的"验证预期"开关，覆盖值
-    随 spec 记录的 `dispatch_mode` 一起写进 `team_info` 行——行是记录，spec 是运行时真相）。
+    工具描述按模式在构建期装配、每套一份、互不混写；`build_team` 向模型暴露的运行时开关只有
+    `enable_hitt`。`enable_task_verification` 仍写在 `team_info` 行上（spec 默认，行是记录），
+    模型传入的同名参数被忽略，返回值也不再带 `task_verification=`。是否指定验收人由派单提示决定，
+    不由这个开关决定。
 22. **`send_message` 的 `content` 有硬上限，超限即拒、且提示如何改走文件通道**（F_64）。
     `tool_message.MAX_CONTENT_CHARS`（当前 2000）以**字符**计——不依赖 tokenizer、不按语言
     分支，这个界只需量级正确。校验落在 `_SendMessageBase.invoke` 里、**`_dispatch` 之前**：

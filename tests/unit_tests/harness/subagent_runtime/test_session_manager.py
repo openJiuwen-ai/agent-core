@@ -54,14 +54,17 @@ class MockParentAgent:
     subagent: MockSubAgent | None = None
     create_error: BaseException | None = None
     create_calls: list[tuple[str, str, list[str] | None]] = field(default_factory=list)
+    create_parent_session_ids: list[str | None] = field(default_factory=list)
 
     def create_subagent(
         self,
         subagent_type: str,
         subsession_id: str,
         browser_capabilities: list[str] | None = None,
+        parent_session_id: str | None = None,
     ) -> MockSubAgent:
         self.create_calls.append((subagent_type, subsession_id, browser_capabilities))
+        self.create_parent_session_ids.append(parent_session_id)
         if self.create_error is not None:
             raise self.create_error
         return self.subagent or MockSubAgent()
@@ -466,9 +469,15 @@ class ModelAwareParentAgent(MockParentAgent):
         subsession_id: str,
         browser_capabilities: list[str] | None = None,
         model: object = None,
+        parent_session_id: str | None = None,
     ) -> MockSubAgent:
         self.create_models.append(model)
-        return super().create_subagent(subagent_type, subsession_id, browser_capabilities)
+        return super().create_subagent(
+            subagent_type,
+            subsession_id,
+            browser_capabilities,
+            parent_session_id=parent_session_id,
+        )
 
 
 @pytest.mark.asyncio
@@ -571,3 +580,50 @@ async def test_restore_replays_create_options(thinking_calls) -> None:
         )
 
     assert [thinking for _, thinking, _ in thinking_calls] == ["off"]
+
+
+@pytest.mark.asyncio
+async def test_create_and_restore_forward_parent_session_id_only_for_browser() -> None:
+    parent = MockParentAgent()
+    manager = _manager(parent=parent)
+
+    with _patch_create_session():
+        await manager.create(
+            subagent_type="browser_agent",
+            subagent_id="sid-browser",
+            parent_session_id="root-session-1",
+            display_name="Browser",
+            role="automation",
+            browser_capabilities=["vision"],
+        )
+        await manager.create(
+            subagent_type="explore",
+            subagent_id="sid-explore",
+            parent_session_id="root-session-1",
+            display_name="Explorer",
+            role="researcher",
+        )
+
+    assert parent.create_calls == [
+        ("browser_agent", "sid-browser", ["vision"]),
+        ("explore", "sid-explore", None),
+    ]
+    assert parent.create_parent_session_ids == ["root-session-1", None]
+
+    with _patch_create_session(), patch(
+        "openjiuwen.harness.subagent_runtime.session_manager.CheckpointerFactory.get_checkpointer",
+    ) as get_checkpointer:
+        checkpointer = AsyncMock()
+        checkpointer.session_exists = AsyncMock(return_value=True)
+        get_checkpointer.return_value = checkpointer
+
+        await manager.restore(
+            subagent_type="browser_runtime",
+            subagent_id="sid-browser-restored",
+            parent_session_id="root-session-2",
+            display_name="BrowserRestored",
+            role="automation",
+        )
+
+    assert parent.create_parent_session_ids[-1] == "root-session-2"
+

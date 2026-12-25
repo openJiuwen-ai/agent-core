@@ -29,6 +29,9 @@ from openjiuwen.agent_teams.tools.database.engine import (
     cleanup_all_runtime_state as _cleanup_all_runtime_state,
 )
 from openjiuwen.agent_teams.tools.database.engine import (
+    cur_session_table_exists as _cur_session_table_exists,
+)
+from openjiuwen.agent_teams.tools.database.engine import (
     create_cur_session_tables as _create_cur_session_tables,
 )
 from openjiuwen.agent_teams.tools.database.engine import (
@@ -208,6 +211,13 @@ class TeamDatabase:
         if self._sessions is None:
             return
         await _create_cur_session_tables(self._sessions)
+
+    async def has_cur_session_tables(self, table_kind: str) -> bool:
+        """Check whether the bound session's dynamic tables of one kind exist."""
+        await self._ensure_initialized()
+        if self._sessions is None:
+            return False
+        return await _cur_session_table_exists(self._sessions, table_kind)
 
     async def drop_cur_session_tables(self) -> None:
         """Drop dynamic tables for current session."""

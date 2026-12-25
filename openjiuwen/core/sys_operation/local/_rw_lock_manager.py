@@ -16,6 +16,7 @@ from typing import Literal
 from filelock import Timeout as FileLockTimeout
 
 from openjiuwen.core.common.logging import sys_operation_logger
+from openjiuwen.core.sys_operation.local import _path_safety
 from openjiuwen.core.sys_operation.local._async_read_write_lock import HybridAsyncReadWriteLock
 
 
@@ -62,8 +63,23 @@ class ReadWriteLockManager:
 
     @classmethod
     def get_lock_file(cls, file_path: pathlib.Path) -> pathlib.Path:
-        """Return the deterministic cross-process lock database for a file path."""
-        normalized_path = os.path.normcase(str(file_path.resolve(strict=False)))
+        """Return the deterministic cross-process lock database for a file path.
+
+        Identity is derived without ``Path.resolve()``: the path is normalised
+        lexically, then its enclosing directory is identified by
+        ``(st_dev, st_ino)`` via ``os.stat`` (see
+        ``_path_safety.path_identity_key``).  That folds directory aliases --
+        a junction or symlink and its target yield the same key -- without the
+        native resolve-path-by-handle query that can raise ``WinError 998`` or
+        block, and that runs here on the hot path of every ``read_file`` /
+        ``write_file`` (``lock_guard`` -> ``_acquire_lease`` -> this),
+        synchronously on the event-loop thread.
+
+        A leaf-level alias (a file name that is itself a symlink to another
+        name) is not folded; see ``path_identity_key``.  Processes of one
+        deployment use the same derivation, so they agree with each other.
+        """
+        normalized_path = _path_safety.path_identity_key(file_path)
         digest = hashlib.sha256(normalized_path.encode("utf-8", errors="surrogatepass")).hexdigest()
         return cls.ensure_lock_dir() / f"{digest}.db"
 

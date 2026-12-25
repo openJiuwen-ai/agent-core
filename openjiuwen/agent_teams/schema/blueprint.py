@@ -354,8 +354,11 @@ class TeamAgentSpec(BaseModel):
     max_debate_rounds: Optional[int] = None
     """Optional per-teammate ceiling for successful debate messages.
 
-    Peer, multicast, and broadcast ``send_message`` calls count once each.
-    Leader and user reports remain available. ``None`` disables the rail.
+    Teammate peer, multicast, and broadcast ``send_message`` calls count
+    once each, as do ordinary teammate sends to the Leader.
+    ``final_report=true`` stays exempt. Leader sends to teammates
+    (unicast, multicast, broadcast) are not counted. ``None`` disables
+    the rail.
     """
     max_total_rounds: Optional[int] = None
     """Optional team-session ceiling on total message rounds.
@@ -363,8 +366,9 @@ class TeamAgentSpec(BaseModel):
     A "round" is one member being woken by an unread message and delivering
     it into its ReAct loop (see MessageHandler._process_unread_messages).
     Unlike ``max_debate_rounds`` this counts *every* delivery shape —
-    member→leader reports and leader broadcasts included — so an autonomous
-    team whose chat never matches the debate pattern is still bounded.
+    Leader→teammate traffic included — so an autonomous team whose chat
+    never enrolled as a debate, or whose Leader keeps relaying, is still
+    bounded.
     On breach the leader is asked (once) to wrap up, then the team is
     force-completed. ``None`` disables this dimension.
     """

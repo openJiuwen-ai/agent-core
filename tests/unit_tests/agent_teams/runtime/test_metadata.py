@@ -59,6 +59,14 @@ def test_write_team_namespace_creates_bucket():
     assert session.state[TEAMS_KEY] == {"alpha": {"spec": {"team_name": "alpha"}}}
 
 
+def test_write_team_namespace_roundtrips_dotted_spec_keys():
+    session = _StubSession()
+    write_team_namespace(session, "alpha", {"spec": {"headers": {"glm-5.3": "v1"}}})
+    write_team_namespace(session, "alpha", {"spec": {"headers": {"glm-5.3": "v2"}}})
+    bucket = read_team_namespace(session, "alpha")
+    assert bucket == {"spec": {"headers": {"glm-5.3": "v2"}}}
+
+
 def test_read_team_namespace_returns_bucket_when_present():
     session = _StubSession()
     write_team_namespace(session, "alpha", {"spec": {"team_name": "alpha"}})

@@ -39,6 +39,18 @@ from openjiuwen.harness.tools.filesystem import (
 )
 
 
+def _use_inprocess_pdf_parser(monkeypatch):
+    """Exercise pure extraction in-process; process isolation has dedicated tests."""
+    from openjiuwen.harness.tools import pdf_parser
+
+    async def _local(content, pages, **kwargs):
+        kwargs.pop("timeout_s", None)
+        return pdf_parser.extract_pdf_content(content, pages, **kwargs)
+
+    monkeypatch.setattr(filesystem_module, "run_pdf_extraction", _local)
+    return pdf_parser
+
+
 @pytest.fixture
 def temp_dir():
     dir_path = tempfile.mkdtemp()
@@ -316,8 +328,6 @@ async def test_read_file_docx_hint_follows_resolver(sys_op, temp_dir):
 @pytest.mark.asyncio
 async def test_read_pdf_image_hint_follows_resolver(sys_op, temp_dir, monkeypatch):
     """PDF 嵌入图片提示同源分流：resolver 决定指路 read_file 还是 VQA。"""
-    import openjiuwen.harness.tools.filesystem as fs_mod
-
     file_path = os.path.join(temp_dir, "img.pdf")
     with open(file_path, "wb") as fh:
         fh.write(b"%PDF-1.4 fake content\n")
@@ -340,7 +350,8 @@ async def test_read_pdf_image_hint_follows_resolver(sys_op, temp_dir, monkeypatc
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr(fs_mod.pdfplumber, "open", lambda *_a, **_kw: _FakePdf())
+    pdf_parser = _use_inprocess_pdf_parser(monkeypatch)
+    monkeypatch.setattr(pdf_parser.pdfplumber, "open", lambda *_a, **_kw: _FakePdf())
 
     native_tool = ReadFileTool(sys_op, image_multimodal_resolver=lambda: True)
     res = await native_tool.invoke({"file_path": file_path})
@@ -1519,7 +1530,8 @@ async def test_read_pdf_truncation_on_token_budget(sys_op, temp_dir, monkeypatch
 
     page_text = "word " * 3000
     fake_pdf = _FakePdf([_FakePage(page_text) for _ in range(15)])
-    monkeypatch.setattr(filesystem_module.pdfplumber, "open", lambda *_a, **_kw: fake_pdf)
+    pdf_parser = _use_inprocess_pdf_parser(monkeypatch)
+    monkeypatch.setattr(pdf_parser.pdfplumber, "open", lambda *_a, **_kw: fake_pdf)
 
     result = await read_tool.invoke({"file_path": file_path})
 
@@ -1885,44 +1897,16 @@ async def test_read_file_tool_rejects_office_docx_without_utf8_codec(sys_op, tem
 
 
 @pytest.mark.asyncio
-async def test_read_pdf_offloads_extract_text_to_thread(sys_op, temp_dir, monkeypatch):
-    import time
-
+async def test_read_pdf_parses_in_isolated_process_without_blocking_event_loop(sys_op, temp_dir):
+    """Real parsing runs in a child process, so it cannot freeze the event loop."""
     read_tool = ReadFileTool(sys_op)
-    file_path = os.path.join(temp_dir, "slow.pdf")
-    with open(file_path, "wb") as fh:
-        fh.write(b"%PDF-1.4 fake content\n")
-
-    extraction_duration_s = 0.5
-
-    class _SlowPage:
-        def __init__(self):
-            # pdfplumber page contract: `images` must exist (may be empty) so the
-            # embedded-image enumeration takes the real path, not the except branch.
-            self.images: list = []
-
-        def extract_text(self):
-            time.sleep(extraction_duration_s)
-            return "page text"
-
-    class _SlowPdf:
-        def __init__(self):
-            self.pages = [_SlowPage()]
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc_val, exc_tb):
-            return False
-
-    monkeypatch.setattr(
-        filesystem_module.pdfplumber, "open", lambda *_a, **_kw: _SlowPdf()
-    )
+    file_path = os.path.join(temp_dir, "small-real.pdf")
+    Image.new("RGB", (32, 32), (230, 230, 230)).save(file_path, "PDF")
 
     async def _watchdog() -> float:
         loop = asyncio.get_running_loop()
         started = loop.time()
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
         return loop.time() - started
 
     result, elapsed = await asyncio.gather(
@@ -1931,10 +1915,10 @@ async def test_read_pdf_offloads_extract_text_to_thread(sys_op, temp_dir, monkey
     )
 
     assert result.success, result.error
-    assert elapsed < extraction_duration_s, (
-        f"pdfplumber.extract_text blocked the event loop for {elapsed:.2f}s; "
-        "it must run in a worker thread so WS ping/pong can proceed."
-    )
+    assert "## Page 1" in result.data["content"]
+    # The timeout test owns wall-clock assertions; here the event loop simply
+    # has to run its sleep while the worker performs real parsing/IPC.
+    assert elapsed < 5.0
 
 def test_pptx_image_hint_follows_presentation_order(tmp_path):
     """slideN.xml 编号 ≠ 播放顺序：图片提示页码须按 presentation.xml sldIdLst。"""
@@ -1995,8 +1979,6 @@ async def test_pdf_image_enumeration_swallows_pdfminer_errors(sys_op, temp_dir, 
     """page.images 抛 pdfminer 异常族（PDFException 及子类）时按页降级，文本读取不失败。"""
     from pdfplumber.utils.exceptions import PdfminerException
 
-    import openjiuwen.harness.tools.filesystem as fs_mod
-
     file_path = os.path.join(temp_dir, "badimg.pdf")
     with open(file_path, "wb") as fh:
         fh.write(b"%PDF-1.4 fake content\n")
@@ -2019,7 +2001,8 @@ async def test_pdf_image_enumeration_swallows_pdfminer_errors(sys_op, temp_dir, 
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr(fs_mod.pdfplumber, "open", lambda *_a, **_kw: _FakePdf())
+    pdf_parser = _use_inprocess_pdf_parser(monkeypatch)
+    monkeypatch.setattr(pdf_parser.pdfplumber, "open", lambda *_a, **_kw: _FakePdf())
     read_tool = ReadFileTool(sys_op)
     result = await read_tool.invoke({"file_path": file_path})
     assert result.success, result.error
@@ -2028,8 +2011,6 @@ async def test_pdf_image_enumeration_swallows_pdfminer_errors(sys_op, temp_dir, 
 @pytest.mark.asyncio
 async def test_pdf_image_enumeration_is_scoped_to_the_read_range(sys_op, temp_dir, monkeypatch):
     """分段读取只枚举读取范围内的页：范围外的 page.images 不被访问（免全篇解析开销）。"""
-    import openjiuwen.harness.tools.filesystem as fs_mod
-
     file_path = os.path.join(temp_dir, "range.pdf")
     with open(file_path, "wb") as fh:
         fh.write(b"%PDF-1.4 fake content\n")
@@ -2059,7 +2040,8 @@ async def test_pdf_image_enumeration_is_scoped_to_the_read_range(sys_op, temp_di
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr(fs_mod.pdfplumber, "open", lambda *_a, **_kw: _FakePdf())
+    pdf_parser = _use_inprocess_pdf_parser(monkeypatch)
+    monkeypatch.setattr(pdf_parser.pdfplumber, "open", lambda *_a, **_kw: _FakePdf())
     read_tool = ReadFileTool(sys_op)
     result = await read_tool.invoke({"file_path": file_path, "pages": "2-3"})
     assert result.success, result.error

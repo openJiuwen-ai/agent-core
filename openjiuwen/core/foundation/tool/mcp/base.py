@@ -2,19 +2,32 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import inspect
 import uuid
-from typing import Any, AsyncIterator, Dict
+from typing import Any, AsyncIterator, Dict, Optional
 
-from pydantic import Field, BaseModel
+from pydantic import Field, BaseModel, model_validator
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 from openjiuwen.core.foundation.tool.base import Tool, ToolCard, Input, Output
 from openjiuwen.core.foundation.tool.schema import McpToolInfo
+from openjiuwen.core.foundation.tool.auth.huawei_cloud_iam import HuaweiCloudIamAuthConfig
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import ToolCallEvents
 
 NO_TIMEOUT = -1
+
+
+class McpToolResult(BaseModel):
+    """Tool result carrying failure status or multimodal data from an MCP server.
+
+    Duck-type-compatible with the harness ``ToolOutput`` shape
+    (``success`` / ``data`` / ``error``). Used by the events MCP ops layer.
+    """
+
+    success: bool = True
+    data: Dict[str, Any]
+    error: Optional[str] = None
 
 
 def _non_text_content_summary(item: Any) -> Any:
@@ -81,6 +94,21 @@ class McpServerConfig(BaseModel):
     params: Dict[str, Any] = Field(default_factory=dict)
     auth_headers: dict = Field(default_factory=dict)
     auth_query_params: Dict[str, str] = Field(default_factory=dict)
+    auth: HuaweiCloudIamAuthConfig | None = Field(default=None, repr=False)
+
+    @model_validator(mode="after")
+    def validate_mcp_auth(self):
+        if self.auth is not None:
+            if self.client_type != "sse":
+                raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason="IAM auth only supports SSE")
+            import httpx
+
+            try:
+                url = httpx.URL(self.server_path)
+            except httpx.InvalidURL:
+                raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason="invalid IAM target URL") from None
+            self.auth.ensure_target(url)
+        return self
 
 
 class McpToolCard(ToolCard):
@@ -143,7 +171,7 @@ class MCPTool(Tool):
 
         except Exception as e:
             raise build_error(StatusCode.TOOL_MCP_EXECUTION_ERROR, cause=e, reason=str(e), method="invoke",
-                              card=self._card)
+                              card=self._card) from e
 
     async def _call_mcp_client(
         self, *, tool_name: str, arguments: Dict[str, Any], timeout: float = NO_TIMEOUT

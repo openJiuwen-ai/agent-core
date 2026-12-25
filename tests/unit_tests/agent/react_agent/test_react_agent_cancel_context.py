@@ -13,7 +13,14 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.core.runner.callback.errors import AbortError
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.session.interaction.base import AgentInterrupt
-from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
+from openjiuwen.core.single_agent.agents.react_agent import (
+    ABORT_MARKER_CANCELLED,
+    ABORT_MARKER_META_KEY,
+    ABORT_MARKER_NEUTRAL_TEXT,
+    ABORT_MARKER_UNEXPECTED,
+    ReActAgent,
+    ReActAgentConfig,
+)
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response
@@ -435,3 +442,71 @@ async def test_shielded_context_save_continues_after_repeated_cancel():
 
     allow_save_to_finish.set()
     await asyncio.wait_for(save_finished.wait(), timeout=1)
+
+
+# --- abort markers must not reach the model as assistant prose --------------
+
+
+def test_abort_marker_is_tagged_for_identification():
+    kept = ReActAgent._sanitize_cancelled_turn_messages([UserMessage(content="查热搜")])
+
+    assert len(kept) == 2
+    assert kept[-1].metadata.get(ABORT_MARKER_META_KEY) is True
+    # Persisted text stays byte-identical: history compatibility is intentional.
+    assert kept[-1].content == ABORT_MARKER_CANCELLED
+
+
+def test_neutralize_replaces_tagged_marker_before_model_reads_it():
+    kept = ReActAgent._sanitize_cancelled_turn_messages(
+        [UserMessage(content="查热搜")],
+        marker=ABORT_MARKER_UNEXPECTED,
+    )
+    visible = ReActAgent._neutralize_abort_markers(kept)
+
+    assert visible[-1].content == ABORT_MARKER_NEUTRAL_TEXT
+    assert ABORT_MARKER_UNEXPECTED not in str(visible[-1].content)
+    # Alternation is still legal for the provider: user then assistant.
+    assert isinstance(visible[0], UserMessage)
+    assert isinstance(visible[-1], AssistantMessage)
+
+
+def test_neutralize_heals_legacy_marker_without_metadata():
+    """Sessions written before the tag existed are matched by exact text."""
+    legacy = [UserMessage(content="查热搜"), AssistantMessage(content=ABORT_MARKER_UNEXPECTED)]
+
+    visible = ReActAgent._neutralize_abort_markers(legacy)
+
+    assert visible[-1].content == ABORT_MARKER_NEUTRAL_TEXT
+
+
+def test_neutralize_leaves_real_replies_untouched():
+    real = [UserMessage(content="查热搜"), AssistantMessage(content="这是真实回答")]
+
+    assert ReActAgent._neutralize_abort_markers(real) == real
+
+
+def test_neutralize_does_not_mutate_the_original_list():
+    """Rails still hold the original list; rewriting must be copy-on-write."""
+    marker = AssistantMessage(content=ABORT_MARKER_UNEXPECTED, metadata={ABORT_MARKER_META_KEY: True})
+    original = [UserMessage(content="查热搜"), marker]
+
+    ReActAgent._neutralize_abort_markers(original)
+
+    assert original[-1] is marker
+    assert marker.content == ABORT_MARKER_UNEXPECTED
+
+
+def test_neutralize_preserves_other_messages_in_order():
+    other = AssistantMessage(content="", tool_calls=[_tool_call("tc1")])
+    messages = [
+        UserMessage(content="查热搜"),
+        other,
+        ToolMessage(content="ok", tool_call_id="tc1"),
+        AssistantMessage(content=ABORT_MARKER_CANCELLED, metadata={ABORT_MARKER_META_KEY: True}),
+    ]
+
+    visible = ReActAgent._neutralize_abort_markers(messages)
+
+    assert visible[1] is other
+    assert isinstance(visible[2], ToolMessage)
+    assert visible[-1].content == ABORT_MARKER_NEUTRAL_TEXT

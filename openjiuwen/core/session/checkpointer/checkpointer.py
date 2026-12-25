@@ -6,6 +6,9 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import (
     Dict,
     Optional,
@@ -61,6 +64,7 @@ class CheckpointerFactory:
     _registry: Dict[str, CheckpointerProvider] = dict()
     _default_checkpointer: Checkpointer = None
     _type_checkpointers: Dict[str, Checkpointer] = dict()
+    _context_checkpointer: ContextVar[Checkpointer | None] = ContextVar("context_checkpointer", default=None)
 
     @classmethod
     def register(cls, name: str):
@@ -85,6 +89,16 @@ class CheckpointerFactory:
         cls._default_checkpointer = checkpointer
 
     @classmethod
+    @contextmanager
+    def use_checkpointer(cls, checkpointer: Checkpointer) -> Iterator[None]:
+        """Select the default checkpointer for one operation's execution context."""
+        token = cls._context_checkpointer.set(checkpointer)
+        try:
+            yield
+        finally:
+            cls._context_checkpointer.reset(token)
+
+    @classmethod
     def set_checkpointer(cls, store_type: str, checkpointer: Checkpointer):
         """
         Set a checkpointer instance for a specific type.
@@ -99,6 +113,9 @@ class CheckpointerFactory:
     def get_checkpointer(cls, store_type: Optional[str] = None) -> Checkpointer:
         """
         Get checkpointer instance.
+
+        An operation-local default set by `use_checkpointer` takes precedence
+        over the process default after explicit store type lookup.
         
         Args:
             store_type: Optional checkpointer type. If provided:
@@ -119,6 +136,10 @@ class CheckpointerFactory:
             # If type is "in_memory" and no instance was set, return default in-memory checkpointer
             if store_type == "in_memory":
                 return default_inmemory_checkpointer
+
+        scoped = cls._context_checkpointer.get()
+        if scoped is not None:
+            return scoped
 
         # Otherwise, return the default checkpointer (if set) or default in-memory checkpointer
         if cls._default_checkpointer is None:

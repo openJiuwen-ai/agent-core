@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from openjiuwen.agent_teams.schema.team import TeamRole
+from openjiuwen.agent_teams.user_request import USER_REQUEST_FILENAME, user_request_path
 
 # ---------------------------------------------------------------------------
 # Bilingual labels (message bodies only; section headings live in sections.py)
@@ -52,6 +53,23 @@ _LABELS: dict[str, dict[str, str]] = {
             "用于存放团队共享文件（方案、设计、交付成果），"
             "读写共享文件及交接时，请使用以此目录为根的绝对文件路径"
         ),
+        "user_request": "用户原话真源（USER_REQUEST.md 正文；验收基准，不是执行工单）",
+        "user_request_team_info": (
+            "验收基准路径（送审消息带正文。编排和执行不要 read_file，也不要 list 来找它）"
+        ),
+        "user_request_baseline_heading": "用户原话",
+        "user_request_baseline_intro": (
+            "用户原话就是 USER_REQUEST.md 的正文，不是执行工单。"
+            "忽略文首 ---，以及 [Team collaboration SOP] 标记之间的协作说明。"
+            "同一事项以后来的 Follow-up 为准。"
+            "裁决顺序：用户原话 > 【验收规格路径】里的 skill、手册、附件 > 任务 content。"
+            "fail 只用于产物本身不符合用户原话或规格路径。"
+            "产物已符合用户原话时直接 pass，不要因此 fail。pass 不保留 feedback。"
+        ),
+        "user_request_baseline_truncated": (
+            "正文过长，以下为节选。忽略文首 ---。同一事项以后来的 Follow-up 为准。"
+            "裁决前请 read_file 全文；仍没有正文则不要只按任务卡通过。"
+        ),
         "members_heading": "# 成员关系",
         "roster_change_heading": "# 成员变更",
         "roster_joined": "加入",
@@ -76,6 +94,28 @@ _LABELS: dict[str, dict[str, str]] = {
         "team_workspace_purpose": (
             "Holds team-shared files (plans, designs, deliverables); "
             "use absolute file paths under this directory for shared file I/O and handoffs"
+        ),
+        "user_request": (
+            "User's own words (body of USER_REQUEST.md; acceptance baseline, not a work order)"
+        ),
+        "user_request_team_info": (
+            "Acceptance-baseline path (the review message carries the body. "
+            "Do not read_file it, and do not list for it, while planning or executing)"
+        ),
+        "user_request_baseline_heading": "User's own words",
+        "user_request_baseline_intro": (
+            "The user's own words are the body of USER_REQUEST.md, not an implementation work order. "
+            "Ignore a leading --- and text between [Team collaboration SOP] markers. "
+            "A later Follow-up on the same point wins. "
+            "Order of authority: the user's own words > skill, handbook, or attachment paths "
+            "under Acceptance-spec paths > task content. "
+            "Fail only when the artifact itself misses the user's own words or the spec paths. "
+            "When the artifact already matches, pass. A pass does not keep feedback. "
+            "Do not fail for a warped task card."
+        ),
+        "user_request_baseline_truncated": (
+            "Body truncated below. Ignore a leading ---. A later Follow-up on the same point wins. "
+            "read_file the full file before voting; if there is still no body, do not pass on the task card alone."
         ),
         "members_heading": "# Relationships",
         "roster_change_heading": "# Roster Change",
@@ -245,6 +285,7 @@ def build_team_info_text(
     team_workspace_mount: str | None = None,
     team_workspace_path: str | None = None,
     language: str = "cn",
+    include_user_request: bool = True,
 ) -> str | None:
     """Render the team metadata body.
 
@@ -255,6 +296,9 @@ def build_team_info_text(
             is available.
         team_workspace_path: Absolute shared workspace path used for handoffs.
         language: Body language.
+        include_user_request: When false, omit the acceptance-baseline path.
+            The leader already has the user's words in the turn, so its
+            team-info block does not name ``USER_REQUEST.md``.
 
     Returns:
         The rendered body, or ``None`` when no usable field is present.
@@ -280,7 +324,56 @@ def build_team_info_text(
         lines.append(f"- {labels['team_workspace']}: `{workspace}`")
     if path:
         lines.append(f"  - {labels['team_workspace_purpose']}")
+        req = user_request_path(path)
+        if include_user_request and req.is_file():
+            lines.append(f"- {labels['user_request_team_info']}: `{req}`")
     return "\n".join(lines) + "\n"
+
+
+# Soft cap shared with autonomous review delivery (review_delivery.py).
+USER_REQUEST_INLINE_CHARS = 8000
+
+
+def build_user_request_baseline_text(
+    *,
+    workspace_path: str | None,
+    language: str = "cn",
+) -> str | None:
+    """Render the standing-verifier USER_REQUEST acceptance block.
+
+    Returns ``None`` when the baseline file is missing or unreadable so the
+    caller can retry on a later round without marking delivery complete.
+    """
+    if not workspace_path:
+        return None
+    path = user_request_path(workspace_path)
+    if not path.is_file():
+        return None
+    try:
+        body = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not body:
+        return None
+
+    labels = labels_for(language)
+    truncated = False
+    inline = body
+    if len(body) > USER_REQUEST_INLINE_CHARS:
+        inline = body[:USER_REQUEST_INLINE_CHARS].rstrip() + "\n…"
+        truncated = True
+
+    lines = [
+        f"# {labels['user_request_baseline_heading']}",
+        "",
+        labels["user_request_baseline_intro"],
+        f"- {labels['user_request']}: `{path}`",
+        f"  - `{USER_REQUEST_FILENAME}`",
+    ]
+    if truncated:
+        lines.append(f"- {labels['user_request_baseline_truncated']}")
+    lines.extend(["", "---", "", inline, ""])
+    return "\n".join(lines)
 
 
 def build_roster_snapshot_text(
@@ -348,6 +441,8 @@ __all__ = [
     "build_roster_delta_text",
     "build_roster_snapshot_text",
     "build_team_info_text",
+    "USER_REQUEST_INLINE_CHARS",
+    "build_user_request_baseline_text",
     "diff_roster",
     "format_member_line",
     "labels_for",

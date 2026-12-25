@@ -9,8 +9,9 @@ import json
 from pathlib import Path
 from typing import List
 
-from openjiuwen.core.context_engine.content_sanitize import sanitize_content_for_text, sanitize_value_for_text
 from openjiuwen.core.context_engine.token.base import TokenCounter
+from openjiuwen.core.context_engine.token.content_pricing import content_to_countable_text
+from openjiuwen.core.context_engine.token.encode_guard import CountCache, count_with_guard
 from openjiuwen.core.context_engine.token.image_tokens import estimate_content_image_tokens
 from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage
 from openjiuwen.core.foundation.tool import ToolInfo
@@ -39,6 +40,7 @@ class NativeTokenizerCounter(TokenCounter):
 
         self._tokenizer = Tokenizer.from_file(str(tokenizer_path))
         self._model = model
+        self._count_cache = CountCache()
         self.measurement_source = measurement_source
         self.measurement_estimated = measurement_source != "native_tokenizer"
         self.measurement_tokenizer = tokenizer_model or Path(tokenizer_path).name
@@ -46,7 +48,11 @@ class NativeTokenizerCounter(TokenCounter):
         self.measurement_fallback_tokenizer_model = fallback_tokenizer_model
 
     def count(self, text: str, *, model: str = "", **kwargs) -> int:
-        return len(self._tokenizer.encode(str(text)).ids)
+        return count_with_guard(
+            str(text),
+            cache=self._count_cache,
+            encode=lambda value: len(self._tokenizer.encode(value).ids),
+        )
 
     def count_messages(self, messages: List[BaseMessage], *, model: str = "", **kwargs) -> int:
         if not messages:
@@ -56,7 +62,7 @@ class NativeTokenizerCounter(TokenCounter):
             content = self.content_text(message.content)
             piece = f"<|start|>{message.role}\n{content}<|end|>"
             total += self.count(piece, model=model, **kwargs)
-            # ``content_text`` drops the image payload; price images separately.
+            # ``content_text`` carries no image blocks; price images separately.
             total += estimate_content_image_tokens(message.content)
             if isinstance(message, AssistantMessage) and message.tool_calls:
                 total += self.count(
@@ -85,21 +91,7 @@ class NativeTokenizerCounter(TokenCounter):
     @staticmethod
     def content_text(content: object) -> str:
         """Convert message content into text for token counting."""
-        if isinstance(content, str):
-            return sanitize_content_for_text(content)
-        if not isinstance(content, list):
-            return str(content or "")
-
-        parts: list[str] = []
-        for part in content:
-            if isinstance(part, str):
-                parts.append(part)
-            elif isinstance(part, dict) and (part.get("type") == "text" or "text" in part):
-                parts.append(str(part.get("text") or ""))
-            elif isinstance(part, dict):
-                sanitized = sanitize_value_for_text(part)
-                parts.append(json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")))
-        return "\n".join(parts)
+        return content_to_countable_text(content)
 
 
 __all__ = ["NativeTokenizerCounter"]

@@ -6,8 +6,8 @@
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/models/` |
-| 最近一次修订日期 | 2026-07-17 |
-| 关联 feature | F_16_by-model-name-allocator-list-serialisation.md、F_67_intelli-router-allocation-strategy.md |
+| 最近一次修订日期 | 2026-12-23 |
+| 关联 feature | F_16_by-model-name-allocator-list-serialisation.md、F_67_intelli-router-allocation-strategy.md、F_88_session-literal-nested-keys.md |
 
 ## 范围 / 边界
 
@@ -325,7 +325,7 @@ class ModelAllocator(Protocol):
 | 类 | `allocate(None)` | `allocate(name)` | 持久化字段 | 备注 |
 |---|---|---|---|---|
 | `RoundRobinModelAllocator` | 推进 `_index`，返回下一条 | 同上（忽略 name） | `index` + `pool_digest` | 全 pool 线性轮转，name-agnostic |
-| `ByModelNameAllocator` | `None` | 取 group → 推进 group 内 `_inner_indexes[name]` → 返回 | `counters`（list of `{model_name, index}`）+ `pool_digest`；`load_state_dict` 兼容读旧 `inner_indexes`（dict）格式 | 缺 name 或 name 未在池中 → `None`，调用方走 per-agent 兜底。`counters` 用 list 而非 `dict[model_name, int]`，是因为 model_name 可能含 `.` / `[`（如 `"glm-5.1"`），而 session 持久化层把这类字符当 nested-path 解读 |
+| `ByModelNameAllocator` | `None` | 取 group → 推进 group 内 `_inner_indexes[name]` → 返回 | `counters`（list of `{model_name, index}`）+ `pool_digest`；`load_state_dict` 兼容读旧 `inner_indexes`（dict）格式 | 缺 name 或 name 未在池中 → `None`，调用方走 per-agent 兜底。`counters` 继续用 list 序列化，兼容旧 checkpoint，并避免把 model_name 当 dict key |
 | `RouterAllocator` | 返回 `pool[0]` 作为团队默认模型 | name 唯一映射 → 命中即返回；未命中 → `None` | 仅 `pool_digest` | 构造时校验池非空 + name 唯一；`load_state_dict` no-op |
 | `IntelliRouterAllocator`（`RouterAllocator` 子类） | 同父类：返回 `pool[0]`——`to_pool_entries` 把 `"*"`（统一路由）排首位，故 leader 默认取到可用性最高的一档 | 同父类 | 同父类（仅 `pool_digest`） | **分配语义与父类逐字相同**，差异仅在 entry 的含义（一整个 deployment 列表 vs 一个远端端点）——那是池怎么建的属性，不是怎么分配的属性。子类只增加构造期校验：每条 entry 的 `api_provider == "intelli_router"` 且 `metadata.client.intelli_router_deployments` 非空 |
 

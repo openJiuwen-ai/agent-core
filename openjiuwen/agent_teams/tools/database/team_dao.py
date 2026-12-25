@@ -68,6 +68,24 @@ class TeamDao:
             result = await session.execute(select(Team).where(Team.team_name == team_name))
             return result.scalar_one_or_none()
 
+    async def list_teams(self) -> list[tuple]:
+        """List every team as light projection rows, oldest first.
+
+        Selects only the routing/identity columns so listing scales with
+        team count, not team content.
+        """
+        async with self._sessions.read() as session:
+            result = await session.execute(
+                select(
+                    Team.team_name,
+                    Team.display_name,
+                    Team.leader_member_name,
+                    Team.created,
+                    Team.updated_at,
+                ).order_by(Team.created)
+            )
+            return list(result.all())
+
     async def team_exists(self, team_name: str) -> bool:
         """Check whether a team row exists in the static table.
 

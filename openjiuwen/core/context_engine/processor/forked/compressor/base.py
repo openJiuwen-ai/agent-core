@@ -53,6 +53,41 @@ _TRANSIENT_COMPRESSION_ERROR_KINDS = {
 _TRANSIENT_COMPRESSION_MAX_RETRIES = 2
 _TRANSIENT_COMPRESSION_RETRY_BASE_DELAY_SECONDS = 0.05
 
+# Older COMPRESSION_RECALL markers carried over into a recompressed memory block.
+MAX_RETAINED_RECALL_IDS = 12
+_RECALL_MARKER_RE = re.compile(r"\[\[COMPRESSION_RECALL:\s*id=([A-Za-z0-9_.:-]+)\]\]")
+_MEMORY_BLOCK_RE = re.compile(r"<(memory_block(?:_[a-z]+)?)>(.*?)</\1>", flags=re.DOTALL)
+
+
+def collect_previous_recall_ids(messages: list[BaseMessage]) -> list[str]:
+    """Extract earlier ``[[COMPRESSION_RECALL: id=...]]`` ids, oldest first, deduplicated.
+
+    Only text inside existing ``<memory_block_*>`` boundaries of memory messages
+    (user messages starting with a memory block) is scanned, so look-alike markers
+    in tool output or pasted user text are never picked up.
+    """
+    found: list[str] = []
+    for message in messages:
+        content = getattr(message, "content", None)
+        if not isinstance(message, UserMessage) or not isinstance(content, str):
+            continue
+        if not content.lstrip().startswith("<memory_block"):
+            continue
+        for block in _MEMORY_BLOCK_RE.finditer(content):
+            for memory_id in _RECALL_MARKER_RE.findall(block.group(2)):
+                if memory_id in {".", ".."} or memory_id in found:
+                    continue
+                found.append(memory_id)
+    return found
+
+
+def merge_recall_ids(previous_ids: list[str], memory_id: str | None) -> list[str]:
+    """Merge earlier ids with the new archive id (new last), keeping the latest 12."""
+    merged = [item for item in previous_ids if item != memory_id]
+    if memory_id:
+        merged.append(memory_id)
+    return merged[-MAX_RETAINED_RECALL_IDS:]
+
 
 @dataclass(frozen=True)
 class PrefixCompactSpan:
@@ -177,13 +212,22 @@ class PrefixCompactProcessor(ContextProcessor):
         if self._compression_executor is None:
             return False
 
+        # A fresh window usually has just the user message. Check the actual split
+        # before tokenizing the whole system prompt and tool catalog. A one-message
+        # window can still be eligible (e.g. round compression with keep_recent=0).
+        messages = context_window.context_messages
+        span = self._build_span(messages) if len(messages) <= 1 else None
+        if span is not None and not span.has_target:
+            return False
+
         total_tokens = self._count_context_window_tokens(context_window, context)
         context_max = self._resolve_context_max(context, kwargs)
         absolute_threshold = self._resolve_trigger_token_limit(context_max)
         if total_tokens < absolute_threshold:
             return False
 
-        span = self._build_span(context_window.context_messages)
+        if span is None:
+            span = self._build_span(messages)
         if not span.has_target:
             return False
         target_tokens = self._count_messages_tokens(span.messages_to_compress, context)
@@ -259,7 +303,11 @@ class PrefixCompactProcessor(ContextProcessor):
             )
             return None, context_window
         memory_message = UserMessage(
-            content=self._wrap_memory_block(summary, memory_id=archive.memory_id if archive is not None else None)
+            content=self._wrap_memory_block(
+                summary,
+                memory_id=archive.memory_id if archive is not None else None,
+                previous_memory_ids=collect_previous_recall_ids(span.messages_to_compress),
+            )
         )
         new_messages = self._build_compacted_messages(
             context=context,
@@ -607,8 +655,15 @@ class PrefixCompactProcessor(ContextProcessor):
                 exc_info=True,
             )
 
-    def _wrap_memory_block(self, summary: str, *, memory_id: str | None = None) -> str:
-        recall_marker = f"\n[[COMPRESSION_RECALL: id={memory_id}]]" if memory_id else ""
+    def _wrap_memory_block(
+        self,
+        summary: str,
+        *,
+        memory_id: str | None = None,
+        previous_memory_ids: list[str] | None = None,
+    ) -> str:
+        recall_ids = merge_recall_ids(list(previous_memory_ids or []), memory_id)
+        recall_marker = "".join(f"\n[[COMPRESSION_RECALL: id={item}]]" for item in recall_ids)
         return (
             f"{self.memory_block_open}\n"
             "<meaning>\n"

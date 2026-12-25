@@ -109,14 +109,18 @@ async def test_skill_tool_success_sets_name(tmp_path, monkeypatch):
         )
     )
     tool = SkillTool(op, lambda: [skill])
-    monkeypatch.setattr(
-        "openjiuwen.harness.tools.skills.skill_tool._skill_layout_metadata",
-        lambda _path: {
+
+    async def _fake_layout(_fs, _directory):
+        return {
             "directory_tree": "demo/",
             "discovered_skill_names": [],
-            "tree_truncated": False,
-            "nested_skills_truncated": False,
-        },
+            "directory_tree_truncated": False,
+            "discovered_skill_names_truncated": False,
+        }
+
+    monkeypatch.setattr(
+        "openjiuwen.harness.tools.skills.skill_tool._skill_layout_metadata",
+        _fake_layout,
     )
 
     result = await tool.invoke({"skill_name": "demo"}, session=session)

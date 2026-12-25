@@ -101,13 +101,13 @@ class Session:
         return self._inner.config().get_envs()
 
     def get_agent_id(self):
-        return self._card.id
+        return self._card.id if self._card is not None else None
 
     def get_agent_name(self):
-        return self._card.name
+        return self._card.name if self._card is not None else None
 
     def get_agent_description(self):
-        return self._card.description
+        return self._card.description if self._card is not None else None
 
     def set_team_cache_scope(self, *, team_id: str, agent_id: str) -> None:
         """Bind the Team scope used to derive this member Session's cache id."""
@@ -262,9 +262,11 @@ class Session:
         """Read the pending step resume point without consuming it."""
         return self._inner.checkpointer().peek_agent_step_resume(self._inner)
 
-    async def end_agent_steps(self, interrupted: bool) -> None:
+    async def end_agent_steps(self, interrupted: bool, preserve_resume: bool = False) -> None:
         """Close this run's step records, marking how it stopped."""
-        await self._inner.checkpointer().end_agent_steps(self._inner, interrupted)
+        await self._inner.checkpointer().end_agent_steps(
+            self._inner, interrupted, preserve_resume=preserve_resume,
+        )
 
     def create_workflow_session(self) -> WorkflowSession:
         return WorkflowSession(parent=self._inner, session_id=self.get_session_id())

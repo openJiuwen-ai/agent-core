@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine.base import ModelContext, ContextWindow
+from openjiuwen.core.context_engine.content_sanitize import sanitize_content_for_text
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
 from openjiuwen.core.context_engine.context.session_memory_manager import (
     find_last_completed_api_round_end,
@@ -1245,13 +1246,10 @@ class FullCompactProcessor(ContextProcessor):
 
     @staticmethod
     def _message_to_text(message: BaseMessage) -> str:
-        content = getattr(message, "content", "")
-        if isinstance(content, str):
-            return content
-        try:
-            return json.dumps(content, ensure_ascii=False)
-        except TypeError:
-            return str(content)
+        # Summaries are text: image payloads become short placeholders here so
+        # the full-compact request never carries base64 pixels. Serialization
+        # only; never used for context-window token counting.
+        return sanitize_content_for_text(getattr(message, "content", ""))
 
     @staticmethod
     def _estimate_message_tokens(message: BaseMessage) -> int:

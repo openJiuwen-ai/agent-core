@@ -46,7 +46,7 @@ class KVStoreTable(Base):
 
 
 class DbBasedKVStore(BaseKVStore):
-    _BYTES_PREFIX = "__BYTES__:"
+    BYTES_PREFIX = "__BYTES__:"
 
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
@@ -80,13 +80,13 @@ class DbBasedKVStore(BaseKVStore):
     def _encode_value(self, value: str | bytes) -> str:
         """Encode value to string for database storage."""
         if isinstance(value, bytes):
-            return self._BYTES_PREFIX + base64.b64encode(value).decode('utf-8')
+            return self.BYTES_PREFIX + base64.b64encode(value).decode('utf-8')
         return value
 
     def _decode_value(self, value: str) -> str | bytes:
         """Decode value from database storage."""
-        if value.startswith(self._BYTES_PREFIX):
-            encoded = value[len(self._BYTES_PREFIX):]
+        if value.startswith(self.BYTES_PREFIX):
+            encoded = value[len(self.BYTES_PREFIX):]
             return base64.b64decode(encoded)
         return value
 

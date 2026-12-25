@@ -16,6 +16,7 @@ from openjiuwen.harness.rails.interrupt.interrupt_base import BaseInterruptRail,
 class ConfirmPayload(BaseModel):
     """Payload for user confirmation response."""
     approved: bool
+    system_denial: bool = Field(default=False, description="No explicit user decision (e.g. timeout or cancellation).")
     feedback: str = Field(default="")
     auto_confirm: bool = Field(default=False)
     persist_allow: bool = Field(

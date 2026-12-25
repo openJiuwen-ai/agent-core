@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import weakref
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Iterable, Optional, cast
+from typing import TYPE_CHECKING, Any, Iterable, Optional, cast
 
 from agent_shield.tool_permission import get_permission_manager
 from agent_shield.tool_permission.toolguard.shell_ast import parse_shell_for_permission
@@ -21,6 +23,8 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
 from openjiuwen.core.single_agent.interrupt.state import (
+    APPROVAL_OWNER,
+    HOST_PERMISSION_OWNER,
     INTERRUPT_AUTO_CONFIRM_KEY,
     RESUME_BATCH_ALLOW_KEYS,
 )
@@ -47,7 +51,47 @@ from openjiuwen.harness.security.patterns import (
 from openjiuwen.harness.security.permission_key import DEFAULT_KEY
 from openjiuwen.harness.security.permission_checks import fail_closed_permission_callback
 
+if TYPE_CHECKING:
+    from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
+
 _MISSING = object()
+
+_RUNTIME_PATH_KEYS = ("workspace_root", "project_root", "cwd")
+_RUNTIME_PATH_LIST_KEYS = ("trusted_dirs", "immutable_control_roots")
+
+
+def _resolve_path_text(raw: str) -> str:
+    try:
+        return str(Path(os.path.expandvars(raw)).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        return raw
+
+
+def _path_targets(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Resolved targets of the paths the permission guards resolve when configured.
+
+    The same config text can point somewhere else after a symlink / junction
+    (or one of its parents) is re-pointed. The guards compile the resolved
+    directory at configure time, so a moved target must trigger a republish.
+    """
+    raw: list[str] = []
+    runtime = config.get("runtime")
+    if isinstance(runtime, Mapping):
+        raw.extend(runtime.get(key) for key in _RUNTIME_PATH_KEYS)
+        for key in _RUNTIME_PATH_LIST_KEYS:
+            items = runtime.get(key)
+            if isinstance(items, (list, tuple)):
+                raw.extend(items)
+    file_guard = config.get("file_guard")
+    rules = file_guard.get("paths") if isinstance(file_guard, Mapping) else None
+    if isinstance(rules, list):
+        raw.extend(rule.get("path") for rule in rules if isinstance(rule, Mapping) and rule.get("match") != "glob")
+    external = config.get("external_directory")
+    if isinstance(external, Mapping):
+        raw.extend(key for key in external if key != "*")
+    return tuple(_resolve_path_text(item.strip()) for item in raw if isinstance(item, str) and item.strip())
+
+
 _PERMISSION_WARNINGS_PREFIX = "_permission_warnings:"
 
 TOOL_NAME_ALIASES = {
@@ -163,6 +207,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         # Local mirror of the last published policy (incl. ``runtime``); hosts and
         # Flash fingerprint / suspend paths still read ``_static_config``.
         self._static_config: dict[str, Any] = {}
+        self._published_snapshot: dict[str, Any] | None = None
+        # Resolved targets of the paths in the published config (see _path_targets)
+        self._published_path_targets: tuple[str, ...] = ()
         if config is not None:
             self.update_config(config)
         logger.info(
@@ -230,11 +277,25 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     existing_val = _MISSING
             if existing_val is not _MISSING:
                 merged[keep_key] = deepcopy(existing_val)
+        new_tool_names = (
+            {str(x).strip() for x in tool_names if str(x).strip()}
+            if tool_names is not None
+            else None
+        )
+        path_targets = _path_targets(merged)
+        if self._publish_unchanged(merged, new_tool_names, path_targets):
+            logger.debug(
+                "[PermissionEngine] permission.rail.config_unchanged key=%s",
+                self._key,
+            )
+            return
         get_permission_manager().update_config(merged, self._key)
         self._static_config = deepcopy(merged)
         self._registration_released = False
-        if tool_names is not None:
-            self._tool_names = {str(x).strip() for x in tool_names if str(x).strip()}
+        self._published_snapshot = self._registered_snapshot()
+        self._published_path_targets = path_targets
+        if new_tool_names is not None:
+            self._tool_names = new_tool_names
         logger.info(
             "[PermissionEngine] permission.rail.config_updated intercept=all_tools "
             "optional_tool_tags=%s key=%s",
@@ -279,6 +340,31 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             runtime["workspace_root"] = str(Path(workspace))
         cfg["runtime"] = runtime
         self.update_config(cfg)
+
+    def _registered_snapshot(self) -> dict[str, Any] | None:
+        try:
+            return deepcopy(dict(get_permission_manager().get_config(self._key)))
+        except KeyError:
+            return None
+
+    def _publish_unchanged(
+        self,
+        merged: dict[str, Any],
+        tool_names: Optional[set[str]],
+        path_targets: tuple[str, ...],
+    ) -> bool:
+        if self._registration_released or self._published_snapshot is None:
+            return False
+        if merged != self._static_config:
+            return False
+        if path_targets != self._published_path_targets:
+            return False
+        if tool_names is not None and tool_names != self._tool_names:
+            return False
+        try:
+            return get_permission_manager().get_config(self._key) == self._published_snapshot
+        except KeyError:
+            return False
 
     def _config_for_runtime_patch(self) -> dict[str, Any]:
         """Baseline dict for runtime-only patches (trusted_dirs / workspace_root)."""
@@ -329,6 +415,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         if self._registration_released:
             return
         self._registration_released = True
+        self._published_snapshot = None
         manager = get_permission_manager()
         if self._key == DEFAULT_KEY:
             # ``default`` cannot be removed; clear it to an empty policy instead.
@@ -786,11 +873,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                         "[PermissionEngine] permission.user.decision tool=%s confirm_path=hosted decision=deny",
                         tool_name,
                     )
-                    return self.reject(
-                        tool_result=(
-                            confirm_payload.feedback or "[PERMISSION_REJECTED] User rejected the request."
-                        ),
-                    )
+                    return self._reject_confirmation(confirm_payload)
 
             logger.info(
                 "[PermissionEngine] permission.interrupt.ask tool=%s matched_rule=%s",
@@ -801,6 +884,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             return self.interrupt(InterruptRequest(
                 message=message,
                 payload_schema=ConfirmPayload.to_schema(),
+                metadata={APPROVAL_OWNER: HOST_PERMISSION_OWNER},
             ))
 
         logger.info("[PermissionEngine] permission.rail.user_response tool=%s", tool_name)
@@ -814,6 +898,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             return self.interrupt(InterruptRequest(
                 message=message,
                 payload_schema=ConfirmPayload.to_schema(),
+                metadata={APPROVAL_OWNER: HOST_PERMISSION_OWNER},
             ))
 
         approved_result: PermissionResult | None = None
@@ -886,7 +971,41 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             tool_name,
             self._confirm_path_label(),
         )
-        return self.reject(tool_result=payload.feedback or "[PERMISSION_REJECTED] User rejected the request.")
+        return self._reject_confirmation(payload)
+
+    def _reject_confirmation(self, payload: PermissionConfirmResponse):
+        """Keep the decision source separate from arbitrary display text."""
+        fallback = (
+            "[PERMISSION_DENIED] Permission request failed."
+            if payload.system_denial else "[PERMISSION_REJECTED] User rejected the request."
+        )
+        decision = self.reject(tool_result=payload.feedback or fallback)
+        decision.user_rejected = not payload.system_denial
+        return decision
+
+    async def execute_tool_check(
+        self,
+        ctx: AgentCallbackContext,
+    ) -> tuple[PermissionResult, "ToolCheckOutput"]:
+        """Execute the side-effect-free first check for an event CORE handler."""
+        from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
+
+        tool_call = ctx.inputs.tool_call
+        tool_name = ctx.inputs.tool_name
+        result = await self._check_tool_permission(
+            self._normalize_tool_name(tool_name),
+            self.parse_tool_args(tool_call),
+            ctx,
+        )
+        permission = PermissionLevel(result.permission).value
+        if permission not in ("allow", "ask", "deny"):
+            # The public event contract has only these three decisions. An
+            # undetermined host result must stay fail-closed and ask.
+            permission = "ask"
+        return result, ToolCheckOutput(
+            decision=permission,
+            reason=result.reason,
+        )
 
     @staticmethod
     def parse_tool_args(tool_call: Optional[ToolCall]) -> dict:
@@ -910,6 +1029,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         if isinstance(user_input, ConfirmPayload):
             return PermissionConfirmResponse(
                 approved=user_input.approved,
+                system_denial=user_input.system_denial,
                 feedback=user_input.feedback,
                 auto_confirm=user_input.auto_confirm,
                 persist_allow=user_input.persist_allow,
@@ -923,6 +1043,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 return None
             return PermissionConfirmResponse(
                 approved=payload.approved,
+                system_denial=payload.system_denial,
                 feedback=payload.feedback,
                 auto_confirm=payload.auto_confirm,
                 persist_allow=payload.persist_allow,

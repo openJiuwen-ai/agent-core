@@ -323,3 +323,22 @@ async def test_build_deep_executor_factory() \
         executor, TaskLoopEventExecutor
     )
     assert executor._deep_agent is agent
+
+
+@pytest.mark.asyncio
+async def test_executor_preserves_timeout_details_on_stream():
+    from unittest.mock import AsyncMock
+    from openjiuwen.core.common.exception.codes import StatusCode
+    from openjiuwen.core.common.exception.errors import build_error
+
+    agent = _make_agent()
+    details = {"stage": "first_chunk", "call_id": "call", "chunk_count": 0}
+    agent.react_agent.invoke = AsyncMock(side_effect=build_error(
+        StatusCode.MODEL_CALL_FAILED, error_msg="LLM stream timeout", details=details,
+    ))
+    deps, tm = _make_deps()
+    await tm.add_task(CoreTask(session_id="s1", task_id="t", task_type=DEEP_TASK_TYPE,
+                               description="timeout", status=CoreTaskStatus.SUBMITTED))
+    executor = TaskLoopEventExecutor(deps, agent)
+    chunks = [chunk async for chunk in executor.execute_ability("t", FakeSession())]
+    assert chunks[0].payload.metadata == {"task_id": "t", "error_details": details}

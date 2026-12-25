@@ -542,6 +542,7 @@ class ContextProcessorRail(DeepAgentRail):
                         f"(processor={processor_key}, rule={config_attr}, "
                         f"threshold={threshold})"
                     ),
+                    details={"code": "context_loop_guard_aborted"},
                 ),
             )
 

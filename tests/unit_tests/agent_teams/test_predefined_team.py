@@ -344,6 +344,8 @@ class TestPredefinedTeamPrompt:
 
         assert "预定义团队模式" in prompt
         assert "spawn_teammate" in prompt
+        assert 'member_name="contract-verifier"' not in prompt
+        assert "从现有名册里选一名非作者" in prompt
 
     @pytest.mark.level1
     def test_auto_team_prompt_no_override(self):
@@ -356,6 +358,7 @@ class TestPredefinedTeamPrompt:
         )
 
         assert "预定义团队模式" not in prompt
+        assert 'member_name="contract-verifier"' in prompt
 
     @pytest.mark.level1
     def test_hybrid_prompt_includes_hybrid_mode(self):
@@ -369,6 +372,7 @@ class TestPredefinedTeamPrompt:
 
         assert "混合团队模式" in prompt
         assert "spawn_teammate" in prompt
+        assert 'member_name="contract-verifier"' in prompt
 
     @pytest.mark.level1
     def test_predefined_workflow_not_applied_to_teammate(self):

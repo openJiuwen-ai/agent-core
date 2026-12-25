@@ -2016,3 +2016,201 @@ async def test_create_subagent_writes_relative_files_to_inherited_artifact_root(
     sub2 = parent.create_subagent("worker", "sub_sess_2")
     assert sub2._inherited_artifact_root == str(artifact_root.resolve())
     assert "sub_agents" not in sub2._inherited_artifact_root
+
+
+def test_create_subagent_forwards_parent_session_id_only_to_browser_factories(tmp_path: Path) -> None:
+    browser_spec = SubAgentConfig(
+        agent_card=AgentCard(name="browser_agent", description="browser"),
+        system_prompt="browser prompt",
+        factory_name="browser_agent",
+    )
+    runtime_spec = SubAgentConfig(
+        agent_card=AgentCard(name="browser_runtime", description="browser runtime"),
+        system_prompt="browser runtime prompt",
+        factory_name="browser_runtime",
+    )
+    code_spec = build_code_agent_config(_create_dummy_model(), language="en")
+    research_spec = SubAgentConfig(
+        agent_card=AgentCard(name="research_agent", description="research"),
+        system_prompt="research prompt",
+        factory_name="research_agent",
+    )
+    generic_spec = SubAgentConfig(
+        agent_card=AgentCard(name="worker", description="worker"),
+        system_prompt="worker prompt",
+    )
+    parent = create_deep_agent(
+        model=_create_dummy_model(),
+        card=AgentCard(name="parent", description="parent"),
+        system_prompt="parent prompt",
+        workspace=Workspace(root_path=str(tmp_path / "parent_workspace")),
+        subagents=[browser_spec, runtime_spec, code_spec, research_spec, generic_spec],
+    )
+
+    with patch(
+        "openjiuwen.harness.subagents.browser_agent.create_browser_agent",
+        return_value=object(),
+    ) as mock_browser:
+        parent.create_subagent("browser_agent", "sub-b1", parent_session_id=" root-1 ")
+        assert mock_browser.call_args.kwargs["parent_session_id"] == "root-1"
+
+        parent.create_subagent("browser_runtime", "sub-b2", parent_session_id="root-2")
+        assert mock_browser.call_args.kwargs["parent_session_id"] == "root-2"
+
+        # Without parent_session_id, subsession_id must NEVER be used as fallback.
+        parent.create_subagent("browser_agent", "sub-b3")
+        assert "parent_session_id" not in mock_browser.call_args.kwargs
+
+    with patch(
+        "openjiuwen.harness.subagents.code_agent.create_code_agent",
+        return_value=object(),
+    ) as mock_code:
+        parent.create_subagent("code_agent", "sub-c1", parent_session_id="root-1")
+        assert "parent_session_id" not in mock_code.call_args.kwargs
+
+    with patch(
+        "openjiuwen.harness.subagents.research_agent.create_research_agent",
+        return_value=object(),
+    ) as mock_research:
+        parent.create_subagent("research_agent", "sub-r1", parent_session_id="root-1")
+        assert "parent_session_id" not in mock_research.call_args.kwargs
+
+    with patch(
+        "openjiuwen.harness.factory.create_deep_agent",
+        return_value=object(),
+    ) as mock_generic:
+        parent.create_subagent("worker", "sub-w1", parent_session_id="root-1")
+        assert "parent_session_id" not in mock_generic.call_args.kwargs
+
+
+def test_create_subagent_prefers_explicit_host_parent_session_id_and_supports_prewarm_binding(
+    tmp_path: Path,
+) -> None:
+    host_bound_spec = SubAgentConfig(
+        agent_card=AgentCard(name="browser_agent", description="browser"),
+        system_prompt="browser prompt",
+        factory_name="browser_agent",
+        factory_kwargs={"parent_session_id": "tenant-a::root-host"},
+    )
+    prewarm_spec = SubAgentConfig(
+        agent_card=AgentCard(name="browser_runtime", description="browser runtime"),
+        system_prompt="browser runtime prompt",
+        factory_name="browser_runtime",
+        factory_kwargs={"parent_session_id": "   "},
+    )
+    parent = create_deep_agent(
+        model=_create_dummy_model(),
+        card=AgentCard(name="parent", description="parent"),
+        system_prompt="parent prompt",
+        workspace=Workspace(root_path=str(tmp_path / "parent_workspace")),
+        subagents=[host_bound_spec, prewarm_spec],
+    )
+
+    with patch(
+        "openjiuwen.harness.subagents.browser_agent.create_browser_agent",
+        return_value=object(),
+    ) as mock_browser:
+        # Host explicit non-empty identity takes priority over call-time parent_session_id.
+        parent.create_subagent("browser_agent", "sub-1", parent_session_id="caller-root")
+        assert mock_browser.call_args.kwargs["parent_session_id"] == "tenant-a::root-host"
+
+        # Prewarmed blank factory_kwargs gets populated from call-time parent_session_id.
+        parent.create_subagent("browser_runtime", "sub-2", parent_session_id="late-root")
+        assert mock_browser.call_args.kwargs["parent_session_id"] == "late-root"
+
+
+def test_create_subagent_team_two_members_share_root_without_cross_overwrite(tmp_path: Path) -> None:
+    browser_spec = SubAgentConfig(
+        agent_card=AgentCard(name="browser_agent", description="browser"),
+        system_prompt="browser prompt",
+        factory_name="browser_agent",
+    )
+    parent = create_deep_agent(
+        model=_create_dummy_model(),
+        card=AgentCard(name="parent", description="parent"),
+        system_prompt="parent prompt",
+        workspace=Workspace(root_path=str(tmp_path / "parent_workspace")),
+        subagents=[browser_spec],
+    )
+
+    seen: list[tuple[str, str]] = []
+
+    def _capture(**kwargs):
+        seen.append((Path(kwargs["workspace"].root_path).name, kwargs["parent_session_id"]))
+        return object()
+
+    with patch(
+        "openjiuwen.harness.subagents.browser_agent.create_browser_agent",
+        side_effect=_capture,
+    ):
+        parent.create_subagent("browser_agent", "team-root_sub_alice", parent_session_id="team-root")
+        parent.create_subagent("browser_agent", "team-root_sub_bob", parent_session_id="team-root")
+
+    assert seen == [
+        ("team-root_sub_alice", "team-root"),
+        ("team-root_sub_bob", "team-root"),
+    ]
+
+
+def test_create_subagent_wrapper_hooks_preserve_parent_session_id(tmp_path: Path) -> None:
+    """Stacked observability / authorization / ttse / perf wrappers forward parent_session_id."""
+    from openjiuwen.harness.observability.subagent import install_subagent_observability_hook
+
+    browser_spec = SubAgentConfig(
+        agent_card=AgentCard(name="browser_agent", description="browser"),
+        system_prompt="browser prompt",
+        factory_name="browser_agent",
+    )
+    parent = create_deep_agent(
+        model=_create_dummy_model(),
+        card=AgentCard(name="parent", description="parent"),
+        system_prompt="parent prompt",
+        workspace=Workspace(root_path=str(tmp_path / "parent_workspace")),
+        subagents=[browser_spec],
+    )
+
+    orig_cls_method = DeepAgent.create_subagent
+    try:
+        # 1. Core observability class hook
+        install_subagent_observability_hook()
+
+        # 2. Perf-style class wrapper: (self, *args, **kwargs)
+        prev_cls_method = DeepAgent.create_subagent
+
+        def _perf_wrapper(self, *args, **kwargs):
+            return prev_cls_method(self, *args, **kwargs)
+
+        DeepAgent.create_subagent = _perf_wrapper  # type: ignore[method-assign]
+
+        # 3. Authorization-style instance wrapper: (subagent_type, subsession_id, *args, **kwargs)
+        orig_bound = parent.create_subagent
+
+        def _auth_wrapper(subagent_type, subsession_id, *args, **kwargs):
+            return orig_bound(subagent_type, subsession_id, *args, **kwargs)
+
+        parent.create_subagent = _auth_wrapper  # type: ignore[method-assign]
+
+        # 4. TTSE-style instance wrapper: (*args, **kwargs)
+        orig_after_auth = parent.create_subagent
+
+        def _ttse_wrapper(*args, **kwargs):
+            return orig_after_auth(*args, **kwargs)
+
+        parent.create_subagent = _ttse_wrapper  # type: ignore[method-assign]
+
+        with patch(
+            "openjiuwen.harness.subagents.browser_agent.create_browser_agent",
+            return_value=object(),
+        ) as mock_browser:
+            parent.create_subagent(
+                "browser_agent",
+                "sub-stacked",
+                ["pdf"],
+                parent_session_id="root-1",
+            )
+
+        assert mock_browser.call_args.kwargs["browser_capabilities"] == ["pdf"]
+        assert mock_browser.call_args.kwargs["parent_session_id"] == "root-1"
+    finally:
+        DeepAgent.create_subagent = orig_cls_method  # type: ignore[method-assign]
+

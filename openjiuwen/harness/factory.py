@@ -169,6 +169,7 @@ def _inject_general_purpose_subagent(
     skills: Optional[List[str]],
     workspace: Optional[Workspace] = None,
     sys_operation: Optional[SysOperation] = None,
+    max_iterations: Optional[int] = None,
 ) -> list[SubAgentConfig | DeepAgent]:
     """Inject general-purpose subagent if requested and not already present.
 
@@ -210,6 +211,7 @@ def _inject_general_purpose_subagent(
         sys_operation=sys_operation,
         restrict_to_work_dir=False,
         can_delegate=True,
+        max_iterations=max_iterations,
     ))
     return effective_subagents
 
@@ -258,6 +260,7 @@ def resolve_deep_agent_parts(
     enable_subagent_runtime: bool = False,
     add_general_purpose_agent: bool = False,
     max_iterations: int = 15,
+    general_purpose_max_iterations: Optional[int] = None,
     workspace: Optional[str | Workspace] = None,
     skills: Optional[List[str]] = None,
     backend: Optional[Any] = None,
@@ -379,6 +382,7 @@ def resolve_deep_agent_parts(
         skills=skills,
         workspace=workspace_obj,
         sys_operation=sys_operation_obj,
+        max_iterations=general_purpose_max_iterations,
     )
 
     config = DeepAgentConfig(
@@ -551,6 +555,7 @@ def create_deep_agent(
     enable_subagent_runtime: bool = False,
     add_general_purpose_agent: bool = False,
     max_iterations: int = 15,
+    general_purpose_max_iterations: Optional[int] = None,
     workspace: Optional[str | Workspace] = None,
     skills: Optional[List[str]] = None,
     backend: Optional[Any] = None,
@@ -655,6 +660,7 @@ def create_deep_agent(
         enable_async_subagent=enable_async_subagent,
         enable_subagent_runtime=enable_subagent_runtime,
         add_general_purpose_agent=add_general_purpose_agent,
+        general_purpose_max_iterations=general_purpose_max_iterations,
         max_iterations=max_iterations,
         workspace=workspace,
         skills=skills,

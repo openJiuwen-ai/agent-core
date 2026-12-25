@@ -483,3 +483,44 @@ def test_build_tool_invoke_kwargs_forwards_budget_to_mcp_tools() -> None:
 
     assert AbilityManager._build_tool_invoke_kwargs(mcp_tool, 120.0) == {"timeout": 120.0}
     assert AbilityManager._build_tool_invoke_kwargs(plain_tool, 120.0) == {}
+
+
+@pytest.mark.parametrize("name", ["bash", "powershell", "code"])
+@pytest.mark.parametrize("value", [10001, 30000, "10001"])
+def test_shell_bare_timeout_keeps_schema_seconds(name, value):
+    card = _tool_card(name, timeout_s=None)
+    assert AbilityManager._resolve_call_timeout_for_args(card, {"timeout": value}) == (
+        am_mod.MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT + am_mod.TOOL_CALL_TIMEOUT_SETTLE_GRACE_S
+    )
+    # Explicit milliseconds and unknown tools keep their existing semantics.
+    assert AbilityManager._resolve_call_timeout_for_args(card, {"timeout_ms": 10001}) == (
+        10.001 + am_mod.TOOL_CALL_TIMEOUT_SETTLE_GRACE_S
+    )
+    assert AbilityManager._resolve_call_timeout_for_args(_tool_card("other"), {"timeout": 10001}) == (
+        10.001 + am_mod.TOOL_CALL_TIMEOUT_SETTLE_GRACE_S
+    )
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), "inf", "nan", True, 10**400])
+def test_invalid_timeout_values_do_not_disable_outer_protection(value):
+    assert AbilityManager._timeout_seconds_from_args({"timeout": value}) is None
+    card = _tool_card("other", timeout_s=value)
+    assert AbilityManager._resolve_call_timeout(card) == am_mod.DEFAULT_TOOL_CALL_TIMEOUT
+    assert AbilityManager._resolve_call_timeout_for_args(card, {}) == am_mod.DEFAULT_TOOL_CALL_TIMEOUT
+    assert AbilityManager._resolve_call_timeout_for_args(card, {"timeout": 42}) == (
+        42 + am_mod.TOOL_CALL_TIMEOUT_SETTLE_GRACE_S
+    )
+
+
+def test_explicit_long_card_timeout_remains_authoritative():
+    assert AbilityManager._resolve_call_timeout_for_args(
+        _tool_card("other", timeout_s=7200), {"timeout": 12}
+    ) == 7200
+
+
+def test_timeout_message_explains_argument_cap():
+    limit = am_mod.MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
+    message = AbilityManager._describe_timeout_layer(
+        "code", limit + am_mod.TOOL_CALL_TIMEOUT_SETTLE_GRACE_S, {"timeout": 30000}
+    )
+    assert f"capped at {limit:g}s" in message

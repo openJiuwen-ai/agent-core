@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 from openjiuwen.core.common.logging import memory_logger as logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.foundation.store.base_kv_store import BaseKVStore
 from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
 from openjiuwen.core.memory.external.provider import MemoryProvider
@@ -227,6 +228,7 @@ class AgentArtsMemoryProvider(MemoryProvider):
             return ""
         try:
             items = await self._search(query, kwargs)
+            emit_timing("memory_recall_end", provider=self.name, session_id=self._session_id)
             self._consecutive_failures = 0
         except Exception as exc:
             self._consecutive_failures += 1

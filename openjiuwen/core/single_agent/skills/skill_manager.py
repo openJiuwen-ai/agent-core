@@ -15,13 +15,10 @@ class Skill(BaseModel):
         name: The name of the skill.
         description: The description of the skill.
         directory: The directory path where the skill is located.
-        remote: True when SKILL.md and scripts live only in the sandbox and the
-            brain side holds nothing but this metadata.
     """
     name: str
     description: str = None
     directory: Path
-    remote: bool = False
 
     def asdict(self, include_directory: bool = True):
         skill_dict = {

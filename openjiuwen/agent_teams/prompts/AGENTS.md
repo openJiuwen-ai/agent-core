@@ -30,6 +30,8 @@ Markdown 模板是团队 Agent 的行为契约。Python 侧只做装配（`secti
 | `inbound_tags.md` | 常驻（每个成员，含外部 CLI） | `build_team_inbound_tags_section` | 入站消息与团队状态的 XML 标签体系（`<team-inbound>` / `<team-note>` / `<team-event>` / `<team-context>`、**`<team-note>` 嵌在被修饰块内部**见 [[F_72]]、`for="controller"`、名册的 `kind="roster"` 全量 + `kind="roster-change"` 增量**累积**语义，见 [[F_70]]）+ **`from="user"` 的角色定义**（团队外部真人 / 不在名册 / 无 agent 进程 / 不可派任务）。user 的身份是角色中立事实故放这里一处覆盖全角色；**怎么答复 user 由各自角色契约管**（teammate 必须 `send_message(to="user")`，leader 纯文本直达），此处不写。进程内成员与外部 CLI（`read_inbox`）都渲染这套 XML |
 | `hitt_leader.md` / `hitt_teammate.md` / `hitt_teammate_anonymous.md` / `hitt_human_agent.md` | `hitt_enabled` 且角色命中 | `build_team_hitt_section`（→ system prompt builder，静态） | HITT **静态协作契约**（规则），按角色分四版（`_hitt_template_name` 挑版），roster-agnostic 不列名字——人类成员在名册消息里标 `[human]`；仅 `hitt_human_agent` 用 `{{self_line}}` 注入自身名字行。gate 用 `hitt_enabled`（capability flag），HITT 一开启即 present、无需先 spawn 人类。见 [[F_52]] |
 | `bridge_agent.md` | `role == BRIDGE_AGENT`（bridge avatar 本人） | `build_team_bridge_section` | Bridge avatar **自契约**（调度语义）。bridge 成员在别人眼里就是普通 teammate（名册消息里不加标记，无 peer 向说明段），只有 avatar 本人拿这段；`{{self_line}}` 注入自身名字行。见 [[F_52]] |
+| `contract_verifier.md` | `spawn_teammate(member_name="contract-verifier")` | `contract_verifier_prompt` 覆盖成员 prompt | 常驻席人设。不进系统提示 section |
+| `temp_verifier.md` | 自主送审，且 reviewer 不是 `contract-verifier` | `review_delivery.build_review_request_body` | 兼职验收条文。不写常驻席身份，不装进人设 |
 
 Teammate 不消费 workflow / lifecycle 模板；`sections.py` 在 `role != LEADER` 时对这两个 section 直接返回 None。
 

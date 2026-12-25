@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, NotRequired, TypedDict
 
 from agent_shield.tool_permission import PermissionLevel, PermissionResult
@@ -41,6 +41,9 @@ class PermissionConfirmResponse:
     persist_allow: bool = False
     authorization_mode: str | None = None
     authorization_scope: str | None = None
+    # A negative answer normally represents a user's decision. Hosts must
+    # distinguish infrastructure failures, cancellation and timeouts.
+    system_denial: bool = field(default=False, kw_only=True)
 
 
 class ApprovalOverrideEntry(TypedDict, total=False):

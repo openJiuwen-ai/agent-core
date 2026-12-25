@@ -573,6 +573,143 @@ class TestUserTurnScopeAcrossHitl:
         assert anomaly.evidence.get("detector_kind") == "generic_repeat"
 
 
+class TestCriticalClearsStreak:
+    @pytest.mark.asyncio
+    async def test_critical_detection_clears_stash_even_on_resume_path(self):
+        """CRITICAL force-finishes the turn, so the streak must not survive it.
+
+        A lingering interrupt state (or harness resume) makes the next turn
+        hydrate the session stash instead of clearing it. Before the fix, the
+        stale CRITICAL streak was restored and a fresh single failure re-fired
+        the critical — the session-poisoning symptom. The fix clears the streak
+        the moment a CRITICAL fires.
+        """
+        session = _mock_session(pending_interrupt=True)
+        cfg = RepeatToolConfig(
+            warning_threshold=100,
+            critical_threshold=100,
+            global_breaker_threshold=100,
+            unknown_tool_threshold=3,
+        )
+        with patch.object(
+            RepeatToolCallDetector, "_schema_keys", return_value=("path",),
+        ):
+            first = RepeatToolCallDetector(cfg)
+            first.reset(session)
+            anomaly = None
+            for _ in range(3):
+                anomaly = await first.observe(
+                    _tool_exc("read_file", {"path": "/a.txt"}, error="boom")
+                )
+            assert anomaly is not None
+            assert anomaly.severity == Severity.CRITICAL
+            # CRITICAL 之后 streak 必须已被就地清空（而不是残留 3 条失败记录）。
+            assert session._store.get(_SESSION_HISTORIES_KEY) in (None, {})
+            # 内存侧同样必须清空：只清 stash 不清内存时，复用同一 detector 实例
+            # 的下一次 observe 仍会吃到陈旧 streak 并立刻再次 CRITICAL。
+            assert not first._history("main")
+
+            # 下一轮（残留中断态 → 走 hydrate 保留路径）不应再吃到陈旧计数。
+            second = RepeatToolCallDetector(cfg)
+            second.reset(session)
+            fresh = await second.observe(
+                _tool_exc("read_file", {"path": "/a.txt"}, error="boom")
+            )
+        # 计数已清零：单次失败只能到 WARNING，绝不能因陈旧 streak 再回 CRITICAL。
+        assert fresh is not None
+        assert fresh.severity == Severity.LOW
+
+    @pytest.mark.asyncio
+    async def test_critical_keeps_batch_tag_for_remaining_parallel_calls(self):
+        """CRITICAL 后同轮剩余并行调用仍须带 batch_seq，折叠为单个 unit。"""
+        session = _mock_session(pending_interrupt=True)
+        cfg = RepeatToolConfig(
+            warning_threshold=100,
+            critical_threshold=100,
+            global_breaker_threshold=100,
+            unknown_tool_threshold=3,
+        )
+        with patch.object(
+            RepeatToolCallDetector, "_schema_keys", return_value=("path",),
+        ):
+            first = RepeatToolCallDetector(cfg)
+            first.reset(session)
+            anomaly = None
+            for _ in range(3):
+                assert await first.observe(_before_model()) is None
+                anomaly = await first.observe(
+                    _tool_exc("read_file", {"path": "/a.txt"}, error="boom")
+                )
+            assert anomaly is not None
+            assert anomaly.severity == Severity.CRITICAL
+            # 同一条模型响应里还有 2 个并行调用，CRITICAL 之后才到达。
+            for _ in range(2):
+                await first.observe(
+                    _tool_exc("read_file", {"path": "/a.txt"}, error="boom")
+                )
+
+        stash = session._store.get(_SESSION_HISTORIES_KEY) or {}
+        records = [
+            ToolCallRecord.from_dict(item) for item in stash.get("main", [])
+        ]
+        assert len(records) == 2
+        # 若 CRITICAL 时丢了 batch 计数，这两条会退化成 batch_seq=0。
+        assert all(record.batch_seq > 0 for record in records)
+        assert RepeatToolCallDetector._count_units(records) == 1
+
+
+class TestReadableLastError:
+    def test_text_signature_drops_prefix(self):
+        history = [
+            ToolCallRecord(
+                tool_name="bash", args_hash="a", result_hash="r", timestamp=0.0,
+                has_error=True, error_signature="text:'ls' 不是内部或外部命令",
+            ),
+        ]
+        assert (
+            RepeatToolCallDetector._readable_last_error(history)
+            == "'ls' 不是内部或外部命令"
+        )
+
+    def test_code_signature_keeps_code(self):
+        history = [
+            ToolCallRecord(
+                tool_name="bash", args_hash="a", result_hash="r", timestamp=0.0,
+                has_error=True, error_signature="code:PERMISSION_DENIED",
+            ),
+        ]
+        assert (
+            RepeatToolCallDetector._readable_last_error(history)
+            == "PERMISSION_DENIED"
+        )
+
+    def test_skips_non_error_records_and_picks_latest(self):
+        history = [
+            ToolCallRecord(
+                tool_name="bash", args_hash="a", result_hash="r", timestamp=0.0,
+                has_error=True, error_signature="text:first error",
+            ),
+            ToolCallRecord(
+                tool_name="bash", args_hash="b", result_hash="r", timestamp=0.0,
+                has_error=False, error_signature="",
+            ),
+            ToolCallRecord(
+                tool_name="bash", args_hash="c", result_hash="r", timestamp=0.0,
+                has_error=True, error_signature="text:last error",
+            ),
+        ]
+        assert RepeatToolCallDetector._readable_last_error(history) == "last error"
+
+    def test_empty_when_no_error(self):
+        history = [
+            ToolCallRecord(
+                tool_name="bash", args_hash="a", result_hash="r", timestamp=0.0,
+                has_error=False, error_signature="",
+            ),
+        ]
+        assert RepeatToolCallDetector._readable_last_error(history) == ""
+
+
 class TestInterruptKindFilter:
     """Signal.interrupt_kind drives pseudo-record filtering at the detector."""
 
@@ -1265,3 +1402,163 @@ class TestOutcomeHashProgress:
             {"error": "boom", "status": "error"},
         )
         assert "payload_hash" not in failure
+
+
+class TestErrorSignatureStreak:
+    """Hard streak is per error signature; rotation needs the total cap."""
+
+    @staticmethod
+    def _detector(**overrides) -> RepeatToolCallDetector:
+        return RepeatToolCallDetector(RepeatToolConfig(**overrides))
+
+    @pytest.mark.asyncio
+    async def test_distinct_error_signatures_do_not_reach_critical(self):
+        det = self._detector(
+            unknown_tool_threshold=10,
+            hard_failure_total_threshold=20,
+        )
+        critical = []
+        for index in range(10):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                _failing("apply_ops", {"i": index}, error=f"error-{chr(97 + index)}"),
+            )
+            if anomaly is not None and anomaly.severity == Severity.CRITICAL:
+                critical.append(anomaly)
+        assert critical == []
+
+    @pytest.mark.asyncio
+    async def test_same_error_signature_still_reaches_critical(self):
+        det = self._detector(unknown_tool_threshold=10)
+        critical = None
+        for index in range(10):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                _failing("apply_ops", {"i": index}, error="boom"),
+            )
+            if anomaly is not None and anomaly.severity == Severity.CRITICAL:
+                critical = anomaly
+        assert critical is not None
+        assert critical.evidence["count"] >= 10
+
+    @pytest.mark.asyncio
+    async def test_rotating_signatures_still_hit_total_cap(self):
+        det = self._detector(
+            unknown_tool_threshold=10,
+            hard_failure_total_threshold=20,
+        )
+        critical = None
+        for index in range(20):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                _failing(
+                    "apply_ops",
+                    {"i": index},
+                    error=f"error-{chr(97 + index % 2)}",
+                ),
+            )
+            if anomaly is not None and anomaly.severity == Severity.CRITICAL:
+                critical = anomaly
+        assert critical is not None
+
+    @pytest.mark.asyncio
+    async def test_pptx_request_id_conflict_is_recoverable(self):
+        det = self._detector(
+            unknown_tool_threshold=10,
+            recoverable_error_threshold=20,
+        )
+        anomalies = []
+        for index in range(10):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                Signal(
+                    kind=SignalKind.AFTER_TOOL_CALL,
+                    member_name="main",
+                    tool_name="apply_ops",
+                    tool_args={"i": index},
+                    tool_result={
+                        "applied": False,
+                        "status": "rejected",
+                        "error": {
+                            "code": "PPTX_REQUEST_ID_CONFLICT",
+                            "message": "requestId already belongs to a different write",
+                        },
+                    },
+                ),
+            )
+            if anomaly is not None:
+                anomalies.append(anomaly)
+        # Hard assertion, not vacuous: if classification regressed, these
+        # recoverable conflicts would reach CRITICAL via the hard streak.
+        assert anomalies != []
+        assert all(a.severity != Severity.CRITICAL for a in anomalies)
+
+    @pytest.mark.asyncio
+    async def test_top_level_code_conflict_is_recoverable(self):
+        """Top-level code form must match the recoverable set, not just error.code."""
+        det = self._detector(
+            unknown_tool_threshold=10,
+            recoverable_error_threshold=20,
+        )
+        anomalies = []
+        for index in range(10):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                Signal(
+                    kind=SignalKind.AFTER_TOOL_CALL,
+                    member_name="main",
+                    tool_name="apply_ops",
+                    tool_args={"i": index},
+                    tool_result={
+                        "success": False,
+                        "code": "PPTX_REQUEST_ID_CONFLICT",
+                        "message": "requestId already belongs to a different write",
+                    },
+                ),
+            )
+            if anomaly is not None:
+                anomalies.append(anomaly)
+        assert anomalies != []
+        assert all(a.severity != Severity.CRITICAL for a in anomalies)
+
+    @pytest.mark.asyncio
+    async def test_rotation_reaches_low_warning_via_total(self):
+        """Rotating signatures must keep the LOW steering ladder, not only the cap."""
+        det = self._detector(
+            unknown_tool_threshold=10,
+            hard_failure_total_threshold=20,
+        )
+        low = None
+        for index in range(5):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                _failing(
+                    "apply_ops",
+                    {"i": index},
+                    error=f"error-{chr(97 + index % 2)}",
+                ),
+            )
+            if anomaly is not None and anomaly.severity == Severity.LOW:
+                low = anomaly
+        assert low is not None
+
+    @pytest.mark.asyncio
+    async def test_distinct_status_codes_keep_distinct_signatures(self):
+        """HTTP 404 vs 500 differ semantically; short digits must not collapse."""
+        det = self._detector(
+            unknown_tool_threshold=10,
+            hard_failure_total_threshold=20,
+        )
+        critical = []
+        for index in range(10):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                _failing(
+                    "apply_ops",
+                    {"i": index},
+                    error=f"request failed with HTTP {400 + (index % 2) * 100}",
+                ),
+            )
+            if anomaly is not None and anomaly.severity == Severity.CRITICAL:
+                critical.append(anomaly)
+        assert critical == []

@@ -1,6 +1,6 @@
 # S_18 Harness 交互契约（HarnessProtocol / MemberRuntime）
 
-最近一次修订日期：2026-09-08
+最近一次修订日期：2026-12-23
 
 本 spec 定义 agent_teams harness 层的对外交互契约。阶段 1（NativeHarness 接管 task
 loop）的实现细节见 [[F_27_native-harness-task-loop]]；阶段 B（NativeHarness 收编
@@ -125,7 +125,7 @@ StreamController 经 `subscribe(on_state=_map_state, on_round=_map_round)` 一�
   自重启。transient
   retry（181001 可重试）在 `_forward_outputs` 的 `_handle_retry`：swallow 失败轮
   + `send(_RETRY_QUERY)` 重驱；exhausted/non-retryable 转发 task_failed 给 consumer
-  （不再 raise）。
+  （不再 raise）。403 内容审核失败与首包超时一样，第一次即视为 terminal，不重驱。
 
 ## 中断语义
 

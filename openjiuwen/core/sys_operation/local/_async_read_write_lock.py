@@ -13,6 +13,7 @@ from typing import Callable, Literal
 from filelock import AsyncReadWriteLock, ReadWriteLock, Timeout as FileLockTimeout
 
 from openjiuwen.core.common.logging import sys_operation_logger
+from openjiuwen.core.sys_operation.local import _path_safety
 
 
 class _ManagedReadWriteLock(ReadWriteLock):
@@ -58,7 +59,15 @@ class _ManagedReadWriteLock(ReadWriteLock):
 
     @classmethod
     def evict_singleton(cls, lock_file: str, expected: ReadWriteLock) -> None:
-        normalized_path = pathlib.Path(lock_file).resolve()
+        """Detach ``expected`` from filelock's process-wide singleton registry.
+
+        The registry is keyed by ``Path.resolve()`` of the lock file, so the
+        lookup must use the same (resolved) view to hit the right entry.  Use
+        the safe variant so a native resolution failure degrades to the
+        lexical path instead of raising on the cleanup path; worst case the
+        entry is not found and the singleton is left for later eviction.
+        """
+        normalized_path = _path_safety.safe_resolve(lock_file)
         with cls._instances_lock:
             if cls._instances.get(normalized_path) is expected:
                 cls._instances.pop(normalized_path, None)

@@ -9,6 +9,7 @@ import pytest
 from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.session.checkpointer.jsonl import decode_line
 from openjiuwen.core.session.checkpointer.jsonl.engine import SingleSessionJsonlEngine
+from openjiuwen.core.session.checkpointer.jsonl.migration_markers import deletion_marker
 from openjiuwen.core.session.checkpointer.step_storage import StepResume
 
 pytestmark = pytest.mark.asyncio
@@ -90,6 +91,25 @@ class TestStepLifecycle:
         await restarted.pre_agent_execute(reader, None)
         assert kit.contents(reader) == ["q", "a"]
         assert restarted.peek_agent_step_resume(reader) is None
+
+    async def test_preserve_resume_keeps_last_step_record(self, make_cp, kit):
+        """Soft-stop exhaustion keeps the resume point instead of finalizing."""
+        cp = make_cp()
+        session = kit.agent_session()
+        await cp.pre_agent_execute(session, None)
+        cp.begin_agent_steps(session)
+        kit.set_msgs(session, ["q", "a"])
+        await cp.save_agent_step(session, 0, query="q")
+
+        await cp.end_agent_steps(session, interrupted=False, preserve_resume=True)
+
+        assert cp.peek_agent_step_resume(session) == StepResume(iteration=0, query="q")
+        await cp.close()
+
+        restarted = make_cp()
+        reader = kit.agent_session()
+        await restarted.pre_agent_execute(reader, None)
+        assert restarted.begin_agent_steps(reader) == StepResume(iteration=0, query="q")
 
     async def test_failed_append_keeps_baseline_so_next_record_covers_both_rounds(self, make_cp, kit, monkeypatch):
         cp = make_cp()
@@ -392,6 +412,16 @@ class TestMultiEntity:
         n = len(frames_of(cp))
         await cp.release("s1", "never-existed")
         assert len(frames_of(cp)) == n
+
+    @pytest.mark.parametrize("agent_id", ["agent-x", None])
+    async def test_release_before_first_write_marks_external_legacy_deletion(self, make_cp, agent_id):
+        cp = make_cp()
+        cp.track_legacy_deletions()
+        root = cp.options.root
+        assert not root.exists()
+        await cp.release("legacy", agent_id)
+        assert deletion_marker(root, "legacy", agent_id).is_file()
+        assert not (root / "legacy.jsonl").exists()
 
     async def test_re_saving_after_release_starts_from_an_empty_baseline(self, make_cp, kit):
         cp = make_cp()

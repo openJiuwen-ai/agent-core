@@ -374,8 +374,8 @@ async def test_leader_wakes_once_after_all_successful_invites_report_or_fail() -
     wake = AsyncMock(return_value=True)
     rail._debate.bind_leader_wakeup(wake)
     calls = (
-        ToolCall(id="call-a", type="function", name="send_message", arguments=json.dumps({"to": "member-a"})),
-        ToolCall(id="call-b", type="function", name="send_message", arguments=json.dumps({"to": "member-b"})),
+        ToolCall(id="call-a", type="function", name="send_message", arguments=json.dumps({"to": "member-a", "debate_invite": True})),
+        ToolCall(id="call-b", type="function", name="send_message", arguments=json.dumps({"to": "member-b", "debate_invite": True})),
     )
 
     await rail.after_model_call(_model_context(*calls))
@@ -560,7 +560,7 @@ async def test_partial_multicast_tracks_only_members_that_received_the_invite() 
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": ["member-a", "missing"]}),
+        arguments=json.dumps({"to": ["member-a", "missing"], "debate_invite": True}),
     )
 
     await rail.after_model_call(_model_context(call))
@@ -661,7 +661,7 @@ async def test_new_rail_resets_local_unfinished_state_but_preserves_finalized_le
         id="new-call",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     await leader_rail.after_model_call(_model_context(new_invite))
 
@@ -692,7 +692,7 @@ async def test_leader_tracks_only_teammates_that_can_tag_final_reports() -> None
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "*"}),
+        arguments=json.dumps({"to": "*", "debate_invite": True}),
     )
 
     await rail.after_model_call(_model_context(call))
@@ -736,13 +736,13 @@ async def test_leader_does_not_replace_an_active_debate_round() -> None:
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     second = ToolCall(
         id="call-b",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-b"}),
+        arguments=json.dumps({"to": "member-b", "debate_invite": True}),
     )
 
     await rail.after_model_call(_model_context(first))
@@ -762,7 +762,7 @@ async def test_leader_does_not_reopen_a_finalized_round_from_internal_summary() 
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     await rail.after_model_call(_model_context(first))
     invite = _context(to="member-a", result=ToolOutput(success=True))
@@ -776,10 +776,50 @@ async def test_leader_does_not_reopen_a_finalized_round_from_internal_summary() 
         id="call-b",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-b"}),
+        arguments=json.dumps({"to": "member-b", "debate_invite": True}),
     )
     await rail.after_model_call(_model_context(second))
 
+    assert rail._debate.round_id == round_id
+    assert set(rail._debate.invitation_calls) == {"call-a"}
+
+
+@pytest.mark.asyncio
+async def test_leader_create_task_after_finalized_does_not_clear_latch() -> None:
+    """Post-wrap-up create_task is the debate→task handoff; keep finalized.
+
+    Without the latch, abandon_round would reset finalized and a later
+    debate_invite on an empty board could begin_round a phantom round.
+    """
+    rail = _rail(role=TeamRole.LEADER)
+    wake = AsyncMock(return_value=True)
+    rail._debate.bind_leader_wakeup(wake)
+    first = ToolCall(
+        id="call-a",
+        type="function",
+        name="send_message",
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
+    )
+    await rail.after_model_call(_model_context(first))
+    invite = _context(to="member-a", result=ToolOutput(success=True))
+    invite.inputs.tool_call.id = "call-a"
+    await rail.after_tool_call(invite)
+    round_id = rail._debate.round_id
+    await rail._debate.capture_report(round_id, "member-a", "report A")
+    assert rail._debate.finalized is True
+
+    await rail.before_tool_call(_context(tool_name="create_task", to="member-a"))
+
+    assert rail._debate.finalized is True
+    assert rail._debate.round_id == round_id
+
+    reopen = ToolCall(
+        id="call-b",
+        type="function",
+        name="send_message",
+        arguments=json.dumps({"to": "member-b", "debate_invite": True}),
+    )
+    await rail.after_model_call(_model_context(reopen))
     assert rail._debate.round_id == round_id
     assert set(rail._debate.invitation_calls) == {"call-a"}
 
@@ -793,7 +833,7 @@ async def test_leader_settles_registered_invitation_skipped_by_another_rail() ->
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     await rail.after_model_call(_model_context(call))
     skipped = _context(to="member-a")
@@ -893,8 +933,9 @@ def test_configurator_does_not_mount_debate_rail_for_scheduled_mode(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# Relay-shape coverage — member→leader speech, leader relays,
-# hard rejection after the first cap notice, capped-member convergence.
+# Member→leader speech still counts toward the teammate cap.
+# Leader→member sends (unicast, multicast, broadcast) are not counted.
+# Hard rejection after the first cap notice; capped-member convergence.
 # ---------------------------------------------------------------------------
 
 
@@ -986,7 +1027,7 @@ async def _start_leader_round(rail: DebateRoundCapRail, call_id: str = "call-a")
         id=call_id,
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     await rail.after_model_call(_model_context(call))
     invite = _context(to="member-a", result=ToolOutput(success=True))
@@ -997,73 +1038,27 @@ async def _start_leader_round(rail: DebateRoundCapRail, call_id: str = "call-a")
 
 
 @pytest.mark.asyncio
-async def test_leader_relay_counts_and_breaches_notice_then_reject() -> None:
-    rail = _leader_rail(cap=2)
-    await _start_leader_round(rail)
-    assert rail._count == 0  # the enrollment batch is exempt
-
-    for _ in range(2):
-        relay = _context(to="member-a", result=ToolOutput(success=True))
-        await rail.before_tool_call(relay)
-        assert "_team_debate_meta" not in relay.inputs.tool_args
-        await rail.after_tool_call(relay)
-    assert rail._count == 2
-
-    # a send to the user is not a relay
-    await rail.after_tool_call(
-        _context(to="user", result=ToolOutput(success=True)),
-    )
-    assert rail._count == 2
-
-    breach = _context(to="member-b")
-    await rail.before_tool_call(breach)
-    assert breach.extra.get("_skip_tool") is None
-    assert "reached its limit" in breach.inputs.tool_args["content"]
-    assert normalize_debate_meta(breach.inputs.tool_args["_team_debate_meta"])[
-        "message_role"
-    ] == "cap_notice"
-    breach.inputs.tool_result = ToolOutput(success=True)
-    breach.inputs.tool_msg = ToolMessage(content="sent", tool_call_id="call-1")
-    await rail.after_tool_call(breach)
-    assert rail._count == 2  # the wrap-up notice is uncounted
-    assert "relay limit" in breach.inputs.tool_msg.content
-
-    retry = _context(to="member-b")
-    await rail.before_tool_call(retry)
-    assert retry.extra["_skip_tool"] is True
-    assert "was rejected" in retry.inputs.tool_result["error"]
-
-
-@pytest.mark.asyncio
-async def test_leader_relay_count_resets_on_a_new_round() -> None:
-    rail = _leader_rail(cap=2)
-    await _start_leader_round(rail)
-    relay = _context(to="member-a", result=ToolOutput(success=True))
-    await rail.before_tool_call(relay)
-    await rail.after_tool_call(relay)
-    assert rail._count == 1
-
-    await rail._debate.begin_round({"call-b": {"member-a"}})
-    fresh = _context(to="member-a", result=ToolOutput(success=True))
-    await rail.before_tool_call(fresh)
-    await rail.after_tool_call(fresh)
-
-    assert rail._count == 1
-    assert rail._leader_capped is False
-
-
-@pytest.mark.asyncio
-async def test_leader_relay_to_unreadable_roster_fails_open() -> None:
+async def test_leader_member_sends_are_not_counted_or_capped() -> None:
     rail = _leader_rail(cap=1)
     await _start_leader_round(rail)
-    rail._team.list_members.side_effect = RuntimeError("roster unavailable")
-
-    relay = _context(to="member-a", result=ToolOutput(success=True))
-    await rail.before_tool_call(relay)
-    await rail.after_tool_call(relay)
-
     assert rail._count == 0
-    assert relay.extra.get("_skip_tool") is None
+
+    for target in ("member-a", ["member-a", "member-b"], "*"):
+        send = _context(to=target, result=ToolOutput(success=True))
+        await rail.before_tool_call(send)
+        assert send.extra.get("_skip_tool") is None
+        assert send.inputs.tool_args["content"] == "message"
+        assert "_team_debate_meta" not in send.inputs.tool_args
+        await rail.after_tool_call(send)
+        assert send.extra.get("_skip_tool") is None
+
+    # well past the cap, Leader traffic still goes through unchanged
+    overflow = _context(to="member-b", result=ToolOutput(success=True))
+    await rail.before_tool_call(overflow)
+    await rail.after_tool_call(overflow)
+    assert overflow.extra.get("_skip_tool") is None
+    assert overflow.inputs.tool_args["content"] == "message"
+    assert rail._count == 0
 
 
 @pytest.mark.asyncio

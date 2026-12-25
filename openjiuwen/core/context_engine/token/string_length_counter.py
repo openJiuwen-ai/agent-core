@@ -8,8 +8,8 @@ from __future__ import annotations
 import json
 from typing import List
 
-from openjiuwen.core.context_engine.content_sanitize import sanitize_content_for_text
 from openjiuwen.core.context_engine.token.base import TokenCounter
+from openjiuwen.core.context_engine.token.content_pricing import content_to_countable_text
 from openjiuwen.core.context_engine.token.encode_guard import estimate_tokens
 from openjiuwen.core.context_engine.token.image_tokens import estimate_content_image_tokens
 from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage
@@ -37,8 +37,8 @@ class StringLengthCounter(TokenCounter):
         for message in messages:
             content = self._content_text(message.content)
             total += self.count(f"<|start|>{message.role}\n{content}<|end|>")
-            # ``_content_text`` intentionally drops the base64 payload, so image
-            # blocks must be priced separately by their pixel dimensions.
+            # ``_content_text`` carries no image blocks; price them separately
+            # by their pixel dimensions.
             total += estimate_content_image_tokens(message.content)
             if isinstance(message, AssistantMessage) and message.tool_calls:
                 total += self.count(json.dumps([call.model_dump() for call in message.tool_calls], ensure_ascii=False))
@@ -60,17 +60,7 @@ class StringLengthCounter(TokenCounter):
 
     @staticmethod
     def _content_text(content: object) -> str:
-        if isinstance(content, str):
-            return sanitize_content_for_text(content)
-        if isinstance(content, list):
-            parts = []
-            for part in content:
-                if isinstance(part, str):
-                    parts.append(part)
-                elif isinstance(part, dict):
-                    parts.append(str(part.get("text") or part.get("type") or ""))
-            return "\n".join(parts)
-        return str(content or "")
+        return content_to_countable_text(content)
 
 
 __all__ = ["StringLengthCounter"]

@@ -135,12 +135,15 @@ class ContextEngine:
                 from openjiuwen.core.context_engine.token.tiktoken_counter import (
                     TiktokenCounter,
                     start_background_warm_up,
+                    warmed_default_encoding,
                 )
 
-                start_background_warm_up()
-                # First use can download the BPE vocabulary synchronously;
-                # initialize it away from the event loop.
-                token_counter = await asyncio.to_thread(TiktokenCounter)
+                if warmed_default_encoding() is not None:
+                    token_counter = TiktokenCounter()
+                else:
+                    # A cold vocabulary may require a download. Keep it off the event loop.
+                    start_background_warm_up()
+                    token_counter = await asyncio.to_thread(TiktokenCounter)
             else:
                 context_engine_logger.info(
                     "tiktoken counter disabled; using character-based token estimation, "

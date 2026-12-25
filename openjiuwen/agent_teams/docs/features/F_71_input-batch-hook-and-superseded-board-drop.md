@@ -207,3 +207,9 @@ source .venv/bin/activate && export PYTHONPATH=.:$PYTHONPATH
 - **`_extract_input_parts` 在 rail 改写过 query 时主动放弃**（`iter_inputs.query == query` 才
   透传）。改写过 query 说明这一轮跑的已经不是原批次，parts 与 query 不再是同一份内容；宁可
   退回单条，不做不一致的猜测。
+
+## 修订（2026-12-09）
+
+启动巡视（`on_initial_task_poll`）改为 `use_steer=True`，与派单首轮同进，避免排队过时；
+teammate 忙碌时的事件巡视改为延期意图 + idle 新鲜渲染（[[F_85]]），不再入队预渲染快照。
+D1「中途提醒不打断」对事件巡视仍然成立；启动 steer 与忙时延期是后续现场证据下的例外与修补。

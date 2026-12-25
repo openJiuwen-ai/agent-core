@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from openjiuwen.core.common.logging import memory_logger as logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.memory.external.provider import MemoryProvider
 
 DEFAULT_BASE_URL = "https://memory.cn-southwest-2.huaweicloud-agentarts.com"
@@ -230,6 +231,7 @@ class OfficeAceMemoryPcProvider(MemoryProvider):
             return ""
         try:
             items = await self._search(query, kwargs)
+            emit_timing("memory_recall_end", provider=self.name)
             self._consecutive_failures = 0
         except Exception as exc:
             self._consecutive_failures += 1

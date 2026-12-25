@@ -99,6 +99,7 @@ class _RunnerImpl(_TeamRunnerMixin):
         self._root_task_group_ready = None
         self._root_task_group_stop = None
         self._team_runtime_manager: Optional["TeamRuntimeManager"] = None
+        self._extension_bus: Optional[object] = None
 
     @property
     def resource_mgr(self) -> ResourceMgr:
@@ -263,6 +264,14 @@ class _RunnerImpl(_TeamRunnerMixin):
             RunnerConfig: The current configuration object
         """
         return get_runner_config()
+
+    def set_extension_bus(self, bus: Optional[object]) -> None:
+        """Set the host-built extension bus used by AgentLoop events, or None to unwire it."""
+        self._extension_bus = bus
+
+    def get_extension_bus(self) -> Optional[object]:
+        """Return the AgentLoop extension bus, or None when no host bus is published."""
+        return self._extension_bus
 
     async def start(self) -> bool:
         """Start the runner and its associated components, such as message queue."""
@@ -747,6 +756,16 @@ class Runner(_TeamRunnerClassMixin):
         """
         return GLOBAL_RUNNER.get_config()
     
+    @classmethod
+    def set_extension_bus(cls, bus: Optional[object]) -> None:
+        """Publish the host-built extension bus to AgentLoop, or pass None to unwire it."""
+        GLOBAL_RUNNER.set_extension_bus(bus)
+
+    @classmethod
+    def get_extension_bus(cls) -> Optional[object]:
+        """Return the published AgentLoop extension bus, or None."""
+        return GLOBAL_RUNNER.get_extension_bus()
+
     @classmethod
     async def start(cls) -> bool:
         """Start the runner and its associated components, such as message queue."""

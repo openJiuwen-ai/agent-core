@@ -161,6 +161,18 @@ class BrowserSubAgentInput(SubAgentInput):
         default="",
         description="Remote-mode CDP endpoint URL (implies driver=remote).",
     )
+    browser_resource_provider: str = param_field(
+        default="",
+        description="External session-scoped runtime resource provider name.",
+    )
+    browser_scope_namespace: str = param_field(
+        default="",
+        description="Tenant or workspace namespace prefix for external runtime resources.",
+    )
+    browser_owner_scope: str = param_field(
+        default="",
+        description="Root ownership key for external runtime resources.",
+    )
 
 
 def _browser_instance_dict(inp: BrowserSubAgentInput) -> dict[str, Any] | None:
@@ -170,7 +182,22 @@ def _browser_instance_dict(inp: BrowserSubAgentInput) -> dict[str, Any] | None:
     shared-browser path). Otherwise returns a dict that survives the spawn wire
     payload and reconstructs into ``BrowserInstanceConfig`` in the child process.
     """
-    if not any((inp.browser_key, inp.browser_port, inp.browser_profile, inp.browser_driver, inp.browser_cdp_url)):
+    resource_provider = getattr(inp, "browser_resource_provider", "")
+    scope_namespace = getattr(inp, "browser_scope_namespace", "")
+    owner_scope = getattr(inp, "browser_owner_scope", "")
+    has_config = any(
+        (
+            inp.browser_key,
+            inp.browser_port,
+            inp.browser_profile,
+            inp.browser_driver,
+            inp.browser_cdp_url,
+            resource_provider,
+            scope_namespace,
+            owner_scope,
+        )
+    )
+    if not has_config:
         return None
     data: dict[str, Any] = {}
     if inp.browser_key:
@@ -181,6 +208,12 @@ def _browser_instance_dict(inp: BrowserSubAgentInput) -> dict[str, Any] | None:
         data["profile_name"] = inp.browser_profile
     if inp.browser_cdp_url:
         data["cdp_url"] = inp.browser_cdp_url
+    if resource_provider:
+        data["resource_provider"] = resource_provider
+    if scope_namespace:
+        data["scope_namespace"] = scope_namespace
+    if owner_scope:
+        data["owner_scope"] = owner_scope
     data["driver_mode"] = inp.browser_driver or ("remote" if inp.browser_cdp_url else "managed")
     return data
 

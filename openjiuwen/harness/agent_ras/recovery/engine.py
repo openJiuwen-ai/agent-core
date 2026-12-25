@@ -196,6 +196,7 @@ class RecoveryPlan:
     recovery_notice: str | None = None
     terminate_message: str | None = None
     terminate_critical: bool = False
+    terminate_code: str | None = None
 
     @property
     def has_effect(self) -> bool:
@@ -283,10 +284,12 @@ def plan_recovery(
                 f"[agent_ras] {anomaly.kind.value} detected: {anomaly.summary}"
             )
             plan.terminate_critical = True
+            plan.terminate_code = "loop_guard_aborted"
         else:
             plan.terminate_message = (
                 f"[agent_ras] {anomaly.kind.value} detected: {anomaly.summary}"
             )
+            plan.terminate_code = "agent_ras_aborted"
 
     return plan
 
@@ -454,6 +457,7 @@ class RecoveryExecutor:
                 ctx,
                 plan.terminate_message,
                 write_error_stream=plan.terminate_critical,
+                code=plan.terminate_code or "loop_guard_aborted",
             )
 
     def _allowed(self, action: RecoveryAction) -> bool:

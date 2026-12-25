@@ -261,7 +261,47 @@ class TestTaskTool(unittest.IsolatedAsyncioTestCase):
             "browser_agent",
             "parent_session_sub_browser_agent",
             browser_capabilities=["pdf", "vision"],
+            parent_session_id="parent_session",
         )
+
+    async def test_task_tool_does_not_pass_parent_session_id_to_non_browser_subagent(self) -> None:
+        class FakeSubAgent:
+            def __init__(self):
+                self.card = AgentCard(name="worker", description="test", id="worker_id")
+
+            async def invoke(self, inputs: dict[str, str]) -> dict[str, str]:
+                return {"output": "done"}
+
+        parent_agent = DeepAgent(AgentCard(name="parent", description="test"))
+        parent_agent.configure(
+            DeepAgentConfig(
+                system_prompt="parent",
+                subagents=[
+                    SubAgentConfig(
+                        agent_card=AgentCard(name="code_agent", description="code"),
+                        system_prompt="sub",
+                    )
+                ],
+                tools=[],
+                mcps=[],
+                model=None,
+                skills=[],
+            )
+        )
+        tool = TaskTool(
+            card=ToolCard(id="task_tool_test", name="task_tool", description="test"),
+            parent_agent=parent_agent,
+        )
+        session = Session(session_id="parent_session")
+        with patch.object(parent_agent, "create_subagent", return_value=FakeSubAgent()) as mock_create:
+            result = await tool.invoke(
+                {"subagent_type": "code_agent", "task_description": "write code"},
+                session=session,
+            )
+
+        self.assertTrue(result.success)
+        mock_create.assert_called_once()
+        self.assertNotIn("parent_session_id", mock_create.call_args.kwargs)
 
     async def test_task_tool_passes_resolved_model_to_create_subagent(self) -> None:
         class FakeSubAgent:

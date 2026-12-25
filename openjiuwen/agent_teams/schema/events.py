@@ -274,6 +274,7 @@ class ToolApprovalResultEvent(BaseEventMessage):
     approved: bool = Field(..., description="Whether the tool call was approved")
     feedback: str = Field(default="", description="Leader feedback for the teammate")
     auto_confirm: bool = Field(default=False, description="Whether to auto-confirm future same-name tool calls")
+    system_denial: bool = Field(default=False, description="Whether the system denied the request")
 
 
 class MessageEvent(BaseEventMessage):

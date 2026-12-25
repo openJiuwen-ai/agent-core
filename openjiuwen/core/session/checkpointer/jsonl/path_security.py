@@ -18,7 +18,9 @@ Because the whitelist forbids ``.`` inside ``session_id`` the suffix after the
 first ``.`` is unambiguous, so archives can be matched with an exact regex.
 """
 
+import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,18 +73,21 @@ class SessionFilePaths:
         """Return existing archive segments sorted oldest -> newest by ``(timestamp, suffix_index)``."""
         pattern = re.compile(rf"^{re.escape(self.session_id)}\.(\d{{8}}_\d{{6}})(?:_(\d+))?\.jsonl$")
         found: list[tuple[str, int, Path]] = []
-        if not self.root.is_dir():
+        try:
+            entries = os.scandir(self.root)
+        except (FileNotFoundError, NotADirectoryError):
             return []
-        for entry in self.root.iterdir():
-            match = pattern.match(entry.name)
-            if match is None or not entry.is_file():
-                continue
-            try:
-                _checked(self.root, entry)
-            except ValueError:
-                # Symlinked archive pointing outside root: never read or trust it.
-                continue
-            found.append((match.group(1), int(match.group(2) or 0), entry))
+        with entries:
+            for entry in entries:
+                match = pattern.match(entry.name)
+                if match is None or not entry.is_file():
+                    continue
+                try:
+                    path = _checked(self.root, Path(entry.path))
+                except ValueError:
+                    # Symlinked archive pointing outside root: never read or trust it.
+                    continue
+                found.append((match.group(1), int(match.group(2) or 0), path))
         found.sort(key=lambda item: (item[0], item[1]))
         return [item[2] for item in found]
 
@@ -109,18 +114,35 @@ def _checked(root_resolved: Path, target: Path) -> Path:
     return target
 
 
+def _session_child(root: Path, name: str) -> Path:
+    """Check one validated basename without resolving its ancestors for every sibling."""
+    target = root / name
+    if os.name == "posix":
+        try:
+            mode = target.lstat().st_mode
+        except FileNotFoundError:
+            return target
+        if not stat.S_ISLNK(mode):
+            return target
+    # Keep full resolution for links (including dangling ones) and Windows reparse points.
+    return _checked(root, target)
+
+
 def resolve_session_files(root: Path, session_id: str) -> SessionFilePaths:
     """Validate ``session_id`` and build its file set under ``root``.
 
-    Pure path computation: nothing is created or touched on disk. Raises
+    Reads path metadata but never creates files. Raises
     ``ValueError`` for an invalid ``session_id`` or any path escaping ``root``.
     """
     validate_session_id(session_id)
     root_resolved = Path(root).resolve(strict=False)
-    return SessionFilePaths(
+    paths = SessionFilePaths(
         root=root_resolved,
         session_id=session_id,
-        active=_checked(root_resolved, root_resolved / f"{session_id}{ACTIVE_SUFFIX}"),
-        snapshot_tmp=_checked(root_resolved, root_resolved / f"{session_id}{SNAPSHOT_TMP_SUFFIX}"),
-        lock=_checked(root_resolved, root_resolved / f"{session_id}{LOCK_SUFFIX}"),
+        active=_session_child(root_resolved, f"{session_id}{ACTIVE_SUFFIX}"),
+        snapshot_tmp=_session_child(root_resolved, f"{session_id}{SNAPSHOT_TMP_SUFFIX}"),
+        lock=_session_child(root_resolved, f"{session_id}{LOCK_SUFFIX}"),
     )
+    if os.name == "posix" and root_resolved.resolve(strict=False) != root_resolved:
+        raise ValueError("JSONL root changed during path validation")
+    return paths

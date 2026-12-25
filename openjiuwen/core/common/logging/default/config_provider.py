@@ -173,6 +173,11 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
         ),
     }
 
+    # The timing console already emits the complete event. A host root handler
+    # would print it a second time. Preserve root delivery for file-only hosts.
+    if log_type == "openjiuwen.timing" and "console" in configured_output:
+        config["propagate"] = False
+
     level_override = _get_logger_level_override(logging_config, log_type)
     if level_override is not None:
         config["level"] = level_override

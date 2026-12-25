@@ -36,6 +36,7 @@ class _FakeEncoding:
 def _fake_tiktoken(monkeypatch):
     import tiktoken
 
+    monkeypatch.setattr(tiktoken_counter_module, "_warmed_default", None)
     monkeypatch.setattr(tiktoken, "get_encoding", lambda name="cl100k_base": _FakeEncoding())
     # P1 bounded-load contract: the preflight vocab download must stay off
     # the network in tests (empty URL table = no-op) and the negative cache
@@ -125,3 +126,63 @@ def test_warm_up_failure_does_not_raise(monkeypatch):
     monkeypatch.setattr(tiktoken, "get_encoding", boom)
 
     warm_up_default_encoding()
+    assert tiktoken_counter_module.warmed_default_encoding() is None
+
+
+def test_warmed_vocab_is_not_probed_again_for_new_sessions(monkeypatch):
+    probes = []
+    monkeypatch.setattr(tiktoken_counter_module, "_ensure_vocab_cached", probes.append)
+    warm_up_default_encoding()
+    start_background_warm_up()
+    assert tiktoken_counter_module._warm_up_thread is None
+    first, second = TiktokenCounter(), TiktokenCounter()
+    assert first._enc is second._enc and first._enc is not None
+    assert first._count_cache is not second._count_cache
+    assert probes == ["cl100k_base"]
+
+
+@pytest.mark.asyncio
+async def test_direct_default_load_survives_other_vocab_failure(monkeypatch):
+    import tiktoken
+
+    def load(name):
+        if name == "o200k_base":
+            raise OSError("unavailable")
+        return _FakeEncoding()
+
+    monkeypatch.setattr(tiktoken, "get_encoding", load)
+    direct = TiktokenCounter()
+    assert direct._enc is not None
+    assert tiktoken_counter_module.warmed_default_encoding() is direct._enc
+    assert TiktokenCounter("gpt-4o").measurement_source == "string_length_fallback"
+    assert tiktoken_counter_module._vocab_cooldown_active()
+
+    async def unexpected_worker(*args, **kwargs):
+        pytest.fail("default vocabulary was already loaded")
+
+    monkeypatch.setattr(asyncio, "to_thread", unexpected_worker)
+    engine = ContextEngine(ContextEngineConfig(enable_tiktoken_counter=True))
+    counter = (await engine.create_context("direct")).token_counter()
+    assert counter._enc is direct._enc
+    assert counter.measurement_source == "tiktoken"
+    assert tiktoken_counter_module._warm_up_thread is None
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda name: _FakeEncoding())
+    assert tiktoken_counter_module.warmed_default_encoding() is None
+
+
+@pytest.mark.asyncio
+async def test_warmed_context_needs_neither_worker_nor_load_lock(monkeypatch):
+    warm_up_default_encoding()
+    engine = ContextEngine(ContextEngineConfig(enable_tiktoken_counter=True))
+
+    async def unexpected_worker(*args, **kwargs):
+        pytest.fail("warm vocabulary should not need the default executor")
+
+    monkeypatch.setattr(asyncio, "to_thread", unexpected_worker)
+    monkeypatch.setattr(tiktoken_counter_module, "_ENCODING_LOAD_LOCK", None)
+    first = (await engine.create_context("one")).token_counter()
+    second = (await engine.create_context("two")).token_counter()
+    assert first._enc is second._enc is not None
+    assert first._count_cache is not second._count_cache
+    assert first.count("hello") == second.count("hello")
+    assert first.measurement_source == "tiktoken"

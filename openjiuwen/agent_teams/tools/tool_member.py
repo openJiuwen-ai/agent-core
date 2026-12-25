@@ -6,6 +6,10 @@
 from abc import ABC
 from typing import TYPE_CHECKING, Any, Callable
 
+from openjiuwen.agent_teams.prompts.verifier_recipe import (
+    contract_verifier_prompt,
+    is_contract_verifier,
+)
 from openjiuwen.agent_teams.tools.locales import Translator
 from openjiuwen.agent_teams.tools.team import TeamBackend
 from openjiuwen.agent_teams.tools.tool_base import TeamTool
@@ -120,9 +124,11 @@ class SpawnTeammateTool(_SpawnToolBase):
         *,
         model_config_allocator: Callable[[str | None], "Allocation | None"] | None = None,
         desc_key: str = "spawn_teammate",
+        language: str = "cn",
     ):
         super().__init__(team, t, "spawn_teammate", desc_key=desc_key)
         self._allocate_model_config = model_config_allocator
+        self._language = "en" if str(language).lower().startswith("en") else "cn"
         self.card.input_params = {
             "type": "object",
             "properties": {
@@ -168,8 +174,11 @@ class SpawnTeammateTool(_SpawnToolBase):
             return self._fail(err)
 
         member_name = inputs["member_name"]
-        display_name = inputs.get("display_name")
+        display_name = str(inputs.get("display_name") or "").strip() or member_name
         desc = inputs.get("desc", "")
+        prompt = inputs.get("prompt")
+        if is_contract_verifier(member_name):
+            prompt = contract_verifier_prompt(language=self._language)
         permissions_override = inputs.get("permissions")
         allocation = (
             self._allocate_model_config(inputs.get("model_name")) if self._allocate_model_config else None
@@ -184,7 +193,7 @@ class SpawnTeammateTool(_SpawnToolBase):
             display_name=display_name,
             agent_card=agent_card,
             desc=desc,
-            prompt=inputs.get("prompt"),
+            prompt=prompt,
             mode=MemberMode(self.team.teammate_mode.value),
             allocation=allocation,
             isolation=inputs.get("isolation"),

@@ -107,7 +107,7 @@ class BaseAgent(metaclass=_AgentMeta):
             card: Agent card (required)
         """
         self.card = card
-        self._ability_manager = AbilityManager(owner_id=card.id)
+        self._ability_manager = self._create_ability_manager(owner_id=card.id)
         self._instance_id = uuid.uuid4().hex
         self._agent_callback_manager = AgentCallbackManager(
             card.id,
@@ -115,6 +115,18 @@ class BaseAgent(metaclass=_AgentMeta):
         )
         self._skill_util = None
         self.lazy_init_skill()
+
+    @staticmethod
+    def _create_ability_manager(owner_id: str) -> AbilityManager:
+        """Keep shared executors event-capable before tools are registered.
+
+        Harness shares this manager with its inner ReAct agent. Event dispatch
+        is active only inside the ReAct tool-call scope, so direct Ops calls
+        retain their separate boundary.
+        """
+        from openjiuwen.core.single_agent.tool_call_events import EventfulAbilityManager
+
+        return EventfulAbilityManager(owner_id=owner_id)
 
     def lazy_init_skill(self) -> None:
         """Lazy init SkillUtil

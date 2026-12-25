@@ -221,6 +221,239 @@ class TestModelCustomHeadersByEntry:
 
         assert sent_headers == {"UserID": "user-req"}
 
+    @pytest.mark.asyncio
+    async def test_invoke_reads_live_custom_headers_after_rotation(self):
+        model = Model(
+            model_client_config=ModelClientConfig(
+                client_provider=ProviderType.OpenAI,
+                api_key="sk-test",
+                api_base="https://api.openai.com/v1",
+                verify_ssl=False,
+                custom_headers={"X-Credential": "stale"},
+            ),
+            model_config=ModelRequestConfig(model="gpt-4o-mini"),
+        )
+
+        stale_headers = await self._invoke_and_get_sent_headers(model)
+        assert stale_headers["X-Credential"] == "stale"
+
+        # Hosts refresh a rotated credential in place on a cached client;
+        # the next request must not keep using the construction-time snapshot.
+        model._client.model_client_config.custom_headers = {"X-Credential": "live"}
+
+        live_headers = await self._invoke_and_get_sent_headers(model)
+        assert live_headers["X-Credential"] == "live"
+
+    @pytest.mark.asyncio
+    async def test_stream_reads_live_custom_headers_after_rotation(self):
+        model = Model(
+            model_client_config=ModelClientConfig(
+                client_provider=ProviderType.OpenAI,
+                api_key="sk-test",
+                api_base="https://api.openai.com/v1",
+                verify_ssl=False,
+                custom_headers={"X-Credential": "stale"},
+            ),
+            model_config=ModelRequestConfig(model="gpt-4o-mini"),
+        )
+
+        stale_headers = await self._stream_and_get_sent_headers(model)
+        assert stale_headers["X-Credential"] == "stale"
+
+        model._client.model_client_config.custom_headers = {"X-Credential": "live"}
+
+        live_headers = await self._stream_and_get_sent_headers(model)
+        assert live_headers["X-Credential"] == "live"
+
+    @pytest.mark.asyncio
+    async def test_invoke_after_headers_cleared_drops_stale_headers(self):
+        model = Model(
+            model_client_config=ModelClientConfig(
+                client_provider=ProviderType.OpenAI,
+                api_key="sk-test",
+                api_base="https://api.openai.com/v1",
+                verify_ssl=False,
+                custom_headers={"X-Credential": "stale"},
+            ),
+            model_config=ModelRequestConfig(model="gpt-4o-mini"),
+        )
+
+        stale_headers = await self._invoke_and_get_sent_headers(model)
+        assert stale_headers["X-Credential"] == "stale"
+
+        # Clearing the live config must also clear the construction-time
+        # snapshot; otherwise a host that removes a credential keeps sending it.
+        model._client.model_client_config.custom_headers = None
+
+        cleared_headers = await self._invoke_and_get_sent_headers(model)
+        assert "X-Credential" not in cleared_headers
+
+    @pytest.mark.asyncio
+    async def test_invoke_rebuilds_case_variant_custom_headers(self):
+        model = Model(
+            model_client_config=ModelClientConfig(
+                client_provider=ProviderType.OpenAI,
+                api_key="sk-test",
+                api_base="https://api.openai.com/v1",
+                verify_ssl=False,
+                custom_headers={"X-Credential": "stale"},
+            ),
+            model_config=ModelRequestConfig(model="gpt-4o-mini"),
+        )
+
+        await self._invoke_and_get_sent_headers(model)
+
+        # Rotation may rewrite the header with different casing; the rebuild
+        # must reflect the live key, not keep the old one alongside it.
+        model._client.model_client_config.custom_headers = {"x-credential": "live"}
+
+        live_headers = await self._invoke_and_get_sent_headers(model)
+        assert live_headers == {"x-credential": "live"}
+
+
+class TestSiblingProviderLiveHeaders:
+    """The live-custom_headers contract applies to every provider channel.
+
+    Anthropic / OpenAI-account clients cache long-lived connections exactly
+    like the OpenAI client, so credential rotation must rebuild their
+    config-level headers per request too — otherwise the 401 fix only works
+    on the OpenAI path.
+    """
+
+    @staticmethod
+    def _anthropic_text_response() -> MagicMock:
+        text_block = MagicMock()
+        text_block.type = "text"
+        text_block.text = "ok"
+        response = MagicMock()
+        response.content = [text_block]
+        response.usage = MagicMock()
+        response.stop_reason = "end_turn"
+        return response
+
+    @staticmethod
+    def _empty_anthropic_event_stream() -> object:
+        class _EmptyEventStream:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        return _EmptyEventStream()
+
+    @pytest.mark.asyncio
+    async def test_anthropic_invoke_reads_live_custom_headers_after_rotation(self):
+        model = Model(
+            model_client_config=ModelClientConfig(
+                client_provider=ProviderType.Anthropic,
+                api_key="sk-test",
+                api_base="https://api.anthropic.com",
+                verify_ssl=False,
+                custom_headers={"X-Credential": "stale"},
+            ),
+            model_config=ModelRequestConfig(model="claude-3-5-sonnet"),
+        )
+
+        mock_async_client = AsyncMock()
+        mock_async_client.messages.create = AsyncMock(
+            return_value=self._anthropic_text_response()
+        )
+
+        with patch.object(
+            model._client, "_create_async_anthropic_client", return_value=mock_async_client
+        ):
+            await model.invoke(messages=[UserMessage(content="hello")])
+
+        stale_headers = mock_async_client.messages.create.call_args.kwargs.get(
+            "extra_headers", {}
+        )
+        assert stale_headers["X-Credential"] == "stale"
+
+        # Hosts refresh a rotated credential in place on a cached client.
+        model._client.model_client_config.custom_headers = {"X-Credential": "live"}
+
+        with patch.object(
+            model._client, "_create_async_anthropic_client", return_value=mock_async_client
+        ):
+            await model.invoke(messages=[UserMessage(content="hello")])
+
+        live_headers = mock_async_client.messages.create.call_args.kwargs.get(
+            "extra_headers", {}
+        )
+        assert live_headers["X-Credential"] == "live"
+
+    @pytest.mark.asyncio
+    async def test_anthropic_stream_reads_live_custom_headers_after_rotation(self):
+        model = Model(
+            model_client_config=ModelClientConfig(
+                client_provider=ProviderType.Anthropic,
+                api_key="sk-test",
+                api_base="https://api.anthropic.com",
+                verify_ssl=False,
+                custom_headers={"X-Credential": "stale"},
+            ),
+            model_config=ModelRequestConfig(model="claude-3-5-sonnet"),
+        )
+
+        mock_async_client = AsyncMock()
+        mock_async_client.messages.stream = MagicMock(
+            return_value=self._empty_anthropic_event_stream()
+        )
+
+        with patch.object(
+            model._client, "_create_async_anthropic_client", return_value=mock_async_client
+        ):
+            async for _ in model.stream(messages=[UserMessage(content="hello")]):
+                break
+
+        stale_headers = mock_async_client.messages.stream.call_args.kwargs.get(
+            "extra_headers", {}
+        )
+        assert stale_headers["X-Credential"] == "stale"
+
+        model._client.model_client_config.custom_headers = {"X-Credential": "live"}
+
+        with patch.object(
+            model._client, "_create_async_anthropic_client", return_value=mock_async_client
+        ):
+            async for _ in model.stream(messages=[UserMessage(content="hello")]):
+                break
+
+        live_headers = mock_async_client.messages.stream.call_args.kwargs.get(
+            "extra_headers", {}
+        )
+        assert live_headers["X-Credential"] == "live"
+
+    def test_openai_account_request_headers_read_live_custom_headers(self):
+        from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
+            OpenAIAccountModelClient,
+        )
+
+        client = OpenAIAccountModelClient(
+            model_config=ModelRequestConfig(model="gpt-5"),
+            model_client_config=ModelClientConfig(
+                client_provider=ProviderType.OpenAIAccount,
+                api_key="sk-test",
+                api_base="https://api.openai.com/v1",
+                verify_ssl=False,
+                custom_headers={"X-Credential": "stale"},
+            ),
+        )
+
+        assert client._request_headers(None)["X-Credential"] == "stale"
+
+        # Same rotation contract: the header path must read the live config.
+        client.model_client_config.custom_headers = {"X-Credential": "live"}
+
+        assert client._request_headers(None)["X-Credential"] == "live"
+
 
 def test_model_fingerprint_stays_stable_with_different_custom_headers():
     cfg1 = ModelClientConfig(

@@ -37,6 +37,7 @@ class RejectResult(InterruptDecision):
     """Decision to reject tool execution."""
     tool_result: object = None
     tool_message: Optional[ToolMessage] = None
+    user_rejected: bool = False
 
 
 class InterruptResult(InterruptDecision):

@@ -704,6 +704,7 @@ async def test_configure_skill_evolution_runtime_team_config_registers_new_rails
         trajectory_span_processor=_PROCESSOR,
         team=True,
         review_runtime=runtime,
+        review_trigger=True,
     )
 
     assert result is agent

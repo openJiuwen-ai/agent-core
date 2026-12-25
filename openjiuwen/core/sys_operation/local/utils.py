@@ -2,7 +2,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import contextlib
 import os
+import shutil
 import signal
 import tempfile
 from datetime import (
@@ -102,7 +104,7 @@ class AsyncProcessHandler:
         Final fallback is latin-1 (never fails, preserves raw bytes).
 
         In stream mode (stream=True), chunk boundaries may split multi-byte
-        characters, so fallback decoding is inappropriate — use errors='replace'
+        characters, so fallback decoding is inappropriate 闁?use errors='replace'
         instead to avoid silent data corruption.
         """
         try:
@@ -125,16 +127,31 @@ class AsyncProcessHandler:
                 sys_operation_logger.warning("Failed to decode output with GB18030 encoding")
                 return data.decode("latin-1", errors="replace")
 
-    def _kill_process_tree(self) -> None:
-        """Kill the subprocess and all its children using process group.
+    async def _kill_process_tree(self) -> None:
+        """Kill the subprocess and all its children.
 
-        Requires ``start_new_session=True`` when creating the subprocess
-        for full process-tree coverage.  Falls back to ``process.kill()``
-        when the process group is not available (e.g. Windows).
+        POSIX: killpg on the process group (requires ``start_new_session=True``
+        at spawn time for full process-tree coverage).
+
+        Windows: ``process.kill()`` is ``TerminateProcess`` on the *direct*
+        child only. Grandchildren survive as orphans: a builder that launches
+        ``officecli.exe`` would leave it running after the timeout, holding the
+        workbook files and burning CPU. Shell out to ``taskkill /T /F`` so the
+        whole tree goes down.
+
+        Async on purpose. Every caller sits on the event loop (the CancelledError
+        and timeout branches of ``invoke()`` and ``stream()``), and a synchronous
+        ``subprocess.run`` there would stall concurrent shell executions, stream
+        output and heartbeats for the whole tree-kill 闁?up to 10s when the tree
+        is large or the victim is blocked on a handle. In the CancelledError
+        branch it would also delay the outer ``anyio.fail_after`` cancellation.
         """
         pid = self._process.pid
         if pid is None:
             return
+        if os.name == "nt":
+            if await self._kill_process_tree_windows(pid):
+                return
         try:
             if os.name != "nt":
                 os.killpg(pid, signal.SIGKILL)
@@ -145,6 +162,60 @@ class AsyncProcessHandler:
                 self._process.kill()
             except ProcessLookupError:
                 pass
+
+    @staticmethod
+    def _resolve_taskkill_path() -> str | None:
+        """Absolute path to ``taskkill.exe``, or None when it cannot be found.
+
+        Resolving through PATH would let a same-named binary earlier on PATH be
+        executed instead (and is rejected by the G.EDV.05 rule for invoking
+        external programs). The system copy is preferred by construction:
+        ``%SystemRoot%\\System32\\taskkill.exe``; ``shutil.which`` is only a
+        fallback for unusual layouts.
+        """
+        system_root = os.environ.get("SystemRoot") or os.environ.get("windir")
+        if system_root:
+            candidate = os.path.join(system_root, "System32", "taskkill.exe")
+            if os.path.isfile(candidate):
+                return candidate
+        found = shutil.which("taskkill")
+        return found or None
+
+    @staticmethod
+    async def _kill_process_tree_windows(pid: int) -> bool:
+        """``taskkill /T /F`` the tree rooted at *pid*.
+
+        Returns ``True`` only when taskkill reported success (exit code 0), i.e.
+        the tree is actually gone. A non-zero exit (process already exited,
+        access denied, blocked by a job object) returns ``False`` so the caller
+        falls back to ``process.kill()``; claiming success there would leave the
+        direct child alive -- worse than before this change, and it would hang
+        ``stream()``'s post-kill ``await self._process.wait()``.
+
+        ``taskkill`` walks parent links from the given pid, so it must run while
+        that process is still alive -- i.e. before ``process.kill()``.
+        """
+        taskkill = AsyncProcessHandler._resolve_taskkill_path()
+        if not taskkill:
+            # No usable taskkill: let the caller fall back to process.kill().
+            return False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                taskkill, "/PID", str(pid), "/T", "/F",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except (OSError, ValueError):
+            return False
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            # Do not let a wedged taskkill hold the caller: leave it behind and
+            # fall back so the direct child is still killed.
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            return False
+        return proc.returncode == 0
 
     async def invoke(self) -> InvokeData:
         """One-time execution to get structured subprocess result by wrapping stream().
@@ -205,7 +276,7 @@ class AsyncProcessHandler:
                 event_type=LogEventType.SYS_OP_ERROR,
                 metadata={"pid": self._process.pid},
             )
-            self._kill_process_tree()
+            await self._kill_process_tree()
             await _finish_readers(5)
             raise
         except asyncio.TimeoutError as ori_ex:
@@ -214,7 +285,7 @@ class AsyncProcessHandler:
                                        error_message=f"Process timed out after {self._overall_timeout} seconds",
                                        exception=ori_ex,
                                        metadata={"timeout": self._overall_timeout})
-            self._kill_process_tree()
+            await self._kill_process_tree()
             # Killing closes the pipes; collect whatever was written before the kill.
             await _finish_readers(30)
             return InvokeData(
@@ -293,7 +364,7 @@ class AsyncProcessHandler:
                 event_type=LogEventType.SYS_OP_ERROR,
                 metadata={"pid": self._process.pid},
             )
-            self._kill_process_tree()
+            await self._kill_process_tree()
             for task in tasks:
                 if not task.done():
                     task.cancel()
@@ -303,7 +374,7 @@ class AsyncProcessHandler:
             )
             return
         except asyncio.TimeoutError:
-            self._kill_process_tree()
+            await self._kill_process_tree()
             await self._process.wait()
             yield StreamEvent(
                 type=StreamEventType.ERROR,
@@ -382,7 +453,7 @@ class AsyncProcessHandler:
                 return pid, f"process exited early with code {code}"
             return pid, None
         except asyncio.TimeoutError:
-            return pid, None  # still running after grace period — success
+            return pid, None  # still running after grace period 闁?success
 
     async def _reader(self, stream: asyncio.StreamReader, stream_type: StreamEventType):
         """Background stream reader coroutine for stdout/stderr.

@@ -444,6 +444,20 @@ class TestTaskExecutorLifecycle:
     """Test task executor lifecycle (creation and cleanup)"""
 
     @pytest.mark.asyncio
+    async def test_cancelled_task_never_starts_a_queued_executor(self):
+        controller = build_test_controller()
+        task = Task(session_id="s", task_id="old", task_type="unused", description="old",
+                    status=TaskStatus.SUBMITTED)
+        await controller.task_manager.add_task(task)
+        await controller.task_manager.update_task_status(task.task_id, TaskStatus.CANCELED)
+
+        session = create_agent_session(session_id="s", card=AgentCard(name="test", description="test"))
+        await controller.task_scheduler.execute_task(task.task_id, session)
+
+        (stored,) = await controller.task_manager.get_task()
+        assert stored.status == TaskStatus.CANCELED
+
+    @pytest.mark.asyncio
     async def test_executor_instance_per_task(self):
         """Test that each task gets its own executor instance
 

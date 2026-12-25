@@ -202,6 +202,17 @@ class TeamTaskManager:
             ``TaskGraphResult`` — created tasks with post-refresh statuses
             on success, the graph-mutation failure reason otherwise.
         """
+        # Team row must exist before task inserts (FK on team_name). Without
+        # this gate, create_task-before-build_team surfaces a raw sqlite
+        # IntegrityError that pushes the Leader into a confusing recovery
+        # loop (2026-12-07 research-insight session).
+        team = await self.db.team.get_team(self.team_name)
+        if team is None:
+            return TaskGraphResult.fail(
+                f"Team '{self.team_name}' is not built yet. "
+                "Call build_team before create_task."
+            )
+
         new_tasks: list[NewTaskSpec] = []
         edges: list[tuple[str, str]] = []
         for spec in specs:
@@ -557,6 +568,21 @@ class TeamTaskManager:
             )
             return TaskOpResult.success()
 
+        # Non-claimable states checked first, each with a message that says
+        # WHY the task can't be claimed — a generic "already claimed" pushed
+        # members holding stale snapshots into re-executing finished work
+        # (2026-12-08 field sessions).
+        if task.status in (TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value):
+            return TaskOpResult.fail(
+                f"Task {task_id} is already {task.status} (by {task.assignee or 'unassigned'}); "
+                f"nothing to claim"
+            )
+        if task.status == TaskStatus.IN_REVIEW.value:
+            return TaskOpResult.fail(
+                f"Task {task_id} is in review (submitted by {task.assignee or 'unassigned'}); "
+                f"wait for the reviewer to pass or fail it"
+            )
+
         # Claim conflict must be reported before the state-transition check —
         # otherwise a task held by someone else surfaces as the misleading
         # "invalid in_progress → in_progress transition" error.
@@ -620,6 +646,33 @@ class TeamTaskManager:
             return TaskOpResult.fail(
                 f"Task {task_id} is assigned to {task.assignee or '<unassigned>'}, "
                 f"{self.member_name} cannot complete it"
+            )
+
+        # Terminal-and-review-state gate: completing an already-terminal or
+        # in-review task is an idempotent no-op — return success without
+        # re-publishing TASK_COMPLETED, re-firing unblock events, or
+        # re-submitting for review. Re-announcing completed work wakes the
+        # leader again for a round it doesn't need (2026-12-07/08). Reason
+        # and noop data tell the model *why* nothing changed (symmetric
+        # with the claim-path messaging).
+        if task is not None and task.status in (
+            TaskStatus.COMPLETED.value,
+            TaskStatus.CANCELLED.value,
+            TaskStatus.IN_REVIEW.value,
+        ):
+            if task.status == TaskStatus.IN_REVIEW.value:
+                message = (
+                    f"Task {task_id} is already in review; wait for the reviewer "
+                    f"to pass or fail it — nothing to complete"
+                )
+            elif task.status == TaskStatus.CANCELLED.value:
+                message = f"Task {task_id} is already cancelled; nothing to complete"
+            else:
+                message = f"Task {task_id} is already completed; nothing to complete"
+            return TaskOpResult(
+                ok=True,
+                reason=message,
+                data={"noop": True, "status": task.status, "message": message},
             )
 
         # Verify gate: when the task carries reviewers, "done" means "ready for

@@ -129,6 +129,44 @@ async def test_swarmflow_guidance_matches_registered_tool(db, lang, enabled):
     assert ("swarmflow" in model_input.lower()) is enabled
 
 
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_debate_flags_exposed_only_by_their_declaring_variant(db):
+    """Debate rounds are declaration-bounded on both ends (F_73 revision).
+
+    The autonomous leader opens a round with ``debate_invite``; the
+    autonomous teammate closes it with ``final_report``; scheduled dispatch
+    exposes neither — its scheduler mails carry the handoff and no debate
+    rail runs.
+    """
+    autonomous_leader = create_team_tools(
+        role="leader",
+        agent_team=_backend(db, LEADER_NAME, True),
+        dispatch_mode="autonomous",
+    )
+    autonomous_member = create_team_tools(
+        role="teammate",
+        agent_team=_backend(db, DEV_1, False),
+        dispatch_mode="autonomous",
+    )
+    scheduled_leader = create_team_tools(
+        role="leader",
+        agent_team=_backend(db, LEADER_NAME, True, dispatch_mode="scheduled"),
+        dispatch_mode="scheduled",
+    )
+
+    leader_props = _by_name(autonomous_leader, "send_message").card.input_params["properties"]
+    member_props = _by_name(autonomous_member, "send_message").card.input_params["properties"]
+    scheduled_props = _by_name(scheduled_leader, "send_message").card.input_params["properties"]
+
+    assert "debate_invite" in leader_props
+    assert "final_report" not in leader_props
+    assert "final_report" in member_props
+    assert "debate_invite" not in member_props
+    assert "debate_invite" not in scheduled_props
+    assert "final_report" not in scheduled_props
+
+
 # ---------------------------------------------------------------------------
 # Registration differs by dispatch mode
 # ---------------------------------------------------------------------------

@@ -40,6 +40,7 @@ from openjiuwen.agent_teams.inbound_render import (
     render_inbound,
 )
 from openjiuwen.agent_teams.message_template import ExpandedMessage, expand_message
+from openjiuwen.agent_teams.rails.team_permission_rail import TeamApprovalOrchestrator
 from openjiuwen.agent_teams.schema.events import EventMessage, MessageEvent, TeamEvent
 from openjiuwen.agent_teams.schema.status import MemberStatus
 from openjiuwen.agent_teams.schema.team import TeamRole
@@ -287,16 +288,17 @@ class MessageHandler(BaseCoordinationHandler):
                         ):
                             delivered.append(msg)
                         continue
+                    approval_data = self._try_parse_approval_payload(msg)
                     if self._round.has_pending_interrupt():
                         # Approval messages are admitted to resume_interrupt;
                         # all other messages are deferred until the interrupt clears.
-                        approval_data = self._try_parse_approval_payload(msg)
                         if approval_data is not None:
                             interactive_input = build_approval_interactive_input(
                                 approval_data.get("tool_call_id"),
                                 approved=approval_data.get("approved"),
                                 feedback=approval_data.get("feedback") or "",
                                 auto_confirm=bool(approval_data.get("auto_confirm", False)),
+                                system_denial=approval_data.get("system_denial", False),
                             )
                             if interactive_input is None:
                                 team_logger.error(
@@ -314,16 +316,43 @@ class MessageHandler(BaseCoordinationHandler):
                                 member_name,
                                 msg.message_id,
                             )
+                            TeamApprovalOrchestrator.mark_resolved(
+                                self._infra.message_manager.team_name,
+                                member_name,
+                                str(approval_data.get("tool_call_id") or ""),
+                            )
                             await self._infra.message_manager.mark_message_read(msg.message_id, member_name)
                             await self._round.resume_interrupt(interactive_input)
+                            # Approval unblocked the interrupt; remaining
+                            # deferred plain mail in this batch can deliver.
+                            interrupted = False
                             continue
+                        # Keep scanning: an approval json may sit behind a
+                        # plain send_message (leader verbal reply, timeout
+                        # notify echo, etc.). Breaking here leaves the
+                        # interrupt permanently stuck whenever a non-approval
+                        # is ahead of the deny/approve payload.
                         team_logger.info(
                             "[{}] deferring mailbox message {} until pending interrupt is resolved",
                             member_name,
                             msg.message_id,
                         )
                         interrupted = True
-                        break
+                        continue
+                    if approval_data is not None:
+                        # Stale approval after the interrupt already cleared
+                        # (e.g. late timeout DENY racing a real approve_tool).
+                        # Never feed raw JSON into the model context.
+                        team_logger.info(
+                            "[{}] discarding stale approval message {} "
+                            "(no pending interrupt)",
+                            member_name,
+                            msg.message_id,
+                        )
+                        await self._infra.message_manager.mark_message_read(
+                            msg.message_id, member_name
+                        )
+                        continue
                     if debate_meta and debate_state is not None:
                         message_role = debate_meta["message_role"]
                         if (

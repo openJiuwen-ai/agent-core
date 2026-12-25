@@ -171,8 +171,15 @@ class Checkpointer(ABC):
         """Read the pending resume point without consuming it."""
         return None
 
-    async def end_agent_steps(self, session: BaseSession, interrupted: bool) -> None:
-        """Close the current run, recording whether it stopped for confirmation."""
+    async def end_agent_steps(
+        self, session: BaseSession, interrupted: bool, preserve_resume: bool = False,
+    ) -> None:
+        """Close the current run, recording whether it stopped for confirmation.
+
+        ``preserve_resume`` keeps the last ``step`` record as a resume point
+        instead of sealing the task with ``final`` — used by soft-stop
+        recovery exhaustion so a retry can continue from ``iteration + 1``.
+        """
         return None
 
 

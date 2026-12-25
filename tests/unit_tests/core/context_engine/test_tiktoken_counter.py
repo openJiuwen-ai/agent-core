@@ -156,14 +156,18 @@ def test_low_detail_requests_cost_flat_low_rate() -> None:
     assert low - base == 85
 
 
-def test_data_url_inside_plain_string_content_does_not_balloon() -> None:
-    """The ballooning bug through a side door: a data URL pasted into ordinary
-    string content (tool results, logs) must be counted as a placeholder, not
-    as tens of thousands of base64 'text' tokens."""
+def test_data_url_inside_plain_string_content_is_priced_verbatim() -> None:
+    """Plain string content reaches the model verbatim, so a data URL pasted
+    into ordinary text (tool results, logs) is priced as the text it is: far
+    above the placeholder form, and growing with the payload length."""
     counter = _counter()
     embedded = counter.count_messages([UserMessage(content=f"see screenshot: {_FAKE_DATA_URL} end")])
     clean = counter.count_messages([UserMessage(content="see screenshot: [image:data-url-omitted] end")])
-    assert embedded == clean
+    assert embedded > clean * 100
+
+    longer_url = "data:image/jpeg;base64," + ("A" * 400_000)
+    longer = counter.count_messages([UserMessage(content=f"see screenshot: {longer_url} end")])
+    assert longer > embedded
 
 
 def test_data_url_inside_unknown_block_does_not_balloon() -> None:
@@ -221,6 +225,17 @@ def test_unknown_block_counted_from_compact_json() -> None:
     with_block = counter.count_messages([UserMessage(content=[{"type": "text", "text": "note"}, block])])
     expected = counter.count(json.dumps(block, ensure_ascii=False, separators=(",", ":")))
     assert with_block - without_block == expected
+
+
+def test_restored_message_without_tool_calls_skips_serialization(monkeypatch):
+    msg = AssistantMessage(content="x")
+    msg.__dict__.pop("tool_calls", None)
+
+    def unexpected_dump(*args, **kwargs):
+        raise AssertionError("unexpected serialization")
+
+    monkeypatch.setattr(AssistantMessage, "model_dump", unexpected_dump)
+    assert _counter().count_messages([msg]) > 0
 
 
 def test_plain_string_paths_unchanged_and_tool_calls_still_priced() -> None:
@@ -285,6 +300,8 @@ def _reset_vocab_state(monkeypatch) -> None:
 
     import openjiuwen.core.context_engine.token.tiktoken_counter as mod
 
+    # A warmed default bypasses the load lock these cold-start tests exercise.
+    monkeypatch.setattr(mod, "_warmed_default", None)
     monkeypatch.setattr(mod, "_vocab_unavailable_until", 0.0)
     monkeypatch.setattr(mod, "_ENCODING_LOAD_TIMEOUT_S", 1.0)
     assert mod._vocab_unavailable_until <= _time.monotonic()
@@ -310,8 +327,6 @@ def test_cooldown_makes_subsequent_inits_instant(monkeypatch) -> None:
     """After a failure the negative cache must skip the lock and the download
     entirely: every new session must not re-pay the timeout."""
     import time
-
-    import openjiuwen.core.context_engine.token.tiktoken_counter as mod
 
     _reset_vocab_state(monkeypatch)
     with _StuckLockGuard():

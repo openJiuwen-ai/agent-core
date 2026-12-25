@@ -215,3 +215,18 @@ async def test_batch_allow_does_not_override_engine_deny(_stub_manager_ask) -> N
         auto_confirm_config={},
     )
     assert isinstance(decision, RejectResult)
+    assert not decision.user_rejected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_denial", [True, False])
+async def test_resume_rejection_source_is_independent_of_feedback(system_denial):
+    decision = await _ask_rail().resolve_interrupt(
+        ctx=_ctx(),
+        tool_call=_tool_call("write_file", {"file_path": "/tmp/a"}),
+        user_input={"approved": False, "feedback": "do not write", "system_denial": system_denial},
+        auto_confirm_config={},
+    )
+    assert isinstance(decision, RejectResult)
+    assert decision.user_rejected is (not system_denial)
+    assert decision.tool_result == "do not write"

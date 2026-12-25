@@ -23,8 +23,8 @@ present it writes `pending_create`. `TeamAgent._mark_team_built` and
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/agent/session_manager.py`、`openjiuwen/agent_teams/agent/recovery_manager.py`、`openjiuwen/agent_teams/runtime/metadata.py`、`openjiuwen/agent_teams/context.py` |
-| 最近一次修订日期 | 2026-11-10 |
-| 关联 feature | `F_01_coordination-protocol-cleanup.md`、`F_05_lifecycle-finalize-relocation.md`、`F_74_reset-clears-pending-resume.md`、`F_84_apply-runtime-capabilities.md` |
+| 最近一次修订日期 | 2026-12-23 |
+| 关联 feature | `F_01_coordination-protocol-cleanup.md`、`F_05_lifecycle-finalize-relocation.md`、`F_74_reset-clears-pending-resume.md`、`F_84_apply-runtime-capabilities.md`、`F_88_session-literal-nested-keys.md` |
 
 ## 范围 / 边界
 
@@ -140,8 +140,10 @@ start` 等价于 `pause -> resume`（见 [[F_61]]、[[F_74]]）。`delete_team` 
 / `remove_team_namespace` / `clear_pending_resume`。直接
 `session.update_state({"spec": ...})` 之类的"在 root 上 update"是非法操作——
 `session.update_state` 经 `StateCollection` 走 `update_dict` **深合并**（顶层
-key 合并而非替换，子 key 仅在入参为 `None` 时经 `delete_by_key` 删除），
+key 合并而非替换，子 key 仅在入参为 `None` 时删除），
 绕过 namespace 入口会污染其它 team 的 bucket。
+`update_dict` 只把**更新字典的顶层 key** 当 nested-path（如 `"a.b.nums"`）；
+写入值内部的 dict key 按字面保存和合并，不再把 `glm-5.3`、`a.b` 拆成路径。
 
 ### I-7 协调层调用契约
 

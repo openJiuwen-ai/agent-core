@@ -41,6 +41,7 @@ dependencies = [
     # openjiuwen.core.sys_operation.local. 3.25.0 and 3.29.0 are verified good.
     "filelock>=3.25.0,<3.30",
     "portalocker>=3.2.0",
+    "jsonschema>=4.0.0",
     "aiofiles>=25.1.0",
     # Database ORM
     "sqlalchemy[asyncio]>=2.0.41",

@@ -16,6 +16,22 @@ from openjiuwen.core.context_engine.token.encode_guard import (
 from openjiuwen.core.context_engine.token.tiktoken_counter import TiktokenCounter
 
 
+def test_aligned_probe_matches_exact_scan_at_piece_boundaries():
+    step = MAX_PIECE_CHARS // 2
+    for offset in (0, 1, step - 1, step + 1):
+        for delta in (-1, 0, 1):
+            text = " " * offset + "中" * (MAX_PIECE_CHARS + delta) + "\u3000" * step
+            assert is_pathological(text) == (longest_piece_length(text) >= MAX_PIECE_CHARS)
+
+
+def test_long_normal_prose_skips_full_scan(monkeypatch):
+    def unexpected_scan(_):
+        raise AssertionError("unexpected full scan")
+
+    monkeypatch.setattr("openjiuwen.core.context_engine.token.encode_guard.longest_piece_length", unexpected_scan)
+    assert not is_pathological("分段测试，" * 10000)
+
+
 class _RecordingEncoding:
     """Stands in for tiktoken's ``Encoding`` and records every encode call."""
 
@@ -33,6 +49,17 @@ def _pathological_blob() -> str:
     # single-character run inside a list-looking envelope.
     inner = "function(){" + "x" * 400_000 + "}"
     return "[{'url': 'https://example.test/vue.js', 'content': '" + inner + "'}]"
+
+
+def test_short_tool_schema_does_not_require_piece_scan(monkeypatch):
+    from openjiuwen.core.context_engine.token import encode_guard
+
+    def unexpected_scan(_):
+        raise AssertionError("short strings cannot exceed the piece limit")
+
+    monkeypatch.setattr(encode_guard, "longest_piece_length", unexpected_scan)
+    assert not is_pathological('{"parameters":{"type":"object"}}')
+    assert not is_pathological("字" * (MAX_PIECE_CHARS - 1))
 
 
 def test_long_separator_free_run_is_pathological():

@@ -89,6 +89,7 @@ class SessionSpawnExecutor(TaskExecutor):
         subagent = None
         try:
             from openjiuwen.harness.tools.subagent.task_tool import resolve_task_tool_model
+            from openjiuwen.harness.tools.subagent.type_aliases import browser_parent_session_id
 
             task_model = resolve_task_tool_model(
                 self._deep_agent,
@@ -100,6 +101,11 @@ class SessionSpawnExecutor(TaskExecutor):
             create_kwargs = {}
             if task_model is not None:
                 create_kwargs["model"] = task_model
+            root_session_id = browser_parent_session_id(subagent_type, parent_session_id)
+            if root_session_id is None and isinstance(parent_session_id, str) and not parent_session_id.strip():
+                root_session_id = browser_parent_session_id(subagent_type, session.get_session_id())
+            if root_session_id is not None:
+                create_kwargs["parent_session_id"] = root_session_id
             if subagent_type == "browser_agent":
                 subagent = self._deep_agent.create_subagent(
                     subagent_type,

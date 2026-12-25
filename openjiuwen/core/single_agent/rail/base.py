@@ -16,7 +16,7 @@ import asyncio
 import sys
 import time
 from abc import ABC
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import wraps
@@ -414,6 +414,7 @@ class AgentCallbackContext:
     context_usage_sequence: Optional[int] = None
     context_usage_attribution: Dict[str, Any] = field(default_factory=dict)
     invoke_start_time: float = 0.0
+    _invoke_cleanup: Optional[ExitStack] = field(default=None, init=False, repr=False, compare=False)
     _tool_skip_marker: bool = field(default=False, init=False, repr=False, compare=False)
     _tool_skip_source: str = field(default="", init=False, repr=False, compare=False)
     _retry_request: Optional[RetryRequest] = field(
@@ -658,8 +659,21 @@ class AgentCallbackContext:
             before: Event to fire on entry
             after: Event to fire on exit (always)
         """
+        # An interrupted BEFORE_INVOKE never enters the after-hook chain. Allow
+        # rails that acquired resources to release them in the original task.
         saved_inputs = self.inputs
-        await self.fire(before)
+        cleanup = ExitStack() if before == AgentCallbackEvent.BEFORE_INVOKE else None
+        previous = self._invoke_cleanup
+        if cleanup is not None:
+            self._invoke_cleanup = cleanup
+        try:
+            await self.fire(before)
+        except BaseException:
+            if cleanup is not None:
+                cleanup.close()
+            raise
+        finally:
+            self._invoke_cleanup = previous
         exc_to_raise = None
         try:
             yield self
@@ -681,6 +695,9 @@ class AgentCallbackContext:
                     )
                 else:
                     raise
+            finally:
+                if cleanup is not None:
+                    cleanup.close()
 
 
 # ================================================================

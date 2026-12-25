@@ -665,6 +665,30 @@ def test_propagate_setting_reaches_default_backend():
     assert build_default_logger_config({}, "test")["propagate"] is True
 
 
+def test_timing_console_does_not_duplicate_to_host_root(make_logger, monkeypatch):
+    from openjiuwen.core.common import timing_log
+    from openjiuwen.core.common.logging.default.config_provider import build_default_logger_config
+
+    config = {"output": ["console"], "level": "INFO", "propagate": True}
+    logger, stream = make_logger(**build_default_logger_config(config, "openjiuwen.timing"))
+    monkeypatch.setattr(timing_log, "logger", logger)
+    monkeypatch.setenv("PERF_TIMING_LOGS_ENABLED", "true")
+    records = []
+    handler = RecordHandler(records)
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        timing_log.emit_timing("model_round_start", request_id="r1")
+        assert logger.flush()
+        assert stream.getvalue().count("[TIMING-V2] event=model_round_start request_id=r1 ") == 1
+        assert not any(record.name == logger.logger().name for record in records)
+    finally:
+        root.removeHandler(handler)
+    assert build_default_logger_config(config, "session")["propagate"] is True
+    config["output"] = ["file"]
+    assert build_default_logger_config(config, "openjiuwen.timing")["propagate"] is True
+
+
 def test_custom_text_wrapper_is_not_bypassed(tmp_path):
     import io
 

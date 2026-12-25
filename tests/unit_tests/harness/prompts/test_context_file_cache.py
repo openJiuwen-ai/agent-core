@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,6 +77,33 @@ async def test_unchanged_file_is_read_once(agent_md: Path) -> None:
     assert len(sys_op.fs().reads) == 1
     assert all(item == results[0] for item in results)
     assert "real content" in results[0]
+
+
+@pytest.mark.asyncio
+async def test_replaced_workspace_file_with_preserved_timestamp(agent_md):
+    op = _FakeSysOperation()
+    workspace = _FakeWorkspace(agent_md)
+    original = await _read_context_file(op, workspace, "AGENT.md")
+    st = agent_md.stat()
+    replacement = agent_md.with_suffix(".tmp")
+    replacement.write_bytes(agent_md.read_bytes().replace(b"real", b"next"))
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    replacement.replace(agent_md)
+    assert await _read_context_file(op, workspace, "AGENT.md") == original.replace("real", "next")
+    assert len(op.fs().reads) == 2
+
+
+@pytest.mark.asyncio
+async def test_transient_local_read_failure_is_not_cached(agent_md, monkeypatch):
+    op = _FakeSysOperation()
+    workspace = _FakeWorkspace(agent_md)
+    with monkeypatch.context() as patcher:
+        async def failed_read(path):
+            return SimpleNamespace(code=1, data=None)
+
+        patcher.setattr(op.fs(), "read_file", failed_read)
+        assert await _read_context_file(op, workspace, "AGENT.md") is None
+    assert "real content" in await _read_context_file(op, workspace, "AGENT.md")
 
 
 @pytest.mark.asyncio
@@ -167,3 +195,47 @@ async def test_distinct_files_do_not_collide(tmp_path: Path) -> None:
 
     assert "agent file body" in agent_result
     assert "soul file body" in soul_result
+
+
+@pytest.mark.asyncio
+async def test_local_prompt_reads_overlap_and_keep_section_order(tmp_path, monkeypatch):
+    keys = context_module.CONTEXT_FILES
+    sys_op = _FakeSysOperation()
+    workspace = SimpleNamespace(get_node_path=lambda key: tmp_path / key)
+    started = set()
+    gates = {key: asyncio.Event() for key in keys}
+
+    async def read(path):
+        key = Path(path).name
+        started.add(key)
+        if len(started) == len(keys):
+            gates[keys[-1]].set()
+        await asyncio.wait_for(gates[key].wait(), 3)
+        gates[keys[keys.index(key) - 1]].set()
+        return SimpleNamespace(code=0, data=SimpleNamespace(content=f"custom workspace content for {key}"))
+
+    monkeypatch.setattr(sys_op.fs(), "read_file", read)
+    result = await context_module.build_context_file_sections(sys_op, workspace, language="en")
+    assert list(result) == [context_module.CONTEXT_SECTION_BY_FILE[key] for key in keys]
+    for key, section in zip(keys, result.values()):
+        assert key in section.render("en")
+
+
+@pytest.mark.asyncio
+async def test_prompt_read_error_drains_siblings(monkeypatch):
+    waiting, stopped = asyncio.Event(), asyncio.Event()
+
+    async def read(_sys_op, _workspace, key):
+        if key == "first":
+            await waiting.wait()
+            raise OSError("read failed")
+        try:
+            waiting.set()
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(context_module, "_read_context_file", read)
+    with pytest.raises(OSError, match="read failed"):
+        await context_module._read_context_files(_FakeSysOperation(), object(), ["first", "second"])
+    assert stopped.is_set()

@@ -122,6 +122,36 @@ class TestFailureRepeatCriticalRender:
         assert "edit_file" in text
         assert "unknown" not in text
 
+    def test_registered_tool_critical_appends_last_error(self):
+        anomaly = _anomaly_with_msg_key(
+            "tool_failure_repeat", severity=Severity.CRITICAL,
+        )
+        anomaly.evidence["last_error"] = "'ls' 不是内部或外部命令"
+        text = critical_text_for(anomaly, locale="cn")
+        assert text.startswith(
+            "main_agent 的工具 edit_file 已连续 10 次调用失败，停止重试"
+        )
+        assert "最后一次错误：'ls' 不是内部或外部命令" in text
+
+    def test_critical_last_error_absent_keeps_exact_wording(self):
+        # 无 last_error（旧 anomaly / 其它检测器）时不追加任何后缀。
+        text = critical_text_for(
+            _anomaly_with_msg_key("tool_failure_repeat", severity=Severity.CRITICAL),
+            locale="cn",
+        )
+        assert "最后一次错误" not in text
+
+    def test_en_registered_tool_critical_localizes_last_error(self):
+        # 后缀是双语文案入口的一部分：en 会话不能拼出中文分号与中文标签。
+        anomaly = _anomaly_with_msg_key(
+            "tool_failure_repeat", severity=Severity.CRITICAL,
+        )
+        anomaly.evidence["last_error"] = "'ls' is not recognized"
+        text = critical_text_for(anomaly, locale="en")
+        assert text.endswith("; last error: 'ls' is not recognized")
+        assert "最后一次错误" not in text
+        assert "；" not in text
+
 
 class TestRecoverableRepeatRender:
     def test_user_notice_reports_precondition(self):

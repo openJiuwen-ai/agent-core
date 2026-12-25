@@ -10,6 +10,9 @@ from openjiuwen.core.runner.callback.errors import AbortError
 from openjiuwen.core.runner.callback.events import ToolCallEvents
 from openjiuwen.core.common.security.ssl_utils import SslUtils
 from openjiuwen.core.foundation.tool.auth.auth import ToolAuthConfig, ToolAuthResult
+from openjiuwen.core.foundation.tool.auth.huawei_cloud_iam import (
+    HuaweiCloudIamAuthConfig, HuaweiCloudIamProvider,
+)
 from openjiuwen.core.runner import Runner
 
 
@@ -19,6 +22,7 @@ framework = Runner.callback_framework
 class AuthType(Enum):
     SSL = "ssl"
     HEADER_AND_QUERY = "header_and_query"
+    HUAWEI_CLOUD_IAM = "huawei_cloud_iam"
 
 
 class AuthStrategy(ABC):
@@ -84,6 +88,18 @@ class HeaderQueryAuthStrategy(AuthStrategy):
         )
 
 
+class HuaweiCloudIamAuthStrategy(AuthStrategy):
+    auth_type = AuthType.HUAWEI_CLOUD_IAM
+
+    async def authenticate(self, auth_config: ToolAuthConfig, **kwargs) -> ToolAuthResult:
+        config = HuaweiCloudIamAuthConfig.model_validate(auth_config.config.get("auth"))
+        provider = HuaweiCloudIamProvider(
+            config, auth_config.config.get("auth_headers") or {},
+            auth_config.config.get("auth_query_params") or {},
+        )
+        return ToolAuthResult(success=True, auth_data={"auth_provider": provider})
+
+
 class AuthStrategyRegistry:
     """Authentication strategy registry"""
     _strategies: Dict[AuthType, Type[AuthStrategy]] = {}
@@ -111,6 +127,7 @@ class AuthStrategyRegistry:
 # Register all authentication strategies
 AuthStrategyRegistry.register(SSLAuthStrategy)
 AuthStrategyRegistry.register(HeaderQueryAuthStrategy)
+AuthStrategyRegistry.register(HuaweiCloudIamAuthStrategy)
 
 
 @framework.on(ToolCallEvents.TOOL_AUTH)

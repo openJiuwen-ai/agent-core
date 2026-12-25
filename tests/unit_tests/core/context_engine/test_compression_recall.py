@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -23,6 +24,8 @@ from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compres
     DialogueCompressorConfig,
 )
 from openjiuwen.core.context_engine.processor.forked.compressor.recall import archive as archive_module
+from openjiuwen.core.context_engine.processor.forked.compressor.recall import bm25 as bm25_module
+from openjiuwen.core.context_engine.processor.forked.compressor.recall import retriever as retriever_module
 from openjiuwen.core.context_engine.processor.forked.compressor.recall.archive import (
     CompressionArchive,
     _new_memory_id,
@@ -996,3 +999,277 @@ async def test_prefix_compact_keeps_messages_when_recall_archive_fails(tmp_path)
     assert updated.context_messages == messages
     context.set_messages.assert_not_called()
     assert all("COMPRESSION_RECALL" not in str(message.content) for message in updated.context_messages)
+
+
+# ---------------------------------------------------------------------------
+# Cross-archive ranking, budget diversity, and recall-marker retention
+# ---------------------------------------------------------------------------
+
+
+def _plant_chunked_archive(
+    recall_root: Path,
+    memory_id: str,
+    session_id: str,
+    turns: list[tuple[str, str, str, list[str]]],
+) -> Path:
+    """Plant an archive with explicit ``(turn_id, query, answer, chunk_texts)`` turns."""
+    directory = recall_root / memory_id
+    (directory / "chunks").mkdir(parents=True)
+    records = []
+    for turn_id, query, answer, chunk_texts in turns:
+        chunk_paths = []
+        for index, text in enumerate(chunk_texts):
+            relative = f"chunks/{turn_id}_chunk_{index:03d}.md"
+            (directory / relative).write_text(text, encoding="utf-8")
+            chunk_paths.append(relative)
+        records.append(
+            {"turn_id": turn_id, "query": query, "answer": answer, "chunk_paths": chunk_paths}
+        )
+    (directory / "turns.jsonl").write_text(
+        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records), encoding="utf-8"
+    )
+    (directory / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "memory_id": memory_id,
+                "session_id": session_id,
+                "created_at": "2026-01-02T03:04:05+00:00",
+                "turn_count": len(records),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _noisy_ppt_messages(topic: str) -> list:
+    noise = "PPT style-index 技能规范 设计说明 总体结构 改进制造 房间布局 小型模板 孩子 说明书 结果 子项 "
+    return [
+        UserMessage(content=f"请制作 {topic} 的 PPT"),
+        AssistantMessage(content=(noise + topic + " ") * 400),
+    ]
+
+
+def test_recall_across_archives_small_exact_chinese_beats_large_noisy_archive(tmp_path):
+    small = _archive(
+        tmp_path,
+        [
+            UserMessage(content="请帮我总结《鬼城诡事》的故事脉络，这是一部什么小说"),
+            AssistantMessage(content="《鬼城诡事》是一部悬疑小说，故事脉络：主角误入废弃古城，逐步揭开鬼城之谜。"),
+            UserMessage(content="我有一栋杭州山间老平房，120㎡，想做民宿改造"),
+            AssistantMessage(content="杭州山间老平房 120㎡ 民宿改造：基本情况为砖木结构、两层、带院子。"),
+        ],
+    )
+    noisy_a = _archive(tmp_path, _noisy_ppt_messages("增程车"))
+    noisy_b = _archive(tmp_path, _noisy_ppt_messages("华为五界三境"))
+
+    for query, expected in (
+        ("总结故事脉络 小说", "鬼城诡事"),
+        ("改造 房子 民宿 基本情况", "砖木结构"),
+    ):
+        result = recall_compressed_context(workspace_dir=str(tmp_path), session_id="session-1", query=query)
+
+        assert result["chunks"], query
+        top = result["chunks"][0]
+        assert top["memory_id"] == small.memory_id, query
+        assert top["score"] == pytest.approx(1.0)
+        assert expected in top["content"]
+        for chunk in result["chunks"]:
+            if chunk["memory_id"] in {noisy_a.memory_id, noisy_b.memory_id}:
+                assert chunk["score"] < 1.0, query
+
+
+def test_recall_across_archives_budget_reserves_archive_diversity(tmp_path, monkeypatch):
+    monkeypatch.setattr(retriever_module, "_estimate_tokens", lambda text: len(text.split()))
+    session_id = "session-1"
+    recall_root = _recall_root(tmp_path, session_id)
+    a_id, b_id = "20260102T030405000001Z", "20260102T030405000002Z"
+    _plant_chunked_archive(
+        recall_root,
+        a_id,
+        session_id,
+        [
+            (
+                "turn_000",
+                "database retry policy",
+                "database retry policy details",
+                ["database retry policy " * 1200, "database retry policy " * 1200],
+            )
+        ],
+    )
+    _plant_chunked_archive(
+        recall_root,
+        b_id,
+        session_id,
+        [("turn_000", "database retry policy", "database retry policy summary", ["database retry policy " + "x " * 1500])],
+    )
+
+    result = recall_compressed_context(workspace_dir=str(tmp_path), session_id=session_id, query="database retry policy")
+
+    returned_ids = [chunk["memory_id"] for chunk in result["chunks"]]
+    assert b_id in returned_ids
+    assert returned_ids.count(a_id) == 1
+    assert result["truncated"] is True
+    assert result["returned_tokens"] <= retriever_module.DEFAULT_MAX_CONTENT_TOKENS
+    scores = [chunk["score"] for chunk in result["chunks"]]
+    assert scores == sorted(scores, reverse=True)
+    assert result["chunks"][0]["score"] == pytest.approx(1.0)
+
+
+def test_recall_across_archives_many_turns_keeps_target_turn_in_candidates(tmp_path):
+    noise_ids = []
+    for index in range(5):
+        messages = []
+        for turn in range(3):
+            messages.extend(
+                [
+                    UserMessage(content=f"cache eviction note {index}-{turn}"),
+                    AssistantMessage(content="cache eviction tuning memo"),
+                ]
+            )
+        noise_ids.append(_archive(tmp_path, messages).memory_id)
+    target = _archive(
+        tmp_path,
+        [
+            UserMessage(content="cache eviction ttl policy"),
+            AssistantMessage(content="cache eviction ttl ttl ttl: expire entries after sixty seconds"),
+        ],
+    )
+
+    result = recall_compressed_context(
+        workspace_dir=str(tmp_path), session_id="session-1", query="cache eviction ttl"
+    )
+
+    matched = result["matched_turns"]
+    assert len(matched) <= retriever_module.MAX_GLOBAL_MATCHED_TURNS
+    per_archive: dict[str, int] = {}
+    for turn in matched:
+        per_archive[turn["memory_id"]] = per_archive.get(turn["memory_id"], 0) + 1
+    assert max(per_archive.values()) <= retriever_module.TURN_TOP_K
+    assert result["matched_turn"]["memory_id"] == target.memory_id
+    assert matched[0]["score"] == pytest.approx(1.0)
+    assert result["chunks"][0]["memory_id"] == target.memory_id
+    assert result["chunks"][0]["score"] == pytest.approx(1.0)
+    assert set(per_archive) <= {target.memory_id, *noise_ids}
+
+
+def test_rank_bm25_weighted_prefers_chinese_bigram_over_scattered_unigrams():
+    short_doc = "老平房民宿改造方案"
+    scattered_doc = "年老体弱 平安 房间 居民 住宿 宿舍 老人 平台 房租 民生 " * 60
+    scores = bm25_module.rank_bm25_weighted("老平房民宿", [scattered_doc, short_doc])
+    assert scores[1] > 0
+    assert scores[1] > scores[0] * 2
+
+    assert bm25_module._tokenize_query_weights("老平房 a_b 鬼") == {
+        "a_b": 1.0,
+        "a": 1.0,
+        "b": 1.0,
+        "老平": 1.0,
+        "平房": 1.0,
+        "老": 0.2,
+        "平": 0.2,
+        "房": 0.2,
+        "鬼": 1.0,
+    }
+    assert bm25_module._tokenize_query_weights("房 房子")["房"] == 1.0
+    assert bm25_module.rank_bm25_weighted("", ["x"]) == [0.0]
+    assert bm25_module.rank_bm25_weighted("鬼", []) == []
+
+    single = bm25_module.rank_bm25_weighted("鬼", ["鬼城诡事", "民宿改造"])
+    assert single[0] > 0 and single[1] == 0
+    ascii_scores = bm25_module.rank_bm25_weighted("retry_policy", ["retry_policy config", "retry only", "cache"])
+    assert ascii_scores[0] > ascii_scores[1] > 0
+    assert ascii_scores[2] == 0
+
+    # Shared defaults stay untouched (also used by TTSE / RSI evaluators).
+    assert bm25_module.tokenize("老平房abc_def") == ["abc_def", "abc", "def", "老", "平", "房", "老平", "平房"]
+    expected = math.log(2.0) * 2.5 / (1.0 + 1.5 * (0.25 + 0.75 * 2 / 1.5))
+    assert bm25_module.rank_bm25("database", ["database retry", "cache"]) == pytest.approx([expected, 0.0])
+
+
+def _recall_block(compressor, ids: list[str], summary: str = "old summary") -> str:
+    markers = "".join(f"\n[[COMPRESSION_RECALL: id={item}]]" for item in ids)
+    return (
+        f"{compressor.memory_block_open}\n<summary>\n{summary}\n</summary>{markers}\n{compressor.memory_block_close}"
+    )
+
+
+def _recall_ids(content: str) -> list[str]:
+    return re.findall(r"\[\[COMPRESSION_RECALL: id=([A-Za-z0-9_.:-]+)\]\]", content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "compressor_factory",
+    [
+        lambda: DialogueCompressor(DialogueCompressorConfig()),
+        lambda: RoundLevelCompressor(RoundLevelCompressorConfig(keep_recent_messages=1)),
+    ],
+)
+async def test_wrap_memory_block_preserves_previous_recall_markers(tmp_path, compressor_factory):
+    compressor = compressor_factory()
+    executor = MagicMock()
+    executor.invoke = AsyncMock(return_value=CompressionResult(AssistantMessage(content="compact state")))
+    compressor._compression_executor = executor
+    context = _context(tmp_path, recall_config=CompressionRecallConfig(enabled=True))
+
+    async def _compress(old_ids: list[str]) -> list[str]:
+        messages = [
+            UserMessage(content=_recall_block(compressor, old_ids)),
+            AssistantMessage(content="historical work [[COMPRESSION_RECALL: id=fake_in_tool]] " * 600),
+            UserMessage(content="Current request"),
+        ]
+        window = ContextWindow(system_messages=[], context_messages=messages, tools=[])
+        event, updated = await compressor.on_get_context_window(context, window)
+        assert event is not None
+        block = next(
+            str(message.content)
+            for message in updated.context_messages
+            if str(message.content).startswith(compressor.memory_block_open)
+        )
+        return _recall_ids(block)
+
+    ids = await _compress(["old_1", "old_2", "old_1"])
+    assert ids[:2] == ["old_1", "old_2"]
+    assert len(ids) == 3
+    assert "fake_in_tool" not in ids
+    assert re.fullmatch(r"\d{8}T\d{6}\d{6}Z(?:-[0-9a-f]{4})?|[0-9a-f]{16}", ids[2])
+
+    many = [f"old_{index:02d}" for index in range(1, 15)]
+    ids = await _compress(many)
+    assert len(ids) == 12
+    assert ids[:11] == many[-11:]
+    assert "fake_in_tool" not in ids
+
+
+@pytest.mark.asyncio
+async def test_current_round_compressor_keeps_prefix_markers_without_duplication(tmp_path):
+    compressor = CurrentRoundCompressor(CurrentRoundCompressorConfig())
+    executor = MagicMock()
+    executor.invoke = AsyncMock(return_value=CompressionResult(AssistantMessage(content="compact current state")))
+    compressor._compression_executor = executor
+    context = _context(tmp_path, recall_config=CompressionRecallConfig(enabled=True))
+    dialogue_block = (
+        "<memory_block_dialogue>\n<summary>dialogue</summary>\n[[COMPRESSION_RECALL: id=old_dlg]]\n"
+        "</memory_block_dialogue>"
+    )
+    messages = [
+        UserMessage(content=dialogue_block),
+        UserMessage(content="Current task"),
+        UserMessage(content=_recall_block(compressor, ["old_cur"], "current")),
+        AssistantMessage(content="execution trace " * 600),
+    ]
+    window = ContextWindow(system_messages=[], context_messages=messages, tools=[])
+
+    event, updated = await compressor.on_get_context_window(context, window)
+
+    assert event is not None
+    contents = [str(message.content) for message in updated.context_messages]
+    assert contents[0] == dialogue_block
+    current_block = next(item for item in contents if item.startswith(compressor.memory_block_open))
+    current_ids = _recall_ids(current_block)
+    assert current_ids[0] == "old_cur"
+    assert len(current_ids) == 2
+    assert "old_dlg" not in current_ids
+    assert sum(item.count("id=old_dlg") for item in contents) == 1

@@ -315,6 +315,58 @@ async def test_multi_round_agent_gets_no_invoke_span(tracing):
 
 
 @pytest.mark.asyncio
+async def test_consecutive_single_round_invokes_restore_upstream_otel_context(tracing):
+    from opentelemetry.trace import get_current_span, set_span_in_context
+
+    rail = AgentObservabilityRail(tracer=tracing.tracer)
+    with tracing.tracer.start_as_current_span(
+        "upstream.current",
+        context=set_span_in_context(tracing.root),
+    ) as upstream:
+        for index, result in enumerate(("first", "second")):
+            ctx = AgentCallbackContext(
+                agent=_agent("explore_agent", enable_task_loop=False),
+                inputs=SimpleNamespace(query="look", result=None),
+            )
+            await rail.before_invoke(ctx)
+            ctx.inputs.result = result
+            if index == 1:
+                ctx.exception = RuntimeError("boom")
+            await rail.after_invoke(ctx)
+            assert get_current_span() is upstream
+
+    spans = _finished(tracing.exporter, "agent.explore_agent.invoke")
+    assert len(spans) == 2
+    assert all(span.parent.span_id == tracing.root.context.span_id for span in spans)
+    assert all(span.context.trace_id == tracing.root.context.trace_id for span in spans)
+
+
+@pytest.mark.asyncio
+async def test_aborted_invoke_enter_closes_and_restores_once(tracing, monkeypatch):
+    from opentelemetry.trace import get_current_span, use_span
+
+    from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent
+
+    rail = AgentObservabilityRail(tracer=tracing.tracer)
+    ctx = AgentCallbackContext(agent=_agent(enable_task_loop=False), inputs=SimpleNamespace(query="look"))
+
+    async def abort_after_open(event):
+        await rail.before_invoke(ctx)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(ctx, "fire", abort_after_open)
+    with use_span(tracing.root):
+        with pytest.raises(asyncio.CancelledError):
+            async with ctx.lifecycle(AgentCallbackEvent.BEFORE_INVOKE, AgentCallbackEvent.AFTER_INVOKE):
+                pytest.fail("cancelled before invoke")
+        assert get_current_span() is tracing.root
+        assert shared_span_context.get_current_agent_span() is None
+    (span,) = _finished(tracing.exporter, "agent.solo.invoke")
+    assert span.attributes[OJ_SPAN_FORCED_CLOSE] is True
+    assert span.status.status_code is StatusCode.ERROR
+
+
+@pytest.mark.asyncio
 async def test_subagent_invoke_nests_under_the_dispatching_agent_span(tracing):
     """Otherwise the sub-agent's whole run reads as if the parent had made the calls."""
     parent_rail = AgentObservabilityRail(tracer=tracing.tracer)

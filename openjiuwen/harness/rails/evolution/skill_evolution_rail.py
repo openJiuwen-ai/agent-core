@@ -93,6 +93,13 @@ from openjiuwen.harness.rails.evolution.skill_evolution_sharing import SkillEvol
 _MAX_PROCESSED_SIGNAL_KEYS = 500
 _DEFAULT_EVOLUTION_TOTAL_TIMEOUT_SECS = 600.0
 _NON_REGULAR_SKILL_KINDS = {"team-skill", "swarm-skill"}
+# Foreground agent self-check. Registered only while review_trigger is on.
+# Background signal scans use run_evolution and do not need these tools.
+_ACTIVE_REVIEW_TOOL_NAMES = frozenset({
+    "prepare_skill_evolution",
+    "evolve_review_task",
+    "evolve_skill_experiences",
+})
 _AUTO_SKILL_EVOLUTION_FOLLOW_UP_TAG = "auto_skill_evolution_review_followup"
 _REVIEW_FOLLOWUP_PROMPT_CN = (
     "这是运行时插入的 Skill 演进自检，不是用户的新需求。\n"
@@ -384,7 +391,8 @@ class SkillEvolutionRail(SkillEvolutionSharingMixin, EvolutionRail):
         self._agent = agent
         self._system_prompt_builder = getattr(agent, "system_prompt_builder", None)
         self._evolution_tools = self._register_evolution_tools(agent)
-        self._register_evolution_review_agent(agent)
+        if self._review_trigger:
+            self._register_evolution_review_agent(agent)
 
     def uninit(self, agent) -> None:
         """Unregister rail-owned evolution tools."""
@@ -418,6 +426,11 @@ class SkillEvolutionRail(SkillEvolutionSharingMixin, EvolutionRail):
             agent_id=agent_id,
             parent_agent=agent,
         )
+        if not self._review_trigger:
+            evolution_tools = [
+                tool for tool in evolution_tools
+                if getattr(getattr(tool, "card", None), "name", None) not in _ACTIVE_REVIEW_TOOL_NAMES
+            ]
         self._register_runtime_tools(agent, evolution_tools)
         return evolution_tools
 
@@ -727,7 +740,21 @@ class SkillEvolutionRail(SkillEvolutionSharingMixin, EvolutionRail):
 
     @review_trigger.setter
     def review_trigger(self, value: bool) -> None:
-        self._review_trigger = bool(value)
+        enabled = bool(value)
+        if enabled == self._review_trigger:
+            return
+        self._review_trigger = enabled
+        agent = self._agent
+        if agent is None:
+            return
+        self._unregister_runtime_tools(agent, self._evolution_tools)
+        self._evolution_tools = []
+        if not enabled:
+            self._unregister_evolution_review_agent(agent)
+            self._remove_self_check_protocol(self._system_prompt_builder)
+        self._evolution_tools = self._register_evolution_tools(agent)
+        if enabled:
+            self._register_evolution_review_agent(agent)
 
     def set_sys_operation(self, sys_operation: SysOperation) -> None:
         """Set sys_operation for both EvolutionRail and EvolutionStore."""
@@ -745,14 +772,26 @@ class SkillEvolutionRail(SkillEvolutionSharingMixin, EvolutionRail):
         """Clear signal fingerprints, typically on conversation boundary."""
         self._processed_signal_keys.clear()
 
+    @staticmethod
+    def _remove_self_check_protocol(builder: Any) -> None:
+        if builder is None:
+            return
+        builder.remove_section(SectionName.EVOLUTION_PROTOCOL)
+        builder.remove_section(SectionName.EVOLUTION_TEAM_PROTOCOL)
+
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
-        """Inject the stable evolution protocol section before model calls."""
+        """Inject the standing self-check only while review_trigger is on."""
         builder = getattr(getattr(ctx, "inputs", None), "system_prompt_builder", None)
         if builder is None:
             builder = getattr(getattr(ctx, "agent", None), "system_prompt_builder", None)
-        if builder is not None:
-            language = str(getattr(builder, "language", "") or self._language)
-            builder.add_section(build_evolution_protocol_section(language))
+        if builder is None:
+            return
+        self._system_prompt_builder = builder
+        if not self._review_trigger:
+            self._remove_self_check_protocol(builder)
+            return
+        language = str(getattr(builder, "language", "") or self._language)
+        builder.add_section(build_evolution_protocol_section(language))
 
     async def record_presented_experiences(
         self,

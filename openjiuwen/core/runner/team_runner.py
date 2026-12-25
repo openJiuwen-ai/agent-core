@@ -125,7 +125,30 @@ class _TeamRunnerMixin:
             from openjiuwen.agent_teams.runtime import TeamRuntimeManager
 
             self._team_runtime_manager = TeamRuntimeManager()
+            bus = getattr(self, "_team_extension_bus", None)
+            setter = getattr(self._team_runtime_manager, "set_extension_bus", None)
+            if bus is not None and callable(setter):
+                setter(bus)
         return self._team_runtime_manager
+
+    def set_team_extension_bus(self, bus: object) -> None:
+        """Store the host extension bus for forward-compatible team event wiring.
+
+        The current migration does not include the team monitor event bridge or
+        a ``TeamRuntimeManager.set_extension_bus`` consumer, so this setter only
+        records the bus and does not enable team events. Hosts must not rely on
+        team event delivery until that bridge is migrated.
+        """
+        self._team_extension_bus = bus
+        manager = self._team_runtime_manager
+        if manager is not None:
+            setter = getattr(manager, "set_extension_bus", None)
+            if callable(setter):
+                setter(bus)
+
+    def get_team_extension_bus(self) -> object:
+        """Return the bus stored by :meth:`set_team_extension_bus`."""
+        return getattr(self, "_team_extension_bus", None)
 
     @staticmethod
     @contextmanager
@@ -1165,6 +1188,15 @@ class _TeamRunnerClassMixin:
     async def list_active_teams(cls) -> list["ActiveTeamInfo"]:
         """Snapshot every TeamAgent runtime currently held by the pool."""
         return await _global_runner().list_active_teams()
+
+    @classmethod
+    def set_team_extension_bus(cls, bus: object) -> None:
+        """Store the host extension bus for future team event wiring."""
+        _global_runner().set_team_extension_bus(bus)
+
+    @classmethod
+    def get_team_extension_bus(cls) -> object:
+        return _global_runner().get_team_extension_bus()
 
     @classmethod
     async def stop_agent_team(

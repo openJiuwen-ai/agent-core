@@ -175,7 +175,7 @@ class TestTeamRoleSection:
         ).render(language)
 
         if language == "cn":
-            assert "思辨分支" in leader
+            assert "处于思辨阶段时" in leader
             assert "禁止 `view_task` / `create_task`" in leader
             assert "直接 P2P" in leader
             assert "覆盖完整名册" in leader
@@ -192,7 +192,7 @@ class TestTeamRoleSection:
             assert "只向 Leader 发送一次最终要点汇报" in teammate
             assert "final_report=true" in teammate
         else:
-            assert "debate branch" in leader.lower()
+            assert "while the work is in the debate phase" in leader.lower()
             assert "do not call `view_task` or `create_task`" in leader
             assert "direct P2P" in leader
             assert "covers the full roster" in leader
@@ -260,7 +260,7 @@ class TestTeamWorkflowSection:
         content = section.render("cn")
         assert "# 工作流程" in content
         assert "思辨分支" in content
-        assert "不得执行后面的任务协作流程" in content
+        assert "先讨论再交付" in content
         assert "build_team" in content
 
     @pytest.mark.level0
@@ -1143,7 +1143,7 @@ class TestTagNoticeInclusion:
 
         if language == "cn":
             assert "思辨分支" in autonomous_leader
-            assert "不得执行后面的任务协作流程" in autonomous_leader
+            assert "先讨论再交付" in autonomous_leader
             assert "直接 P2P" in autonomous_leader
             assert "思辨协作（真正无任务时）" in autonomous_teammate
             assert "没有进行中、已指派待办或可认领的任务" in autonomous_teammate
@@ -1152,7 +1152,7 @@ class TestTagNoticeInclusion:
             forbidden = ("思辨分支", "思辨协作", "P2P", "建议收束")
         else:
             assert "Debate branch" in autonomous_leader
-            assert "Do not execute the task-collaboration steps below" in autonomous_leader
+            assert "discuss and then deliver" in autonomous_leader
             assert "direct P2P" in autonomous_leader
             assert "Debate Collaboration (Only When Truly Taskless)" in autonomous_teammate
             assert "no in-progress, assigned pending, or claimable work" in autonomous_teammate

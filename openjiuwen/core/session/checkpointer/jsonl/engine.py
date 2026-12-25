@@ -15,7 +15,7 @@ Responsibilities:
   the *net increment since the last snapshot* reaches the byte or event threshold;
 * hold the single-writer ``.lock`` for the lifetime of the engine.
 
-All blocking file work runs in ``asyncio.to_thread`` under one per-engine
+All blocking file work runs in the loop's default executor under one per-engine
 ``asyncio.Lock`` so appends / recovery / rotation of one session are serialized.
 No background queue is used on purpose.
 """
@@ -25,12 +25,14 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Self
 
 from openjiuwen.core.common.logging import session_logger
+from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.session.checkpointer.jsonl.codec import (
     JsonlEnvelope,
     build_envelope,
@@ -138,7 +140,7 @@ class SingleSessionJsonlEngine:
             raise ValueError(f"max_segment_bytes must be a positive int, got {max_segment_bytes!r}")
         if not isinstance(max_segment_events, int) or isinstance(max_segment_events, bool) or max_segment_events < 1:
             raise ValueError(f"max_segment_events must be a positive int, got {max_segment_events!r}")
-        # Validates session_id and path containment; touches nothing on disk.
+        # Validates session_id and path containment without creating files.
         self._paths: SessionFilePaths = resolve_session_files(Path(root), session_id)
         self._max_segment_bytes = max_segment_bytes
         self._max_segment_events = max_segment_events
@@ -240,8 +242,27 @@ class SingleSessionJsonlEngine:
     async def read_and_recover(self) -> RecoverResult:
         """Read the recovery source, truncating any torn/corrupt tail of the active segment."""
         async with self._async_lock:
-            await self._open_locked()
-            return await self._run_blocking(self._recover_sync)
+            return await self._run_blocking(self._open_and_recover_sync)
+
+    @classmethod
+    async def recover_new(cls, session_id: str, factory: Callable[[], Self]) -> RecoverResult:
+        """Build and recover a new, exclusively owned engine in one worker dispatch."""
+        def recover() -> RecoverResult:
+            emit_timing("jsonl_worker_start", session_id=session_id)
+            engine = factory()
+            emit_timing("jsonl_paths_ready", session_id=session_id)
+            result = cls._open_and_recover_sync(engine)
+            emit_timing("jsonl_worker_end", session_id=session_id, from_archive=result.from_archive)
+            return result
+
+        return await cls._run_blocking(recover)
+
+    def _open_and_recover_sync(self) -> RecoverResult:
+        """Acquire the writer lock and read the first segment in one worker dispatch."""
+        if not self._file_lock.held:
+            self._open_sync()
+            emit_timing("jsonl_writer_lock_acquired", session_id=self.session_id)
+        return self._recover_sync()
 
     async def rotate_with_snapshot(self, snapshot_builder: Callable[[], dict]) -> Path | None:
         """Atomically start a new active segment whose first frame is a ``snapshot``.
@@ -272,12 +293,19 @@ class SingleSessionJsonlEngine:
         to finish before propagating so the engine lock is not released while file
         I/O (and the in-memory cursor update done inside ``func``) is still in flight.
         """
-        future = asyncio.ensure_future(asyncio.to_thread(func, *args))
+        # Submit before yielding. A synchronous callback in the next loop turn
+        # must not delay the actual start of the file operation.
+        future = asyncio.get_running_loop().run_in_executor(None, copy_context().run, func, *args)
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
-            if not future.done():
-                await asyncio.wait([future])
+            while not future.done():
+                try:
+                    await asyncio.wait([future])
+                except asyncio.CancelledError:
+                    continue  # A second cancel must not release a live writer's lock.
+            if not future.cancelled():
+                future.exception()  # Retrieve any concurrent I/O failure; cancellation wins.
             raise
 
     async def _open_locked(self) -> None:
@@ -286,8 +314,11 @@ class SingleSessionJsonlEngine:
         await self._run_blocking(self._open_sync)
 
     def _open_sync(self) -> None:
-        self._paths.root.mkdir(parents=True, exist_ok=True)
-        self._file_lock.acquire()
+        try:
+            self._file_lock.acquire()
+        except FileNotFoundError:
+            self._paths.root.mkdir(parents=True, exist_ok=True)
+            self._file_lock.acquire()
 
     def _drop_fd_sync(self) -> None:
         fd, self._fd = self._fd, None
@@ -309,9 +340,8 @@ class SingleSessionJsonlEngine:
             raise SessionEngineBrokenError(
                 f"session {self.session_id!r}: active file could not be restored after an I/O failure"
             )
-        await self._open_locked()
         if not self._recovered:
-            await self._run_blocking(self._recover_sync)
+            await self._run_blocking(self._open_and_recover_sync)
 
     def _ensure_fd_sync(self) -> int:
         if self._fd is None:
@@ -369,11 +399,11 @@ class SingleSessionJsonlEngine:
                 session_logger.exception("[jsonl-engine] cannot remove leftover snapshot tmp: %s", paths.snapshot_tmp)
                 raise
 
-        active_scan: _ScanResult | None = None
-        if paths.active.exists():
-            active_scan = self._scan(paths.active, truncate=True)
+        emit_timing("jsonl_active_scan_start", session_id=self.session_id)
+        active_scan = self._scan(paths.active, truncate=True)
+        emit_timing("jsonl_active_scan_end", session_id=self.session_id, truncated=active_scan.truncated)
 
-        if active_scan is not None and active_scan.records:
+        if active_scan.records:
             result = RecoverResult(
                 records=active_scan.records,
                 truncated=active_scan.truncated,
@@ -385,8 +415,9 @@ class SingleSessionJsonlEngine:
             self._adopt(active_scan, needs_snapshot=False)
             return result
 
-        truncated = bool(active_scan and active_scan.truncated)
+        truncated = active_scan.truncated
         # Active missing / empty after truncation: fall back to the newest valid archive.
+        emit_timing("jsonl_archive_scan_start", session_id=self.session_id)
         for archive in reversed(paths.list_archives()):
             scan = self._scan(archive, truncate=False)
             if not scan.records:
@@ -433,25 +464,32 @@ class SingleSessionJsonlEngine:
         events_since_snapshot = 0
         last_seq = -1
         corrupt = False
-        file_size = path.stat().st_size
-        with open(path, "rb") as handle:
-            while True:
-                raw = handle.readline()
-                if not raw:
-                    break
-                envelope = decode_line(raw)
-                if envelope is None or envelope.seq <= last_seq:
-                    corrupt = True
-                    break
-                records.append(envelope)
-                valid_end += len(raw)
-                last_seq = envelope.seq
-                if envelope.op == SNAPSHOT_OP:
-                    bytes_since_snapshot = 0
-                    events_since_snapshot = 0
-                else:
-                    bytes_since_snapshot += len(raw)
-                    events_since_snapshot += 1
+        handle = None
+        try:
+            with open(path, "rb") as handle:
+                file_size = os.fstat(handle.fileno()).st_size
+                while True:
+                    raw = handle.readline()
+                    if not raw:
+                        break
+                    envelope = decode_line(raw)
+                    if envelope is None or envelope.seq <= last_seq:
+                        corrupt = True
+                        break
+                    records.append(envelope)
+                    valid_end += len(raw)
+                    last_seq = envelope.seq
+                    if envelope.op == SNAPSHOT_OP:
+                        bytes_since_snapshot = 0
+                        events_since_snapshot = 0
+                    else:
+                        bytes_since_snapshot += len(raw)
+                        events_since_snapshot += 1
+        except FileNotFoundError:
+            # Only an absent active file at open time represents a new session.
+            if not truncate or handle is not None:
+                raise
+            return _ScanResult([], 0, 0, False, 0, 0, -1)
 
         truncated = corrupt and valid_end < file_size
         if truncated:

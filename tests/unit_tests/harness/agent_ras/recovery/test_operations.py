@@ -94,7 +94,9 @@ class TestApplyRecoveryAbnormalTodoBrief:
         content = json.dumps({"plan_id": "p1", "revision": 3, "todos": todos})
         ctx = self._ctx({"exists": True, "content": content})
 
-        notice = await apply_recovery_abnormal(ctx, _pending(), locale="cn")
+        notice, applied = await apply_recovery_abnormal(
+            ctx, _pending(), locale="cn",
+        )
 
         ctx.push_steering.assert_called_once()
         steering = ctx.push_steering.call_args.args[0]
@@ -103,18 +105,21 @@ class TestApplyRecoveryAbnormalTodoBrief:
         assert "[进行中] 输出结论" in steering
         assert "[待办] 归档报告" in steering
         assert notice
+        assert applied is True
 
     @pytest.mark.asyncio
     async def test_missing_snapshot_omits_state_section(self):
         ctx = self._ctx({"exists": False, "content": ""})
-        await apply_recovery_abnormal(ctx, _pending(), locale="cn")
+        _, applied = await apply_recovery_abnormal(ctx, _pending(), locale="cn")
+        assert applied is True
         steering = ctx.push_steering.call_args.args[0]
         assert "任务状态" not in steering
 
     @pytest.mark.asyncio
     async def test_state_read_failure_is_swallowed(self):
         ctx = self._ctx(None)
-        await apply_recovery_abnormal(ctx, _pending(), locale="cn")
+        _, applied = await apply_recovery_abnormal(ctx, _pending(), locale="cn")
+        assert applied is True
         steering = ctx.push_steering.call_args.args[0]
         assert "任务状态" not in steering
 
@@ -124,6 +129,7 @@ class TestApplyRecoveryAbnormalTodoBrief:
             {"id": "a", "content": "检查磁盘", "status": "completed"},
         ])
         ctx = self._ctx({"exists": True, "content": content})
-        await apply_recovery_abnormal(ctx, _pending(), locale="en")
+        _, applied = await apply_recovery_abnormal(ctx, _pending(), locale="en")
+        assert applied is True
         steering = ctx.push_steering.call_args.args[0]
         assert "[done] 检查磁盘" in steering

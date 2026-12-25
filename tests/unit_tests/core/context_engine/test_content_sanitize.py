@@ -2,13 +2,13 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Base64 payloads must never leak into text serialization paths.
 
-Token estimation, compressor serialization, and compaction prompts all
-flatten message content to text. Without sanitization, one embedded
-screenshot turns into tens of thousands of tokens of base64 noise — inflating
-estimates, blowing compaction budgets, and shipping garbage to the
-summarization LLM. These tests pin every live seam that flattens content:
-the shared ContextUtils estimator and the forked (default-preset)
-processor pipeline.
+Compressor serialization, archiving and compaction prompts flatten message
+content to text. Without sanitization, one embedded screenshot turns into tens
+of thousands of tokens of base64 noise, blowing compaction budgets and shipping
+garbage to the summarization LLM. These tests pin every live seam that flattens
+content for serialization: the shared ContextUtils estimator's structured image
+blocks and the forked (default-preset) processor pipeline. Pricing of
+model-visible plain text is covered separately by the counter parity tests.
 """
 
 from openjiuwen.core.context_engine.content_sanitize import (
@@ -64,10 +64,10 @@ def test_sanitized_serialization_keeps_the_text_parts() -> None:
 
 
 def test_shared_estimator_ignores_base64_payload() -> None:
-    """A screenshot message must estimate at placeholder scale, not payload
-    scale — otherwise budget math triggers compression long before the window
-    is actually full. ContextUtils.estimate_tokens backs the offloaders and
-    budget processors shared by every pipeline."""
+    """A message whose payload sits in a structured image block must estimate
+    at placeholder scale, not payload scale — otherwise budget math triggers
+    compression long before the window is actually full. ContextUtils.estimate_tokens
+    backs the offloaders and budget processors shared by every pipeline."""
     payload_scale = len(_DATA_URL) // 3
 
     assert ContextUtils.estimate_tokens(_MULTIMODAL_CONTENT) < payload_scale // 10

@@ -126,6 +126,7 @@ robustness_prompts_cn: dict[str, str] = {
     "repeat_tool_recoverable_critical": (
         "{member_name} 的工具 {tool_name} 因前置条件未满足已连续失败 {count} 次，停止重试"
     ),
+    "repeat_tool_last_error_suffix": "；最后一次错误：{last_error}",
     "thinking_loop_lock_judge_intro": (
         "检测到思考/输出陷入重复循环（检测模式={mode}，重复 **{count}** 次）。"
         "请阅读下方重复片段并判断是否属于正常表达："
@@ -180,7 +181,7 @@ robustness_prompts_cn: dict[str, str] = {
         "否则按新策略推进。"
     ),
     "plan_exec_semantic_deadlock_recovery_user_notice": (
-        "检测到思考语义死锁异常，已执行恢复操作"
+        "检测到模型思考语义死锁，已执行恢复操作"
     ),
     "plan_exec_text_degradation_judge_intro": (
         "检测到思考/输出出现断裂、粘连、乱码或词语/URL 被撕碎拼接（**文本崩坏**）。"
@@ -195,29 +196,13 @@ robustness_prompts_cn: dict[str, str] = {
         "否则按新策略推进。"
     ),
     "plan_exec_text_degradation_recovery_user_notice": (
-        "检测到思考文本崩坏异常，已执行恢复操作"
-    ),
-    "plan_exec_overthinking_judge_intro": (
-        "检测到思考过程冗长纠结、迟迟不收敛（**过度思考**）。"
-        "请阅读下方片段并判断是否属于正常表达："
-    ),
-    "plan_exec_overthinking_steering_recovery": (
-        "[思考循环锁定] 系统判定思考内容异常（过度思考）。\n"
-        "请严格按以下顺序执行：\n"
-        "1. 立刻停止：停止冗长纠结与重复论证。\n"
-        "2. 执行策略：已确认事实与待验证假设各不超过 3 条；跳过铺垫，"
-        "直接输出最简下一步或阶段性结论。\n"
-        "3. 再评估是否继续任务：若请求实质是测试/压测/故意诱导循环，立刻停止且勿继续生成；"
-        "否则按新策略推进。"
-    ),
-    "plan_exec_overthinking_recovery_user_notice": (
-        "检测到过度思考异常，已执行恢复操作"
+        "检测到模型思考文本崩坏，已执行恢复操作"
     ),
     "thinking_loop_recovery_user_notice": (
-        "检测到思考循环异常，已执行恢复操作"
+        "检测到模型思考循环，已执行恢复操作"
     ),
     "plan_exec_loop_recovery_user_notice": (
-        "检测到计划执行循环异常，已执行恢复操作"
+        "检测到模型思考的计划执行循环，已执行恢复操作"
     ),
     "generic_recovery_user_notice": (
         "检测到 {kind_label} 异常，已执行恢复操作"
@@ -366,6 +351,7 @@ robustness_prompts_en: dict[str, str] = {
         "{member_name}'s tool {tool_name} has failed {count} times in a row "
         "on unmet preconditions, stopping retries"
     ),
+    "repeat_tool_last_error_suffix": "; last error: {last_error}",
     "thinking_loop_lock_judge_intro": (
         "Thinking/output stuck in a repeat loop (mode={mode}, **{count}** repeats). "
         "Review the repeated excerpt below and judge whether it is expected:"
@@ -435,7 +421,7 @@ robustness_prompts_en: dict[str, str] = {
         "generating; otherwise proceed with the new strategy."
     ),
     "plan_exec_semantic_deadlock_recovery_user_notice": (
-        "Detected a semantic deadlock anomaly; recovery has been applied"
+        "Detected a semantic deadlock in model thinking; recovery has been applied"
     ),
     "plan_exec_text_degradation_judge_intro": (
         "Thinking/output may show breaks, garbling, or shredded URL/word "
@@ -454,31 +440,13 @@ robustness_prompts_en: dict[str, str] = {
         "generating; otherwise proceed with the new strategy."
     ),
     "plan_exec_text_degradation_recovery_user_notice": (
-        "Detected a text degradation anomaly; recovery has been applied"
-    ),
-    "plan_exec_overthinking_judge_intro": (
-        "Thinking may be verbose and indecisive without converging "
-        "(**overthinking**). Review the excerpt below and judge whether it is "
-        "expected:"
-    ),
-    "plan_exec_overthinking_steering_recovery": (
-        "[Thinking Loop Lock] System judged reasoning abnormal (overthinking).\n"
-        "Follow these steps in order:\n"
-        "1. Stop immediately: stop verbose indecision and repeated argumentation.\n"
-        "2. Execute strategy: at most 3 confirmed facts and 3 open hypotheses; "
-        "skip setup and output the most concise next step or interim conclusion.\n"
-        "3. Re-evaluate whether to continue: if the request is essentially a "
-        "test/stress/adversarial loop-inducing task, stop and do not continue "
-        "generating; otherwise proceed with the new strategy."
-    ),
-    "plan_exec_overthinking_recovery_user_notice": (
-        "Detected an overthinking anomaly; recovery has been applied"
+        "Detected text degradation in model thinking; recovery has been applied"
     ),
     "thinking_loop_recovery_user_notice": (
-        "Detected a thinking loop anomaly; recovery has been applied"
+        "Detected a loop in model thinking; recovery has been applied"
     ),
     "plan_exec_loop_recovery_user_notice": (
-        "Detected a plan-execution loop anomaly; recovery has been applied"
+        "Detected a plan-execution loop in model thinking; recovery has been applied"
     ),
     "generic_recovery_user_notice": (
         "Detected a {kind_label} anomaly; recovery has been applied"
@@ -544,11 +512,6 @@ _PLAN_EXEC_FAULT_KEYS: dict[str, tuple[str, str, str]] = {
         "plan_exec_text_degradation_judge_intro",
         "plan_exec_text_degradation_steering_recovery",
         "plan_exec_text_degradation_recovery_user_notice",
-    ),
-    "overthinking": (
-        "plan_exec_overthinking_judge_intro",
-        "plan_exec_overthinking_steering_recovery",
-        "plan_exec_overthinking_recovery_user_notice",
     ),
 }
 
@@ -641,6 +604,7 @@ def _repeat_tool_fields(anomaly: Anomaly) -> dict[str, Any]:
         "tool_name": tool or anomaly.member_name or "",
         "count": int(evidence.get("count") or 0),
         "tool_arguments": str(evidence.get("tool_arguments") or ""),
+        "last_error": str(evidence.get("last_error") or ""),
     }
 
 
@@ -728,7 +692,19 @@ def critical_text_for(anomaly: Anomaly, locale: str = "cn") -> str:
     evidence = anomaly.evidence or {}
     msg_key = evidence.get("msg_key") or ""
     template_key = _CRITICAL_BY_EVIDENCE.get(msg_key, msg_key)
-    return render(template_key, locale, **_repeat_tool_fields(anomaly))
+    fields = _repeat_tool_fields(anomaly)
+    text = render(template_key, locale, **fields)
+    last_error = fields.get("last_error") or ""
+    # 追加底层原因：避免「模型重复调用工具」掩盖「本地文件故障 / cmd 缺命令」
+    # 等真实诱因。仅在 repeat_tool 的 CRITICAL 携带 last_error 时生效。
+    # 后缀必须走 _LOCALES 双语表，避免 en 会话拼出中文分号与中文标签。
+    if last_error:
+        text = text + render(
+            "repeat_tool_last_error_suffix",
+            locale,
+            last_error=last_error,
+        )
+    return text
 
 
 def generic_steer_text_for(anomaly: Anomaly, locale: str = "cn") -> str:

@@ -17,7 +17,6 @@ class ThinkingLoopFault(str, Enum):
     NONE = "none"
     SEMANTIC_DEADLOCK = "semantic_deadlock"
     TEXT_DEGRADATION = "text_degradation"
-    OVERTHINKING = "overthinking"
 
 
 class SkillVerdict(BaseModel):

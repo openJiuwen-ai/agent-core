@@ -12,6 +12,9 @@ from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
 
 INTERRUPTION_KEY = "__react_agent_interruption__"
 RESUME_USER_INPUT_KEY = "_resume_user_input"
+APPROVAL_OWNER = "approval_owner"
+HOST_PERMISSION_OWNER = "permission_rail"
+RESUME_PERMISSION_CALL_IDS = "_resume_permission_call_ids"
 INTERRUPT_AUTO_CONFIRM_KEY = "__interrupt_auto_confirm__"
 RESUME_START_ITERATION_KEY = "_resume_start_iteration"
 # Batch-scoped allow keys (P3-2 批次级授权): set[auto_confirm_key] injected into

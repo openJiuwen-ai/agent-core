@@ -3,52 +3,40 @@
 
 """Path helpers shared by ``skill_tool`` and ``list_skill``.
 
-A local skill is read through the host OS, so its paths follow the host path
-rules. A remote skill (``Skill.remote``) is read inside a Linux sandbox, and
-the brain side may run on any OS: on Windows ``str(Path("/workspace/skills/x"))``
-yields ``\\workspace\\skills\\x``, which the sandbox cannot resolve. Remote
-paths are therefore always produced with POSIX rules, as plain strings.
+Skill paths are always produced with POSIX rules, as plain strings. A skill is
+read through ``sys_operation``, which routes to the local filesystem in local
+deployment or to a Linux sandbox in brain-hand separation. Uniform POSIX
+joining keeps the same path string on every host OS: a Windows host accepts
+forward slashes, and a Linux sandbox requires them.
 """
 
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
-from typing import Any
 
 from openjiuwen.core.single_agent.skills.skill_manager import Skill
 
 
-def is_remote_skill(skill: Any) -> bool:
-    """Return whether ``skill`` lives in the sandbox rather than on the host."""
-    return bool(getattr(skill, "remote", False))
-
-
 def skill_directory_str(skill: Skill) -> str:
-    """Return the skill directory as the string its host understands.
+    """Return the skill directory as a POSIX path string.
 
     ``directory`` is normally a ``Path``; an entry built without model
     validation may carry a plain string instead, so it is normalised first.
     """
-    if is_remote_skill(skill):
-        return Path(str(skill.directory)).as_posix()
-    return str(skill.directory)
+    return Path(str(skill.directory)).as_posix()
 
 
 def build_skill_file_path(skill: Skill, relative_file_path: str) -> str:
-    """Join ``relative_file_path`` onto ``skill.directory`` and return it as a string.
+    """Join ``relative_file_path`` onto ``skill.directory`` with POSIX rules.
 
-    Local skills keep the host OS join rules. Remote skills are joined with
-    POSIX rules so the result is the same string on every host OS; a
-    backslash in ``relative_file_path`` can only have meant a separator there.
+    A backslash in ``relative_file_path`` can only have meant a separator there,
+    so it is normalised to a forward slash before joining.
     """
-    if is_remote_skill(skill):
-        relative_parts = relative_file_path.replace("\\", "/").split("/")
-        return str(PurePosixPath(skill_directory_str(skill)).joinpath(*relative_parts))
-    return str(Path(skill.directory) / relative_file_path)
+    relative_parts = relative_file_path.replace("\\", "/").split("/")
+    return str(PurePosixPath(skill_directory_str(skill)).joinpath(*relative_parts))
 
 
 __all__ = [
     "build_skill_file_path",
-    "is_remote_skill",
     "skill_directory_str",
 ]
