@@ -234,17 +234,43 @@ def test_commit_messages_are_fingerprinted_under_budget() -> None:
         with tracer.start_as_current_span(
             "llm.call", attributes={OJ_SESSION_ID: "session-1"}
         ) as llm_span:
+            # Prime the epoch baseline with a small first window so the big
+            # commit below is a non-baseline (fingerprinted) one. Its insert
+            # delta carries the new bodies, so the payload goes through the
+            # budget guard: envelope + grouped chunk attributes.
+            emit_context_window_commit(
+                tracer=tracer,
+                llm_span=llm_span,
+                messages=[{"message_id": "m-0", "role": "user", "content": "seed"}],
+                request_purpose="chat",
+            )
             emit_context_window_commit(
                 tracer=tracer,
                 llm_span=llm_span,
                 messages=messages,
                 request_purpose="chat",
             )
-        # No chunking: fingerprints keep the commit payload within budget.
-        assert _spans_named(exporter, "context.window.commit.chunk") == []
         main = _spans_named(exporter, "context.window.commit")
-        assert len(main) == 1
-        payload = json.loads(main[0].attributes[OJ_TRAJECTORY_PAYLOAD])
+        assert len(main) == 2
+        envelope = json.loads(main[1].attributes[OJ_TRAJECTORY_PAYLOAD])
+        assert envelope["trajectory.payload.truncated"] is True
+        assert "messages" not in envelope
+        # Reassemble the big commit payload from the grouped chunk attributes
+        # (same rule the cloud consumer applies: order by chunk_index_start,
+        # then per-event chunk indices; b64 parts concatenate).
+        b64_parts: list[str] = []
+        chunk_spans = _spans_named(exporter, "context.window.commit.chunk")
+        for chunk_span in sorted(
+            chunk_spans,
+            key=lambda s: json.loads(s.attributes[OJ_TRAJECTORY_PAYLOAD])["chunk_index_start"],
+        ):
+            attrs = chunk_span.attributes
+            idx = 0
+            while f"openjiuwen.trajectory.chunk.{idx}" in attrs:
+                b64_parts.append(attrs[f"openjiuwen.trajectory.chunk.{idx}"])
+                idx += 1
+        assert b64_parts
+        payload = json.loads(base64.b64decode("".join(b64_parts)).decode("utf-8"))
         assert payload["messages_count"] == 3
         fingerprints = payload["messages"]
         assert len(fingerprints) == 3
@@ -252,8 +278,9 @@ def test_commit_messages_are_fingerprinted_under_budget() -> None:
         assert fingerprints[0]["role"] == "user"
         assert fingerprints[0]["chars"] == len("hello world")
         assert fingerprints[1]["chars"] == len(huge)
-        # Raw content must not leak into the commit payload.
-        assert "hello world" not in json.dumps(payload)
+        # The messages field stays fingerprint-only; raw bodies ride the
+        # delta insert ops, which the budget guard chunked safely.
+        assert all("content" not in f for f in fingerprints)
         assert fingerprints[2]["sha256"] == hashlib.sha256(b"bye").hexdigest()
     finally:
         runtime.shutdown()

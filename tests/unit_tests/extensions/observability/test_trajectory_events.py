@@ -347,10 +347,9 @@ def test_context_window_delta_uses_occurrence_identity_and_preserves_history() -
     assert [_attrs(span)[OJ_TRAJECTORY_SUBJECT_SEQUENCE] for span in events] == [1, 2, 3]
     payloads = [_payload(span) for span in events]
     assert [message["message_id"] for message in payloads[0]["messages"]] == ["a", "b", "c"]
-    assert [message["chars"] for message in payloads[0]["messages"][:2]] == [4, 4]
-    assert (
-        payloads[0]["messages"][0]["sha256"] == payloads[0]["messages"][1]["sha256"]
-    )
+    # Epoch baseline inlines full bodies: duplicate bodies stay identical.
+    assert [message["content"] for message in payloads[0]["messages"]] == ["same", "same", "old"]
+    assert "sha256" not in payloads[0]["messages"][0]
     assert payloads[0]["base_window_id"] is None
     assert payloads[0]["transition_kind"] == "epoch_baseline"
     assert payloads[0]["baseline_reason"] == "runtime_epoch_start"
@@ -414,7 +413,7 @@ def test_context_window_first_commit_after_epoch_rotation_is_a_full_baseline() -
             message["message_id"] for message in messages
         ]
         assert all(
-            f["sha256"] == hashlib.sha256(message["content"].encode("utf-8")).hexdigest()
+            f["content"] == message["content"]
             for f, message in zip(payload["messages"], messages)
         )
         assert payload["delta"] == []
@@ -607,10 +606,11 @@ async def test_concurrent_subjects_have_independent_sequence_and_window_state() 
         first, second = map(_payload, events)
         assert first["base_window_id"] is None
         assert second["base_window_id"] == first["window_id"]
+        # First (epoch) commit inlines bodies; the second fingerprints them.
+        assert all(message["content"] == subject for message in first["messages"])
         assert all(
             message["sha256"] == hashlib.sha256(subject.encode("utf-8")).hexdigest()
-            for event in events
-            for message in _payload(event)["messages"]
+            for message in second["messages"]
         )
 
 

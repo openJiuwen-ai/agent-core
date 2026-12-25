@@ -39,6 +39,7 @@ from openjiuwen.extensions.observability.redaction import (
 from openjiuwen.extensions.observability.config import ObservabilityConfig
 from openjiuwen.extensions.observability.demand import publish_span_snapshot
 from openjiuwen.extensions.observability.trajectory_events import (
+    budget_guard_json_text,
     emit_context_window_commit,
     resolve_trajectory_payload_max_bytes,
 )
@@ -1170,9 +1171,11 @@ class OtelCallbackHandler:
              for m in delta_msgs],
             ensure_ascii=False, default=str,
         ) if delta_msgs else "[]"
-        input_max_len = max(self._config.attribute_value_max_length * 10, 81920)
+        # 81920-char truncation produced multi-hundred-KB attributes on big
+        # reads; APM flow control then drops the whole llm.call span (steps
+        # 7-11 incident). Envelope to the payload budget instead.
         span.set_attribute(LANGFUSE_OBSERVATION_INPUT,
-                           truncate(input_json, input_max_len))
+                           budget_guard_json_text(input_json, resolve_trajectory_payload_max_bytes()))
 
         tools = kwargs.get("tools")
         if tools:
@@ -1377,7 +1380,13 @@ class OtelCallbackHandler:
                 if dump:
                     response_obj["usage"] = dump
             output_json = json.dumps(response_obj, ensure_ascii=False, default=str)
-            state.span.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, redact_completion(output_json, self._config))
+            state.span.set_attribute(
+                LANGFUSE_OBSERVATION_OUTPUT,
+                budget_guard_json_text(
+                    redact_completion(output_json, self._config),
+                    resolve_trajectory_payload_max_bytes(),
+                ),
+            )
         finally:
             # Always end the main llm.call span — even if attribute setting
             # above threw, the span must not become an orphan.
@@ -1423,12 +1432,15 @@ class OtelCallbackHandler:
                 redacted_reasoning = redact_completion(reasoning_text, self._config)
                 reasoning_span.set_attribute(
                     GEN_AI_OUTPUT_MESSAGES,
-                    json.dumps(
-                        [{
-                            "role": "reasoning",
-                            "parts": [{"type": "text", "content": redacted_reasoning}],
-                        }],
-                        ensure_ascii=False,
+                    budget_guard_json_text(
+                        json.dumps(
+                            [{
+                                "role": "reasoning",
+                                "parts": [{"type": "text", "content": redacted_reasoning}],
+                            }],
+                            ensure_ascii=False,
+                        ),
+                        resolve_trajectory_payload_max_bytes(),
                     ),
                 )
                 # Langfuse observation input/output for UI visibility
@@ -1751,15 +1763,18 @@ class OtelCallbackHandler:
                 )
                 continue
             input_messages.append(structured)
+        budget = resolve_trajectory_payload_max_bytes()
         if system_parts:
             span.set_attribute(
                 GEN_AI_SYSTEM_INSTRUCTIONS,
-                json.dumps(system_parts, ensure_ascii=False, default=str),
+                budget_guard_json_text(
+                    json.dumps(system_parts, ensure_ascii=False, default=str), budget),
             )
         if input_messages:
             span.set_attribute(
                 GEN_AI_INPUT_MESSAGES,
-                json.dumps(input_messages, ensure_ascii=False, default=str),
+                budget_guard_json_text(
+                    json.dumps(input_messages, ensure_ascii=False, default=str), budget),
             )
 
     def _record_input_message_provenance(self, span: Span, messages: Any) -> None:

@@ -81,6 +81,27 @@ def resolve_trajectory_payload_max_chunks() -> int:
         return DEFAULT_TRAJECTORY_PAYLOAD_MAX_CHUNKS
 
 
+def budget_guard_json_text(value: str, budget: int) -> str:
+    """Keep an attribute value inside the APM byte budget: oversized payloads
+    become a self-describing envelope (still valid JSON) instead of an
+    over-limit raw string that backend flow control drops the whole span for
+    (golden-trace incident: steps 7-11 llm.call spans vanished with 100KB+
+    gen_ai.input.messages). Full bodies stay recoverable from compaction
+    snapshots / window commit chunks."""
+    encoded = value.encode("utf-8", "replace")
+    if budget <= 0 or len(encoded) <= budget:
+        return value
+    return json.dumps(
+        {
+            "truncated": True,
+            "original_bytes": len(encoded),
+            "content_sha256": hashlib.sha256(encoded).hexdigest(),
+            "preview": value[: max(0, budget // 4)],
+        },
+        ensure_ascii=False,
+    )
+
+
 def _normalize_message_for_telemetry(message: Any) -> dict[str, Any] | None:
     """Dict-ify any message form (SDK object / pydantic / relay-injected) and
     recover an empty ``content`` from common alternate fields (text/blocks/parts).
@@ -152,6 +173,22 @@ def _fingerprint_window_messages(messages: Any) -> list[dict[str, Any]]:
             "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
         })
     return fingerprints
+
+
+def _inline_window_messages(messages: Any) -> list[dict[str, Any]]:
+    """Epoch baseline view: normalized full bodies (content fallback chain)."""
+    inlined: list[dict[str, Any]] = []
+    for message in messages:
+        data = _normalize_message_for_telemetry(message)
+        if data is None:
+            inlined.append({"role": "unknown", "content": ""})
+            continue
+        inlined.append({
+            "message_id": data.get("message_id"),
+            "role": data.get("role") or data.get("type"),
+            "content": data.get("content"),
+        })
+    return inlined
 
 
 def resolve_trajectory_payload_max_bytes() -> int:
@@ -406,15 +443,26 @@ def emit_context_window_commit(
         window_id=window_id,
         messages=messages,
     )
+    if is_epoch_baseline:
+        # First window of an epoch: inline full bodies (normalized). No
+        # compaction snapshot exists yet, so fingerprints alone would leave
+        # the first window without recoverable content (golden-trace
+        # verdict: epoch_baseline 首窗口内联消息正文全空). Overflow goes
+        # through the same payload budget guard (chunked attributes) as
+        # every other commit.
+        window_messages: Any = _inline_window_messages(messages)
+    else:
+        # Full message bodies blow past the APM attribute byte budget; later
+        # commits record fingerprints (identity + size + content hash) so
+        # window composition stays verifiable without triggering chunking.
+        # Full text is captured by compaction.snapshot at compaction
+        # boundaries.
+        window_messages = _fingerprint_window_messages(messages)
     payload = {
         "window_id": window_id,
         "base_window_id": base_window_id,
         "complete": True,
-        # Full message bodies blow past the APM attribute byte budget; commit
-        # records fingerprints (identity + size + content hash) so window
-        # composition stays verifiable without triggering chunking. Full text
-        # is captured by compaction.snapshot at compaction boundaries.
-        "messages": _fingerprint_window_messages(messages),
+        "messages": window_messages,
         "messages_count": len(messages),
         "delta": delta,
         "request_purpose": request_purpose,
