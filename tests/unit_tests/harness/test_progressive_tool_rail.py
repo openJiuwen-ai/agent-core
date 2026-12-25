@@ -12,6 +12,7 @@ from openjiuwen.core.context_engine.context.context import SessionModelContext
 from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
 from openjiuwen.core.foundation.llm.schema.message import SystemMessage
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolInfo
+from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs, ToolCallInputs
 from openjiuwen.harness.prompts.builder import PromptSection, SystemPromptBuilder
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
@@ -523,6 +524,57 @@ async def test_direct_tool_call_is_not_rejected():
 
     assert not ctx.extra.get("_skip_tool")
     assert ctx.inputs.tool_result is None
+
+
+@pytest.mark.asyncio
+async def test_progressive_gate_uses_manager_specific_stateless_exposure():
+    shared = ToolCard(id="read_docx", name="read_docx")
+    shared.stateless = True
+
+    leader = AbilityManager(owner_id="leader")
+    leader.set_tool_exposure_policy(True)
+    assert leader.add(shared).added is True
+
+    normal = AbilityManager(owner_id="normal")
+    normal.set_tool_exposure_policy(False)
+    assert normal.add(shared).added is True
+
+    assert shared.exposure is ToolExposure.DIRECT
+    leader_agent = SimpleNamespace(ability_manager=leader)
+    normal_agent = SimpleNamespace(ability_manager=normal)
+    rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True))
+
+    assert ProgressiveToolRail._get_direct_tool_names(leader_agent) == set()
+    assert ProgressiveToolRail._get_direct_tool_names(normal_agent) == {"read_docx"}
+    assert [
+        doc.tool_info.name
+        for doc in rail._list_registered_deferred_tool_documents(leader_agent)
+    ] == ["read_docx"]
+    assert rail._list_registered_deferred_tool_documents(normal_agent) == []
+
+    leader_ctx = AgentCallbackContext(
+        agent=leader_agent,
+        inputs=ToolCallInputs(
+            tool_name="read_docx",
+            tool_call=SimpleNamespace(id="leader-call"),
+        ),
+        session=_FakeSession(),
+    )
+    await rail.before_tool_call(leader_ctx)
+    assert leader_ctx.extra.get("_skip_tool") is True
+    assert "Deferred tool" in leader_ctx.inputs.tool_result["error"]
+
+    normal_ctx = AgentCallbackContext(
+        agent=normal_agent,
+        inputs=ToolCallInputs(
+            tool_name="read_docx",
+            tool_call=SimpleNamespace(id="normal-call"),
+        ),
+        session=_FakeSession(),
+    )
+    await rail.before_tool_call(normal_ctx)
+    assert not normal_ctx.extra.get("_skip_tool")
+    assert normal_ctx.inputs.tool_result is None
 
 
 def test_legacy_expanded_catalog_names_are_dropped():

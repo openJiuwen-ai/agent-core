@@ -318,6 +318,12 @@ class AbilityManager:
         # directly unless a card explicitly says otherwise.
         self._progressive_tool_enabled = False
         self._direct_tool_names = {"tool_search"}
+        # Per-manager resolved exposure for stateless (process-shared) tool cards.
+        # A stateless card is a singleton shared across agents that may run under
+        # different progressive policies, so its exposure cannot be frozen on the
+        # card itself. Each manager tracks its own resolution and exposes it via
+        # get_tool_exposure() without mutating the shared card.
+        self._stateless_tool_exposures: Dict[str, ToolExposure] = {}
         # Owner agent id used to qualify stateful tool ids on registration so
         # each agent owns an exclusive resource-manager entry.
         self._owner_id: Optional[str] = owner_id
@@ -407,10 +413,13 @@ class AbilityManager:
     ) -> None:
         """Set the default exposure policy used by subsequent registrations.
 
-        Explicit ``ToolCard(exposure=...)`` values always win.  Existing cards
-        are intentionally not rewritten: exposure is a registration-time
-        decision, so a hot-reconfigure only affects cards registered after the
-        new policy is applied.
+        Explicit ``ToolCard(exposure=...)`` values always win.  Owned
+        (non-stateless) cards keep their registration-time resolution: exposure
+        is a registration-time decision, so a hot-reconfigure only affects cards
+        registered after the new policy is applied. Stateless (process-shared)
+        cards are singletons registered across agents that may run under
+        different progressive policies, so they are re-resolved under the new
+        policy per manager without mutating the shared cards.
         """
         self._progressive_tool_enabled = bool(progressive_tool_enabled)
         if direct_tool_names is not None:
@@ -419,33 +428,71 @@ class AbilityManager:
                 for name in direct_tool_names
                 if str(name).strip()
             }
+        # Re-resolve stateless (process-shared) cards under the new policy so a
+        # hot-reconfigure does not leave them pinned to the old decision. Owned
+        # cards keep their registration-time resolution as before.
+        for name in list(self._stateless_tool_exposures):
+            card = self._tools.get(name)
+            if card is None or not getattr(card, "stateless", False):
+                self._stateless_tool_exposures.pop(name, None)
+        for name, card in list(self._tools.items()):
+            if getattr(card, "stateless", False):
+                self._stateless_tool_exposures[name] = self._resolve_exposure(card)
 
-    def _apply_tool_exposure_policy(self, card: ToolCard) -> ToolExposure:
-        """Resolve and assign the card's exposure at registration time."""
+    def get_tool_exposure(self, name: str) -> Optional[ToolExposure]:
+        """Return this manager's effective exposure for a registered tool.
+
+        Stateless (process-shared) cards are resolved per manager and returned
+        without mutating the shared card. Owned cards use their stored exposure.
+        """
+        card = self._tools.get(name)
+        if not isinstance(card, ToolCard):
+            return None
+        if getattr(card, "stateless", False):
+            exposure = self._stateless_tool_exposures.get(name)
+            if exposure is not None:
+                return exposure
+        return getattr(card, "exposure", ToolExposure.DIRECT)
+
+    def _resolve_exposure(self, card: ToolCard) -> ToolExposure:
+        """Resolve a card's exposure under this manager's current policy.
+
+        Explicitly declared exposure (``ToolCard(exposure=...)``) always wins
+        and is returned as-is; otherwise the name is checked against the direct
+        allowlist, then the progressive toggle decides deferred vs direct.
+        """
         name = str(getattr(card, "name", "") or "")
-        current = getattr(card, "exposure", ToolExposure.DIRECT)
         declared_marker = card.get_exposure_declared()
         if declared_marker is None:
             declared_marker = "exposure" in getattr(card, "model_fields_set", set())
-            card.set_exposure_declared(declared_marker)
-        # Identify an explicitly supplied value before this registration policy
-        # mutates the card. The resolved value is stored on ToolCard itself so
-        # every later consumer reads the same registration-time decision.
+            if not getattr(card, "stateless", False):
+                card.set_exposure_declared(declared_marker)
         if declared_marker:
-            return current
-
+            return getattr(card, "exposure", ToolExposure.DIRECT)
         if name in self._direct_tool_names:
-            resolved = ToolExposure.DIRECT
-        else:
-            resolved = (
-                ToolExposure.DEFERRED
-                if self._progressive_tool_enabled
-                else ToolExposure.DIRECT
-            )
+            return ToolExposure.DIRECT
+        return (
+            ToolExposure.DEFERRED
+            if self._progressive_tool_enabled
+            else ToolExposure.DIRECT
+        )
 
+    def _apply_tool_exposure_policy(self, card: ToolCard) -> ToolExposure:
+        """Resolve exposure and store it in the appropriate manager scope."""
+        name = str(getattr(card, "name", "") or "")
+        resolved = self._resolve_exposure(card)
+        if getattr(card, "stateless", False):
+            # Stateless (process-shared) cards are singletons registered across
+            # agents that may run under different progressive policies. Track the
+            # resolution per-manager without mutating the shared card. Do NOT
+            # freeze the declared marker: the next manager must be free to
+            # resolve under its own policy instead of inheriting this one's.
+            self._stateless_tool_exposures[name] = resolved
+            return resolved
+        # A same-name stateless card may have been replaced by an owned card.
+        # Drop the old per-manager entry so it cannot leak back through reads.
+        self._stateless_tool_exposures.pop(name, None)
         card.exposure = resolved
-        # Treat the resolved value as fixed for this card. This keeps a shared
-        # stateless card stable if another agent registers the same instance.
         card.set_exposure_declared(True)
         return resolved
 
@@ -1283,6 +1330,7 @@ class AbilityManager:
             if name in self._tools:
                 removed = self._tools.pop(name, None)
                 self._tool_timeout_cards.pop(name, None)
+                self._stateless_tool_exposures.pop(name, None)
             if name in self._workflows:
                 removed = self._workflows.pop(name, None)
             if name in self._agents:
@@ -1301,6 +1349,7 @@ class AbilityManager:
                     for tool_name in tools_to_remove:
                         self._tools.pop(tool_name, None)
                         self._tool_timeout_cards.pop(tool_name, None)
+                        self._stateless_tool_exposures.pop(tool_name, None)
                     self._mcp_tool_allowlists.pop(server_id, None)
                 removed = mcp_server
             if removed is not None:
@@ -1313,6 +1362,7 @@ class AbilityManager:
                 if item in self._tools:
                     removed = self._tools.pop(item, None)
                     self._tool_timeout_cards.pop(item, None)
+                    self._stateless_tool_exposures.pop(item, None)
                 if item in self._workflows:
                     removed = self._workflows.pop(item, None)
                 if item in self._agents:
@@ -1331,6 +1381,7 @@ class AbilityManager:
                         for tool_name in tools_to_remove:
                             self._tools.pop(tool_name, None)
                             self._tool_timeout_cards.pop(tool_name, None)
+                            self._stateless_tool_exposures.pop(tool_name, None)
                         self._mcp_tool_allowlists.pop(server_id, None)
                     removed = mcp_server
                 result.append(removed)
