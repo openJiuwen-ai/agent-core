@@ -1,17 +1,24 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Single-host shared workspace for teams in one organization."""
+"""Shared workspace for teams in one organization."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
+import portalocker
 from pydantic import BaseModel
 
-from openjiuwen.agent_teams.paths import organization_workspace_dir, safe_path_segment
+from openjiuwen.agent_teams.paths import (
+    organization_shared_workspace_root,
+    organization_workspace_dir,
+    safe_path_segment,
+)
 from openjiuwen.agent_teams.team_workspace.manager import TeamWorkspaceManager
 from openjiuwen.agent_teams.team_workspace.models import ConflictStrategy, TeamWorkspaceConfig
 from openjiuwen.harness.tools.worktree.git import _run_git
@@ -42,14 +49,18 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
         self.mount_name = safe_path_segment(organization_id)
         self.session_id = session_id
         self.organization_config = config or OrganizationWorkspaceConfig()
+        self.shared = organization_shared_workspace_root(session_id) is not None
+        self._shared_locks: dict[str, tuple[str, BinaryIO]] = {}
         self._git_mutex = asyncio.Lock()
-        root = self.organization_config.root_path or str(organization_workspace_dir(organization_id, session_id))
+        root = str(organization_workspace_dir(organization_id, session_id)) if self.shared else (
+            self.organization_config.root_path or str(organization_workspace_dir(organization_id, session_id))
+        )
         super().__init__(
             config=TeamWorkspaceConfig(
                 enabled=self.organization_config.enabled,
                 root_path=root,
                 artifact_dirs=["teams", "shared", "summary"],
-                version_control=self.organization_config.version_control,
+                version_control=self.organization_config.version_control and not self.shared,
                 conflict_strategy=self.organization_config.conflict_strategy,
             ),
             workspace_path=root,
@@ -59,7 +70,7 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
         # runtime gets its first async initialization turn.
         os.makedirs(self.workspace_path, exist_ok=True)
         for directory in self.config.artifact_dirs:
-            os.makedirs(os.path.join(self.workspace_path, directory), exist_ok=True)
+            self._artifact_path(directory).mkdir(exist_ok=True)
 
     async def initialize(self, *, remote_url: str | None = None) -> None:
         """Create the local workspace and its Git repository, without Team metadata."""
@@ -67,7 +78,7 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
             raise ValueError("organization workspace distributed mode is not supported")
         os.makedirs(self.workspace_path, exist_ok=True)
         for directory in self.config.artifact_dirs:
-            os.makedirs(os.path.join(self.workspace_path, directory), exist_ok=True)
+            self._artifact_path(directory).mkdir(exist_ok=True)
         if not self.config.version_control:
             return
         # Every member binds the same workspace. Serialize Git setup with
@@ -95,7 +106,7 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
 
     def ensure_team_directory(self, team_id: str) -> Path:
         """Create and return the publishing directory owned by ``team_id``."""
-        path = Path(self.workspace_path) / "teams" / self._safe_segment(team_id)
+        path = self._artifact_path(f"teams/{self._safe_segment(team_id)}")
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -118,7 +129,13 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
         path = Path(mounted_path).expanduser()
         if path.is_absolute():
             try:
-                relative = path.resolve(strict=False).relative_to(Path(self.workspace_path).resolve(strict=False))
+                root = Path(self.workspace_path)
+                if self.shared and path.is_relative_to(root):
+                    relative = path.relative_to(root)
+                else:
+                    relative = path.resolve(strict=False).relative_to(root.resolve(strict=False))
+                if self.shared:
+                    self._artifact_path(relative.as_posix())
             except ValueError as exc:
                 raise ValueError("path is outside the current organization workspace") from exc
             pure = PurePosixPath(relative.as_posix())
@@ -135,12 +152,34 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
         pure = PurePosixPath(relative_text)
         if not relative_text or pure.is_absolute() or ".." in pure.parts:
             raise ValueError("invalid organization workspace path")
+        if self.shared:
+            self._artifact_path(pure.as_posix())
         return pure.as_posix()
+
+    def _artifact_path(self, relative_path: str) -> Path:
+        root = Path(self.workspace_path)
+        candidate = root / relative_path
+        if self.shared and candidate.resolve() != candidate:
+            raise ValueError("shared organization artifacts cannot be reached through a symlink")
+        return candidate
+
+    def resolve_artifact(self, mounted_path: str) -> Path:
+        """Resolve a published reference for consumers outside the team sandbox."""
+        relative = self.relative_path(mounted_path)
+        if PurePosixPath(relative).parts[0] not in self.config.artifact_dirs:
+            raise ValueError("organization reference must address a published artifact directory")
+        root = Path(self.workspace_path).resolve()
+        candidate = self._artifact_path(relative).resolve()
+        if not candidate.is_relative_to(root):
+            raise ValueError("path is outside the current organization workspace")
+        return candidate
 
     def references_workspace(self, mounted_path: str) -> bool:
         """Return whether a tool path addresses this Organization workspace."""
         path = Path(mounted_path).expanduser()
         if path.is_absolute():
+            if self.shared and path.is_relative_to(self.workspace_path):
+                return True
             try:
                 path.resolve(strict=False).relative_to(Path(self.workspace_path).resolve(strict=False))
                 return True
@@ -148,6 +187,46 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
                 return False
         normalized = str(mounted_path).replace("\\", "/")
         return normalized.startswith(f".organization/{self.mount_name}/")
+
+    async def acquire_lock(
+        self, file_path: str, member_name: str, display_name: str, *, timeout_seconds: int = 300,
+    ) -> bool:
+        if not self.shared:
+            return await super().acquire_lock(file_path, member_name, display_name, timeout_seconds=timeout_seconds)
+        target = self._artifact_path(file_path)
+        lock_directory = self._artifact_path(".locks")
+        lock_directory.mkdir(exist_ok=True)
+        key = hashlib.sha256(target.relative_to(self.workspace_path).as_posix().encode()).hexdigest()
+        lock_path = self._artifact_path(f".locks/{key}")
+        lock_file = lock_path.open("ab")
+        try:
+            portalocker.lock(lock_file, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        except portalocker.exceptions.AlreadyLocked:
+            lock_file.close()
+            return False
+        except BaseException:
+            lock_file.close()
+            raise
+        self._shared_locks[file_path] = (member_name, lock_file)
+        task = asyncio.current_task()
+        if task is not None:
+            task.add_done_callback(lambda _: self._close_shared_lock(file_path, lock_file))
+        return True
+
+    async def release_lock(self, file_path: str, member_name: str) -> bool:
+        if not self.shared:
+            return await super().release_lock(file_path, member_name)
+        held = self._shared_locks.get(file_path)
+        if held is None or held[0] != member_name:
+            return False
+        self._close_shared_lock(file_path, held[1])
+        return True
+
+    def _close_shared_lock(self, file_path: str, lock_file: BinaryIO) -> None:
+        held = self._shared_locks.get(file_path)
+        if held is not None and held[1] is lock_file:
+            del self._shared_locks[file_path]
+            lock_file.close()
 
     def can_write(self, relative_path: str, *, team_id: str, summary_team: bool) -> bool:
         """Apply the phase-one top-level ownership policy."""
@@ -183,7 +262,7 @@ def validate_organization_id(organization_id: str) -> None:
         raise ValueError("organization_id must use 1-96 characters from [A-Za-z0-9_.-]")
 
 
-_WORKSPACES: dict[tuple[str, str], OrganizationWorkspaceManager] = {}
+_WORKSPACES: dict[tuple[str, str, str | None], OrganizationWorkspaceManager] = {}
 
 
 def get_organization_workspace_manager(
@@ -193,7 +272,8 @@ def get_organization_workspace_manager(
     config: OrganizationWorkspaceConfig | None = None,
 ) -> OrganizationWorkspaceManager:
     """Return the process-local manager for one Organization session."""
-    key = (organization_id, session_id)
+    root = organization_shared_workspace_root(session_id)
+    key = (organization_id, session_id, str(root) if root is not None else None)
     manager = _WORKSPACES.get(key)
     if manager is None:
         manager = OrganizationWorkspaceManager(
@@ -207,7 +287,9 @@ def get_organization_workspace_manager(
 
 def remove_organization_workspace_manager(organization_id: str, session_id: str) -> None:
     """Forget a dissolved Organization workspace manager without deleting artifacts."""
-    _WORKSPACES.pop((organization_id, session_id), None)
+    for key in tuple(_WORKSPACES):
+        if key[:2] == (organization_id, session_id):
+            _WORKSPACES.pop(key)
 
 
 __all__ = [

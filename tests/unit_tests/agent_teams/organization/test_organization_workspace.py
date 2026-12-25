@@ -19,6 +19,32 @@ from openjiuwen.harness.tools.worktree.git import _run_git
 
 
 @pytest.mark.asyncio
+async def test_distributed_workspace_resolves_the_same_artifact_and_isolates_sessions(tmp_path, monkeypatch):
+    from openjiuwen.agent_teams import paths
+
+    monkeypatch.setattr(paths, "_organization_workspace_root", lambda session: tmp_path)
+    publisher = OrganizationWorkspaceManager(organization_id="org", session_id="session/a")
+    reader = OrganizationWorkspaceManager(organization_id="org", session_id="session/a")
+    another = OrganizationWorkspaceManager(organization_id="org", session_id="session_a")
+    await publisher.initialize()
+    report = publisher.ensure_team_directory("research") / "report.md"
+    report.write_text("verified", encoding="utf-8")
+    reference = ".organization/org/teams/research/report.md"
+    assert reader.resolve_artifact(reference).read_text(encoding="utf-8") == "verified"
+    assert not another.resolve_artifact(reference).exists()
+    assert not (Path(publisher.workspace_path) / ".git").exists()
+    assert not reader.can_write("teams/research/report.md", team_id="review", summary_team=False)
+    path = "shared/report.md"
+    assert await publisher.acquire_lock(path, "research", "Research")
+    assert not await reader.acquire_lock(path, "review", "Review")
+    assert await publisher.release_lock(path, "research")
+    assert await reader.acquire_lock(path, "review", "Review")
+    assert await reader.release_lock(path, "review")
+    with pytest.raises(ValueError):
+        reader.resolve_artifact(".organization/org/shared/../../other.txt")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("success", [True, False])
 async def test_summary_submission_only_finishes_on_success(success):
     from openjiuwen.agent_teams.organization.runtime import _SummaryCloseoutRail

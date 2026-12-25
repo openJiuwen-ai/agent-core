@@ -103,6 +103,20 @@ async def test_file_read_write(sys_op, temp_dir):
 
 
 @pytest.mark.asyncio
+async def test_workspace_callback_enables_atomic_file_writes(sys_op, tmp_path):
+    target = str(tmp_path / "report.md")
+    tool = WriteFileTool(sys_op)
+    context = SimpleNamespace(extra={filesystem_module.FILE_TOOL_CONDITIONAL_WRITE: ("write_file", target)})
+    backend = sys_op.fs()
+    with patch.object(backend, "write_file", wraps=backend.write_file) as write:
+        assert (await tool.invoke({"file_path": target, "content": "report"}, _tool_callback_context=context)).success
+        assert write.call_args.kwargs["options"] == {"create_if_absent": True}
+        assert (await tool.invoke({"file_path": str(tmp_path / "other"), "content": "other"},
+                                  _tool_callback_context=context)).success
+        assert "options" not in write.call_args.kwargs
+
+
+@pytest.mark.asyncio
 async def test_read_file_image_returns_multimodal_payload(sys_op, temp_dir):
     read_tool = ReadFileTool(sys_op)
     file_path = os.path.join(temp_dir, "one_pixel.png")

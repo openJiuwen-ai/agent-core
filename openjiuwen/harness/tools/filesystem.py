@@ -1435,11 +1435,23 @@ ReadFileTool.isConcurrencySafe = staticmethod(ReadFileTool.is_concurrency_safe)
 ReadFileTool.checkPermissions = staticmethod(ReadFileTool.check_permissions)
 
 
+FILE_TOOL_CONDITIONAL_WRITE = "filesystem_conditional_write"
+
+
+def _conditional_file_call(tool_name: str, inputs: dict, kwargs: dict) -> bool:
+    context = kwargs.get("_tool_callback_context")
+    return context is not None and context.extra.get(FILE_TOOL_CONDITIONAL_WRITE) == (
+        tool_name, inputs.get("file_path"),
+    )
+
+
 class WriteFileTool(Tool):
     """Full-file writer with Claude Write-tool style stale-write protection."""
 
     MAX_FILE_SIZE: int = 1 * 1024 * 1024 * 1024  # 1 GiB
     MAX_CONTENT_SIZE: int = 5 * 1024 * 1024  # 5 MiB — larger files must use bash/shell I/O
+
+    accepts_tool_callback_context = True
 
     def __init__(
         self,
@@ -1497,9 +1509,10 @@ class WriteFileTool(Tool):
         except ValueError as exc:
             return ToolOutput(success=False, error=str(exc))
 
+        conditional_writes = self.enable_conditional_writes or _conditional_file_call("write_file", inputs, kwargs)
         persistent_condition = (
             kwargs.pop("_persistent_conditional_write", None)
-            if self.enable_conditional_writes
+            if conditional_writes
             else None
         )
         persistent_expected_hash = None
@@ -1576,7 +1589,7 @@ class WriteFileTool(Tool):
             try:
                 file_exists = os.path.exists(path)
                 read_state = _FILE_READ_REGISTRY.get(path)
-                if self.enable_conditional_writes and not file_exists and read_state is not None:
+                if conditional_writes and not file_exists and read_state is not None:
                     _FILE_READ_REGISTRY.pop(path, None)
                     return ToolOutput(
                         success=False,
@@ -1643,7 +1656,7 @@ class WriteFileTool(Tool):
 
                     if read_state.mtime_ns != stat.st_mtime_ns or read_state.size_bytes != stat.st_size:
                         _FILE_READ_REGISTRY.pop(path, None)
-                        if self.enable_conditional_writes:
+                        if conditional_writes:
                             return ToolOutput(
                                 success=False,
                                 data={"status": "version_conflict"},
@@ -1668,14 +1681,14 @@ class WriteFileTool(Tool):
 
         fs_operation = self.operation.fs()
         write_options = None
-        if self.enable_conditional_writes and not is_unc and getattr(
+        if conditional_writes and not is_unc and getattr(
             fs_operation, "supports_conditional_write", False
         ) is not True:
             return ToolOutput(
                 success=False,
                 error="Conditional writes are not supported by the configured filesystem backend.",
             )
-        if self.enable_conditional_writes and getattr(fs_operation, "supports_conditional_write", False) is True:
+        if conditional_writes and getattr(fs_operation, "supports_conditional_write", False) is True:
             if persistent_expected_hash is not None:
                 write_options = {"expected_content_sha256": persistent_expected_hash}
             elif persistent_create_if_absent:
@@ -1690,11 +1703,11 @@ class WriteFileTool(Tool):
             "create_if_not_exist": True,
             "encoding": encoding,
         }
-        if self.enable_conditional_writes:
+        if conditional_writes:
             write_kwargs["options"] = write_options
         res = await fs_operation.write_file(path, content, **write_kwargs)
         if res.code != StatusCode.SUCCESS.code:
-            if self.enable_conditional_writes and res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code:
+            if conditional_writes and res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code:
                 return ToolOutput(
                     success=False,
                     data={"status": "version_conflict"},
@@ -1763,6 +1776,8 @@ class EditFileTool(Tool):
     _MD_EXTENSIONS: frozenset = frozenset({".md", ".mdx"})
     _STRAIGHT_TO_CURLY: dict = str.maketrans({'"': '\u201c', '\u201c': '"', '\u201d': '"',
                                                "'": '\u2018', '\u2018': "'", '\u2019': "'"})
+
+    accepts_tool_callback_context = True
 
     def __init__(
         self,
@@ -1980,9 +1995,10 @@ class EditFileTool(Tool):
         new_str: Optional[str] = inputs.get("new_string")
         replace_all: bool = bool(inputs.get("replace_all", False))
 
+        conditional_writes = self.enable_conditional_writes or _conditional_file_call("edit_file", inputs, kwargs)
         persistent_condition = (
             kwargs.pop("_persistent_conditional_write", None)
-            if self.enable_conditional_writes
+            if conditional_writes
             else None
         )
         persistent_expected_hash = None
@@ -2038,7 +2054,7 @@ class EditFileTool(Tool):
 
         is_unc = _is_unc_path(file_path)
         file_exists = os.path.exists(file_path) if not is_unc else True
-        if self.enable_conditional_writes and not file_exists and _FILE_READ_REGISTRY.get(file_path) is not None:
+        if conditional_writes and not file_exists and _FILE_READ_REGISTRY.get(file_path) is not None:
             _FILE_READ_REGISTRY.pop(file_path, None)
             return ToolOutput(
                 success=False,
@@ -2067,7 +2083,7 @@ class EditFileTool(Tool):
                     )
             fs_operation = self.operation.fs()
             conditional_supported = getattr(fs_operation, "supports_conditional_write", False) is True
-            if self.enable_conditional_writes and not conditional_supported:
+            if conditional_writes and not conditional_supported:
                 return ToolOutput(
                     success=False,
                     error="Conditional writes are not supported by the configured filesystem backend.",
@@ -2076,7 +2092,7 @@ class EditFileTool(Tool):
                 "prepend_newline": False,
                 "create_if_not_exist": True,
             }
-            if self.enable_conditional_writes:
+            if conditional_writes:
                 create_kwargs["options"] = (
                     {"expected_content_sha256": persistent_expected_hash}
                     if persistent_expected_hash is not None
@@ -2085,7 +2101,7 @@ class EditFileTool(Tool):
             write_res = await fs_operation.write_file(file_path, new_str, **create_kwargs)
             if write_res.code != StatusCode.SUCCESS.code:
                 if (
-                    self.enable_conditional_writes
+                    conditional_writes
                     and write_res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code
                 ):
                     return ToolOutput(
@@ -2158,7 +2174,7 @@ class EditFileTool(Tool):
         # ---- External modification check (timestamp + size dual check) -----------
         if not is_unc and (read_state.mtime_ns != current_mtime or read_state.size_bytes != current_size):
             _FILE_READ_REGISTRY.pop(file_path, None)
-            if self.enable_conditional_writes:
+            if conditional_writes:
                 return ToolOutput(
                     success=False,
                     data={"status": "version_conflict"},
@@ -2246,7 +2262,7 @@ class EditFileTool(Tool):
             "prepend_newline": False,
         }
         conditional_supported = getattr(self.operation.fs(), "supports_conditional_write", False) is True
-        if self.enable_conditional_writes and not conditional_supported:
+        if conditional_writes and not conditional_supported:
             return ToolOutput(
                 success=False,
                 error="Conditional writes are not supported by the configured filesystem backend.",
@@ -2260,7 +2276,7 @@ class EditFileTool(Tool):
         write_res = await self.operation.fs().write_file(file_path, new_content, **write_kwargs)
         if write_res.code != StatusCode.SUCCESS.code:
             if (
-                self.enable_conditional_writes
+                conditional_writes
                 and write_res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code
             ):
                 return ToolOutput(

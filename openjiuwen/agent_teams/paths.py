@@ -15,11 +15,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import Callable
 from contextvars import ContextVar, Token
 from pathlib import Path
 
 _configured_openjiuwen_home: Path | None = None
 _configured_global_skills_dir: Path | None = None
+_organization_workspace_root: Callable[[str], Path | None] | None = None
 _task_openjiuwen_home: ContextVar[Path | None] = ContextVar("task_openjiuwen_home", default=None)
 
 
@@ -199,8 +201,32 @@ def organization_home(organization_id: str) -> Path:
     return get_openjiuwen_home() / ".organizations" / safe_path_segment(organization_id)
 
 
+def set_process_org_workspace_root_resolver(resolver: Callable[[str], Path | None] | None) -> None:
+    """Select the shared filesystem root for a distributed organization session."""
+    global _organization_workspace_root
+    _organization_workspace_root = resolver
+
+
+def organization_shared_workspace_root(session_id: str) -> Path | None:
+    if _organization_workspace_root is None:
+        return None
+    return _organization_workspace_root(session_id)
+
+
 def organization_workspace_dir(organization_id: str, session_id: str) -> Path:
     """Return the session-scoped shared workspace for an organization."""
+    root = organization_shared_workspace_root(session_id)
+    if root is not None:
+        if not session_id or not root.is_absolute() or not root.is_dir():
+            raise ValueError("distributed organization requires an existing absolute workspace root and session ID")
+        if not organization_id or safe_path_segment(organization_id) != organization_id:
+            raise ValueError("invalid organization workspace ID")
+        root = root.resolve()
+        session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        directory = root / session_key / organization_id
+        if directory.resolve() != directory:
+            raise ValueError("shared organization workspace cannot be reached through a symlink")
+        return directory
     return organization_home(organization_id) / "sessions" / _safe_segment(session_id) / "organization-workspace"
 
 

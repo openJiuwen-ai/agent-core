@@ -13,6 +13,7 @@ from openjiuwen.core.foundation.llm.schema.message import ToolMessage
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 from openjiuwen.harness.prompts import PromptSection
 from openjiuwen.harness.rails.base import DeepAgentRail
+from openjiuwen.harness.tools.filesystem import FILE_TOOL_CONDITIONAL_WRITE
 
 
 class OrganizationWorkspaceRail(DeepAgentRail):
@@ -96,8 +97,11 @@ class OrganizationWorkspaceRail(DeepAgentRail):
                 self._reject(ctx, f"Organization file '{relative}' is locked")
                 return
             ctx.extra[self._LOCK_KEY] = (relative, holder)
+        if self._manager.shared:
+            ctx.extra[FILE_TOOL_CONDITIONAL_WRITE] = tool_name, path
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        ctx.extra.pop(FILE_TOOL_CONDITIONAL_WRITE, None)
         inputs = cast(ToolCallInputs, ctx.inputs)
         lock_info = ctx.extra.pop(self._LOCK_KEY, None)
         try:
@@ -118,6 +122,7 @@ class OrganizationWorkspaceRail(DeepAgentRail):
     async def on_tool_exception(self, ctx: AgentCallbackContext) -> None:
         """Release a file lock when the underlying write tool fails."""
 
+        ctx.extra.pop(FILE_TOOL_CONDITIONAL_WRITE, None)
         lock_info = ctx.extra.pop(self._LOCK_KEY, None)
         if lock_info is not None:
             relative, holder = lock_info
