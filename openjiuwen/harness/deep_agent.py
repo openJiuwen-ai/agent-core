@@ -194,15 +194,20 @@ def _classify_round_error(exc: BaseException) -> str:
     from falling back to ``service_unavailable``.
     """
     visited: set[int] = set()
-    exc_to_check: Optional[BaseException] = exc
-    while exc_to_check is not None and id(exc_to_check) not in visited:
+    pending: list[BaseException] = [exc]
+    while pending:
+        exc_to_check = pending.pop()
+        if id(exc_to_check) in visited:
+            continue
         visited.add(id(exc_to_check))
         if _has_rate_limit_signal(exc_to_check):
             return "rate_limit"
         cause = getattr(exc_to_check, "__cause__", None)
+        if cause is not None:
+            pending.append(cause)
         context = getattr(exc_to_check, "__context__", None)
-        # Prefer explicit cause, fall back to implicit context.
-        exc_to_check = cause if cause is not None else context
+        if context is not None and context is not cause:
+            pending.append(context)
     return "round_execution_error"
 
 

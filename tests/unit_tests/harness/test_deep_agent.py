@@ -2243,6 +2243,16 @@ def test_classify_round_error_follows_context_chain() -> None:
     assert _classify_round_error(wrapped) == "rate_limit"
 
 
+def test_classify_round_error_checks_context_even_when_cause_exists() -> None:
+    """If __cause__ does not contain the signal, __context__ is still checked."""
+    cause = RuntimeError("unrelated cause")
+    context = RuntimeError("upstream rate_limit")
+    wrapped = RuntimeError("round failed")
+    wrapped.__cause__ = cause
+    wrapped.__context__ = context
+    assert _classify_round_error(wrapped) == "rate_limit"
+
+
 def test_classify_round_error_handles_circular_chain() -> None:
     """Circular exception chains must not cause an infinite loop."""
     first = RuntimeError("first")
