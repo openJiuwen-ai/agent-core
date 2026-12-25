@@ -18,6 +18,10 @@ files:
 - tests/unit_tests/agent_teams/tools/test_swarmflow_locales.py
 designs: []
 design_note: 移植用户已在当前会话确认的本地外部专家补丁；本仓未新建独立 D，未将外部文档标识冒充已登记设计。
+migration_source: .agents/agent-docs/features/F_20261214_1055_swarmflow-external-expert-workers.md
+migration_revision: 66d288902fbe1ab8efa252830ea83a732feedf1f
+migration_blob: 998e6890303da0c09272ac0f0eefa407b754d435
+migration_sha256: b6cccff4a4417754283c3f4401e019a268254af0605b05d675653216d2212a65
 ---
 
 # Swarmflow 外部运行时专家执行
@@ -26,7 +30,7 @@ design_note: 移植用户已在当前会话确认的本地外部专家补丁；�
 
 - 日期：2026-12-14。
 - 契约：[S_18](../specs/agent_teams/S_18_swarmflow-engine-and-worker.md)，专家 worker 不变量 9。
-- 历史决策：[F_118](agent_teams/F_118_swarmflow-agent-template-expert-worker.md)。仅替代外部专家暂不支持的阶段限制，保留原生专家、成员校验、参数互斥和 journal 签名语义；历史验证事实不改写。
+- 历史决策：[F_118](F_20261014_swarmflow-agent-template-expert-worker.md)。仅替代外部专家暂不支持的阶段限制，保留原生专家、成员校验、参数互斥和 journal 签名语义；历史验证事实不改写。
 - 实施范围：单次 worker、多轮 avatar、外部 CLI 配置/技能合并、专家 persona、SDK 门禁、进度身份、模型首锁、缓存重放及 fork 接线。移植目标是当前 agent-core 源码，不复制安装包整文件、不改变依赖版本。
 
 ## 实际实现与决策

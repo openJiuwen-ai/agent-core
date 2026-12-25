@@ -164,7 +164,7 @@ author_email: chengshuo5@huawei.com
 
    **恢复与多轮**：journal 保存不含部署凭据的 `worker_identity`。缓存读取前按当前目录重新核验模板来源、绑定上下文、修订、CLI 与模型身份；不可验证的旧专家记录要求新 run，普通 worker 记录保持兼容。重放成功记录或保留已打开的专家会话时锁定身份；首轮失败后，原生会话和已提交的外部会话仍保留身份，未提交的外部会话可由后端丢弃，后续 send/notify 不得切换；同一会话串行发送。fork 继承引用、独立建锁，三方分支延迟到实际发送预检后物化，重试复用已确认的分支指针。尚无运行态的空会话允许先 fork，真实发送再校验。
 
-   实现与离线验证见 [F_20261222_1722_swarmflow-expert-catalog-targets](../../features/F_20261222_1722_swarmflow-expert-catalog-targets.md)。
+   实现与离线验证见 [F_20261222_1722_swarmflow-expert-catalog-targets](../../feature-impl/F_20261222_1722_swarmflow-expert-catalog-targets.md)。
 
 
 ## Resume Journal 持久化（`run_swarmflow`）
