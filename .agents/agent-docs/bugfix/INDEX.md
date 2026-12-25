@@ -203,6 +203,7 @@ generated: true
 | [B_20261127_1146_browser-screenshots-reach-model](harness/B_20261127_1146_browser-screenshots-reach-model.md) | B | Browser screenshots never reached vision models | AlbertYulius | 无独立 D：No design covers this fix. The bug was found while planning the Responses API work (issue |
 | [B_20261203_1653_empty-text-provider-boundary](core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
 | [B_20261204_1124_affinity-stream-usage](core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
+| [B_20261224_2015_openai-loop-client-pooling](openjiuwen/core/foundation/llm/B_20261224_2015_openai-loop-client-pooling.md) | B | OpenAI 异步客户端跨事件循环复用 | yangzequ | 无独立 D：修复既有异步 HTTP 连接生命周期与事件循环归属问题，沿用 Responses 的连接身份和循环隔离设计，无独立设计文档。 |
 
 <a id="module-core-foundation-llm-model_clients"></a>
 

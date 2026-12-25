@@ -78,6 +78,7 @@ from openjiuwen.core.foundation.llm.utils.request_encoding import create_encodin
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import json_arguments, sanitize_chat_request
 from openjiuwen.core.foundation.llm.utils.responses_transport import SharedResponsesClients
+from openjiuwen.core.foundation.llm.utils.shared_loop_clients import SharedLoopClients
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -414,19 +415,28 @@ def _parse_gateway_stream_line(
     )
 
 
+async def _close_async_openai_client(client: "openai.AsyncOpenAI") -> bool:
+    """Close an SDK client on the loop that owns its connections."""
+    try:
+        await client.close()
+    except Exception as exc:
+        logger.warning("Error closing cached AsyncOpenAI client: %s", exc)
+        return False
+    return True
+
+
 class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
     """OpenAI API client supporting GPT models and OpenAI-compatible services."""
     __client_name__ = [ProviderType.OpenAI.value]
     _PROTECTED_HEADERS = PROTECTED_HEADERS
     _MODEL_PARAM_RULES: tuple[ModelParamRule, ...] = _DEFAULT_MODEL_PARAM_RULES
 
-    # Process-wide cache of long-lived ``AsyncOpenAI`` clients, bucketed by
-    # tenant/connection config so different api_key/api_base never share a
-    # client. Each cached client keeps its own httpx keep-alive connection pool
-    # alive, so cache hits reuse established connections (no per-request
-    # build/close). Shared across subclasses (OpenRouter/DashScope/DeepSeek) on
-    # purpose: one cache per process.
-    _client_cache: Dict[Tuple, "openai.AsyncOpenAI"] = {}
+    # Async HTTP connections belong to their owner loop. Share across model
+    # instances and subclasses only within the same connection identity and loop.
+    _client_cache: SharedLoopClients["openai.AsyncOpenAI"] = SharedLoopClients(
+        _close_async_openai_client,
+        lambda client: client.is_closed(),
+    )
     # The Responses-mode cache, the one ResponsesModelClient holds. Both classes key
     # it by the same ``connection_key``, so ``aclose``/``aclose_connections``
     # here keep closing the Responses clients for a config as well.
@@ -1170,14 +1180,8 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         if not self._use_shared_client():
             return self._build_async_openai_client(timeout=timeout)
 
-        # Shared path: build once per tenant/connection identity and reuse.
-        # Building is fully synchronous (no ``await``), so under a single-threaded
-        # asyncio event loop the get/build/set below is atomic and needs no lock.
-        key = self._client_cache_key()
-        client = self._client_cache.get(key)
-        if client is None:
+        def build() -> "openai.AsyncOpenAI":
             client = self._build_async_openai_client()
-            self._client_cache[key] = client
             llm_logger.info(
                 "Created shared long-lived AsyncOpenAI client.",
                 event_type=LogEventType.LLM_CALL_START,
@@ -1185,7 +1189,9 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 max_retries=0,
                 metadata=_async_client_log_context(client),
             )
-        return client
+            return client
+
+        return self._client_cache.get_or_create(self._client_cache_key(), build)
 
     def _build_async_openai_client(self, timeout: Optional[float] = None) -> "openai.AsyncOpenAI":
         """Build a fresh ``AsyncOpenAI`` client with its own httpx connection pool."""
@@ -1240,15 +1246,19 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         hot path: it tears down the shared client that other in-flight calls
         rely on. Covers both the Chat and the Responses caches.
         """
-        clients = list(cls._client_cache.values())
-        cls._client_cache.clear()
-
-        for client in clients:
-            try:
-                await client.close()
-            except Exception as e:  # pragma: no cover - defensive cleanup
-                logger.warning(f"Error closing cached AsyncOpenAI client: {e}")
+        await cls._client_cache.aclose()
         await cls._responses_client_cache.aclose()
+
+    @classmethod
+    async def aclose_current_loop(cls) -> None:
+        """Close only the Chat and Responses clients owned by this event loop."""
+        await cls._client_cache.aclose_current_loop()
+        await cls._responses_client_cache.aclose_current_loop()
+
+    @classmethod
+    def close_tasks_for_loop(cls, loop: asyncio.AbstractEventLoop) -> set[asyncio.Task]:
+        """Return model-client close tasks to preserve while the host cancels its loop tasks."""
+        return cls._client_cache.close_tasks_for_loop(loop) | cls._responses_client_cache.close_tasks_for_loop(loop)
 
     @classmethod
     async def aclose_connections(cls, configs: Iterable[ModelClientConfig]) -> None:
@@ -1260,22 +1270,12 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         removed/changed), so unrelated cached clients (used by other components
         sharing this process-wide cache) are never disturbed.
 
-        Closing is immediate even if a call is in flight: a model the user
-        removed should stop consuming tokens at once. An in-flight request on a
+        Closing runs on each client's owner loop even if a call is in flight. An in-flight request on a
         closed client surfaces as a normal model-call failure. ModelAnomalyDetectionRail
         may retry it when no user-visible output has been written.
         """
         keys = {cls.connection_key(cfg) for cfg in configs}
-        closed = 0
-        for key in keys:
-            client = cls._client_cache.pop(key, None)
-            if client is None:
-                continue
-            try:
-                await client.close()
-                closed += 1
-            except Exception as e:  # pragma: no cover - defensive cleanup
-                logger.warning(f"Error closing AsyncOpenAI client: {e}")
+        closed = await cls._client_cache.aclose(keys)
         if closed:
             logger.info(f"Closed {closed} AsyncOpenAI client(s) for removed/updated model config")
 
