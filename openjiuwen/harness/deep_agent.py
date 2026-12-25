@@ -5095,6 +5095,15 @@ class DeepAgent(BaseAgent):
                     )
                 )
 
+            if is_resume_input and result.get("result_type") != "interrupt":
+                next_work = self._build_resume_follow_up_work(
+                    work=work,
+                    result=result,
+                    session=session,
+                    coordinator=coordinator,
+                    controller=controller,
+                )
+
             self.save_state(session)
             self.clear_state(session)
             proposal_succeeded = True
@@ -5162,6 +5171,48 @@ class DeepAgent(BaseAgent):
                 self._moa_scope_owner.inherit_work(work, next_work)
             return next_work
         return None
+
+    def _build_resume_follow_up_work(
+        self,
+        *,
+        work: RoundWorkItem,
+        result: Dict[str, Any],
+        session: Session,
+        coordinator: Any,
+        controller: Any,
+    ) -> Optional[RoundWorkItem]:
+        """Consume follow-ups (e.g. evolution self-check) enqueued after a resumed round completes."""
+        pending_follow_ups = controller.drain_follow_up()
+        if not pending_follow_ups:
+            return None
+        coordinator.increment_iteration()
+        coordinator.set_last_result(result)
+        state = self.load_state(session)
+        state.stop_condition_state = coordinator.get_state()
+        state.pending_follow_ups.extend(pending_follow_ups)
+        self.save_state(session, state)
+
+        if result.get("result_type") == "interrupt" or work.kind == "goal":
+            return None
+        if coordinator.is_aborted or not coordinator.should_continue():
+            return None
+
+        state = self.load_state(session)
+        if not state.pending_follow_ups:
+            return None
+        query = state.pending_follow_ups.pop(0)
+        self.save_state(session, state)
+        inputs = copy.deepcopy(work.inputs)
+        inputs["query"] = query
+        next_work = RoundWorkItem.user(
+            request_id=work.request_id,
+            inputs=inputs,
+            is_follow_up=True,
+            reset_loop=False,
+        )
+        if self._moa_scope_owner is not None:
+            self._moa_scope_owner.inherit_work(work, next_work)
+        return next_work
 
     @property
     def phase(self) -> InteractionPhase:
