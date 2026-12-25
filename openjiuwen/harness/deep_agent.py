@@ -7,6 +7,7 @@ import asyncio
 import copy
 import dataclasses
 import os
+import re
 import sys
 import uuid
 from contextlib import AbstractAsyncContextManager, suppress
@@ -99,36 +100,6 @@ from openjiuwen.harness.task_loop.task_loop_event_handler import (
 )
 from openjiuwen.harness.tools import SessionToolkit, is_free_search_enabled, is_paid_search_enabled
 
-# Signals used to detect rate-limit errors that have been folded into a generic
-# ``round_execution_error`` exception.  We check the exception type name, message
-# and the full ``__cause__`` chain so that wrapped 429/rate_limit errors are
-# still recognized.
-_RATE_LIMIT_ERROR_SIGNALS = (
-    "rate_limit",
-    "ratelimit",
-    "rate limit",
-    "too many requests",
-    "429",
-)
-
-
-def _classify_round_error(exc: BaseException) -> str:
-    """Classify an interaction round failure into a structured error code.
-
-    The primary use case is to recover the original ``rate_limit`` cause from
-    round-level ``except Exception`` wrappers, preventing downstream consumers
-    from falling back to ``service_unavailable``.
-    """
-    exc_to_check: Optional[BaseException] = exc
-    while exc_to_check is not None:
-        exc_type_name = type(exc_to_check).__name__.lower()
-        exc_str = str(exc_to_check).lower()
-        combined = f"{exc_type_name} {exc_str}"
-        if any(signal in combined for signal in _RATE_LIMIT_ERROR_SIGNALS):
-            return "rate_limit"
-        exc_to_check = getattr(exc_to_check, "__cause__", None)
-    return "round_execution_error"
-
 from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.schema.interaction import (
@@ -178,6 +149,62 @@ from openjiuwen.harness.resources.extension_resolver import (
 from openjiuwen.harness.schema.build_context import BuildContext
 from openjiuwen.harness.schema.extension_spec import AgentTemplateSpec, PluginSpec
 from openjiuwen.harness.workspace.workspace import Workspace
+
+# Signals used to detect rate-limit errors that have been folded into a generic
+# ``round_execution_error`` exception.  We check the exception type name, message
+# and the full ``__cause__`` / ``__context__`` chain so that wrapped 429/rate_limit
+# errors are still recognized.
+_RATE_LIMIT_SUBSTR_SIGNALS = (
+    "rate_limit",
+    "ratelimit",
+    "rate limit",
+    "too many requests",
+)
+
+
+def _has_rate_limit_signal(exc: BaseException) -> bool:
+    """Check whether an exception or its message contains rate-limit signals.
+
+    The string signals are matched with substring search.  The integer 429 is
+    matched with word-boundary semantics to avoid false positives such as
+    ``1429`` or ``4290``.
+    """
+    exc_type_name = type(exc).__name__.lower()
+    exc_str = str(exc).lower()
+    combined = f"{exc_type_name} {exc_str}"
+    if any(signal in combined for signal in _RATE_LIMIT_SUBSTR_SIGNALS):
+        return True
+    # Match "429" only as a standalone token (surrounded by non-digits or
+    # string boundaries) to avoid mis-classifying unrelated numeric codes.
+    if "429" in combined:
+        for match in re.finditer(r"429", combined):
+            start, end = match.start(), match.end()
+            if (start == 0 or not combined[start - 1].isdigit()) and (
+                end == len(combined) or not combined[end].isdigit()
+            ):
+                return True
+    return False
+
+
+def _classify_round_error(exc: BaseException) -> str:
+    """Classify an interaction round failure into a structured error code.
+
+    The primary use case is to recover the original ``rate_limit`` cause from
+    round-level ``except Exception`` wrappers, preventing downstream consumers
+    from falling back to ``service_unavailable``.
+    """
+    visited: set[int] = set()
+    exc_to_check: Optional[BaseException] = exc
+    while exc_to_check is not None and id(exc_to_check) not in visited:
+        visited.add(id(exc_to_check))
+        if _has_rate_limit_signal(exc_to_check):
+            return "rate_limit"
+        cause = getattr(exc_to_check, "__cause__", None)
+        context = getattr(exc_to_check, "__context__", None)
+        # Prefer explicit cause, fall back to implicit context.
+        exc_to_check = cause if cause is not None else context
+    return "round_execution_error"
+
 
 # Events bridged to the inner ReActAgent.
 _BRIDGE_EVENTS = frozenset(

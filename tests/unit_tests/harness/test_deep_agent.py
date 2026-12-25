@@ -2220,12 +2220,42 @@ def test_classify_round_error_detects_rate_limit_in_message() -> None:
     assert _classify_round_error(RuntimeError("openai api error: status 429, rate limit")) == "rate_limit"
 
 
+def test_classify_round_error_detects_rate_limit_in_type_name() -> None:
+    """Exception class names containing rate_limit signals are classified as rate_limit."""
+    class RateLimitExceededError(RuntimeError):
+        pass
+    assert _classify_round_error(RateLimitExceededError("upstream refused")) == "rate_limit"
+
+
 def test_classify_round_error_follows_cause_chain() -> None:
     """Rate-limit cause nested via exception chaining is still detected."""
     cause = RuntimeError("upstream rate_limit")
     wrapped = RuntimeError("round failed")
     wrapped.__cause__ = cause
     assert _classify_round_error(wrapped) == "rate_limit"
+
+
+def test_classify_round_error_follows_context_chain() -> None:
+    """Rate-limit cause nested via exception context is still detected."""
+    cause = RuntimeError("upstream rate_limit")
+    wrapped = RuntimeError("round failed")
+    wrapped.__context__ = cause
+    assert _classify_round_error(wrapped) == "rate_limit"
+
+
+def test_classify_round_error_handles_circular_chain() -> None:
+    """Circular exception chains must not cause an infinite loop."""
+    first = RuntimeError("first")
+    second = RuntimeError("second")
+    first.__cause__ = second
+    second.__cause__ = first
+    assert _classify_round_error(first) == "round_execution_error"
+
+
+def test_classify_round_error_rejects_embedded_429_numbers() -> None:
+    """Numeric codes like 1429 or 4290 must not be mistaken for HTTP 429."""
+    assert _classify_round_error(RuntimeError("error code 1429")) == "round_execution_error"
+    assert _classify_round_error(RuntimeError("error code 4290")) == "round_execution_error"
 
 
 def test_classify_round_error_falls_back_to_round_execution_error() -> None:
