@@ -23,6 +23,12 @@ author_email: yangzequ1@huawei.com
 
 ## 范围 / 边界
 
+### 宿主侧任务管理
+
+- 宿主通过 `DeepAgent.set_background_task_state_callback` 订阅当前交互的状态变更。显式开启 `allow_manual` 后，前台进程及管道就绪才产生候选。手动交接和自动阈值由同一次等待决定，保留原 PID、计时、输出和硬截止。手动额度不足保留前台执行。
+- `list_background_tasks` 同时返回候选和已交接任务。状态回调只标明变化类型，不传任务详情；宿主按需重读完整快照。终态在进程清理结束时登记，与回执确认、完成通知和句柄释放分开。
+- `remove_background_task(task_id)` 只删除当前交互中指定的已结束记录。删除成功返回 `True` 并发出一次 `removed` 状态变化。运行中、其他会话或已不存在的记录返回 `False`，不触发推送。后续通知投递不得恢复已删除记录。
+
 ### 工具后台策略声明
 
 - `ToolCard.background` 是框架内部配置，不改变 `ToolInfo` 或模型的调用参数。旧卡片可省略此字段，默认值为 `allow_background=False`、`allow_auto_background=False`、`auto_background_after_ms=60000`、`excerpt_max_chars=4000`。本地 Bash / PowerShell 卡片同时开启 `allow_background` 与 `allow_auto_background`。

@@ -235,8 +235,8 @@ async def test_background_wakeup_respects_approval_after_round_failure(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dedicated_reader", [False, True])
-async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_path, dedicated_reader):
+@pytest.mark.parametrize(("dedicated_reader", "manual"), [(False, False), (True, False), (True, True)])
+async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_path, dedicated_reader, manual):
     await Runner.start()
     react = make_step_agent("idle-background-test", enable_iteration_checkpoint=False)
     agent = DeepAgent(react.card).configure(DeepAgentConfig(enable_task_loop=True, completion_timeout=8))
@@ -255,7 +255,7 @@ async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_pa
         create_tool_call_response(bash.card.name, json.dumps({
             "command": subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command),
             "workdir": str(tmp_path), "shell_type": "cmd" if os.name == "nt" else "sh",
-            "run_in_background": True, "timeout": 10,
+            "run_in_background": not manual, "timeout": 10,
         })),
         create_text_response("Task launched."),
         create_text_response("The task has finished."),
@@ -268,11 +268,24 @@ async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_pa
         await session.pre_run(inputs={})
         await agent.start(session=session)
         react.ability_manager.add_ability(bash.card, bash)
+        if manual:
+            updates = asyncio.Queue()
+            agent.set_background_task_state_callback(updates.put_nowait, allow_manual=True)
         old_reader = await agent.attach_output()
         assert old_reader is not None
         await agent.send_input(SendInputRequest(request_id="turn-A", inputs={"query": "Run a local job."}))
         chunks = []
         async with asyncio.timeout(12):
+            if manual:
+                update = await updates.get()
+                assert update.kind == "candidate"
+                [candidate] = agent.list_background_tasks().candidates
+                call_id = candidate.tool_call_id
+                assert (await agent.move_to_background("stale", [call_id]))[call_id] == ("unavailable", None)
+                moved = await agent.move_to_background(candidate.origin_turn_id, [call_id])
+                [running] = agent.list_background_tasks().tasks
+                assert moved[call_id] == ("backgrounded", running.task_id)
+                assert agent.has_background_work()
             iterator = aiter(old_reader)
             while True:
                 chunk = await anext(iterator)
@@ -283,6 +296,12 @@ async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_pa
             if dedicated_reader:
                 await asyncio.wait_for(woke.wait(), 3)
                 assert len(llm.call_history) == 2
+                if manual:
+                    [finished] = agent.list_background_tasks().tasks
+                    assert finished.status == "completed" and finished.task_id == running.task_id
+                    assert agent.remove_background_task(finished.task_id)
+                    assert not agent.remove_background_task(finished.task_id)
+                    assert not agent.list_background_tasks().tasks and agent.has_pending_background_notices()
                 assert await agent.attach_output(background_request_id="bg-system-a") is None
                 await anext(iterator, None)
                 await old_reader.close(abort_active_round=False)

@@ -5,6 +5,7 @@
 
 import asyncio
 import codecs
+import time
 from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -53,6 +54,7 @@ class ManagedShellRun:
 
     def __init__(self, excerpt_max_chars: int, *, keep_foreground_output: bool = False) -> None:
         self.started: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        self.started_at: int | None = None
         self._collectors: tuple[asyncio.Task, ...] = ()
         self._foreground: dict[str, list[str]] | None = (
             {"stdout": [], "stderr": []} if keep_foreground_output else None
@@ -88,6 +90,7 @@ class ManagedShellRun:
             asyncio.create_task(process.wait()),
         )
         try:
+            self.started_at = time.time_ns() // 1_000_000
             self.started.set_result(asyncio.get_running_loop().time())
             await asyncio.wait(self._collectors)
             for task in self._collectors:

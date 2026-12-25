@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Integration tests for the enhanced BashTool."""
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import pytest_asyncio
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.sys_operation import SysOperationCard, OperationMode, LocalWorkConfig
 from openjiuwen.core.sys_operation.cwd import set_workspace
+from openjiuwen.core.sys_operation.shell_process_registry import SHELL_PROCESS_REGISTRY
 from openjiuwen.harness.tools import BashTool
 
 
@@ -172,9 +174,14 @@ async def test_background_pid(sys_op) -> None:
     tool = BashTool(sys_op)
     cmd = "ping -n 5 127.0.0.1 > nul" if os.name == "nt" else "sleep 5"
     res = await tool.invoke({"command": cmd, "run_in_background": True})
-    assert res.success is True
-    assert isinstance(res.data["pid"], int)
-    assert res.data["pid"] > 0
+    try:
+        assert res.success is True
+        assert isinstance(res.data["pid"], int)
+        assert res.data["pid"] > 0
+    finally:
+        if receipt := getattr(res, "ownership_receipt", None):
+            stopped, reason = await asyncio.to_thread(SHELL_PROCESS_REGISTRY.stop_background, receipt)
+            assert stopped, reason
 
 
 # ── description parameter ────────────────────────────────────

@@ -10,7 +10,7 @@ import inspect
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -58,6 +58,9 @@ class ToolTask:
     tool_call_id: str
     origin_turn_id: str
     label: str
+    command: str = field(default="", kw_only=True, repr=False)
+    started_at: int | None = field(default=None, kw_only=True)
+    elapsed_ms: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,24 @@ class ToolTaskCompleted(ToolTask):
 
 
 ToolTaskCompletedCallback = Callable[[ToolTaskCompleted], Awaitable[None] | None]
+
+
+@dataclass(frozen=True)
+class TaskSnapshot:
+    """One session's visible jobs and separately addressable foreground calls."""
+
+    tasks: tuple[ToolTask, ...]
+    candidates: tuple[ToolTask, ...]
+
+
+@dataclass(frozen=True)
+class TaskUpdate:
+    """Host observation only. Model delivery still requires a written receipt."""
+
+    kind: Literal["candidate", "withdrawn", "task", "removed"]
+
+
+TaskStateCallback = Callable[[TaskUpdate], None]
 
 
 class BackgroundLaunch(ToolOutput):
@@ -134,6 +155,14 @@ class _Run:
     discarded: bool = False
     completion: ToolTaskCompleted | None = None
     delivery: asyncio.Task[None] | None = None
+    detach_signal: asyncio.Future[None] | None = None
+    handoff: asyncio.Future[str] | None = None
+
+    def elapsed_ms(self) -> int:
+        started = self.handle.shell.started
+        if not started.done() or started.cancelled():
+            return 0
+        return max(0, int((asyncio.get_running_loop().time() - started.result()) * 1000))
 
 
 class ToolRuntime:
@@ -152,6 +181,49 @@ class ToolRuntime:
         self._runs: dict[str, _Run] = {}
         self._terminal: OrderedDict[str, ToolTaskCompleted] = OrderedDict()
         self._generations: dict[str, int] = {}
+        self._state_callback: TaskStateCallback | None = None
+        self._manual = False
+
+    def set_task_state_callback(
+        self, callback: TaskStateCallback | None, *, allow_manual: bool = False,
+    ) -> None:
+        """Bind a nonblocking event sink. Only opted-in hosts can detach foreground calls."""
+        self._state_callback = callback
+        self._manual = callback is not None and allow_manual
+
+    def _emit(self, update: TaskUpdate) -> None:
+        if self._state_callback is not None:
+            try:
+                self._state_callback(update)
+            except Exception:
+                logger.exception("Background task state callback failed")
+
+    def list_tasks(self, session_id: str) -> TaskSnapshot:
+        """Capture state in the owning loop, including results awaiting model delivery."""
+        tasks, candidates = [], []
+        for run in self._runs.values():
+            if run.task.session_id != session_id:
+                continue
+            if run.detached and run.completion is None:
+                tasks.append(replace(run.task, elapsed_ms=run.elapsed_ms()))
+            elif run.detach_signal is not None and not run.discarded:
+                candidates.append(run.task)
+        tasks.extend(task for task in self._terminal.values() if task.session_id == session_id)
+        return TaskSnapshot(tuple(tasks), tuple(candidates))
+
+    def remove_finished_task(self, session_id: str, task_id: str) -> bool:
+        """Forget one terminal row without touching live jobs, receipts or notices."""
+        record = self._terminal.get(task_id)
+        if record is None or record.session_id != session_id:
+            return False
+        del self._terminal[task_id]
+        self._emit(TaskUpdate("removed"))
+        return True
+
+    def _clear_terminal(self, session_id: str) -> None:
+        removed = [key for key, event in self._terminal.items() if event.session_id == session_id]
+        for key in removed:
+            del self._terminal[key]
 
     def set_task_completed_callback(self, callback: ToolTaskCompletedCallback | None) -> None:
         """Register the framework receiver used for subsequent calls."""
@@ -172,7 +244,11 @@ class ToolRuntime:
         if self._callback is None or not card.background.allow_background:
             return None
         policy = self.registry.get_policy(card.name)
-        if policy is None or self._foreground_wait(tool, policy, inputs) is None:
+        if policy is None:
+            return None
+        if self._foreground_wait(tool, policy, inputs) is None and not (
+            self._manual and process_tree_ownership_enabled()
+        ):
             return None
         resolve_timeout = getattr(tool, "get_background_timeout", None)
         return resolve_timeout(inputs) if callable(resolve_timeout) else None
@@ -183,34 +259,77 @@ class ToolRuntime:
             for run in self._runs.values()
         ) >= self._limit
 
-    @staticmethod
-    async def _should_detach(run: _Run, foreground_wait: float, hard_deadline: float) -> bool:
+    async def request_background(
+        self, session_id: str, turn_id: str, tool_call_ids: list[str],
+    ) -> dict[str, tuple[str, str | None]]:
+        """Signal only this turn's live calls and await their actual handoff decision."""
+        calls = {
+            run.task.tool_call_id: run for run in self._runs.values()
+            if run.task.session_id == session_id and run.task.origin_turn_id == turn_id
+        }
+        results = {}
+        pending = {}
+        for call_id in dict.fromkeys(tool_call_ids):
+            run = calls.get(call_id)
+            if not self._manual or not turn_id or run is None or run.discarded:
+                results[call_id] = ("unavailable", None)
+            elif run.detached:
+                results[call_id] = ("already_backgrounded", run.task.task_id)
+            elif run.handle.task.done() or run.handle.shell.command_finished:
+                results[call_id] = ("finished", None)
+            elif run.detach_signal is None:
+                results[call_id] = ("unavailable", None)
+            else:
+                if run.handoff is None:
+                    run.handoff = asyncio.get_running_loop().create_future()
+                    run.detach_signal.set_result(None)
+                pending[call_id] = (run, run.handoff)
+        for call_id, (run, decision) in pending.items():
+            status = await asyncio.shield(decision)
+            results[call_id] = (status, run.task.task_id if status == "backgrounded" else None)
+        return results
+
+    async def _should_detach(self, run: _Run, foreground_wait: float | None, hard_deadline: float) -> bool:
         task, shell = run.handle.task, run.handle.shell
         await asyncio.wait((task, shell.started), return_when=asyncio.FIRST_COMPLETED)
         if run.discarded or task.cancelled():
             raise asyncio.CancelledError
-        if not shell.started.done():
+        if not shell.started.done() or shell.started.cancelled():
             return False
 
         clock = asyncio.get_running_loop().time
-        if foreground_wait > 0:
-            foreground_deadline = shell.started.result() + foreground_wait
-            if hard_deadline <= foreground_deadline:
-                return False
-            # Ending the wait must not cancel invoke(). Recheck the clock
-            # because the event loop can fire timers slightly early.
-            while not task.done():
-                remaining = foreground_deadline - clock()
-                if remaining <= 0:
-                    break
-                await asyncio.wait((task,), timeout=remaining)
-            if run.discarded or task.cancelled():
-                raise asyncio.CancelledError
-            return not task.done() and not shell.command_finished and clock() < hard_deadline
+        run.task = replace(run.task, started_at=shell.started_at)
+        if run.explicit:
+            # Keep the receipt even for a fast explicit command, unless it timed out.
+            return task.result()[1] != "timed_out" if task.done() else clock() < hard_deadline
 
-        # Preserve the explicit receipt even if a very fast command already
-        # completed, except when the hard deadline won before handoff.
-        return task.result()[1] != "timed_out" if task.done() else clock() < hard_deadline
+        deadline = shell.started.result() + foreground_wait if foreground_wait else hard_deadline
+        manual = self._manual and run.task.origin_turn_id and process_tree_ownership_enabled()
+        if deadline >= hard_deadline and not manual:
+            return False
+        sid = run.task.session_id
+        if manual and not task.done() and not shell.command_finished:
+            run.detach_signal = asyncio.get_running_loop().create_future()
+            self._emit(TaskUpdate("candidate"))
+        while not task.done() and not shell.command_finished:
+            if run.discarded:
+                raise asyncio.CancelledError
+            now = clock()
+            if now >= hard_deadline:
+                return False
+            if run.handoff is not None:
+                if not self._at_capacity(sid):
+                    return True
+                # A refused manual handoff must leave the original foreground wait intact.
+                run.handoff.set_result("at_capacity")
+                run.handoff = None
+                run.detach_signal = asyncio.get_running_loop().create_future()
+            if now >= deadline:
+                return True
+            wait_for = (task, run.detach_signal) if run.detach_signal is not None else (task,)
+            await asyncio.wait(wait_for, timeout=min(deadline, hard_deadline) - now,
+                               return_when=asyncio.FIRST_COMPLETED)
+        return False
 
     @staticmethod
     async def _invoke(
@@ -254,8 +373,6 @@ class ToolRuntime:
         if callback is None or policy is None or self.background_timeout(tool, inputs) is None:
             return ToolOutput(success=False, error="Background execution is unavailable.")
         foreground_wait = self._foreground_wait(tool, policy, inputs)
-        if foreground_wait is None:
-            return ToolOutput(success=False, error="Background execution is unavailable.")
         session_id = exec_ctx.session.get_session_id()
         explicit = foreground_wait == 0
         if explicit and self._at_capacity(session_id):
@@ -265,7 +382,7 @@ class ToolRuntime:
         label = description if isinstance(description, str) and description else command.partition("\n")[0]
         identity = ToolTask(
             f"bg_{uuid4().hex}", session_id, self._generations.get(session_id, 0),
-            tool.card.name, tool_call_id, origin_turn_id, label[:60] or tool.card.name,
+            tool.card.name, tool_call_id, origin_turn_id, label[:60] or tool.card.name, command=command,
         )
         shell = ManagedShellRun(policy.excerpt_max_chars, keep_foreground_output=not explicit)
         hard_deadline = asyncio.get_running_loop().time() + exec_ctx.hard_timeout
@@ -274,7 +391,16 @@ class ToolRuntime:
         self._runs[identity.task_id] = run
         task.add_done_callback(lambda finished: self._finished(run, finished))
         try:
-            if not await self._should_detach(run, foreground_wait, hard_deadline):
+            try:
+                detach = await self._should_detach(run, foreground_wait, hard_deadline)
+            finally:
+                if run.detach_signal is not None:
+                    run.detach_signal = None
+                    if run.task.run_generation == self._generations.get(session_id, 0):
+                        self._emit(TaskUpdate("withdrawn"))
+            if not detach:
+                if run.handoff is not None:
+                    run.handoff.set_result("finished")
                 await asyncio.wait((task,))
                 if run.discarded:
                     raise asyncio.CancelledError
@@ -287,6 +413,9 @@ class ToolRuntime:
             # owns all cleanup until this point, including a capacity rejection.
             shell.discard_foreground_output()
             run.detached = True
+            self._record_state(run)
+            if run.handoff is not None:
+                run.handoff.set_result("backgrounded")
             self._publish_if_ready(run)
             return BackgroundLaunch(
                 success=True,
@@ -295,6 +424,8 @@ class ToolRuntime:
             )
         finally:
             if not run.detached:
+                if run.handoff is not None and not run.handoff.done():
+                    run.handoff.set_result("unavailable")
                 run.discarded = True
                 run.handle.cancel()
                 try:
@@ -302,6 +433,17 @@ class ToolRuntime:
                 finally:
                     shell.started.cancel()
                     self._runs.pop(identity.task_id, None)
+
+    def _record_state(self, run: _Run) -> None:
+        """Record a terminal row once, independently of later notification retirement."""
+        sid = run.task.session_id
+        if run.task.run_generation != self._generations.get(sid, 0):
+            return
+        if run.completion is not None:
+            self._terminal[run.task.task_id] = run.completion
+            if len(self._terminal) > _TERMINAL_CACHE_SIZE:
+                self._terminal.popitem(last=False)
+        self._emit(TaskUpdate("task"))
 
     def _finished(self, run: _Run, task: asyncio.Task[tuple[ToolOutput, TaskStatus]]) -> None:
         """Consume the task result even when the caller stopped waiting."""
@@ -319,9 +461,12 @@ class ToolRuntime:
             identity.task_id, identity.session_id, identity.run_generation, identity.tool_name,
             identity.tool_call_id, identity.origin_turn_id, identity.label,
             status, shell.exit_code, error, excerpt, truncated,
+            command=identity.command, started_at=shell.started_at, elapsed_ms=run.elapsed_ms(),
         )
+        if run.detached:
+            self._record_state(run)
         if status == "cancelled" and run.detached and not run.discarded:
-            self._retire(run, run.completion)
+            self._retire(run)
         else:
             self._publish_if_ready(run)
 
@@ -343,14 +488,12 @@ class ToolRuntime:
             logger.exception("Background tool completion callback failed for %s", event.task_id)
         finally:
             if not run.discarded:
-                self._retire(run, event)
+                self._retire(run)
 
-    def _retire(self, run: _Run, event: ToolTaskCompleted) -> None:
-        if self._runs.get(event.task_id) is run:
-            self._runs.pop(event.task_id)
-            self._terminal[event.task_id] = event
-            while len(self._terminal) > _TERMINAL_CACHE_SIZE:
-                self._terminal.popitem(last=False)
+    def _retire(self, run: _Run) -> None:
+        # Archiving happens at completion. Retiring a handle must never restore a deleted row.
+        if self._runs.get(run.task.task_id) is run:
+            self._runs.pop(run.task.task_id)
 
     def get_task(self, task_id: str) -> ToolTask | ToolTaskCompleted | None:
         """Return a detached task or its retained completion snapshot."""
@@ -408,12 +551,13 @@ class ToolRuntime:
         run = self._runs.get(task_id)
         if run is None or not run.detached:
             return "already_terminal" if task_id in self._terminal else "not_found"
-        if run.handle.task.done() or run.discarded:
-            if run.discarded:
+        if run.handle.task.done() or run.discarded or run.handle.shell.command_finished:
+            # The process may already have exited while its final cleanup is still pending.
+            if not run.handle.task.done():
                 await asyncio.wait((run.handle.task,))
             return "already_terminal"
         await self._stop((run,))
-        return "cancelled"
+        return "cancelled" if run.handle.task.cancelled() else "already_terminal"
 
     async def abort_turn(self, session_id: str, origin_turn_id: str | None = None) -> None:
         """Cancel only executions still owned by the foreground turn."""
@@ -428,12 +572,10 @@ class ToolRuntime:
     async def terminate_session(self, session_id: str) -> None:
         """Invalidate the generation and stop all foreground and detached executions."""
         self._generations[session_id] = self._generations.get(session_id, 0) + 1
-        for task_id, event in list(self._terminal.items()):
-            if event.session_id == session_id:
-                self._terminal.pop(task_id)
-        await self._stop(tuple(run for run in self._runs.values() if run.task.session_id == session_id), retain=False)
+        self._clear_terminal(session_id)
+        await self._stop(tuple(run for run in self._runs.values() if run.task.session_id == session_id))
 
-    async def _stop(self, runs: tuple[_Run, ...], *, retain: bool = True) -> None:
+    async def _stop(self, runs: tuple[_Run, ...]) -> None:
         pending = []
         for run in runs:
             run.discarded = True
@@ -448,10 +590,4 @@ class ToolRuntime:
                 await wait_for_cleanup(asyncio.gather(*pending, return_exceptions=True))
             finally:
                 for run in runs:
-                    task_id = run.task.task_id
-                    current_generation = self._generations.get(run.task.session_id, 0)
-                    keep_result = retain and run.detached and run.task.run_generation == current_generation
-                    if keep_result and run.completion is not None:
-                        self._retire(run, run.completion)
-                    elif self._runs.get(task_id) is run:
-                        self._runs.pop(task_id)
+                    self._retire(run)

@@ -155,6 +155,23 @@ async def abort(
 
 ---
 
+### 本地 Shell 后台任务
+
+宿主在 `await agent.start(...)` 后使用这些方法管理当前交互的本地 Bash 和 PowerShell。它们不注册为模型工具。
+
+| 方法 | 行为 |
+|---|---|
+| `set_background_task_state_callback(callback, *, allow_manual=False)` | 注册轻量同步回调，传入 `None` 解除注册。开启手动交接需要同时提供回调和 `allow_manual=True`。回调接收 `TaskUpdate`，耗时 I/O 由宿主另行调度。 |
+| `list_background_tasks()` | 返回完整 `TaskSnapshot`，包含已交接的 `tasks` 和仍在前台的 `candidates`。 |
+| `await move_to_background(turn_id, tool_call_ids)` | 按当前轮调用 ID 交接原进程。返回每个调用的状态和可用的任务 ID。关闭自动交接时仍可手动交接。容量不足时返回 `at_capacity`，调用继续前台执行。 |
+| `await cancel_background_task(task_id)` | 定向停止后台任务并等待清理。返回 `cancelled`、`already_terminal` 或 `not_found`。 |
+| `remove_background_task(task_id)` | 仅删除本次交互中指定的已结束任务记录。实际删除返回 `True`，否则返回 `False`。不终止进程，待发通知继续投递。 |
+| `has_background_work()` | 判断宿主是否仍需保留这次交互以执行后台任务或投递通知。 |
+
+接管后命令沿用原硬超时。运行时保存有限的终态和输出摘要。宿主在向用户展示命令、错误和摘要前，应校验访问权限并脱敏。
+
+---
+
 ### add_rail
 
 ```python
