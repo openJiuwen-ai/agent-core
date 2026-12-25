@@ -136,32 +136,32 @@ Session 的状态更新会递归合并字典，计量器先清空专用键，再
 - [F_08_browser-jev-handover](../../../feature-impl/F_20260923_browser-jev-handover.md)。任务内观察、动作准入与回退移交。
 - [F_12_browser-jev-shared-observation](../../../feature-impl/F_20260924_browser-jev-shared-observation.md)。读工具共享观察、证据和本地执行边界。
 - [F_13_browser-local-decision-loop](../../../feature-impl/F_20260925_browser-local-decision-loop.md)。以现有 PageState、phase 和回执形成局部决策闭环。
-- [F_15_browser-jev-decision-context](../../../features/harness/F_15_browser-jev-decision-context.md)。决策上下文、候选信息与失败移交。
-- [F_21_browser-decision-observation-handoff](../../../features/harness/F_21_browser-decision-observation-handoff.md)。固定 reader 观察和独立的候选准入。
-- [F_23_browser-reader-admission-and-stale-recovery](../../../features/harness/F_23_browser-reader-admission-and-stale-recovery.md)。过期观察的移交、定向刷新与来源保留。
-- [F_27_browser-local-intent-and-reader-decisions](../../../features/harness/F_27_browser-local-intent-and-reader-decisions.md)。局部意图、reader 绑定与同一请求的决策口径。
+- [F_15_browser-jev-decision-context](../../../feature-impl/F_20260929_browser-jev-decision-context.md)。决策上下文、候选信息与失败移交。
+- [F_21_browser-decision-observation-handoff](../../../feature-impl/F_20261013_browser-decision-observation-handoff.md)。固定 reader 观察和独立的候选准入。
+- [F_23_browser-reader-admission-and-stale-recovery](../../../feature-impl/F_20261013_browser-reader-admission-and-stale-recovery.md)。过期观察的移交、定向刷新与来源保留。
+- [F_27_browser-local-intent-and-reader-decisions](../../../feature-impl/F_20261014_browser-local-intent-and-reader-decisions.md)。局部意图、reader 绑定与同一请求的决策口径。
 
 ### 执行、回执与恢复
 
-- [F_16「Decisions and state」](../../../features/harness/F_16_browser-lean-guards.md#decisions-and-state)。当时的 lean 试验通过开关绕过 strict 购物车证明，并验证未派发与未知效果的区分。移除 strict 购物车证明协议和改用按进度预算属于原节记录的延期项。现行未派发与未知效果的判定见 [§4.2](#42-回执未决副作用与恢复)及[执行回执实现](../../../../../openjiuwen/harness/tools/browser_move/playwright_runtime/execution_journal.py)。
+- [F_16「Decisions and state」](../../../feature-impl/F_20260929_browser-lean-guards.md#decisions-and-state)。当时的 lean 试验通过开关绕过 strict 购物车证明，并验证未派发与未知效果的区分。移除 strict 购物车证明协议和改用按进度预算属于原节记录的延期项。现行未派发与未知效果的判定见 [§4.2](#42-回执未决副作用与恢复)及[执行回执实现](../../../../../openjiuwen/harness/tools/browser_move/playwright_runtime/execution_journal.py)。
 - [F_05_browser-task-integrity](../../../feature-impl/F_20260916_browser-task-integrity.md)。任务范围证据与目标归属、取消时停止执行者。
 - [F_10_browser-runtime-simplification](../../../feature-impl/F_20260924_browser-runtime-simplification.md)。可选 phase、明确回执和统一观察。
 - [F_11_browser-p0-closure](../../../feature-impl/F_20260924_browser-p0-closure.md)。可执行意图、恢复移交和终态事实。
-- [F_17_browser-runtime-reduction](../../../features/harness/F_17_browser-runtime-reduction.md)。简化运行门禁、局部移交和完成协议。
-- [F_18_browser-receipts-and-local-continuity](../../../features/harness/F_18_browser-receipts-and-local-continuity.md)。区分未执行与不确定执行，保留同任务连续性。
-- [F_22_browser-receipts-and-local-recovery](../../../features/harness/F_22_browser-receipts-and-local-recovery.md)。回执、来源绑定与本地恢复。
-- [F_24_browser-dispatch-facts-and-local-recovery](../../../features/harness/F_24_browser-dispatch-facts-and-local-recovery.md)。派发前失败与过期目标的恢复边界。
-- [F_25_browser-local-capabilities-and-recovery](../../../features/harness/F_25_browser-local-capabilities-and-recovery.md)。执行事实、现有截止时间和局部恢复。
+- [F_17_browser-runtime-reduction](../../../feature-impl/F_20261007_browser-runtime-reduction.md)。简化运行门禁、局部移交和完成协议。
+- [F_18_browser-receipts-and-local-continuity](../../../feature-impl/F_20261008_browser-receipts-and-local-continuity.md)。区分未执行与不确定执行，保留同任务连续性。
+- [F_22_browser-receipts-and-local-recovery](../../../feature-impl/F_20261013_browser-receipts-and-local-recovery.md)。回执、来源绑定与本地恢复。
+- [F_24_browser-dispatch-facts-and-local-recovery](../../../feature-impl/F_20261013_browser-dispatch-facts-and-local-recovery.md)。派发前失败与过期目标的恢复边界。
+- [F_25_browser-local-capabilities-and-recovery](../../../feature-impl/F_20261013_browser-local-capabilities-and-recovery.md)。执行事实、现有截止时间和局部恢复。
 - [F_30_browser-output-and-dispatch-contracts](../../../feature-impl/F_20261022_browser-output-and-dispatch-contracts.md)。结构化失败、阶段绑定、原语回执与注册能力。
 - [F_20261029_1852_optional-handoff-and-resume](../../../feature-impl/F_20261029_1852_optional-handoff-and-resume.md)。可选移交、恢复授权与调用退出清理。
 
 ### 完成与结果交付
 
 - [F_06_browser-execution-and-completion](../../../feature-impl/F_20260922_browser-execution-and-completion.md)。页面归属、结果证据与完成判定。
-- [F_19_browser-observation-first-results](../../../features/harness/F_19_browser-observation-first-results.md)。观察优先、外部输出契约与父 Agent 交付。
-- [F_26_browser-fact-handoff-and-stream-diagnostics](../../../features/harness/F_26_browser-fact-handoff-and-stream-diagnostics.md)。正常与异常输出的事实投影。
-- [F_28_browser-source-and-local-continuity](../../../features/harness/F_28_browser-source-and-local-continuity.md)。来源窗口、局部 phase 和可继续信息。
-- [F_29_browser-shared-state-and-source-delivery](../../../features/harness/F_29_browser-shared-state-and-source-delivery.md)。完整任务快照和保留来源交付。
+- [F_19_browser-observation-first-results](../../../feature-impl/F_20261008_browser-observation-first-results.md)。观察优先、外部输出契约与父 Agent 交付。
+- [F_26_browser-fact-handoff-and-stream-diagnostics](../../../feature-impl/F_20261014_browser-fact-handoff-and-stream-diagnostics.md)。正常与异常输出的事实投影。
+- [F_28_browser-source-and-local-continuity](../../../feature-impl/F_20261016_browser-source-and-local-continuity.md)。来源窗口、局部 phase 和可继续信息。
+- [F_29_browser-shared-state-and-source-delivery](../../../feature-impl/F_20261021_browser-shared-state-and-source-delivery.md)。完整任务快照和保留来源交付。
 
 ### 模型用量实施记录
 

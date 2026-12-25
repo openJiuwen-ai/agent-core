@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: cla@openjiuwen.com
+path_date: '2026-10-11'
+path_topic: react-iteration-limit
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_20_react-iteration-limit.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_20_react-iteration-limit.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 12f191e3ec67cfd3d1792a11c063b1dffef42e65
+  migration_sha256: 34f0db77160a5d0e06a23a46db6087fc5171ed4a374b3a3256abc00b8ab3593d
+- migration_source: .agents/agent-docs/features/harness/F_20_react-iteration-limit.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 12f191e3ec67cfd3d1792a11c063b1dffef42e65
+  migration_sha256: 34f0db77160a5d0e06a23a46db6087fc5171ed4a374b3a3256abc00b8ab3593d
+migration_source: .agents/agent-docs/features/harness/F_20_react-iteration-limit.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 12f191e3ec67cfd3d1792a11c063b1dffef42e65
+migration_sha256: 34f0db77160a5d0e06a23a46db6087fc5171ed4a374b3a3256abc00b8ab3593d
 ---
 
 # F_20 ReAct 迭代耗尽后的结构化结果

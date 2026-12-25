@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-11-12'
+path_topic: subagent-registration-event-bridge
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_28_subagent-registration-event-bridge.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_28_subagent-registration-event-bridge.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: bb9684ca95e41cdcaa632421406f273f7aed6b87
+  migration_sha256: 887b8b31a569e088d18c3d60aa3bd6d31b28d995400c0eab996a2396bbfef10c
+- migration_source: .agents/agent-docs/features/harness/F_28_subagent-registration-event-bridge.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: bb9684ca95e41cdcaa632421406f273f7aed6b87
+  migration_sha256: 887b8b31a569e088d18c3d60aa3bd6d31b28d995400c0eab996a2396bbfef10c
+migration_source: .agents/agent-docs/features/harness/F_28_subagent-registration-event-bridge.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: bb9684ca95e41cdcaa632421406f273f7aed6b87
+migration_sha256: 887b8b31a569e088d18c3d60aa3bd6d31b28d995400c0eab996a2396bbfef10c
 ---
 
 # agent.register 启动 SubAgent 登记桥接
@@ -20,8 +37,8 @@ design_note: 历史设计关联待核实，不等同于没有关联设计
 | 类型 | feature |
 | 日期 | 2026-11-12 |
 | 范围 | `DeepAgentConfig`、factory、`DeepAgent`、`DeepAgentSpec` |
-| Core 契约 | [F_10 `agent.register`](../../core/events/docs/features/F_10_ev10-agent-register-ops.md) |
-| 关联特性 | [F_27 `tool.register`](F_27_tool-registration-event-bridge.md) |
+| Core 契约 | [F_10 `agent.register`](../../../openjiuwen/core/events/docs/features/F_10_ev10-agent-register-ops.md) |
+| 关联特性 | [F_27 `tool.register`](F_20261111_tool-registration-event-bridge.md) |
 
 ## 设计决策
 

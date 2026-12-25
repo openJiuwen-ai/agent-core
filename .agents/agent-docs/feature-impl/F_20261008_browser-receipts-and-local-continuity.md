@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-08'
+path_topic: browser-receipts-and-local-continuity
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_18_browser-receipts-and-local-continuity.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_18_browser-receipts-and-local-continuity.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 70c81168dbf889528200bc6e02afd661062b9dd3
+  migration_sha256: 271f6f609d2b1577d12d074128722480af57d7823653dc033df2ab4e2bb49703
+- migration_source: .agents/agent-docs/features/harness/F_18_browser-receipts-and-local-continuity.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 70c81168dbf889528200bc6e02afd661062b9dd3
+  migration_sha256: 271f6f609d2b1577d12d074128722480af57d7823653dc033df2ab4e2bb49703
+migration_source: .agents/agent-docs/features/harness/F_18_browser-receipts-and-local-continuity.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 70c81168dbf889528200bc6e02afd661062b9dd3
+migration_sha256: 271f6f609d2b1577d12d074128722480af57d7823653dc033df2ab4e2bb49703
 ---
 
 # Browser receipts, observation reuse and local continuity

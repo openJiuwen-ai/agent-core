@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-13'
+path_topic: browser-decision-observation-handoff
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_21_browser-decision-observation-handoff.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_21_browser-decision-observation-handoff.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 284e7bd6f0431651f756779ec869ede7f9fe951c
+  migration_sha256: 266180ae691d06aa46914f0ebe4526de06fcc4674215e8b3c6d5e91663daee06
+- migration_source: .agents/agent-docs/features/harness/F_21_browser-decision-observation-handoff.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 284e7bd6f0431651f756779ec869ede7f9fe951c
+  migration_sha256: 266180ae691d06aa46914f0ebe4526de06fcc4674215e8b3c6d5e91663daee06
+migration_source: .agents/agent-docs/features/harness/F_21_browser-decision-observation-handoff.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 284e7bd6f0431651f756779ec869ede7f9fe951c
+migration_sha256: 266180ae691d06aa46914f0ebe4526de06fcc4674215e8b3c6d5e91663daee06
 ---
 
 # Browser decision observation and local handoff

@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-09-29'
+path_topic: browser-lean-guards
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_16_browser-lean-guards.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_16_browser-lean-guards.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 18352c7bc997c3ed647413dcb75a47184bb83caa
+  migration_sha256: 83a08d3e763bf7e805742c04a34aa79675e222417ae0e92e22df384a86c613bb
+- migration_source: .agents/agent-docs/features/harness/F_16_browser-lean-guards.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 18352c7bc997c3ed647413dcb75a47184bb83caa
+  migration_sha256: 83a08d3e763bf7e805742c04a34aa79675e222417ae0e92e22df384a86c613bb
+migration_source: .agents/agent-docs/features/harness/F_16_browser-lean-guards.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 18352c7bc997c3ed647413dcb75a47184bb83caa
+migration_sha256: 83a08d3e763bf7e805742c04a34aa79675e222417ae0e92e22df384a86c613bb
 ---
 
 # Browser lean guards: general guarantees instead of special cases

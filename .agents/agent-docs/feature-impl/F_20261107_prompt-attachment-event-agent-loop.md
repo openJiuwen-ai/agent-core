@@ -10,6 +10,23 @@ modules:
 files: []
 designs: null
 design_note: 正文引用设计依据 2026-11-03-openjiuwen-prompt-attachment-event-agent-loop-plan，本仓 designs/ 中未找到对应 D，待核实
+path_date: '2026-11-07'
+path_topic: prompt-attachment-event-agent-loop
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_26_prompt-attachment-event-agent-loop.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_26_prompt-attachment-event-agent-loop.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 72c67b20f5d7c437a7ffb59c19586dd13958f9bb
+  migration_sha256: 0ed7a558bade46b14556d7ccbcdc53fb17b3756b0f373187609c9c8a689d4cbe
+- migration_source: .agents/agent-docs/features/harness/F_26_prompt-attachment-event-agent-loop.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 72c67b20f5d7c437a7ffb59c19586dd13958f9bb
+  migration_sha256: 0ed7a558bade46b14556d7ccbcdc53fb17b3756b0f373187609c9c8a689d4cbe
+migration_source: .agents/agent-docs/features/harness/F_26_prompt-attachment-event-agent-loop.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 72c67b20f5d7c437a7ffb59c19586dd13958f9bb
+migration_sha256: 0ed7a558bade46b14556d7ccbcdc53fb17b3756b0f373187609c9c8a689d4cbe
 ---
 
 # Prompt Attachment Agent Loop 事件接入
@@ -22,7 +39,7 @@ design_note: 正文引用设计依据 2026-11-03-openjiuwen-prompt-attachment-ev
 | 日期 | 2026-11-07 |
 | 范围 | `PromptAttachmentManager`、`DeepAgent`、factory、`BuildContext`、`DeepAgentSpec` |
 | 关联 spec | `S_06_prompts-and-l10n.md`（Harness Prompts 与 i18n 规约） |
-| Core 契约 | [F_16 `prompt.attachment`](../../../../openjiuwen/core/events/docs/features/F_16_prompt-attachment-event.md) |
+| Core 契约 | [F_16 `prompt.attachment`](../../../openjiuwen/core/events/docs/features/F_16_prompt-attachment-event.md) |
 | 设计依据 | `2026-11-03-openjiuwen-prompt-attachment-event-agent-loop-plan` |
 
 ## 背景
@@ -56,7 +73,7 @@ attachment 内容计算；返回 `None` 只省略该片段。
 
 进程内 Team 成员沿用上述接入路径。Agent Loop 将当前 Session 的 `agent_id` 传到管理器，
 使 `prompt.attachment` 的输入和事件上下文都指向触发事件的成员。当前契约见
-[Harness S_06](../../specs/harness/S_06_prompts-and-l10n.md)。
+[Harness S_06](../specs/harness/S_06_prompts-and-l10n.md)。
 
 ## 无扩展兼容性
 
@@ -113,7 +130,7 @@ attachment 内容计算；返回 `None` 只省略该片段。
 
 ### 接口与兼容
 
-Todo 是接口变更：旧工具类及工厂导出被移除，下游宿主需要配套迁移。完整写入、revision 冲突、持久化及快照契约见 [S_05 工具契约](../../specs/harness/S_05_tools-contract.md)。提示词装配和语言边界见 [S_06 提示词与本地化](../../specs/harness/S_06_prompts-and-l10n.md)。
+Todo 是接口变更：旧工具类及工厂导出被移除，下游宿主需要配套迁移。完整写入、revision 冲突、持久化及快照契约见 [S_05 工具契约](../specs/harness/S_05_tools-contract.md)。提示词装配和语言边界见 [S_06 提示词与本地化](../specs/harness/S_06_prompts-and-l10n.md)。
 
 其余说明精简不改变工具执行接口或权限机制。正式集成先合入 core，再更新宿主的官方依赖版本。
 

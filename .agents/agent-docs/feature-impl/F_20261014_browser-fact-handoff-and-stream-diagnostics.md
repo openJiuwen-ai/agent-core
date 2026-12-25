@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-14'
+path_topic: browser-fact-handoff-and-stream-diagnostics
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_26_browser-fact-handoff-and-stream-diagnostics.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_26_browser-fact-handoff-and-stream-diagnostics.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 42eea4cf861cfd451b15f80428d05643389f5f7f
+  migration_sha256: 3d8ae4dce1ac4eb98b44549a8c6be0ff25585e8dfe7d6fa2db3bb61839862620
+- migration_source: .agents/agent-docs/features/harness/F_26_browser-fact-handoff-and-stream-diagnostics.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 42eea4cf861cfd451b15f80428d05643389f5f7f
+  migration_sha256: 3d8ae4dce1ac4eb98b44549a8c6be0ff25585e8dfe7d6fa2db3bb61839862620
+migration_source: .agents/agent-docs/features/harness/F_26_browser-fact-handoff-and-stream-diagnostics.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 42eea4cf861cfd451b15f80428d05643389f5f7f
+migration_sha256: 3d8ae4dce1ac4eb98b44549a8c6be0ff25585e8dfe7d6fa2db3bb61839862620
 ---
 
 # Browser fact handoff and stream diagnostics

@@ -11,6 +11,23 @@ files:
 designs: []
 design_note: 复用现有渐进式工具发现架构，仅增加向后兼容的卡片元数据扩展点
 author_email: hanmeng22@huawei.com
+path_date: '2026-10-27'
+path_topic: progressive-tool-discovery-metadata
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_23_progressive-tool-discovery-metadata.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_23_progressive-tool-discovery-metadata.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: af066a3264dea3999dfd6df7fb3a42bd824da5e4
+  migration_sha256: 50fa700a57a0a05bab51be28eee788cbbbfe7895c2e244c881717f0e13b9d2fd
+- migration_source: .agents/agent-docs/features/harness/F_23_progressive-tool-discovery-metadata.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: af066a3264dea3999dfd6df7fb3a42bd824da5e4
+  migration_sha256: 50fa700a57a0a05bab51be28eee788cbbbfe7895c2e244c881717f0e13b9d2fd
+migration_source: .agents/agent-docs/features/harness/F_23_progressive-tool-discovery-metadata.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: af066a3264dea3999dfd6df7fb3a42bd824da5e4
+migration_sha256: 50fa700a57a0a05bab51be28eee788cbbbfe7895c2e244c881717f0e13b9d2fd
 ---
 
 # 渐进式工具发现元数据

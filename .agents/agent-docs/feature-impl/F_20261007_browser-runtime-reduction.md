@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-07'
+path_topic: browser-runtime-reduction
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_17_browser-runtime-reduction.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_17_browser-runtime-reduction.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 738da919b1aceee97ec55126ed6d830f4bfc6a7e
+  migration_sha256: 8f8926edd92b08b893589fb251e1934740f993fb97a4d0425c8a076eac6d74a3
+- migration_source: .agents/agent-docs/features/harness/F_17_browser-runtime-reduction.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 738da919b1aceee97ec55126ed6d830f4bfc6a7e
+  migration_sha256: 8f8926edd92b08b893589fb251e1934740f993fb97a4d0425c8a076eac6d74a3
+migration_source: .agents/agent-docs/features/harness/F_17_browser-runtime-reduction.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 738da919b1aceee97ec55126ed6d830f4bfc6a7e
+migration_sha256: 8f8926edd92b08b893589fb251e1934740f993fb97a4d0425c8a076eac6d74a3
 ---
 
 # Browser runtime reduction

@@ -504,6 +504,11 @@ generated: true
 | [F_12_browser-jev-shared-observation](F_20260924_browser-jev-shared-observation.md) | F | Shared observation and bounded Jev coverage after September 24 replay | 待确认 | 待核实 |
 | [F_13_browser-local-decision-loop](F_20260925_browser-local-decision-loop.md) | F | Browser local decision loop and shared observation lifecycle | 待确认 | 待核实 |
 | [F_14_browser-model-usage-summary](F_20260925_browser-model-usage-summary.md) | F | Browser model usage at task completion | 待确认 | 待核实 |
+| [F_15_browser-jev-decision-context](F_20260929_browser-jev-decision-context.md) | F | Browser Jev decision context and handover repairs | 待确认 | 待核实 |
+| [F_16_browser-lean-guards](F_20260929_browser-lean-guards.md) | F | Browser lean guards: general guarantees instead of special cases | 待确认 | 待核实 |
+| [F_17_browser-runtime-reduction](F_20261007_browser-runtime-reduction.md) | F | Browser runtime reduction | 待确认 | 待核实 |
+| [F_18_browser-receipts-and-local-continuity](F_20261008_browser-receipts-and-local-continuity.md) | F | Browser receipts, observation reuse and local continuity | 待确认 | 待核实 |
+| [F_19_browser-observation-first-results](F_20261008_browser-observation-first-results.md) | F | Browser observation-first results | 待确认 | 待核实 |
 | [F_20261027_1810_ttse-plugin-runtime](F_20261027_1810_ttse-plugin-runtime.md) | F | TTSE 插件构造上下文与关闭生命周期 | xinyang_bali | 无独立 D：用户确认执行外部 TTSE Rail 插件适配方案，原文位于 D:/files/自演进/方案/ttse适配code agent。 |
 | [F_20261103_0928_model-group-routed-model](F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
 | [F_20261104_1720_tool-execution-environment](F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
@@ -518,6 +523,23 @@ generated: true
 | [F_20261209_1900_browser-query-deadlines](F_20261209_1900_browser-query-deadlines.md) | F | 浏览器 Query 的分档与共享截止时间 | ShowHsiang | 无独立 D：两仓按已确认方案直接实施，无独立设计文档。 |
 | [F_20261223_1318_extension-skill-register](F_20261223_1318_extension-skill-register.md) | F | 扩展事件 skill.register 与目录组合工具实现归档 | yangzequ | D-20261223-1055-extension-skill-register（非本仓或待定位） |
 | [F_20261223_2119_extension-rail-register](F_20261223_2119_extension-rail-register.md) | F | 扩展事件 rail.register 契约与 DeepAgent 装配拦截实现归档 | yangzequ | D-20261222-1956-extension-rail-register（非本仓或待定位） |
+| [F_20_react-iteration-limit](F_20261011_react-iteration-limit.md) | F | F_20 ReAct 迭代耗尽后的结构化结果 | openJiuwen-bot | 待核实 |
+| [F_21_browser-decision-observation-handoff](F_20261013_browser-decision-observation-handoff.md) | F | Browser decision observation and local handoff | 待确认 | 待核实 |
+| [F_21_cua-desktop-subagent](F_20261014_cua-desktop-subagent.md) | F | cua_agent desktop subagent | kwangyyinc | 待核实 |
+| [F_22_agent-template-card-and-async-loader](F_20261020_agent-template-card-and-async-loader.md) | F | AgentTemplate 卡片与异步加载器 | alan_cheng | 待核实 |
+| [F_22_browser-receipts-and-local-recovery](F_20261013_browser-receipts-and-local-recovery.md) | F | Browser receipts and local recovery | 待确认 | 待核实 |
+| [F_22_cli-jiuwen-memory-rail-mount-and-switch](F_20261015_cli-jiuwen-memory-rail-mount-and-switch.md) | F | F_22 CLI 挂载 JiuwenMemoryRail 与启用开关 | huangyuzhe | 待核实 |
+| [F_23_browser-reader-admission-and-stale-recovery](F_20261013_browser-reader-admission-and-stale-recovery.md) | F | Browser reader admission and stale observation recovery | 待确认 | 待核实 |
+| [F_23_progressive-tool-discovery-metadata](F_20261027_progressive-tool-discovery-metadata.md) | F | 渐进式工具发现元数据 | MengHan18 | 无独立 D：复用现有渐进式工具发现架构，仅增加向后兼容的卡片元数据扩展点 |
+| [F_24_browser-dispatch-facts-and-local-recovery](F_20261013_browser-dispatch-facts-and-local-recovery.md) | F | Browser dispatch facts and local recovery | 待确认 | 待核实 |
+| [F_25_browser-local-capabilities-and-recovery](F_20261013_browser-local-capabilities-and-recovery.md) | F | Browser local capabilities and recovery | 待确认 | 待核实 |
+| [F_26_browser-fact-handoff-and-stream-diagnostics](F_20261014_browser-fact-handoff-and-stream-diagnostics.md) | F | Browser fact handoff and stream diagnostics | ShowHsiang | 待核实 |
+| [F_26_prompt-attachment-event-agent-loop](F_20261107_prompt-attachment-event-agent-loop.md) | F | Prompt Attachment Agent Loop 事件接入 | yangzequ | 待核实 |
+| [F_27_browser-local-intent-and-reader-decisions](F_20261014_browser-local-intent-and-reader-decisions.md) | F | Browser local intent continuity and reader decisions | ShowHsiang | 待核实 |
+| [F_27_tool-registration-event-bridge](F_20261111_tool-registration-event-bridge.md) | F | tool.register 启动工具登记桥接 | 待确认 | 待核实 |
+| [F_28_browser-source-and-local-continuity](F_20261016_browser-source-and-local-continuity.md) | F | Browser source retention and local continuity after develop integration | ShowHsiang | 待核实 |
+| [F_28_subagent-registration-event-bridge](F_20261112_subagent-registration-event-bridge.md) | F | agent.register 启动 SubAgent 登记桥接 | 待确认 | 待核实 |
+| [F_29_browser-shared-state-and-source-delivery](F_20261021_browser-shared-state-and-source-delivery.md) | F | Browser shared-state lifecycle and complete retained-source delivery | ShowHsiang | 待核实 |
 | [F_30_browser-output-and-dispatch-contracts](F_20261022_browser-output-and-dispatch-contracts.md) | F | Browser output limits and local dispatch contracts | ShowHsiang | 无独立 D：Implements the approved multiversion analysis section 19 using existing browser contracts. |
 
 <a id="module-harness-moa"></a>
