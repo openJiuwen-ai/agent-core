@@ -45,14 +45,14 @@ dependencies = [
     "agentdescent==0.4.6",
     "anthropic>=0.120.2",
     "openai>=1.108.0",
-    "transformers>=4.52.4",
+    "transformers>=5.25.0",  # CVE-2026-145808 等 6 项；修复基线 5.25.0（2026-12-24 CVE 整改）
     "tiktoken>=0.12.0",
     "dashscope>=1.25.6",
     "intelli-router==0.1.0b1",
     # Vector database (2.6.10 changed interface)
     "pymilvus>=2.6.2,<2.6.10",
     # MCP server
-    "fastmcp>=2.14.2,<4.0",
+    "fastmcp>=3.2.0,<4.0",  # CVE-2025-64340/CVE-2026-27124/CVE-2026-32871；修复基线 3.2.0（2026-12-24 CVE 整改）
     "mcp>=1.30.0,<2",
     # Document processing
     "beautifulsoup4>=4.12.0",
@@ -227,6 +227,15 @@ Changelog = "https://gitcode.com/openJiuwen/agent-core/releases"
 
 [tool.uv]
 default-groups = ['dev']
+# CVE 整改传递依赖下界（2026-12-24）：防止解析降级到漏洞区间
+constraint-dependencies = [
+    "pyjwt>=2.14.0,<3",          # CVE-2026-48522 等 20 项
+    "authlib>=1.9.0,<2",         # CVE-2026-96760 等 12 项（1.8.0 仍在漏洞区间）
+    "cryptography>=50.0.0,<51",  # CVE-2026-69247
+    "certifi>=2026.10.18",       # CVE-2026-144304
+    "pyasn1>=0.6.5,<0.7",        # CVE-2026-119194 等 2 项
+    "urllib3>=2.7.0,<3",         # CVE-2026-44431 等 5 项
+]
 
 [[tool.uv.index]]
 name = "aliyun"
