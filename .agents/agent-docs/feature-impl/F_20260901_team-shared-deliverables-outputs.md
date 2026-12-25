@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: xiajing22@huawei.com
+path_date: '2026-09-01'
+path_topic: team-shared-deliverables-outputs
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_89_team-shared-deliverables-outputs.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_89_team-shared-deliverables-outputs.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 3ff5579c0beee2bb8e8babd5353fc466c486a30f
+  migration_sha256: cb42f3145e0740fc17120d9dc331e1b881bde53b81846ce9f884c0b6aed45db4
+- migration_source: .agents/agent-docs/features/agent_teams/F_89_team-shared-deliverables-outputs.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 3ff5579c0beee2bb8e8babd5353fc466c486a30f
+  migration_sha256: cb42f3145e0740fc17120d9dc331e1b881bde53b81846ce9f884c0b6aed45db4
+migration_source: .agents/agent-docs/features/agent_teams/F_89_team-shared-deliverables-outputs.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 3ff5579c0beee2bb8e8babd5353fc466c486a30f
+migration_sha256: cb42f3145e0740fc17120d9dc331e1b881bde53b81846ce9f884c0b6aed45db4
 ---
 
 # F_89：团队共享产物目录（outputs）与 .team 路由废止

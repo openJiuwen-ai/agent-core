@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-11'
+path_topic: dsh-composition-capabilities
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_99_dsh-composition-capabilities.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_99_dsh-composition-capabilities.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 8c51c2d3dcf13ffa0236ab73b1213690051d7d37
+  migration_sha256: 9b6464b1ff8a3b82f6c1fd9863ab18feb959c8abdcdfbcf0e73d3ed7d73ea749
+- migration_source: .agents/agent-docs/features/agent_teams/F_99_dsh-composition-capabilities.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 8c51c2d3dcf13ffa0236ab73b1213690051d7d37
+  migration_sha256: 9b6464b1ff8a3b82f6c1fd9863ab18feb959c8abdcdfbcf0e73d3ed7d73ea749
+migration_source: .agents/agent-docs/features/agent_teams/F_99_dsh-composition-capabilities.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 8c51c2d3dcf13ffa0236ab73b1213690051d7d37
+migration_sha256: 9b6464b1ff8a3b82f6c1fd9863ab18feb959c8abdcdfbcf0e73d3ed7d73ea749
 ---
 
 # DSH 启动能力适配与 SDK 升级

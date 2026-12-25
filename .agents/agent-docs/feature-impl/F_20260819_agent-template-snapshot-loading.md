@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: cla@openjiuwen.com
+path_date: '2026-08-19'
+path_topic: agent-template-snapshot-loading
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_81_agent-template-snapshot-loading.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_81_agent-template-snapshot-loading.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 639fbf60fc1ffab865b6181bdf9ba3c738f95a21
+  migration_sha256: 738edc36859970b88ba1020e2952a76a64ab0d02089005b3252dac7d9854bafe
+- migration_source: .agents/agent-docs/features/agent_teams/F_81_agent-template-snapshot-loading.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 639fbf60fc1ffab865b6181bdf9ba3c738f95a21
+  migration_sha256: 738edc36859970b88ba1020e2952a76a64ab0d02089005b3252dac7d9854bafe
+migration_source: .agents/agent-docs/features/agent_teams/F_81_agent-template-snapshot-loading.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 639fbf60fc1ffab865b6181bdf9ba3c738f95a21
+migration_sha256: 738edc36859970b88ba1020e2952a76a64ab0d02089005b3252dac7d9854bafe
 ---
 
 # F_81 AgentTemplate 快照加载

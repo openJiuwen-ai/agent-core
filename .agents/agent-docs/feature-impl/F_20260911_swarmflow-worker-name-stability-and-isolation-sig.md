@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: xiajing22@huawei.com
+path_date: '2026-09-11'
+path_topic: swarmflow-worker-name-stability-and-isolation-sig
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_96_swarmflow-worker-name-stability-and-isolation-sig.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_96_swarmflow-worker-name-stability-and-isolation-sig.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 2d27a319909f9cb60ced70ec32f5717b6ba6ac67
+  migration_sha256: 085fc5d5dd57edb41a1d40270c9dcfbd8c71077a6765f8a5ae5ff0840db13cb6
+- migration_source: .agents/agent-docs/features/agent_teams/F_96_swarmflow-worker-name-stability-and-isolation-sig.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 2d27a319909f9cb60ced70ec32f5717b6ba6ac67
+  migration_sha256: 085fc5d5dd57edb41a1d40270c9dcfbd8c71077a6765f8a5ae5ff0840db13cb6
+migration_source: .agents/agent-docs/features/agent_teams/F_96_swarmflow-worker-name-stability-and-isolation-sig.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 2d27a319909f9cb60ced70ec32f5717b6ba6ac67
+migration_sha256: 085fc5d5dd57edb41a1d40270c9dcfbd8c71077a6765f8a5ae5ff0840db13cb6
 ---
 
 # Swarmflow worker 成员名稳定化与 isolation 入签名

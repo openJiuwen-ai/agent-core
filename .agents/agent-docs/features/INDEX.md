@@ -14,40 +14,7 @@ generated: true
 
 | 模块 |
 |---|
-| [agent_teams](#module-agent_teams) |
 | [harness](#module-harness) |
-
-<a id="module-agent_teams"></a>
-
-## agent_teams
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_60_native-harness-pause-abort-resume](agent_teams/F_60_native-harness-pause-abort-resume.md) | F | F_60 NativeHarness pause / abort / resume：iteration 级语义与原地续跑 | alan_cheng | 待核实 |
-| [F_69_cwd-workspace-project-root-separation](agent_teams/F_69_cwd-workspace-project-root-separation.md) | F | cwd / workspace / project_root 三层解绑 | alan_cheng | 待核实 |
-| [F_79_team-scoped-skill-library-and-visibility](agent_teams/F_79_team-scoped-skill-library-and-visibility.md) | F | Team 场景 Skill 单点化：一份库 + 可见性声明 | alan_cheng | 待核实 |
-| [F_80_task-loop-timeout-contract](agent_teams/F_80_task-loop-timeout-contract.md) | F | F_80 Task-loop timeout contract | ldstyle8 | 待核实 |
-| [F_81_agent-template-snapshot-loading](agent_teams/F_81_agent-template-snapshot-loading.md) | F | F_81 AgentTemplate 快照加载 | openJiuwen-bot | 待核实 |
-| [F_81_disband-requires-explicit-intent](agent_teams/F_81_disband-requires-explicit-intent.md) | F | 解散团队只认显式意图 | alan_cheng | 待核实 |
-| [F_81_session-file-data-store](agent_teams/F_81_session-file-data-store.md) | F | Session 文件数据存储（message/task 正文外置） | hwxiajing | 待核实 |
-| [F_81_swarmflow-session-fork](agent_teams/F_81_swarmflow-session-fork.md) | F | SwarmFlow 有状态会话 fork（`agent_session` 上下文继承） | sodawlh | 待核实 |
-| [F_82_evolvable-workspace](agent_teams/F_82_evolvable-workspace.md) | F | 可演进 workspace（A 提示词 / B DB 值 / C tool 描述 三类文本演进） | hwxiajing | 待核实 |
-| [F_82_reassign-before-a-task-starts](agent_teams/F_82_reassign-before-a-task-starts.md) | F | 未开工的任务也能改派 | alan_cheng | 待核实 |
-| [F_83_agent-tier-rail-split](agent_teams/F_83_agent-tier-rail-split.md) | F | agent 层 span 与 team 增量拆成两个独立 rail | alan_cheng | 待核实 |
-| [F_83_session-ddl-under-write-lock](agent_teams/F_83_session-ddl-under-write-lock.md) | F | Session 动态表 DDL 收编进 DbSessions 写锁 | hwxiajing | 待核实 |
-| [F_84_task-creation-starts-members](agent_teams/F_84_task-creation-starts-members.md) | F | 创建任务即拉起成员，round-idle 再对账一次 | alan_cheng | 待核实 |
-| [F_85_block-c-member-directory-linker](agent_teams/F_85_block-c-member-directory-linker.md) | F | Block C：成员目录链接器（member-directory linker） | hwxiajing | 待核实 |
-| [F_86_swarmflow-verify-primitive](agent_teams/F_86_swarmflow-verify-primitive.md) | F | Swarmflow 验证原语 verify()：把任务验收机制抽象为可脚本调用的原语 | sodawlh | 待核实 |
-| [F_87_swarmflow-run-id-isolation-and-dual-budget](agent_teams/F_87_swarmflow-run-id-isolation-and-dual-budget.md) | F | Swarmflow run_id 隔离、缓存重建与双层 Budget | chenchunzhou | 待核实 |
-| [F_88_swarmflow-relaunch-kind-and-seal-pause-semantics](agent_teams/F_88_swarmflow-relaunch-kind-and-seal-pause-semantics.md) | F | Swarmflow relaunch_kind 信号与 seal/pause 终态语义 | chenchunzhou | 待核实 |
-| [F_89_team-shared-deliverables-outputs](agent_teams/F_89_team-shared-deliverables-outputs.md) | F | F_89：团队共享产物目录（outputs）与 .team 路由废止 | hwxiajing | 待核实 |
-| [F_94_external-harness-protocol](agent_teams/F_94_external-harness-protocol.md) | F | Third-party Agent Harness Protocol | alan_cheng | 待核实 |
-| [F_95_dsh-external-harness-adapter](agent_teams/F_95_dsh-external-harness-adapter.md) | F | DSH External Harness Adapter | 待确认 | 待核实 |
-| [F_96_protocol-harness-providers-and-member-migration](agent_teams/F_96_protocol-harness-providers-and-member-migration.md) | F | Protocol Harness Providers 与 Claude Code / Codex 成员迁移 | alan_cheng | 待核实 |
-| [F_96_swarmflow-worker-name-stability-and-isolation-sig](agent_teams/F_96_swarmflow-worker-name-stability-and-isolation-sig.md) | F | Swarmflow worker 成员名稳定化与 isolation 入签名 | hwxiajing | 待核实 |
-| [F_97_native-harness-protocol-adapter](agent_teams/F_97_native-harness-protocol-adapter.md) | F | NativeHarness 公共协议适配 | alan_cheng | 待核实 |
-| [F_98_native-checkpoint-and-endpoint-recovery](agent_teams/F_98_native-checkpoint-and-endpoint-recovery.md) | F | NativeHarness 冷恢复与原端点重连恢复 | alan_cheng | 待核实 |
-| [F_99_dsh-composition-capabilities](agent_teams/F_99_dsh-composition-capabilities.md) | F | DSH 启动能力适配与 SDK 升级 | alan_cheng | 待核实 |
 
 <a id="module-harness"></a>
 

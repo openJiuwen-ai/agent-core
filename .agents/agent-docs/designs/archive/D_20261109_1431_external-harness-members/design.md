@@ -132,7 +132,7 @@ flowchart LR
 
 ### 直接实施记录
 
-- [F_96 Claude/Codex 成员迁入公共运行时（F_20261107_1732_agent-teams-protocol-harness-providers-and-member-migration）](../../../features/agent_teams/F_96_protocol-harness-providers-and-member-migration.md)。落地 Team 成员迁移与 ExternalHarnessMemberRuntime，Provider 共用部分供协议设计引用。
+- [F_96 Claude/Codex 成员迁入公共运行时（F_20261107_1732_agent-teams-protocol-harness-providers-and-member-migration）](../../../feature-impl/F_20260909_protocol-harness-providers-and-member-migration.md)。落地 Team 成员迁移与 ExternalHarnessMemberRuntime，Provider 共用部分供协议设计引用。
 - [F_117 已安装 Provider 加入 Team（F_20261107_1732_agent-teams-third-party-harness-provider-members）](../../../feature-impl/F_20261012_third-party-harness-provider-members.md)。落地后端分派与第三方 Provider 复用统一成员运行时。
 - [F_112 协议事件驱动成员轨迹（F_20261107_1732_agent-teams-harness-protocol-trajectory-observation）](../../../feature-impl/F_20260917_harness-protocol-trajectory-observation.md)。落地宿主能力订阅与成员轨迹归属，通用观测事件供协议设计引用。
 - [F_113 成员内置模型与 effort（F_20261107_1732_agent-teams-external-harness-builtin-model-selection）](../../../feature-impl/F_20260918_external-harness-builtin-model-selection.md)。落地 Team 模型目录、成员选择持久化及下发，通用模型控制供协议设计引用。
