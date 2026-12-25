@@ -166,23 +166,42 @@ def _has_rate_limit_signal(exc: BaseException) -> bool:
     """Check whether an exception or its message contains rate-limit signals.
 
     The string signals are matched with substring search.  The integer 429 is
-    matched with word-boundary semantics to avoid false positives such as
-    ``1429`` or ``4290``.
+    only matched when it is surrounded by digit-boundaries and appears in an
+    HTTP/limiting context (e.g. ``status 429`` or ``429 too many requests``)
+    to avoid mis-classifying unrelated numeric codes such as ``1429``,
+    ``4290``, ``column 429`` or ``429 tokens``.
     """
     exc_type_name = type(exc).__name__.lower()
     exc_str = str(exc).lower()
     combined = f"{exc_type_name} {exc_str}"
     if any(signal in combined for signal in _RATE_LIMIT_SUBSTR_SIGNALS):
         return True
-    # Match "429" only as a standalone token (surrounded by non-digits or
-    # string boundaries) to avoid mis-classifying unrelated numeric codes.
-    if "429" in combined:
-        for match in re.finditer(r"429", combined):
-            start, end = match.start(), match.end()
-            if (start == 0 or not combined[start - 1].isdigit()) and (
-                end == len(combined) or not combined[end].isdigit()
-            ):
-                return True
+    # Only treat "429" as a rate-limit signal when it is surrounded by
+    # digit-boundaries and appears in an HTTP-related context, e.g.
+    # "status 429", "http 429", "error code 429" or "429 too many requests".
+    if "429" not in combined:
+        return False
+    for match in re.finditer(r"429", combined):
+        start, end = match.start(), match.end()
+        # Require digit-boundary on both sides first.
+        if not (
+            (start == 0 or not combined[start - 1].isdigit())
+            and (end == len(combined) or not combined[end].isdigit())
+        ):
+            continue
+        # Then require an HTTP/limiting context near the number.
+        prefix_context = combined[max(0, start - 30):start]
+        if re.search(
+            r"\b(?:status|http|code|response|request|api|error)\s*[:=]?\s*$",
+            prefix_context,
+        ):
+            return True
+        suffix_context = combined[end:min(len(combined), end + 30)]
+        if re.search(
+            r"^\s*(?:too many requests|rate|error)\b",
+            suffix_context,
+        ):
+            return True
     return False
 
 

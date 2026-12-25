@@ -2216,8 +2216,17 @@ def test_create_subagent_wrapper_hooks_preserve_parent_session_id(tmp_path: Path
 
 
 def test_classify_round_error_detects_rate_limit_in_message() -> None:
-    """Error messages containing 429/rate_limit signals are classified as rate_limit."""
-    assert _classify_round_error(RuntimeError("openai api error: status 429, rate limit")) == "rate_limit"
+    """Error messages containing rate-limit text signals are classified as rate_limit."""
+    assert _classify_round_error(RuntimeError("too many requests")) == "rate_limit"
+
+
+def test_classify_round_error_detects_http_429_with_context() -> None:
+    """429 only counts when it appears in an HTTP/limiting context."""
+    assert _classify_round_error(RuntimeError("http status 429")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("api request failed with code 429")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("server returned 429 too many requests")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("request returned 429 error")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("response code: 429")) == "rate_limit"
 
 
 def test_classify_round_error_detects_rate_limit_in_type_name() -> None:
@@ -2266,6 +2275,24 @@ def test_classify_round_error_rejects_embedded_429_numbers() -> None:
     """Numeric codes like 1429 or 4290 must not be mistaken for HTTP 429."""
     assert _classify_round_error(RuntimeError("error code 1429")) == "round_execution_error"
     assert _classify_round_error(RuntimeError("error code 4290")) == "round_execution_error"
+
+
+def test_classify_round_error_rejects_bare_429_without_http_context() -> None:
+    """Standalone 429 without HTTP/limiting context must not be treated as rate-limit."""
+    # JSON parse error commonly seen in agent loops.
+    assert (
+        _classify_round_error(
+            RuntimeError("Expecting value: line 1 column 429 (char 429)")
+        )
+        == "round_execution_error"
+    )
+    # Unrelated token/offset counts.
+    assert _classify_round_error(RuntimeError("exceeded by 429 tokens")) == "round_execution_error"
+    # Request id containing 429-like substring.
+    assert (
+        _classify_round_error(RuntimeError('request_id="b6429d0e-1234-5678-9abc-def012345678"'))
+        == "round_execution_error"
+    )
 
 
 def test_classify_round_error_falls_back_to_round_execution_error() -> None:
