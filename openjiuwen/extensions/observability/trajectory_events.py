@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import os
 import time
 import uuid
 from typing import Any
@@ -15,6 +18,11 @@ from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer, set_
 
 from openjiuwen.extensions.observability.semconv import (
     GEN_AI_REQUEST_MODEL,
+    OJ_COMPACTION_CHUNK_INDEX,
+    OJ_COMPACTION_CHUNK_TOTAL,
+    OJ_COMPACTION_CONTENT_SHA256,
+    OJ_COMPACTION_MESSAGE_COUNT,
+    OJ_CONTEXT_OPERATION_ID,
     OJ_REQUEST_ID,
     OJ_RUN_ID,
     OJ_SESSION_ID,
@@ -50,6 +58,196 @@ from openjiuwen.extensions.observability.span_context import (
 )
 
 
+TRAJECTORY_PAYLOAD_MAX_BYTES_ENV = "OPENJIUWEN_TRAJECTORY_PAYLOAD_MAX_BYTES"
+# APM backends truncate (or drop spans with) oversized attribute values at
+# ~8192 UTF-8 bytes. JSON serialized with ensure_ascii=False keeps CJK as
+# multibyte, so a payload under this byte budget never gets cut mid-string
+# into invalid JSON. 0 disables the guard (legacy behaviour).
+DEFAULT_TRAJECTORY_PAYLOAD_MAX_BYTES = 7500
+# Cap on chunk spans per oversized payload so one huge event cannot flood
+# the span stream; the envelope always reports the true chunk_total.
+DEFAULT_TRAJECTORY_PAYLOAD_MAX_CHUNKS = 128
+TRAJECTORY_PAYLOAD_MAX_CHUNKS_ENV = "OPENJIUWEN_TRAJECTORY_PAYLOAD_MAX_CHUNKS"
+
+
+def resolve_trajectory_payload_max_chunks() -> int:
+    """Resolve the chunk-span cap; must stay >= 1."""
+    raw = os.getenv(TRAJECTORY_PAYLOAD_MAX_CHUNKS_ENV)
+    if raw is None:
+        return DEFAULT_TRAJECTORY_PAYLOAD_MAX_CHUNKS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_TRAJECTORY_PAYLOAD_MAX_CHUNKS
+
+
+def _normalize_message_for_telemetry(message: Any) -> dict[str, Any] | None:
+    """Dict-ify any message form (SDK object / pydantic / relay-injected) and
+    recover an empty ``content`` from common alternate fields (text/blocks/parts).
+
+    Relay-injected history messages often carry their body in ``text`` or
+    ``blocks`` while ``content`` stays None — without this fallback the first
+    window fingerprints as chars=0 and the payload messages render empty.
+    """
+    if isinstance(message, dict):
+        data = dict(message)
+    else:
+        candidate = getattr(message, "__dict__", None)
+        if isinstance(candidate, dict) and candidate:
+            data = dict(candidate)
+        else:
+            model_dump = getattr(message, "model_dump", None)
+            if callable(model_dump):
+                try:
+                    dumped = model_dump(mode="json")
+                    data = dict(dumped) if isinstance(dumped, dict) else None
+                except Exception:
+                    data = None
+            else:
+                data = None
+            if data is None:
+                return None
+    content = data.get("content")
+    if not isinstance(content, str) or not content.strip():
+        for alt in ("text", "parts", "blocks"):
+            val = data.get(alt)
+            if isinstance(val, str) and val.strip():
+                data["content"] = val
+                break
+            if isinstance(val, list):
+                texts: list[str] = []
+                for item in val:
+                    if isinstance(item, dict):
+                        t = item.get("text")
+                        if not isinstance(t, str) or not t.strip():
+                            t = item.get("content")
+                        if isinstance(t, str) and t.strip():
+                            texts.append(t)
+                    elif isinstance(item, str) and item.strip():
+                        texts.append(item)
+                if texts:
+                    data["content"] = "\n".join(texts)
+                    break
+    return data
+
+
+def _fingerprint_window_messages(messages: Any) -> list[dict[str, Any]]:
+    """Compact per-message fingerprints: identity, size, content hash."""
+    fingerprints: list[dict[str, Any]] = []
+    for message in messages:
+        data = _normalize_message_for_telemetry(message)
+        if data is None:
+            fingerprints.append({
+                "role": "unknown",
+                "chars": 0,
+                "sha256": hashlib.sha256(b"").hexdigest(),
+            })
+            continue
+        content = data.get("content")
+        text = content if isinstance(content, str) else ("" if content is None else str(content))
+        fingerprints.append({
+            "message_id": data.get("message_id"),
+            "role": data.get("role") or data.get("type"),
+            "chars": len(text),
+            "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
+        })
+    return fingerprints
+
+
+def resolve_trajectory_payload_max_bytes() -> int:
+    """Resolve the per-payload byte budget; 0 disables the guard."""
+    raw = os.getenv(TRAJECTORY_PAYLOAD_MAX_BYTES_ENV)
+    if raw is None:
+        return DEFAULT_TRAJECTORY_PAYLOAD_MAX_BYTES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_TRAJECTORY_PAYLOAD_MAX_BYTES
+
+
+def _serialize_trajectory_payload(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _emit_trajectory_payload_chunks(
+    *,
+    tracer: Tracer,
+    parent_span: Span,
+    event_kind: str,
+    payload: dict[str, Any],
+    serialized: str,
+    budget: int,
+) -> dict[str, Any]:
+    """Chunk an oversized payload and return the compact envelope for the main event."""
+    encoded = serialized.encode("utf-8")
+    content_sha256 = hashlib.sha256(encoded).hexdigest()
+    envelope: dict[str, Any] = {
+        "trajectory.payload.truncated": True,
+        "original_bytes": len(encoded),
+        "content_sha256": content_sha256,
+        "chunk_total": 0,
+    }
+    # Preserve small scalar fields of the original payload (ids, kinds,
+    # compaction correlation) so the envelope never swallows metadata the
+    # trace pipeline needs for joins.
+    for key, value in payload.items():
+        if key in envelope or isinstance(value, (list, dict)):
+            continue
+        try:
+            rendered = json.dumps({key: value}, ensure_ascii=False, default=str)
+        except Exception:
+            continue
+        if len(rendered.encode("utf-8")) <= 512:
+            envelope[key] = value
+    # Too-small budgets cannot fit a chunk payload under the same budget;
+    # emit the envelope only instead of recursing into oversized chunks.
+    if budget < 2400:
+        return envelope
+    encoded_b64 = base64.b64encode(encoded).decode("ascii")
+    # Leave room for the chunk payload metadata (envelope fields ~1.1KB).
+    chunk_size = max(1024, min(6144, budget - 1200))
+    chunks = [encoded_b64[i:i + chunk_size] for i in range(0, len(encoded_b64), chunk_size)]
+    chunk_total = len(chunks)
+    emitted = min(chunk_total, resolve_trajectory_payload_max_chunks())
+    # Ship chunks as span attributes grouped 30 per event: a compaction storm
+    # can produce hundreds of chunks at once, and one-span-per-chunk bursts
+    # past APM per-second span quotas (silently dropped server-side).
+    # Grouping keeps bursts ~30x smaller; each b64 chunk stays under the
+    # 8192-byte attribute-value cap and 62 attrs/event under the 128 limit.
+    group_size = 30
+    for group_start in range(0, emitted, group_size):
+        group_end = min(group_start + group_size, emitted)
+        chunk_attrs: dict[str, Any] = {
+            f"openjiuwen.trajectory.chunk.{idx}": chunks[idx]
+            for idx in range(group_start, group_end)
+        }
+        chunk_attrs.update({
+            f"openjiuwen.trajectory.chunk.{idx}.sha256": hashlib.sha256(
+                chunks[idx].encode("ascii")
+            ).hexdigest()
+            for idx in range(group_start, group_end)
+        })
+        chunk_attrs["openjiuwen.trajectory.chunk.range"] = f"{group_start}-{group_end - 1}"
+        chunk_attrs["openjiuwen.trajectory.chunk.count"] = group_end - group_start
+        emit_native_trajectory_event(
+            tracer=tracer,
+            parent_span=parent_span,
+            event_kind=f"{event_kind}.chunk",
+            payload={
+                "source_event_kind": event_kind,
+                "chunk_index_start": group_start,
+                "chunk_index_end": group_end - 1,
+                "chunk_total": chunk_total,
+                "content_sha256": content_sha256,
+            },
+            extra_attributes=chunk_attrs,
+        )
+    envelope["chunk_total"] = chunk_total
+    if emitted < chunk_total:
+        envelope["chunks_emitted"] = emitted
+    return envelope
+
+
 def emit_native_trajectory_event(
     *,
     tracer: Tracer,
@@ -79,6 +277,18 @@ def emit_native_trajectory_event(
     parent_context = set_span_in_context(parent_span, otel_context.get_current())
     span = tracer.start_span(name=event_kind, context=parent_context, kind=SpanKind.INTERNAL)
     recorded_at = time.time_ns()
+    serialized = _serialize_trajectory_payload(payload)
+    budget = resolve_trajectory_payload_max_bytes()
+    if 0 < budget and len(serialized.encode("utf-8")) > budget:
+        payload = _emit_trajectory_payload_chunks(
+            tracer=tracer,
+            parent_span=parent_span,
+            event_kind=event_kind,
+            payload=payload,
+            serialized=serialized,
+            budget=budget,
+        )
+        serialized = _serialize_trajectory_payload(payload)
     attributes: dict[str, Any] = {
         OJ_TRAJECTORY_SCHEMA_VERSION: "2",
         OJ_TRAJECTORY_EVENT_ID: event_id,
@@ -88,7 +298,7 @@ def emit_native_trajectory_event(
         OJ_TRAJECTORY_SUBJECT_SEQUENCE: sequence,
         OJ_TRAJECTORY_SESSION_ID: session_id,
         OJ_TRAJECTORY_RECORDED_AT_UNIX_NANO: recorded_at,
-        OJ_TRAJECTORY_PAYLOAD: json.dumps(payload, ensure_ascii=False, default=str),
+        OJ_TRAJECTORY_PAYLOAD: serialized,
         OJ_TRAJECTORY_RECORD_KIND: "event",
         OJ_TRACE_SCHEMA_VERSION: "2",
     }
@@ -142,6 +352,19 @@ def record_native_trajectory_log_event(
         subject_id=subject_id,
     )
     recorded_at = time.time_ns()
+    serialized = _serialize_trajectory_payload(payload)
+    budget = resolve_trajectory_payload_max_bytes()
+    if 0 < budget and len(serialized.encode("utf-8")) > budget:
+        # Span-event channel has no tracer to emit chunk child spans; replace
+        # the oversized payload with a self-describing envelope only.
+        encoded = serialized.encode("utf-8")
+        payload = {
+            "trajectory.payload.truncated": True,
+            "original_bytes": len(encoded),
+            "content_sha256": hashlib.sha256(encoded).hexdigest(),
+            "chunk_total": 0,
+        }
+        serialized = _serialize_trajectory_payload(payload)
     attributes: dict[str, Any] = {
         OJ_TRAJECTORY_SCHEMA_VERSION: "2",
         OJ_TRAJECTORY_EVENT_ID: uuid.uuid4().hex,
@@ -151,7 +374,7 @@ def record_native_trajectory_log_event(
         OJ_TRAJECTORY_SUBJECT_SEQUENCE: sequence,
         OJ_TRAJECTORY_SESSION_ID: session_id,
         OJ_TRAJECTORY_RECORDED_AT_UNIX_NANO: recorded_at,
-        OJ_TRAJECTORY_PAYLOAD: json.dumps(payload, ensure_ascii=False, default=str),
+        OJ_TRAJECTORY_PAYLOAD: serialized,
     }
     for source_key, target_key in (
         (OJ_TURN_ID, OJ_TRAJECTORY_TURN_ID),
@@ -187,7 +410,12 @@ def emit_context_window_commit(
         "window_id": window_id,
         "base_window_id": base_window_id,
         "complete": True,
-        "messages": messages,
+        # Full message bodies blow past the APM attribute byte budget; commit
+        # records fingerprints (identity + size + content hash) so window
+        # composition stays verifiable without triggering chunking. Full text
+        # is captured by compaction.snapshot at compaction boundaries.
+        "messages": _fingerprint_window_messages(messages),
+        "messages_count": len(messages),
         "delta": delta,
         "request_purpose": request_purpose,
     }
@@ -196,18 +424,21 @@ def emit_context_window_commit(
             "transition_kind": "epoch_baseline",
             "baseline_reason": "runtime_epoch_start",
         })
-    caused_by_operation_id = consume_context_window_compaction(
+    compaction = consume_context_window_compaction(
         session_id=session_id,
         subject_id=subject_id,
         request_id=str(llm_span.attributes.get(OJ_REQUEST_ID) or ""),
         step_id=str(llm_span.attributes.get(OJ_STEP_ID) or ""),
     )
-    if caused_by_operation_id is not None:
+    if compaction is not None:
+        caused_by_operation_id, compaction_processor = compaction
         payload.update({
             "caused_by_operation_id": caused_by_operation_id,
             "input_window_id": base_window_id,
             "output_window_id": window_id,
         })
+        if compaction_processor:
+            payload["compaction_processor"] = compaction_processor
         if is_epoch_baseline:
             payload["correlation_kind"] = "compaction"
         else:
@@ -232,8 +463,119 @@ def emit_context_window_commit(
     )
 
 
+COMPACTION_SNAPSHOT_EVENT_KIND = "compaction.snapshot"
+COMPACTION_SNAPSHOT_CHUNK_SIZE_ENV = "OPENJIUWEN_COMPACTION_SNAPSHOT_CHUNK_SIZE"
+# Base64 chars per chunk. The payload attribute stays under the OTel
+# attribute_value_max_length (10240 in the deployed telemetry config) once
+# ~700 chars of per-chunk metadata are added on top.
+DEFAULT_COMPACTION_SNAPSHOT_CHUNK_SIZE = 6144
+
+
+def resolve_compaction_snapshot_chunk_size() -> int:
+    """Resolve the snapshot chunk size (base64 chars); 0 disables snapshots."""
+    raw = os.getenv(COMPACTION_SNAPSHOT_CHUNK_SIZE_ENV)
+    if raw is None:
+        return DEFAULT_COMPACTION_SNAPSHOT_CHUNK_SIZE
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_COMPACTION_SNAPSHOT_CHUNK_SIZE
+
+
+def emit_compaction_snapshot(
+    *,
+    tracer: Tracer,
+    parent_span: Span,
+    operation_id: str,
+    processor: str,
+    phase: str,
+    messages: list[Any],
+    session_id: str,
+    context_id: str,
+) -> int:
+    """Emit the full pre-compaction window as chunked trajectory event spans.
+
+    The serialized message array is base64-encoded and sliced into chunks so
+    each ``compaction.snapshot`` span stays below the attribute length limit.
+    Chunks are reassembled by ``chunk_index``; ``content_sha256`` verifies the
+    decoded full text. Returns the number of chunk spans emitted.
+    """
+    chunk_size = resolve_compaction_snapshot_chunk_size()
+    if chunk_size <= 0 or not messages or not parent_span.is_recording():
+        return 0
+    serialized = json.dumps(
+        [
+            message.model_dump(mode="json") if hasattr(message, "model_dump") else str(message)
+            for message in messages
+        ],
+        ensure_ascii=False,
+        default=str,
+    )
+    encoded = serialized.encode("utf-8")
+    content_sha256 = hashlib.sha256(encoded).hexdigest()
+    encoded_b64 = base64.b64encode(encoded).decode("ascii")
+    chunks = [encoded_b64[index:index + chunk_size] for index in range(0, len(encoded_b64), chunk_size)]
+    chunk_total = len(chunks)
+    # Ship chunks as span attributes grouped 30 per event: a single 740K-char
+    # window alone produces ~190 chunks, and one-span-per-chunk bursts past
+    # APM per-second span quotas (silently dropped server-side). Each event
+    # keeps the full snapshot metadata in its payload, so any single event
+    # still identifies the snapshot it belongs to.
+    group_size = 30
+    for group_start in range(0, chunk_total, group_size):
+        group_end = min(group_start + group_size, chunk_total)
+        chunk_attrs: dict[str, Any] = {
+            f"openjiuwen.trajectory.chunk.{idx}": chunks[idx]
+            for idx in range(group_start, group_end)
+        }
+        chunk_attrs.update({
+            f"openjiuwen.trajectory.chunk.{idx}.sha256": hashlib.sha256(
+                chunks[idx].encode("ascii")
+            ).hexdigest()
+            for idx in range(group_start, group_end)
+        })
+        chunk_attrs["openjiuwen.trajectory.chunk.range"] = f"{group_start}-{group_end - 1}"
+        chunk_attrs["openjiuwen.trajectory.chunk.count"] = group_end - group_start
+        payload = {
+            "snapshot_kind": "pre_compaction",
+            "operation_id": operation_id,
+            "processor": processor,
+            "phase": phase,
+            "session_id": session_id,
+            "context_id": context_id,
+            "message_count": len(messages),
+            "total_chars": len(serialized),
+            "content_sha256": content_sha256,
+            "chunk_index_start": group_start,
+            "chunk_index_end": group_end - 1,
+            "chunk_total": chunk_total,
+        }
+        emit_native_trajectory_event(
+            tracer=tracer,
+            parent_span=parent_span,
+            event_kind=COMPACTION_SNAPSHOT_EVENT_KIND,
+            payload=payload,
+            extra_attributes={
+                OJ_CONTEXT_OPERATION_ID: operation_id,
+                OJ_COMPACTION_CHUNK_INDEX: group_start,
+                OJ_COMPACTION_CHUNK_TOTAL: chunk_total,
+                OJ_COMPACTION_MESSAGE_COUNT: len(messages),
+                OJ_COMPACTION_CONTENT_SHA256: content_sha256,
+                **chunk_attrs,
+            },
+        )
+    return chunk_total
+
+
 __all__ = [
+    "COMPACTION_SNAPSHOT_EVENT_KIND",
+    "DEFAULT_TRAJECTORY_PAYLOAD_MAX_BYTES",
+    "DEFAULT_TRAJECTORY_PAYLOAD_MAX_CHUNKS",
+    "emit_compaction_snapshot",
     "emit_context_window_commit",
     "emit_native_trajectory_event",
     "record_native_trajectory_log_event",
+    "resolve_compaction_snapshot_chunk_size",
+    "resolve_trajectory_payload_max_bytes",
+    "resolve_trajectory_payload_max_chunks",
 ]
