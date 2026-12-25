@@ -233,6 +233,7 @@ def _windows_process_command_lines(port_flag: str) -> list[str]:
     if not powershell_bin:
         return []
     script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$items = @(Get-CimInstance Win32_Process | "
         f"Where-Object {{ $_.CommandLine -like '*{port_flag}*' }} | "
         "ForEach-Object { $_.CommandLine }); "
@@ -242,8 +243,8 @@ def _windows_process_command_lines(port_flag: str) -> list[str]:
         result = subprocess.run(
             [powershell_bin, "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True,
-            text=True,
-            errors="ignore",
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=15,
         )
@@ -271,7 +272,8 @@ def _posix_process_command_lines(port_flag: str) -> list[str]:
             result = subprocess.run(
                 [ps_bin, *args[1:]],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=10,
             )
@@ -326,10 +328,14 @@ def is_managed_endpoint_owned(profile: BrowserProfile, endpoint: Optional[str] =
 class ManagedBrowserDriver:
     """Launch and manage a dedicated local Chrome process."""
 
+    _OWNERSHIP_CACHE_TTL_S = 30.0
+
     def __init__(self, profile: BrowserProfile) -> None:
         self.profile = profile
         self._process: Optional[subprocess.Popen] = None
         self._owns_process: bool = False
+        self._owned_endpoint: str = ""
+        self._owned_at: float = 0.0
 
     @property
     def cdp_endpoint(self) -> str:
@@ -340,16 +346,42 @@ class ManagedBrowserDriver:
     def owns_process(self) -> bool:
         return self._owns_process
 
+    def is_process_alive(self) -> bool:
+        """Return True while the Chrome process launched by this driver is running."""
+        return self._owns_process and self._process is not None and self._process.poll() is None
+
     def is_endpoint_ready(self) -> bool:
         return self._is_endpoint_ready()
 
+    def mark_endpoint_owned(self) -> None:
+        """Record that the current endpoint was just verified for this profile."""
+        self._owned_endpoint = self.cdp_endpoint
+        self._owned_at = time.monotonic()
+
     def is_endpoint_owned(self) -> bool:
         """Return True only when the CDP endpoint belongs to this managed profile."""
-        return is_managed_endpoint_owned(self.profile, endpoint=self.cdp_endpoint)
+        endpoint = self.cdp_endpoint
+        if self._owns_process and not self.is_process_alive():
+            self._owned_endpoint = ""
+            self._owned_at = 0.0
+            return False
+        now = time.monotonic()
+        if self._owned_endpoint == endpoint and (now - self._owned_at) < self._OWNERSHIP_CACHE_TTL_S:
+            return True
+        owned = is_managed_endpoint_owned(self.profile, endpoint=endpoint)
+        if owned:
+            self._owned_endpoint = endpoint
+            self._owned_at = now
+        else:
+            self._owned_endpoint = ""
+            self._owned_at = 0.0
+        return owned
 
     def _reallocate_port(self) -> None:
         self.profile.debug_port = allocate_free_port()
         self.profile.cdp_url = self.cdp_endpoint
+        self._owned_endpoint = ""
+        self._owned_at = 0.0
 
     def _resolve_binary(self) -> str:
         explicit = (self.profile.browser_binary or "").strip()
@@ -428,6 +460,8 @@ class ManagedBrowserDriver:
             _cleanup_chrome_singleton_files(user_data_dir)
 
         binary = self._resolve_binary()
+        self._owned_endpoint = ""
+        self._owned_at = 0.0
         attempts = 3 if allow_port_reallocation else 1
         last_error = ""
         for attempt in range(attempts):
@@ -470,6 +504,8 @@ class ManagedBrowserDriver:
         self._process = None
         owns_process = self._owns_process
         self._owns_process = False
+        self._owned_endpoint = ""
+        self._owned_at = 0.0
         if process is None:
             return
         if not owns_process:
@@ -494,6 +530,8 @@ class ManagedBrowserDriver:
         process = self._process
         self._process = None
         self._owns_process = False
+        self._owned_endpoint = ""
+        self._owned_at = 0.0
         if process is None:
             return
         from openjiuwen.core.common.logging import logger as _logger

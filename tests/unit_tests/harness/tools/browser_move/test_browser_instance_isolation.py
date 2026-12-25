@@ -18,6 +18,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from openjiuwen.harness.tools.browser_move.playwright_runtime.config import (
     BrowserInstanceConfig,
     BrowserRunGuardrails,
@@ -229,6 +231,30 @@ def test_resolve_existing_cdp_profile_rejects_foreign_endpoint() -> None:
             resolved = legacy._resolve_existing_cdp_profile()
 
     assert resolved is None
+
+
+def test_resolve_existing_cdp_profile_respects_explicit_pin() -> None:
+    with _isolated_env():
+        svc = _make_service(BrowserInstanceConfig(key="pinned", driver_mode="managed", managed_port=9501))
+        _seed_live_profile(svc, port=47000)
+        with (
+            patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True),
+            patch.object(BrowserService, "_is_endpoint_owned", return_value=True),
+        ):
+            resolved = svc._resolve_existing_cdp_profile()
+
+    assert resolved is None
+
+
+def test_resolve_existing_cdp_profile_rejects_invalid_pinned_port() -> None:
+    with patch.dict(
+        os.environ,
+        {"BROWSER_MANAGED_PORT": "not-a-port", "BROWSER_PROFILE_STORE_PATH": tempfile.mktemp(suffix=".json")},
+        clear=True,
+    ):
+        svc = _make_service(None)
+        with pytest.raises(ValueError, match="Invalid BROWSER_MANAGED_PORT"):
+            svc._resolve_existing_cdp_profile()
 
 
 # ---------------------------------------------------------------------------

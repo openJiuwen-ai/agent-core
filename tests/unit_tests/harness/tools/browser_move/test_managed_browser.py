@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -253,6 +254,49 @@ def test_is_managed_endpoint_owned_uses_requested_endpoint() -> None:
 
     mock_probe.assert_called_once_with("http://127.0.0.1:9444")
     mock_lines.assert_called_once_with(9444)
+
+
+def test_windows_process_command_lines_uses_utf8_and_monitors_non_ascii_paths() -> None:
+    payload = json.dumps(
+        ["chrome --remote-debugging-port=9444 --user-data-dir=C:/用户/测试 profile"],
+        ensure_ascii=False,
+    )
+    completed = MagicMock(returncode=0, stdout=payload)
+    with (
+        patch("openjiuwen.harness.tools.browser_move.drivers.managed_browser.os.name", "nt"),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.shutil.which",
+            return_value="powershell",
+        ),
+        patch(
+            "openjiuwen.harness.tools.browser_move.drivers.managed_browser.subprocess.run",
+            return_value=completed,
+        ) as mock_run,
+    ):
+        lines = _process_command_lines_for_port(9444)
+
+    assert lines == ["chrome --remote-debugging-port=9444 --user-data-dir=C:/用户/测试 profile"]
+    _, kwargs = mock_run.call_args
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
+    assert "[Console]::OutputEncoding" in mock_run.call_args.args[0][-1]
+
+
+def test_driver_endpoint_ownership_checks_process_alive_and_caches() -> None:
+    driver = _make_driver()
+    process = MagicMock()
+    process.poll.return_value = None
+    setattr(driver, "_process", process)
+    setattr(driver, "_owns_process", True)
+    with patch(
+        "openjiuwen.harness.tools.browser_move.drivers.managed_browser.is_managed_endpoint_owned",
+        return_value=True,
+    ) as mock_owned:
+        assert driver.is_endpoint_owned() is True
+        assert driver.is_endpoint_owned() is True
+        assert mock_owned.call_count == 1
+        process.poll.return_value = 1
+        assert driver.is_endpoint_owned() is False
 
 
 def test_stop_does_not_terminate_external_browser() -> None:

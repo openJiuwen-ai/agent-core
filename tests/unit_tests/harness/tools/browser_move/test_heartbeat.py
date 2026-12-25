@@ -8,12 +8,12 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from openjiuwen.harness.tools.browser_move.playwright_runtime.config import BrowserRunGuardrails
-from openjiuwen.harness.tools.browser_move.playwright_runtime.service import BrowserService
-from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_tools import ensure_browser_runtime_client_patch
-from openjiuwen.harness.tools.browser_move.clients.stdio_client import BrowserMoveStdioClient
 from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.runner.resources_manager.tool_manager import ToolMgr
+from openjiuwen.harness.tools.browser_move.clients.stdio_client import BrowserMoveStdioClient
+from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_tools import ensure_browser_runtime_client_patch
+from openjiuwen.harness.tools.browser_move.playwright_runtime.config import BrowserRunGuardrails
+from openjiuwen.harness.tools.browser_move.playwright_runtime.service import BrowserService
 
 
 def _run(coro):
@@ -189,6 +189,24 @@ def test_check_connection_raises_when_managed_driver_not_ready() -> None:
 # ---------------------------------------------------------------------------
 # _heartbeat_loop (real loop body, zero-interval)
 # ---------------------------------------------------------------------------
+
+
+def test_check_connection_clears_driver_when_endpoint_not_owned() -> None:
+    async def _test():
+        svc = _make_service()
+        driver = MagicMock()
+        driver._is_endpoint_ready = MagicMock(return_value=True)
+        driver.is_endpoint_owned = MagicMock(return_value=False)
+        driver.clear = MagicMock()
+        svc._managed_driver = driver
+        try:
+            await svc._check_connection()
+            assert False, "Expected RuntimeError"
+        except RuntimeError as exc:
+            assert "owned" in str(exc).lower()
+        driver.clear.assert_called_once()
+
+    _run(_test())
 
 
 def test_heartbeat_loop_marks_connection_healthy_on_success() -> None:

@@ -475,15 +475,106 @@ def test_ensure_managed_driver_started_reuses_healthy_existing_driver() -> None:
         setattr(service, "_driver_mode", "managed")
         healthy_driver = MagicMock()
         healthy_driver.is_endpoint_ready.return_value = True
+        healthy_driver.is_endpoint_owned.return_value = True
         setattr(service, "_managed_driver", healthy_driver)
 
-        with patch(
-            "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver"
-        ) as mock_cls:
+        with (
+            patch.object(service, "_resolve_existing_cdp_profile") as resolve_mock,
+            patch("openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver") as mock_cls,
+        ):
             await getattr(service, "_ensure_managed_driver_started")()
 
         assert getattr(service, "_managed_driver") is healthy_driver
+        resolve_mock.assert_not_called()
         mock_cls.assert_not_called()
+
+    _run(_test())
+
+
+def test_ensure_managed_driver_started_rebuilds_driver_when_endpoint_not_owned() -> None:
+    async def _test():
+        service = _make_service()
+        setattr(service, "_driver_mode", "managed")
+        old_driver = MagicMock()
+        old_driver.owns_process = True
+        old_driver.is_endpoint_ready.return_value = True
+        old_driver.is_endpoint_owned.return_value = False
+        setattr(service, "_managed_driver", old_driver)
+        new_driver = MagicMock()
+        new_driver.start.return_value = "http://127.0.0.1:9777"
+        profile_store = getattr(service, "_profile_store")
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(service, "_resolve_existing_cdp_profile", return_value=None),
+            patch.object(BrowserService, "_allocate_free_port", return_value=9777),
+            patch.object(profile_store, "get_profile", return_value=None),
+            patch.object(
+                profile_store,
+                "upsert_profile",
+                side_effect=lambda browser_profile, select=False: browser_profile,
+            ),
+            patch(
+                "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
+                return_value=new_driver,
+            ),
+        ):
+            result = await getattr(service, "_ensure_managed_driver_started")()
+
+        assert result is True
+        old_driver.stop.assert_called_once()
+        assert getattr(service, "_managed_driver") is new_driver
+
+    _run(_test())
+
+
+def test_ensure_managed_driver_started_reuses_attached_profile_without_rescan() -> None:
+    async def _test():
+        service = _make_service()
+        setattr(service, "_driver_mode", "managed")
+        profile = BrowserProfile(
+            name="jiuwenclaw",
+            driver_type="managed",
+            cdp_url="http://127.0.0.1:9666",
+            user_data_dir=str(Path.cwd()),
+            debug_port=9666,
+            host="127.0.0.1",
+        )
+        attached_driver = MagicMock()
+        attached_driver.is_endpoint_ready.return_value = True
+        attached_driver.is_endpoint_owned.return_value = True
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(service, "_resolve_existing_cdp_profile", return_value=profile) as resolve_mock,
+            patch(
+                "openjiuwen.harness.tools.browser_move.playwright_runtime.service.ManagedBrowserDriver",
+                return_value=attached_driver,
+            ),
+        ):
+            first = await getattr(service, "_ensure_managed_driver_started")()
+            second = await getattr(service, "_ensure_managed_driver_started")()
+
+        assert first is True
+        assert second is False
+        assert resolve_mock.call_count == 1
+        attached_driver.mark_endpoint_owned.assert_called_once()
+
+    _run(_test())
+
+
+def test_ensure_managed_driver_started_rejects_invalid_pinned_port_with_live_driver() -> None:
+    async def _test():
+        with patch.dict(os.environ, {"BROWSER_MANAGED_PORT": "not-a-port"}, clear=False):
+            service = _make_service()
+            setattr(service, "_driver_mode", "managed")
+            healthy_driver = MagicMock()
+            healthy_driver.is_endpoint_ready.return_value = True
+            healthy_driver.is_endpoint_owned.return_value = True
+            setattr(service, "_managed_driver", healthy_driver)
+
+            with pytest.raises(ValueError, match="Invalid BROWSER_MANAGED_PORT"):
+                await getattr(service, "_ensure_managed_driver_started")()
 
     _run(_test())
 
