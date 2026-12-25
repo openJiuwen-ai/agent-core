@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-08-11'
+path_topic: steering-batch-quota-hook
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_78_steering-batch-quota-hook.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_78_steering-batch-quota-hook.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: da8c8b7911475a71e76b27a2328580db2a16598a
+  migration_sha256: 07378473a697a14290704ac247dc88cb3a17b6e0128a9261a720b0aa0dba5428
+- migration_source: .agents/agent-docs/features/agent_teams/F_78_steering-batch-quota-hook.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: da8c8b7911475a71e76b27a2328580db2a16598a
+  migration_sha256: 07378473a697a14290704ac247dc88cb3a17b6e0128a9261a720b0aa0dba5428
+migration_source: .agents/agent-docs/features/agent_teams/F_78_steering-batch-quota-hook.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: da8c8b7911475a71e76b27a2328580db2a16598a
+migration_sha256: 07378473a697a14290704ac247dc88cb3a17b6e0128a9261a720b0aa0dba5428
 ---
 
 # F_78 steering 消费配额钩子：每次 drain 取多少由 rail 现场决定

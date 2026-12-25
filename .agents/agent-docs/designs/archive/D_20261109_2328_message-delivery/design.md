@@ -55,7 +55,7 @@ related_sources:
 
 - **单播和多播分用两个字段。** 旧数组形态通过错误提示迁移，避免用同一字段猜测不同的收件结构。当前保留一项明确兼容行为，见 §5.2。 [F_109 的取舍](../../../feature-impl/F_20260901_send-message-recipient-parameter-split.md#决策)
 - **全员多播按集合精确匹配。** 对整个名册逐人写入会增加记录和通知数量。精确匹配可引导调用方使用一条广播记录，同时保留包含未知名字的普通多播的错误反馈。 [F_12 的取舍](../../../feature-impl/F_20260515_multicast-full-roster-rejection.md#决策)
-- **正文限制放在共有入口。** 以字符数约束消息体量，所有收件路径统一处理超限。产物落共享文件后可用一条短消息交接。 [F_64 的取舍](../../../features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md#决策)
+- **正文限制放在共有入口。** 以字符数约束消息体量，所有收件路径统一处理超限。产物落共享文件后可用一条短消息交接。 [F_64 的取舍](../../../feature-impl/F_20260716_message-channel-policy-and-content-size-guard.md#决策)
 
 ## 5. 详细设计
 
@@ -133,7 +133,7 @@ related_sources:
 
 - [F_109 收件参数分离](../../../feature-impl/F_20260901_send-message-recipient-parameter-split.md)
 - [F_12 全员多播限制](../../../feature-impl/F_20260515_multicast-full-roster-rejection.md)
-- [F_64 正文上限与产物交接](../../../features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md)
+- [F_64 正文上限与产物交接](../../../feature-impl/F_20260716_message-channel-policy-and-content-size-guard.md)
 
 章节背景仅引用 [F_126「决策」第 3、4 项](../../../feature-impl/F_20261022_scheduled-member-peer-messaging.md#决策)，用于解释工具形态装配和 `leader` 角色词解析。
 

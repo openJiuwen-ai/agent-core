@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-16'
+path_topic: swarmflow-real-token-budget-enforcement
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_66_swarmflow-real-token-budget-enforcement.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_66_swarmflow-real-token-budget-enforcement.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 492a9d09797e7466cd0e1ab427873fdbb58dfdab
+  migration_sha256: 655d3b61feb1348cc6f99bf8bd4b1fef2d268623f44bdd9935d5ac147b892a96
+- migration_source: .agents/agent-docs/features/agent_teams/F_66_swarmflow-real-token-budget-enforcement.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 492a9d09797e7466cd0e1ab427873fdbb58dfdab
+  migration_sha256: 655d3b61feb1348cc6f99bf8bd4b1fef2d268623f44bdd9935d5ac147b892a96
+migration_source: .agents/agent-docs/features/agent_teams/F_66_swarmflow-real-token-budget-enforcement.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 492a9d09797e7466cd0e1ab427873fdbb58dfdab
+migration_sha256: 655d3b61feb1348cc6f99bf8bd4b1fef2d268623f44bdd9935d5ac147b892a96
 ---
 
 # Swarmflow token budget：真实用量 + 硬约束落地

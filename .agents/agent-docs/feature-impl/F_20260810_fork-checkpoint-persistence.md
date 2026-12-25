@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: 3240101939@zju.edu.cn
+path_date: '2026-08-10'
+path_topic: fork-checkpoint-persistence
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_76_fork-checkpoint-persistence.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_76_fork-checkpoint-persistence.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 109334fcffcb4d90f28e35f2977d59f90c2e30ec
+  migration_sha256: 5bc7ec8859a67e09a5e2f1fca9ad6112204fd35a6070b1322d940139136899a9
+- migration_source: .agents/agent-docs/features/agent_teams/F_76_fork-checkpoint-persistence.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 109334fcffcb4d90f28e35f2977d59f90c2e30ec
+  migration_sha256: 5bc7ec8859a67e09a5e2f1fca9ad6112204fd35a6070b1322d940139136899a9
+migration_source: .agents/agent-docs/features/agent_teams/F_76_fork-checkpoint-persistence.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 109334fcffcb4d90f28e35f2977d59f90c2e30ec
+migration_sha256: 5bc7ec8859a67e09a5e2f1fca9ad6112204fd35a6070b1322d940139136899a9
 ---
 
 # Checkpoint 持久化

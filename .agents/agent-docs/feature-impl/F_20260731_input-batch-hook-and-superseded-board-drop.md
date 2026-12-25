@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-31'
+path_topic: input-batch-hook-and-superseded-board-drop
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f792afc5b6b59f6eaafce49e7d39bee0d3ab0658
+  migration_sha256: fee39d46514cb208c9d53ed911bd038820b0aaaaf71e6e6e97b5d75ff65f086a
+- migration_source: .agents/agent-docs/features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f792afc5b6b59f6eaafce49e7d39bee0d3ab0658
+  migration_sha256: fee39d46514cb208c9d53ed911bd038820b0aaaaf71e6e6e97b5d75ff65f086a
+migration_source: .agents/agent-docs/features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: f792afc5b6b59f6eaafce49e7d39bee0d3ab0658
+migration_sha256: fee39d46514cb208c9d53ed911bd038820b0aaaaf71e6e6e97b5d75ff65f086a
 ---
 
 # F_71 输入批次钩子与被覆盖看板的剔除

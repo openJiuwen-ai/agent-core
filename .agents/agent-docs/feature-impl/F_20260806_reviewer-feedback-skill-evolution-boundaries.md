@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: 3240102197@zju.edu.cn
+path_date: '2026-08-06'
+path_topic: reviewer-feedback-skill-evolution-boundaries
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_73_reviewer-feedback-skill-evolution-boundaries.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_73_reviewer-feedback-skill-evolution-boundaries.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 21cf2d77a78df532ca5ea8092731c094012987bd
+  migration_sha256: 2a09c21010fdc14b31dba84bd5690301f60deab37b858164a5ddf9df2be713e9
+- migration_source: .agents/agent-docs/features/agent_teams/F_73_reviewer-feedback-skill-evolution-boundaries.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 21cf2d77a78df532ca5ea8092731c094012987bd
+  migration_sha256: 2a09c21010fdc14b31dba84bd5690301f60deab37b858164a5ddf9df2be713e9
+migration_source: .agents/agent-docs/features/agent_teams/F_73_reviewer-feedback-skill-evolution-boundaries.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 21cf2d77a78df532ca5ea8092731c094012987bd
+migration_sha256: 2a09c21010fdc14b31dba84bd5690301f60deab37b858164a5ddf9df2be713e9
 ---
 
 # Reviewer Feedback 驱动的 Skill 演进边界

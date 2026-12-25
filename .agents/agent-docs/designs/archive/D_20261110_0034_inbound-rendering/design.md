@@ -148,10 +148,10 @@ ReAct 在正常迭代出队前检查 steering 队列和缓冲区。有待处理�
 
 - [F_24 时间感知](../../../feature-impl/F_20260527_agent-time-awareness.md)记录时间格式工具和展示的演进。
 - [F_51 外部 CLI 入站 XML](../../../feature-impl/F_20260706_external-cli-inbound-xml-and-tag-notice-relocation.md)记录外部入口复用 XML 渲染和标签说明装配。
-- [F_72 附注嵌套](../../../features/agent_teams/F_72_nested-team-note-inside-annotated-block.md)记录附注层级和相关提示词契约。
+- [F_72 附注嵌套](../../../feature-impl/F_20260731_nested-team-note-inside-annotated-block.md)记录附注层级和相关提示词契约。
 
-- [F_71 输入批次钩子与看板去重](../../../features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md)记录 follow-up 输入传递、看板分类和角色差异。
-- [F_78 steering 消费配额](../../../features/agent_teams/F_78_steering-batch-quota-hook.md)记录取队列前的配额钩子、默认配额和余量顺序。
+- [F_71 输入批次钩子与看板去重](../../../feature-impl/F_20260731_input-batch-hook-and-superseded-board-drop.md)记录 follow-up 输入传递、看板分类和角色差异。
+- [F_78 steering 消费配额](../../../feature-impl/F_20260811_steering-batch-quota-hook.md)记录取队列前的配额钩子、默认配额和余量顺序。
 - [原 Team 输入批次与消费配额 D](../D_20261110_0110_input-batching/design.md)保留合并前的正文、设计取舍和验证条件。
 
 章节背景

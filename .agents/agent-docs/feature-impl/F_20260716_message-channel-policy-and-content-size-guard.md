@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-16'
+path_topic: message-channel-policy-and-content-size-guard
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 7a25af017db2f04752a61257fd5fefe05a370468
+  migration_sha256: 6fde47b6372157ab0ee5e53d66446cad8a888a957b9830a58b8c8ab23b7569e8
+- migration_source: .agents/agent-docs/features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 7a25af017db2f04752a61257fd5fefe05a370468
+  migration_sha256: 6fde47b6372157ab0ee5e53d66446cad8a888a957b9830a58b8c8ab23b7569e8
+migration_source: .agents/agent-docs/features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 7a25af017db2f04752a61257fd5fefe05a370468
+migration_sha256: 6fde47b6372157ab0ee5e53d66446cad8a888a957b9830a58b8c8ab23b7569e8
 ---
 
 # 消息通道纪律：按内容形态分流 + `content` 硬上限

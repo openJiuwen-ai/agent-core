@@ -89,7 +89,7 @@ Manager 在分派前检查池条目会话。条目属于其他会话时，先调
 
 **恢复入口。** 本节的 `pending_resume` 用于续跑 Leader 的原生轮次。后台工作流以 `run_id` 寻址，使用控制器暂停句柄或 Journal/WAL，宿主调用顺序见[§5.5](#55-成员工作流与运行时收尾)。独立协议宿主通过 `HarnessContext.checkpoint` 恢复 `native_v2` Turn，见[NativeHarness D §5.3](../D_20261109_1431_native-harness-runtime/design.md#53-native_v2-协议快照与恢复)。
 
-原生续轮的状态与 query 语义见[NativeHarness 执行与恢复 §5.2](../D_20261109_1431_native-harness-runtime/design.md#52-team-leader-恢复)。[协调内核](../../../../../openjiuwen/agent_teams/agent/coordination/kernel.py) · [会话元数据](../../../../../openjiuwen/agent_teams/runtime/metadata.py) · [TeamHarness 会话装配](../../../../../openjiuwen/agent_teams/harness/team_harness.py) · [F_61「决策」](../../../features/agent_teams/F_61_cold-resume-across-stop-start.md#决策)
+原生续轮的状态与 query 语义见[NativeHarness 执行与恢复 §5.2](../D_20261109_1431_native-harness-runtime/design.md#52-team-leader-恢复)。[协调内核](../../../../../openjiuwen/agent_teams/agent/coordination/kernel.py) · [会话元数据](../../../../../openjiuwen/agent_teams/runtime/metadata.py) · [TeamHarness 会话装配](../../../../../openjiuwen/agent_teams/harness/team_harness.py) · [F_61「决策」](../../../feature-impl/F_20260709_cold-resume-across-stop-start.md#决策)
 
 停止会撤下运行时，仍在执行的轮次走中止，存活队友标记为 `STOPPED`。成功后移除池条目，保留团队记录、会话表和 checkpoint。显式停止失败时保留池条目并传播错误，调用方可重试。 [运行时管理](../../../../../openjiuwen/agent_teams/runtime/manager.py) · [协调内核](../../../../../openjiuwen/agent_teams/agent/coordination/kernel.py)
 
@@ -213,8 +213,8 @@ Web/TUI 组合 Team 与工作流控制入口的历史设计见[SDD-0018 §4.6 �
 
 ### 空闲、完成与自动暂停的实施依据
 
-- [F_74 Leader 成员活动与团队空闲](../../../features/agent_teams/F_74_leader-member-activity-and-team-idle.md)
-- [F_77 团队空闲要求任务板结清](../../../features/agent_teams/F_77_team-idle-requires-a-settled-task-board.md)
+- [F_74 Leader 成员活动与团队空闲](../../../feature-impl/F_20260805_leader-member-activity-and-team-idle.md)
+- [F_77 团队空闲要求任务板结清](../../../feature-impl/F_20260810_team-idle-requires-a-settled-task-board.md)
 - [F_07 团队完成事件](../../../feature-impl/F_20260514_team-completion-events.md)
 - [F_21 团队完成后自动暂停](../../../feature-impl/F_20260522_team-completion-auto-pause.md)
 - [原 Team 空闲、完成与自动暂停 D](../D_20261109_2238_idle-completion/design.md)保留原设计与验证条件。

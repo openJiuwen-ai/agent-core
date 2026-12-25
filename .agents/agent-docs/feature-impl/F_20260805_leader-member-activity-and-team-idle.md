@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-08-05'
+path_topic: leader-member-activity-and-team-idle
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_74_leader-member-activity-and-team-idle.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_74_leader-member-activity-and-team-idle.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 8815f02c8bdc04d1dce6064912361f28b57a56d7
+  migration_sha256: 0373e3cfb7bbcf5c24f20dc748770985fde995660eca9744b62608eb2a2cd980
+- migration_source: .agents/agent-docs/features/agent_teams/F_74_leader-member-activity-and-team-idle.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 8815f02c8bdc04d1dce6064912361f28b57a56d7
+  migration_sha256: 0373e3cfb7bbcf5c24f20dc748770985fde995660eca9744b62608eb2a2cd980
+migration_source: .agents/agent-docs/features/agent_teams/F_74_leader-member-activity-and-team-idle.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 8815f02c8bdc04d1dce6064912361f28b57a56d7
+migration_sha256: 0373e3cfb7bbcf5c24f20dc748770985fde995660eca9744b62608eb2a2cd980
 ---
 
 # F_74 Leader 侧成员活动登记与 team-idle 信号

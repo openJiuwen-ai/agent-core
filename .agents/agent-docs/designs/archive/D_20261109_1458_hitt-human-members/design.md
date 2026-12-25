@@ -152,7 +152,7 @@ Avatar 通过纯文本回复控制者。团队 `user` 是 Leader 侧委托人的
 - [F_15 角色持久化（F_20261107_1732_agent-teams-human-agent-role-persistence）](../../../feature-impl/F_20260516_human-agent-role-persistence.md)。覆盖成员角色写入、旧表迁移及恢复时的角色识别。
 - [F_18 队友视角的身份可见性（F_20261107_1732_agent-teams-hide-human-agent-role-from-teammate）](../../../feature-impl/F_20260516_hide-human-agent-role-from-teammate.md)。覆盖匿名协作默认行为和人类身份可见性开关。
 - [F_20 Avatar 邮箱未读（F_20261107_1732_agent-teams-human-agent-mailbox-unread-flip）](../../../feature-impl/F_20260517_human-agent-mailbox-unread-flip.md)。覆盖 Avatar 邮箱入站后保持未读，直到实际消费。
-- [F_73 控制者通道与团队 user 分离（F_20261107_1732_agent-teams-avatar-controller-channel-separation）](../../../features/agent_teams/F_73_avatar-controller-channel-separation.md)。覆盖 Avatar 控制者的输入标记、回复通道和团队代发边界。
+- [F_73 控制者通道与团队 user 分离（F_20261107_1732_agent-teams-avatar-controller-channel-separation）](../../../feature-impl/F_20260805_avatar-controller-channel-separation.md)。覆盖 Avatar 控制者的输入标记、回复通道和团队代发边界。
 - [F_111 被动人类成员（F_20261107_1732_agent-teams-passive-human-member）](../../../feature-impl/F_20260911_passive-human-member.md)。覆盖无 Avatar 的成员登记、通知与受限工具透传。
 
 - [HITT 契约/名册按生命周期拆分 + 补完 HITT/Bridge 外置化](../../../feature-impl/F_20260703_hitt-contract-roster-split-and-finish-md-externalization.md)。静态契约和动态名册首次拆分的历史实施，包含 HITT/Bridge 模板外置。独立名册是过渡形态。

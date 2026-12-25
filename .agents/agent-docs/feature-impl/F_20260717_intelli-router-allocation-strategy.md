@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-17'
+path_topic: intelli-router-allocation-strategy
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_67_intelli-router-allocation-strategy.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_67_intelli-router-allocation-strategy.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 87e787f8a233d0afcc7cbacbaed698d7d19bf8ad
+  migration_sha256: d8f4524e3aa3527fdf53a3b8520efb1546e9269252434e871846419fbd105f5e
+- migration_source: .agents/agent-docs/features/agent_teams/F_67_intelli-router-allocation-strategy.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 87e787f8a233d0afcc7cbacbaed698d7d19bf8ad
+  migration_sha256: d8f4524e3aa3527fdf53a3b8520efb1546e9269252434e871846419fbd105f5e
+migration_source: .agents/agent-docs/features/agent_teams/F_67_intelli-router-allocation-strategy.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 87e787f8a233d0afcc7cbacbaed698d7d19bf8ad
+migration_sha256: d8f4524e3aa3527fdf53a3b8520efb1546e9269252434e871846419fbd105f5e
 ---
 
 # IntelliRouter Allocation Strategy
