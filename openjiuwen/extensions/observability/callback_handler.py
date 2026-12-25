@@ -9,6 +9,7 @@ manages the generic LLM/tool span lifecycle and root metadata propagation.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from collections import OrderedDict
@@ -37,7 +38,10 @@ from openjiuwen.extensions.observability.redaction import (
 )
 from openjiuwen.extensions.observability.config import ObservabilityConfig
 from openjiuwen.extensions.observability.demand import publish_span_snapshot
-from openjiuwen.extensions.observability.trajectory_events import emit_context_window_commit
+from openjiuwen.extensions.observability.trajectory_events import (
+    emit_context_window_commit,
+    resolve_trajectory_payload_max_bytes,
+)
 from openjiuwen.extensions.observability.semconv import (
     AT_AGENT_ID,
     AT_MEMBER_NAME,
@@ -78,6 +82,8 @@ from openjiuwen.extensions.observability.semconv import (
     GEN_AI_TOOL_TYPE,
     GEN_AI_TOOL_CALLS,
     GEN_AI_TOOL_DEFINITIONS,
+    GEN_AI_TOOL_DEFINITIONS_SHA256,
+    GEN_AI_TOOL_DEFINITIONS_TRUNCATED,
     GEN_AI_USAGE_COMPLETION_TOKENS,
     GEN_AI_USAGE_PROMPT_TOKENS,
     GEN_AI_USAGE_TOTAL_TOKENS,
@@ -298,6 +304,59 @@ def _controlled_string(value: Any) -> str:
     return rendered[:1024]
 
 
+TOOL_DEFINITION_DESCRIPTION_MAX_CHARS = 160
+TOOL_DEFINITION_NAME_MAX_CHARS = 120
+
+
+def _slim_tool_definition_entry(tool: Any) -> dict[str, Any]:
+    """One telemetry-safe tool entry: name, short description, parameter names."""
+    if not isinstance(tool, dict):
+        tool = _json_compatible(tool)
+        if not isinstance(tool, dict):
+            return {"name": _controlled_string(tool)[:TOOL_DEFINITION_NAME_MAX_CHARS]}
+    fn = tool.get("function") if isinstance(tool.get("function"), dict) else {}
+    entry: dict[str, Any] = {
+        "name": _controlled_string(tool.get("name") or fn.get("name") or "")[:TOOL_DEFINITION_NAME_MAX_CHARS],
+    }
+    description = tool.get("description") or fn.get("description")
+    if description is not None:
+        text = _controlled_string(description)
+        entry["description"] = (
+            text[:TOOL_DEFINITION_DESCRIPTION_MAX_CHARS] + "…[truncated]"
+            if len(text) > TOOL_DEFINITION_DESCRIPTION_MAX_CHARS
+            else text
+        )
+    parameters = tool.get("parameters") or fn.get("parameters")
+    if isinstance(parameters, dict):
+        properties = parameters.get("properties")
+        if isinstance(properties, dict):
+            entry["parameter_names"] = [
+                _controlled_string(key)[:64] for key in list(properties.keys())[:80]
+            ]
+    return entry
+
+
+def _slim_tool_definitions_for_telemetry(tools: Any, budget: int) -> str:
+    """Serialize tools within the byte budget, always returning valid JSON."""
+    items = tools if isinstance(tools, list) else [tools]
+    slim: list[dict[str, Any]] = []
+    for tool in items:
+        candidate = slim + [_slim_tool_definition_entry(tool)]
+        try:
+            if len(json.dumps(candidate, ensure_ascii=False).encode("utf-8")) > budget:
+                slim.append({
+                    "name": f"...+{len(items) - len(slim)} more (slimmed)",
+                    "_truncated": True,
+                })
+                break
+            slim = candidate
+        except Exception:
+            continue
+    if not slim:
+        slim = [{"name": "<unserializable>"}]
+    return json.dumps(slim, ensure_ascii=False)
+
+
 def _json_compatible(
     value: Any,
     *,
@@ -356,6 +415,16 @@ def _json_compatible(
                     _json_compatible(item, depth=depth + 1, seen=active_ids)
                     for item in value
                 ]
+            except Exception:
+                return _controlled_string(value)
+        # Plain SDK objects (tool/message classes without pydantic): extract
+        # the attribute surface instead of flattening to a repr string, so
+        # tool definitions stay structured JSON rather than
+        # ``type="function" name="..."``-style flattened text.
+        value_vars = getattr(value, "__dict__", None)
+        if isinstance(value_vars, dict) and value_vars:
+            try:
+                return _json_compatible(value_vars, depth=depth + 1, seen=active_ids)
             except Exception:
                 return _controlled_string(value)
         return _controlled_string(value)
@@ -777,6 +846,52 @@ class OtelCallbackHandler:
         except Exception as exc:
             logger.warning("otel: on_tool_call_started failed: {}", exc)
 
+    def _set_tool_result_bounded(self, span: Any, redacted: str) -> None:
+        """Set tool-result attributes with a byte budget + on-span chunking.
+
+        Oversized results (read_file originals etc.) would blow past the
+        APM attribute limit and get the whole span dropped, so they are
+        replaced by a JSON envelope on the primary attributes while the
+        full base64 payload is split across ``gen_ai.tool.call.result.chunk.N``
+        attributes on the same span (each ASCII chunk stays under the limit).
+        """
+        import base64
+        import os
+
+        raw = redacted.encode("utf-8", "replace")
+        max_bytes = int(os.getenv("OPENJIUWEN_TOOL_RESULT_MAX_BYTES", "7500") or 7500)
+        if len(raw) <= max_bytes:
+            span.set_attribute(GEN_AI_TOOL_OUTPUT, redacted)
+            span.set_attribute(GEN_AI_TOOL_CALL_RESULT, redacted)
+            span.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, redacted)
+            return
+        import hashlib
+        import json as _json
+
+        digest = hashlib.sha256(raw).hexdigest()
+        chunk_chars = int(os.getenv("OPENJIUWEN_TOOL_RESULT_CHUNK_CHARS", "6900") or 6900)
+        if chunk_chars < 200:
+            chunk_chars = 6900
+        max_chunks = int(os.getenv("OPENJIUWEN_TOOL_RESULT_MAX_CHUNKS", "64") or 64)
+        encoded = base64.b64encode(raw).decode("ascii")
+        chunks = [encoded[i : i + chunk_chars] for i in range(0, len(encoded), chunk_chars)]
+        if len(chunks) > max_chunks:
+            chunks = chunks[:max_chunks]
+        envelope = _json.dumps(
+            {
+                "trajectory.payload.truncated": True,
+                "original_bytes": len(raw),
+                "content_sha256": digest,
+                "chunk_total": len(chunks),
+            },
+            ensure_ascii=False,
+        )
+        span.set_attribute(GEN_AI_TOOL_OUTPUT, envelope)
+        span.set_attribute(GEN_AI_TOOL_CALL_RESULT, envelope)
+        span.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, envelope)
+        for idx, chunk in enumerate(chunks):
+            span.set_attribute(f"gen_ai.tool.call.result.chunk.{idx}", chunk)
+
     async def on_tool_call_finished(self, *args: Any, **kwargs: Any) -> Any:
         try:
             tool_name = str(kwargs.get("tool_name") or "unknown")
@@ -786,9 +901,7 @@ class OtelCallbackHandler:
             if authoritative is not None:
                 serialized_output = self._serialize_tool_result(result)
                 redacted = redact_completion(serialized_output, self._config)
-                authoritative.set_attribute(GEN_AI_TOOL_OUTPUT, redacted)
-                authoritative.set_attribute(GEN_AI_TOOL_CALL_RESULT, redacted)
-                authoritative.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, redacted)
+                self._set_tool_result_bounded(authoritative, redacted)
                 publish_span_snapshot(authoritative, "output")
                 return result
             span = pop_tool_span(tool_name)
@@ -805,9 +918,7 @@ class OtelCallbackHandler:
 
             serialized_output = self._serialize_tool_result(result)
             redacted = redact_completion(serialized_output, self._config)
-            span.set_attribute(GEN_AI_TOOL_OUTPUT, redacted)
-            span.set_attribute(GEN_AI_TOOL_CALL_RESULT, redacted)
-            span.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, redacted)
+            self._set_tool_result_bounded(span, redacted)
             # A tool that returns ``success=False`` never raises, so the status
             # has to come from the result itself or the call reports OK.
             failure_reason = tool_failure_reason(result)
@@ -849,9 +960,7 @@ class OtelCallbackHandler:
                     # nothing.
                     recorded_output = tool_result_for_exception(exc)
                     redacted = redact_completion(recorded_output, self._config)
-                    span.set_attribute(GEN_AI_TOOL_OUTPUT, redacted)
-                    span.set_attribute(GEN_AI_TOOL_CALL_RESULT, redacted)
-                    span.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, redacted)
+                    self._set_tool_result_bounded(span, redacted)
                     span.record_exception(exc)
                     span.set_attribute(ERROR_TYPE, type(exc).__name__)
                     span.set_status(Status(StatusCode.ERROR, str(exc)))
@@ -1072,6 +1181,28 @@ class OtelCallbackHandler:
                 serialized_tools = json.dumps(normalized_tools, ensure_ascii=False)
             except Exception:
                 serialized_tools = json.dumps(_controlled_string(tools), ensure_ascii=False)
+            budget = resolve_trajectory_payload_max_bytes()
+            encoded_tools = serialized_tools.encode("utf-8")
+            if 0 < budget and len(encoded_tools) > budget:
+                # Oversized definitions get cut into invalid JSON by APM
+                # backends (~8192B); slim to a valid payload and flag + hash
+                # the original so tool-set identity stays verifiable.
+                span.set_attribute(GEN_AI_TOOL_DEFINITIONS_TRUNCATED, True)
+                span.set_attribute(
+                    GEN_AI_TOOL_DEFINITIONS_SHA256,
+                    hashlib.sha256(encoded_tools).hexdigest(),
+                )
+                serialized_tools = _slim_tool_definitions_for_telemetry(normalized_tools, budget)
+            # Final guard: no matter which branch produced the payload (full
+            # dumps / except-fallback / slim), the value that reaches APM must
+            # stay within the attribute budget or the backend truncates it
+            # into invalid JSON.
+            if 0 < budget and len(serialized_tools.encode("utf-8")) > budget:
+                span.set_attribute(GEN_AI_TOOL_DEFINITIONS_TRUNCATED, True)
+                serialized_tools = _slim_tool_definitions_for_telemetry(
+                    normalized_tools if isinstance(normalized_tools, list) else [{"name": "<unserializable>"}],
+                    budget,
+                )
             span.set_attribute(GEN_AI_TOOL_DEFINITIONS, serialized_tools)
         else:
             # 即使本次调用未携带工具，也显式写入空数组，
