@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import posixpath
 import re
+import threading
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -30,6 +32,52 @@ _MISSING_FILE_MARKERS = (
 def _is_missing_file_message(message: Any) -> bool:
     lowered = str(message).lower()
     return any(marker in lowered for marker in _MISSING_FILE_MARKERS)
+
+
+class _PathLock:
+    """Async lock that also excludes callers on other event loops/threads.
+
+    Backed by a thread lock rather than ``asyncio.Lock``: an ``asyncio.Lock``
+    binds to the loop that first contended it and cannot exclude another loop
+    or thread touching the same memory file.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    async def __aenter__(self) -> "_PathLock":
+        while not self._lock.acquire(blocking=False):
+            await asyncio.sleep(0.005)
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        self._lock.release()
+
+
+# One lock per resolved file path, so a read-modify-write edit and a write to
+# the same memory file cannot interleave regardless of which loop/thread the
+# callers run on.
+_file_locks: Dict[str, _PathLock] = {}
+_file_locks_init_lock = threading.Lock()
+
+
+def _lock_key(path: str) -> str:
+    """Fold aliases that name the same file (``./x``, Windows case).
+
+    No realpath: sandbox paths belong to another filesystem and must not be
+    resolved against this host.
+    """
+    return os.path.normcase(os.path.normpath(path))
+
+
+async def _get_file_lock(path: str) -> _PathLock:
+    key = _lock_key(path)
+    with _file_locks_init_lock:
+        lock = _file_locks.get(key)
+        if lock is None:
+            lock = _PathLock()
+            _file_locks[key] = lock
+    return lock
 
 
 async def _probe_file_existed(sys_op: "SysOperation", path: str) -> Optional[bool]:
@@ -212,17 +260,21 @@ async def write_memory_with_context(
         resolved_path = result
         sys_op = ctx.sys_operation if ctx else None
         if sys_op:
-            # fs().write_file() reports the number of bytes written, not the
-            # file size after the write, so it cannot tell whether the target
-            # already existed. Probe before writing instead.
-            file_existed = await _probe_file_existed(sys_op, resolved_path)
-            write_result = await sys_op.fs().write_file(
-                resolved_path,
-                content=content,
-                create_if_not_exist=True,
-                prepend_newline=append,
-                append=append,
-            )
+            # Under the same per-file lock as edit: a full overwrite racing an
+            # edit (or vice versa) would otherwise silently drop one side.
+            file_lock = await _get_file_lock(resolved_path)
+            async with file_lock:
+                # fs().write_file() reports the number of bytes written, not the
+                # file size after the write, so it cannot tell whether the target
+                # already existed. Probe before writing instead.
+                file_existed = await _probe_file_existed(sys_op, resolved_path)
+                write_result = await sys_op.fs().write_file(
+                    resolved_path,
+                    content=content,
+                    create_if_not_exist=True,
+                    prepend_newline=append,
+                    append=append,
+                )
             # FS backends report a failed write through the result code, not
             # an exception, so it must be checked before claiming success.
             if write_result.code != StatusCode.SUCCESS.code:
@@ -259,29 +311,59 @@ async def edit_memory_with_context(
         resolved_path = result
         sys_op = ctx.sys_operation if ctx else None
         if sys_op:
-            read_result = await sys_op.fs().read_file(resolved_path)
-            content = read_result.data.content
-            if old_text not in content:
-                return {
-                    "success": False,
-                    "path": path,
-                    "error": "old_text not found in file. Use read_memory tool to check exact content.",
-                }
-            occurrences = content.count(old_text)
-            if occurrences > 1:
-                return {
-                    "success": False,
-                    "path": path,
-                    "error": f"old_text appears {occurrences} times in file. Be more specific.",
-                }
-            new_content = content.replace(old_text, new_text, 1)
-            await sys_op.fs().write_file(
-                resolved_path,
-                content=new_content,
-                create_if_not_exist=True,
-                prepend_newline=False,
-                append_newline=False,
-            )
+            # The whole read-replace-write runs under the per-file lock: an
+            # append or overwrite landing between the read and the write would
+            # otherwise be wiped out by the full-content write back.
+            file_lock = await _get_file_lock(resolved_path)
+            async with file_lock:
+                read_result = await sys_op.fs().read_file(resolved_path)
+                if read_result is None or read_result.data is None:
+                    # FS backends only tell a missing file apart through the
+                    # message; anything else is a read failure worth reporting.
+                    if read_result is not None and _is_missing_file_message(read_result.message):
+                        return {
+                            "success": False,
+                            "path": path,
+                            "error": f"file not found: {path}",
+                        }
+                    message = read_result.message if read_result is not None else "empty read result"
+                    logger.error(f"Edit failed reading {resolved_path}: {message}")
+                    return {
+                        "success": False,
+                        "path": path,
+                        "error": message,
+                    }
+                content = read_result.data.content
+                if old_text not in content:
+                    return {
+                        "success": False,
+                        "path": path,
+                        "error": "old_text not found in file. Use read_memory tool to check exact content.",
+                    }
+                occurrences = content.count(old_text)
+                if occurrences > 1:
+                    return {
+                        "success": False,
+                        "path": path,
+                        "error": f"old_text appears {occurrences} times in file. Be more specific.",
+                    }
+                new_content = content.replace(old_text, new_text, 1)
+                write_result = await sys_op.fs().write_file(
+                    resolved_path,
+                    content=new_content,
+                    create_if_not_exist=True,
+                    prepend_newline=False,
+                    append_newline=False,
+                )
+                # FS backends report a failed write through the result code, not
+                # an exception, so it must be checked before claiming success.
+                if write_result.code != StatusCode.SUCCESS.code:
+                    logger.error(f"Edit write failed for {resolved_path}: {write_result.message}")
+                    return {
+                        "success": False,
+                        "path": path,
+                        "error": write_result.message,
+                    }
             logger.info(f"Edited file: {resolved_path}")
             return {
                 "success": True,
