@@ -18,6 +18,7 @@ from unittest import mock
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import (
     get_session_id,
@@ -228,6 +229,33 @@ class TestThreadSafety:
 
 class TestLogManager:
     """Test the log manager"""
+
+    def test_attaching_file_handler_preserves_existing_console_thresholds(self, tmp_path):
+        root = logging.RootLogger(logging.WARNING)
+        source = logging.Logger("runtime", logging.DEBUG)
+        source.parent = root
+        console = StringIO()
+        source.addHandler(logging.StreamHandler(console))
+        runtime_log = tmp_path / "runtime.log"
+        runtime_handler = LogManager.attach_file_handler(
+            source, runtime_log, level=logging.ERROR, max_bytes=1024, backup_count=1,
+        )
+        root_handler = LogManager.attach_file_handler(
+            root, tmp_path / "root.log", level=logging.ERROR, max_bytes=1024, backup_count=1,
+        )
+        try:
+            source.debug("console debug")
+            source.error("file error")
+            assert root.getEffectiveLevel() == logging.WARNING
+            assert "console debug" in console.getvalue()
+            log_text = runtime_log.read_text(encoding="utf-8")
+            assert "file error" in log_text
+            assert "console debug" not in log_text
+        finally:
+            source.removeHandler(runtime_handler)
+            runtime_handler.close()
+            root.removeHandler(root_handler)
+            root_handler.close()
 
     def test_custom_logger_registration_and_usage(self, initialized_logger, capsys):
         """Test the registration and usage of the custom logger"""
@@ -703,6 +731,50 @@ class TestLogConfig:
 
         assert test_log_config.get_backend() == "default"
         assert test_log_config.get_common_config()["backend"] == "default"
+
+    @pytest.mark.parametrize(
+        ("settings", "field"),
+        [
+            ({"backup_count": "20"}, "backup_count"),
+            ({"backup_count": -1}, "backup_count"),
+            ({"max_bytes": float("inf")}, "max_bytes"),
+            ({"loggers": {"agent": {"backup_count": "20"}}}, "loggers.agent.backup_count"),
+            ({"loggers": {"agent": {"backup_count": -1}}}, "loggers.agent.backup_count"),
+            ({"loggers": {"agent": {"backup_count": True}}}, "loggers.agent.backup_count"),
+            ({"loggers": {"agent": {"max_bytes": 0}}}, "loggers.agent.max_bytes"),
+            ({"loggers": {"agent": {"max_bytes": "1024"}}}, "loggers.agent.max_bytes"),
+        ],
+    )
+    def test_invalid_rotation_settings_fail_when_loading_config(self, settings, field):
+        from openjiuwen.core.common.logging.log_config import LogConfig
+
+        with pytest.raises(BaseError) as error:
+            LogConfig().load_from_dict(settings)
+
+        assert error.value.status is StatusCode.COMMON_LOG_CONFIG_INVALID
+        assert field in str(error.value)
+
+    @pytest.mark.parametrize(("root_max_bytes", "expected_max_bytes"), [("1024", 1024), (0, 100 * 1024 * 1024)])
+    def test_category_rotation_inherits_root_defaults_and_accepts_zero_backups(
+        self, tmp_path, root_max_bytes, expected_max_bytes,
+    ):
+        from openjiuwen.core.common.logging.log_config import LogConfig
+
+        config = LogConfig()
+        config.load_from_dict({
+            "log_path": str(tmp_path),
+            "max_bytes": root_max_bytes,
+            "backup_count": 3,
+            "loggers": {
+                "agent": {"max_bytes": None, "backup_count": None},
+                "audit": {"max_bytes": 512, "backup_count": 0},
+            },
+        })
+
+        agent = config.get_custom_config("agent")
+        audit = config.get_custom_config("audit")
+        assert (agent["max_bytes"], agent["backup_count"]) == (expected_max_bytes, 3)
+        assert (audit["max_bytes"], audit["backup_count"]) == (512, 0)
 
     def test_default_provider_builds_dynamic_logger_config(self, temp_config_dir):
         """Default backend provider should materialize dynamic logger config directly."""
