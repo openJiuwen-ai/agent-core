@@ -3,6 +3,7 @@
 import asyncio
 import codecs
 import sys
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from typing import Any, List, Optional
 
@@ -28,18 +29,21 @@ class StdioClient(McpClient):
         self._is_disconnected: bool = False
 
     @staticmethod
-    def _windows_stdio_env(env: Optional[dict]) -> dict:
-        """Make Python stdio MCP children emit UTF-8 on Windows.
+    def _windows_stdio_env(env: Optional[Mapping], encoding: str = "utf-8") -> dict:
+        """Make Python stdio MCP children emit text in the configured encoding.
 
         Python child processes default their piped stdout to the ANSI code page
         (e.g. GBK/CP936) while the MCP client decodes stdout as UTF-8, which
-        surfaces as ``UnicodeDecodeError`` and "mcp server add failed". Setting
-        UTF-8 mode for the child fixes the root cause; variables explicitly
-        provided by the caller are preserved.
+        surfaces as ``UnicodeDecodeError`` and "mcp server add failed". Align
+        the child with the effective client encoding: enable UTF-8 mode for
+        UTF-8, or set ``PYTHONIOENCODING`` for an explicit legacy code page.
+        Variables explicitly provided by the caller are preserved.
         """
-        merged = dict(env) if isinstance(env, dict) else {}
-        merged.setdefault("PYTHONIOENCODING", "utf-8")
-        merged.setdefault("PYTHONUTF8", "1")
+        merged = dict(env) if isinstance(env, Mapping) else {}
+        normalized = encoding.replace("-", "").replace("_", "").lower()
+        merged.setdefault("PYTHONIOENCODING", encoding)
+        if normalized in {"utf8", "utf8sig"}:
+            merged.setdefault("PYTHONUTF8", "1")
         return merged
 
     def _resolve_timeout(self, timeout: float) -> float:
@@ -81,24 +85,35 @@ class StdioClient(McpClient):
             # server_path should be StdioServerParameters for stdio client
             valid_handlers = {"strict", "ignore", "replace"}
             default_handler = "replace" if sys.platform == "win32" else "strict"
-            handler = self._params.get('encoding_error_handler', default_handler)
-            if handler not in valid_handlers:
+            raw_handler = self._params.get('encoding_error_handler', default_handler)
+            if not isinstance(raw_handler, str) or raw_handler not in valid_handlers:
                 logger.warning(
-                    f"Invalid stdio encoding_error_handler {handler!r}; "
+                    f"Invalid stdio encoding_error_handler {raw_handler!r}; "
                     f"falling back to {default_handler!r}"
                 )
                 handler = default_handler
-            encoding = self._params.get('encoding') or 'utf-8'
-            try:
-                codecs.lookup(encoding)
-            except LookupError:
+            else:
+                handler = raw_handler
+            raw_encoding = self._params.get('encoding')
+            if raw_encoding is None or raw_encoding == '':
+                encoding = 'utf-8'
+            elif not isinstance(raw_encoding, str):
                 logger.warning(
-                    f"Unknown stdio encoding {encoding!r}; falling back to 'utf-8'"
+                    f"Invalid stdio encoding {raw_encoding!r}; falling back to 'utf-8'"
                 )
                 encoding = 'utf-8'
+            else:
+                encoding = raw_encoding
+                try:
+                    codecs.lookup(encoding)
+                except LookupError:
+                    logger.warning(
+                        f"Unknown stdio encoding {encoding!r}; falling back to 'utf-8'"
+                    )
+                    encoding = 'utf-8'
             env = self._params.get('env')
             if sys.platform == "win32":
-                env = self._windows_stdio_env(env)
+                env = self._windows_stdio_env(env, encoding)
             params = StdioServerParameters(command=self._params.get('command'),
                                            args=self._params.get('args'),
                                            env=env,
