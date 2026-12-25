@@ -26,7 +26,7 @@ designs:
 
 日期：2026-12-22。Refs: #2829。
 
-本次将 JiuwenSwarm 本地 `.venv/Lib/site-packages/openjiuwen` 中与专家解析、执行计划和恢复校验有关的改动移植到 core 源码。引用规则与方案设计见 [D-20261218-1029-swarmflow-standalone-experts](../designs/proposals/D-20261218-1029-swarmflow-standalone-experts/design.md)，有效契约维护于 [S_18](../specs/agent_teams/S_18_swarmflow-engine-and-worker.md)。已有三方执行链的历史实现和证据见 [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md)；其早期绑定限制由当前设计和契约取代。
+本次将 JiuwenSwarm 本地 `.venv/Lib/site-packages/openjiuwen` 中与专家解析、执行计划和恢复校验有关的改动移植到 core 源码。引用规则与方案设计见 [D-20261218-1029-swarmflow-standalone-experts](../designs/active/D-20261218-1029-swarmflow-standalone-experts/design.md)，有效契约维护于 [S_18](../specs/agent_teams/S_18_swarmflow-engine-and-worker.md)。已有三方执行链的历史实现和证据见 [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md)；其早期绑定限制由当前设计和契约取代。
 
 不移植安装包中无关的可靠性扩展、任务校验、会议事件等版本差异。三方 Harness 实际响应模型展示问题不在本次范围。
 

@@ -2,13 +2,14 @@
 id: D-20261218-1029-swarmflow-standalone-experts
 title: SwarmFlow 独立专家与第三方 Harness 接入方案
 slug: swarmflow-standalone-experts
-status: draft
-stage: proposals
+status: in-development
+stage: active
 author: wangcan103
 author_email: wangcan103@huawei.com
 reviewers: []
 created: 2026-12-18
-updated: 2026-12-24
+updated: 2026-12-25
+approved-date: 2026-12-25
 domain: core
 type: D
 modules: [swarmflow, agent-teams]
@@ -106,3 +107,7 @@ agent-core 通过宿主注入的 ExpertCatalog 读取目录，不依赖 JiuwenSw
 ### 2026-12-24 文档与实现核对
 
 核对 agent-core 当前实现、S_18、SwarmFlow 工具说明和 test_expert_targets.py 后，统一当前规则：绑定只决定裸名来源；显式 `*/name` 和 `group/name` 在两种绑定状态下均指向显式来源。实际实现边界和回归结果记录在关联 F。
+
+### 2026-12-25 方案确认
+
+用户确认将独立专家、专家团成员与第三方 Harness 接入方案转入开发阶段。

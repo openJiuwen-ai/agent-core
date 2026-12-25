@@ -49,7 +49,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | [D-20261218-1029-swarmflow-standalone-experts](../designs/proposals/D-20261218-1029-swarmflow-standalone-experts/design.md) |
+| [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | [D-20261218-1029-swarmflow-standalone-experts](../designs/active/D-20261218-1029-swarmflow-standalone-experts/design.md) |
 
 <a id="module-agent_evolving-trajectory"></a>
 
@@ -437,4 +437,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md) | F | Swarmflow 外部运行时专家执行 | wangcan103 | 无独立 D：移植用户已在当前会话确认的本地外部专家补丁；本仓未新建独立 D，未将外部文档标识冒充已登记设计。 |
-| [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | [D-20261218-1029-swarmflow-standalone-experts](../designs/proposals/D-20261218-1029-swarmflow-standalone-experts/design.md) |
+| [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | [D-20261218-1029-swarmflow-standalone-experts](../designs/active/D-20261218-1029-swarmflow-standalone-experts/design.md) |
