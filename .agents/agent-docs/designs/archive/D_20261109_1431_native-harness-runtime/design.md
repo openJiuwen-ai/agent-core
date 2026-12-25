@@ -146,18 +146,18 @@ Team 的恢复触发、`pending_resume` 读写与清理由[Team 运行会话与�
 
 - [F_27 NativeHarness 完整任务循环（F_20261107_1732_agent-teams-native-harness-task-loop）](../../../feature-impl/F_20260602_native-harness-task-loop.md)。落地原生任务循环、续轮与取消链。
 - [F_28 TeamHarness 与 StreamController 接入（F_20261107_1732_agent-teams-native-harness-team-adoption）](../../../feature-impl/F_20260603_native-harness-team-adoption.md)。落地 Team 对原生执行状态与输出的包装和消费。
-- [F_60 iteration 边界上的 pause、abort 和 resume（F_20261107_1732_agent-teams-native-harness-pause-abort-resume）](../../../features/agent_teams/F_60_native-harness-pause-abort-resume.md)。落地安全边界和进程内续跑。
+- [F_60 iteration 边界上的 pause、abort 和 resume（F_20261107_1732_agent-teams-native-harness-pause-abort-resume）](../../../feature-impl/F_20260709_native-harness-pause-abort-resume.md)。落地安全边界和进程内续跑。
 - [F_61 Team Leader 跨 stop/start 冷恢复（F_20261107_1732_agent-teams-cold-resume-across-stop-start）](../../../feature-impl/F_20260709_cold-resume-across-stop-start.md)。落地 pending_resume 与既有会话恢复。
-- [F_97 native_v2 公共协议适配（F_20261107_1732_agent-teams-native-harness-protocol-adapter）](../../../features/agent_teams/F_97_native-harness-protocol-adapter.md)。落地原生执行到外部 Turn 的映射和独立构造。
+- [F_97 native_v2 公共协议适配（F_20261107_1732_agent-teams-native-harness-protocol-adapter）](../../../feature-impl/F_20260910_native-harness-protocol-adapter.md)。落地原生执行到外部 Turn 的映射和独立构造。
 
 ### 按章节与背景引用
 
-- [F_98 NativeHarness checkpoint](../../../features/agent_teams/F_98_native-checkpoint-and-endpoint-recovery.md#nativeharness-checkpoint) 记录原生协议快照。原记录的 fallback 原端点重连（原入口待配套交付） 已独立归 [SDK 可靠性设计](../D_20260821_third-party-agent-reliability/design.md)。
-- [F_80 Task-loop timeout contract](../../../features/agent_teams/F_80_task-loop-timeout-contract.md#决策) 用于区分普通 DeepAgent 的硬超时与 NativeHarness 的慢轮次告警，仅作为背景。
+- [F_98 NativeHarness checkpoint](../../../feature-impl/F_20260911_native-checkpoint-and-endpoint-recovery.md#nativeharness-checkpoint) 记录原生协议快照。原记录的 fallback 原端点重连（原入口待配套交付） 已独立归 [SDK 可靠性设计](../D_20260821_third-party-agent-reliability/design.md)。
+- [F_80 Task-loop timeout contract](../../../feature-impl/F_20260813_task-loop-timeout-contract.md#决策) 用于区分普通 DeepAgent 的硬超时与 NativeHarness 的慢轮次告警，仅作为背景。
 
 ### 实施归属补充
 
-- [F_98 NativeHarness 协议快照与冷恢复](../../../features/agent_teams/F_98_native-checkpoint-and-endpoint-recovery.md)。覆盖 `native_v2` 快照、原 Turn 续跑和队列恢复。
+- [F_98 NativeHarness 协议快照与冷恢复](../../../feature-impl/F_20260911_native-checkpoint-and-endpoint-recovery.md)。覆盖 `native_v2` 快照、原 Turn 续跑和队列恢复。
 
 当前实现入口 [protocol_adapter.py](../../../../../openjiuwen/agent_teams/harness/protocol_adapter.py)。
 

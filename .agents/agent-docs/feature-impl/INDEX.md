@@ -213,6 +213,7 @@ generated: true
 | [F_56_task-level-signals-replace-member-cancel](F_20260708_task-level-signals-replace-member-cancel.md) | F | 任务级信号取代 member 级 cancel（改派原子化 + 取消/编辑轻量化） | alan_cheng | 待核实 |
 | [F_57_tool-variants-and-templated-descriptions](F_20260708_tool-variants-and-templated-descriptions.md) | F | Tool Variants + Templated Descriptions（dispatch_mode 进入工具装配） | alan_cheng | 待核实 |
 | [F_59_condition-named-task-state-machine-with-verify-gate](F_20260709_condition-named-task-state-machine-with-verify-gate.md) | F | 条件命名任务状态机 + 验证闸（设计稿，待评审） | alan_cheng | 待核实 |
+| [F_60_native-harness-pause-abort-resume](F_20260709_native-harness-pause-abort-resume.md) | F | F_60 NativeHarness pause / abort / resume：iteration 级语义与原地续跑 | alan_cheng | 待核实 |
 | [F_61_cold-resume-across-stop-start](F_20260709_cold-resume-across-stop-start.md) | F | F_61 pause → stop → start 的冷恢复续跑 | alan_cheng | 待核实 |
 | [F_62_scheduled-dispatch-runtime-and-review-voting](F_20260710_scheduled-dispatch-runtime-and-review-voting.md) | F | 调度模式 runtime + 评审投票 | alan_cheng | 待核实 |
 | [F_63_scheduler-message-templating-and-delivery-render](F_20260714_scheduler-message-templating-and-delivery-render.md) | F | 调度器消息模板 + 投递时渲染 | alan_cheng | 待核实 |
@@ -221,6 +222,7 @@ generated: true
 | [F_66_swarmflow-real-token-budget-enforcement](F_20260716_swarmflow-real-token-budget-enforcement.md) | F | Swarmflow token budget：真实用量 + 硬约束落地 | alan_cheng | 待核实 |
 | [F_67_intelli-router-allocation-strategy](F_20260717_intelli-router-allocation-strategy.md) | F | IntelliRouter Allocation Strategy | alan_cheng | 待核实 |
 | [F_68_member-identity-out-of-prompt-prefix](F_20260728_member-identity-out-of-prompt-prefix.md) | F | per-member 内容移出系统提示词前缀（team_identity attachment） | 待确认 | 待核实 |
+| [F_69_cwd-workspace-project-root-separation](F_20260728_cwd-workspace-project-root-separation.md) | F | cwd / workspace / project_root 三层解绑 | alan_cheng | 待核实 |
 | [F_69_stale-sweep-covers-assigned-unstarted-tasks](F_20260728_stale-sweep-covers-assigned-unstarted-tasks.md) | F | 已指派未开工的任务：自催扫描面覆盖 + 首启板巡视 | alan_cheng | 待核实 |
 | [F_70_team-context-into-history](F_20260729_team-context-into-history.md) | F | 团队上下文改走对话历史：数据产生时插入，只插不删，基线持久化 | alan_cheng | 待核实 |
 | [F_71_input-batch-hook-and-superseded-board-drop](F_20260731_input-batch-hook-and-superseded-board-drop.md) | F | F_71 输入批次钩子与被覆盖看板的剔除 | alan_cheng | 待核实 |
@@ -234,7 +236,30 @@ generated: true
 | [F_76_leader-progressive-policy-disclosure](F_20260808_leader-progressive-policy-disclosure.md) | F | Leader 协同准则的渐进式披露 | alan_cheng | 待核实 |
 | [F_77_team-idle-requires-a-settled-task-board](F_20260810_team-idle-requires-a-settled-task-board.md) | F | F_77 team.idle 追加任务板条件 | alan_cheng | 待核实 |
 | [F_78_steering-batch-quota-hook](F_20260811_steering-batch-quota-hook.md) | F | F_78 steering 消费配额钩子：每次 drain 取多少由 rail 现场决定 | alan_cheng | 待核实 |
+| [F_79_team-scoped-skill-library-and-visibility](F_20260812_team-scoped-skill-library-and-visibility.md) | F | Team 场景 Skill 单点化：一份库 + 可见性声明 | alan_cheng | 待核实 |
 | [F_80_fork-identity-conversion](F_20260813_fork-identity-conversion.md) | F | Fork 身份转换：继承上下文后显式声明当前身份 | sodawlh | 待核实 |
+| [F_80_task-loop-timeout-contract](F_20260813_task-loop-timeout-contract.md) | F | F_80 Task-loop timeout contract | ldstyle8 | 待核实 |
+| [F_81_agent-template-snapshot-loading](F_20260819_agent-template-snapshot-loading.md) | F | F_81 AgentTemplate 快照加载 | openJiuwen-bot | 待核实 |
+| [F_81_disband-requires-explicit-intent](F_20260815_disband-requires-explicit-intent.md) | F | 解散团队只认显式意图 | alan_cheng | 待核实 |
+| [F_81_session-file-data-store](F_20260813_session-file-data-store.md) | F | Session 文件数据存储（message/task 正文外置） | hwxiajing | 待核实 |
+| [F_81_swarmflow-session-fork](F_20260821_swarmflow-session-fork.md) | F | SwarmFlow 有状态会话 fork（`agent_session` 上下文继承） | sodawlh | 待核实 |
+| [F_82_evolvable-workspace](F_20260824_evolvable-workspace.md) | F | 可演进 workspace（A 提示词 / B DB 值 / C tool 描述 三类文本演进） | hwxiajing | 待核实 |
+| [F_82_reassign-before-a-task-starts](F_20260815_reassign-before-a-task-starts.md) | F | 未开工的任务也能改派 | alan_cheng | 待核实 |
+| [F_83_agent-tier-rail-split](F_20260817_agent-tier-rail-split.md) | F | agent 层 span 与 team 增量拆成两个独立 rail | alan_cheng | 待核实 |
+| [F_83_session-ddl-under-write-lock](F_20260819_session-ddl-under-write-lock.md) | F | Session 动态表 DDL 收编进 DbSessions 写锁 | hwxiajing | 待核实 |
+| [F_84_task-creation-starts-members](F_20260817_task-creation-starts-members.md) | F | 创建任务即拉起成员，round-idle 再对账一次 | alan_cheng | 待核实 |
+| [F_85_block-c-member-directory-linker](F_20260820_block-c-member-directory-linker.md) | F | Block C：成员目录链接器（member-directory linker） | hwxiajing | 待核实 |
+| [F_86_swarmflow-verify-primitive](F_20260826_swarmflow-verify-primitive.md) | F | Swarmflow 验证原语 verify()：把任务验收机制抽象为可脚本调用的原语 | sodawlh | 待核实 |
+| [F_87_swarmflow-run-id-isolation-and-dual-budget](F_20260828_swarmflow-run-id-isolation-and-dual-budget.md) | F | Swarmflow run_id 隔离、缓存重建与双层 Budget | chenchunzhou | 待核实 |
+| [F_88_swarmflow-relaunch-kind-and-seal-pause-semantics](F_20260828_swarmflow-relaunch-kind-and-seal-pause-semantics.md) | F | Swarmflow relaunch_kind 信号与 seal/pause 终态语义 | chenchunzhou | 待核实 |
+| [F_89_team-shared-deliverables-outputs](F_20260901_team-shared-deliverables-outputs.md) | F | F_89：团队共享产物目录（outputs）与 .team 路由废止 | hwxiajing | 待核实 |
+| [F_94_external-harness-protocol](F_20260820_external-harness-protocol.md) | F | Third-party Agent Harness Protocol | alan_cheng | 待核实 |
+| [F_95_dsh-external-harness-adapter](F_20260820_dsh-external-harness-adapter.md) | F | DSH External Harness Adapter | 待确认 | 待核实 |
+| [F_96_protocol-harness-providers-and-member-migration](F_20260909_protocol-harness-providers-and-member-migration.md) | F | Protocol Harness Providers 与 Claude Code / Codex 成员迁移 | alan_cheng | 待核实 |
+| [F_96_swarmflow-worker-name-stability-and-isolation-sig](F_20260911_swarmflow-worker-name-stability-and-isolation-sig.md) | F | Swarmflow worker 成员名稳定化与 isolation 入签名 | hwxiajing | 待核实 |
+| [F_97_native-harness-protocol-adapter](F_20260910_native-harness-protocol-adapter.md) | F | NativeHarness 公共协议适配 | alan_cheng | 待核实 |
+| [F_98_native-checkpoint-and-endpoint-recovery](F_20260911_native-checkpoint-and-endpoint-recovery.md) | F | NativeHarness 冷恢复与原端点重连恢复 | alan_cheng | 待核实 |
+| [F_99_dsh-composition-capabilities](F_20260911_dsh-composition-capabilities.md) | F | DSH 启动能力适配与 SDK 升级 | alan_cheng | 待核实 |
 
 <a id="module-agent_teams-harness"></a>
 

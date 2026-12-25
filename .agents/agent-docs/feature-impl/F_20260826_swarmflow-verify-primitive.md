@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: 3240101939@zju.edu.cn
+path_date: '2026-08-26'
+path_topic: swarmflow-verify-primitive
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_86_swarmflow-verify-primitive.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_86_swarmflow-verify-primitive.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 2a771020ca6e708a22c8323302a27d9f3cbc7f09
+  migration_sha256: 19a09473d989427665ae3cae3a0590f6d015784b7d8ba362cb09e347ee090131
+- migration_source: .agents/agent-docs/features/agent_teams/F_86_swarmflow-verify-primitive.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 2a771020ca6e708a22c8323302a27d9f3cbc7f09
+  migration_sha256: 19a09473d989427665ae3cae3a0590f6d015784b7d8ba362cb09e347ee090131
+migration_source: .agents/agent-docs/features/agent_teams/F_86_swarmflow-verify-primitive.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 2a771020ca6e708a22c8323302a27d9f3cbc7f09
+migration_sha256: 19a09473d989427665ae3cae3a0590f6d015784b7d8ba362cb09e347ee090131
 ---
 
 # Swarmflow 验证原语 verify()：把任务验收机制抽象为可脚本调用的原语

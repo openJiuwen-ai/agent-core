@@ -200,7 +200,7 @@ Web/TUI 组合 Team 与工作流控制入口的历史设计见[SDD-0018 §4.6 �
 - [F_06 团队名与旧会话恢复](../../../feature-impl/F_20260513_name-old-session-recover.md)
 - [F_05 生命周期收尾迁移](../../../feature-impl/F_20260512_lifecycle-finalize-relocation.md)
 - [F_10 临时团队清理后关流](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md)
-- [F_81 显式解散边界](../../../features/agent_teams/F_81_disband-requires-explicit-intent.md)
+- [F_81 显式解散边界](../../../feature-impl/F_20260815_disband-requires-explicit-intent.md)
 
 [F_01 的 Session 绑定状态](../../../feature-impl/F_20260509_coordination-protocol-cleanup.md#session-绑定状态)仅用于说明会话 ID 和会话对象的绑定范围。后续若调整运行入口、恢复或清理条件，按第 6 节的职责和第 8 节的通过条件核对，实际实施与验证记录归关联 F。
 

@@ -72,7 +72,7 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 
 ## 11. 参考与交接
 
-- 实施记录 [F_80 Task-loop timeout contract](../../../features/agent_teams/F_80_task-loop-timeout-contract.md)。
+- 实施记录 [F_80 Task-loop timeout contract](../../../feature-impl/F_20260813_task-loop-timeout-contract.md)。
 - 实施记录 [F_04 Authoritative Terminal Stream](../../../features/harness/F_04_authoritative-terminal-stream.md)。
 - 实施记录 [F_20 ReAct 迭代耗尽后的结构化结果](../../../features/harness/F_20_react-iteration-limit.md)。
 - 关联设计 [NativeHarness 执行与恢复](../D_20261109_1431_native-harness-runtime/design.md)。

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: xiajing22@huawei.com
+path_date: '2026-08-24'
+path_topic: evolvable-workspace
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_82_evolvable-workspace.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_82_evolvable-workspace.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 88931142cb85cf44b49cd3987ec436c511e0a7a2
+  migration_sha256: cac2f21c3b1710730c44efeed8e64d29ffedc45be1c5895b56db1de800405d83
+- migration_source: .agents/agent-docs/features/agent_teams/F_82_evolvable-workspace.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 88931142cb85cf44b49cd3987ec436c511e0a7a2
+  migration_sha256: cac2f21c3b1710730c44efeed8e64d29ffedc45be1c5895b56db1de800405d83
+migration_source: .agents/agent-docs/features/agent_teams/F_82_evolvable-workspace.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 88931142cb85cf44b49cd3987ec436c511e0a7a2
+migration_sha256: cac2f21c3b1710730c44efeed8e64d29ffedc45be1c5895b56db1de800405d83
 ---
 
 # 可演进 workspace（A 提示词 / B DB 值 / C tool 描述 三类文本演进）

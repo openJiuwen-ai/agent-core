@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: 3240101939@zju.edu.cn
+path_date: '2026-08-21'
+path_topic: swarmflow-session-fork
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_81_swarmflow-session-fork.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_81_swarmflow-session-fork.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 9be386baa6f7c95acecd4062b3b67365d2f555fc
+  migration_sha256: e34ec6198ea457492f93b92e19ce0c9cf6f94c5827e839a80ca3893d1ef6ddbe
+- migration_source: .agents/agent-docs/features/agent_teams/F_81_swarmflow-session-fork.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 9be386baa6f7c95acecd4062b3b67365d2f555fc
+  migration_sha256: e34ec6198ea457492f93b92e19ce0c9cf6f94c5827e839a80ca3893d1ef6ddbe
+migration_source: .agents/agent-docs/features/agent_teams/F_81_swarmflow-session-fork.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 9be386baa6f7c95acecd4062b3b67365d2f555fc
+migration_sha256: e34ec6198ea457492f93b92e19ce0c9cf6f94c5827e839a80ca3893d1ef6ddbe
 ---
 
 # SwarmFlow 有状态会话 fork（`agent_session` 上下文继承）

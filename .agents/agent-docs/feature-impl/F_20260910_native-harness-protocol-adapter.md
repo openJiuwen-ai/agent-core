@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-10'
+path_topic: native-harness-protocol-adapter
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_97_native-harness-protocol-adapter.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_97_native-harness-protocol-adapter.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 543a3fdd8943447fc51c154f048b14b7a878b8b9
+  migration_sha256: 785dd2e6275fb1fc9bb216e630dc450e8f837e99dea042fcffd9fc621bb5bc77
+- migration_source: .agents/agent-docs/features/agent_teams/F_97_native-harness-protocol-adapter.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 543a3fdd8943447fc51c154f048b14b7a878b8b9
+  migration_sha256: 785dd2e6275fb1fc9bb216e630dc450e8f837e99dea042fcffd9fc621bb5bc77
+migration_source: .agents/agent-docs/features/agent_teams/F_97_native-harness-protocol-adapter.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 543a3fdd8943447fc51c154f048b14b7a878b8b9
+migration_sha256: 785dd2e6275fb1fc9bb216e630dc450e8f837e99dea042fcffd9fc621bb5bc77
 ---
 
 # NativeHarness 公共协议适配
@@ -45,7 +62,7 @@ card 和 checkpoint provider 名均为 `native_v2`，独立构造入口仍可用
 - pause 到达 PAUSED 后发布 PAUSED；resume 发布同一 Turn 的 RESUMED。有限 `turn_events()` 跨暂停保持打开。
 - GRACEFUL_ABORT / FORCE_ABORT 分别转发 `abort(immediate=False/True)`，边界停止与回滚仍由原生实现负责。
 - 适配器独占 native 输入和输出通道，调用方不得同时直接驱动 `native_harness.send()` 或消费其 outputs。
-- CHECKPOINT/PERSISTENT_SESSION 和跨实例冷恢复由 [F_98](F_98_native-checkpoint-and-endpoint-recovery.md) 补齐；warm resume 保持原行为。
+- CHECKPOINT/PERSISTENT_SESSION 和跨实例冷恢复由 [F_98](F_20260911_native-checkpoint-and-endpoint-recovery.md) 补齐；warm resume 保持原行为。
 
 ## 验证
 

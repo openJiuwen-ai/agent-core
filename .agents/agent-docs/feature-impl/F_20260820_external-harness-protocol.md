@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-08-20'
+path_topic: external-harness-protocol
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_94_external-harness-protocol.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_94_external-harness-protocol.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 4d3be92ebabf4bb0eb83cecdf691198ac22ea2d9
+  migration_sha256: f17cc3078e1d56d17cd5a6897d30bdca156f1e8e2aac6598bd47f1e43949614d
+- migration_source: .agents/agent-docs/features/agent_teams/F_94_external-harness-protocol.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 4d3be92ebabf4bb0eb83cecdf691198ac22ea2d9
+  migration_sha256: f17cc3078e1d56d17cd5a6897d30bdca156f1e8e2aac6598bd47f1e43949614d
+migration_source: .agents/agent-docs/features/agent_teams/F_94_external-harness-protocol.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 4d3be92ebabf4bb0eb83cecdf691198ac22ea2d9
+migration_sha256: f17cc3078e1d56d17cd5a6897d30bdca156f1e8e2aac6598bd47f1e43949614d
 ---
 
 # Third-party Agent Harness Protocol

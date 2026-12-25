@@ -103,7 +103,7 @@ flowchart LR
 
 ## 7. 兼容与迁移
 
-Team 工作区仍可为共享产物建立挂载。安装和内置 Skill 播种仍向共享库写入。F_79 的 D8、D9 记录了 jiuwenswarm 宿主的授权 RPC 和旧目录迁移，此处仅引用其历史边界。外部 CLI 的项目内复制由 [Harness 协议与 Provider 扩展 D](../D_20261109_1431_harness-protocol-and-providers/design.md#可移植技能portable-skills) 维护。[历史 RPC](../../../features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md#d8rpc-授权面jiuwenswarm) · [历史迁移](../../../features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md#d9存量迁移)
+Team 工作区仍可为共享产物建立挂载。安装和内置 Skill 播种仍向共享库写入。F_79 的 D8、D9 记录了 jiuwenswarm 宿主的授权 RPC 和旧目录迁移，此处仅引用其历史边界。外部 CLI 的项目内复制由 [Harness 协议与 Provider 扩展 D](../D_20261109_1431_harness-protocol-and-providers/design.md#可移植技能portable-skills) 维护。[历史 RPC](../../../feature-impl/F_20260812_team-scoped-skill-library-and-visibility.md#d8rpc-授权面jiuwenswarm) · [历史迁移](../../../feature-impl/F_20260812_team-scoped-skill-library-and-visibility.md#d9存量迁移)
 
 ## 8. 验证设计与通过条件
 
@@ -125,6 +125,6 @@ Team 工作区仍可为共享产物建立挂载。安装和内置 Skill 播种�
 
 ## 11. 参考与交接
 
-- 直接实施和历史验证见 [F_79 Team Skill 单库与可见性（F_20261107_1732_agent-teams-team-scoped-skill-library-and-visibility）](../../../features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md)。
+- 直接实施和历史验证见 [F_79 Team Skill 单库与可见性（F_20261107_1732_agent-teams-team-scoped-skill-library-and-visibility）](../../../feature-impl/F_20260812_team-scoped-skill-library-and-visibility.md)。
 - 审核反馈在团队终态使用挂载的团队演进 Rail，职责见 [Team 审核反馈与 Skill 演进](../D_20261110_0548_review-feedback-evolution/design.md)。工作区内提示词、工具描述及缓存的演进由 [可演进 Team 工作区](../D_20260812_evolvable-team-workspace/design.md) 维护。
 - 后续调整声明来源、写入优先级、合成规则或装配条件时，以第 8 节验证受影响的边界，实施与验证结果记录在相应 F。

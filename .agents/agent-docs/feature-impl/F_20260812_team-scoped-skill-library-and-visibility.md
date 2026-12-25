@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-08-12'
+path_topic: team-scoped-skill-library-and-visibility
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: c5c0f965634f4d934b6e0a530ad9e1afdb3b142d
+  migration_sha256: 3c78fb303fa3b3e8d4f3c342a239b58e4b3c825faaa32e84fafb33792df248e8
+- migration_source: .agents/agent-docs/features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: c5c0f965634f4d934b6e0a530ad9e1afdb3b142d
+  migration_sha256: 3c78fb303fa3b3e8d4f3c342a239b58e4b3c825faaa32e84fafb33792df248e8
+migration_source: .agents/agent-docs/features/agent_teams/F_79_team-scoped-skill-library-and-visibility.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: c5c0f965634f4d934b6e0a530ad9e1afdb3b142d
+migration_sha256: 3c78fb303fa3b3e8d4f3c342a239b58e4b3c825faaa32e84fafb33792df248e8
 ---
 
 # Team 场景 Skill 单点化：一份库 + 可见性声明

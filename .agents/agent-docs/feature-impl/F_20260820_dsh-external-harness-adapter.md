@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-08-20'
+path_topic: dsh-external-harness-adapter
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_95_dsh-external-harness-adapter.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_95_dsh-external-harness-adapter.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: c41f6c12df55623f5e7122cbfa730c57328752d2
+  migration_sha256: fae865ab3b05a3b8cd3e983773cb120236da7da4aa333856d56af94d106c83c5
+- migration_source: .agents/agent-docs/features/agent_teams/F_95_dsh-external-harness-adapter.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: c41f6c12df55623f5e7122cbfa730c57328752d2
+  migration_sha256: fae865ab3b05a3b8cd3e983773cb120236da7da4aa333856d56af94d106c83c5
+migration_source: .agents/agent-docs/features/agent_teams/F_95_dsh-external-harness-adapter.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: c41f6c12df55623f5e7122cbfa730c57328752d2
+migration_sha256: fae865ab3b05a3b8cd3e983773cb120236da7da4aa333856d56af94d106c83c5
 ---
 
 # DSH External Harness Adapter

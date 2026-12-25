@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-08-15'
+path_topic: reassign-before-a-task-starts
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_82_reassign-before-a-task-starts.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_82_reassign-before-a-task-starts.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f4bb6aafbb2284f1c5f87fb850f853cc4aff3df9
+  migration_sha256: 8eb83fafea2a597ab4dcd3d48a97ad054bc7431821edc850a3e5548222338b31
+- migration_source: .agents/agent-docs/features/agent_teams/F_82_reassign-before-a-task-starts.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f4bb6aafbb2284f1c5f87fb850f853cc4aff3df9
+  migration_sha256: 8eb83fafea2a597ab4dcd3d48a97ad054bc7431821edc850a3e5548222338b31
+migration_source: .agents/agent-docs/features/agent_teams/F_82_reassign-before-a-task-starts.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: f4bb6aafbb2284f1c5f87fb850f853cc4aff3df9
+migration_sha256: 8eb83fafea2a597ab4dcd3d48a97ad054bc7431821edc850a3e5548222338b31
 ---
 
 # 未开工的任务也能改派

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-08-17'
+path_topic: agent-tier-rail-split
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_83_agent-tier-rail-split.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_83_agent-tier-rail-split.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 00101b06a0a073a8f8f8300c583119f8c2819187
+  migration_sha256: e1f536599b6d44690257fbf41716cf458345cec8a5b57d914cbed3f5b93426df
+- migration_source: .agents/agent-docs/features/agent_teams/F_83_agent-tier-rail-split.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 00101b06a0a073a8f8f8300c583119f8c2819187
+  migration_sha256: e1f536599b6d44690257fbf41716cf458345cec8a5b57d914cbed3f5b93426df
+migration_source: .agents/agent-docs/features/agent_teams/F_83_agent-tier-rail-split.md
+migration_revision: 5c8c673771f6990439f6e029bb85af9c50c04485
+migration_blob: 00101b06a0a073a8f8f8300c583119f8c2819187
+migration_sha256: e1f536599b6d44690257fbf41716cf458345cec8a5b57d914cbed3f5b93426df
 ---
 
 # agent 层 span 与 team 增量拆成两个独立 rail
