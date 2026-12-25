@@ -10,12 +10,29 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: xiajing22@huawei.com
+path_date: '2026-07-23'
+path_topic: observability-otel-trace
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_37_observability-otel-trace.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_37_observability-otel-trace.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: b546e028c75fd4184684651ec4a45047d2d01686
+  migration_sha256: 7b8e1d3623b0ad94bf428d6236c0ea77617e452fc130ee0f01669b3a1a294adc
+- migration_source: .agents/agent-docs/features/agent_teams/F_37_observability-otel-trace.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: b546e028c75fd4184684651ec4a45047d2d01686
+  migration_sha256: 7b8e1d3623b0ad94bf428d6236c0ea77617e452fc130ee0f01669b3a1a294adc
+migration_source: .agents/agent-docs/features/agent_teams/F_37_observability-otel-trace.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 069652523e6205dcce6dbcff32187b2f18e4ff7a
+migration_sha256: 7b1a492fca2ce1ea9796392cc787815a1f25ec2ea7b26be297ec089a81074f35
 ---
 
 # F_37: Observability OTel Trace
 
 > 当前 GenAI 属性契约已由
-> [F_110_genai-semconv-canonicalization.md](../../feature-impl/F_20260903_genai-semconv-canonicalization.md)
+> [F_110_genai-semconv-canonicalization.md](F_20260903_genai-semconv-canonicalization.md)
 > 取代。本文件保留最初落地时的历史设计背景，其中旧 `gen_ai.*` 名称不再是当前写入契约。
 > 文中出现的 `langfuse.*` / `session.id` 字段同样仅是历史记录：采集层现只写
 > 标准 GenAI 字段与 `openjiuwen.*` / `agentteam.*` 扩展，Langfuse 投影由

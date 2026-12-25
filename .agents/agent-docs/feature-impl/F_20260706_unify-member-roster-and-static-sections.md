@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-06'
+path_topic: unify-member-roster-and-static-sections
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_52_unify-member-roster-and-static-sections.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_52_unify-member-roster-and-static-sections.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 89fa0db639c20e3ac6b6ea545a191d52071a247c
+  migration_sha256: bf1d525a99ca32761d2a035a035cf72309fb1a67e514dce06a5ca7d497e96fbc
+- migration_source: .agents/agent-docs/features/agent_teams/F_52_unify-member-roster-and-static-sections.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 89fa0db639c20e3ac6b6ea545a191d52071a247c
+  migration_sha256: bf1d525a99ca32761d2a035a035cf72309fb1a67e514dce06a5ca7d497e96fbc
+migration_source: .agents/agent-docs/features/agent_teams/F_52_unify-member-roster-and-static-sections.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 89fa0db639c20e3ac6b6ea545a191d52071a247c
+migration_sha256: bf1d525a99ca32761d2a035a035cf72309fb1a67e514dce06a5ca7d497e96fbc
 ---
 
 # 统一成员名册 + 团队 section 全静态化

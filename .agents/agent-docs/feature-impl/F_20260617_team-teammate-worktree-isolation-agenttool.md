@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: cla@openjiuwen.com
+path_date: '2026-06-17'
+path_topic: team-teammate-worktree-isolation-agenttool
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 815d1be5d6f4becca4f8d841688c5b8e7f26abcc
+  migration_sha256: 4a987b62bd9330f574ec2dce8a99619d8a72ca8f55ed0fab61f3437db89a4267
+- migration_source: .agents/agent-docs/features/agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 815d1be5d6f4becca4f8d841688c5b8e7f26abcc
+  migration_sha256: 4a987b62bd9330f574ec2dce8a99619d8a72ca8f55ed0fab61f3437db89a4267
+migration_source: .agents/agent-docs/features/agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 815d1be5d6f4becca4f8d841688c5b8e7f26abcc
+migration_sha256: 4a987b62bd9330f574ec2dce8a99619d8a72ca8f55ed0fab61f3437db89a4267
 ---
 
 # Team teammate worktree 隔离对齐 AgentTool isolation
@@ -21,7 +38,7 @@ author_email: cla@openjiuwen.com
 | 日期 | 2026-06-17 |
 | 范围 | `openjiuwen/agent_teams/agent/{spawn_manager,agent_configurator}.py`、`openjiuwen/agent_teams/worktree/{lifecycle,naming}.py`、`openjiuwen/agent_teams/tools/{models,member_options,memory_database}.py`、`openjiuwen/agent_teams/tools/database/{engine,member_dao}.py`、`openjiuwen/agent_teams/schema/team.py`、`openjiuwen/agent_teams/rails/{elements,team_context,team_tool_rail}.py`、`openjiuwen/agent_teams/docs/specs/` |
 | 测试基线 | `uv run pytest -q tests/unit_tests/agent_teams/test_worktree_naming.py tests/unit_tests/agent_teams/test_spawn_manager_worktree.py tests/unit_tests/agent_teams/agent/test_worktree_event_bridge.py` → `13 passed` |
-| Refs | [team_worktree_isolation_agenttool_cn.md](../../../../../jiuwenclaw/.agents/agent-docs/designs/archive/team_worktree_isolation_agenttool_cn.md) |
+| Refs | [team_worktree_isolation_agenttool_cn.md](https://gitcode.com/openJiuwen/jiuwenswarm/blob/192ee9b1df45f85e4481802f9699ce64ccd2ebde/.agents/agent-docs/designs/archive/team_worktree_isolation_agenttool_cn.md) |
 
 ## 背景
 

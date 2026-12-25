@@ -23,33 +23,6 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_24_agent-time-awareness](agent_teams/F_24_agent-time-awareness.md) | F | Agent Time Awareness — Inject Absolute + Relative Time into Agent-Facing Rendering | alan_cheng | 待核实 |
-| [F_27_swarmflow-workflow-orchestration](agent_teams/F_27_swarmflow-workflow-orchestration.md) | F | Swarmflow 多 Agent 工作流编排 | alan_cheng | 待核实 |
-| [F_33_spawn-first-start-message-injection](agent_teams/F_33_spawn-first-start-message-injection.md) | F | spawn 只在首启注入初始消息，recover/resume 不再自动 send | alan_cheng | 待核实 |
-| [F_36_swarmflow-worker-teamharness-and-run-once](agent_teams/F_36_swarmflow-worker-teamharness-and-run-once.md) | F | F_36 swarmflow worker 改用 TeamHarness + TeamHarness.run_once 非流式接口 | alan_cheng | 待核实 |
-| [F_37_observability-otel-trace](agent_teams/F_37_observability-otel-trace.md) | F | F_37: Observability OTel Trace | hwxiajing | 待核实 |
-| [F_37_swarmflow-stateful-sessions-and-human](agent_teams/F_37_swarmflow-stateful-sessions-and-human.md) | F | Swarmflow 有状态会话（agent_session / human_session）与 human 参与点 | alan_cheng | 待核实 |
-| [F_38_swarmflow-journal-persistence](agent_teams/F_38_swarmflow-journal-persistence.md) | F | Swarmflow Resume Journal 落盘接线与 sessions/workflows 目录布局 | alan_cheng | 待核实 |
-| [F_38_team-permission-system](agent_teams/F_38_team-permission-system.md) | F | Team Permission System — leader-mediated ASK resolution | zhanglongmin | 待核实 |
-| [F_38_team-teammate-worktree-isolation-agenttool](agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md) | F | Team teammate worktree 隔离对齐 AgentTool isolation | openJiuwen-bot | 待核实 |
-| [F_39_swarmflow-agent-worktree-isolation](agent_teams/F_39_swarmflow-agent-worktree-isolation.md) | F | SwarmFlow agent 支持 worktree isolation | openJiuwen-bot | 待核实 |
-| [F_39_swarmflow-e2e-hardening](agent_teams/F_39_swarmflow-e2e-hardening.md) | F | Swarmflow 端到端验证与四项健壮性修复 | alan_cheng | 待核实 |
-| [F_40_swarmflow-journal-wal-and-program-order](agent_teams/F_40_swarmflow-journal-wal-and-program-order.md) | F | Swarmflow Journal:program-order 落盘 + 崩溃durable WAL + 原子/异步 I/O | alan_cheng | 待核实 |
-| [F_41_async-tool-control-and-spill](agent_teams/F_41_async-tool-control-and-spill.md) | F | 异步工具框架路线一：统一 ID + 管控工具 + 磁盘溢写（DAB） | alan_cheng | 待核实 |
-| [F_42_swarmflow-tool-claude-code-alignment](agent_teams/F_42_swarmflow-tool-claude-code-alignment.md) | F | Swarmflow 工具对齐 Claude Code:提示词集中化 + 接口扩展 | alan_cheng | 待核实 |
-| [F_43_swarmflow-pause-resume](agent_teams/F_43_swarmflow-pause-resume.md) | F | Swarmflow 真实 pause/resume 中断恢复 | alan_cheng | 待核实 |
-| [F_44_swarmflow-worker-not-teammate-no-db](agent_teams/F_44_swarmflow-worker-not-teammate-no-db.md) | F | Swarmflow Worker 不是 Teammate：移除 DB roster 写入与 team_backend 注入 | alan_cheng | 待核实 |
-| [F_45_tiny-agent](agent_teams/F_45_tiny-agent.md) | F | Tiny Agent：随时唤起的极简 native harness | alan_cheng | 待核实 |
-| [F_46_info-layering-attachment-and-inbound-xml](agent_teams/F_46_info-layering-attachment-and-inbound-xml.md) | F | 信息分层优化：动态 section 改挂 attachment + 入站消息 XML 化 | alan_cheng | 待核实 |
-| [F_47_swarmflow-concurrency-governor](agent_teams/F_47_swarmflow-concurrency-governor.md) | F | Swarmflow 三层并发治理（ConcurrencyGovernor） | chenchunzhou | 待核实 |
-| [F_48_swarmflow-inline-script-execution](agent_teams/F_48_swarmflow-inline-script-execution.md) | F | Swarmflow 内联 script 执行 | alan_cheng | 待核实 |
-| [F_49_member-desc-prompt-split-and-spec-unification](agent_teams/F_49_member-desc-prompt-split-and-spec-unification.md) | F | 成员 desc/prompt 二分与 spec 归一 | alan_cheng | 待核实 |
-| [F_50_hitt-contract-roster-split-and-finish-md-externalization](agent_teams/F_50_hitt-contract-roster-split-and-finish-md-externalization.md) | F | HITT 契约/名册按生命周期拆分 + 补完 HITT/Bridge 外置化 | alan_cheng | 待核实 |
-| [F_51_external-cli-inbound-xml-and-tag-notice-relocation](agent_teams/F_51_external-cli-inbound-xml-and-tag-notice-relocation.md) | F | 外部 CLI 入站渲染统一为 XML + tag 说明就近归属 build_team_static_sections | alan_cheng | 待核实 |
-| [F_52_unify-member-roster-and-static-sections](agent_teams/F_52_unify-member-roster-and-static-sections.md) | F | 统一成员名册 + 团队 section 全静态化 | alan_cheng | 待核实 |
-| [F_53_self-only-stale-nudge-minimal-and-append](agent_teams/F_53_self-only-stale-nudge-minimal-and-append.md) | F | Self-Only Stale-Task Nudge：收敛渲染、精简载荷、接续投递 | alan_cheng | 待核实 |
-| [F_54_reassign-via-revoke-event-and-one-active-claim](agent_teams/F_54_reassign-via-revoke-event-and-one-active-claim.md) | F | 基于 TASK_REVOKED 事件的任务改派 + 一成员一活跃认领 | alan_cheng | 待核实 |
-| [F_56_task-level-signals-replace-member-cancel](agent_teams/F_56_task-level-signals-replace-member-cancel.md) | F | 任务级信号取代 member 级 cancel（改派原子化 + 取消/编辑轻量化） | alan_cheng | 待核实 |
 | [F_57_tool-variants-and-templated-descriptions](agent_teams/F_57_tool-variants-and-templated-descriptions.md) | F | Tool Variants + Templated Descriptions（dispatch_mode 进入工具装配） | alan_cheng | 待核实 |
 | [F_59_condition-named-task-state-machine-with-verify-gate](agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md) | F | 条件命名任务状态机 + 验证闸（设计稿，待评审） | alan_cheng | 待核实 |
 | [F_60_native-harness-pause-abort-resume](agent_teams/F_60_native-harness-pause-abort-resume.md) | F | F_60 NativeHarness pause / abort / resume：iteration 级语义与原地续跑 | alan_cheng | 待核实 |

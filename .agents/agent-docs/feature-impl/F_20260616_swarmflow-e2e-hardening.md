@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-16'
+path_topic: swarmflow-e2e-hardening
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_39_swarmflow-e2e-hardening.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_39_swarmflow-e2e-hardening.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: c36dada6b8a07a296e07e6f9a69e9f0b7fcbb1c0
+  migration_sha256: 601d7895b70bef1ee6311f1f22493ad2ec32ec644d52ccb27507cc9395124c42
+- migration_source: .agents/agent-docs/features/agent_teams/F_39_swarmflow-e2e-hardening.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: c36dada6b8a07a296e07e6f9a69e9f0b7fcbb1c0
+  migration_sha256: 601d7895b70bef1ee6311f1f22493ad2ec32ec644d52ccb27507cc9395124c42
+migration_source: .agents/agent-docs/features/agent_teams/F_39_swarmflow-e2e-hardening.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: c36dada6b8a07a296e07e6f9a69e9f0b7fcbb1c0
+migration_sha256: 601d7895b70bef1ee6311f1f22493ad2ec32ec644d52ccb27507cc9395124c42
 ---
 
 # Swarmflow 端到端验证与四项健壮性修复

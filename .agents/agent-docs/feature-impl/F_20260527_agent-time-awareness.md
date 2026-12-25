@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-27'
+path_topic: agent-time-awareness
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_24_agent-time-awareness.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_24_agent-time-awareness.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 50b7297a32d21f3af0aaf14226b6aa9a08085795
+  migration_sha256: b3f6e1745f9fee902f9c8a3f317c9433bca7f89ee22fb58c52db0468576e7955
+- migration_source: .agents/agent-docs/features/agent_teams/F_24_agent-time-awareness.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 50b7297a32d21f3af0aaf14226b6aa9a08085795
+  migration_sha256: b3f6e1745f9fee902f9c8a3f317c9433bca7f89ee22fb58c52db0468576e7955
+migration_source: .agents/agent-docs/features/agent_teams/F_24_agent-time-awareness.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 50b7297a32d21f3af0aaf14226b6aa9a08085795
+migration_sha256: b3f6e1745f9fee902f9c8a3f317c9433bca7f89ee22fb58c52db0468576e7955
 ---
 
 # Agent Time Awareness — Inject Absolute + Relative Time into Agent-Facing Rendering

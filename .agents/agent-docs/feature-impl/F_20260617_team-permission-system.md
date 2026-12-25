@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: zhanglongmin@huawei.com
+path_date: '2026-06-17'
+path_topic: team-permission-system
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_38_team-permission-system.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_38_team-permission-system.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: eb66a5a00fdbfa4f0d2900aa97f77c028125afde
+  migration_sha256: 215333e75156f94af158b2ab915331d0b565872e72bed10fd78cdcfdf6e38cc5
+- migration_source: .agents/agent-docs/features/agent_teams/F_38_team-permission-system.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: eb66a5a00fdbfa4f0d2900aa97f77c028125afde
+  migration_sha256: 215333e75156f94af158b2ab915331d0b565872e72bed10fd78cdcfdf6e38cc5
+migration_source: .agents/agent-docs/features/agent_teams/F_38_team-permission-system.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: eb66a5a00fdbfa4f0d2900aa97f77c028125afde
+migration_sha256: 215333e75156f94af158b2ab915331d0b565872e72bed10fd78cdcfdf6e38cc5
 ---
 
 # Team Permission System — leader-mediated ASK resolution

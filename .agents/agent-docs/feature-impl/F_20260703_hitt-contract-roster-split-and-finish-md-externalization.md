@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-03'
+path_topic: hitt-contract-roster-split-and-finish-md-externalization
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_50_hitt-contract-roster-split-and-finish-md-externalization.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_50_hitt-contract-roster-split-and-finish-md-externalization.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: e256813b4fa1076234d1f263d470fabc647e8be7
+  migration_sha256: f10629f3d3c42b501085be32956d651cb5fe18eddd3b94c688d3448ddbed6915
+- migration_source: .agents/agent-docs/features/agent_teams/F_50_hitt-contract-roster-split-and-finish-md-externalization.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: e256813b4fa1076234d1f263d470fabc647e8be7
+  migration_sha256: f10629f3d3c42b501085be32956d651cb5fe18eddd3b94c688d3448ddbed6915
+migration_source: .agents/agent-docs/features/agent_teams/F_50_hitt-contract-roster-split-and-finish-md-externalization.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: e256813b4fa1076234d1f263d470fabc647e8be7
+migration_sha256: f10629f3d3c42b501085be32956d651cb5fe18eddd3b94c688d3448ddbed6915
 ---
 
 # HITT 契约/名册按生命周期拆分 + 补完 HITT/Bridge 外置化

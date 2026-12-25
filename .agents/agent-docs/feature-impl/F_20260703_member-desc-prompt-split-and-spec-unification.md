@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-03'
+path_topic: member-desc-prompt-split-and-spec-unification
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_49_member-desc-prompt-split-and-spec-unification.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_49_member-desc-prompt-split-and-spec-unification.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: d009bd5146e87abc0869491e4ecdb9515fb919c5
+  migration_sha256: 6b3c20431df60cffdfd7380994daf5a4a0bc4e0e1af2e4bd32e5dbe1bffec528
+- migration_source: .agents/agent-docs/features/agent_teams/F_49_member-desc-prompt-split-and-spec-unification.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: d009bd5146e87abc0869491e4ecdb9515fb919c5
+  migration_sha256: 6b3c20431df60cffdfd7380994daf5a4a0bc4e0e1af2e4bd32e5dbe1bffec528
+migration_source: .agents/agent-docs/features/agent_teams/F_49_member-desc-prompt-split-and-spec-unification.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: d009bd5146e87abc0869491e4ecdb9515fb919c5
+migration_sha256: 6b3c20431df60cffdfd7380994daf5a4a0bc4e0e1af2e4bd32e5dbe1bffec528
 ---
 
 # 成员 desc/prompt 二分与 spec 归一

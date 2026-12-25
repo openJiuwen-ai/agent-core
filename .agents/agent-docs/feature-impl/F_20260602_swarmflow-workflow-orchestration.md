@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-02'
+path_topic: swarmflow-workflow-orchestration
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_27_swarmflow-workflow-orchestration.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_27_swarmflow-workflow-orchestration.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 59f0eeca0f4a5e04ee3f6c80e70868a94dc5618d
+  migration_sha256: 67341fa72e63f25772ceb6c8f1c49253a39cc59bf1ccdd6b4466e0b5d2da55bd
+- migration_source: .agents/agent-docs/features/agent_teams/F_27_swarmflow-workflow-orchestration.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 59f0eeca0f4a5e04ee3f6c80e70868a94dc5618d
+  migration_sha256: 67341fa72e63f25772ceb6c8f1c49253a39cc59bf1ccdd6b4466e0b5d2da55bd
+migration_source: .agents/agent-docs/features/agent_teams/F_27_swarmflow-workflow-orchestration.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 59f0eeca0f4a5e04ee3f6c80e70868a94dc5618d
+migration_sha256: 67341fa72e63f25772ceb6c8f1c49253a39cc59bf1ccdd6b4466e0b5d2da55bd
 ---
 
 # Swarmflow 多 Agent 工作流编排

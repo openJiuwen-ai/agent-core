@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-17'
+path_topic: swarmflow-journal-wal-and-program-order
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_40_swarmflow-journal-wal-and-program-order.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_40_swarmflow-journal-wal-and-program-order.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 19ad09227dd340470442713141092222a9ae786c
+  migration_sha256: 4401c62e17dfef1aadb554119596f282ede33a7694aa9f924b818ec00d8a51ee
+- migration_source: .agents/agent-docs/features/agent_teams/F_40_swarmflow-journal-wal-and-program-order.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 19ad09227dd340470442713141092222a9ae786c
+  migration_sha256: 4401c62e17dfef1aadb554119596f282ede33a7694aa9f924b818ec00d8a51ee
+migration_source: .agents/agent-docs/features/agent_teams/F_40_swarmflow-journal-wal-and-program-order.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 19ad09227dd340470442713141092222a9ae786c
+migration_sha256: 4401c62e17dfef1aadb554119596f282ede33a7694aa9f924b818ec00d8a51ee
 ---
 
 # Swarmflow Journal:program-order 落盘 + 崩溃durable WAL + 原子/异步 I/O
