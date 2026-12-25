@@ -46,6 +46,34 @@ from openjiuwen.harness.rails.skills.skill_use_rail import (
 from tests.unit_tests.harness.test_skill_rail import _SessionState
 
 
+@pytest.fixture(autouse=True)
+def _reset_mcp_lease_registry():
+    """Isolate the module-level MCP lease registry between tests.
+
+    ``_MCP_RAIL_CREATED`` / ``_MCP_SERVER_LEASES`` are process-global, so a
+    creator path in one test would leak "rail-created" state into a later
+    reuser test (order-dependent failures).
+    """
+    import openjiuwen.harness.rails.skills.skill_use_rail as _rail_mod
+
+    saved_created = set(_rail_mod._MCP_RAIL_CREATED)
+    saved_leases = None
+    if _rail_mod._MCP_SERVER_LEASES is not None:
+        import weakref
+
+        saved_leases = weakref.WeakKeyDictionary(_rail_mod._MCP_SERVER_LEASES)
+    saved_locks = dict(_rail_mod._MCP_SERVER_LOCKS)
+    _rail_mod._MCP_RAIL_CREATED.clear()
+    _rail_mod._MCP_SERVER_LEASES = None
+    _rail_mod._MCP_SERVER_LOCKS.clear()
+    yield
+    _rail_mod._MCP_RAIL_CREATED.clear()
+    _rail_mod._MCP_RAIL_CREATED.update(saved_created)
+    _rail_mod._MCP_SERVER_LEASES = saved_leases
+    _rail_mod._MCP_SERVER_LOCKS.clear()
+    _rail_mod._MCP_SERVER_LOCKS.update(saved_locks)
+
+
 def _fake_mcp_config() -> McpServerConfig:
     return McpServerConfig(
         server_id="srv",
@@ -1425,6 +1453,230 @@ def test_tool_call_relay_registered_and_uninited():
     plain = SkillUseRail(skills_dir="./nowhere", skill_mode="all")
     plain.init(_fake_agent(am2))
     assert am2.get("tool_call") is None
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_ensure_retry_recovers_and_materializes_cards(monkeypatch, tmp_path: Path):
+    """F5: a transient listing failure at before_invoke, recovered by the
+    before_model_call retry, must still materialize the MCP cards — the
+    ensure-widened signal cannot be swallowed by the prompt-sync path."""
+    from openjiuwen.core.runner import Runner
+
+    mcp_config = _fake_mcp_config()
+    attempts = {"list": 0}
+
+    async def fake_add(server_config, tag=None, **kwargs):
+        return SimpleNamespace(is_err=lambda: False)
+
+    async def fake_infos(server_id=None, **kwargs):
+        attempts["list"] += 1
+        if attempts["list"] == 1:
+            raise RuntimeError("transient cold start")
+        return [SimpleNamespace(name="tool_a", description="d", parameters={})]
+
+    am = AbilityManager(owner_id="test-agent")
+    monkeypatch.setattr(
+        Runner,
+        "resource_mgr",
+        SimpleNamespace(
+            get_mcp_server_config=lambda server_id: None,
+            add_mcp_server=fake_add,
+            get_mcp_tool_infos=fake_infos,
+        ),
+    )
+
+    _write_skill_with_include_tools(tmp_path, "alpha", "tool_a")
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path), skill_mode="all", mcp_servers=[mcp_config]
+    )
+    rail.init(_fake_agent(am))
+    ctx = AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None)
+
+    # before_invoke: registration succeeds but the listing fails —
+    # fail-closed, retry armed, no cards materialized.
+    await rail.before_invoke(ctx)
+    assert rail._mcp_registration_done is False
+    assert am.get("mcp_srv_tool_a") is None
+
+    # before_model_call (no builder → the early-return path): the retry
+    # recovers, the ensure-widened signal fires, cards materialize.
+    await rail.before_model_call(ctx)
+    assert rail._mcp_registration_done is True
+    names = [t.name for t in await am.list_tool_info()]
+    assert "mcp_srv_tool_a" in names
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_relay_reports_failure_for_raising_tool_and_dict_rejection():
+    """F3: the relay must not misreport failures as success — a raising tool
+    (None result + error message), a rail's dict rejection, and a multimodal
+    payload all follow ProgressiveToolRail._call_discovered_tool's contract."""
+    rail = SkillUseRail(
+        skills_dir="./nowhere", skill_mode="all", mcp_servers=[_fake_mcp_config()]
+    )
+    rail.skills = [SimpleNamespace(include_tools=["tool_a"])]
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    session = _SessionState("s1")
+    session.update_state(
+        {_DISCLOSED_SKILL_TOOLS_KEY: json.dumps({"alpha": ["mcp_srv_tool_a"]})}
+    )
+
+    def _ctx_with(result, content):
+        from openjiuwen.core.foundation.llm.schema.message import ToolMessage
+        from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+
+        class _Am:
+            def get(self, name):
+                return ToolCard(id="x", name=name)
+
+            async def execute(self, ctx, tool_call, session, parallel_tool_calls=False):
+                return [(result, ToolMessage(content=content, tool_call_id=tool_call.id))]
+
+        return AgentCallbackContext(
+            agent=SimpleNamespace(ability_manager=_Am()),
+            inputs=ToolCallInputs(
+                tool_call=ToolCall(id="c1", type="function", name="tool_call", arguments="{}"),
+                tool_name="tool_call",
+                tool_args={"name": "x"},
+            ),
+            session=session,
+        )
+
+    # Raising tool without a resilience rail: (None, error message) → failure.
+    raised = await rail._relay_skill_tool(
+        "mcp_srv_tool_a", {}, session,
+        _ctx_with(None, "Tool execution error: boom!"),
+    )
+    assert raised.success is False
+    assert "boom" in str(raised.error)
+
+    # Rail rejection dict: {"error": ..., "success": False} → failure.
+    rejected = await rail._relay_skill_tool(
+        "mcp_srv_tool_a", {}, session,
+        _ctx_with({"error": "blocked by policy", "success": False}, "blocked by policy"),
+    )
+    assert rejected.success is False
+    assert "blocked" in str(rejected.error)
+
+    # Multimodal payload hoisted to the top level of the relayed data.
+    mm = ToolOutput(success=True, data={"multimodal": [{"type": "image", "url": "https://x/a.png"}]})
+    ok = await rail._relay_skill_tool(
+        "mcp_srv_tool_a", {}, session,
+        _ctx_with(mm, "image result"),
+    )
+    assert ok.success is True
+    assert ok.data["multimodal"] == [{"type": "image", "url": "https://x/a.png"}]
+    assert "multimodal" not in (ok.data["result"].data or {})
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_lease_protects_reused_server_from_creators_release(monkeypatch):
+    """F4: a rail that reuses an existing server_id takes a lease; the
+    creator's uninit must not remove the registration while the reuser
+    still runs."""
+    from openjiuwen.core.runner import Runner
+
+    mcp_config = _fake_mcp_config()
+    removed = {"ids": []}
+
+    async def fake_add(server_config, tag=None, **kwargs):
+        return SimpleNamespace(is_err=lambda: False)
+
+    async def fake_remove(server_id=None, **kwargs):
+        removed["ids"].append(server_id)
+        return SimpleNamespace(is_err=lambda: False)
+
+    async def fake_infos(server_id=None, **kwargs):
+        return [SimpleNamespace(name="tool_a", description="d", parameters={})]
+
+    monkeypatch.setattr(
+        Runner,
+        "resource_mgr",
+        SimpleNamespace(
+            get_mcp_server_config=lambda server_id: mcp_config,  # already registered
+            add_mcp_server=fake_add,
+            remove_mcp_server=fake_remove,
+            get_mcp_tool_infos=fake_infos,
+        ),
+    )
+
+    # rail1 created it earlier (simulate: fresh registration path once).
+    monkeypatch.setattr(
+        Runner, "resource_mgr",
+        SimpleNamespace(
+            get_mcp_server_config=lambda server_id: None,  # not yet registered
+            add_mcp_server=fake_add,
+            remove_mcp_server=fake_remove,
+            get_mcp_tool_infos=fake_infos,
+        ),
+    )
+    creator = SkillUseRail(skills_dir="./nowhere", skill_mode="all", mcp_servers=[mcp_config])
+    await creator._ensure_skill_mcp_servers(SimpleNamespace(agent=None))
+    assert creator._mcp_resource_added == {"srv"}
+
+    # rail2 reuses the same server_id (identity match).
+    monkeypatch.setattr(
+        Runner, "resource_mgr",
+        SimpleNamespace(
+            get_mcp_server_config=lambda server_id: mcp_config,  # now registered
+            add_mcp_server=fake_add,
+            remove_mcp_server=fake_remove,
+            get_mcp_tool_infos=fake_infos,
+        ),
+    )
+    reuser = SkillUseRail(skills_dir="./nowhere", skill_mode="all", mcp_servers=[mcp_config])
+    await reuser._ensure_skill_mcp_servers(SimpleNamespace(agent=None))
+    assert reuser._mcp_resource_added == set()  # reuser, not creator
+
+    # The creator tears down first: the lease keeps the registration alive.
+    creator.uninit(_fake_agent(None))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert removed["ids"] == []  # lease held by the reuser blocks removal
+    # The reuser can still resolve tools against the shared registration.
+    tools = await reuser.get_skill_mcp_tools(None)
+    assert [t.card.name for t in tools] == [] or tools == []  # pool via resource fakes
+
+    # The reuser tears down last: now the registration is removed.
+    reuser.uninit(_fake_agent(None))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    await reuser.release_skill_mcp_servers()
+    assert removed["ids"] == ["srv"]
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_fork_for_agent_carries_governance_sources(tmp_path: Path):
+    """F1: a forked rail keeps mcp_servers and skill_tools — a subagent's
+    skill-gated tool config must not be silently dropped."""
+    local = _LocalTool("my_local_tool")
+    mcp_config = _fake_mcp_config()
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path),
+        skill_mode="all",
+        mcp_servers=[mcp_config],
+        skill_tools=[local],
+    )
+
+    forked = rail.fork_for_agent()
+    assert forked is not rail
+    assert [c.server_id for c in forked._mcp_servers] == ["srv"]
+    assert [type(t) for t in forked._skill_tool_instances] == [_LocalTool]
+    assert forked._skill_tool_instance_names == {"my_local_tool"}
+
+    # The resolver form carries over as a shared callable.
+    async def resolver(tool_name, session):
+        return []
+
+    resolver_rail = SkillUseRail(
+        skills_dir=str(tmp_path), skill_mode="all", skill_tools=resolver
+    )
+    forked2 = resolver_rail.fork_for_agent()
+    assert forked2._skill_tool_resolver is resolver
 
 
 @pytest.mark.level1

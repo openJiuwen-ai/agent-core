@@ -21,7 +21,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
-from openjiuwen.core.foundation.tool.base import ToolCard
+from openjiuwen.core.foundation.tool.base import Tool, ToolCard
 from openjiuwen.core.foundation.tool.mcp.base import (
     McpServerConfig,
     mcp_model_tool_name,
@@ -103,6 +103,79 @@ _INTERCEPT_EXEMPT_TOOL_NAMES = frozenset({"skill_tool", "skill_complete", "tool_
 # mirrors SysOperationRail.SHELL_DISABLED_ATTR without a module-level import,
 # which would make skills depend on sys_operation).
 _SHELL_DISABLED_ATTR = "_sys_operation_shell_disabled"
+
+# Module-level MCP server lease registry (cross-rail reference counting).
+#
+# A server_id created by one rail is routinely *reused* by another rail that
+# configures the same server (identity match → reuse). Without counting the
+# reusers, the creator's uninit would remove the shared registration out
+# from under them. The registry tracks, per server_id, the weak set of rails
+# currently holding a lease — a rail joins at ensure (create OR reuse), and
+# drops at uninit/release; weak references mean a rail that dies without
+# uninit still leaves the count. Removal happens only when the last lease
+# drops. A per-server asyncio lock serializes ensure/release so concurrent
+# rails cannot both observe "not registered" and double-claim the creation.
+_MCP_SERVER_LEASES: "weakref.WeakKeyDictionary[SkillUseRail, Set[str]]" = None  # type: ignore[assignment]
+_MCP_SERVER_LOCKS: Dict[str, asyncio.Lock] = {}
+
+# server_ids whose resource-layer registration was created BY A RAIL (via
+# ``_ensure_skill_mcp_servers``), as opposed to pre-existing registrations
+# owned by ``config.mcps`` or other agents. Only rail-created registrations
+# are ever removed by the lease-aware release path: a reuser of an external
+# registration drops its lease but never removes what it did not create.
+# Discarded on removal; entries for servers dropped by the process-wide
+# release() linger boundedly.
+_MCP_RAIL_CREATED: Set[str] = set()
+
+
+def _mcp_server_lock(server_id: str) -> asyncio.Lock:
+    """The serialization lock for one server_id's lease operations."""
+    lock = _MCP_SERVER_LOCKS.get(server_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MCP_SERVER_LOCKS[server_id] = lock
+    return lock
+
+
+def _acquire_mcp_server_lease(rail: "SkillUseRail", server_id: str) -> bool:
+    """Add *rail* to the server's lease holders; True when it is the first.
+
+    The WeakKeyDictionary is keyed by rail with the set of leased server_ids
+    as the value, so one rail holds leases on all its servers in one entry.
+    """
+    import weakref
+
+    global _MCP_SERVER_LEASES
+    if _MCP_SERVER_LEASES is None:
+        _MCP_SERVER_LEASES = weakref.WeakKeyDictionary()
+    leased = _MCP_SERVER_LEASES.get(rail)
+    if leased is None:
+        leased = set()
+        _MCP_SERVER_LEASES[rail] = leased
+    is_new = server_id not in leased
+    leased.add(server_id)
+    return is_new
+
+
+def _release_mcp_server_lease(rail: "SkillUseRail", server_id: str) -> bool:
+    """Drop *rail*'s lease on the server; True when no holder remains."""
+    if _MCP_SERVER_LEASES is None:
+        # Registry never used (legacy path): conservatively report the last
+        # holder so the caller's release still removes the registration.
+        return True
+    leased = _MCP_SERVER_LEASES.get(rail)
+    if leased is not None:
+        leased.discard(server_id)
+        if not leased:
+            try:
+                del _MCP_SERVER_LEASES[rail]
+            except KeyError:
+                pass
+    # True when no OTHER rail still holds a lease on this server_id.
+    for other_ids in _MCP_SERVER_LEASES.values():
+        if server_id in other_ids:
+            return False
+    return True
 
 # Session state key holding disclosed skill tools, as a JSON-encoded mapping
 # ``{skill_name: [model-facing tool name, ...]}``. JSON keeps tool names that
@@ -291,7 +364,7 @@ class SkillUseRail(DeepAgentRail):
         max_total_chars: Optional[int] = None,
         catalog_attachment: bool = False,
         mcp_servers: Optional[Sequence[McpServerConfig]] = None,
-        skill_tools: Optional[Union[Sequence[str], Callable[..., Any]]] = None,
+        skill_tools: Optional[Union[Sequence[Tool], Callable[..., Any]]] = None,
     ):
         """Initialize SkillUseRail.
 
@@ -342,6 +415,14 @@ class SkillUseRail(DeepAgentRail):
                 ignored with a warning. When omitted (``None``), every
                 include_tools entry matched against the owned MCP servers is
                 disclosed.
+
+                Contract boundary: the **resolver form governs owned MCP
+                tools only**. A resolver's returned local tool instances are
+                rejected (warned and dropped) because they are not
+                registered on the ability manager, so the relay could never
+                execute them — pass local tools through the **instance
+                form** instead (a resolver and a tool list are mutually
+                exclusive forms of this parameter).
         """
         super().__init__()
 
@@ -426,9 +507,15 @@ class SkillUseRail(DeepAgentRail):
         # ``config.mcps`` is never torn down from under its other owner.
         self._mcp_ability_added: Set[str] = set()
         # server_id values whose *resource-layer* registration (connection +
-        # schema cache) this rail itself brought up; only those are released
-        # by ``release_skill_mcp_servers`` / uninit's scheduled cleanup.
+        # schema cache) this rail itself brought up; used for ownership
+        # bookkeeping (the creator of the registration).
         self._mcp_resource_added: Set[str] = set()
+        # server_id values this rail holds a *lease* on — created OR reused.
+        # The resource-layer release path runs over these: the lease check
+        # inside ``_release_mcp_server_ids`` keeps a shared registration
+        # alive while any other rail still leases it, and the LAST holder
+        # to leave (creator or reuser) performs the removal.
+        self._mcp_leased_ids: Set[str] = set()
         # Last allowlist applied per owned server_id — drives the
         # "widened since last sync" signal for MCP card materialization.
         self._last_applied_allowlists: Dict[str, frozenset] = {}
@@ -522,6 +609,12 @@ class SkillUseRail(DeepAgentRail):
         also reuse its scan cache, pending refresh and prompt-builder binding,
         so concurrent parent and child model calls could overwrite each other's
         skill view. Copy only construction settings; runtime state starts empty.
+
+        The skill-gated tool sources travel with the fork: the child gets the
+        same ``mcp_servers`` (its own ensure takes a *lease* on the shared
+        registration, so the parent's uninit cannot drop the connection while
+        the child still runs) and the same ``skill_tools`` (resolver callables
+        are shared; instance tools are re-registered by the child's own init).
         """
         skills_dir = list(self.skills_dir) if isinstance(self.skills_dir, list) else self.skills_dir
         return SkillUseRail(
@@ -537,6 +630,8 @@ class SkillUseRail(DeepAgentRail):
             max_skills=self.max_skills,
             max_total_chars=self.max_total_chars,
             catalog_attachment=self._catalog_attachment,
+            mcp_servers=list(self._mcp_servers) or None,
+            skill_tools=self._skill_tool_resolver or (list(self._skill_tool_instances) or None),
         )
 
     async def _refresh_view(self) -> Optional[Tuple[int, int]]:
@@ -958,6 +1053,7 @@ class SkillUseRail(DeepAgentRail):
         reclaimed = self._cancel_pending_mcp_release()
         if reclaimed:
             self._mcp_resource_added |= reclaimed
+            self._mcp_leased_ids |= reclaimed
         # Cached descriptions are localized (``description_<lang>``). The
         # builder is already assigned here (DeepAgent pushes it onto pending
         # rails before init), so a language switch is detected by tracking the
@@ -1272,18 +1368,20 @@ class SkillUseRail(DeepAgentRail):
                         )
             self._mcp_ability_added.clear()
 
-        # Release the resource-layer registrations this rail itself created.
-        # ``remove_mcp_server`` is async while this hook is synchronous, so
-        # the release runs as a background task; without a running loop the
-        # host's explicit ``release_skill_mcp_servers()`` (or the
-        # process-wide ``Runner.resource_mgr.release()``) is the fallback.
-        # Only ``_mcp_resource_added`` server_ids are released — shared
-        # registrations (config.mcps / other agents) are never touched. The
-        # ids are snapshotted *here*, at schedule time: if the rail is
-        # re-initialized before the task runs, ``init`` cancels it and
-        # re-claims the ids, so a late task can never tear down freshly
+        # Release the resource-layer registrations this rail holds a lease on
+        # (created OR reused). ``remove_mcp_server`` is async while this hook
+        # is synchronous, so the release runs as a background task; without a
+        # running loop the host's explicit ``release_skill_mcp_servers()``
+        # (or the process-wide ``Runner.resource_mgr.release()``) is the
+        # fallback. The lease check inside ``_release_mcp_server_ids`` keeps
+        # shared registrations alive while other rails still lease them —
+        # the LAST holder to leave performs the removal. Registrations this
+        # rail neither created nor leased (config.mcps / other agents) are
+        # never touched. The ids are snapshotted *here*, at schedule time: if
+        # the rail is re-initialized before the task runs, ``init`` cancels it
+        # and re-claims the ids, so a late task can never tear down freshly
         # re-registered resources.
-        if self._mcp_resource_added:
+        if self._mcp_leased_ids:
             def _log_release_failure(task: "asyncio.Task[None]") -> None:
                 if task.cancelled():
                     return
@@ -1295,7 +1393,8 @@ class SkillUseRail(DeepAgentRail):
                     )
             try:
                 loop = asyncio.get_running_loop()
-                self._scheduled_release_ids = set(self._mcp_resource_added)
+                self._scheduled_release_ids = set(self._mcp_leased_ids)
+                self._mcp_leased_ids.clear()
                 self._mcp_resource_added.clear()
                 release_task = loop.create_task(
                     self._release_mcp_server_ids(sorted(self._scheduled_release_ids))
@@ -1303,7 +1402,7 @@ class SkillUseRail(DeepAgentRail):
                 self._mcp_release_task = release_task
                 release_task.add_done_callback(_log_release_failure)
             except RuntimeError:
-                # No running loop: keep the ids in ``_mcp_resource_added`` —
+                # No running loop: keep the ids in ``_mcp_leased_ids`` —
                 # a later explicit ``release_skill_mcp_servers()`` picks them
                 # up.
                 logger.debug(
@@ -1601,23 +1700,63 @@ class SkillUseRail(DeepAgentRail):
         if isinstance(target_result, ToolInterruptException):
             raise target_result
 
+        # The target's message already holds its model-facing rendering (plus
+        # any AFTER_TOOL_CALL rewrite). The wrapper relays that text to the
+        # model out of band; the structured fields stay exactly what upper
+        # layers stream as the tool result.
         target_message_content = str(getattr(target_message, "content", "") or "")
+        # Failure detection mirrors ProgressiveToolRail._call_discovered_tool:
+        # a ToolOutput marks failure on ``success is False``; a rail's
+        # ``before_tool_call`` rejection arrives as a plain dict whose
+        # ``success`` is read via ``get``; a ``None`` result with an
+        # execution-error message prefix is the no-resilience-rail error path
+        # of a tool that raised.
         target_success = getattr(target_result, "success", None)
+        if isinstance(target_result, dict):
+            target_success = target_result.get("success", None)
         if target_success is False:
             return RelayedToolOutput(
                 success=False,
                 error=str(
-                    getattr(target_result, "error", None)
-                    or getattr(target_message, "content", None)
-                    or target_result
+                    (target_result.get("error") if isinstance(target_result, dict) else None)
+                    or getattr(target_result, "error", None)
+                    or target_message_content
                 ),
                 rendered_text=target_message_content,
             )
+        if target_result is None and target_message_content.startswith(
+            ("Ability execution error:", "Tool execution error:", "[Interrupted]")
+        ):
+            return ToolOutput(success=False, error=target_message_content)
         return RelayedToolOutput(
             success=True,
-            data={"name": target_name, "result": target_result},
+            data=self._relayed_result(target_name, target_result),
             rendered_text=target_message_content,
         )
+
+    @staticmethod
+    def _relayed_result(target_name: str, target_result: Any) -> Dict[str, Any]:
+        """The wrapper's ``result`` and, when the target returned images, its
+        ``multimodal`` payload hoisted to the top level.
+
+        The agent hands a tool's images to the model from the tool's own
+        ``data["multimodal"]``, so the images move up out of the nested
+        result instead of being carried twice.
+        """
+        target_data = getattr(target_result, "data", None)
+        has_multimodal = (
+            isinstance(target_result, ToolOutput)
+            and isinstance(target_data, dict)
+            and bool(target_data.get("multimodal"))
+        )
+        if not has_multimodal:
+            return {"name": target_name, "result": target_result}
+        rest = {key: value for key, value in target_data.items() if key != "multimodal"}
+        return {
+            "name": target_name,
+            "result": target_result.model_copy(update={"data": rest}),
+            "multimodal": target_data["multimodal"],
+        }
 
     # ------------------------------------------------------------------
     # Skill-gated tool disclosure (metadata.include_tools)
@@ -1698,7 +1837,7 @@ class SkillUseRail(DeepAgentRail):
             or bool(self._skill_tool_instances)
         )
 
-    async def _ensure_skill_mcp_servers(self, ctx: AgentCallbackContext) -> None:
+    async def _ensure_skill_mcp_servers(self, ctx: AgentCallbackContext) -> bool:
         """Register owned MCP servers once, on first invoke.
 
         The resource layer (connection + schemas) and the ability layer
@@ -1706,9 +1845,15 @@ class SkillUseRail(DeepAgentRail):
         tools are callable but never enter the model context up front:
         visibility is granted per session by ``_filter_undisclosed_skill_tools``
         only after the listing skill is activated.
+
+        Returns:
+            Whether the closing allowlist sync changed any server's
+            allowlist — the caller uses this to know the model-facing tool
+            set widened and the MCP cards must be materialized even when
+            nothing else in this model call will trigger a re-list.
         """
         if self._mcp_registration_done or not self._mcp_servers:
-            return
+            return False
         from openjiuwen.core.runner import Runner
 
         agent_card_id = getattr(getattr(ctx, "agent", None), "card", None)
@@ -1717,56 +1862,68 @@ class SkillUseRail(DeepAgentRail):
         registration_failed = False
         listing_failed = False
         for mcp_config in self._mcp_servers:
-            existing = Runner.resource_mgr.get_mcp_server_config(mcp_config.server_id)
-            if existing is not None:
-                # Connection identity only, mirroring ``_register_pending_mcps``:
-                # a rebuilt agent reusing a ``server_id`` with a changed config
-                # must fail loud instead of silently operating the stale
-                # registration (``allowed_tools`` is an agent-level policy and
-                # never part of the connection identity).
-                if existing.model_dump(exclude={"allowed_tools"}) != mcp_config.model_dump(
-                    exclude={"allowed_tools"}
-                ):
-                    raise RuntimeError(
-                        f"[SkillUseRail] MCP server '{mcp_config.server_id}' is already "
-                        "registered with a different config; the stale registration "
-                        "would be silently reused. Use a different server_id, or "
-                        "release the existing registration first "
-                        "(release_skill_mcp_servers() / Runner.resource_mgr.release())."
-                    )
-            if existing is None:
-                try:
-                    if agent_card_id:
-                        result = await Runner.resource_mgr.add_mcp_server(mcp_config, tag=agent_card_id)
-                    else:
-                        result = await Runner.resource_mgr.add_mcp_server(mcp_config)
-                    if result.is_err():
-                        # Warn and skip, like the tool-listing failures below:
-                        # one unreachable server must not abort the whole
-                        # invoke. ``_mcp_registration_done`` stays unset so the
-                        # next invoke retries the registration once.
+            # Serialize per-server lease operations so two rails concurrently
+            # running ensure cannot both observe "not registered" and both
+            # claim the creation (the loser would then double-release).
+            async with _mcp_server_lock(mcp_config.server_id):
+                existing = Runner.resource_mgr.get_mcp_server_config(mcp_config.server_id)
+                if existing is not None:
+                    # Connection identity only, mirroring ``_register_pending_mcps``:
+                    # a rebuilt agent reusing a ``server_id`` with a changed config
+                    # must fail loud instead of silently operating the stale
+                    # registration (``allowed_tools`` is an agent-level policy and
+                    # never part of the connection identity).
+                    if existing.model_dump(exclude={"allowed_tools"}) != mcp_config.model_dump(
+                        exclude={"allowed_tools"}
+                    ):
+                        raise RuntimeError(
+                            f"[SkillUseRail] MCP server '{mcp_config.server_id}' is already "
+                            "registered with a different config; the stale registration "
+                            "would be silently reused. Use a different server_id, or "
+                            "release the existing registration first "
+                            "(release_skill_mcp_servers() / Runner.resource_mgr.release())."
+                        )
+                    # Identity match on an existing registration: this rail is a
+                    # REUSER. Take a lease so the creator's uninit cannot remove
+                    # the shared registration out from under this rail.
+                    _acquire_mcp_server_lease(self, mcp_config.server_id)
+                    self._mcp_leased_ids.add(mcp_config.server_id)
+                if existing is None:
+                    try:
+                        if agent_card_id:
+                            result = await Runner.resource_mgr.add_mcp_server(mcp_config, tag=agent_card_id)
+                        else:
+                            result = await Runner.resource_mgr.add_mcp_server(mcp_config)
+                        if result.is_err():
+                            # Warn and skip, like the tool-listing failures below:
+                            # one unreachable server must not abort the whole
+                            # invoke. ``_mcp_registration_done`` stays unset so the
+                            # next invoke retries the registration once.
+                            logger.warning(
+                                "[SkillUseRail] failed to register MCP server '%s': %s",
+                                mcp_config.server_id,
+                                result.msg(),
+                            )
+                            registration_failed = True
+                            self._mcp_underlying_names[mcp_config.server_id] = set()
+                            continue
+                        # Record the server_ids this rail itself brought up, so
+                        # uninit / release_skill_mcp_servers can unregister
+                        # exactly those — and take the lease (creator = first
+                        # holder).
+                        self._mcp_resource_added.add(mcp_config.server_id)
+                        _acquire_mcp_server_lease(self, mcp_config.server_id)
+                        self._mcp_leased_ids.add(mcp_config.server_id)
+                        _MCP_RAIL_CREATED.add(mcp_config.server_id)
+                    except Exception as exc:
                         logger.warning(
                             "[SkillUseRail] failed to register MCP server '%s': %s",
                             mcp_config.server_id,
-                            result.msg(),
+                            exc,
                         )
                         registration_failed = True
                         self._mcp_underlying_names[mcp_config.server_id] = set()
                         continue
-                    # Record the server_ids this rail itself brought up, so
-                    # uninit / release_skill_mcp_servers can unregister
-                    # exactly those (a pre-existing registration is shared
-                    # and stays).
-                    self._mcp_resource_added.add(mcp_config.server_id)
-                except Exception as exc:
-                    logger.warning(
-                        "[SkillUseRail] failed to register MCP server '%s': %s",
-                        mcp_config.server_id,
-                        exc,
-                    )
-                    registration_failed = True
-                    self._mcp_underlying_names[mcp_config.server_id] = set()
-                    continue
             try:
                 tool_infos = (
                     await Runner.resource_mgr.get_mcp_tool_infos(server_id=mcp_config.server_id) or []
@@ -1803,7 +1960,7 @@ class SkillUseRail(DeepAgentRail):
 
         if not registration_failed and not listing_failed:
             self._mcp_registration_done = True
-        self._sync_governance_allowlist()
+        return self._sync_governance_allowlist()
 
     async def release_skill_mcp_servers(self) -> None:
         """Release the resource-layer MCP registrations this rail created.
@@ -1826,13 +1983,14 @@ class SkillUseRail(DeepAgentRail):
           hatch short of the process-wide
           ``Runner.resource_mgr.release()``.
 
-        Removal is by exact ``server_id``; a registration another holder
-        started reusing after this rail created it is dropped with them, so
-        deployments that deliberately share one ``server_id`` across agents
-        should keep the process-level ``release()`` as the cleanup point.
+        Removal is lease-aware: the server is removed only when no other rail
+        still holds a lease on it, so a creator releasing while reusers run
+        leaves the registration in place (the last holder's release performs
+        the removal).
         """
         pending_ids = self._cancel_pending_mcp_release()
-        server_ids = sorted(set(self._mcp_resource_added) | pending_ids)
+        server_ids = sorted(set(self._mcp_leased_ids) | set(self._mcp_resource_added) | pending_ids)
+        self._mcp_leased_ids.clear()
         self._mcp_resource_added.clear()
         if not server_ids:
             return
@@ -1857,30 +2015,56 @@ class SkillUseRail(DeepAgentRail):
         return set()
 
     async def _release_mcp_server_ids(self, server_ids: Sequence[str]) -> None:
-        """Remove the given resource-layer MCP registrations by exact id."""
+        """Remove the given resource-layer MCP registrations by exact id.
+
+        Lease-aware: a server is only removed once no other rail still holds
+        a lease on it (the reuser rails took leases at ensure). Serialized
+        under the per-server lock so a concurrent ensure cannot claim the
+        freed registration in the window between the lease drop and the
+        removal.
+        """
         if not server_ids:
             return
         from openjiuwen.core.runner import Runner
 
         for server_id in server_ids:
-            try:
-                result = await Runner.resource_mgr.remove_mcp_server(
-                    server_id, skip_if_tag_not_exists=True, ignore_exception=True
-                )
-                results = result if isinstance(result, list) else [result]
-                for item in results:
-                    if callable(getattr(item, "is_err", None)) and item.is_err():
-                        logger.warning(
-                            "[SkillUseRail] failed to release MCP server '%s': %s",
-                            server_id,
-                            item.msg(),
-                        )
-            except Exception as exc:
-                logger.warning(
-                    "[SkillUseRail] failed to release MCP server '%s': %s",
-                    server_id,
-                    exc,
-                )
+            async with _mcp_server_lock(server_id):
+                if not _release_mcp_server_lease(self, server_id):
+                    logger.debug(
+                        "[SkillUseRail] MCP server '%s' still leased by another rail; "
+                        "deferring the resource-layer removal to the last holder",
+                        server_id,
+                    )
+                    continue
+                if server_id not in _MCP_RAIL_CREATED:
+                    # External (config.mcps / another agent) registration the
+                    # rail merely reused: the lease is dropped, but what this
+                    # rail did not create, it must not remove.
+                    logger.debug(
+                        "[SkillUseRail] MCP server '%s' was not created by a rail "
+                        "(external registration); lease dropped, removal skipped",
+                        server_id,
+                    )
+                    continue
+                _MCP_RAIL_CREATED.discard(server_id)
+                try:
+                    result = await Runner.resource_mgr.remove_mcp_server(
+                        server_id, skip_if_tag_not_exists=True, ignore_exception=True
+                    )
+                    results = result if isinstance(result, list) else [result]
+                    for item in results:
+                        if callable(getattr(item, "is_err", None)) and item.is_err():
+                            logger.warning(
+                                "[SkillUseRail] failed to release MCP server '%s': %s",
+                                server_id,
+                                item.msg(),
+                            )
+                except Exception as exc:
+                    logger.warning(
+                        "[SkillUseRail] failed to release MCP server '%s': %s",
+                        server_id,
+                        exc,
+                    )
 
     def _sync_governance_allowlist(self) -> bool:
         """Cap each owned server's exposure at the include_tools union.
@@ -2496,12 +2680,18 @@ class SkillUseRail(DeepAgentRail):
         # Task-loop paths can reach the model boundary without BEFORE_INVOKE;
         # ensure the owned MCP servers are registered, their tool names
         # loaded and the allowlist synced there too (idempotent: a completed
-        # registration is a no-op).
-        await self._ensure_skill_mcp_servers(ctx)
+        # registration is a no-op). The returned flag tells whether THIS
+        # ensure widened the allowlist (e.g. a retry that recovered from a
+        # transient listing failure) — the cards must then be materialized
+        # regardless of the prompt-sync path below.
+        ensure_widened = await self._ensure_skill_mcp_servers(ctx)
 
         # Per-call visibility filter next: it must run even when the prompt
         # builder is unavailable.
         self._filter_undisclosed_skill_tools(ctx)
+
+        if ensure_widened:
+            await self._materialize_governance_mcp_cards()
 
         if self.system_prompt_builder is None:
             # No prompt sync means no skill scan here either — the rail stays
