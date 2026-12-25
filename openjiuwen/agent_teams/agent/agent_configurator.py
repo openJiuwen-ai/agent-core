@@ -737,8 +737,8 @@ class AgentConfigurator:
             )
 
         # session-level budget rail. Autonomous teams whose
-        # chat never matches the debate pattern (member→leader reports,
-        # leader broadcasts) escape the per-teammate debate cap entirely;
+        # chat is mostly Leader→teammate traffic, or that never enrolled a
+        # debate with debate_invite, can escape the per-teammate debate cap;
         # this rail bounds the whole session instead — rounds / messages /
         # input tokens, no leader/report exemptions. Injected whenever any
         # ceiling is configured (opt-in; jiuwenswarm passes template values

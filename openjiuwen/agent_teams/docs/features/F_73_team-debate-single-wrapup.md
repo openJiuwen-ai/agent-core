@@ -243,3 +243,36 @@ Human/Bridge/external CLI 排除、scheduled 隔离、显式 `final_report` sche
 已知遗留（新增）：漏带 `debate_invite` 的真思辨失去计次与单次收束，退化为普通消息流；会话
 预算 rail 仍硬性封顶。若实测发现模型经常忘带，评估"懒计次"兜底（观测到 taskless 的成员间
 互发时仅启用计次、不启用生命周期），不作为本修订的一部分。
+
+## 修订（2026-12-24）：Leader 发给成员的消息不再计入上限
+
+现场成语接龙把 `max_debate_rounds` 配成 5。Leader 每轮给成员回执再交接，单发被计成 Leader
+自己的 5/5，游戏在成员尚未用完各自额度时被截停。原则仍是思辨走成员 P2P，Leader 负责开局、
+纠偏和收束，不应靠中转把讨论撑下去。2026-10-22 把 member→Leader 普通消息和 Leader 中继都
+计入上限，是为了堵住星型中继无限循环；本次只拿掉 Leader 侧计次。
+
+1. **Leader → 成员的单发、多播、广播一律不计。** 活跃轮里 Leader 发给成员的后续消息不再累加
+   Leader rail 上的 `_count`，也不再改写成 `leader_cap_notice` 或拒绝。邀请批次继续打
+   `invite` 元数据，`create_task` 放弃轮次的行为不变。实现上直接退出 Leader 的计次/拦截路径，
+   不按目标形态拆单发与多播。
+2. **成员发给 Leader 的普通消息继续计入该成员自己的上限。** `final_report=true` 仍豁免。
+   星型中继即使 Leader 不再被计数，每个成员回 Leader 一次就会消耗自己的额度，轮次仍有上界。
+   成员触顶后的 cap notice 仍可作为 Leader 收束信号。
+
+拒绝的方案：只豁免 Leader 单发、继续计多播/广播——实现要按目标形状分支，而 Leader 收口广播
+同样会被误伤。退回纯 peer 计次、连 member→Leader 也不计——星型链会再次失去上界。
+
+当前有效约束写在 `S_09` 18b。原始 §4 的"只计 peer 互发"已被 2026-10-22 的 member→Leader
+计次和本次 Leader 不计次共同改写：计次对象是 teammate 自己的发言。
+
+验证：agent-core `.venv`（Python 3.11.15）下
+`tests/unit_tests/agent_teams/test_debate_round_cap_rail.py` 43 passed，
+`test_debate_invite_enrollment.py` 与 `test_session_budget_rail.py` 共 22 passed。
+其中 `test_leader_member_sends_are_not_counted_or_capped` 覆盖 Leader 单发、多播、广播均不计次、
+不改写、不拒绝；`test_member_leader_report_counts_toward_the_same_cap` 与
+`test_only_explicit_final_report_to_leader_is_tagged` 仍断言成员普通发给 Leader 计次、
+`final_report` 豁免。未跑真实模型或成语接龙现场。
+
+已知遗留（本次）：`i18n.py` 里 `debate.leader_cap_notice` / `leader_cap_reject` /
+`leader_cap_private_instruction` 仍在，rail 已不再引用。成语接龙若 Leader 继续中转，
+上界改由各成员自己的 member→Leader 计次和可选会话预算承担。

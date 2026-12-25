@@ -39,25 +39,28 @@ _OPEN_TASK_STATUSES = frozenset(
 )
 _ELIGIBILITY_KEY_PREFIX = "_team_debate_round_cap_eligible"
 _CAP_NOTICE_KEY_PREFIX = "_team_debate_round_cap_notice"
-_LEADER_RELAY_KEY_PREFIX = "_team_debate_leader_relay"
-_LEADER_NOTICE_KEY_PREFIX = "_team_debate_leader_notice"
 
 
 class DebateRoundCapRail(DeepAgentRail):
-    """Coordinate Leader invitations and cap debate traffic in every shape.
+    """Coordinate Leader invitations and cap each teammate's debate speech.
 
     Counted speech (per ``max_debate_rounds``, one active round at a time):
 
-    * teammate → teammate peer sends (the classic debate shape);
-    * teammate → leader procedural sends (the relay loop lived on this
-      exemption); ``final_report=True`` stays exempt;
-    * leader → teammate relays inside an active round; the enrollment
-      batch is exempt via ``invitation_meta``.
+    * teammate → teammate peer sends (unicast, multicast, broadcast);
+    * teammate → leader ordinary sends; ``final_report=True`` stays exempt.
 
-    All three are skipped while any board task is open — progress reports on
-    real work are not debate. First over-limit send is transformed into a
-    cap notice (which doubles as the leader-side terminal signal); a second
-    over-limit send in the same round is rejected outright.
+    Leader → teammate sends are not counted. Debate is teammate P2P; the
+    Leader starts, corrects, and wraps up. Counting Leader unicast,
+    multicast, or broadcast against the same ceiling stopped star-topology
+    games as soon as the Leader relayed handoffs.
+
+    Both counted shapes are skipped while any board task is open — progress
+    reports on real work are not debate. First over-limit send is
+    transformed into a cap notice (which doubles as the leader-side
+    terminal signal); a second over-limit send in the same round is
+    rejected outright. A star-topology relay loop stays bounded because
+    each teammate's ordinary send to the Leader still consumes that
+    teammate's own cap.
     """
 
     priority = 55
@@ -98,8 +101,6 @@ class DebateRoundCapRail(DeepAgentRail):
         # shared backend is round-scoped across members, while the notice /
         # reject decision must stay per-sender.
         self._capped = False
-        self._leader_capped = False
-        self._leader_notice_pending = False
 
     async def after_model_call(self, ctx: AgentCallbackContext) -> None:
         """Enroll Leader invitations that explicitly declare a debate round.
@@ -186,8 +187,6 @@ class DebateRoundCapRail(DeepAgentRail):
             meta = await self._debate.invitation_meta(call_id)
             if meta is not None:
                 self._inject_meta(ctx, meta)
-                return
-            await self._guard_leader_relay(ctx)
             return
 
         self._sync_participant_round()
@@ -256,41 +255,6 @@ class DebateRoundCapRail(DeepAgentRail):
                 )
                 args["content"] = f"{content}\n\n{suffix}"
 
-    async def _guard_leader_relay(self, ctx: AgentCallbackContext) -> None:
-        """Count leader→member relays inside an active round.
-
-        The enrollment batch is exempt (tagged via ``invitation_meta``); every
-        further member-directed send is a relay. First breach transforms the
-        send into a wrap-up notice, a second over-limit relay in the same
-        round is rejected outright so the relay loop cannot continue.
-        """
-        self._sync_leader_round()
-        round_id = self._debate.round_id
-        if not round_id:
-            return
-        args = self._parse_args(ctx.inputs.tool_args)
-        if not await self._is_relay_target(args.get("to")):
-            return
-        if await self._has_open_tasks() is not False:
-            return
-        if self._count >= self._max:
-            if self._leader_capped or self._leader_notice_pending:
-                self._reject_tool(ctx, self._text("debate.leader_cap_reject"))
-                return
-            args["content"] = self._text("debate.leader_cap_notice")
-            self._inject_meta(
-                ctx,
-                make_debate_invocation_meta(
-                    round_id,
-                    DebateMessageRole.CAP_NOTICE,
-                ),
-            )
-            ctx.inputs.tool_args = args
-            ctx.extra[self._leader_notice_key(ctx)] = True
-            self._leader_notice_pending = True
-            return
-        ctx.extra[self._leader_relay_key(ctx)] = True
-
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
         """Settle Leader invitations or count a successful debate send."""
         if not self._is_send_message(ctx.inputs.tool_name):
@@ -308,7 +272,6 @@ class DebateRoundCapRail(DeepAgentRail):
                 succeeded=succeeded,
                 delivered_participants=delivered,
             )
-            await self._settle_leader_relay(ctx, succeeded)
             return
         if tool_call_skipped(ctx):
             return
@@ -346,25 +309,6 @@ class DebateRoundCapRail(DeepAgentRail):
                 ctx,
                 self._text("debate.cap_private_instruction"),
             )
-
-    async def _settle_leader_relay(self, ctx: AgentCallbackContext, succeeded: bool) -> None:
-        """Count one successful relay, or latch the notice on a breach send."""
-        if ctx.extra.pop(self._leader_notice_key(ctx), False):
-            if succeeded:
-                self._leader_notice_pending = False
-                self._leader_capped = True
-                self._append_tool_instruction(
-                    ctx,
-                    self._text("debate.leader_cap_private_instruction"),
-                )
-            return
-        if not ctx.extra.pop(self._leader_relay_key(ctx), False):
-            return
-        if not succeeded or tool_call_skipped(ctx):
-            return
-        async with self._count_lock:
-            if self._count < self._max:
-                self._count += 1
 
     async def _should_apply(self, tool_args: Any) -> bool:
         args = self._parse_args(tool_args)
@@ -553,29 +497,6 @@ class DebateRoundCapRail(DeepAgentRail):
             self._count = 0
             self._capped = False
 
-    def _sync_leader_round(self) -> None:
-        round_id = self._debate.round_id
-        if round_id != self._count_round_id:
-            self._count_round_id = round_id
-            self._count = 0
-            self._leader_capped = False
-            self._leader_notice_pending = False
-
-    async def _is_relay_target(self, raw_target: Any) -> bool:
-        """Whether any target is a trackable teammate (leader→member relay)."""
-        targets = self._target_list(raw_target)
-        if not targets:
-            return False
-        if "*" in targets:
-            return True
-        snapshot = await self._trackable_participants()
-        if snapshot is None:
-            return False
-        trackable, _ = snapshot
-        leader = await self._leader_name()
-        excluded = {USER_PSEUDO_MEMBER_NAME, self._member_name, leader}
-        return any(target in trackable and target not in excluded for target in targets)
-
     @staticmethod
     def _inject_meta(ctx: AgentCallbackContext, meta: Any) -> None:
         args = DebateRoundCapRail._parse_args(ctx.inputs.tool_args)
@@ -611,14 +532,6 @@ class DebateRoundCapRail(DeepAgentRail):
     @staticmethod
     def _cap_notice_key(ctx: AgentCallbackContext) -> str:
         return f"{_CAP_NOTICE_KEY_PREFIX}:{id(ctx)}"
-
-    @staticmethod
-    def _leader_relay_key(ctx: AgentCallbackContext) -> str:
-        return f"{_LEADER_RELAY_KEY_PREFIX}:{id(ctx)}"
-
-    @staticmethod
-    def _leader_notice_key(ctx: AgentCallbackContext) -> str:
-        return f"{_LEADER_NOTICE_KEY_PREFIX}:{id(ctx)}"
 
     async def _display_name(self) -> str:
         try:
