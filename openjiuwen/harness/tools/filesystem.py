@@ -160,8 +160,7 @@ class _FileReadState:
     mtime_ns: int
     size_bytes: int
     is_partial: bool  # True if only a subset of lines was read (offset > 0 or explicit limit)
-    # Retained so existing constructors keep working. No path stores file text here;
-    # stale checks use mtime and size only.
+    # Retained so existing constructors keep working. No path stores file text here.
     content: Optional[str] = None
     # Cumulative coverage tracking for WriteFileTool's full-file overwrite guard.
     # total_lines: total line count of the file, counted once on first read and cached
@@ -172,6 +171,7 @@ class _FileReadState:
     #              partial reads — at which point write_file is allowed.
     total_lines: int = 0
     read_ranges: list = None  # list of (start, end) tuples; None == not yet tracking
+    content_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -235,6 +235,28 @@ def _first_unread_offset(ranges: list) -> int:
 # ReadFileTool populates it on successful text reads.
 # EditFileTool consumes it to enforce "must read before edit" and detect external modifications.
 _FILE_READ_REGISTRY: Dict[str, _FileReadState] = {}
+
+
+@dataclass(frozen=True)
+class WorkspaceFileAccess:
+    """Bind one tool call to the read history owned by this member's workspace rail."""
+    tool_name: str
+    path: str
+    reads: Dict[str, _FileReadState]
+
+
+FILE_TOOL_WORKSPACE = "filesystem_workspace"
+
+
+def _file_reads(tool_name: str, inputs: dict, kwargs: dict) -> Dict[str, _FileReadState]:
+    context = kwargs.get("_tool_callback_context")
+    access = context.extra.get(FILE_TOOL_WORKSPACE) if context is not None else None
+    if isinstance(access, WorkspaceFileAccess) and (access.tool_name, access.path) == (
+        tool_name, inputs.get("file_path"),
+    ):
+        return access.reads
+    return _FILE_READ_REGISTRY
+
 
 _HISTORY_LOCK = asyncio.Lock()
 MAX_HISTORY_PER_FILE: int = 100
@@ -606,7 +628,12 @@ def _is_unc_path(path_value: str) -> bool:
     return path_value.startswith("\\\\") or path_value.startswith("//")
 
 
+def _file_text_encoding(raw: bytes) -> str:
+    return "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-8"
+
+
 class ReadFileTool(Tool):
+    accepts_tool_callback_context = True
     MAX_LINES_TO_READ: int = 2000
     MAX_SIZE_BYTES: int = 256 * 1024   # 256 KB
     MAX_OFFICE_DOC_SIZE_BYTES: int = 10 * 1024 * 1024   # 10 MB
@@ -817,6 +844,9 @@ class ReadFileTool(Tool):
             self,
             file_path: str,
             record: _ReadStateRecord,
+            reads: Dict[str, _FileReadState],
+            digest: Optional[str],
+            total_lines: Optional[int],
     ) -> None:
         if not record.mtime_ns or not self._is_text_read_for_edit(file_path):
             return
@@ -835,20 +865,21 @@ class ReadFileTool(Tool):
         # that reads head -> tail -> middle ends up fully covered once the gap is
         # filled — yet any still-unread range keeps the overwrite blocked,
         # preventing data loss from overwriting unseen content.
-        existing = _FILE_READ_REGISTRY.get(file_path)
+        existing = reads.get(file_path)
 
         # Stale check: if the file changed externally since the last read, the
         # accumulated coverage is no longer valid — reset and recompute total.
-        if existing is not None and (
-            existing.mtime_ns != record.mtime_ns or existing.size_bytes != record.size_bytes
-        ):
-            existing = None
+        if existing is not None:
+            previous_version = (existing.mtime_ns, existing.size_bytes, existing.content_sha256)
+            if previous_version != (record.mtime_ns, record.size_bytes, digest):
+                existing = None
 
         # total_lines: cached on first read (or after a stale reset). Counting
         # reads the whole file once; the text is dropped and is not stored.
         # The cost is paid only once per file per modification.
-        total_lines = existing.total_lines if (existing and existing.total_lines) else 0
-        if not total_lines:
+        if total_lines is None and existing and existing.total_lines:
+            total_lines = existing.total_lines
+        if total_lines is None:
             raw_state = await self._read_raw_text_for_edit_state(file_path)
             total_lines = raw_state.line_count if raw_state else 0
 
@@ -862,7 +893,8 @@ class ReadFileTool(Tool):
         if record.line_count > 0:
             read_ranges = _merge_range(read_ranges, (start_line, end_line))
 
-        _FILE_READ_REGISTRY[file_path] = _FileReadState(
+        reads[file_path] = _FileReadState(
+            content_sha256=digest,
             mtime_ns=record.mtime_ns,
             size_bytes=record.size_bytes,
             is_partial=record.is_partial,
@@ -900,6 +932,9 @@ class ReadFileTool(Tool):
         if isinstance(content, bytes):
             content = content.decode("utf-8", errors="replace")
 
+        return self._render_text(content, offset)
+
+    def _render_text(self, content: str, offset: int) -> str:
         byte_len = len(content.encode("utf-8", errors="replace"))
         if byte_len > self.MAX_SIZE_BYTES:
             raise RuntimeError(
@@ -912,7 +947,7 @@ class ReadFileTool(Tool):
         if tokens > self.MAX_TOKENS:
             raise MaxFileReadTokenExceededError(tokens, self.MAX_TOKENS)
 
-        rendered = self._cat_n(content, start_line=start)
+        rendered = self._cat_n(content, start_line=offset + 1)
 
         # Empty file or offset beyond end-of-file: return an explicit warning string.
         if not content:
@@ -1356,6 +1391,8 @@ class ReadFileTool(Tool):
                 ),
             )
 
+        reads = _file_reads("read_file", inputs, kwargs)
+        digest = total_lines = None
         try:
             if self._is_pdf(file_path):
                 rendered = await self._read_pdf(file_path, pages)
@@ -1365,6 +1402,16 @@ class ReadFileTool(Tool):
                 rendered = await self._read_office_doc(file_path, offset, limit)
             elif self._is_image(file_path):
                 rendered = await self._read_image(file_path, model_name)
+            elif reads is not _FILE_READ_REGISTRY:
+                # Render and hash the same snapshot, including for partial reads.
+                result = await self.operation.fs().read_file(file_path, mode="bytes")
+                if result.code != StatusCode.SUCCESS.code:
+                    return ToolOutput(success=False, error=result.message)
+                raw = result.data.content
+                digest = hashlib.sha256(raw).hexdigest()
+                lines = raw.decode(_file_text_encoding(raw)).splitlines(keepends=True)
+                total_lines = len(lines)
+                rendered = self._render_text("".join(lines[offset:offset + limit]), offset)
             else:
                 rendered = await self._read_text(file_path, offset, limit)
         except MaxFileReadTokenExceededError as exc:
@@ -1388,6 +1435,9 @@ class ReadFileTool(Tool):
         # WriteFileTool cumulative coverage tracking.
         await self._record_read_state(
             file_path=file_path,
+            reads=reads,
+            digest=digest,
+            total_lines=total_lines,
             record=_ReadStateRecord(
                 mtime_ns=mtime_ns,
                 size_bytes=size_bytes,
@@ -1435,11 +1485,25 @@ ReadFileTool.isConcurrencySafe = staticmethod(ReadFileTool.is_concurrency_safe)
 ReadFileTool.checkPermissions = staticmethod(ReadFileTool.check_permissions)
 
 
+def _remember_write(reads: Dict[str, _FileReadState], path: str, content: str, encoding: str = "utf-8") -> None:
+    try:
+        stat = os.stat(path)
+    except OSError:
+        reads.pop(path, None)
+        return
+    state = _FileReadState(mtime_ns=stat.st_mtime_ns, size_bytes=stat.st_size, is_partial=False)
+    if reads is not _FILE_READ_REGISTRY:
+        state.content_sha256 = hashlib.sha256(content.encode(encoding)).hexdigest()
+    reads[path] = state
+
+
 class WriteFileTool(Tool):
     """Full-file writer with Claude Write-tool style stale-write protection."""
 
     MAX_FILE_SIZE: int = 1 * 1024 * 1024 * 1024  # 1 GiB
     MAX_CONTENT_SIZE: int = 5 * 1024 * 1024  # 5 MiB — larger files must use bash/shell I/O
+
+    accepts_tool_callback_context = True
 
     def __init__(
         self,
@@ -1463,10 +1527,6 @@ class WriteFileTool(Tool):
         # DeepAgent/personal-agent write semantics unchanged by default.
         self.enable_conditional_writes = enable_conditional_writes
 
-    @staticmethod
-    def _detect_encoding(raw: bytes) -> str:
-        return "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-8"
-
     def _build_history_path(self, session: Any) -> str:
         base_dir = get_agent_history_root()
         agent_id = (
@@ -1488,7 +1548,7 @@ class WriteFileTool(Tool):
         if isinstance(raw, str):
             raw = raw.encode("utf-8")
 
-        encoding = self._detect_encoding(raw)
+        encoding = _file_text_encoding(raw)
         return raw.decode(encoding, errors="replace"), encoding, raw
 
     async def invoke(self, inputs: Dict[str, Any], **kwargs) -> ToolOutput:
@@ -1497,9 +1557,12 @@ class WriteFileTool(Tool):
         except ValueError as exc:
             return ToolOutput(success=False, error=str(exc))
 
+        reads = _file_reads("write_file", inputs, kwargs)
+        shared = reads is not _FILE_READ_REGISTRY
+        conditional_writes = self.enable_conditional_writes or shared
         persistent_condition = (
             kwargs.pop("_persistent_conditional_write", None)
-            if self.enable_conditional_writes
+            if conditional_writes
             else None
         )
         persistent_expected_hash = None
@@ -1566,6 +1629,8 @@ class WriteFileTool(Tool):
             return ToolOutput(success=False, error=str(exc))
 
         is_unc = _is_unc_path(path)
+        if shared and is_unc:
+            return ToolOutput(success=False, error="UNC paths are not supported for shared organization workspaces.")
 
         encoding = "utf-8"
         old_content: Optional[str] = None
@@ -1575,9 +1640,9 @@ class WriteFileTool(Tool):
         if not is_unc:
             try:
                 file_exists = os.path.exists(path)
-                read_state = _FILE_READ_REGISTRY.get(path)
-                if self.enable_conditional_writes and not file_exists and read_state is not None:
-                    _FILE_READ_REGISTRY.pop(path, None)
+                read_state = reads.get(path)
+                if conditional_writes and not file_exists and read_state is not None:
+                    reads.pop(path, None)
                     return ToolOutput(
                         success=False,
                         data={"status": "version_conflict"},
@@ -1642,8 +1707,8 @@ class WriteFileTool(Tool):
                         return ToolOutput(success=False, error=msg)
 
                     if read_state.mtime_ns != stat.st_mtime_ns or read_state.size_bytes != stat.st_size:
-                        _FILE_READ_REGISTRY.pop(path, None)
-                        if self.enable_conditional_writes:
+                        reads.pop(path, None)
+                        if conditional_writes:
                             return ToolOutput(
                                 success=False,
                                 data={"status": "version_conflict"},
@@ -1661,6 +1726,12 @@ class WriteFileTool(Tool):
                         )
 
                     old_content, encoding, observed_bytes = await self._read_existing_text(path)
+                    if shared and read_state.content_sha256 != hashlib.sha256(observed_bytes).hexdigest():
+                        reads.pop(path, None)
+                        return ToolOutput(
+                            success=False, data={"status": "version_conflict"},
+                            error="File changed since read. Re-read it before writing again.",
+                        )
 
                     operation_type = "update"
             except OSError as exc:
@@ -1668,18 +1739,20 @@ class WriteFileTool(Tool):
 
         fs_operation = self.operation.fs()
         write_options = None
-        if self.enable_conditional_writes and not is_unc and getattr(
+        if conditional_writes and not is_unc and getattr(
             fs_operation, "supports_conditional_write", False
         ) is not True:
             return ToolOutput(
                 success=False,
                 error="Conditional writes are not supported by the configured filesystem backend.",
             )
-        if self.enable_conditional_writes and getattr(fs_operation, "supports_conditional_write", False) is True:
+        if conditional_writes and getattr(fs_operation, "supports_conditional_write", False) is True:
             if persistent_expected_hash is not None:
                 write_options = {"expected_content_sha256": persistent_expected_hash}
             elif persistent_create_if_absent:
                 write_options = {"create_if_absent": True}
+            elif shared and read_state is not None:
+                write_options = {"expected_content_sha256": read_state.content_sha256}
             elif observed_bytes is not None:
                 write_options = {"expected_content_sha256": hashlib.sha256(observed_bytes).hexdigest()}
             else:
@@ -1690,11 +1763,11 @@ class WriteFileTool(Tool):
             "create_if_not_exist": True,
             "encoding": encoding,
         }
-        if self.enable_conditional_writes:
+        if conditional_writes:
             write_kwargs["options"] = write_options
         res = await fs_operation.write_file(path, content, **write_kwargs)
         if res.code != StatusCode.SUCCESS.code:
-            if self.enable_conditional_writes and res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code:
+            if conditional_writes and res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code:
                 return ToolOutput(
                     success=False,
                     data={"status": "version_conflict"},
@@ -1703,15 +1776,7 @@ class WriteFileTool(Tool):
             return ToolOutput(success=False, error=res.message)
 
         if not is_unc:
-            try:
-                stat_after = os.stat(path)
-                _FILE_READ_REGISTRY[path] = _FileReadState(
-                    mtime_ns=stat_after.st_mtime_ns,
-                    size_bytes=stat_after.st_size,
-                    is_partial=False,
-                )
-            except OSError:
-                _FILE_READ_REGISTRY.pop(path, None)
+            _remember_write(reads, path, content, encoding)
 
         _session = get_current_session()
         if _session is not None:
@@ -1763,6 +1828,8 @@ class EditFileTool(Tool):
     _MD_EXTENSIONS: frozenset = frozenset({".md", ".mdx"})
     _STRAIGHT_TO_CURLY: dict = str.maketrans({'"': '\u201c', '\u201c': '"', '\u201d': '"',
                                                "'": '\u2018', '\u2018': "'", '\u2019': "'"})
+
+    accepts_tool_callback_context = True
 
     def __init__(
         self,
@@ -1817,10 +1884,6 @@ class EditFileTool(Tool):
     @staticmethod
     def _detect_eol(raw: bytes) -> str:
         return "\r\n" if b"\r\n" in raw else "\n"
-
-    @staticmethod
-    def _detect_encoding(raw: bytes) -> str:
-        return "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-8"
 
     @classmethod
     def _desanitize(cls, value: str) -> str:
@@ -1950,7 +2013,7 @@ class EditFileTool(Tool):
         if isinstance(raw, str):
             raw = raw.encode("utf-8")
 
-        encoding = self._detect_encoding(raw)
+        encoding = _file_text_encoding(raw)
         return raw.decode(encoding, errors="replace"), raw
 
     # ------------------------------------------------------------------
@@ -1980,9 +2043,12 @@ class EditFileTool(Tool):
         new_str: Optional[str] = inputs.get("new_string")
         replace_all: bool = bool(inputs.get("replace_all", False))
 
+        reads = _file_reads("edit_file", inputs, kwargs)
+        shared = reads is not _FILE_READ_REGISTRY
+        conditional_writes = self.enable_conditional_writes or shared
         persistent_condition = (
             kwargs.pop("_persistent_conditional_write", None)
-            if self.enable_conditional_writes
+            if conditional_writes
             else None
         )
         persistent_expected_hash = None
@@ -2037,9 +2103,11 @@ class EditFileTool(Tool):
             )
 
         is_unc = _is_unc_path(file_path)
+        if shared and is_unc:
+            return ToolOutput(success=False, error="UNC paths are not supported for shared organization workspaces.")
         file_exists = os.path.exists(file_path) if not is_unc else True
-        if self.enable_conditional_writes and not file_exists and _FILE_READ_REGISTRY.get(file_path) is not None:
-            _FILE_READ_REGISTRY.pop(file_path, None)
+        if conditional_writes and not file_exists and reads.get(file_path) is not None:
+            reads.pop(file_path, None)
             return ToolOutput(
                 success=False,
                 data={"status": "version_conflict"},
@@ -2057,7 +2125,7 @@ class EditFileTool(Tool):
         if old_str == "":
             if file_exists and not is_unc:
                 try:
-                    existing_content, _ = await self._read_existing_text(file_path)
+                    existing_content, raw = await self._read_existing_text(file_path)
                 except OSError as exc:
                     return ToolOutput(success=False, error=str(exc))
                 if existing_content.strip() != "":
@@ -2065,9 +2133,12 @@ class EditFileTool(Tool):
                         success=False,
                         error="Cannot create new file - file already exists.",
                     )
+                if shared and persistent_condition is None:
+                    previous = reads.get(file_path)
+                    persistent_expected_hash = previous.content_sha256 if previous else hashlib.sha256(raw).hexdigest()
             fs_operation = self.operation.fs()
             conditional_supported = getattr(fs_operation, "supports_conditional_write", False) is True
-            if self.enable_conditional_writes and not conditional_supported:
+            if conditional_writes and not conditional_supported:
                 return ToolOutput(
                     success=False,
                     error="Conditional writes are not supported by the configured filesystem backend.",
@@ -2076,7 +2147,7 @@ class EditFileTool(Tool):
                 "prepend_newline": False,
                 "create_if_not_exist": True,
             }
-            if self.enable_conditional_writes:
+            if conditional_writes:
                 create_kwargs["options"] = (
                     {"expected_content_sha256": persistent_expected_hash}
                     if persistent_expected_hash is not None
@@ -2085,26 +2156,22 @@ class EditFileTool(Tool):
             write_res = await fs_operation.write_file(file_path, new_str, **create_kwargs)
             if write_res.code != StatusCode.SUCCESS.code:
                 if (
-                    self.enable_conditional_writes
+                    conditional_writes
                     and write_res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code
                 ):
                     return ToolOutput(
                         success=False,
                         data={"status": "version_conflict"},
-                        error="File already exists; it was not overwritten.",
+                        error=(
+                            "File changed while preparing the edit. Re-read it before editing again."
+                            if persistent_expected_hash is not None else "File already exists; it was not overwritten."
+                        ),
                     )
                 return ToolOutput(success=False, error=f"Create failed: {write_res.message}")
-            # Register the new file as read so subsequent edits don't require a re-read.
-            try:
-                _st = os.stat(file_path)
-                _FILE_READ_REGISTRY[file_path] = _FileReadState(
-                    mtime_ns=_st.st_mtime_ns,
-                    size_bytes=_st.st_size,
-                    is_partial=False,
-                )
-            except OSError:
-                pass
-            return ToolOutput(success=True, data={"file_path": file_path, "replacements": 0, "created": True})
+            _remember_write(reads, file_path, new_str)
+            return ToolOutput(
+                success=True, data={"file_path": file_path, "replacements": 0, "created": not (shared and file_exists)},
+            )
 
         # ---- File must exist for non-empty old_string ----------------------------
         if not file_exists:
@@ -2145,7 +2212,7 @@ class EditFileTool(Tool):
         # Requiring a *full* read here would make large files — which
         # read_file itself forces into partial reads via MAX_LINES_TO_READ /
         # MAX_TOKENS — permanently uneditable.
-        read_state = _FILE_READ_REGISTRY.get(file_path)
+        read_state = reads.get(file_path)
         if read_state is None:
             return ToolOutput(
                 success=False,
@@ -2157,8 +2224,8 @@ class EditFileTool(Tool):
 
         # ---- External modification check (timestamp + size dual check) -----------
         if not is_unc and (read_state.mtime_ns != current_mtime or read_state.size_bytes != current_size):
-            _FILE_READ_REGISTRY.pop(file_path, None)
-            if self.enable_conditional_writes:
+            reads.pop(file_path, None)
+            if conditional_writes:
                 return ToolOutput(
                     success=False,
                     data={"status": "version_conflict"},
@@ -2181,6 +2248,8 @@ class EditFileTool(Tool):
         except OSError as exc:
             return ToolOutput(success=False, error=str(exc))
 
+        if shared and persistent_expected_hash is None:
+            persistent_expected_hash = read_state.content_sha256
         if persistent_expected_hash is not None:
             current_hash = hashlib.sha256(raw).hexdigest()
             if current_hash != persistent_expected_hash:
@@ -2246,7 +2315,7 @@ class EditFileTool(Tool):
             "prepend_newline": False,
         }
         conditional_supported = getattr(self.operation.fs(), "supports_conditional_write", False) is True
-        if self.enable_conditional_writes and not conditional_supported:
+        if conditional_writes and not conditional_supported:
             return ToolOutput(
                 success=False,
                 error="Conditional writes are not supported by the configured filesystem backend.",
@@ -2260,7 +2329,7 @@ class EditFileTool(Tool):
         write_res = await self.operation.fs().write_file(file_path, new_content, **write_kwargs)
         if write_res.code != StatusCode.SUCCESS.code:
             if (
-                self.enable_conditional_writes
+                conditional_writes
                 and write_res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code
             ):
                 return ToolOutput(
@@ -2270,16 +2339,7 @@ class EditFileTool(Tool):
                 )
             return ToolOutput(success=False, error=f"Write failed: {write_res.message}")
 
-        # Update registry so the next edit doesn't require a re-read.
-        try:
-            _st2 = os.stat(file_path)
-            _FILE_READ_REGISTRY[file_path] = _FileReadState(
-                mtime_ns=_st2.st_mtime_ns,
-                size_bytes=_st2.st_size,
-                is_partial=False,
-            )
-        except OSError:
-            _FILE_READ_REGISTRY.pop(file_path, None)
+        _remember_write(reads, file_path, new_content)
 
         _session = get_current_session()
         if _session is not None:

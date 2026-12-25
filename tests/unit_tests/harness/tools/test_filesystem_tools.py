@@ -102,6 +102,97 @@ async def test_file_read_write(sys_op, temp_dir):
     assert "第二行" in read_partial.data["content"]
 
 
+def _workspace_context(tool_name, target, reads):
+    access = filesystem_module.WorkspaceFileAccess(tool_name, target, reads)
+    return SimpleNamespace(extra={filesystem_module.FILE_TOOL_WORKSPACE: access})
+
+
+@pytest.mark.asyncio
+async def test_workspace_callback_enables_atomic_file_writes(sys_op, tmp_path):
+    target = str(tmp_path / "report.md")
+    tool = WriteFileTool(sys_op)
+    context = _workspace_context("write_file", target, {})
+    backend = sys_op.fs()
+    with patch.object(backend, "write_file", wraps=backend.write_file) as write:
+        assert (await tool.invoke({"file_path": target, "content": "report"}, _tool_callback_context=context)).success
+        assert write.call_args.kwargs["options"] == {"create_if_absent": True}
+        assert (await tool.invoke({"file_path": str(tmp_path / "other"), "content": "other"},
+                                  _tool_callback_context=context)).success
+        assert "options" not in write.call_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["write_file", "edit_file"])
+async def test_workspace_members_cannot_overwrite_an_unseen_version(sys_op, tmp_path, tool_name):
+    path = tmp_path / "shared.txt"
+    target = str(path)
+    path.write_bytes(b"same v1")
+    first, second = {}, {}
+    read = ReadFileTool(sys_op)
+    for member in (first, second):
+        if member is second:
+            original = path.stat()
+            path.write_bytes(b"same v2")
+            os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        ctx = _workspace_context("read_file", target, member)
+        assert (await read.invoke({"file_path": target}, _tool_callback_context=ctx)).success
+    assert target not in _FILE_READ_REGISTRY
+    if tool_name == "write_file":
+        tool, args = WriteFileTool(sys_op), {"file_path": {"file_path": target, "content": "updated"}}
+    else:
+        tool = EditFileTool(sys_op)
+        args = {"file_path": json.dumps({"file_path": target, "old_string": "same", "new_string": "updated"})}
+    stale = await tool.invoke(args, _tool_callback_context=_workspace_context(tool_name, target, first))
+    assert not stale.success and stale.data["status"] == "version_conflict"
+    assert path.read_bytes() == b"same v2"
+    assert (await tool.invoke(args, _tool_callback_context=_workspace_context(tool_name, target, second))).success
+    assert path.read_bytes().startswith(b"updated")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original", [b"", b"  \r\n"])
+async def test_workspace_edit_checks_existing_blank_file_version(sys_op, tmp_path, original):
+    path = tmp_path / "blank.txt"
+    path.write_bytes(original)
+    ctx = _workspace_context("edit_file", str(path), {})
+    args = {"file_path": str(path), "old_string": "", "new_string": "updated"}
+    backend = sys_op.fs()
+    with patch.object(backend, "write_file", wraps=backend.write_file) as write:
+        assert (await EditFileTool(sys_op).invoke(args, _tool_callback_context=ctx)).success
+        assert write.call_args.kwargs["options"] == {"expected_content_sha256": hashlib.sha256(original).hexdigest()}
+    assert path.read_bytes() == b"updated"
+
+
+@pytest.mark.asyncio
+async def test_workspace_cannot_combine_partial_reads_from_different_versions(sys_op, tmp_path):
+    path = tmp_path / "report.txt"
+    target, reads = str(path), {}
+    ctx = _workspace_context("read_file", target, reads)
+    stamp = tmp_path.stat().st_mtime_ns
+    for offset, content in enumerate((b"v1\nend\n", b"v2\nend\n")):
+        path.write_bytes(content)
+        os.utime(path, ns=(stamp, stamp))
+        args = {"file_path": target, "offset": offset, "limit": 1}
+        assert (await ReadFileTool(sys_op).invoke(args, _tool_callback_context=ctx)).success
+    write = _workspace_context("write_file", target, reads)
+    result = await WriteFileTool(sys_op).invoke({"file_path": target, "content": "new"}, _tool_callback_context=write)
+    assert not result.success and "not been fully read" in result.error
+    assert path.read_bytes() == b"v2\nend\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [True, False])
+async def test_workspace_unc_write_never_falls_back(sys_op, monkeypatch, supported):
+    target = r"\\host\share\report.txt"
+    backend = sys_op.fs()
+    monkeypatch.setattr(backend, "supports_conditional_write", supported)
+    ctx = _workspace_context("write_file", target, {})
+    with patch.object(backend, "write_file") as write:
+        result = await WriteFileTool(sys_op).invoke({"file_path": target, "content": "new"}, _tool_callback_context=ctx)
+        assert not result.success and "UNC" in result.error
+        write.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_read_file_image_returns_multimodal_payload(sys_op, temp_dir):
     read_tool = ReadFileTool(sys_op)

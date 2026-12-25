@@ -19,6 +19,74 @@ from openjiuwen.harness.tools.worktree.git import _run_git
 
 
 @pytest.mark.asyncio
+async def test_distributed_workspace_resolves_the_same_artifact_and_isolates_sessions(tmp_path, monkeypatch):
+    from openjiuwen.agent_teams import paths
+
+    monkeypatch.setattr(paths, "_organization_workspace_root", lambda session: tmp_path)
+    publisher = OrganizationWorkspaceManager(organization_id="org", session_id="session/a")
+    reader = OrganizationWorkspaceManager(organization_id="org", session_id="session/a")
+    another = OrganizationWorkspaceManager(organization_id="org", session_id="session_a")
+    await publisher.initialize()
+    report = publisher.ensure_team_directory("research") / "report.md"
+    report.write_text("verified", encoding="utf-8")
+    reference = ".organization/org/teams/research/report.md"
+    assert reader.resolve_artifact(reference).read_text(encoding="utf-8") == "verified"
+    assert not another.resolve_artifact(reference).exists()
+    assert not (Path(publisher.workspace_path) / ".git").exists()
+    assert not reader.can_write("teams/research/report.md", team_id="review", summary_team=False)
+    path = "shared/report.md"
+    assert await publisher.acquire_lock(path, "research", "Research")
+    assert await publisher.acquire_lock(path, "research", "Research")
+    assert not await asyncio.create_task(publisher.acquire_lock(path, "research", "Research"))
+    assert await publisher.release_lock(path, "research")
+    assert not await reader.acquire_lock(path, "review", "Review")
+    assert await publisher.release_lock(path, "research")
+    assert await reader.acquire_lock(path, "review", "Review")
+    assert await reader.release_lock(path, "review")
+    with pytest.raises(ValueError):
+        reader.resolve_artifact(".organization/org/shared/../../other.txt")
+
+
+def test_shared_workspace_rejects_unc_and_unsupported_backend(tmp_path, monkeypatch):
+    from openjiuwen.agent_teams import paths
+
+    monkeypatch.setattr(paths, "_organization_workspace_root", lambda _: Path(r"\\host\share\org"))
+    with pytest.raises(ValueError, match="UNC"):
+        OrganizationWorkspaceManager(organization_id="org", session_id="s")
+    monkeypatch.setattr(paths, "_organization_workspace_root", lambda _: tmp_path)
+    manager = OrganizationWorkspaceManager(organization_id="org", session_id="s")
+    rail = OrganizationWorkspaceRail(manager, team_id="research", member_name="leader")
+    rail.set_sys_operation(SimpleNamespace(fs=lambda: SimpleNamespace(supports_conditional_write=False)))
+    with pytest.raises(ValueError, match="research/leader.*supports_conditional_write"):
+        rail.init(SimpleNamespace())
+
+
+@pytest.mark.asyncio
+async def test_shared_workspace_normalizes_file_arguments_before_authorization(tmp_path, monkeypatch):
+    from openjiuwen.agent_teams import paths
+    from openjiuwen.core.single_agent.rail.base import ToolCallInputs
+    from openjiuwen.harness.tools.filesystem import FILE_TOOL_WORKSPACE
+
+    monkeypatch.setattr(paths, "_organization_workspace_root", lambda _: tmp_path)
+    manager = OrganizationWorkspaceManager(organization_id="org", session_id="s")
+    rail = OrganizationWorkspaceRail(manager, team_id="research", member_name="leader")
+    for tool in ("write_file", "edit_file"):
+        inputs = ToolCallInputs(tool_name=tool, tool_args={"file_path": {"file_path": ".organization/org/teams/b/x"}})
+        ctx = AgentCallbackContext(event="before_tool_call", agent=None, inputs=inputs)
+        await rail.before_tool_call(ctx)
+        assert ctx.extra["_skip_tool"] and "cannot write" in inputs.tool_result["error"]
+        inputs.tool_args = {"file_path": '{"file_path": ".organization/org/shared/x"}'}
+        ctx = AgentCallbackContext(event="before_tool_call", agent=None, inputs=inputs)
+        await rail.before_tool_call(ctx)
+        assert ctx.extra[FILE_TOOL_WORKSPACE].path == ".organization/org/shared/x"
+        assert not await manager.acquire_lock("shared/x", "b", "b")
+        await rail.on_tool_exception(ctx)
+        assert FILE_TOOL_WORKSPACE not in ctx.extra
+        assert await manager.acquire_lock("shared/x", "b", "b")
+        await manager.release_lock("shared/x", "b")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("success", [True, False])
 async def test_summary_submission_only_finishes_on_success(success):
     from openjiuwen.agent_teams.organization.runtime import _SummaryCloseoutRail
