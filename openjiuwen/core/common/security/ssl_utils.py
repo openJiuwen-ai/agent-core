@@ -116,6 +116,7 @@ class SslUtils:
                 StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED, error_msg="failed to open certificate file"
             ) from e
 
+        fd_owned_by_file = False
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -126,12 +127,17 @@ class SslUtils:
                     StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED, error_msg="file size is invalid")
 
             with os.fdopen(fd, "rb") as f:
+                fd_owned_by_file = True
                 ca_pem = f.read()
             if not ca_pem:
                 raise build_error(
                     StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED, error_msg="file content is empty")
         except Exception as e:
-            os.close(fd)
+            # After os.fdopen() succeeds the fd is owned by the file object and
+            # is closed by the with-block; closing it here again would raise
+            # OSError EBADF and mask the original error (issue #2932).
+            if not fd_owned_by_file:
+                os.close(fd)
             raise build_error(
                 StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED,
                 error_msg="failed to read certificate file"
