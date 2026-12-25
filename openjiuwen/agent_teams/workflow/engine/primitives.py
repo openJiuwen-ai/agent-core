@@ -1,4 +1,4 @@
-﻿# coding: utf-8
+# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """The DSL primitives: ``agent / parallel / pipeline / map_parallel /
