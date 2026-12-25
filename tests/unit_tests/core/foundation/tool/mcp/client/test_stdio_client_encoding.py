@@ -112,3 +112,29 @@ class TestStdioClientEncoding(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(captured["encoding"], "utf-8")
         self.assertEqual(captured["encoding_error_handler"], "replace")
+
+    async def test_windows_non_utf8_encoding_aligns_pythonioencoding(self):
+        ok, captured = await self._connect_capture({"encoding": "gbk"}, platform="win32")
+        self.assertTrue(ok)
+        self.assertEqual(captured["encoding"], "gbk")
+        self.assertEqual(captured["env"]["PYTHONIOENCODING"], "gbk")
+        self.assertNotIn("PYTHONUTF8", captured["env"])
+
+    async def test_non_string_encoding_and_handler_fall_back(self):
+        ok, captured = await self._connect_capture(
+            {"encoding": 123, "encoding_error_handler": ["strict"]}, platform="win32"
+        )
+        self.assertTrue(ok)
+        self.assertEqual(captured["encoding"], "utf-8")
+        self.assertEqual(captured["encoding_error_handler"], "replace")
+
+    async def test_windows_accepts_mapping_env(self):
+        from types import MappingProxyType
+
+        ok, captured = await self._connect_capture(
+            {"env": MappingProxyType({"CUSTOM": "1"})}, platform="win32"
+        )
+        self.assertTrue(ok)
+        self.assertEqual(captured["env"]["CUSTOM"], "1")
+        self.assertEqual(captured["env"]["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(captured["env"]["PYTHONUTF8"], "1")
