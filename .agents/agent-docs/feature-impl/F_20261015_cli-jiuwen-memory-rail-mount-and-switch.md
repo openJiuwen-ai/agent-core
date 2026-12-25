@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: huangyuzhe6@huawei.com
+path_date: '2026-10-15'
+path_topic: cli-jiuwen-memory-rail-mount-and-switch
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_22_cli-jiuwen-memory-rail-mount-and-switch.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_22_cli-jiuwen-memory-rail-mount-and-switch.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f89a516a68441d3f83fc3a8213644e52633a3153
+  migration_sha256: 929664c4452770a8301658594946279efd4bbaf8786da16a9e3cf821d107e21a
+- migration_source: .agents/agent-docs/features/harness/F_22_cli-jiuwen-memory-rail-mount-and-switch.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f89a516a68441d3f83fc3a8213644e52633a3153
+  migration_sha256: 929664c4452770a8301658594946279efd4bbaf8786da16a9e3cf821d107e21a
+migration_source: .agents/agent-docs/features/harness/F_22_cli-jiuwen-memory-rail-mount-and-switch.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: f89a516a68441d3f83fc3a8213644e52633a3153
+migration_sha256: 929664c4452770a8301658594946279efd4bbaf8786da16a9e3cf821d107e21a
 ---
 
 # F_22 CLI 挂载 JiuwenMemoryRail 与启用开关

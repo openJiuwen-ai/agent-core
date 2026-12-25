@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-16'
+path_topic: browser-source-and-local-continuity
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_28_browser-source-and-local-continuity.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_28_browser-source-and-local-continuity.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 8862693bb25bff8e6537d4598836a53997431c2a
+  migration_sha256: 031885cc75539f66212fa1b64cedf0b9acf3effe29e9012d84d8f9ec82d40495
+- migration_source: .agents/agent-docs/features/harness/F_28_browser-source-and-local-continuity.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 8862693bb25bff8e6537d4598836a53997431c2a
+  migration_sha256: 031885cc75539f66212fa1b64cedf0b9acf3effe29e9012d84d8f9ec82d40495
+migration_source: .agents/agent-docs/features/harness/F_28_browser-source-and-local-continuity.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 8862693bb25bff8e6537d4598836a53997431c2a
+migration_sha256: 031885cc75539f66212fa1b64cedf0b9acf3effe29e9012d84d8f9ec82d40495
 ---
 
 # Browser source retention and local continuity after develop integration

@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-13'
+path_topic: browser-local-capabilities-and-recovery
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_25_browser-local-capabilities-and-recovery.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_25_browser-local-capabilities-and-recovery.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: c187405cc89cfb5f87110fb6c5af20a1cf928df9
+  migration_sha256: 6b437181c172b4044d68abeb43fce2875aea8475edfb1b512927ca9f744d6648
+- migration_source: .agents/agent-docs/features/harness/F_25_browser-local-capabilities-and-recovery.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: c187405cc89cfb5f87110fb6c5af20a1cf928df9
+  migration_sha256: 6b437181c172b4044d68abeb43fce2875aea8475edfb1b512927ca9f744d6648
+migration_source: .agents/agent-docs/features/harness/F_25_browser-local-capabilities-and-recovery.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: c187405cc89cfb5f87110fb6c5af20a1cf928df9
+migration_sha256: 6b437181c172b4044d68abeb43fce2875aea8475edfb1b512927ca9f744d6648
 ---
 
 # Browser local capabilities and recovery

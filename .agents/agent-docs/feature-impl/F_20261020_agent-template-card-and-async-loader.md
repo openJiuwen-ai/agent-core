@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-20'
+path_topic: agent-template-card-and-async-loader
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_22_agent-template-card-and-async-loader.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_22_agent-template-card-and-async-loader.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 3cce0972e377066a24e69b28f7ce088bc23a9927
+  migration_sha256: 4944139f609fd1dd11a85797772f6c30c55d720cccb3777480caa255ebe6012f
+- migration_source: .agents/agent-docs/features/harness/F_22_agent-template-card-and-async-loader.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 3cce0972e377066a24e69b28f7ce088bc23a9927
+  migration_sha256: 4944139f609fd1dd11a85797772f6c30c55d720cccb3777480caa255ebe6012f
+migration_source: .agents/agent-docs/features/harness/F_22_agent-template-card-and-async-loader.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 3cce0972e377066a24e69b28f7ce088bc23a9927
+migration_sha256: 4944139f609fd1dd11a85797772f6c30c55d720cccb3777480caa255ebe6012f
 ---
 
 # AgentTemplate 卡片与异步加载器

@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-21'
+path_topic: browser-shared-state-and-source-delivery
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_29_browser-shared-state-and-source-delivery.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_29_browser-shared-state-and-source-delivery.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 737d44b13e48097754353613aafcbe7468d9edb5
+  migration_sha256: 96cededc7e6f68bc0f36babd6477fc063426efebe33b30db10ec2de562a0741b
+- migration_source: .agents/agent-docs/features/harness/F_29_browser-shared-state-and-source-delivery.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 737d44b13e48097754353613aafcbe7468d9edb5
+  migration_sha256: 96cededc7e6f68bc0f36babd6477fc063426efebe33b30db10ec2de562a0741b
+migration_source: .agents/agent-docs/features/harness/F_29_browser-shared-state-and-source-delivery.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 737d44b13e48097754353613aafcbe7468d9edb5
+migration_sha256: 96cededc7e6f68bc0f36babd6477fc063426efebe33b30db10ec2de562a0741b
 ---
 
 # Browser shared-state lifecycle and complete retained-source delivery

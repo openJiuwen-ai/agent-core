@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-14'
+path_topic: browser-local-intent-and-reader-decisions
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_27_browser-local-intent-and-reader-decisions.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_27_browser-local-intent-and-reader-decisions.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: d91585dc9c40b445d1f66a8613488dd943285fb6
+  migration_sha256: d5404ff8bf746aabdf7a0acf5460381338df2874504dbb33e7e2485d10313232
+- migration_source: .agents/agent-docs/features/harness/F_27_browser-local-intent-and-reader-decisions.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: d91585dc9c40b445d1f66a8613488dd943285fb6
+  migration_sha256: d5404ff8bf746aabdf7a0acf5460381338df2874504dbb33e7e2485d10313232
+migration_source: .agents/agent-docs/features/harness/F_27_browser-local-intent-and-reader-decisions.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: d91585dc9c40b445d1f66a8613488dd943285fb6
+migration_sha256: d5404ff8bf746aabdf7a0acf5460381338df2874504dbb33e7e2485d10313232
 ---
 
 # Browser local intent continuity and reader decisions

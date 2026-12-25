@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-13'
+path_topic: browser-dispatch-facts-and-local-recovery
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_24_browser-dispatch-facts-and-local-recovery.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_24_browser-dispatch-facts-and-local-recovery.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: e11fc2d305adbbfd4693be194dc1724e9fd6a9fa
+  migration_sha256: 9e1af56b0cc8e2aead2955a6b61bf665cffa1f6c53f3baeb6a34b8b0bd16bc64
+- migration_source: .agents/agent-docs/features/harness/F_24_browser-dispatch-facts-and-local-recovery.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: e11fc2d305adbbfd4693be194dc1724e9fd6a9fa
+  migration_sha256: 9e1af56b0cc8e2aead2955a6b61bf665cffa1f6c53f3baeb6a34b8b0bd16bc64
+migration_source: .agents/agent-docs/features/harness/F_24_browser-dispatch-facts-and-local-recovery.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: e11fc2d305adbbfd4693be194dc1724e9fd6a9fa
+migration_sha256: 9e1af56b0cc8e2aead2955a6b61bf665cffa1f6c53f3baeb6a34b8b0bd16bc64
 ---
 
 # Browser dispatch facts and local recovery

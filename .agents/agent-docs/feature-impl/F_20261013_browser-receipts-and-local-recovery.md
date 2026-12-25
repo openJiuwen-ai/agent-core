@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-13'
+path_topic: browser-receipts-and-local-recovery
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_22_browser-receipts-and-local-recovery.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_22_browser-receipts-and-local-recovery.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 109c41ebf82a9e4411ba1a9a31b03c7bbfd5202f
+  migration_sha256: 203f65198972e994ef8295bfc84117fc9d27544ea7bdd411a7c3f93a84ac141c
+- migration_source: .agents/agent-docs/features/harness/F_22_browser-receipts-and-local-recovery.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 109c41ebf82a9e4411ba1a9a31b03c7bbfd5202f
+  migration_sha256: 203f65198972e994ef8295bfc84117fc9d27544ea7bdd411a7c3f93a84ac141c
+migration_source: .agents/agent-docs/features/harness/F_22_browser-receipts-and-local-recovery.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: 109c41ebf82a9e4411ba1a9a31b03c7bbfd5202f
+migration_sha256: 203f65198972e994ef8295bfc84117fc9d27544ea7bdd411a7c3f93a84ac141c
 ---
 
 # Browser receipts and local recovery

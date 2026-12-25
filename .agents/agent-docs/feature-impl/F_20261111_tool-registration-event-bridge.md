@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-11-11'
+path_topic: tool-registration-event-bridge
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_27_tool-registration-event-bridge.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_27_tool-registration-event-bridge.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: cebf1a76edfbc27ee56d5c78f883f43700489f84
+  migration_sha256: 64160bbf1a974bac61378e6ee64bbfca492164f76c65ae84c713fb8016e708e8
+- migration_source: .agents/agent-docs/features/harness/F_27_tool-registration-event-bridge.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: cebf1a76edfbc27ee56d5c78f883f43700489f84
+  migration_sha256: 64160bbf1a974bac61378e6ee64bbfca492164f76c65ae84c713fb8016e708e8
+migration_source: .agents/agent-docs/features/harness/F_27_tool-registration-event-bridge.md
+migration_revision: b8cfc4c31fe48a61f96f1bcae1474763c5981238
+migration_blob: cebf1a76edfbc27ee56d5c78f883f43700489f84
+migration_sha256: 64160bbf1a974bac61378e6ee64bbfca492164f76c65ae84c713fb8016e708e8
 ---
 
 # tool.register 启动工具登记桥接
@@ -20,8 +37,8 @@ design_note: 历史设计关联待核实，不等同于没有关联设计
 | 类型 | feature |
 | 日期 | 2026-11-11 |
 | 范围 | `DeepAgentConfig`、factory、`DeepAgent`、`SysOperationRail`、`DeepAgentSpec` |
-| 关联 spec | [S_01 公开 API 与构造流](../specs/S_01_public-api-and-construction.md)、[S_05 工具契约](../specs/S_05_tools-contract.md) |
-| Core 契约 | [F_11 `tool.register`](../../core/events/docs/features/F_11_ev11-tool-register-ops.md) |
+| 关联 spec | [S_01 公开 API 与构造流](../specs/harness/S_01_public-api-and-construction.md)、[S_05 工具契约](../specs/harness/S_05_tools-contract.md) |
+| Core 契约 | [F_11 `tool.register`](../../../openjiuwen/core/events/docs/features/F_11_ev11-tool-register-ops.md) |
 | 设计依据 | `2026-11-11-JiuWenSwarm tool.register 工具注册重构方案与实施计划` |
 
 ## 背景
