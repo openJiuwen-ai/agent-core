@@ -43,6 +43,8 @@ from openjiuwen.agent_teams.organization.workspace import (
     OrganizationWorkspaceManager,
 )
 
+from openjiuwen.agent_teams.paths import set_process_org_workspace_root_resolver
+
 __all__ = [
     "OrgUnclaimedPhase",
     "OrgUnclaimedTaskPolicy",
@@ -58,6 +60,7 @@ __all__ = [
     "OrganizationRuntimeManager",
     "OrganizationWorkspaceConfig",
     "OrganizationWorkspaceManager",
+    "set_process_org_workspace_root_resolver",
     "OrgMessageOpResult",
     "OrgMessageService",
     "OrgTask",
