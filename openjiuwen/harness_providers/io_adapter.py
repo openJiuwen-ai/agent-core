@@ -6,7 +6,10 @@
 DeepAgent hosts speak a narrow dialect: inputs are user text or an
 ``InteractiveInput`` answering a pending interrupt; outputs are
 ``OutputSchema`` chunks (``llm_output`` / ``llm_reasoning`` / ``tool_call`` /
-``tool_result`` / ``__interaction__``).  :class:`HarnessIOAdapter` translates
+``tool_result`` / ``__interaction__``, and ``todo.updated`` / ``subagent_updated`` /
+``subagent_activity`` / ``file.delivered`` / ``references.updated`` for the provider
+items checked in :mod:`openjiuwen.harness_providers.item_projection`).
+:class:`HarnessIOAdapter` translates
 that dialect to and from the provider-neutral protocol so any third-party
 harness can be driven exactly like an in-process DeepAgent.
 """
@@ -41,6 +44,8 @@ from openjiuwen.harness_protocol import (
     HarnessInput,
     HarnessInteractionRequest,
     HarnessInteractionResponse,
+    HarnessMcpControl,
+    HarnessModelControl,
     HarnessProtocol,
     HarnessState,
     HarnessStateError,
@@ -51,6 +56,8 @@ from openjiuwen.harness_protocol import (
     ItemLifecycleEvent,
     McpElicitationRequest,
     McpElicitationResponse,
+    McpServerConfig,
+    ModelSelection,
     OutputChannel,
     OutputEvent,
     OutputOperation,
@@ -65,9 +72,24 @@ from openjiuwen.harness_protocol import (
     TurnEventKind,
     TurnLifecycleEvent,
     UnsupportedHarnessCapabilityError,
+    UsageUpdatedEvent,
+    UsageUpdateMode,
     UserInputRequest,
     UserInputResponse,
     json_value_to_builtin,
+)
+from openjiuwen.harness_providers.item_projection import (
+    FILE_DELIVERED,
+    FILE_ITEM,
+    REFERENCE_ITEM,
+    REFERENCES_UPDATED,
+    SUBAGENT_ITEM,
+    TODO_ITEM,
+    TODO_UPDATED,
+    file_payload,
+    reference_payload,
+    subagent_chunk,
+    todo_payload,
 )
 
 logger = LazyLogger(lambda: LogManager.get_logger("harness_providers"))
@@ -177,6 +199,10 @@ class HarnessIOAdapter:
         self._pending: dict[str, _PendingInteraction] = {}
         self._tool_gateway: ToolGateway | None = None
         self._lifecycle_lock = asyncio.Lock()
+        self._host_session_id = ""
+        self._cwd: str | None = None
+        self._usage_totals: dict[tuple[str, str], dict[str, int]] = {}
+        self._usage_sequences: dict[tuple[str, str], int] = {}
 
     # ------------------------------------------------------------------
     # Read-only surface
@@ -262,7 +288,11 @@ class HarnessIOAdapter:
             self._output_queue = asyncio.Queue()
             self._output_index = 0
             self._output_text.clear()
+            self._usage_totals.clear()
+            self._usage_sequences.clear()
             prepared = self.prepare_context(context)
+            self._host_session_id = context.host_session_id
+            self._cwd = context.cwd
             try:
                 await self._harness.start(prepared)
                 cursor = self._harness.events()
@@ -386,6 +416,31 @@ class HarnessIOAdapter:
         external_query = None if query is None else to_harness_input(query)
         await self._harness.resume(query=external_query)
 
+    async def set_model(self, selection: ModelSelection) -> None:
+        """Switch the underlying harness model, effort, or endpoint when supported."""
+        if (
+            not self._harness.card.supports(HarnessCapability.MODEL_SELECTION)
+            or not isinstance(self._harness, HarnessModelControl)
+        ):
+            raise UnsupportedHarnessCapabilityError(
+                f"harness {self._harness.card.name!r} does not support model selection"
+            )
+        await self._harness.set_model(selection)
+
+    async def sync_mcp_servers(
+        self,
+        servers: tuple[McpServerConfig, ...] | list[McpServerConfig],
+    ) -> None:
+        """Refresh the underlying harness MCP server set when supported."""
+        if (
+            not self._harness.card.supports(HarnessCapability.DYNAMIC_MCP)
+            or not isinstance(self._harness, HarnessMcpControl)
+        ):
+            raise UnsupportedHarnessCapabilityError(
+                f"harness {self._harness.card.name!r} does not support dynamic MCP sync"
+            )
+        await self._harness.sync_mcp_servers(tuple(servers))
+
     # ------------------------------------------------------------------
     # HarnessInteractionHandler
     # ------------------------------------------------------------------
@@ -502,6 +557,10 @@ class HarnessIOAdapter:
                     self._turn_streamed_answer = False
                 if isinstance(payload, OutputEvent):
                     chunk = self._project_output(payload)
+                elif isinstance(payload, UsageUpdatedEvent):
+                    chunk = self._project_usage(envelope, payload)
+                elif isinstance(payload, ItemLifecycleEvent) and payload.item_type == FILE_ITEM:
+                    chunk = await self._project_file(envelope.item_id, payload)
                 elif isinstance(payload, ItemLifecycleEvent):
                     chunk = self._project_item(envelope.item_id, payload)
                 elif isinstance(payload, TurnLifecycleEvent) and self._emit_turn_lifecycle:
@@ -512,8 +571,49 @@ class HarnessIOAdapter:
                     chunk = None
                 if chunk is not None:
                     await self._output_queue.put(chunk)
+                if isinstance(payload, TurnLifecycleEvent) and payload.kind in TERMINAL_TURN_EVENT_KINDS:
+                    key = (envelope.provider_session_id or self.session_id or "", envelope.turn_id or "")
+                    self._usage_totals.pop(key, None)
+                    self._usage_sequences.pop(key, None)
         finally:
             await cursor.aclose()
+
+    def _project_usage(self, envelope: HarnessEvent, event: UsageUpdatedEvent) -> OutputSchema | None:
+        """Project turn usage counters without mixing billing usage with context occupancy."""
+        key = (envelope.provider_session_id or self.session_id or "", envelope.turn_id or "")
+        if envelope.sequence <= self._usage_sequences.get(key, -1):
+            return None
+        self._usage_sequences[key] = envelope.sequence
+        totals = self._usage_totals.setdefault(key, {})
+        for name in (
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "reasoning_output_tokens",
+            "total_tokens",
+        ):
+            value = getattr(event.usage, name)
+            if value is not None:
+                totals[name] = (
+                    totals.get(name, 0) + value
+                    if event.mode is UsageUpdateMode.DELTA
+                    else value
+                )
+        if event.usage.total_tokens is None and "input_tokens" in totals and "output_tokens" in totals:
+            totals["total_tokens"] = totals["input_tokens"] + totals["output_tokens"]
+        usage = dict(totals)
+        if "cached_input_tokens" in usage:
+            usage["cache_tokens"] = usage["cached_input_tokens"]
+        return OutputSchema(
+            type="harness.usage",
+            index=self._next_output_index(),
+            payload={
+                "usage": usage,
+                "turn_id": envelope.turn_id or "",
+                "provider_session_id": key[0],
+                "model": str(event.usage.provider_data.get("model_name") or "")[:256],
+            },
+        )
 
     def _project_turn_terminal(self, turn_id: str | None, event: TurnLifecycleEvent) -> OutputSchema | None:
         """Project a terminal turn the host asked to hear about; None otherwise."""
@@ -583,6 +683,16 @@ class HarnessIOAdapter:
         value = json_value_to_builtin(output.content)
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         previous = self._output_text.get(output.output_id, "")
+        if output.channel is OutputChannel.SYSTEM:
+            content = previous + text if output.operation is OutputOperation.DELTA else text
+            self._output_text[output.output_id] = content
+            if not content or content == previous:
+                return None
+            return OutputSchema(
+                type="harness.notice",
+                index=self._next_output_index(),
+                payload={"content": content, "notice_id": output.output_id},
+            )
         if output.operation is OutputOperation.DELTA:
             emitted = text
             self._output_text[output.output_id] = previous + text
@@ -614,6 +724,8 @@ class HarnessIOAdapter:
         )
 
     def _project_item(self, item_id: str | None, item: ItemLifecycleEvent) -> OutputSchema | None:
+        if item.item_type in (TODO_ITEM, SUBAGENT_ITEM, REFERENCE_ITEM):
+            return self._project_panel_item(item)
         if item.item_type != "tool":
             return None
         # A tool call closes the reply segment before it, as it does in a host
@@ -652,6 +764,57 @@ class HarnessIOAdapter:
                 payload=payload,
             )
         return None
+
+    def _project_panel_item(self, item: ItemLifecycleEvent) -> OutputSchema | None:
+        """Project a ``todo``, ``reference``, or ``subagent`` item into an ``OutputSchema`` chunk."""
+        data = json_value_to_builtin(item.data)
+        projected: tuple[str, dict[str, Any]] | None = None
+        if isinstance(data, dict) and item.item_type == TODO_ITEM:
+            todos = todo_payload(data)
+            projected = None if todos is None else (TODO_UPDATED, todos)
+        elif isinstance(data, dict) and item.item_type == REFERENCE_ITEM:
+            references = reference_payload(data)
+            projected = None if references is None else (REFERENCES_UPDATED, references)
+        elif isinstance(data, dict):
+            projected = subagent_chunk(data, parent_session_id=self._host_session_id)
+        if projected is None:
+            logger.debug("harness %s item dropped: unexpected data", item.item_type)
+            return None
+        chunk_type, payload = projected
+        return OutputSchema(type=chunk_type, index=self._next_output_index(), payload=payload)
+
+    async def _project_file(
+        self,
+        item_id: str | None,
+        item: ItemLifecycleEvent,
+    ) -> OutputSchema | None:
+        """Project a completed ``file`` item only when it resolves inside the working directory."""
+        if item.kind is not ItemEventKind.COMPLETED:
+            return None
+        data = json_value_to_builtin(item.data)
+        payload = (
+            await asyncio.to_thread(file_payload, data, cwd=self._cwd)
+            if isinstance(data, dict)
+            else None
+        )
+        if payload is None:
+            logger.warning(
+                "harness file item %s dropped: not a file inside the working directory",
+                item_id or "",
+            )
+            return OutputSchema(
+                type="harness.notice",
+                index=self._next_output_index(),
+                payload={
+                    "notice_id": f"file-refused:{item_id or self._output_index}",
+                    "content": (
+                        "File delivery refused (FILE_WORKSPACE_REFUSED): "
+                        "path is outside the working directory or unreadable."
+                    ),
+                },
+            )
+        payload["item_id"] = item_id or ""
+        return OutputSchema(type=FILE_DELIVERED, index=self._next_output_index(), payload=payload)
 
     def _interaction_chunk(self, request: HarnessInteractionRequest) -> OutputSchema:
         if isinstance(request, UserInputRequest):

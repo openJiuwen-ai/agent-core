@@ -100,10 +100,11 @@ from openjiuwen.harness_protocol.models import (
     json_value_to_builtin,
 )
 from openjiuwen.harness_protocol.protocol import (
+    HarnessMcpControl,
     HarnessModelControl,
-    ModelConfigProvider,
     HarnessProtocol,
     HarnessProvider,
+    ModelConfigProvider,
 )
 from openjiuwen.harness_protocol.results import (
     ContentBlock,
@@ -156,6 +157,7 @@ __all__ = [
     "HarnessContext",
     "HarnessError",
     "HarnessInput",
+    "HarnessMcpControl",
     "HarnessModelControl",
     "ModelConfigProvider",
     "HarnessProtocol",

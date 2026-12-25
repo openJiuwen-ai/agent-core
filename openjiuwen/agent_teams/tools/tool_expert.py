@@ -746,17 +746,24 @@ class ExpertTemplateResolver:
         catalog: ExpertCatalog,
         language: str,
         bound_group: BoundAgentGroup | None = None,
+        restrict_to_bound_group: bool = False,
         persona_workspace: str | None = None,
         persona_language: str | None = None,
     ):
         self._catalog = catalog
         self._language = language
         self._bound_group = bound_group
+        self.restrict_to_bound_group = restrict_to_bound_group
         self._persona_workspace = persona_workspace
         self._persona_language = persona_language
 
     async def resolve(self, expert: str, group: str | None) -> ExpertTemplate:
         """Resolve one expert template; ``ExpertUnavailable`` (model-facing message) when it cannot be."""
+        if self.restrict_to_bound_group:
+            bound_name = self._bound_group.name if self._bound_group is not None else None
+            if bound_name is None or (group is not None and group != bound_name):
+                raise ExpertUnavailable("Select an expert from the bound AgentGroup")
+            group = bound_name
         if group is not None and expert == LEADER_MEMBER:
             raise ExpertUnavailable(f"The leader of expert group '{group}' cannot be spawned as a teammate")
         bound = self._bound_group

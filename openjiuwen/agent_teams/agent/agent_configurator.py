@@ -206,6 +206,7 @@ def _derive_expert_binding(spec: TeamAgentSpec) -> Any:
     workspace = base.workspace.root_path if base is not None and base.workspace is not None else None
     return ExpertBinding(
         bound_group=bound_agent_group(spec),
+        restrict_to_bound_group=spec.metadata.get("restrict_to_bound_group") is True,
         persona_workspace=workspace,
         persona_language=base.language if base is not None else None,
     )

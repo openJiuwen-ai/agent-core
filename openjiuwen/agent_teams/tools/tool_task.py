@@ -448,6 +448,15 @@ async def _resolve_inline_experts(
     for spec in tasks:
         member = spec.get("member")
         expert = (member.get("expert") or "").strip() if member is not None else ""
+        if (
+            member is not None
+            and not expert
+            and getattr(resolver, "restrict_to_bound_group", False)
+        ):
+            return (
+                {},
+                "This team requires member.expert from the bound AgentGroup; ad hoc members are unavailable",
+            )
         if not expert:
             continue
         group = (member.get("group") or "").strip() or None

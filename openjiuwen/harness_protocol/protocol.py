@@ -23,6 +23,7 @@ from openjiuwen.harness_protocol.models import (
 )
 from openjiuwen.harness_protocol.state import HarnessState
 from openjiuwen.harness_protocol.stream import HarnessEventCursor
+from openjiuwen.harness_protocol.tools import McpServerConfig
 
 
 @runtime_checkable
@@ -157,6 +158,22 @@ class HarnessModelControl(Protocol):
 
 
 @runtime_checkable
+class HarnessMcpControl(Protocol):
+    """Optional MCP refresh control a harness may implement next to ``HarnessProtocol``.
+
+    Hosts check ``card.supports(DYNAMIC_MCP)`` before calling so sessions can add,
+    update, or remove MCP servers between turns without restarting the provider.
+    """
+
+    async def sync_mcp_servers(
+        self,
+        servers: tuple[McpServerConfig, ...] | list[McpServerConfig],
+    ) -> None:
+        """Replace the active session's MCP server set for subsequent turns."""
+        ...
+
+
+@runtime_checkable
 class HarnessProvider(Protocol):
     """Factory SPI used to discover and construct third-party harnesses."""
 
@@ -197,4 +214,10 @@ class ModelConfigProvider(Protocol):
         ...
 
 
-__all__ = ["HarnessModelControl", "HarnessProtocol", "HarnessProvider", "ModelConfigProvider"]
+__all__ = [
+    "HarnessMcpControl",
+    "HarnessModelControl",
+    "HarnessProtocol",
+    "HarnessProvider",
+    "ModelConfigProvider",
+]

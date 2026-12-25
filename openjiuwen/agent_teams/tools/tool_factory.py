@@ -173,6 +173,7 @@ def _expert_resolver(catalog: "ExpertCatalog | None", binding: "ExpertBinding | 
         catalog=catalog,
         language=language,
         bound_group=binding.bound_group if binding is not None else None,
+        restrict_to_bound_group=binding.restrict_to_bound_group if binding is not None else False,
         persona_workspace=binding.persona_workspace if binding is not None else None,
         persona_language=binding.persona_language if binding is not None else None,
     )
@@ -499,6 +500,8 @@ def create_team_tools(
         tool = GroupSendMessageTool(agent_team, t)
         all_tools[tool.card.name] = tool
         allowed = allowed | {tool.card.name}
+    if expert_binding is not None and expert_binding.restrict_to_bound_group:
+        allowed = allowed - {"spawn_teammate", "spawn_bridge_agent", "swarmflow"}
     if exclude_tools:
         allowed = allowed - exclude_tools
     tools = [tool for name, tool in all_tools.items() if name in allowed]
