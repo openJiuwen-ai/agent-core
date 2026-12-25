@@ -683,16 +683,6 @@ class HarnessIOAdapter:
         value = json_value_to_builtin(output.content)
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         previous = self._output_text.get(output.output_id, "")
-        if output.channel is OutputChannel.SYSTEM:
-            content = previous + text if output.operation is OutputOperation.DELTA else text
-            self._output_text[output.output_id] = content
-            if not content or content == previous:
-                return None
-            return OutputSchema(
-                type="harness.notice",
-                index=self._next_output_index(),
-                payload={"content": content, "notice_id": output.output_id},
-            )
         if output.operation is OutputOperation.DELTA:
             emitted = text
             self._output_text[output.output_id] = previous + text
@@ -708,6 +698,12 @@ class HarnessIOAdapter:
             return None
         if not emitted:
             return None
+        if output.channel is OutputChannel.SYSTEM:
+            return OutputSchema(
+                type="harness.notice",
+                index=self._next_output_index(),
+                payload={"content": emitted, "notice_id": output.output_id},
+            )
         if output.channel is OutputChannel.ANSWER:
             self._answer_segment.append(emitted)
             self._turn_streamed_answer = True

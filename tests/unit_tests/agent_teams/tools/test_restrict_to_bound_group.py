@@ -89,3 +89,35 @@ def test_create_team_tools_hides_ad_hoc_spawn_tools_when_restricted() -> None:
     assert "spawn_teammate" not in names
     assert "spawn_bridge_agent" not in names
     assert "swarmflow" not in names
+
+
+@pytest.mark.asyncio
+async def test_restrict_to_bound_group_fails_closed_without_expert_catalog() -> None:
+    backend = TeamBackend(
+        team_name="t1",
+        member_name="leader",
+        is_leader=True,
+        db=MagicMock(),
+        messager=AsyncMock(),
+    )
+    tools = create_team_tools(
+        role="leader",
+        agent_team=backend,
+        expert_catalog=None,
+        expert_binding=ExpertBinding(bound_group=_bound_group(), restrict_to_bound_group=True),
+        dispatch_mode="scheduled",
+        lang="en",
+    )
+    names = {tool.card.name for tool in tools}
+    assert "spawn_teammate" not in names
+    assert "spawn_bridge_agent" not in names
+    assert "swarmflow" not in names
+
+    templates, error = await _resolve_inline_experts(
+        [{"title": "T1", "member": {"member_name": "m1"}}],
+        None,
+        restrict_to_bound_group=True,
+    )
+    assert templates == {}
+    assert error is not None
+    assert "bound AgentGroup" in error

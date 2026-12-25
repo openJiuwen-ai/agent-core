@@ -1032,7 +1032,7 @@ class AgentConfigurator:
             from openjiuwen.agent_teams.experts.catalog import get_process_expert_catalog
 
             expert_catalog = get_process_expert_catalog()
-            if expert_catalog is not None:
+            if expert_catalog is not None or spec.metadata.get("restrict_to_bound_group") is True:
                 expert_binding = _derive_expert_binding(spec)
 
         # One task notice tracker per member, owned here: every rebuilt policy

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from openjiuwen.agent_teams.experts.agent_group import (
@@ -55,8 +54,8 @@ from openjiuwen.harness.tools.base_tool import ToolOutput
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.models.allocator import Allocation
-    from openjiuwen.agent_teams.tools.member_options import MemberAgentTemplate
     from openjiuwen.agent_teams.schema.team import ExternalCliAgentSpec
+    from openjiuwen.agent_teams.tools.member_options import MemberAgentTemplate
     from openjiuwen.harness.schema.extension_spec import AgentTemplateSpec
 
 _MANIFEST = "manifest.json"

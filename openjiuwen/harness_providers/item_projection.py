@@ -243,13 +243,9 @@ def _activity(
 def file_payload(data: dict[str, Any], *, cwd: str | None) -> dict[str, Any] | None:
     """Return ``{path, name, size, mime_type}`` for a regular file confined inside ``cwd``."""
     raw = data.get("path")
-    if (
-        not cwd
-        or not isinstance(raw, str)
-        or not raw
-        or len(raw) > MAX_PATH_CHARS
-        or not os.path.isabs(raw)
-    ):
+    if not cwd or not isinstance(raw, str) or not raw:
+        return None
+    if len(raw) > MAX_PATH_CHARS or not os.path.isabs(raw):
         return None
     try:
         root = os.path.realpath(cwd)

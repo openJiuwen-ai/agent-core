@@ -380,3 +380,90 @@ async def test_io_adapter_rejects_unsupported_model_and_mcp_control() -> None:
 
     with pytest.raises(UnsupportedHarnessCapabilityError):
         await adapter.sync_mcp_servers(())
+
+
+@pytest.mark.asyncio
+async def test_io_adapter_system_notice_preserves_append_only_semantics(tmp_path: Path) -> None:
+    harness = _ControllableFakeHarness(frozenset())
+    adapter = HarnessIOAdapter(harness)  # type: ignore[arg-type]
+    ctx = HarnessContext(
+        agent_name="demo",
+        agent_id="demo-1",
+        host_session_id="host-sess",
+        system_prompt="",
+        cwd=str(tmp_path),
+    )
+    await adapter.start(ctx)
+
+    def _ev(seq: int, payload: Any) -> HarnessEvent:
+        return HarnessEvent(
+            sequence=seq,
+            timestamp=float(seq),
+            host_session_id="host-sess",
+            provider_session_id="prov-1",
+            agent_id="demo-1",
+            turn_id="t1",
+            event=payload,
+        )
+
+    for ev in (
+        _ev(
+            1,
+            OutputEvent(
+                output_id="n-stream",
+                kind=OutputKind.TEXT,
+                channel=OutputChannel.SYSTEM,
+                operation=OutputOperation.DELTA,
+                content="Init ",
+            ),
+        ),
+        _ev(
+            2,
+            OutputEvent(
+                output_id="n-stream",
+                kind=OutputKind.TEXT,
+                channel=OutputChannel.SYSTEM,
+                operation=OutputOperation.FINAL,
+                content="Init done",
+            ),
+        ),
+        _ev(
+            3,
+            OutputEvent(
+                output_id="n-stream",
+                kind=OutputKind.TEXT,
+                channel=OutputChannel.SYSTEM,
+                operation=OutputOperation.FINAL,
+                content="Init done",
+            ),
+        ),
+        _ev(
+            4,
+            TurnLifecycleEvent(
+                kind=TurnEventKind.FINISHED,
+                result=TurnResult(status=TurnStatus.COMPLETED),
+            ),
+        ),
+    ):
+        await harness.queue.put(ev)
+    await adapter.stop()
+
+    notices = [chunk.payload["content"] async for chunk in adapter.outputs() if chunk.type == "harness.notice"]
+    assert notices == ["Init ", "done"]
+
+
+@pytest.mark.asyncio
+async def test_builtin_cli_harnesses_reject_runtime_endpoint_switch() -> None:
+    from openjiuwen.harness_providers.claudecode.config import ClaudeCodeHarnessConfig
+    from openjiuwen.harness_providers.claudecode.harness import ClaudeCodeHarness
+    from openjiuwen.harness_providers.codex.config import CodexHarnessConfig
+    from openjiuwen.harness_providers.codex.harness import CodexHarness
+
+    endpoint = ModelEndpoint(api_base="https://api.example/v1", provider="openai")
+    codex = CodexHarness(CodexHarnessConfig())
+    claude = ClaudeCodeHarness(ClaudeCodeHarnessConfig())
+
+    with pytest.raises(UnsupportedHarnessCapabilityError, match="endpoint"):
+        await codex._apply_model_selection(ModelSelection(endpoint=endpoint))
+    with pytest.raises(UnsupportedHarnessCapabilityError, match="endpoint"):
+        await claude._apply_model_selection(ModelSelection(endpoint=endpoint))

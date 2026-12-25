@@ -153,12 +153,14 @@ def _create_task_kwargs(
     team_mode: str,
     model_config_allocator: Any,
     expert_resolver: Any = None,
+    restrict_to_bound_group: bool = False,
 ) -> dict[str, Any]:
     if create_task_cls is ScheduledTaskCreateTool:
         return {
             "inline_member_enabled": constants.INLINE_TASK_MEMBER_ENABLED and team_mode != "predefined",
             "model_config_allocator": model_config_allocator,
             "expert_resolver": expert_resolver,
+            "restrict_to_bound_group": restrict_to_bound_group,
         }
     return {}
 
@@ -342,6 +344,7 @@ def create_team_tools(
                 team_mode=team_mode,
                 model_config_allocator=model_config_allocator,
                 expert_resolver=expert_resolver,
+                restrict_to_bound_group=bool(expert_binding is not None and expert_binding.restrict_to_bound_group),
             ),
         ),
         "update_task": (
