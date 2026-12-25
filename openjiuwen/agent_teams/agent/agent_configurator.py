@@ -1057,6 +1057,7 @@ class AgentConfigurator:
             swarmflow_budget=swarmflow_budget,
             swarmflow_external_cli_agents=swarmflow_external_cli_agents,
             swarmflow_expert_specs=swarmflow_expert_specs,
+            swarmflow_group=getattr(infra, "agent_group_name", None) or spec.agent_group_name,
             reliability_components=reliability_components,
             reliability_pending=reliability_pending,
             permissions_override=ctx.permissions_override,
