@@ -76,7 +76,7 @@ class StatusCode(Enum):
     # ======================================
     # 01. End Component    101010 - 101019
     # ======================================
-    COMPONENT_END_PARAM_INVALID = (100010, "component end params is invalid, error='{reason}'")
+    COMPONENT_END_PARAM_INVALID = (101010, "component end params is invalid, error='{reason}'")
 
     # ======================================
     # 02. BranchComponent  101020 - 101029
