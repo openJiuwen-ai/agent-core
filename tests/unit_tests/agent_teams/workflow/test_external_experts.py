@@ -187,6 +187,21 @@ def test_external_expert_sessions_reuse_runtime_and_recover_fork_identity(monkey
     assert backend.budget.spent == 21
 
 
+@pytest.mark.asyncio
+async def test_external_expert_replay_ignores_native_model_change(monkeypatch):
+    """An expert using the CLI default must not be locked to the native model."""
+    backend, _ = make_backend(monkeypatch)
+    request = SimpleNamespace(model_name="native-a")
+    backend._worker_base_spec = SimpleNamespace(model=SimpleNamespace(model_request_config=request))
+    opts = {"agent_template": "writer"}
+    first = await backend.prepare_call(opts)
+
+    request.model_name = "native-b"
+    replay = await backend.replay_call(opts, {"worker_identity": first.identity})
+    assert replay.identity["supply"] == "default"
+    assert replay.identity["model"] is None
+
+
 def test_external_expert_model_lock_sees_builtin_and_effort(monkeypatch, tmp_path):
     backend, _ = make_backend(monkeypatch)
     opts = {"agent_template": "writer", "builtin_model": "builtin-a", "effort": "low"}

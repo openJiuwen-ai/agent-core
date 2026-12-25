@@ -661,7 +661,7 @@ class TeamWorkerBackend(AgentBackend):
                 model_hint=opts.get("model"), builtin_hint=opts.get("builtin_model"), effort_hint=opts.get("effort"),
             )
         identity = template_identity(ref, self._group, expert, opts, model_plan)
-        if identity["model"] is None:
+        if not expert.is_external and identity["model"] is None:
             identity["model"] = self.describe_base_model(expert.spec or self._worker_base_spec)
         return PreparedCall(identity, expert, entry, model_plan)
 
