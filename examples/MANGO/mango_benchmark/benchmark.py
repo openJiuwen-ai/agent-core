@@ -206,9 +206,9 @@ Answer:
             
             if len(RL_Agent.ep_as) > 0:
                 print('[TRAINING] ===> Policy Learning', file=f, flush=True)
-                # if correct:
-                #     for b in range(len(RL_Agent.ep_rs)):
-                #         RL_Agent.ep_rs[b] += 1.0
+                if correct:
+                    for b in range(len(RL_Agent.ep_rs)):
+                        RL_Agent.ep_rs[b] += 1.0
                 RL_Agent.learn()
             
             if not correct:
