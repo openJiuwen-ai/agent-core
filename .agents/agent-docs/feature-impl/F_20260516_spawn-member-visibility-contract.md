@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-16'
+path_topic: spawn-member-visibility-contract
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_17_spawn-member-visibility-contract.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_17_spawn-member-visibility-contract.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: fe5739986ef8d379d0e6ec8efef0dc42e36b3fec
+  migration_sha256: 32e4dab2a7457d0c04a2fba456a28717f979520ef1595cb0bd86c3e74e5f2e70
+- migration_source: .agents/agent-docs/features/agent_teams/F_17_spawn-member-visibility-contract.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: fe5739986ef8d379d0e6ec8efef0dc42e36b3fec
+  migration_sha256: 32e4dab2a7457d0c04a2fba456a28717f979520ef1595cb0bd86c3e74e5f2e70
+migration_source: .agents/agent-docs/features/agent_teams/F_17_spawn-member-visibility-contract.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: fe5739986ef8d379d0e6ec8efef0dc42e36b3fec
+migration_sha256: 32e4dab2a7457d0c04a2fba456a28717f979520ef1595cb0bd86c3e74e5f2e70
 ---
 
 # spawn_member — Public / Private Visibility Contract in Tool Description

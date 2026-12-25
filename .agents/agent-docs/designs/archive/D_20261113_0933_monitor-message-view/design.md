@@ -65,5 +65,5 @@ Monitor 实例持有 `hide_dm`。查询带收件人筛选时启用该开关直�
 
 ## 11. 参考与交接
 
-- 实施记录 [Monitor `hide_dm` Switch](../../../features/agent_teams/F_19_monitor-hide-dm-switch.md)。
+- 实施记录 [Monitor `hide_dm` Switch](../../../feature-impl/F_20260517_monitor-hide-dm-switch.md)。
 - 实施记录 [Monitor 透出框架模板消息的 meta](../../../feature-impl/F_20261016_monitor-message-template-meta.md)。

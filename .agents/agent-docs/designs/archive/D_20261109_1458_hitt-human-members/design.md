@@ -149,9 +149,9 @@ Avatar 通过纯文本回复控制者。团队 `user` 是 Leader 侧委托人的
 - [F_04 HITT 基础能力（F_20261107_1732_agent-teams-hitt-human-in-the-team）](../../../feature-impl/F_20260512_hitt-human-in-the-team.md)。覆盖分层能力开关、成员登记与结构化入站通道。默认 Avatar 注入属于历史行为。
 - [F_13 Avatar 代发消息（F_20261107_1732_agent-teams-human-agent-send-message）](../../../feature-impl/F_20260515_human-agent-send-message.md)。覆盖 Avatar 在控制者指令下使用 send_message 代发。
 - [F_14 团队事件渲染（F_20261107_1732_agent-teams-human-agent-team-event-rendering）](../../../feature-impl/F_20260516_human-agent-team-event-rendering.md)。覆盖团队消息与任务指派对人类成员的通知语义。
-- [F_15 角色持久化（F_20261107_1732_agent-teams-human-agent-role-persistence）](../../../features/agent_teams/F_15_human-agent-role-persistence.md)。覆盖成员角色写入、旧表迁移及恢复时的角色识别。
-- [F_18 队友视角的身份可见性（F_20261107_1732_agent-teams-hide-human-agent-role-from-teammate）](../../../features/agent_teams/F_18_hide-human-agent-role-from-teammate.md)。覆盖匿名协作默认行为和人类身份可见性开关。
-- [F_20 Avatar 邮箱未读（F_20261107_1732_agent-teams-human-agent-mailbox-unread-flip）](../../../features/agent_teams/F_20_human-agent-mailbox-unread-flip.md)。覆盖 Avatar 邮箱入站后保持未读，直到实际消费。
+- [F_15 角色持久化（F_20261107_1732_agent-teams-human-agent-role-persistence）](../../../feature-impl/F_20260516_human-agent-role-persistence.md)。覆盖成员角色写入、旧表迁移及恢复时的角色识别。
+- [F_18 队友视角的身份可见性（F_20261107_1732_agent-teams-hide-human-agent-role-from-teammate）](../../../feature-impl/F_20260516_hide-human-agent-role-from-teammate.md)。覆盖匿名协作默认行为和人类身份可见性开关。
+- [F_20 Avatar 邮箱未读（F_20261107_1732_agent-teams-human-agent-mailbox-unread-flip）](../../../feature-impl/F_20260517_human-agent-mailbox-unread-flip.md)。覆盖 Avatar 邮箱入站后保持未读，直到实际消费。
 - [F_73 控制者通道与团队 user 分离（F_20261107_1732_agent-teams-avatar-controller-channel-separation）](../../../features/agent_teams/F_73_avatar-controller-channel-separation.md)。覆盖 Avatar 控制者的输入标记、回复通道和团队代发边界。
 - [F_111 被动人类成员（F_20261107_1732_agent-teams-passive-human-member）](../../../feature-impl/F_20260911_passive-human-member.md)。覆盖无 Avatar 的成员登记、通知与受限工具透传。
 

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-05-22'
+path_topic: team-completion-auto-pause
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_21_team-completion-auto-pause.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_21_team-completion-auto-pause.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: c06ce2e2ebc26adb776ba59d2ef7d60316ef2597
+  migration_sha256: 97ae4669ab396a3e9165fa683b9650cfa11b72ed28f4ed5e1958eb9f45de05cd
+- migration_source: .agents/agent-docs/features/agent_teams/F_21_team-completion-auto-pause.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: c06ce2e2ebc26adb776ba59d2ef7d60316ef2597
+  migration_sha256: 97ae4669ab396a3e9165fa683b9650cfa11b72ed28f4ed5e1958eb9f45de05cd
+migration_source: .agents/agent-docs/features/agent_teams/F_21_team-completion-auto-pause.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: c06ce2e2ebc26adb776ba59d2ef7d60316ef2597
+migration_sha256: 97ae4669ab396a3e9165fa683b9650cfa11b72ed28f4ed5e1958eb9f45de05cd
 ---
 
 # Team Completion Auto-Pause

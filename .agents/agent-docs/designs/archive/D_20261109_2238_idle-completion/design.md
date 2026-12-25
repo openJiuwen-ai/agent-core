@@ -123,7 +123,7 @@ Runner 在流的 `finally` 中调用 `TeamRuntimeManager.finalize()`。常规持
 - [F_74 Leader 成员活动与团队空闲](../../../features/agent_teams/F_74_leader-member-activity-and-team-idle.md)
 - [F_77 团队空闲要求任务板结清](../../../features/agent_teams/F_77_team-idle-requires-a-settled-task-board.md)
 - [F_07 团队完成事件](../../../feature-impl/F_20260514_team-completion-events.md)
-- [F_21 团队完成后自动暂停](../../../features/agent_teams/F_21_team-completion-auto-pause.md)
+- [F_21 团队完成后自动暂停](../../../feature-impl/F_20260522_team-completion-auto-pause.md)
 
 章节背景
 

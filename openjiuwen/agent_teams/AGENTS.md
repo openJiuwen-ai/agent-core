@@ -121,7 +121,7 @@ MCP server。Codex 例外：团队工具以裸名注册为顶层 Dynamic Tools�
 ### rails/ — 团队 Rail 注入 + manifest 声明
 
 team rail 全部经 **manifest 声明式装配**（`@harness_element` provider），不再手搓 `new` —— 见
-`.agents/agent-docs/features/agent_teams/F_32_declarative-harness-assembly.md`。`AgentConfigurator` 把 team rail 作为
+`.agents/agent-docs/feature-impl/F_20260604_declarative-harness-assembly.md`。`AgentConfigurator` 把 team rail 作为
 `RailSpec` 注入 `build_spec.rails`，live handle 经 `BuildContext.extras` 传给工厂，rail 随
 `spec.build` + `ensure_initialized` 自动挂载 / init（不再有 `_MountedRails` / 手动 set/init /
 customizer 后处理）。
@@ -360,8 +360,8 @@ claude `--append-system-prompt` / codex `-c developer_instructions` / 其余 pre
 stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内成员同路 fan-out。
 详见 [[F_22]] 与 [[F_25_external-cli-hardening-and-gemini]]。
 
-设计文档见 `.agents/agent-docs/features/agent_teams/F_21_external-agent-access.md`（接入面 + spawn 接线）与
-`.agents/agent-docs/features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md`（external_cli spawn 工具 +
+设计文档见 `.agents/agent-docs/feature-impl/F_20260520_external-agent-access.md`（接入面 + spawn 接线）与
+`.agents/agent-docs/feature-impl/F_20260525_external-cli-spawn-member-and-mcp-injection.md`（external_cli spawn 工具 +
 静态 spec 配置 + MCP 自动注入）。
 
 ### worktree — Git worktree 隔离

@@ -107,5 +107,5 @@ CLI 在命令结束时关闭客户端，停止自有传输并清理本地工具�
 
 ## 11. 参考与交接
 
-- [F_21 外部 Agent 接入](../../../features/agent_teams/F_21_external-agent-access.md)直接记录连接描述、直连客户端、CLI 和 MCP。其中 [P2 自动拉起与侧信道注入](../../../features/agent_teams/F_21_external-agent-access.md#p2-进度形态-b自动拉起--侧信道注入)只作托管接入背景。
-- [F_26 operator 与 member 作用域](../../../features/agent_teams/F_26_external-access-operator-member-scopes.md)直接记录作用域拆分及成员复用真实 TeamTools，接口细节以 §5 为准。
+- [F_21 外部 Agent 接入](../../../feature-impl/F_20260520_external-agent-access.md)直接记录连接描述、直连客户端、CLI 和 MCP。其中 [P2 自动拉起与侧信道注入](../../../feature-impl/F_20260520_external-agent-access.md#p2-进度形态-b自动拉起--侧信道注入)只作托管接入背景。
+- [F_26 operator 与 member 作用域](../../../feature-impl/F_20260527_external-access-operator-member-scopes.md)直接记录作用域拆分及成员复用真实 TeamTools，接口细节以 §5 为准。

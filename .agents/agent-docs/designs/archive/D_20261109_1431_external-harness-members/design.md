@@ -137,13 +137,13 @@ flowchart LR
 - [F_112 协议事件驱动成员轨迹（F_20261107_1732_agent-teams-harness-protocol-trajectory-observation）](../../../feature-impl/F_20260917_harness-protocol-trajectory-observation.md)。落地宿主能力订阅与成员轨迹归属，通用观测事件供协议设计引用。
 - [F_113 成员内置模型与 effort（F_20261107_1732_agent-teams-external-harness-builtin-model-selection）](../../../feature-impl/F_20260918_external-harness-builtin-model-selection.md)。落地 Team 模型目录、成员选择持久化及下发，通用模型控制供协议设计引用。
 
-- [F_22 外部 CLI 登记与 MCP 注入](../../../features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md)记录外部成员的早期静态配置校验、SDK 依赖检查和 MCP 接入。现行队友入口及后端分派见 §5.1。
+- [F_22 外部 CLI 登记与 MCP 注入](../../../feature-impl/F_20260525_external-cli-spawn-member-and-mcp-injection.md)记录外部成员的早期静态配置校验、SDK 依赖检查和 MCP 接入。现行队友入口及后端分派见 §5.1。
 
 - [F_127 外部 CLI 入口并入 spawn_teammate](../../../feature-impl/F_20261022_merge-spawn-external-cli-into-spawn-teammate.md#决策) 对应 §5.1 的队友登记与分派。
 
 ### 背景与跨范围引用
 
-- [F_25 Adapter](../../../features/agent_teams/F_25_external-cli-hardening-and-gemini.md#adapterexternalcli_agentadapterspy)记录本设计涉及的 Gemini 子进程启动与带外 MCP 注册。
+- [F_25 Adapter](../../../feature-impl/F_20260527_external-cli-hardening-and-gemini.md#adapterexternalcli_agentadapterspy)记录本设计涉及的 Gemini 子进程启动与带外 MCP 注册。
 - 源自 F_95 的通用 MemberRuntime 适配（原入口待配套交付） 记录早期外部成员运行时的事件投影和交互能力边界。
 - [F_08 Provider 自有模型映射](../../../features/harness/F_08_provider-owned-model-config.md#决策) 和 [F_09 认证回退能力](../../../features/harness/F_09_auth-fallback-as-a-protocol-capability.md#决策) 说明 Team 消费的公共能力，整份记录归属 [Harness 协议与 Provider 扩展](../D_20261109_1431_harness-protocol-and-providers/design.md)。
 - [OTel 轨迹采集设计](../../proposals/D_20260915_trajectory-observability-framework/design.md) 维护轨迹的公共语义。本文只承担外部成员的订阅和归属。
@@ -151,7 +151,7 @@ flowchart LR
 ### 实施归属补充
 
 - Team 通用 MemberRuntime 适配（原入口待配套交付）。实现源自 F_95 第 1 项，覆盖协议事件投影、上下文投递和能力降级。DSH 回合和能力声明由 Harness 协议与 Provider D 维护。
-- [External CLI Member Hardening, Team-Rail System Prompt, Gemini, and Live Output Surfacing](../../../features/agent_teams/F_25_external-cli-hardening-and-gemini.md)。旧外部 CLI 的 Adapter、Gemini MCP 注册、启动提示词和输出接线。流汇聚仍由成员流 D 维护，旧 CLI 接线与公共 Provider 的运行时分别说明。
+- [External CLI Member Hardening, Team-Rail System Prompt, Gemini, and Live Output Surfacing](../../../feature-impl/F_20260527_external-cli-hardening-and-gemini.md)。旧外部 CLI 的 Adapter、Gemini MCP 注册、启动提示词和输出接线。流汇聚仍由成员流 D 维护，旧 CLI 接线与公共 Provider 的运行时分别说明。
 
 当前实现入口 [adapters.py](../../../../../openjiuwen/agent_teams/external/cli_agent/adapters.py) · [runtime.py](../../../../../openjiuwen/agent_teams/external/runtime.py) · [member_runtime.py](../../../../../openjiuwen/agent_teams/external/member_runtime.py)。
 

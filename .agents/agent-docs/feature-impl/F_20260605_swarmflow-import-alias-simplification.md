@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-05'
+path_topic: swarmflow-import-alias-simplification
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_34_swarmflow-import-alias-simplification.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_34_swarmflow-import-alias-simplification.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 0f2a17236f4a09c5057e491d9ac5b31fccb581e7
+  migration_sha256: eb2aa695652014138346fa7351026bc3e0296730d5d360c8463944dbe89d8021
+- migration_source: .agents/agent-docs/features/agent_teams/F_34_swarmflow-import-alias-simplification.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 0f2a17236f4a09c5057e491d9ac5b31fccb581e7
+  migration_sha256: eb2aa695652014138346fa7351026bc3e0296730d5d360c8463944dbe89d8021
+migration_source: .agents/agent-docs/features/agent_teams/F_34_swarmflow-import-alias-simplification.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: 0f2a17236f4a09c5057e491d9ac5b31fccb581e7
+migration_sha256: eb2aa695652014138346fa7351026bc3e0296730d5d360c8463944dbe89d8021
 ---
 
 # Swarmflow Import 别名机制简化

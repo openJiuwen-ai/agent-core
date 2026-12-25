@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-04'
+path_topic: declarative-harness-assembly
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_32_declarative-harness-assembly.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_32_declarative-harness-assembly.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 0d701fcf4fcf3a195fc96d0311e15f6284386e64
+  migration_sha256: f46da513fcc15383ec688d5ce3fa09c54ded72ab0ec3a33b67227152734117f8
+- migration_source: .agents/agent-docs/features/agent_teams/F_32_declarative-harness-assembly.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 0d701fcf4fcf3a195fc96d0311e15f6284386e64
+  migration_sha256: f46da513fcc15383ec688d5ce3fa09c54ded72ab0ec3a33b67227152734117f8
+migration_source: .agents/agent-docs/features/agent_teams/F_32_declarative-harness-assembly.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: 0d701fcf4fcf3a195fc96d0311e15f6284386e64
+migration_sha256: f46da513fcc15383ec688d5ce3fa09c54ded72ab0ec3a33b67227152734117f8
 ---
 
 # DeepAgent 装配体系归一到纯声明式 manifest

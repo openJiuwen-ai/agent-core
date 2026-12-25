@@ -23,32 +23,9 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_15_human-agent-role-persistence](agent_teams/F_15_human-agent-role-persistence.md) | F | Human Agent — Persist Role on Member Row | alan_cheng | 待核实 |
-| [F_16_by-model-name-allocator-list-serialisation](agent_teams/F_16_by-model-name-allocator-list-serialisation.md) | F | ByModelNameAllocator List Serialisation | alan_cheng | 待核实 |
-| [F_17_spawn-member-visibility-contract](agent_teams/F_17_spawn-member-visibility-contract.md) | F | spawn_member — Public / Private Visibility Contract in Tool Description | alan_cheng | 待核实 |
-| [F_18_hide-human-agent-role-from-teammate](agent_teams/F_18_hide-human-agent-role-from-teammate.md) | F | Hide Human-Agent Role from Teammate Prompts (Switchable) | alan_cheng | 待核实 |
-| [F_19_monitor-hide-dm-switch](agent_teams/F_19_monitor-hide-dm-switch.md) | F | Monitor `hide_dm` Switch | alan_cheng | 待核实 |
-| [F_20261030_2012_teammate-swarmflow-orchestration](agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md) | F | 集群模式teammate支持swarmflow工具（agent-core 侧实现） | @xiajing | [SDD-0031](../designs/proposals/D_20261027_teammate-swarmflow-orchestration/design.md) |
-| [F_20_human-agent-mailbox-unread-flip](agent_teams/F_20_human-agent-mailbox-unread-flip.md) | F | Human-Agent Mailbox: Flip Auto-Read Off | alan_cheng | 待核实 |
-| [F_21_external-agent-access](agent_teams/F_21_external-agent-access.md) | F | External Agent Access: skill+cli / mcp Wrappers | alan_cheng | 待核实 |
-| [F_21_team-completion-auto-pause](agent_teams/F_21_team-completion-auto-pause.md) | F | Team Completion Auto-Pause | alan_cheng | 待核实 |
-| [F_21_team-plan](agent_teams/F_21_team-plan.md) | F | Team.plan 团队计划模式 | weichenhao | 待核实 |
-| [F_22_external-cli-spawn-member-and-mcp-injection](agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md) | F | External-CLI as a spawn_member Role + Static Spec Config + MCP Auto-Injection | alan_cheng | 待核实 |
-| [F_23_strict-recipient-match-fold-unknown-mentions](agent_teams/F_23_strict-recipient-match-fold-unknown-mentions.md) | F | Strict ``@<member>`` Recipient Matching + Fold Unknown Mentions Back to Text | alan_cheng | 待核实 |
 | [F_24_agent-time-awareness](agent_teams/F_24_agent-time-awareness.md) | F | Agent Time Awareness — Inject Absolute + Relative Time into Agent-Facing Rendering | alan_cheng | 待核实 |
-| [F_25_external-cli-hardening-and-gemini](agent_teams/F_25_external-cli-hardening-and-gemini.md) | F | External CLI Member Hardening, Team-Rail System Prompt, Gemini, and Live Output Surfacing | alan_cheng | 待核实 |
-| [F_26_external-access-operator-member-scopes](agent_teams/F_26_external-access-operator-member-scopes.md) | F | External Access Splits Into operator / member Scopes; member Reuses Real TeamTools | alan_cheng | 待核实 |
-| [F_26_spawn-tools-split-by-role](agent_teams/F_26_spawn-tools-split-by-role.md) | F | Split `spawn_member` into Four Role-Specific Tools | alan_cheng | 待核实 |
-| [F_27_native-harness-task-loop](agent_teams/F_27_native-harness-task-loop.md) | F | F_27 NativeHarness over the full DeepAgent task loop | alan_cheng | 待核实 |
 | [F_27_swarmflow-workflow-orchestration](agent_teams/F_27_swarmflow-workflow-orchestration.md) | F | Swarmflow 多 Agent 工作流编排 | alan_cheng | 待核实 |
-| [F_28_native-harness-team-adoption](agent_teams/F_28_native-harness-team-adoption.md) | F | F_28 NativeHarness 收编 TeamHarness / StreamController | alan_cheng | 待核实 |
-| [F_29_reliability-framework](agent_teams/F_29_reliability-framework.md) | F | F_29 Reliability framework (member health monitoring + remediation) | alan_cheng | 待核实 |
-| [F_30_reliability-self-monitor-and-result-aware-repeat](agent_teams/F_30_reliability-self-monitor-and-result-aware-repeat.md) | F | F_30 Reliability follow-ups: leader self-monitor + result-aware repeat | alan_cheng | 待核实 |
-| [F_31_swarmflow-per-call-model-routing](agent_teams/F_31_swarmflow-per-call-model-routing.md) | F | Swarmflow Per-Call Model 路由 | alan_cheng | 待核实 |
-| [F_32_declarative-harness-assembly](agent_teams/F_32_declarative-harness-assembly.md) | F | DeepAgent 装配体系归一到纯声明式 manifest | alan_cheng | 待核实 |
 | [F_33_spawn-first-start-message-injection](agent_teams/F_33_spawn-first-start-message-injection.md) | F | spawn 只在首启注入初始消息，recover/resume 不再自动 send | alan_cheng | 待核实 |
-| [F_34_swarmflow-import-alias-simplification](agent_teams/F_34_swarmflow-import-alias-simplification.md) | F | Swarmflow Import 别名机制简化 | alan_cheng | 待核实 |
-| [F_35_native-harness-async-tool-framework](agent_teams/F_35_native-harness-async-tool-framework.md) | F | NativeHarness 异步工具框架（起步版）+ swarmflow 接入 | alan_cheng | 待核实 |
 | [F_36_swarmflow-worker-teamharness-and-run-once](agent_teams/F_36_swarmflow-worker-teamharness-and-run-once.md) | F | F_36 swarmflow worker 改用 TeamHarness + TeamHarness.run_once 非流式接口 | alan_cheng | 待核实 |
 | [F_37_observability-otel-trace](agent_teams/F_37_observability-otel-trace.md) | F | F_37: Observability OTel Trace | hwxiajing | 待核实 |
 | [F_37_swarmflow-stateful-sessions-and-human](agent_teams/F_37_swarmflow-stateful-sessions-and-human.md) | F | Swarmflow 有状态会话（agent_session / human_session）与 human 参与点 | alan_cheng | 待核实 |
@@ -72,7 +49,6 @@ generated: true
 | [F_52_unify-member-roster-and-static-sections](agent_teams/F_52_unify-member-roster-and-static-sections.md) | F | 统一成员名册 + 团队 section 全静态化 | alan_cheng | 待核实 |
 | [F_53_self-only-stale-nudge-minimal-and-append](agent_teams/F_53_self-only-stale-nudge-minimal-and-append.md) | F | Self-Only Stale-Task Nudge：收敛渲染、精简载荷、接续投递 | alan_cheng | 待核实 |
 | [F_54_reassign-via-revoke-event-and-one-active-claim](agent_teams/F_54_reassign-via-revoke-event-and-one-active-claim.md) | F | 基于 TASK_REVOKED 事件的任务改派 + 一成员一活跃认领 | alan_cheng | 待核实 |
-| [F_55_create-task-atomic-graph-and-depended-by-contract](agent_teams/F_55_create-task-atomic-graph-and-depended-by-contract.md) | F | create_task 原子图创建 + depended_by 仅指已有任务的契约 | alan_cheng | 待核实 |
 | [F_56_task-level-signals-replace-member-cancel](agent_teams/F_56_task-level-signals-replace-member-cancel.md) | F | 任务级信号取代 member 级 cancel（改派原子化 + 取消/编辑轻量化） | alan_cheng | 待核实 |
 | [F_57_tool-variants-and-templated-descriptions](agent_teams/F_57_tool-variants-and-templated-descriptions.md) | F | Tool Variants + Templated Descriptions（dispatch_mode 进入工具装配） | alan_cheng | 待核实 |
 | [F_59_condition-named-task-state-machine-with-verify-gate](agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md) | F | 条件命名任务状态机 + 验证闸（设计稿，待评审） | alan_cheng | 待核实 |

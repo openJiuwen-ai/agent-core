@@ -190,7 +190,7 @@ Web/TUI 组合 Team 与工作流控制入口的历史设计见[SDD-0018 §4.6 �
 
 - 2026-11-13，按本会话确认合并空闲、完成与自动暂停。新增范围见 §5.4，原归档记录继续对应当时的设计范围。
 
-- 2026-11-13，将 teammate 工作流设计中与 Team 会话控制器及运行时收尾重叠的部分收敛到 §5.5。原实施归属与历史验证见[Teammate SwarmFlow 实施记录](../../../features/agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md#验证结论)。
+- 2026-11-13，将 teammate 工作流设计中与 Team 会话控制器及运行时收尾重叠的部分收敛到 §5.5。原实施归属与历史验证见[Teammate SwarmFlow 实施记录](../../../feature-impl/F_20261030_2012_teammate-swarmflow-orchestration.md#验证结论)。
 
 ## 11. 参考与交接
 
@@ -216,13 +216,13 @@ Web/TUI 组合 Team 与工作流控制入口的历史设计见[SDD-0018 §4.6 �
 - [F_74 Leader 成员活动与团队空闲](../../../features/agent_teams/F_74_leader-member-activity-and-team-idle.md)
 - [F_77 团队空闲要求任务板结清](../../../features/agent_teams/F_77_team-idle-requires-a-settled-task-board.md)
 - [F_07 团队完成事件](../../../feature-impl/F_20260514_team-completion-events.md)
-- [F_21 团队完成后自动暂停](../../../features/agent_teams/F_21_team-completion-auto-pause.md)
+- [F_21 团队完成后自动暂停](../../../feature-impl/F_20260522_team-completion-auto-pause.md)
 - [原 Team 空闲、完成与自动暂停 D](../D_20261109_2238_idle-completion/design.md)保留原设计与验证条件。
 
 - F_10 的决策第 1、2 节说明[清理成功同步置位](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md#1-在-clean_team-完成处同步置位而非依赖-teamcleanedevent-事件)和[轮末关流](../../../feature-impl/F_20260514_temporary-leader-clean-team-stream-end.md#2-round-end-判断作为最高优先级终止条件)。
 - F_02 的 [TeamOutputSchema](../../../feature-impl/F_20260509_member-attributed-streaming.md#teamoutputschema新增)及[决策第 4 节](../../../feature-impl/F_20260509_member-attributed-streaming.md#4-none-sentinel-不跨成员传播)说明成员输出归属和结束哨兵的边界。
 
-成员工作流的生命周期对照见 [Teammate SwarmFlow 编排 D（SDD-0031）](../../proposals/D_20261027_teammate-swarmflow-orchestration/design.md#3-run-生命周期与控制面)，历史验证见[Teammate SwarmFlow 实施记录](../../../features/agent_teams/F_20261030_2012_teammate-swarmflow-orchestration.md#验证结论)。
+成员工作流的生命周期对照见 [Teammate SwarmFlow 编排 D（SDD-0031）](../../proposals/D_20261027_teammate-swarmflow-orchestration/design.md#3-run-生命周期与控制面)，历史验证见[Teammate SwarmFlow 实施记录](../../../feature-impl/F_20261030_2012_teammate-swarmflow-orchestration.md#验证结论)。
 
 <a id="related-bugfix-records"></a>
 ## 相关修复记录

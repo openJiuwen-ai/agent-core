@@ -144,7 +144,13 @@ generated: true
 | [F_12_multicast-full-roster-rejection](F_20260515_multicast-full-roster-rejection.md) | F | 禁止覆盖全员的组播，强制改用广播 | alan_cheng | 待核实 |
 | [F_13_human-agent-send-message](F_20260515_human-agent-send-message.md) | F | Human Agent — User-Driven `send_message` Relay | alan_cheng | 待核实 |
 | [F_14_human-agent-team-event-rendering](F_20260516_human-agent-team-event-rendering.md) | F | Human Agent — Role-Aware Team Event Rendering | alan_cheng | 待核实 |
+| [F_15_human-agent-role-persistence](F_20260516_human-agent-role-persistence.md) | F | Human Agent — Persist Role on Member Row | alan_cheng | 待核实 |
+| [F_16_by-model-name-allocator-list-serialisation](F_20260516_by-model-name-allocator-list-serialisation.md) | F | ByModelNameAllocator List Serialisation | alan_cheng | 待核实 |
+| [F_17_spawn-member-visibility-contract](F_20260516_spawn-member-visibility-contract.md) | F | spawn_member — Public / Private Visibility Contract in Tool Description | alan_cheng | 待核实 |
+| [F_18_hide-human-agent-role-from-teammate](F_20260516_hide-human-agent-role-from-teammate.md) | F | Hide Human-Agent Role from Teammate Prompts (Switchable) | alan_cheng | 待核实 |
+| [F_19_monitor-hide-dm-switch](F_20260517_monitor-hide-dm-switch.md) | F | Monitor `hide_dm` Switch | alan_cheng | 待核实 |
 | [F_20261022_2319_inline-member-worktree-isolation](F_20261022_2319_inline-member-worktree-isolation.md) | F | 调度模式内联成员支持 worktree 隔离 | alan_cheng | 无独立 D：对 F_118 内联成员参数遗漏的小范围补齐，复用既有 `isolation` 契约，无独立设计 |
+| [F_20261030_2012_teammate-swarmflow-orchestration](F_20261030_2012_teammate-swarmflow-orchestration.md) | F | 集群模式teammate支持swarmflow工具（agent-core 侧实现） | @xiajing | [SDD-0031](../designs/proposals/D_20261027_teammate-swarmflow-orchestration/design.md) |
 | [F_20261103_0928_model-group-routed-model](F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
 | [F_20261104_1721_session-execution-settings](F_20261104_1721_session-execution-settings.md) | F | 成员执行环境与会话设置持久化 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
 | [F_20261106_1222_meeting-audio-queue](F_20261106_1222_meeting-audio-queue.md) | F | Meeting audio queue and host publication controls | Chu Phan Hien | 无独立 D：The meeting RFC is tracked in agent-core issue 1951. The feature record describes the SDK implementation and the agreed host publication boundary. |
@@ -160,6 +166,24 @@ generated: true
 | [F_20261203_2023_external-leader-native-fork](F_20261203_2023_leader-external-harness_external-leader-native-fork.md) | F | 外部 Leader 下从原生队友 fork | alan_cheng | [D-20261110-1839-leader-external-harness](../designs/active/D_20261110_1839_leader-external-harness/design.md) |
 | [F_20261205_1806_spawn-cli-agent-enum](F_20261205_1806_spawn-cli-agent-enum.md) | F | spawn_teammate 与内联成员的 cli_agent 枚举 | zhanglongmin | 无独立 D：设计在本特性对话内定稿（enum vs 动态描述行 vs STRINGS 插值的取舍见拒绝方案），动机源于 F_20261125_1927 的插件供给场景，无独立设计文档。 |
 | [F_20261221_1706_team-session-model-switch](F_20261221_1706_team-session-model-switch.md) | F | 团队跟随本次请求的会话模型：重建时换模型、原地替换、失败告警不再循环 | hh0205 | 无独立 D：方案已在工作区外的设计文档中由需求方逐项确认（集群模式切换模型 设计方案，2026-12-14），未在本仓库登记独立设计；本记录归档 agent-core 侧的实际实施与决策。 |
+| [F_20_human-agent-mailbox-unread-flip](F_20260517_human-agent-mailbox-unread-flip.md) | F | Human-Agent Mailbox: Flip Auto-Read Off | alan_cheng | 待核实 |
+| [F_21_external-agent-access](F_20260520_external-agent-access.md) | F | External Agent Access: skill+cli / mcp Wrappers | alan_cheng | 待核实 |
+| [F_21_team-completion-auto-pause](F_20260522_team-completion-auto-pause.md) | F | Team Completion Auto-Pause | alan_cheng | 待核实 |
+| [F_21_team-plan](F_20260527_team-plan.md) | F | Team.plan 团队计划模式 | weichenhao | 待核实 |
+| [F_22_external-cli-spawn-member-and-mcp-injection](F_20260525_external-cli-spawn-member-and-mcp-injection.md) | F | External-CLI as a spawn_member Role + Static Spec Config + MCP Auto-Injection | alan_cheng | 待核实 |
+| [F_23_strict-recipient-match-fold-unknown-mentions](F_20260526_strict-recipient-match-fold-unknown-mentions.md) | F | Strict ``@<member>`` Recipient Matching + Fold Unknown Mentions Back to Text | alan_cheng | 待核实 |
+| [F_25_external-cli-hardening-and-gemini](F_20260527_external-cli-hardening-and-gemini.md) | F | External CLI Member Hardening, Team-Rail System Prompt, Gemini, and Live Output Surfacing | alan_cheng | 待核实 |
+| [F_26_external-access-operator-member-scopes](F_20260527_external-access-operator-member-scopes.md) | F | External Access Splits Into operator / member Scopes; member Reuses Real TeamTools | alan_cheng | 待核实 |
+| [F_26_spawn-tools-split-by-role](F_20260601_spawn-tools-split-by-role.md) | F | Split `spawn_member` into Four Role-Specific Tools | alan_cheng | 待核实 |
+| [F_27_native-harness-task-loop](F_20260602_native-harness-task-loop.md) | F | F_27 NativeHarness over the full DeepAgent task loop | alan_cheng | 待核实 |
+| [F_28_native-harness-team-adoption](F_20260603_native-harness-team-adoption.md) | F | F_28 NativeHarness 收编 TeamHarness / StreamController | alan_cheng | 待核实 |
+| [F_29_reliability-framework](F_20260602_reliability-framework.md) | F | F_29 Reliability framework (member health monitoring + remediation) | alan_cheng | 待核实 |
+| [F_30_reliability-self-monitor-and-result-aware-repeat](F_20260603_reliability-self-monitor-and-result-aware-repeat.md) | F | F_30 Reliability follow-ups: leader self-monitor + result-aware repeat | alan_cheng | 待核实 |
+| [F_31_swarmflow-per-call-model-routing](F_20260603_swarmflow-per-call-model-routing.md) | F | Swarmflow Per-Call Model 路由 | alan_cheng | 待核实 |
+| [F_32_declarative-harness-assembly](F_20260604_declarative-harness-assembly.md) | F | DeepAgent 装配体系归一到纯声明式 manifest | alan_cheng | 待核实 |
+| [F_34_swarmflow-import-alias-simplification](F_20260605_swarmflow-import-alias-simplification.md) | F | Swarmflow Import 别名机制简化 | alan_cheng | 待核实 |
+| [F_35_native-harness-async-tool-framework](F_20260626_native-harness-async-tool-framework.md) | F | NativeHarness 异步工具框架（起步版）+ swarmflow 接入 | alan_cheng | 待核实 |
+| [F_55_create-task-atomic-graph-and-depended-by-contract](F_20260708_create-task-atomic-graph-and-depended-by-contract.md) | F | create_task 原子图创建 + depended_by 仅指已有任务的契约 | alan_cheng | 待核实 |
 
 <a id="module-agent_teams-harness"></a>
 

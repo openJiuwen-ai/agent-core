@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-03'
+path_topic: native-harness-team-adoption
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_28_native-harness-team-adoption.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_28_native-harness-team-adoption.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: e1f38e501518420e9df464271f363250e56a1542
+  migration_sha256: fa91db0a1d414ebae57630cfb2ff42845a35f0b3a5c74bb26d7a3b01086520f8
+- migration_source: .agents/agent-docs/features/agent_teams/F_28_native-harness-team-adoption.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: e1f38e501518420e9df464271f363250e56a1542
+  migration_sha256: fa91db0a1d414ebae57630cfb2ff42845a35f0b3a5c74bb26d7a3b01086520f8
+migration_source: .agents/agent-docs/features/agent_teams/F_28_native-harness-team-adoption.md
+migration_revision: b6db658bd0ff6cdfc8c1bc6257084286a2cb78c5
+migration_blob: e1f38e501518420e9df464271f363250e56a1542
+migration_sha256: fa91db0a1d414ebae57630cfb2ff42845a35f0b3a5c74bb26d7a3b01086520f8
 ---
 
 # F_28 NativeHarness 收编 TeamHarness / StreamController
