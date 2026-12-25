@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
-from typing import Union, List
+from typing import Union, List, Optional
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -114,7 +114,7 @@ class PromptAssembler:
                 all_kwargs[k] = f"{self.placeholder_prefix}{k}{self.placeholder_suffix}"
         all_kwargs.update(**kwargs)
         self._update(**all_kwargs)
-        return self._format()
+        return self._format(raw_inputs=kwargs)
 
     def _update(self, **kwargs) -> None:
         """Update the variables based on the arguments passed in as key-value pairs"""
@@ -134,9 +134,31 @@ class PromptAssembler:
             input_kwargs = {k: v for k, v in kwargs.items() if k in variable.input_keys}
             variable.eval(**input_kwargs)
 
-    def _format(self) -> Union[str, List[BaseMessage]]:
+    def _dotted_input_keys(self) -> set:
+        """Return the top-level input keys referenced by dotted placeholders.
+
+        For example, a placeholder ``{{user.name}}`` yields the key ``user``.
+        """
+        dotted_keys = set()
+        for formatter in self.template_formatter:
+            if not formatter:
+                continue
+            for placeholder in getattr(formatter, "placeholders", []):
+                if "." in placeholder:
+                    dotted_keys.add(placeholder.split(".")[0])
+        return dotted_keys
+
+    def _format(self, raw_inputs: Optional[dict] = None) -> Union[str, List[BaseMessage]]:
         """Substitute placeholders in the prompt template with variables values and get formatted prompt."""
         format_kwargs = {var.name: var.value for var in self.variables.values()}
+        if raw_inputs:
+            # Dotted placeholders (e.g. ``{{user.name}}``) resolve their values
+            # level by level from the raw input (a dict or object), matching
+            # the behavior when TextableVariable is used directly. Variable
+            # values are flattened strings and cannot be traversed, so the raw
+            # inputs take precedence for the keys they reference.
+            for key in self._dotted_input_keys() & set(raw_inputs.keys()):
+                format_kwargs[key] = raw_inputs[key]
         for idx, formatter in enumerate(self.template_formatter):
             if not formatter:
                 continue

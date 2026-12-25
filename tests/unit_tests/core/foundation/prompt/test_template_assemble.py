@@ -356,3 +356,45 @@ class TestPromptAssemble:
 
         var.update(num=True)
         self.assert_equal({"count": "Total: True"}, var.value)
+
+    def test_dotted_placeholder_template_format(self):
+        # Dotted placeholder rendered through the full PromptTemplate.format path
+        template = PromptTemplate(content="Hello, {{user.name}}!")
+        formatted = template.format({"user": {"name": "Alice"}})
+        self.assert_equal("Hello, Alice!", formatted.content)
+
+        # Multi-level dotted placeholder
+        template2 = PromptTemplate(content="Hi {{user.profile.name}}, welcome to {{user.city}}")
+        formatted2 = template2.format({"user": {"profile": {"name": "Bob"}, "city": "Paris"}})
+        self.assert_equal("Hi Bob, welcome to Paris", formatted2.content)
+
+        # Dotted placeholder in message-list template content
+        template3 = PromptTemplate(content=[UserMessage(content="Hello {{user.name}}!")])
+        formatted3 = template3.format({"user": {"name": "Carol"}})
+        self.assert_equal([UserMessage(content="Hello Carol!")], formatted3.to_messages())
+
+    def test_dotted_placeholder_prompt_assemble(self):
+        # Dotted placeholder through PromptAssembler directly
+        assembler = PromptAssembler(prompt_template_content="Hello, {{user.name}}!")
+        result = assembler.prompt_assemble(user={"name": "Alice"})
+        self.assert_equal("Hello, Alice!", result)
+
+        # Mixed template: plain and dotted placeholders sharing the same key;
+        # behaves the same as using TextableVariable directly
+        assembler2 = PromptAssembler(prompt_template_content="{{user}} / {{user.name}}")
+        result2 = assembler2.prompt_assemble(user={"name": "Alice"})
+        self.assert_equal("{'name': 'Alice'} / Alice", result2)
+
+    def test_plain_placeholder_not_regressed(self):
+        # Plain (non-dotted) placeholders keep their behavior through format
+        template = PromptTemplate(content="Hello {{name}} and {{role}}")
+        formatted = template.format({"name": "Alice", "role": "admin"})
+        self.assert_equal("Hello Alice and admin", formatted.content)
+
+        # Partial filling keeps the unfilled placeholder untouched
+        formatted2 = template.format({"name": "Alice"})
+        self.assert_equal("Hello Alice and {{role}}", formatted2.content)
+
+        # Plain placeholder through PromptAssembler with an explicit variable
+        assembler = PromptAssembler(prompt_template_content="Hi {{name}}", name=TextableVariable(text="Bob"))
+        self.assert_equal("Hi Bob", assembler.prompt_assemble())
