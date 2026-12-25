@@ -45,7 +45,7 @@ from openjiuwen.core.session.checkpointer.jsonl.path_security import (
     resolve_session_files,
 )
 
-DEFAULT_MAX_SEGMENT_BYTES = 1 * 1024 * 1024
+DEFAULT_MAX_SEGMENT_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_SEGMENT_EVENTS = 1000
 DEFAULT_FSYNC = True
 
@@ -146,6 +146,7 @@ class SingleSessionJsonlEngine:
         self._max_segment_events = max_segment_events
         self._fsync = bool(fsync)
         self._clock = clock
+        self._offload_encode: bool = False
 
         self._async_lock = asyncio.Lock()
         self._file_lock = SessionFileLock(self._paths.lock, session_id)
@@ -157,6 +158,29 @@ class SingleSessionJsonlEngine:
         self._end_offset = 0
         self._bytes_since_snapshot = 0
         self._events_since_snapshot = 0
+
+    @classmethod
+    def _for_checkpointer(
+        cls,
+        root: Path,
+        session_id: str,
+        *,
+        max_segment_bytes: int = DEFAULT_MAX_SEGMENT_BYTES,
+        max_segment_events: int = DEFAULT_MAX_SEGMENT_EVENTS,
+        fsync: bool = DEFAULT_FSYNC,
+        clock: Callable[[], float] = time.time,
+    ) -> Self:
+        """Build an engine whose caller guarantees payloads are isolated before append/rotate."""
+        engine = cls(
+            root,
+            session_id,
+            max_segment_bytes=max_segment_bytes,
+            max_segment_events=max_segment_events,
+            fsync=fsync,
+            clock=clock,
+        )
+        engine._offload_encode = True
+        return engine
 
     # -- read-only properties ----------------------------------------------
 
@@ -234,7 +258,13 @@ class SingleSessionJsonlEngine:
                     f"session {self.session_id!r} recovered from an archive segment; "
                     "call rotate_with_snapshot() before append()"
                 )
-            envelope = build_envelope(self._next_seq, self._clock(), ns, entity_id, op, payload)
+            seq = self._next_seq
+            ts = self._clock()
+            if self._offload_encode:
+                return await self._run_blocking(
+                    self._encode_and_append_sync, seq, ts, ns, entity_id, op, payload
+                )
+            envelope = build_envelope(seq, ts, ns, entity_id, op, payload)
             line = encode_line(envelope)
             await self._run_blocking(self._append_sync, envelope, line)
             return envelope
@@ -277,8 +307,14 @@ class SingleSessionJsonlEngine:
         async with self._async_lock:
             await self._ensure_ready_locked()
             payload = snapshot_builder()
+            seq = self._next_seq
+            ts = self._clock()
+            if self._offload_encode:
+                return await self._run_blocking(
+                    self._encode_and_rotate_sync, seq, ts, payload
+                )
             envelope = build_envelope(
-                self._next_seq, self._clock(), SNAPSHOT_NS, SNAPSHOT_ENTITY_ID, SNAPSHOT_OP, payload
+                seq, ts, SNAPSHOT_NS, SNAPSHOT_ENTITY_ID, SNAPSHOT_OP, payload
             )
             line = encode_line(envelope)
             return await self._run_blocking(self._rotate_sync, envelope, line)
@@ -349,6 +385,23 @@ class SingleSessionJsonlEngine:
         return self._fd
 
     # -- internals: write ------------------------------------------------------
+
+    def _encode_and_append_sync(
+        self, seq: int, ts: float, ns: str, entity_id: str, op: str, payload: dict
+    ) -> JsonlEnvelope:
+        """Encode one frame and durably append it in one worker dispatch."""
+        envelope = build_envelope(seq, ts, ns, entity_id, op, payload)
+        line = encode_line(envelope)
+        self._append_sync(envelope, line)
+        return envelope
+
+    def _encode_and_rotate_sync(self, seq: int, ts: float, payload: dict) -> Path | None:
+        """Encode the leading snapshot frame and rotate the segment in one worker dispatch."""
+        envelope = build_envelope(
+            seq, ts, SNAPSHOT_NS, SNAPSHOT_ENTITY_ID, SNAPSHOT_OP, payload
+        )
+        line = encode_line(envelope)
+        return self._rotate_sync(envelope, line)
 
     def _append_sync(self, envelope: JsonlEnvelope, line: bytes) -> None:
         """Write ``line`` and advance the cursor only on success (runs in a worker thread)."""

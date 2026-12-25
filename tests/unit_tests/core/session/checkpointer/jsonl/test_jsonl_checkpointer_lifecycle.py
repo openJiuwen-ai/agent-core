@@ -15,7 +15,7 @@ from openjiuwen.core.graph.pregel import TASK_STATUS_INTERRUPT
 from openjiuwen.core.graph.store import GraphState, PendingNode
 from openjiuwen.core.runner.runner import Runner
 from openjiuwen.core.runner.runner_config import DEFAULT_RUNNER_CONFIG, get_runner_config, set_runner_config
-from openjiuwen.core.session import InteractiveInput
+from openjiuwen.core.session import InteractiveInput, NodeSession
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.session.checkpointer import CheckpointerFactory
 from openjiuwen.core.session.checkpointer.checkpointer import CheckpointerConfig
@@ -28,8 +28,10 @@ from openjiuwen.core.session.checkpointer.jsonl import (
     decode_line,
     resolve_session_files,
 )
+from openjiuwen.core.session.checkpointer.jsonl import checkpointer as checkpointer_module
+from openjiuwen.core.session.checkpointer.jsonl import engine as engine_module
 from openjiuwen.core.session.checkpointer.jsonl.checkpointer import _replay
-from openjiuwen.core.session.checkpointer.jsonl.engine import SingleSessionJsonlEngine
+from openjiuwen.core.session.checkpointer.jsonl.engine import DEFAULT_MAX_SEGMENT_BYTES, SingleSessionJsonlEngine
 from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.config.base import Config
 from openjiuwen.core.session.internal.agent import AgentSession
@@ -293,9 +295,12 @@ async def test_cancel_preload_releases_writer_lock(make_cp, monkeypatch):
 
 class TestOptionsAndRegistration:
     def test_from_conf_defaults_and_overrides(self, tmp_path):
+        direct_opts = JsonlCheckpointerOptions(root=tmp_path)
+        assert direct_opts.max_segment_bytes == 8 * 1024 * 1024
         opts = JsonlCheckpointerOptions.from_conf({"root": str(tmp_path)})
         assert opts.root == tmp_path
-        assert opts.max_segment_bytes == 1024 * 1024
+        assert opts.max_segment_bytes == 8 * 1024 * 1024
+        assert opts.max_segment_bytes == DEFAULT_MAX_SEGMENT_BYTES
         assert opts.max_segment_events == 1000
         assert opts.fsync is True
         assert opts.max_open_handles == 128
@@ -944,3 +949,324 @@ class TestE2eAndPerfCompatibility:
             assert "upsert" not in ops_after
         finally:
             await cp_b.close()
+
+
+class TestOffloadEncodeAndThresholdLifecycle:
+    async def test_8mib_to_1mib_downgrade_rotates_before_next_checkpointer_write(self, make_cp, kit):
+        cp8 = make_cp(max_segment_bytes=8 * 1024 * 1024, max_segment_events=1000)
+        s = kit.agent_session()
+        await cp8.pre_agent_execute(s, None)
+        kit.set_msgs(s, ["x" * (1024 * 1024 + 256)])
+        await cp8.save_agent_step(s, 0, query="q")
+        await cp8.close()
+
+        cp1 = make_cp(max_segment_bytes=1024 * 1024, max_segment_events=1000)
+        s2 = kit.agent_session()
+        await cp1.pre_agent_execute(s2, None)
+        kit.set_msgs(s2, ["x" * (1024 * 1024 + 256), "next"])
+        await cp1.save_agent_step(s2, 1, query="q")
+        paths = resolve_session_files(cp1.options.root, "s1")
+        assert len(paths.list_archives()) == 1
+        assert _read_frames(paths.active)[0].op == "snapshot"
+        await cp1.close()
+
+    async def test_checkpointer_offloads_codec_for_all_domains_and_archive_fallback(self, make_cp, kit, monkeypatch):
+        loop_tid = threading.get_ident()
+        encode_tids: list[int] = []
+        diff_tids: list[int] = []
+        json_safe_tids: list[int] = []
+        real_encode = engine_module.encode_line
+        real_diff = JsonlCheckpointer._diff_agent
+        real_json_safe = checkpointer_module.to_json_safe
+
+        def spy_encode(*args, **kwargs):
+            encode_tids.append(threading.get_ident())
+            return real_encode(*args, **kwargs)
+
+        def spy_diff(session, entity):
+            diff_tids.append(threading.get_ident())
+            return real_diff(session, entity)
+
+        def spy_json_safe(obj):
+            json_safe_tids.append(threading.get_ident())
+            return real_json_safe(obj)
+
+        monkeypatch.setattr(engine_module, "encode_line", spy_encode)
+        monkeypatch.setattr(JsonlCheckpointer, "_diff_agent", staticmethod(spy_diff))
+        monkeypatch.setattr(checkpointer_module, "to_json_safe", spy_json_safe)
+
+        cp = make_cp(max_segment_events=4, max_segment_bytes=10**9)
+        agent_s = kit.agent_session()
+        await cp.pre_agent_execute(agent_s, None)
+        kit.set_msgs(agent_s, ["m0"])
+        await cp.save_agent_step(agent_s, 0, query="q")
+
+        team_s = kit.agent_session(team_id="team-1")
+        team_s.state().update_global({"team_k": "v1"})
+        await cp.post_agent_team_execute(team_s)
+
+        wf_s = _wf_session()
+        wf_s.state().update_and_commit_workflow_state({"wf_k": "v1"})
+        await cp.graph_store().save("s1", wf_s.workflow_id(), _graph_state())
+        await cp.post_workflow_execute(wf_s, {TASK_STATUS_INTERRUPT: {"id": "n1"}}, None)
+
+        # Release agent entity writes OP_CLEAR through worker too.
+        await cp.release("s1", agent_id="agent-1")
+        paths = resolve_session_files(cp.options.root, "s1")
+        assert len(paths.list_archives()) >= 1
+        assert any(f.op == "clear" and f.ns == "agent" for f in _read_frames(paths.active))
+        await cp.close()
+
+        # Simulate archive fallback: deleting active forces rotate_with_snapshot on recovery.
+        paths.active.unlink()
+        encode_tids_before_fallback = len(encode_tids)
+        cp2 = make_cp(max_segment_events=100, max_segment_bytes=10**9)
+        wf_r = _wf_session()
+        ui = InteractiveInput()
+        ui.update("n1", {"ok": True})
+        await cp2.pre_workflow_execute(wf_r, ui)
+        assert wf_r.state().get_state()["workflow_state"]["wf_k"] == "v1"
+        assert len(encode_tids) > encode_tids_before_fallback
+        assert all(tid != loop_tid for tid in encode_tids)
+        assert diff_tids and all(tid == loop_tid for tid in diff_tids)
+        assert json_safe_tids and all(tid == loop_tid for tid in json_safe_tids)
+        await cp2.close()
+
+    async def test_hot_rotate_plus_append_uses_exactly_two_executor_dispatches(self, make_cp, kit, monkeypatch):
+        cp = make_cp(max_segment_events=1, max_segment_bytes=10**9)
+        s = kit.agent_session()
+        await cp.pre_agent_execute(s, None)
+        kit.set_msgs(s, ["m0"])
+        await cp.save_agent_step(s, 0, query="q")
+
+        loop = asyncio.get_running_loop()
+        dispatches = {"n": 0}
+        real_run_in_executor = loop.run_in_executor
+
+        def counted(*args, **kwargs):
+            dispatches["n"] += 1
+            return real_run_in_executor(*args, **kwargs)
+
+        monkeypatch.setattr(loop, "run_in_executor", counted)
+        kit.set_msgs(s, ["m0", "m1"])
+        await cp.save_agent_step(s, 1, query="q")
+        # 1 dispatch for rotate_with_snapshot + 1 dispatch for append.
+        assert dispatches["n"] == 2
+
+    async def test_mutating_live_session_while_worker_encodes_does_not_corrupt_persisted_frame(
+        self, make_cp, kit, monkeypatch
+    ):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        real_encode = engine_module.encode_line
+
+        def blocking_encode(env):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return real_encode(env)
+
+        monkeypatch.setattr(engine_module, "encode_line", blocking_encode)
+        cp = make_cp()
+        s = kit.agent_session()
+        await cp.pre_agent_execute(s, None)
+        kit.set_msgs(s, ["captured"])
+        s.state().update_global({"nested": ["initial"]})
+
+        task = asyncio.create_task(cp.save_agent_step(s, 0, query="q"))
+        await asyncio.wait_for(entered.wait(), 5)
+        # Mutate live session state directly (not a deepcopy) while worker encodes the captured payload.
+        kit.set_msgs(s, ["captured", "mutated_later"])
+        live = s.state().get_state(copied=False)
+        live["global_state"]["nested"].append("mutated_later")
+        assert s.state().get_global("nested") == ["initial", "mutated_later"]
+        release.set()
+        await task
+        await cp.close()
+
+        restarted = make_cp()
+        reader = kit.agent_session()
+        await restarted.pre_agent_execute(reader, None)
+        assert kit.contents(reader) == ["captured"]
+        assert reader.state().get_global("nested") == ["initial"]
+
+    @pytest.mark.parametrize("cancel_count", [1, 2])
+    async def test_single_and_double_cancel_during_worker_encode_never_release_lock_early(
+        self, make_cp, kit, monkeypatch, cancel_count
+    ):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        real_encode = engine_module.encode_line
+
+        def blocking_encode(env):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return real_encode(env)
+
+        cp = make_cp()
+        s = kit.agent_session()
+        await cp.pre_agent_execute(s, None)
+        kit.set_msgs(s, ["m0"])
+        await cp.save_agent_step(s, 0, query="q")
+
+        monkeypatch.setattr(engine_module, "encode_line", blocking_encode)
+        kit.set_msgs(s, ["m0", "m1"])
+        save_task = asyncio.create_task(cp.save_agent_step(s, 1, query="q"))
+        await asyncio.wait_for(entered.wait(), 5)
+
+        # Deliver cancel(s), yielding between them so a second cancel hits the active wait loop.
+        for _ in range(cancel_count):
+            save_task.cancel()
+            await asyncio.sleep(0)
+
+        # Both a concurrent reader and a concurrent writer going through _session() must stay blocked
+        # until the in-flight commit finishes and advances baseline.
+        reader = kit.agent_session()
+        reader_task = asyncio.create_task(cp.pre_agent_execute(reader, None))
+        writer = kit.agent_session()
+        kit.set_msgs(writer, ["m0", "m1", "m2"])
+        writer_task = asyncio.create_task(cp.save_agent_step(writer, 2, query="q"))
+        await asyncio.sleep(0)
+        assert not save_task.done()
+        assert not reader_task.done()
+        assert not writer_task.done()
+
+        monkeypatch.setattr(engine_module, "encode_line", real_encode)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await save_task
+        await reader_task
+        await writer_task
+        assert kit.contents(reader) == ["m0", "m1"]
+
+        await cp.close()
+        restarted = make_cp()
+        final_reader = kit.agent_session()
+        await restarted.pre_agent_execute(final_reader, None)
+        assert kit.contents(final_reader) == ["m0", "m1", "m2"]
+        await restarted.close()
+
+    async def test_concurrent_close_waits_for_inflight_worker_encode(self, make_cp, kit, monkeypatch):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        real_encode = engine_module.encode_line
+
+        def blocking_encode(env):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return real_encode(env)
+
+        cp = make_cp(max_open_handles=2, idle_timeout_seconds=None)
+        s = kit.agent_session()
+        await cp.pre_agent_execute(s, None)
+        monkeypatch.setattr(engine_module, "encode_line", blocking_encode)
+        kit.set_msgs(s, ["m0"])
+
+        save_task = asyncio.create_task(cp.save_agent_step(s, 0, query="q"))
+        await asyncio.wait_for(entered.wait(), 5)
+
+        close_task = asyncio.create_task(cp.close())
+        await asyncio.sleep(0)
+        assert not close_task.done()
+
+        release.set()
+        await save_task
+        await close_task
+        assert "s1" not in cp._pool
+
+        restarted = make_cp()
+        reader = kit.agent_session()
+        await restarted.pre_agent_execute(reader, None)
+        assert kit.contents(reader) == ["m0"]
+        await restarted.close()
+
+    async def test_concurrent_release_waits_for_inflight_worker_encode(self, make_cp, kit, monkeypatch):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        real_encode = engine_module.encode_line
+
+        def blocking_encode(env):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return real_encode(env)
+
+        cp = make_cp()
+        s = kit.agent_session()
+        await cp.pre_agent_execute(s, None)
+        kit.set_msgs(s, ["m0"])
+        await cp.save_agent_step(s, 0, query="q")
+        paths = resolve_session_files(cp.options.root, "s1")
+
+        monkeypatch.setattr(engine_module, "encode_line", blocking_encode)
+        kit.set_msgs(s, ["m0", "m1"])
+        save_task = asyncio.create_task(cp.save_agent_step(s, 1, query="q"))
+        await asyncio.wait_for(entered.wait(), 5)
+
+        release_task = asyncio.create_task(cp.release("s1"))
+        await asyncio.sleep(0)
+        assert not release_task.done()
+        assert paths.active.exists()
+        assert cp._pool["s1"].engine.is_open
+
+        release.set()
+        await save_task
+        await release_task
+        assert "s1" not in cp._pool
+        assert not paths.active.exists()
+
+    async def test_over_capacity_evict_skips_inflight_worker_encode_handle(self, make_cp, kit, monkeypatch):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        real_encode = engine_module.encode_line
+
+        def blocking_encode(env):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return real_encode(env)
+
+        cp = make_cp(max_open_handles=1, idle_timeout_seconds=None)
+        s1 = kit.agent_session(sid="s1")
+        await cp.pre_agent_execute(s1, None)
+        inflight_handle = cp._pool["s1"]
+
+        monkeypatch.setattr(engine_module, "encode_line", blocking_encode)
+        kit.set_msgs(s1, ["m0"])
+        save_task = asyncio.create_task(cp.save_agent_step(s1, 0, query="q"))
+        await asyncio.wait_for(entered.wait(), 5)
+
+        # Open a second session so len(_pool) == 2 > max_open_handles == 1 and _evict() runs.
+        monkeypatch.setattr(engine_module, "encode_line", real_encode)
+        s2 = kit.agent_session(sid="s2")
+        await cp.pre_agent_execute(s2, None)
+        await cp._evict()
+
+        # The in-flight s1 handle must remain open and identical in the pool.
+        assert cp._pool.get("s1") is inflight_handle
+        assert inflight_handle.engine.is_open
+
+        release.set()
+        await save_task
+        await cp.close()
+
+    async def test_workflow_multi_node_update_dict_insertion_order_preserved_with_offload(self, make_cp):
+        cp = make_cp()
+        wf = _wf_session()
+        # z_node updates before a_node; alphabetical reordering would corrupt final winner on commit.
+        NodeSession(wf, "z_node").state().update_global({"winner": "first"})
+        NodeSession(wf, "a_node").state().update_global({"winner": "last"})
+        await cp.graph_store().save("s1", wf.workflow_id(), _graph_state())
+        await cp.post_workflow_execute(wf, {TASK_STATUS_INTERRUPT: {"id": "n1"}}, None)
+        await cp.close()
+
+        restarted = make_cp()
+        resumed = _wf_session()
+        ui = InteractiveInput()
+        ui.update("n1", {"go": True})
+        await restarted.pre_workflow_execute(resumed, ui)
+        resumed.state().commit()
+        assert resumed.state().get_global("winner") == "last"
+        await restarted.close()

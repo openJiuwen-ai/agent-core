@@ -3,6 +3,7 @@
 
 import asyncio
 import os
+import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from openjiuwen.core.session.checkpointer.jsonl import engine as engine_module
 from openjiuwen.core.session.checkpointer.jsonl.codec import decode_line
 from openjiuwen.core.session.checkpointer.jsonl.engine import (
+    DEFAULT_MAX_SEGMENT_BYTES,
     SessionEngineBrokenError,
     SingleSessionJsonlEngine,
     SnapshotRequiredError,
@@ -53,9 +55,11 @@ class FakeClock:
 class TestConstruction:
     async def test_defaults(self, tmp_path):
         eng = SingleSessionJsonlEngine(tmp_path, "s1")
-        assert eng._max_segment_bytes == 1024 * 1024
+        assert DEFAULT_MAX_SEGMENT_BYTES == 8 * 1024 * 1024
+        assert eng._max_segment_bytes == 8 * 1024 * 1024
         assert eng._max_segment_events == 1000
         assert eng._fsync is True
+        assert eng._offload_encode is False
 
     @pytest.mark.parametrize("bad", [0, -1, 1.5, "1", True, None])
     async def test_bad_thresholds_rejected(self, tmp_path, bad):
@@ -638,3 +642,272 @@ class TestSingleWriterLock:
         env = await eng.append("agent", "c", "step", {"i": 1})
         assert env.seq == 1
         await eng.close()
+
+
+class TestSegmentThresholdCompatibility:
+    async def test_legacy_1mib_segment_recovers_cleanly_under_default_8mib(self, tmp_path):
+        # Write a legacy 1 MiB segment containing a snapshot plus >1 MiB net delta (<1000 events).
+        big_delta = "x" * (1024 * 1024 + 512)
+        async with make_engine(tmp_path, max_segment_bytes=1024 * 1024) as legacy:
+            await legacy.rotate_with_snapshot(lambda: {"entities": []})
+            await legacy.append("agent", "c", "step", {"blob": big_delta})
+            assert legacy.should_rotate() is True
+            expected_bytes = legacy.bytes_since_snapshot
+            expected_seq = legacy.next_seq
+
+        async with SingleSessionJsonlEngine(tmp_path, "s1", fsync=False) as current:
+            result = await current.read_and_recover()
+            assert len(result.records) == 2
+            assert result.records[1].payload == {"blob": big_delta}
+            assert current.next_seq == expected_seq
+            assert current.bytes_since_snapshot == expected_bytes
+            assert current.events_since_snapshot == 1
+            assert current.should_rotate() is False
+
+    async def test_8mib_segment_recovers_under_1mib_and_marks_should_rotate(self, tmp_path):
+        big_delta = "y" * (1024 * 1024 + 256)
+        async with SingleSessionJsonlEngine(tmp_path, "s1", fsync=False) as eng8:
+            await eng8.rotate_with_snapshot(lambda: {"entities": []})
+            await eng8.append("agent", "c", "step", {"blob": big_delta})
+            assert eng8.should_rotate() is False
+
+        async with make_engine(tmp_path, max_segment_bytes=1024 * 1024) as eng1:
+            result = await eng1.read_and_recover()
+            assert len(result.records) == 2
+            assert result.records[1].payload == {"blob": big_delta}
+            assert eng1.should_rotate() is True
+
+
+class TestOffloadEncode:
+    async def test_public_engine_captures_mutable_payload_on_event_loop(self, tmp_path, monkeypatch):
+        loop = asyncio.get_running_loop()
+        loop_tid = threading.get_ident()
+        encode_tids: list[int] = []
+        entered_write = asyncio.Event()
+        release_write = threading.Event()
+
+        real_build = engine_module.build_envelope
+        real_encode = engine_module.encode_line
+        real_append_sync = SingleSessionJsonlEngine._append_sync
+
+        def spy_build(*args, **kwargs):
+            encode_tids.append(threading.get_ident())
+            return real_build(*args, **kwargs)
+
+        def spy_encode(*args, **kwargs):
+            encode_tids.append(threading.get_ident())
+            return real_encode(*args, **kwargs)
+
+        def slow_append_sync(self, envelope, line):
+            loop.call_soon_threadsafe(entered_write.set)
+            assert release_write.wait(5)
+            return real_append_sync(self, envelope, line)
+
+        monkeypatch.setattr(engine_module, "build_envelope", spy_build)
+        monkeypatch.setattr(engine_module, "encode_line", spy_encode)
+        monkeypatch.setattr(SingleSessionJsonlEngine, "_append_sync", slow_append_sync)
+
+        async with make_engine(tmp_path) as eng:
+            await eng.read_and_recover()
+            payload = {"nested": [1]}
+            task = asyncio.create_task(eng.append("agent", "c", "step", payload))
+            await asyncio.wait_for(entered_write.wait(), 5)
+            payload["nested"].append(2)
+            release_write.set()
+            await task
+            assert encode_tids == [loop_tid, loop_tid]
+            assert read_frames(eng.paths.active)[0].payload == {"nested": [1]}
+
+    async def test_for_checkpointer_offloads_encode_for_append_and_rotate(self, tmp_path, monkeypatch):
+        loop_tid = threading.get_ident()
+        build_tids: list[int] = []
+        encode_tids: list[int] = []
+        builder_tids: list[int] = []
+
+        real_build = engine_module.build_envelope
+        real_encode = engine_module.encode_line
+
+        def spy_build(*args, **kwargs):
+            build_tids.append(threading.get_ident())
+            return real_build(*args, **kwargs)
+
+        def spy_encode(*args, **kwargs):
+            encode_tids.append(threading.get_ident())
+            return real_encode(*args, **kwargs)
+
+        monkeypatch.setattr(engine_module, "build_envelope", spy_build)
+        monkeypatch.setattr(engine_module, "encode_line", spy_encode)
+
+        async with SingleSessionJsonlEngine._for_checkpointer(tmp_path, "s1", fsync=False) as eng:
+            await eng.read_and_recover()
+            await eng.append("agent", "c", "step", {"k": "v"})
+
+            def snapshot_builder():
+                builder_tids.append(threading.get_ident())
+                return {"entities": [{"ns": "agent", "entity_id": "c", "snapshot": {"k": "v"}}]}
+
+            await eng.rotate_with_snapshot(snapshot_builder)
+
+        assert builder_tids == [loop_tid]
+        assert len(build_tids) == 2 and all(tid != loop_tid for tid in build_tids)
+        assert len(encode_tids) == 2 and all(tid != loop_tid for tid in encode_tids)
+
+    async def test_offloaded_and_inline_encode_produce_identical_bytes(self, tmp_path):
+        nested_payload = {"z_key": 1, "a_key": {"y_inner": "first", "b_inner": "second"}}
+        snap_payload = {"entities": [{"ns": "workflow", "entity_id": "wf", "snapshot": {"z": 1, "a": 2}}]}
+
+        dir_inline = tmp_path / "inline"
+        dir_offload = tmp_path / "offload"
+        async with SingleSessionJsonlEngine(dir_inline, "s1", fsync=False, clock=FakeClock(1733000000.0, 1.0)) as e1:
+            await e1.append("agent", "c", "step", nested_payload)
+            arch1 = await e1.rotate_with_snapshot(lambda: snap_payload)
+            await e1.append("agent", "c", "final", nested_payload)
+            active1 = e1.paths.active.read_bytes()
+            archive1 = arch1.read_bytes()
+
+        async with SingleSessionJsonlEngine._for_checkpointer(
+            dir_offload, "s1", fsync=False, clock=FakeClock(1733000000.0, 1.0)
+        ) as e2:
+            await e2.append("agent", "c", "step", nested_payload)
+            arch2 = await e2.rotate_with_snapshot(lambda: snap_payload)
+            await e2.append("agent", "c", "final", nested_payload)
+            active2 = e2.paths.active.read_bytes()
+            archive2 = arch2.read_bytes()
+
+        assert active1 == active2
+        assert archive1 == archive2
+
+    async def test_offloaded_executor_dispatch_counts(self, tmp_path, monkeypatch):
+        loop = asyncio.get_running_loop()
+        dispatches = {"n": 0}
+        real_run_in_executor = loop.run_in_executor
+
+        def counted(*args, **kwargs):
+            dispatches["n"] += 1
+            return real_run_in_executor(*args, **kwargs)
+
+        monkeypatch.setattr(loop, "run_in_executor", counted)
+
+        # Cold open + append = 2 dispatches (1 recover + 1 combined encode/append).
+        eng = SingleSessionJsonlEngine._for_checkpointer(tmp_path, "s1", fsync=False)
+        await eng.append("agent", "c", "step", {"i": 0})
+        assert dispatches["n"] == 2
+
+        # Hot append = 1 dispatch.
+        dispatches["n"] = 0
+        await eng.append("agent", "c", "step", {"i": 1})
+        assert dispatches["n"] == 1
+
+        # Hot rotate = 1 dispatch.
+        dispatches["n"] = 0
+        await eng.rotate_with_snapshot(lambda: {"entities": []})
+        assert dispatches["n"] == 1
+        await eng.close()
+
+    async def test_offloaded_clock_thread_affinity_and_archive_fallback_clock_count(self, tmp_path):
+        loop_tid = threading.get_ident()
+        clock_tids: list[int] = []
+        now = {"v": 1733000000.0}
+
+        def spy_clock() -> float:
+            clock_tids.append(threading.get_ident())
+            now["v"] += 1.0
+            return now["v"]
+
+        async with SingleSessionJsonlEngine._for_checkpointer(
+            tmp_path, "s1", fsync=False, clock=spy_clock
+        ) as eng:
+            await eng.read_and_recover()
+            await eng.append("agent", "c", "step", {"i": 0})
+            assert clock_tids == [loop_tid]
+
+            # Rotating a non-empty active calls clock on loop (snapshot ts) then worker (archive name).
+            clock_tids.clear()
+            await eng.rotate_with_snapshot(lambda: {"entities": []})
+            assert len(clock_tids) == 2
+            assert clock_tids[0] == loop_tid
+            assert clock_tids[1] != loop_tid
+            active_path = eng.paths.active
+
+        # Archive fallback with missing active calls clock once (on loop) for snapshot ts only.
+        active_path.unlink()
+        clock_tids.clear()
+        async with SingleSessionJsonlEngine._for_checkpointer(
+            tmp_path, "s1", fsync=False, clock=spy_clock
+        ) as eng2:
+            rec = await eng2.read_and_recover()
+            assert rec.from_archive is True
+            await eng2.rotate_with_snapshot(lambda: {"entities": []})
+            assert clock_tids == [loop_tid]
+
+    async def test_offloaded_encode_value_error_never_touches_disk_or_marks_broken(self, tmp_path, monkeypatch):
+        append_calls = {"n": 0}
+        rotate_calls = {"n": 0}
+        restore_calls = {"n": 0}
+
+        real_append = SingleSessionJsonlEngine._append_sync
+        real_rotate = SingleSessionJsonlEngine._rotate_sync
+        real_restore = SingleSessionJsonlEngine._restore_after_failed_write_sync
+
+        def spy_append(self, *args, **kwargs):
+            append_calls["n"] += 1
+            return real_append(self, *args, **kwargs)
+
+        def spy_rotate(self, *args, **kwargs):
+            rotate_calls["n"] += 1
+            return real_rotate(self, *args, **kwargs)
+
+        def spy_restore(self, *args, **kwargs):
+            restore_calls["n"] += 1
+            return real_restore(self, *args, **kwargs)
+
+        monkeypatch.setattr(SingleSessionJsonlEngine, "_append_sync", spy_append)
+        monkeypatch.setattr(SingleSessionJsonlEngine, "_rotate_sync", spy_rotate)
+        monkeypatch.setattr(SingleSessionJsonlEngine, "_restore_after_failed_write_sync", spy_restore)
+
+        async with SingleSessionJsonlEngine._for_checkpointer(tmp_path, "s1", fsync=False) as eng:
+            await eng.append("agent", "c", "step", {"ok": 1})
+            size_before = eng.paths.active.stat().st_size
+            seq_before = eng.next_seq
+            append_calls["n"] = 0
+
+            with pytest.raises(ValueError):
+                await eng.append("agent", "c", "step", {"bad": float("nan")})
+            assert append_calls["n"] == 0
+            assert restore_calls["n"] == 0
+            assert eng._broken is False
+            assert eng.next_seq == seq_before
+            assert eng.paths.active.stat().st_size == size_before
+
+            with pytest.raises(ValueError):
+                await eng.rotate_with_snapshot(lambda: {"bad": float("inf")})
+            assert rotate_calls["n"] == 0
+            assert eng._recovered is True
+            assert not eng.paths.snapshot_tmp.exists()
+            assert eng.paths.active.stat().st_size == size_before
+
+            # Also cover failure inside encode_line (after build_envelope succeeds).
+            def failing_encode(_envelope):
+                raise ValueError("forced encode_line failure")
+
+            monkeypatch.setattr(engine_module, "encode_line", failing_encode)
+            with pytest.raises(ValueError, match="forced encode_line failure"):
+                await eng.append("agent", "c", "step", {"ok": 2})
+            assert append_calls["n"] == 0
+            assert restore_calls["n"] == 0
+            assert eng._broken is False
+            assert eng.next_seq == seq_before
+            assert eng.paths.active.stat().st_size == size_before
+
+            with pytest.raises(ValueError, match="forced encode_line failure"):
+                await eng.rotate_with_snapshot(lambda: {"ok": 2})
+            assert rotate_calls["n"] == 0
+            assert eng._recovered is True
+            assert not eng.paths.snapshot_tmp.exists()
+            assert eng.paths.active.stat().st_size == size_before
+            monkeypatch.undo()
+
+            # Subsequent valid write succeeds cleanly.
+            env = await eng.append("agent", "c", "final", {"ok": 2})
+            assert env.seq == seq_before
+            assert len(read_frames(eng.paths.active)) == 2

@@ -173,7 +173,7 @@ Event-sourced JSONL checkpoint implementation that stores each session in its ow
 **Features**:
 
 - **Session-Level Independent Physical File Isolation**: Unlike default SQLite (where all sessions in a domain share a single `checkpoint.db` file and rely on logical key prefixes) or shared Redis (where sessions/tenants share the same physical instance and keyspace via logical key prefixes), `JsonlCheckpointer` assigns each session an independent physical file `<root>/<session_id>.jsonl` and lock file `<root>/<session_id>.lock`. This eliminates cross-session byte-lock contention and `sqlite3.OperationalError: disk I/O error` on cloud disks, NFS, and K8s PVCs. Multi-tenant deployments achieve physical isolation simply by assigning separate `root` directories per tenant
-- **Dual-Threshold Automatic Segment Rollover with `op="snapshot"` Baseline**: When net delta bytes appended after the segment's leading `op="snapshot"` event reach `max_segment_bytes` (default `1048576` = 1 MiB) OR the segment event count reaches `max_segment_events` (default `1000`), the active log is archived as `<session_id>.YYYYMMDD_HHMMSS.jsonl` (suffixing `_1`/`_2` on same-second collisions) and a fresh active file opens with a full-entity baseline snapshot event (`op="snapshot"`), keeping recovery bounded to the latest valid segment
+- **Dual-Threshold Automatic Segment Rollover with `op="snapshot"` Baseline**: When net delta bytes appended after the segment's leading `op="snapshot"` event reach `max_segment_bytes` (default `8388608` = 8 MiB) OR the segment event count reaches `max_segment_events` (default `1000`), the active log is archived as `<session_id>.YYYYMMDD_HHMMSS.jsonl` (suffixing `_1`/`_2` on same-second collisions) and a fresh active file opens with a full-entity baseline snapshot event (`op="snapshot"`), keeping recovery bounded to the latest valid segment
 - **JSON-First with Typed Safe Fallback & Tail Self-Healing**: Regular context and state remain human-readable JSON while non-JSON leaf objects (such as `InteractiveInput`, `ToolInterruptionState`, or exceptions in `GraphState`) automatically use typed fallback encoding. On crash recovery, incomplete lines or CRC32 mismatches are automatically truncated via `os.truncate` to the end of the last valid frame
 - **Cross-Platform Single-Writer Protection & Idle Handle Pool**: Uses `<root>/<session_id>.lock` with non-blocking exclusive locks (POSIX `fcntl.flock` / Windows `msvcrt.locking`) to reject duplicate opens of the same active `session_id`; includes an LRU and idle-timeout handle pool that releases OS file descriptors and locks without deleting on-disk data
 - **Built-in Auto-Registration**: Automatically registered when calling `CheckpointerFactory.create()` or `Runner.start()` with `type="jsonl"`, requiring no manual provider import
@@ -186,7 +186,7 @@ from openjiuwen.core.session.checkpointer import (
     CheckpointerConfig,
 )
 
-# Basic configuration (uses default 1 MiB / 1000-event thresholds and fsync=True)
+# Basic configuration (uses default 8 MiB / 1000-event thresholds and fsync=True)
 config = CheckpointerConfig(
     type="jsonl",
     conf={
@@ -200,7 +200,7 @@ config = CheckpointerConfig(
     type="jsonl",
     conf={
         "root": ".checkpoint",
-        "max_segment_bytes": 1048576,    # 1 MiB (net delta bytes after segment snapshot)
+        "max_segment_bytes": 8388608,    # 8 MiB (net delta bytes after segment snapshot)
         "max_segment_events": 1000,      # 1000 events (OR-triggered with byte threshold)
         "fsync": True,                   # Synchronous flush + os.fsync
         "max_open_handles": 128,         # Max open session handles in pool
@@ -217,7 +217,7 @@ checkpointer:
   type: jsonl
   conf:
     root: ".checkpoint/"          # Can also be overridden by CHECKPOINT_JSONL_ROOT
-    max_segment_bytes: 1048576    # 1 MiB (net delta bytes after segment snapshot)
+    max_segment_bytes: 8388608    # 8 MiB (net delta bytes after segment snapshot)
     max_segment_events: 1000      # 1000 events (OR-triggered with byte threshold)
     fsync: true
     max_open_handles: 128
@@ -229,7 +229,7 @@ checkpointer:
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `root` | `str \| Path` | Required | Root directory for JSONL checkpoint files (must not point to an existing regular file) |
-| `max_segment_bytes` | `int` | `1048576` (1 MiB) | Segment rollover byte threshold (positive integer, measured by net bytes after the segment `op="snapshot"`) |
+| `max_segment_bytes` | `int` | `8388608` (8 MiB) | Segment rollover byte threshold (positive integer, measured by net bytes after the segment `op="snapshot"`) |
 | `max_segment_events` | `int` | `1000` | Segment rollover event-count threshold (positive integer, OR-triggered with `max_segment_bytes`) |
 | `fsync` | `bool` | `True` | Whether to execute `flush + os.fsync` on every persisted write |
 | `max_open_handles` | `int` | `128` | Maximum open session handles retained in the in-process pool (positive integer; LRU evicts idle handles) |
@@ -453,7 +453,7 @@ runner_config.checkpointer_config = CheckpointerConfig(
     type="jsonl",
     conf={
         "root": ".checkpoint",
-        "max_segment_bytes": 1048576,  # Default 1 MiB (net delta after snapshot)
+        "max_segment_bytes": 8388608,  # Default 8 MiB (net delta after snapshot)
         "max_segment_events": 1000,    # Default 1000 events
         "fsync": True,
         "max_open_handles": 128,
