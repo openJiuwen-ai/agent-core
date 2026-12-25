@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-09-25'
+path_topic: browser-local-decision-loop
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_13_browser-local-decision-loop.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_13_browser-local-decision-loop.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 47556e98e06540b53dfb8af3771d8d5b5ef3ae56
+  migration_sha256: c2f1e2f326c625e135e958f140e350d5d4d2f407e82b157a8588a36362dda3d8
+- migration_source: .agents/agent-docs/features/harness/F_13_browser-local-decision-loop.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 47556e98e06540b53dfb8af3771d8d5b5ef3ae56
+  migration_sha256: c2f1e2f326c625e135e958f140e350d5d4d2f407e82b157a8588a36362dda3d8
+migration_source: .agents/agent-docs/features/harness/F_13_browser-local-decision-loop.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 47556e98e06540b53dfb8af3771d8d5b5ef3ae56
+migration_sha256: c2f1e2f326c625e135e958f140e350d5d4d2f407e82b157a8588a36362dda3d8
 ---
 
 # Browser local decision loop and shared observation lifecycle

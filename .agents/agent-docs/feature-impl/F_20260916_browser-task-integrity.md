@@ -10,12 +10,29 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: xiangxiaoneng@h-partners.com
+path_date: '2026-09-16'
+path_topic: browser-task-integrity
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_05_browser-task-integrity.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_05_browser-task-integrity.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: c56e6b2cb2d58d4743d0f9300e20a806cecbe4c5
+  migration_sha256: 2829ac021f655ffdfa1744b43ae0c6c7f9669ebaacd4d11a1175c52e36ed5ab8
+- migration_source: .agents/agent-docs/features/harness/F_05_browser-task-integrity.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: c56e6b2cb2d58d4743d0f9300e20a806cecbe4c5
+  migration_sha256: 2829ac021f655ffdfa1744b43ae0c6c7f9669ebaacd4d11a1175c52e36ed5ab8
+migration_source: .agents/agent-docs/features/harness/F_05_browser-task-integrity.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: c56e6b2cb2d58d4743d0f9300e20a806cecbe4c5
+migration_sha256: 2829ac021f655ffdfa1744b43ae0c6c7f9669ebaacd4d11a1175c52e36ed5ab8
 ---
 
 # F_05 Browser Task Integrity
 
 Current consolidated reference (reviewed 2026-09-21):
-[Browser subagent](../../../../docs/zh/2.开发指南/API文档/openjiuwen.harness/subagents/浏览器子智能体.md).
+[Browser subagent](../../../docs/zh/2.开发指南/API文档/openjiuwen.harness/subagents/浏览器子智能体.md).
 It covers the local implementation, including uncommitted changes. This feature
 record retains decisions and verification boundaries rather than duplicating
 the complete tool and lifecycle reference.
@@ -133,7 +150,7 @@ Verification must include raw MCP arrays, redirects, retained tabs, local DOM
 boundaries and false-completion cases as well as false-partial cases. Live-site
 latency and semantic accuracy are not guaranteed by these deterministic tests.
 
-See [F_06](F_06_browser-execution-and-completion.md) for the narrowed completion contract.
+See [F_06](F_20260922_browser-execution-and-completion.md) for the narrowed completion contract.
 
 ## Rejected Alternatives (Observation Repairs)
 

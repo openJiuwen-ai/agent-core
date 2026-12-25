@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-09-23'
+path_topic: browser-jev-policy
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_07_browser-jev-policy.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_07_browser-jev-policy.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 37b36c97a721b0cb0f13fb87214f1b84219dd894
+  migration_sha256: 1d1c2f6b65780a8cc9ab7afa913959386c916f1edb2e16181e9d92b94277cf5c
+- migration_source: .agents/agent-docs/features/harness/F_07_browser-jev-policy.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 37b36c97a721b0cb0f13fb87214f1b84219dd894
+  migration_sha256: 1d1c2f6b65780a8cc9ab7afa913959386c916f1edb2e16181e9d92b94277cf5c
+migration_source: .agents/agent-docs/features/harness/F_07_browser-jev-policy.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 37b36c97a721b0cb0f13fb87214f1b84219dd894
+migration_sha256: 1d1c2f6b65780a8cc9ab7afa913959386c916f1edb2e16181e9d92b94277cf5c
 ---
 
 # Browser Jev Policy with LLM Fallback
@@ -152,4 +169,4 @@ is covered by offline protocol and fallback tests, not a live credential check.
 
 ## 2026-09-23 后续变更
 
-本文为首次接入历史。持续回退、四种候选动作等现状已由 [F_08](F_08_browser-jev-handover.md) 的分段交接设计更新；当前契约见 S_05 / S_18。
+本文为首次接入历史。持续回退、四种候选动作等现状已由 [F_08](F_20260923_browser-jev-handover.md) 的分段交接设计更新；当前契约见 S_05 / S_18。

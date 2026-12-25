@@ -145,7 +145,7 @@ flowchart LR
 
 - [F_25 Adapter](../../../feature-impl/F_20260527_external-cli-hardening-and-gemini.md#adapterexternalcli_agentadapterspy)记录本设计涉及的 Gemini 子进程启动与带外 MCP 注册。
 - 源自 F_95 的通用 MemberRuntime 适配（原入口待配套交付） 记录早期外部成员运行时的事件投影和交互能力边界。
-- [F_08 Provider 自有模型映射](../../../features/harness/F_08_provider-owned-model-config.md#决策) 和 [F_09 认证回退能力](../../../features/harness/F_09_auth-fallback-as-a-protocol-capability.md#决策) 说明 Team 消费的公共能力，整份记录归属 [Harness 协议与 Provider 扩展](../D_20261109_1431_harness-protocol-and-providers/design.md)。
+- [F_08 Provider 自有模型映射](../../../feature-impl/F_20261012_provider-owned-model-config.md#决策) 和 [F_09 认证回退能力](../../../feature-impl/F_20261013_auth-fallback-as-a-protocol-capability.md#决策) 说明 Team 消费的公共能力，整份记录归属 [Harness 协议与 Provider 扩展](../D_20261109_1431_harness-protocol-and-providers/design.md)。
 - [OTel 轨迹采集设计](../../proposals/D_20260915_trajectory-observability-framework/design.md) 维护轨迹的公共语义。本文只承担外部成员的订阅和归属。
 
 ### 实施归属补充

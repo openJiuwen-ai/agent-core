@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-09-25'
+path_topic: browser-model-usage-summary
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_14_browser-model-usage-summary.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_14_browser-model-usage-summary.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 5ad6c60cfb42d7fd7e8310fa0f49c0eb63d9eefb
+  migration_sha256: 3a084267c3ff53085f5626fa2bd6a68498408cb587e4284f57260dca5caece33
+- migration_source: .agents/agent-docs/features/harness/F_14_browser-model-usage-summary.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 5ad6c60cfb42d7fd7e8310fa0f49c0eb63d9eefb
+  migration_sha256: 3a084267c3ff53085f5626fa2bd6a68498408cb587e4284f57260dca5caece33
+migration_source: .agents/agent-docs/features/harness/F_14_browser-model-usage-summary.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 5ad6c60cfb42d7fd7e8310fa0f49c0eb63d9eefb
+migration_sha256: 3a084267c3ff53085f5626fa2bd6a68498408cb587e4284f57260dca5caece33
 ---
 
 # Browser model usage at task completion

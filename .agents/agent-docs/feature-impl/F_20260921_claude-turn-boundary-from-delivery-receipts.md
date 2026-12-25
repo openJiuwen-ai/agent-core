@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-21'
+path_topic: claude-turn-boundary-from-delivery-receipts
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_05_claude-turn-boundary-from-delivery-receipts.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_05_claude-turn-boundary-from-delivery-receipts.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 5b455d10b6725d908804247ab7d12a8a4496ccb8
+  migration_sha256: 7d1927f3725a3f50bf47e1147c94cfd99c34aa8b17ef48e6da56920685599940
+- migration_source: .agents/agent-docs/features/harness/F_05_claude-turn-boundary-from-delivery-receipts.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 5b455d10b6725d908804247ab7d12a8a4496ccb8
+  migration_sha256: 7d1927f3725a3f50bf47e1147c94cfd99c34aa8b17ef48e6da56920685599940
+migration_source: .agents/agent-docs/features/harness/F_05_claude-turn-boundary-from-delivery-receipts.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 5b455d10b6725d908804247ab7d12a8a4496ccb8
+migration_sha256: 7d1927f3725a3f50bf47e1147c94cfd99c34aa8b17ef48e6da56920685599940
 ---
 
 # F_05 Claude Turn Boundaries from Delivery Receipts

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-10-13'
+path_topic: hot-replacing-installed-providers
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_10_hot-replacing-installed-providers.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_10_hot-replacing-installed-providers.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 80cc2535cb49e4966f34e6b92666af6ffbd03565
+  migration_sha256: fcab490c7ace4e513e435aa2128d82082c8b9afa1d84a360bc57bac400a67a2d
+- migration_source: .agents/agent-docs/features/harness/F_10_hot-replacing-installed-providers.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 80cc2535cb49e4966f34e6b92666af6ffbd03565
+  migration_sha256: fcab490c7ace4e513e435aa2128d82082c8b9afa1d84a360bc57bac400a67a2d
+migration_source: .agents/agent-docs/features/harness/F_10_hot-replacing-installed-providers.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 80cc2535cb49e4966f34e6b92666af6ffbd03565
+migration_sha256: fcab490c7ace4e513e435aa2128d82082c8b9afa1d84a360bc57bac400a67a2d
 ---
 
 # 已安装 provider 的热替换：按 RECORD 指纹重新导入

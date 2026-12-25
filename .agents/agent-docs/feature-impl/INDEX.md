@@ -480,6 +480,30 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_01_ask-user-otel-events](F_20260901_ask-user-otel-events.md) | F | F_01 ask_user 跨中断 OTel 事件 | alan_cheng | 待核实 |
+| [F_01_task-scoped-web-research](F_20260908_task-scoped-web-research.md) | F | F_01 任务级 Web 检索配置 | l_x_d | 待核实 |
+| [F_02_configured-paid-search](F_20260909_configured-paid-search.md) | F | F_02 Configured Paid Search | m056838700 | 待核实 |
+| [F_02_genai-semconv-tool-spans](F_20260903_genai-semconv-tool-spans.md) | F | GenAI 工具 Span 标准化 | alan_cheng | 待核实 |
+| [F_03_harness-providers-and-manifest-factory](F_20260909_harness-providers-and-manifest-factory.md) | F | Harness Providers、DeepAgent IO Adapter 与 Manifest 工厂 | alan_cheng | 待核实 |
+| [F_04_authoritative-terminal-stream](F_20260915_authoritative-terminal-stream.md) | F | F_04 Authoritative Terminal Stream | m056838700 | 待核实 |
+| [F_04_tool-result-llm-rendering](F_20260916_tool-result-llm-rendering.md) | F | 工具结果面向模型的纯文本渲染 | alan_cheng | 待核实 |
+| [F_05_browser-task-integrity](F_20260916_browser-task-integrity.md) | F | F_05 Browser Task Integrity | m056838700 | 待核实 |
+| [F_05_claude-turn-boundary-from-delivery-receipts](F_20260921_claude-turn-boundary-from-delivery-receipts.md) | F | F_05 Claude Turn Boundaries from Delivery Receipts | alan_cheng | 待核实 |
+| [F_06_browser-execution-and-completion](F_20260922_browser-execution-and-completion.md) | F | Browser Execution and Completion Boundaries | m056838700 | 待核实 |
+| [F_06_opt-in-stream-task-lifecycle](F_20260928_persistent-agent-construction-and-isolation_opt-in-stream-task-lifecycle.md) | F | F_06 可选流式后台任务生命周期 | 待确认 | 待核实 |
+| [F_07_browser-jev-policy](F_20260923_browser-jev-policy.md) | F | Browser Jev Policy with LLM Fallback | 待确认 | 待核实 |
+| [F_07_session-checkpointer-injection](F_20261007_persistent-agent-execution-and-confirmation_harness-session-checkpointer-injection.md) | F | F_07 Session 级 checkpointer 注入 | 待确认 | 待核实 |
+| [F_07_third-party-harness-provider-packages](F_20261010_third-party-harness-provider-packages.md) | F | 第三方 Harness Provider 包：entry point 发现与生成 skill | alan_cheng | 待核实 |
+| [F_08_browser-jev-handover](F_20260923_browser-jev-handover.md) | F | Browser Jev Segmented Handover | 待确认 | 待核实 |
+| [F_08_provider-owned-model-config](F_20261012_provider-owned-model-config.md) | F | Provider 自有的模型映射：`ModelChoice` + `model_config` | alan_cheng | 待核实 |
+| [F_09_auth-fallback-as-a-protocol-capability](F_20261013_auth-fallback-as-a-protocol-capability.md) | F | 认证回退做成协议能力：`AUTH_FALLBACK` + 骨架统一流程 | alan_cheng | 待核实 |
+| [F_09_browser-runtime-phase-contract](F_20260924_browser-runtime-phase-contract.md) | F | Browser runtime phase contracts and verified handover | 待确认 | 待核实 |
+| [F_10_browser-runtime-simplification](F_20260924_browser-runtime-simplification.md) | F | Browser runtime simplification and shared execution facts | 待确认 | 待核实 |
+| [F_10_hot-replacing-installed-providers](F_20261013_hot-replacing-installed-providers.md) | F | 已安装 provider 的热替换：按 RECORD 指纹重新导入 | alan_cheng | 待核实 |
+| [F_11_browser-p0-closure](F_20260924_browser-p0-closure.md) | F | Browser P0 closure after runtime simplification | 待确认 | 待核实 |
+| [F_12_browser-jev-shared-observation](F_20260924_browser-jev-shared-observation.md) | F | Shared observation and bounded Jev coverage after September 24 replay | 待确认 | 待核实 |
+| [F_13_browser-local-decision-loop](F_20260925_browser-local-decision-loop.md) | F | Browser local decision loop and shared observation lifecycle | 待确认 | 待核实 |
+| [F_14_browser-model-usage-summary](F_20260925_browser-model-usage-summary.md) | F | Browser model usage at task completion | 待确认 | 待核实 |
 | [F_20261027_1810_ttse-plugin-runtime](F_20261027_1810_ttse-plugin-runtime.md) | F | TTSE 插件构造上下文与关闭生命周期 | xinyang_bali | 无独立 D：用户确认执行外部 TTSE Rail 插件适配方案，原文位于 D:/files/自演进/方案/ttse适配code agent。 |
 | [F_20261103_0928_model-group-routed-model](F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
 | [F_20261104_1720_tool-execution-environment](F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |

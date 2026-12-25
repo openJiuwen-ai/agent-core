@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: xiangxiaoneng@h-partners.com
+path_date: '2026-09-15'
+path_topic: authoritative-terminal-stream
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_04_authoritative-terminal-stream.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_04_authoritative-terminal-stream.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 559f62a50a9bb8d2533dadf39c8fdf5ff7dd9caa
+  migration_sha256: d23bed45d32825fc67f23010a2c866177f89e2f0ef6e3c35609e6b01adeb4567
+- migration_source: .agents/agent-docs/features/harness/F_04_authoritative-terminal-stream.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 559f62a50a9bb8d2533dadf39c8fdf5ff7dd9caa
+  migration_sha256: d23bed45d32825fc67f23010a2c866177f89e2f0ef6e3c35609e6b01adeb4567
+migration_source: .agents/agent-docs/features/harness/F_04_authoritative-terminal-stream.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 559f62a50a9bb8d2533dadf39c8fdf5ff7dd9caa
+migration_sha256: d23bed45d32825fc67f23010a2c866177f89e2f0ef6e3c35609e6b01adeb4567
 ---
 
 # F_04 Authoritative Terminal Stream

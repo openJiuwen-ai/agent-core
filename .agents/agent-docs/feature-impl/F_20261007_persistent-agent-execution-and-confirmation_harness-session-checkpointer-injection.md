@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-10-07'
+path_topic: persistent-agent-execution-and-confirmation_harness-session-checkpointer-injection
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_07_session-checkpointer-injection.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_07_session-checkpointer-injection.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 759e8a23d1b18d4e445cd08d5c715cf3f09702bc
+  migration_sha256: 9ef7b23ffd248471e87982a3d86ba8241bdde527898252e1aed829a76138dde8
+- migration_source: .agents/agent-docs/features/harness/F_07_session-checkpointer-injection.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 759e8a23d1b18d4e445cd08d5c715cf3f09702bc
+  migration_sha256: 9ef7b23ffd248471e87982a3d86ba8241bdde527898252e1aed829a76138dde8
+migration_source: .agents/agent-docs/features/harness/F_07_session-checkpointer-injection.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 759e8a23d1b18d4e445cd08d5c715cf3f09702bc
+migration_sha256: 9ef7b23ffd248471e87982a3d86ba8241bdde527898252e1aed829a76138dde8
 ---
 
 # F_07 Session 级 checkpointer 注入
@@ -20,7 +37,7 @@ design_note: 历史设计关联待核实，不等同于没有关联设计
 | 负责人 | Song Haoran |
 | 测试基线 | 新增 5 项单测；回归 6609 passed、44 skipped（harness、core single_agent / runner / session、agent 全量单测） |
 | 范围 | `openjiuwen/core/session/agent.py`（`Session`、`create_agent_session`）、`openjiuwen/core/session/checkpointer/`（新增 `NoopCheckpointer` 并导出） |
-| 关联 | [Persistent Agent 详细架构设计](../../persistent_agent/docs/designs/persistent-agent-architecture.md) §7.8；Persistent [F_05](../../persistent_agent/docs/features/F_05_execution-entries.md)（PA-05） |
+| 关联 | [Persistent Agent 详细架构设计](../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-architecture.md) §7.3；Persistent [F_05](../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md)（PA-05） |
 
 ## 背景与决策
 
