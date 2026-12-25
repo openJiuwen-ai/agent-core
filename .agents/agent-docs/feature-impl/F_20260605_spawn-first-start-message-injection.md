@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-05'
+path_topic: spawn-first-start-message-injection
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_33_spawn-first-start-message-injection.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_33_spawn-first-start-message-injection.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 9232d36ca2d03f1536759cc83400bdfaaf7ebf11
+  migration_sha256: 7460ca5b4f01e773ea686bb40d89619bc9a3b9fc975da261d2065d75e3979334
+- migration_source: .agents/agent-docs/features/agent_teams/F_33_spawn-first-start-message-injection.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 9232d36ca2d03f1536759cc83400bdfaaf7ebf11
+  migration_sha256: 7460ca5b4f01e773ea686bb40d89619bc9a3b9fc975da261d2065d75e3979334
+migration_source: .agents/agent-docs/features/agent_teams/F_33_spawn-first-start-message-injection.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 9232d36ca2d03f1536759cc83400bdfaaf7ebf11
+migration_sha256: 7460ca5b4f01e773ea686bb40d89619bc9a3b9fc975da261d2065d75e3979334
 ---
 
 # spawn 只在首启注入初始消息，recover/resume 不再自动 send

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-05'
+path_topic: swarmflow-worker-teamharness-and-run-once
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_36_swarmflow-worker-teamharness-and-run-once.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_36_swarmflow-worker-teamharness-and-run-once.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: a37bbbab8350341b4c1afbeea780288c1b7ad411
+  migration_sha256: 6e0718e825863486120fcfcc9aa5bbc4426ae0119f39b19afedcb87e5f45a6aa
+- migration_source: .agents/agent-docs/features/agent_teams/F_36_swarmflow-worker-teamharness-and-run-once.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: a37bbbab8350341b4c1afbeea780288c1b7ad411
+  migration_sha256: 6e0718e825863486120fcfcc9aa5bbc4426ae0119f39b19afedcb87e5f45a6aa
+migration_source: .agents/agent-docs/features/agent_teams/F_36_swarmflow-worker-teamharness-and-run-once.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: a37bbbab8350341b4c1afbeea780288c1b7ad411
+migration_sha256: 6e0718e825863486120fcfcc9aa5bbc4426ae0119f39b19afedcb87e5f45a6aa
 ---
 
 # F_36 swarmflow worker 改用 TeamHarness + TeamHarness.run_once 非流式接口

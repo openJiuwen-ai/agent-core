@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-22'
+path_topic: async-tool-control-and-spill
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_41_async-tool-control-and-spill.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_41_async-tool-control-and-spill.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 71e36d779eb47a56cff81fdcbcc1bc8f67f6c082
+  migration_sha256: 951308573d33c17da6b254cdcd0a7e67bed90497e54a53974de4d47c8b4bcde6
+- migration_source: .agents/agent-docs/features/agent_teams/F_41_async-tool-control-and-spill.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 71e36d779eb47a56cff81fdcbcc1bc8f67f6c082
+  migration_sha256: 951308573d33c17da6b254cdcd0a7e67bed90497e54a53974de4d47c8b4bcde6
+migration_source: .agents/agent-docs/features/agent_teams/F_41_async-tool-control-and-spill.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 71e36d779eb47a56cff81fdcbcc1bc8f67f6c082
+migration_sha256: 951308573d33c17da6b254cdcd0a7e67bed90497e54a53974de4d47c8b4bcde6
 ---
 
 # 异步工具框架路线一：统一 ID + 管控工具 + 磁盘溢写（DAB）

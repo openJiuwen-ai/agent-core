@@ -126,13 +126,13 @@ Leader 轮末正常进入空闲时，由 `_reconcile_member_startup()` 聚合检
 - [F_125 专家目录与成员登记](../../../feature-impl/F_20261020_team-expert-catalog-and-spawn.md)
 - [F_81 AgentTemplate 快照加载](../../../features/agent_teams/F_81_agent-template-snapshot-loading.md) 对应成员重建时的快照解析、基础 Rail 初始化和模板热挂载。
 - [F_84 创建任务后启动与轮末补偿](../../../features/agent_teams/F_84_task-creation-starts-members.md)
-- [spawn 只在首启注入初始消息，recover/resume 不再自动 send](../../../features/agent_teams/F_33_spawn-first-start-message-injection.md)。首启占位符移除、空 query 门控与重启避免重放。将私有 prompt 作为首启 query 属于历史阶段，当前使用身份上下文。
-- F_33 的[「关键洞察」](../../../features/agent_teams/F_33_spawn-first-start-message-injection.md#关键洞察消除特殊情况)和[「决策」第 1–3 项](../../../features/agent_teams/F_33_spawn-first-start-message-injection.md#决策)说明占位消息撤除、空 query 门控与恢复时避免重放的沿革。首启注入私有 prompt 属于当时的实现。
+- [spawn 只在首启注入初始消息，recover/resume 不再自动 send](../../../feature-impl/F_20260605_spawn-first-start-message-injection.md)。首启占位符移除、空 query 门控与重启避免重放。将私有 prompt 作为首启 query 属于历史阶段，当前使用身份上下文。
+- F_33 的[「关键洞察」](../../../feature-impl/F_20260605_spawn-first-start-message-injection.md#关键洞察消除特殊情况)和[「决策」第 1–3 项](../../../feature-impl/F_20260605_spawn-first-start-message-injection.md#决策)说明占位消息撤除、空 query 门控与恢复时避免重放的沿革。首启注入私有 prompt 属于当时的实现。
 
 章节背景与消费侧引用
 
 - [F_22 AgentTemplate 卡片与异步加载器](../../../features/harness/F_22_agent-template-card-and-async-loader.md#决策) 曾直接登记在本设计，现归[Harness 装配 D 的资源加载小节](../D_20261113_0933_agent-assembly/design.md#agenttemplate-卡片与资源加载)。Team 的消费范围见 §5.1。目录浏览读取卡片，按需从磁盘登记时加载完整模板、渲染人设并固化配置快照。已装配进绑定组的成员登记时复用已有配置和快照。
-- F_49 的[「决策」第 1、5 项](../../../features/agent_teams/F_49_member-desc-prompt-split-and-spec-unification.md#决策)说明 `desc` 与 `prompt` 的用途区分，以及 DB 私有 prompt 移出首启消息。现行注入位置见 §5.3。
+- F_49 的[「决策」第 1、5 项](../../../feature-impl/F_20260703_member-desc-prompt-split-and-spec-unification.md#决策)说明 `desc` 与 `prompt` 的用途区分，以及 DB 私有 prompt 移出首启消息。现行注入位置见 §5.3。
 
 历史记录引用 swarm-design-docs 的 `SDD-0032`。当前检出与本地 Git 历史中未找到原设计正文，本 D 按现行代码与已保存的 F 梳理设计。 本地合入 `9ad4b9837` 的主题包含 `SDD-0032`，并包含 F_22 对应的卡片加载提交 `e896b9e3f` 与 F_125 对应的专家目录提交 `6f70f6b74`。
 

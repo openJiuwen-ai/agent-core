@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-07'
+path_topic: reassign-via-revoke-event-and-one-active-claim
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_54_reassign-via-revoke-event-and-one-active-claim.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_54_reassign-via-revoke-event-and-one-active-claim.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: afb0f81ca0f72efc3ae009d8ea16010159a60ada
+  migration_sha256: fbadc901f232da1888afa64a4322176596ef4481acc132ea41b2aebe0b0b49a4
+- migration_source: .agents/agent-docs/features/agent_teams/F_54_reassign-via-revoke-event-and-one-active-claim.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: afb0f81ca0f72efc3ae009d8ea16010159a60ada
+  migration_sha256: fbadc901f232da1888afa64a4322176596ef4481acc132ea41b2aebe0b0b49a4
+migration_source: .agents/agent-docs/features/agent_teams/F_54_reassign-via-revoke-event-and-one-active-claim.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: afb0f81ca0f72efc3ae009d8ea16010159a60ada
+migration_sha256: fbadc901f232da1888afa64a4322176596ef4481acc132ea41b2aebe0b0b49a4
 ---
 
 # 基于 TASK_REVOKED 事件的任务改派 + 一成员一活跃认领

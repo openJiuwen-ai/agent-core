@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-23'
+path_topic: swarmflow-pause-resume
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_43_swarmflow-pause-resume.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_43_swarmflow-pause-resume.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 1e70f2a21cd5235f51a9f62e77a3fe0505a7f29e
+  migration_sha256: af65f2730d40525b8191fe7a802946a67bce2add8427bb0ec565a86969282c4e
+- migration_source: .agents/agent-docs/features/agent_teams/F_43_swarmflow-pause-resume.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 1e70f2a21cd5235f51a9f62e77a3fe0505a7f29e
+  migration_sha256: af65f2730d40525b8191fe7a802946a67bce2add8427bb0ec565a86969282c4e
+migration_source: .agents/agent-docs/features/agent_teams/F_43_swarmflow-pause-resume.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 1e70f2a21cd5235f51a9f62e77a3fe0505a7f29e
+migration_sha256: af65f2730d40525b8191fe7a802946a67bce2add8427bb0ec565a86969282c4e
 ---
 
 # Swarmflow 真实 pause/resume 中断恢复

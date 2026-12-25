@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-06'
+path_topic: external-cli-inbound-xml-and-tag-notice-relocation
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_51_external-cli-inbound-xml-and-tag-notice-relocation.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_51_external-cli-inbound-xml-and-tag-notice-relocation.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 82cc2f4f1f34ac9c86e524f0f71bd5033f0cdf8a
+  migration_sha256: d9b4f8816e35a38ad5bcc6600c38d45f673ea1274ff7e1ca45ed32bae4afe1d0
+- migration_source: .agents/agent-docs/features/agent_teams/F_51_external-cli-inbound-xml-and-tag-notice-relocation.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 82cc2f4f1f34ac9c86e524f0f71bd5033f0cdf8a
+  migration_sha256: d9b4f8816e35a38ad5bcc6600c38d45f673ea1274ff7e1ca45ed32bae4afe1d0
+migration_source: .agents/agent-docs/features/agent_teams/F_51_external-cli-inbound-xml-and-tag-notice-relocation.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 82cc2f4f1f34ac9c86e524f0f71bd5033f0cdf8a
+migration_sha256: d9b4f8816e35a38ad5bcc6600c38d45f673ea1274ff7e1ca45ed32bae4afe1d0
 ---
 
 # 外部 CLI 入站渲染统一为 XML + tag 说明就近归属 build_team_static_sections

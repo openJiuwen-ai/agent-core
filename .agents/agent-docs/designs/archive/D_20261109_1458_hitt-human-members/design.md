@@ -155,15 +155,15 @@ Avatar 通过纯文本回复控制者。团队 `user` 是 Leader 侧委托人的
 - [F_73 控制者通道与团队 user 分离（F_20261107_1732_agent-teams-avatar-controller-channel-separation）](../../../features/agent_teams/F_73_avatar-controller-channel-separation.md)。覆盖 Avatar 控制者的输入标记、回复通道和团队代发边界。
 - [F_111 被动人类成员（F_20261107_1732_agent-teams-passive-human-member）](../../../feature-impl/F_20260911_passive-human-member.md)。覆盖无 Avatar 的成员登记、通知与受限工具透传。
 
-- [HITT 契约/名册按生命周期拆分 + 补完 HITT/Bridge 外置化](../../../features/agent_teams/F_50_hitt-contract-roster-split-and-finish-md-externalization.md)。静态契约和动态名册首次拆分的历史实施，包含 HITT/Bridge 模板外置。独立名册是过渡形态。
-- [统一成员名册 + 团队 section 全静态化](../../../features/agent_teams/F_52_unify-member-roster-and-static-sections.md)。统一名册、HITT 契约静态化和 Bridge 自契约分离的实施。现行动态名册投递另见成员上下文 D。
+- [HITT 契约/名册按生命周期拆分 + 补完 HITT/Bridge 外置化](../../../feature-impl/F_20260703_hitt-contract-roster-split-and-finish-md-externalization.md)。静态契约和动态名册首次拆分的历史实施，包含 HITT/Bridge 模板外置。独立名册是过渡形态。
+- [统一成员名册 + 团队 section 全静态化](../../../feature-impl/F_20260706_unify-member-roster-and-static-sections.md)。统一名册、HITT 契约静态化和 Bridge 自契约分离的实施。现行动态名册投递另见成员上下文 D。
 
 ### 按章节引用
 
 以下是上述 F_50、F_52 直接历史实施的章节定位，不是仅作背景的外部记录。F_50 的 HITT 契约/名册首次拆分、F_52 的统一名册及静态契约均归本 D；独立名册只代表历史过渡形态。
 
-- [F_50 HITT 契约与名册的首次拆分](../../../features/agent_teams/F_50_hitt-contract-roster-split-and-finish-md-externalization.md#d1team_hitt-按信息生命周期拆成契约--名册) 说明静态规则与动态成员状态分离的历史依据。
-- [F_52 统一名册及人类角色标记](../../../features/agent_teams/F_52_unify-member-roster-and-static-sections.md#d1统一名册--human-标记删-team_hitt_roster) 与 [HITT 契约静态化](../../../features/agent_teams/F_52_unify-member-roster-and-static-sections.md#d3hitt-契约静态化_sync_dynamic_sections-不碰-builder) 说明现行统一名册和按能力装配的来源。
+- [F_50 HITT 契约与名册的首次拆分](../../../feature-impl/F_20260703_hitt-contract-roster-split-and-finish-md-externalization.md#d1team_hitt-按信息生命周期拆成契约--名册) 说明静态规则与动态成员状态分离的历史依据。
+- [F_52 统一名册及人类角色标记](../../../feature-impl/F_20260706_unify-member-roster-and-static-sections.md#d1统一名册--human-标记删-team_hitt_roster) 与 [HITT 契约静态化](../../../feature-impl/F_20260706_unify-member-roster-and-static-sections.md#d3hitt-契约静态化_sync_dynamic_sections-不碰-builder) 说明现行统一名册和按能力装配的来源。
 
 ### 实施归属补充
 

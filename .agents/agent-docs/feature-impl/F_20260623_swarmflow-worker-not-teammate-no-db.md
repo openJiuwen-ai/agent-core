@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-06-23'
+path_topic: swarmflow-worker-not-teammate-no-db
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_44_swarmflow-worker-not-teammate-no-db.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_44_swarmflow-worker-not-teammate-no-db.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 43dd93a14b2f56cbf0bb55c66293563a99c192b5
+  migration_sha256: 401c1d0c0060c6e28c5511ca09b5689de7cf8a8e03e160e9b0ac13f8fc629e2f
+- migration_source: .agents/agent-docs/features/agent_teams/F_44_swarmflow-worker-not-teammate-no-db.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 43dd93a14b2f56cbf0bb55c66293563a99c192b5
+  migration_sha256: 401c1d0c0060c6e28c5511ca09b5689de7cf8a8e03e160e9b0ac13f8fc629e2f
+migration_source: .agents/agent-docs/features/agent_teams/F_44_swarmflow-worker-not-teammate-no-db.md
+migration_revision: f704d9171679e26ad0f4462956efea6c3bc51d86
+migration_blob: 43dd93a14b2f56cbf0bb55c66293563a99c192b5
+migration_sha256: 401c1d0c0060c6e28c5511ca09b5689de7cf8a8e03e160e9b0ac13f8fc629e2f
 ---
 
 # Swarmflow Worker 不是 Teammate：移除 DB roster 写入与 team_backend 注入
