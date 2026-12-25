@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-03'
+path_topic: genai-semconv-tool-spans
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_02_genai-semconv-tool-spans.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_02_genai-semconv-tool-spans.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 16e73118f1894ce363044d2da666183b7ebe5803
+  migration_sha256: 509a495c05b2f01c307884920c85c874a58ef3d6d1c45614f0936116175454c8
+- migration_source: .agents/agent-docs/features/harness/F_02_genai-semconv-tool-spans.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 16e73118f1894ce363044d2da666183b7ebe5803
+  migration_sha256: 509a495c05b2f01c307884920c85c874a58ef3d6d1c45614f0936116175454c8
+migration_source: .agents/agent-docs/features/harness/F_02_genai-semconv-tool-spans.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 16e73118f1894ce363044d2da666183b7ebe5803
+migration_sha256: 509a495c05b2f01c307884920c85c874a58ef3d6d1c45614f0936116175454c8
 ---
 
 # GenAI 工具 Span 标准化

@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-01'
+path_topic: ask-user-otel-events
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_01_ask-user-otel-events.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_01_ask-user-otel-events.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: ae4f49c1e2c2f52e4962ee610cb867d5a10cea5d
+  migration_sha256: 5fe3690f7e7ef68d7180ac35de5df329759db1df0b5fc287099e61269165cada
+- migration_source: .agents/agent-docs/features/harness/F_01_ask-user-otel-events.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: ae4f49c1e2c2f52e4962ee610cb867d5a10cea5d
+  migration_sha256: 5fe3690f7e7ef68d7180ac35de5df329759db1df0b5fc287099e61269165cada
+migration_source: .agents/agent-docs/features/harness/F_01_ask-user-otel-events.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: ae4f49c1e2c2f52e4962ee610cb867d5a10cea5d
+migration_sha256: 5fe3690f7e7ef68d7180ac35de5df329759db1df0b5fc287099e61269165cada
 ---
 
 # F_01 ask_user 跨中断 OTel 事件

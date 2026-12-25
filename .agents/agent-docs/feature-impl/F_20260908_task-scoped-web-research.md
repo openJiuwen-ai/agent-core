@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: linxiangda@huawei.com
+path_date: '2026-09-08'
+path_topic: task-scoped-web-research
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_01_task-scoped-web-research.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_01_task-scoped-web-research.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 35bd6e57383670c4ac0f1e608ff216adb8e160b7
+  migration_sha256: e650fd82de637e27ec530bd68e6a854d15f0b3dd79a3aa07fcde2e19ea507e04
+- migration_source: .agents/agent-docs/features/harness/F_01_task-scoped-web-research.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 35bd6e57383670c4ac0f1e608ff216adb8e160b7
+  migration_sha256: e650fd82de637e27ec530bd68e6a854d15f0b3dd79a3aa07fcde2e19ea507e04
+migration_source: .agents/agent-docs/features/harness/F_01_task-scoped-web-research.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 35bd6e57383670c4ac0f1e608ff216adb8e160b7
+migration_sha256: e650fd82de637e27ec530bd68e6a854d15f0b3dd79a3aa07fcde2e19ea507e04
 ---
 
 # F_01 任务级 Web 检索配置

@@ -69,4 +69,4 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 ## 11. 参考与交接
 
 - 实施记录 [渐进式工具发现元数据](../../../features/harness/F_23_progressive-tool-discovery-metadata.md)。
-- 实施记录 [工具结果面向模型的纯文本渲染](../../../features/harness/F_04_tool-result-llm-rendering.md)。
+- 实施记录 [工具结果面向模型的纯文本渲染](../../../feature-impl/F_20260916_tool-result-llm-rendering.md)。

@@ -111,7 +111,7 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 
 同一绑定不允许并发重入；不同实例的工具 owner 和流管理器隔离。取消不得在 Session commit 已进入 finalization 后再次破坏其收尾；外部进程是否退出不由这个接缝保证。
 
-通用 DeepAgent 的 `stream_task_lifecycle` 默认是 `None`。Persistent 构造时注入实例级管理器，DeepAgent 在单轮流中把它传给 ReAct，由 ReAct 登记本轮原生模型生产者。流关闭或取消会等待这些生产者退出，已进入收尾的生产者只等待完成。`abort` 请求停止并等待已登记的生产者，调用占用由 `stream_bound` 退出时释放。关联范围限于本绑定的单轮流及其原生收尾。 [DeepAgent 单轮流](../../../../../openjiuwen/harness/deep_agent.py) · [Persistent 调用绑定](../../../../../openjiuwen/harness/persistent_agent/execution/binding.py) · [Harness F_06 可选流式后台任务生命周期](../../../features/harness/F_06_opt-in-stream-task-lifecycle.md#背景与决策)
+通用 DeepAgent 的 `stream_task_lifecycle` 默认是 `None`。Persistent 构造时注入实例级管理器，DeepAgent 在单轮流中把它传给 ReAct，由 ReAct 登记本轮原生模型生产者。流关闭或取消会等待这些生产者退出，已进入收尾的生产者只等待完成。`abort` 请求停止并等待已登记的生产者，调用占用由 `stream_bound` 退出时释放。关联范围限于本绑定的单轮流及其原生收尾。 [DeepAgent 单轮流](../../../../../openjiuwen/harness/deep_agent.py) · [Persistent 调用绑定](../../../../../openjiuwen/harness/persistent_agent/execution/binding.py) · [Harness F_06 可选流式后台任务生命周期](../../../feature-impl/F_20260928_persistent-agent-construction-and-isolation_opt-in-stream-task-lifecycle.md#背景与决策)
 
 ### 5.4 代码职责与接口定位
 

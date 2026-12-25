@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-09-16'
+path_topic: tool-result-llm-rendering
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_04_tool-result-llm-rendering.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_04_tool-result-llm-rendering.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 518217d8ecd5892740fa925fca7d01f0e5389560
+  migration_sha256: ad1c7998b93b21234af9551c2ae8a2e1020e69dc6d2345e19aa6703bfc674e2b
+- migration_source: .agents/agent-docs/features/harness/F_04_tool-result-llm-rendering.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 518217d8ecd5892740fa925fca7d01f0e5389560
+  migration_sha256: ad1c7998b93b21234af9551c2ae8a2e1020e69dc6d2345e19aa6703bfc674e2b
+migration_source: .agents/agent-docs/features/harness/F_04_tool-result-llm-rendering.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 518217d8ecd5892740fa925fca7d01f0e5389560
+migration_sha256: ad1c7998b93b21234af9551c2ae8a2e1020e69dc6d2345e19aa6703bfc674e2b
 ---
 
 # 工具结果面向模型的纯文本渲染

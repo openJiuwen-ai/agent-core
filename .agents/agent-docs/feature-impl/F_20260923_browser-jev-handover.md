@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-09-23'
+path_topic: browser-jev-handover
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_08_browser-jev-handover.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_08_browser-jev-handover.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 92f0930379ffdba3ab020f19b43637c12128b863
+  migration_sha256: 19e732f3e5dfde5d5d4158e5521b3e1680deb8f5b099edb95c94eff40249fc60
+- migration_source: .agents/agent-docs/features/harness/F_08_browser-jev-handover.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 92f0930379ffdba3ab020f19b43637c12128b863
+  migration_sha256: 19e732f3e5dfde5d5d4158e5521b3e1680deb8f5b099edb95c94eff40249fc60
+migration_source: .agents/agent-docs/features/harness/F_08_browser-jev-handover.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 92f0930379ffdba3ab020f19b43637c12128b863
+migration_sha256: 19e732f3e5dfde5d5d4158e5521b3e1680deb8f5b099edb95c94eff40249fc60
 ---
 
 # Browser Jev Segmented Handover

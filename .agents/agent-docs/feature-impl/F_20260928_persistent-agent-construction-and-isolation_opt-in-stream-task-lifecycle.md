@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-09-28'
+path_topic: persistent-agent-construction-and-isolation_opt-in-stream-task-lifecycle
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_06_opt-in-stream-task-lifecycle.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_06_opt-in-stream-task-lifecycle.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 39e406f27336241f411c941dade10c798770113c
+  migration_sha256: 75d47608dcdefaa706acf642ca121cfc1426a4944ade8689ee667020e7e7f0cd
+- migration_source: .agents/agent-docs/features/harness/F_06_opt-in-stream-task-lifecycle.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 39e406f27336241f411c941dade10c798770113c
+  migration_sha256: 75d47608dcdefaa706acf642ca121cfc1426a4944ade8689ee667020e7e7f0cd
+migration_source: .agents/agent-docs/features/harness/F_06_opt-in-stream-task-lifecycle.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: 39e406f27336241f411c941dade10c798770113c
+migration_sha256: 75d47608dcdefaa706acf642ca121cfc1426a4944ade8689ee667020e7e7f0cd
 ---
 
 # F_06 可选流式后台任务生命周期

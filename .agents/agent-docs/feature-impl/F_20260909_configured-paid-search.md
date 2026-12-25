@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: xiangxiaoneng@h-partners.com
+path_date: '2026-09-09'
+path_topic: configured-paid-search
+path_date_note: 原稿 .agents/agent-docs/features/harness/F_02_configured-paid-search.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/harness/F_02_configured-paid-search.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: ab9dab2f04377cf2dda3342e019e59e87185f66b
+  migration_sha256: b7abe4ec02f013bcc8d18413575a662de6bc2be6bfde1a75e820e8c81a8f1c62
+- migration_source: .agents/agent-docs/features/harness/F_02_configured-paid-search.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: ab9dab2f04377cf2dda3342e019e59e87185f66b
+  migration_sha256: b7abe4ec02f013bcc8d18413575a662de6bc2be6bfde1a75e820e8c81a8f1c62
+migration_source: .agents/agent-docs/features/harness/F_02_configured-paid-search.md
+migration_revision: 145dcabde753bd53a2cfc0bb004e2265c40e5209
+migration_blob: ab9dab2f04377cf2dda3342e019e59e87185f66b
+migration_sha256: b7abe4ec02f013bcc8d18413575a662de6bc2be6bfde1a75e820e8c81a8f1c62
 ---
 
 # F_02 Configured Paid Search
