@@ -106,14 +106,20 @@ class SessionConfig(BaseModel):
         """
         parts = []
 
-        # Get all fields with their values, excluding unset fields if necessary
-        for field_name, field_value in self.model_dump().items():
+        # Iterate over declared fields with getattr() instead of model_dump():
+        # model_dump() flattens nested models into plain dicts, so the nested
+        # generate_key() delegation below would never be reached.
+        for field_name in type(self).model_fields:
+            field_value = getattr(self, field_name)
             if field_value is None:
                 continue
 
-            # Recursively generate key for connector pool config
-            if field_name == 'connector_pool_config' and hasattr(field_value, 'generate_key'):
-                parts.append(f"{field_value.generate_key()}")
+            # Recursively generate key for nested configuration models, so that
+            # their own key rules (sorted extend_params, lowercase booleans, ...)
+            # are honored instead of relying on the dict repr.
+            nested_generate_key = getattr(field_value, "generate_key", None)
+            if callable(nested_generate_key):
+                parts.append(f"{field_name}:{nested_generate_key()}")
                 continue
 
             # Handle complex types (dict/list) by sorting their items
