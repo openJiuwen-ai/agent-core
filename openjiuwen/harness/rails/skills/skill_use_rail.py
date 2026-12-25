@@ -5,9 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import itertools
-import json
 import os
 import time
 import uuid
@@ -20,15 +18,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Un
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
-from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.tool import ToolExposure
 from openjiuwen.core.foundation.tool.base import Tool, ToolCard
 from openjiuwen.core.foundation.tool.mcp.base import (
     McpServerConfig,
-    mcp_model_tool_name,
-    mcp_model_tool_prefix,
 )
 from openjiuwen.core.runner.callback import AbortError
-from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
 from openjiuwen.core.single_agent.skills.skill_manager import Skill, parse_include_tools
 from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
@@ -50,30 +45,35 @@ from openjiuwen.harness.rails._multimodal import (
     build_read_image_multimodal_resolver,
 )
 from openjiuwen.harness.rails.skills.skill_lifecycle_events import (
-    ROOT_SKILL_FILE,
-    _tool_call_succeeded,
     is_skill_complete_call,
-    normalize_relative_file_path,
 )
 from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter, starts_skill_front_matter
 from openjiuwen.harness.tools import BashTool, ReadFileTool, ListSkillTool, SkillTool
 from openjiuwen.harness.tools.base_tool import ToolOutput
-from openjiuwen.harness.tools.tool_discovery.tool_call import RelayedToolOutput, ToolCallTool
+from openjiuwen.harness.tools.tool_discovery.tool_call import ToolCallTool
 from openjiuwen.agent_evolving.checkpointing import EvolutionStore
 
-# Interop constants with ProgressiveToolRail, read-only: when progressive tool
-# is also active, its ``tool_call`` relay and session authorization state are
-# shared surfaces. Importing the constants couples us to their names only —
-# progressive is NOT required to be enabled for skill-gated disclosure.
-try:
-    from openjiuwen.harness.rails.progressive_tool_rail import (
-        _DISCOVERED_TOOLS_KEY as _PROGRESSIVE_DISCOVERED_KEY,
-        _NESTED_TOOL_CALL_KEY as _PROGRESSIVE_NESTED_KEY,
-    )
-except Exception:  # pragma: no cover - defensive: progressive module restructure
-    _PROGRESSIVE_DISCOVERED_KEY = None
-    _PROGRESSIVE_NESTED_KEY = None
+# The skill-gated tool disclosure mechanics live in the collaborator module;
+# re-export the module-level constant names so tests (and any external
+# references) that import them keep working against this module's namespace.
+from openjiuwen.harness.rails.skills.skill_disclosure import (  # noqa: E402,F401
+    _DISCLOSED_SKILL_TOOLS_KEY,
+    _INTERCEPT_EXEMPT_TOOL_NAMES,
+    _PROGRESSIVE_DISCOVERED_KEY,
+    _PROGRESSIVE_NESTED_KEY,
+    _SKILL_RELAY_NESTED_KEY,
+    GovernedNames,
+    SkillToolDisclosure,
+    _extract_ability_names,
+    completed_skill_name as _completed_skill_name_fn,
+    is_governed_tool_name as _is_governed_tool_name_fn,
+    is_relay_dispatched as _is_relay_dispatched_fn,
+    parse_tool_args as _parse_tool_args_fn,
+    reject_tool_call as _reject_tool_call_fn,
+    relayed_result as _relayed_result_fn,
+    skill_name_from_tool_args as _skill_name_from_tool_args_fn,
+)
 
 # Per-task skill name for tool-call attribution.
 # ContextVar is a same-task fast path; session state is the cross-tool source of
@@ -92,116 +92,29 @@ _SKILL_TOOL_NAME = "skill_tool"
 
 # Marks a tool call dispatched by this rail's own ``tool_call`` relay, so the
 # direct-call interception lets the nested execution through.
-_SKILL_RELAY_NESTED_KEY = "__skill_relay_nested_tool_call__"
-
-# Tool names the direct-call interception never applies to: the skill
-# lifecycle tools themselves and the relay wrapper.
-_INTERCEPT_EXEMPT_TOOL_NAMES = frozenset({"skill_tool", "skill_complete", "tool_call"})
+# (_SKILL_RELAY_NESTED_KEY and the intercept-exempt names are re-exported from
+# the skill_disclosure collaborator above.)
 
 # Attribute a co-mounted SysOperationRail(allow_shell=False) sets on the agent
-# so this rail's fallback bash registration defers to that policy (the string
-# mirrors SysOperationRail.SHELL_DISABLED_ATTR without a module-level import,
-# which would make skills depend on sys_operation).
-_SHELL_DISABLED_ATTR = "_sys_operation_shell_disabled"
+# so this rail's fallback bash registration defers to that policy. Reuses the
+# upstream constant directly (SysOperationRail is imported above).
+_SHELL_DISABLED_ATTR = SysOperationRail.SHELL_DISABLED_ATTR
 
-# Module-level MCP server lease registry (cross-rail reference counting).
-#
-# A server_id created by one rail is routinely *reused* by another rail that
-# configures the same server (identity match → reuse). Without counting the
-# reusers, the creator's uninit would remove the shared registration out
-# from under them. The registry tracks, per server_id, the weak set of rails
-# currently holding a lease — a rail joins at ensure (create OR reuse), and
-# drops at uninit/release; weak references mean a rail that dies without
-# uninit still leaves the count. Removal happens only when the last lease
-# drops. A per-server asyncio lock serializes ensure/release so concurrent
-# rails cannot both observe "not registered" and double-claim the creation.
-_MCP_SERVER_LEASES: "weakref.WeakKeyDictionary[SkillUseRail, Set[str]]" = None  # type: ignore[assignment]
-_MCP_SERVER_LOCKS: Dict[str, asyncio.Lock] = {}
-
-# server_ids whose resource-layer registration was created BY A RAIL (via
-# ``_ensure_skill_mcp_servers``), as opposed to pre-existing registrations
-# owned by ``config.mcps`` or other agents. Only rail-created registrations
-# are ever removed by the lease-aware release path: a reuser of an external
-# registration drops its lease but never removes what it did not create.
-# Discarded on removal; entries for servers dropped by the process-wide
-# release() linger boundedly.
-_MCP_RAIL_CREATED: Set[str] = set()
-
-
-def _mcp_server_lock(server_id: str) -> asyncio.Lock:
-    """The serialization lock for one server_id's lease operations."""
-    lock = _MCP_SERVER_LOCKS.get(server_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _MCP_SERVER_LOCKS[server_id] = lock
-    return lock
-
-
-def _acquire_mcp_server_lease(rail: "SkillUseRail", server_id: str) -> bool:
-    """Add *rail* to the server's lease holders; True when it is the first.
-
-    The WeakKeyDictionary is keyed by rail with the set of leased server_ids
-    as the value, so one rail holds leases on all its servers in one entry.
-    """
-    import weakref
-
-    global _MCP_SERVER_LEASES
-    if _MCP_SERVER_LEASES is None:
-        _MCP_SERVER_LEASES = weakref.WeakKeyDictionary()
-    leased = _MCP_SERVER_LEASES.get(rail)
-    if leased is None:
-        leased = set()
-        _MCP_SERVER_LEASES[rail] = leased
-    is_new = server_id not in leased
-    leased.add(server_id)
-    return is_new
-
-
-def _release_mcp_server_lease(rail: "SkillUseRail", server_id: str) -> bool:
-    """Drop *rail*'s lease on the server; True when no holder remains."""
-    if _MCP_SERVER_LEASES is None:
-        # Registry never used (legacy path): conservatively report the last
-        # holder so the caller's release still removes the registration.
-        return True
-    leased = _MCP_SERVER_LEASES.get(rail)
-    if leased is not None:
-        leased.discard(server_id)
-        if not leased:
-            try:
-                del _MCP_SERVER_LEASES[rail]
-            except KeyError:
-                pass
-    # True when no OTHER rail still holds a lease on this server_id.
-    for other_ids in _MCP_SERVER_LEASES.values():
-        if server_id in other_ids:
-            return False
-    return True
-
-# Session state key holding disclosed skill tools, as a JSON-encoded mapping
-# ``{skill_name: [model-facing tool name, ...]}``. JSON keeps tool names that
-# contain dots from being split into nested paths by session state.
-_DISCLOSED_SKILL_TOOLS_KEY = "skill_disclosed_tools"
+# The MCP server lease lifecycle lives in the collaborator module; re-export
+# the module-level registry names so tests (and any external references) that
+# reset them keep working against this module's namespace. The registry
+# objects themselves are shared by identity — mutable set/dict semantics.
+from openjiuwen.harness.rails.skills.mcp_lease import (  # noqa: E402,F401
+    _MCP_RAIL_CREATED,
+    _MCP_SERVER_LOCKS,
+    McpServerLeaseManager,
+    _mcp_server_lock,
+)
 
 # Shared with SkillManager (the other Skill production path) so both fill
 # ``Skill.include_tools`` with the same contract; the private alias keeps
 # this module's historical import surface.
 _parse_include_tools = parse_include_tools
-
-
-def _extract_ability_names(tools: Any) -> List[str]:
-    """Model-facing names from resolver output (Tool / ToolCard / str items)."""
-    if tools is None:
-        return []
-    items = tools if isinstance(tools, (list, tuple)) else [tools]
-    names: List[str] = []
-    for item in items:
-        if isinstance(item, str):
-            name = item.strip()
-        else:
-            name = str(getattr(getattr(item, "card", None), "name", "") or getattr(item, "name", "") or "").strip()
-        if name:
-            names.append(name)
-    return names
 
 
 def _read_session_current_skill_name(session: Any) -> Optional[str]:
@@ -451,10 +364,13 @@ class SkillUseRail(DeepAgentRail):
 
         # Skill-gated MCP tool disclosure. Servers listed here are owned by
         # this rail: connection at the resource layer, execution at the
-        # ability layer, visibility only after skill activation.
-        self._mcp_servers: List[McpServerConfig] = [
-            item for item in (mcp_servers or []) if item is not None
-        ]
+        # ability layer, visibility only after skill activation. The
+        # resource-layer lifecycle lives in the ``McpServerLeaseManager``
+        # collaborator; the properties below keep the rail's historical
+        # attribute surface pointing at the manager's state.
+        self._mcp_lease = McpServerLeaseManager(
+            [item for item in (mcp_servers or []) if item is not None], owner=self
+        )
         # Skill-gated disclosure sources, in the deepagents ``tools=`` shape:
         # a per-name resolver callable, or a list of tool instances
         # (registered at init, disclosed by name). Tool *names* are not
@@ -498,50 +414,26 @@ class SkillUseRail(DeepAgentRail):
         # Tool cards this rail registered for instance-form skill_tools,
         # mapped from tool name to the exact stored card (uninit ownership).
         self._owned_skill_tool_cards: Dict[str, ToolCard] = {}
-        # server_id -> underlying (unprefixed) MCP tool names, filled after
-        # the resource-layer registration refreshes the schemas.
-        self._mcp_underlying_names: Dict[str, Set[str]] = {}
-        self._mcp_registration_done: bool = False
+        # The tool_call relay instance this rail registered (governance mode),
+        # kept so ``before_invoke`` can re-bind it after ProgressiveToolRail's
+        # init refresh-overwrites the ability (see F3 unified-relay contract).
+        self._tool_call_relay: Optional[ToolCallTool] = None
         # server_name values whose ability entry this rail added itself; only
         # those are removed again on uninit so a server shared with
         # ``config.mcps`` is never torn down from under its other owner.
         self._mcp_ability_added: Set[str] = set()
-        # server_id values whose *resource-layer* registration (connection +
-        # schema cache) this rail itself brought up; used for ownership
-        # bookkeeping (the creator of the registration).
-        self._mcp_resource_added: Set[str] = set()
-        # server_id values this rail holds a *lease* on — created OR reused.
-        # The resource-layer release path runs over these: the lease check
-        # inside ``_release_mcp_server_ids`` keeps a shared registration
-        # alive while any other rail still leases it, and the LAST holder
-        # to leave (creator or reuser) performs the removal.
-        self._mcp_leased_ids: Set[str] = set()
         # Last allowlist applied per owned server_id — drives the
         # "widened since last sync" signal for MCP card materialization.
         self._last_applied_allowlists: Dict[str, frozenset] = {}
-        # A release scheduled by ``uninit`` that has not run yet: the task
-        # handle and the ids it will release (snapshotted at schedule time,
-        # so a re-init before the task runs cancels it and re-claims the ids
-        # instead of letting a late task tear down freshly re-registered
-        # resources).
-        self._mcp_release_task: Optional["asyncio.Task[None]"] = None
-        self._scheduled_release_ids: Set[str] = set()
         # Ability manager captured at init; the allowlist cap is applied
         # through it once skills (and their include_tools) are known.
         self._governance_ability_manager: Any = None
-        # Sessionless fallback store for the disclosed-tools map, used when
-        # the run has no session state to persist into.
-        self._disclosed_without_session: Dict[str, List[str]] = {}
-        # Per-invocation sessionless disclosure slots, keyed by the invoke's
-        # ModelContext id with a strong reference kept alongside the slot
-        # (a live entry can never be hit by id reuse). Popped at the invoke
-        # boundaries; an invoke that skips both boundaries leaves a bounded
-        # leak until the rail is dropped.
-        self._disclosed_by_context: Dict[int, Tuple[Any, Dict[str, List[str]]]] = {}
-        # server_id -> underlying tool name -> {"description", "parameters"}.
-        # Filled when the resource-layer registration refreshes the schemas;
-        # feeds the schema appendix the skill activation returns to the model.
-        self._mcp_tool_schemas: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # Skill-gated tool disclosure collaborator: owns the sessionless
+        # disclosed-tools state and implements the relay / interception /
+        # pruning mechanics (delegated from this rail's thin wrappers).
+        self._disclosure = SkillToolDisclosure(
+            self, current_skill_name_fn=get_current_skill_name
+        )
 
         # Cache loaded skills across invokes.
         self._skill_cache: Dict[str, Skill] = {}
@@ -596,6 +488,106 @@ class SkillUseRail(DeepAgentRail):
         # is a process deploy knob, not a per-request setting.
         self._last_full_refresh_ts: Optional[float] = None
         self._skill_refresh_ttl_s = _read_skill_refresh_ttl()
+
+    # ------------------------------------------------------------------
+    # MCP lease delegation properties (historical attribute surface)
+    # ------------------------------------------------------------------
+
+    @property
+    def _mcp_servers(self) -> List[McpServerConfig]:
+        """The owned server configs (delegates to the lease manager)."""
+        return self._mcp_lease.mcp_servers
+
+    @_mcp_servers.setter
+    def _mcp_servers(self, value: List[McpServerConfig]) -> None:
+        self._mcp_lease.mcp_servers = list(value or [])
+
+    @property
+    def _mcp_underlying_names(self) -> Dict[str, Set[str]]:
+        """server_id -> underlying tool names (delegates to the manager)."""
+        return self._mcp_lease.underlying_names
+
+    @property
+    def _mcp_tool_schemas(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """server_id -> name -> schema (delegates to the manager)."""
+        return self._mcp_lease.tool_schemas
+
+    @property
+    def _mcp_resource_added(self) -> Set[str]:
+        """server_ids this rail created at the resource layer."""
+        return self._mcp_lease.created
+
+    @property
+    def _mcp_leased_ids(self) -> Set[str]:
+        """server_ids this rail holds a lease on (created OR reused)."""
+        return self._mcp_lease.leased
+
+    @property
+    def _mcp_registration_done(self) -> bool:
+        """Whether the resource-layer ensure fully succeeded once."""
+        return self._mcp_lease.registration_done
+
+    # ------------------------------------------------------------------
+    # Skill-gated disclosure delegation properties (historical surface)
+    # ------------------------------------------------------------------
+
+    @property
+    def _disclosed_without_session(self) -> Dict[str, List[str]]:
+        """Sessionless disclosed-tools fallback (delegates to the collaborator)."""
+        return self._disclosure.disclosed_without_session
+
+    @_disclosed_without_session.setter
+    def _disclosed_without_session(self, value: Dict[str, List[str]]) -> None:
+        self._disclosure.disclosed_without_session = dict(value or {})
+
+    @property
+    def _disclosed_by_context(self) -> Dict[int, Tuple[Any, Dict[str, List[str]]]]:
+        """Context-keyed sessionless disclosure slots (collaborator state)."""
+        return self._disclosure.disclosed_by_context
+
+    # ------------------------------------------------------------------
+    # Public read-only view for the SkillToolDisclosure collaborator
+    # (G.CLS.11: cross-class protected access goes through this surface)
+    # ------------------------------------------------------------------
+
+    @property
+    def owned_mcp_servers(self) -> List[McpServerConfig]:
+        """The MCP servers this rail owns for skill-gated disclosure."""
+        return self._mcp_servers
+
+    @property
+    def owned_mcp_underlying_names(self) -> Dict[str, Set[str]]:
+        """server_id -> underlying tool names of the owned MCP servers."""
+        return self._mcp_underlying_names
+
+    @property
+    def owned_mcp_tool_schemas(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """server_id -> underlying name -> schema of the owned MCP servers."""
+        return self._mcp_tool_schemas
+
+    @property
+    def skill_tool_resolver(self) -> Optional[Callable[..., Any]]:
+        """The ``skill_tools`` resolver callable, or None in list form."""
+        return self._skill_tool_resolver
+
+    @property
+    def skill_tool_instances(self) -> List[Any]:
+        """The instance-form skill tools governed by this rail.
+
+        The live list (the init-time conflict prune removes entries in
+        place), so a collaborator reading it always sees the current set.
+        """
+        return self._skill_tool_instances
+
+    @property
+    def skill_tool_instance_names(self) -> Set[str]:
+        """Model-facing names of the instance-form skill tools."""
+        return self._skill_tool_instance_names
+
+    @property
+    def skill_cache(self) -> Dict[str, Skill]:
+        """The cross-invoke skill scan cache (name -> Skill)."""
+        return self._skill_cache
 
     @property
     def skills_meta(self) -> List[Skill]:
@@ -880,11 +872,12 @@ class SkillUseRail(DeepAgentRail):
             prev_disabled = set(self.disabled_skills)
             self._override_discovery_signature = discovery_sig
             try:
-                # The walk (resolve/iterdir/stat) is off-loaded so a slow or
-                # large skill library cannot block the event loop; the
-                # override bracket stays sound because the await completes
-                # before the finally clears it.
-                full_sig = await asyncio.to_thread(self._build_skills_snapshot_signature)
+                # The disk walk already happened off-loop in
+                # ``_refresh_skills_incrementally`` (via
+                # ``_discover_with_signature``); the override feeds that
+                # snapshot here so the subclass's visibility decisions run
+                # on the event loop, not on a worker thread.
+                full_sig = self._build_skills_snapshot_signature()
             finally:
                 self._override_discovery_signature = None
             if self.enabled_skills != prev_enabled or self.disabled_skills != prev_disabled:
@@ -910,17 +903,17 @@ class SkillUseRail(DeepAgentRail):
             otherwise, with the cache, its order and the discovery snapshot
             that produced it committed together.
         """
-        roots = self._normalize_skill_dirs(self.skills_dir)
+        # Off-load the recursive directory walk (normalize + iterdir/stat +
+        # snapshot) as one trio so none of it blocks the event loop; the
+        # snapshot is the exact disk view this scan is based on, and a later
+        # signature walk must not describe files this scan never loaded.
+        roots, discovered, discovered_snapshot = await asyncio.to_thread(self._discover_with_signature)
+        # The walk awaited: if a newer scan started, or the backend was
+        # rebound, nothing this walk produced may be published.
+        if not self._scan_still_current(scan):
+            return False
         if not roots:
             raise ValueError("skills_dir is empty")
-
-        # Off-load the recursive directory walk (iterdir/is_file/stat) so a
-        # slow or large skill library cannot block the event loop.
-        discovered = await asyncio.to_thread(self._discover_skill_dirs, roots)
-        # The exact snapshot the loads below are based on. The disk can move
-        # while a read is awaited, and a signature walked later would then
-        # describe files this scan never loaded.
-        discovered_snapshot = self._snapshot_signature(discovered)
         # One consistent view of the cache for the whole scan: what a newer
         # scan commits meanwhile is not this scan's to reuse.
         reuse_cache = self.enable_cache and self._cached_read_scope == scan.read_scope
@@ -1050,10 +1043,7 @@ class SkillUseRail(DeepAgentRail):
         # servers stay alive: cancel the pending task and re-claim the ids, so
         # a later uninit still releases them (and the late task cannot drop
         # the freshly re-registered resources).
-        reclaimed = self._cancel_pending_mcp_release()
-        if reclaimed:
-            self._mcp_resource_added |= reclaimed
-            self._mcp_leased_ids |= reclaimed
+        self._mcp_lease.reset_for_reinit()
         # Cached descriptions are localized (``description_<lang>``). The
         # builder is already assigned here (DeepAgent pushes it onto pending
         # rails before init), so a language switch is detected by tracking the
@@ -1185,6 +1175,17 @@ class SkillUseRail(DeepAgentRail):
             tool_name = str(getattr(tool_card, "name", "") or "")
             if not tool_name:
                 continue
+            # Governed tools stay out of ProgressiveToolRail's deferred catalog
+            # (BM25 / tool_search) and past its direct-call interception: mark
+            # the card DIRECT + declared so the ability manager's exposure
+            # policy respects it instead of deferring it under
+            # ``progressive_tool_enabled``, and progressive's ``before_tool_call``
+            # lets the nested relay execution through (DIRECT passes). The
+            # per-call ``_filter_undisclosed_skill_tools`` still keeps the name
+            # out of the static tools array, and the direct-call interception
+            # still blocks bare (non-relay) calls.
+            tool_card.exposure = ToolExposure.DIRECT
+            tool_card.set_exposure_declared(True)
             existing_card = ability_manager.get(tool_name)
             if existing_card is not None:
                 if existing_card is tool_card or str(getattr(existing_card, "id", "")) == str(
@@ -1233,9 +1234,25 @@ class SkillUseRail(DeepAgentRail):
         # relay once the listing skill is activated. Register the relay with
         # our own dispatch callback — ToolCallTool is a generic shell whose
         # execution callback is injected, so no ProgressiveToolRail instance
-        # or enablement is required. When progressive tool is also active and
-        # registered its own relay first, that relay serves both channels
-        # (ours authorizes through the shared session keys it reads).
+        # or enablement is required.
+        #
+        # Unified-relay contract (F3 plan A): ``AbilityManager.add_ability``
+        # rewrites every stateful tool's ``card.id`` to
+        # ``f"{card.name}_{owner_id}"`` and, on a same-id re-add, refreshes
+        # the binding to the newest instance (the ``refreshed_tool`` branch)
+        # — it does NOT dedup-skip. Both this rail (priority 95) and
+        # ProgressiveToolRail (priority 90) register a ToolCallTool under
+        # ``tool_call``; init runs in descending priority, so this rail
+        # registers first but ProgressiveToolRail's later init
+        # refresh-overwrites the binding to its ``_call_discovered_tool``.
+        # ``before_invoke`` re-binds ``tool_call`` back to this rail's relay
+        # (ProgressiveToolRail does not re-register in before_invoke), and
+        # this rail's ``relay_tool`` authorizes skill-disclosed names AND
+        # unions ProgressiveToolRail's discovered-tools session key, so it
+        # serves both channels. ``relay_tool`` also sets ProgressiveToolRail's
+        # nested flag so ordinary DEFERRED tools dispatched through it still
+        # pass ProgressiveToolRail's ``before_tool_call``. The instance is
+        # kept on ``self._tool_call_relay`` for the before_invoke re-bind.
         if self._skill_tool_governance_enabled() and ability_manager.get("tool_call") is None:
             relay = ToolCallTool(
                 call_tool=self._relay_skill_tool,
@@ -1244,14 +1261,13 @@ class SkillUseRail(DeepAgentRail):
             )
             # Meta tool is always directly callable; mark explicitly so a
             # progressive registration policy cannot hide the relay itself.
-            from openjiuwen.core.foundation.tool import ToolExposure
-
             relay.card.exposure = ToolExposure.DIRECT
             relay.card.set_exposure_declared(True)
             try:
                 result = ability_manager.add_ability(relay.card, relay)
                 if getattr(result, "added", False):
                     self._owned_skill_tool_cards["tool_call"] = relay.card
+                    self._tool_call_relay = relay
             except Exception as exc:
                 logger.warning(
                     "[SkillUseRail] failed to register the tool_call relay: %s",
@@ -1369,50 +1385,13 @@ class SkillUseRail(DeepAgentRail):
             self._mcp_ability_added.clear()
 
         # Release the resource-layer registrations this rail holds a lease on
-        # (created OR reused). ``remove_mcp_server`` is async while this hook
-        # is synchronous, so the release runs as a background task; without a
-        # running loop the host's explicit ``release_skill_mcp_servers()``
-        # (or the process-wide ``Runner.resource_mgr.release()``) is the
-        # fallback. The lease check inside ``_release_mcp_server_ids`` keeps
-        # shared registrations alive while other rails still lease them —
-        # the LAST holder to leave performs the removal. Registrations this
-        # rail neither created nor leased (config.mcps / other agents) are
-        # never touched. The ids are snapshotted *here*, at schedule time: if
-        # the rail is re-initialized before the task runs, ``init`` cancels it
-        # and re-claims the ids, so a late task can never tear down freshly
-        # re-registered resources.
-        if self._mcp_leased_ids:
-            def _log_release_failure(task: "asyncio.Task[None]") -> None:
-                if task.cancelled():
-                    return
-                exc = task.exception()
-                if exc is not None:
-                    logger.warning(
-                        "[SkillUseRail] background release of rail-owned MCP servers failed: %s",
-                        exc,
-                    )
-            try:
-                loop = asyncio.get_running_loop()
-                self._scheduled_release_ids = set(self._mcp_leased_ids)
-                self._mcp_leased_ids.clear()
-                self._mcp_resource_added.clear()
-                release_task = loop.create_task(
-                    self._release_mcp_server_ids(sorted(self._scheduled_release_ids))
-                )
-                self._mcp_release_task = release_task
-                release_task.add_done_callback(_log_release_failure)
-            except RuntimeError:
-                # No running loop: keep the ids in ``_mcp_leased_ids`` —
-                # a later explicit ``release_skill_mcp_servers()`` picks them
-                # up.
-                logger.debug(
-                    "[SkillUseRail] no running loop at uninit; resource-layer MCP "
-                    "release deferred to release_skill_mcp_servers()/release()"
-                )
+        # (created OR reused) — delegated to the lease manager, which
+        # snapshots the ids at schedule time, cancels and re-claims them on a
+        # re-init, and never touches external (config.mcps) registrations.
+        self._mcp_lease.schedule_background_release()
         # A later re-init re-registers the resource layer and re-reads the
         # tool schemas for the (possibly changed) server set.
-        self._mcp_registration_done = False
-        self._mcp_underlying_names.clear()
+        self._mcp_lease.mark_registration_stale()
 
     async def refresh_skill_prompt(self, ctx: AgentCallbackContext) -> None:
         """Regenerate the skills system prompt.
@@ -1461,16 +1440,19 @@ class SkillUseRail(DeepAgentRail):
                 self._last_full_refresh_ts = time.monotonic()
         # Skills may have changed (and with them the include_tools union that
         # caps the governed MCP servers), so re-apply the allowlist here.
-        # Materialization is deliberately NOT triggered on this widening:
-        # BEFORE_INVOKE fires before the invoke-preparation tool listing
-        # (react_agent lists ``tools`` after the lifecycle enter), and that
-        # listing materializes whatever the widened allowlist admits — so the
-        # cards exist before the first model call. Only a widening that
-        # happens *after* that listing (the in-call scan on task-loop paths,
-        # see ``before_model_call``) needs the explicit
-        # ``_materialize_governance_mcp_cards`` bump to make the ReAct loop
-        # re-list.
         self._sync_governance_allowlist()
+        # F3 unified-relay: materialize the owned servers' MCP cards AND pin
+        # them DIRECT here, before ProgressiveToolRail's before_invoke (lower
+        # priority, runs after this one) calls ``list_tool_info`` and would
+        # otherwise mark them DEFERRED + declared (pulling them into the
+        # deferred BM25 catalog — a tool_search bypass). With declared
+        # already set to DIRECT, ProgressiveToolRail's exposure policy
+        # resolves them DIRECT on its refresh and they never enter the
+        # catalog. The before_model_call materialize stays as a task-loop
+        # safety net for paths that skip before_invoke.
+        if self._skill_tool_governance_enabled():
+            await self._materialize_governance_mcp_cards()
+            self._rebind_tool_call_relay()
         self._ensure_session_baseline(ctx)
         if self.system_prompt_builder is not None:
             await self._sync_skill_prompt_and_attachment(ctx)
@@ -1566,54 +1548,27 @@ class SkillUseRail(DeepAgentRail):
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         """Reject direct calls to governed tools; the relay is the only path.
 
-        Governed tools stay out of the static tools array, but the model may
+        Thin delegation to
+        :meth:`SkillToolDisclosure.intercept_direct_call
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.intercept_direct_call>`:
+        governed tools stay out of the static tools array, but the model may
         still emit a direct call by name (hallucinated or remembered). The
         call is rejected with a message pointing at ``tool_call``, unless it
-        was dispatched by this rail's relay (nested flag) or by
-        ProgressiveToolRail's relay (its own nested flag).
+        was dispatched by a relay (nested flag).
         """
-        if not self._skill_tool_governance_enabled():
-            return
-        if self._is_relay_dispatched(getattr(ctx, "extra", None)):
-            return
-        inputs = getattr(ctx, "inputs", None)
-        tool_name = str(getattr(inputs, "tool_name", "") or "")
-        if not tool_name or tool_name in _INTERCEPT_EXEMPT_TOOL_NAMES:
-            return
-        if self._is_governed_tool_name(tool_name, self._governed_tool_names()):
-            self._reject_tool_call(
-                ctx,
-                f"Skill-gated tool '{tool_name}' is not directly callable. "
-                "Activate the listing skill with skill_tool, then invoke it "
-                "through tool_call with {\"name\": ..., \"args\": {...}}.",
-            )
+        self._disclosure.intercept_direct_call(ctx)
 
     @staticmethod
     def _is_relay_dispatched(extra: Any) -> bool:
         """Whether this call was dispatched by a relay that may bypass the
         direct-call interception: this rail's own ``tool_call`` relay or
         ProgressiveToolRail's relay (its own nested flag)."""
-        if not isinstance(extra, dict):
-            return False
-        if _SKILL_RELAY_NESTED_KEY in extra:
-            return True
-        return _PROGRESSIVE_NESTED_KEY is not None and _PROGRESSIVE_NESTED_KEY in extra
+        return _is_relay_dispatched_fn(extra)
 
     @staticmethod
     def _reject_tool_call(ctx: AgentCallbackContext, message: str) -> None:
         """Prevent execution and provide a normal tool result to the model."""
-        inputs = getattr(ctx, "inputs", None)
-        tool_call = getattr(inputs, "tool_call", None)
-        tool_call_id = str(getattr(tool_call, "id", "") or "")
-        if not tool_call_id:
-            tool_call_id = "unknown-tool-call"
-        from openjiuwen.core.foundation.llm.schema.message import ToolMessage
-
-        if hasattr(ctx, "extra"):
-            ctx.extra["_skip_tool"] = True
-        if inputs is not None:
-            inputs.tool_result = {"error": message, "success": False}
-            inputs.tool_msg = ToolMessage(content=message, tool_call_id=tool_call_id)
+        _reject_tool_call_fn(ctx, message)
 
     async def _relay_skill_tool(
         self,
@@ -1624,139 +1579,21 @@ class SkillUseRail(DeepAgentRail):
     ) -> ToolOutput:
         """Execute one skill-gated tool through AbilityManager (relay mode).
 
+        Thin delegation to :meth:`SkillToolDisclosure.relay_tool
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.relay_tool>`:
         ``tool_call`` is a stable model-visible wrapper; the target name is
         resolved only after checking this session's skill disclosure (plus
         ProgressiveToolRail's discovered state for interop), then dispatched
         through the normal AbilityManager execution path so target tool
         rails, permissions, timeouts and error handling remain active.
         """
-        target_name = str(name or "").strip()
-        if not target_name:
-            return ToolOutput(success=False, error="tool_call requires a non-empty tool name.")
-
-        context = getattr(callback_context, "context", None)
-        authorized = self._get_disclosed_tool_names(session, context)
-        if _PROGRESSIVE_DISCOVERED_KEY is not None and session is not None:
-            raw = None
-            get_state = getattr(session, "get_state", None)
-            if callable(get_state):
-                try:
-                    raw = get_state(_PROGRESSIVE_DISCOVERED_KEY)
-                except Exception:
-                    raw = None
-            if isinstance(raw, list):
-                authorized |= {str(item).strip() for item in raw if str(item).strip()}
-        if target_name not in authorized:
-            return ToolOutput(
-                success=False,
-                error=(
-                    f"Skill-gated tool '{target_name}' is not authorized in this "
-                    "session. Activate the skill that lists it (skill_tool) first."
-                ),
-            )
-
-        ability_manager = getattr(getattr(callback_context, "agent", None), "ability_manager", None)
-        card = ability_manager.get(target_name) if ability_manager is not None else None
-        if card is None:
-            return ToolOutput(
-                success=False,
-                error=f"Skill-gated tool '{target_name}' is no longer registered.",
-            )
-
-        outer_call = getattr(getattr(callback_context, "inputs", None), "tool_call", None)
-        outer_call_id = str(getattr(outer_call, "id", "tool_call") or "tool_call")
-        target_call = ToolCall(
-            id=f"{outer_call_id}:target",
-            type="function",
-            name=target_name,
-            arguments=json.dumps(args or {}, ensure_ascii=False),
-        )
-
-        extra = getattr(callback_context, "extra", None)
-        if not isinstance(extra, dict):
-            extra = {}
-            callback_context.extra = extra
-        extra[_SKILL_RELAY_NESTED_KEY] = True
-        try:
-            results = await ability_manager.execute(
-                ctx=callback_context,
-                tool_call=target_call,
-                session=session,
-                parallel_tool_calls=False,
-            )
-        except ToolInterruptException:
-            raise
-        except Exception as exc:
-            return ToolOutput(success=False, error=str(exc))
-        finally:
-            extra.pop(_SKILL_RELAY_NESTED_KEY, None)
-
-        if not results:
-            return ToolOutput(
-                success=False,
-                error=f"Skill-gated tool '{target_name}' returned no execution result.",
-            )
-        target_result, target_message = results[0]
-        if isinstance(target_result, ToolInterruptException):
-            raise target_result
-
-        # The target's message already holds its model-facing rendering (plus
-        # any AFTER_TOOL_CALL rewrite). The wrapper relays that text to the
-        # model out of band; the structured fields stay exactly what upper
-        # layers stream as the tool result.
-        target_message_content = str(getattr(target_message, "content", "") or "")
-        # Failure detection mirrors ProgressiveToolRail._call_discovered_tool:
-        # a ToolOutput marks failure on ``success is False``; a rail's
-        # ``before_tool_call`` rejection arrives as a plain dict whose
-        # ``success`` is read via ``get``; a ``None`` result with an
-        # execution-error message prefix is the no-resilience-rail error path
-        # of a tool that raised.
-        target_success = getattr(target_result, "success", None)
-        if isinstance(target_result, dict):
-            target_success = target_result.get("success", None)
-        if target_success is False:
-            return RelayedToolOutput(
-                success=False,
-                error=str(
-                    (target_result.get("error") if isinstance(target_result, dict) else None)
-                    or getattr(target_result, "error", None)
-                    or target_message_content
-                ),
-                rendered_text=target_message_content,
-            )
-        if target_result is None and target_message_content.startswith(
-            ("Ability execution error:", "Tool execution error:", "[Interrupted]")
-        ):
-            return ToolOutput(success=False, error=target_message_content)
-        return RelayedToolOutput(
-            success=True,
-            data=self._relayed_result(target_name, target_result),
-            rendered_text=target_message_content,
-        )
+        return await self._disclosure.relay_tool(name, args, session, callback_context)
 
     @staticmethod
     def _relayed_result(target_name: str, target_result: Any) -> Dict[str, Any]:
         """The wrapper's ``result`` and, when the target returned images, its
-        ``multimodal`` payload hoisted to the top level.
-
-        The agent hands a tool's images to the model from the tool's own
-        ``data["multimodal"]``, so the images move up out of the nested
-        result instead of being carried twice.
-        """
-        target_data = getattr(target_result, "data", None)
-        has_multimodal = (
-            isinstance(target_result, ToolOutput)
-            and isinstance(target_data, dict)
-            and bool(target_data.get("multimodal"))
-        )
-        if not has_multimodal:
-            return {"name": target_name, "result": target_result}
-        rest = {key: value for key, value in target_data.items() if key != "multimodal"}
-        return {
-            "name": target_name,
-            "result": target_result.model_copy(update={"data": rest}),
-            "multimodal": target_data["multimodal"],
-        }
+        ``multimodal`` payload hoisted to the top level."""
+        return _relayed_result_fn(target_name, target_result)
 
     # ------------------------------------------------------------------
     # Skill-gated tool disclosure (metadata.include_tools)
@@ -1764,212 +1601,60 @@ class SkillUseRail(DeepAgentRail):
 
     @staticmethod
     def _parse_tool_args(inputs: Any) -> Optional[dict]:
-        """Parse a tool call's arguments into a dict.
-
-        ``ToolCall.arguments`` arrives as a raw JSON string; unparseable or
-        non-dict arguments yield ``None``.
-        """
-        tool_args = getattr(inputs, "tool_args", None)
-        if isinstance(tool_args, str):
-            try:
-                tool_args = json.loads(tool_args)
-            except (TypeError, ValueError):
-                return None
-        return tool_args if isinstance(tool_args, dict) else None
+        """Parse a tool call's arguments into a dict (``None`` when unparseable)."""
+        return _parse_tool_args_fn(inputs)
 
     @staticmethod
     def _skill_name_from_tool_args(inputs: Any) -> str:
         """Read ``skill_name`` from a tool call's arguments ("" when absent)."""
-        tool_args = SkillUseRail._parse_tool_args(inputs)
-        if tool_args is None:
-            return ""
-        return str(tool_args.get("skill_name", "") or "").strip()
+        return _skill_name_from_tool_args_fn(inputs)
 
     @staticmethod
     def _completed_skill_name(inputs: Any) -> str:
-        """Read the completed skill's name from a ``skill_complete`` call.
-
-        Checks the call arguments first, then the tool message metadata —
-        the two sources the framework's skill-lifecycle convention reads.
-        """
-        name = SkillUseRail._skill_name_from_tool_args(inputs)
-        if name:
-            return name
-        tool_msg = getattr(inputs, "tool_msg", None)
-        metadata = getattr(tool_msg, "metadata", None)
-        meta_name = metadata.get("skill_name") if isinstance(metadata, dict) else None
-        if isinstance(meta_name, str) and meta_name.strip():
-            return meta_name.strip()
-        return ""
+        """Read the completed skill's name from a ``skill_complete`` call
+        (arguments first, then tool message metadata)."""
+        return _completed_skill_name_fn(inputs)
 
     def _is_governable_skill_tool_name(self, name: str) -> bool:
         """Whether a resolver-returned name is a candidate this rail can gate.
 
-        Mirrors the governed-name computation of
-        ``_filter_undisclosed_skill_tools`` exactly: instance names, the
-        owned servers' *actually listed* model-facing names, and the
-        conservative prefix fallback only while an owned server's names were
-        never loaded. A name that merely shares the prefix — e.g. an
-        agent-level ``mcp_srv_extra_*`` tool next to an owned ``srv`` — is
-        not governable (the filter's exact set never hides it), so it is
-        rejected here instead of entering the disclosure map as a no-op that
-        only pretends the skill gated it.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.is_governable_skill_tool_name
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.is_governable_skill_tool_name>`:
+        mirrors the governed-name computation of the visibility filter
+        exactly, so a name that merely shares an owned server's prefix is
+        rejected instead of entering the disclosure map as a no-op.
         """
-        if name in self._skill_tool_instance_names:
-            return True
-        for mcp_config in self._mcp_servers:
-            known = self._mcp_underlying_names.get(mcp_config.server_id)
-            prefix = mcp_model_tool_prefix(mcp_config.server_name)
-            if known is None:
-                # Names never loaded: the same conservative prefix fallback
-                # the filter uses (fail-closed window).
-                if name.startswith(prefix):
-                    return True
-            elif name in {f"{prefix}{tool}" for tool in known}:
-                return True
-        return False
+        return self._disclosure.is_governable_skill_tool_name(name)
 
     def _skill_tool_governance_enabled(self) -> bool:
         """Whether this rail owns tools that only a skill activation may reveal."""
-        return (
-            bool(self._mcp_servers)
-            or self._skill_tool_resolver is not None
-            or bool(self._skill_tool_instances)
-        )
+        return self._disclosure.governance_enabled()
 
     async def _ensure_skill_mcp_servers(self, ctx: AgentCallbackContext) -> bool:
         """Register owned MCP servers once, on first invoke.
 
-        The resource layer (connection + schemas) and the ability layer
-        (execution) are registered without ``config.mcps``, so the server's
-        tools are callable but never enter the model context up front:
-        visibility is granted per session by ``_filter_undisclosed_skill_tools``
-        only after the listing skill is activated.
+        Thin delegation to :meth:`McpServerLeaseManager.ensure
+        <openjiuwen.harness.rails.skills.mcp_lease.McpServerLeaseManager.ensure>`.
 
         Returns:
-            Whether the closing allowlist sync changed any server's
-            allowlist — the caller uses this to know the model-facing tool
-            set widened and the MCP cards must be materialized even when
-            nothing else in this model call will trigger a re-list.
+            Whether the schema inputs changed — the caller uses this to know
+            the model-facing tool set may have widened and the MCP cards
+            must be materialized (the closing allowlist sync runs in
+            ``before_invoke`` / ``before_model_call``).
         """
-        if self._mcp_registration_done or not self._mcp_servers:
-            return False
-        from openjiuwen.core.runner import Runner
-
-        agent_card_id = getattr(getattr(ctx, "agent", None), "card", None)
-        agent_card_id = getattr(agent_card_id, "id", None)
-
-        registration_failed = False
-        listing_failed = False
-        for mcp_config in self._mcp_servers:
-            # Serialize per-server lease operations so two rails concurrently
-            # running ensure cannot both observe "not registered" and both
-            # claim the creation (the loser would then double-release).
-            async with _mcp_server_lock(mcp_config.server_id):
-                existing = Runner.resource_mgr.get_mcp_server_config(mcp_config.server_id)
-                if existing is not None:
-                    # Connection identity only, mirroring ``_register_pending_mcps``:
-                    # a rebuilt agent reusing a ``server_id`` with a changed config
-                    # must fail loud instead of silently operating the stale
-                    # registration (``allowed_tools`` is an agent-level policy and
-                    # never part of the connection identity).
-                    if existing.model_dump(exclude={"allowed_tools"}) != mcp_config.model_dump(
-                        exclude={"allowed_tools"}
-                    ):
-                        raise RuntimeError(
-                            f"[SkillUseRail] MCP server '{mcp_config.server_id}' is already "
-                            "registered with a different config; the stale registration "
-                            "would be silently reused. Use a different server_id, or "
-                            "release the existing registration first "
-                            "(release_skill_mcp_servers() / Runner.resource_mgr.release())."
-                        )
-                    # Identity match on an existing registration: this rail is a
-                    # REUSER. Take a lease so the creator's uninit cannot remove
-                    # the shared registration out from under this rail.
-                    _acquire_mcp_server_lease(self, mcp_config.server_id)
-                    self._mcp_leased_ids.add(mcp_config.server_id)
-                if existing is None:
-                    try:
-                        if agent_card_id:
-                            result = await Runner.resource_mgr.add_mcp_server(mcp_config, tag=agent_card_id)
-                        else:
-                            result = await Runner.resource_mgr.add_mcp_server(mcp_config)
-                        if result.is_err():
-                            # Warn and skip, like the tool-listing failures below:
-                            # one unreachable server must not abort the whole
-                            # invoke. ``_mcp_registration_done`` stays unset so the
-                            # next invoke retries the registration once.
-                            logger.warning(
-                                "[SkillUseRail] failed to register MCP server '%s': %s",
-                                mcp_config.server_id,
-                                result.msg(),
-                            )
-                            registration_failed = True
-                            self._mcp_underlying_names[mcp_config.server_id] = set()
-                            continue
-                        # Record the server_ids this rail itself brought up, so
-                        # uninit / release_skill_mcp_servers can unregister
-                        # exactly those — and take the lease (creator = first
-                        # holder).
-                        self._mcp_resource_added.add(mcp_config.server_id)
-                        _acquire_mcp_server_lease(self, mcp_config.server_id)
-                        self._mcp_leased_ids.add(mcp_config.server_id)
-                        _MCP_RAIL_CREATED.add(mcp_config.server_id)
-                    except Exception as exc:
-                        logger.warning(
-                            "[SkillUseRail] failed to register MCP server '%s': %s",
-                            mcp_config.server_id,
-                            exc,
-                        )
-                        registration_failed = True
-                        self._mcp_underlying_names[mcp_config.server_id] = set()
-                        continue
-            try:
-                tool_infos = (
-                    await Runner.resource_mgr.get_mcp_tool_infos(server_id=mcp_config.server_id) or []
-                )
-                self._mcp_underlying_names[mcp_config.server_id] = {
-                    str(getattr(info, "name", "") or "")
-                    for info in tool_infos
-                } - {""}
-                # Cache the schemas for the activation appendix: the model
-                # reads them with the SKILL.md body instead of the static
-                # tools array.
-                self._mcp_tool_schemas[mcp_config.server_id] = {
-                    str(getattr(info, "name", "") or ""): {
-                        "description": str(getattr(info, "description", "") or ""),
-                        "parameters": getattr(info, "parameters", None) or {},
-                    }
-                    for info in tool_infos
-                    if str(getattr(info, "name", "") or "")
-                }
-            except Exception as exc:
-                logger.warning(
-                    "[SkillUseRail] failed to list tools of MCP server '%s': %s",
-                    mcp_config.server_id,
-                    exc,
-                )
-                # Fail closed for this invoke (empty underlying names keep the
-                # allowlist and the disclosure matching empty), but leave
-                # ``_mcp_registration_done`` unset so the next invoke retries
-                # the listing — the server is registered and connected by now,
-                # so a transient schema fetch must not disable its tools for
-                # the rail's whole lifetime.
-                self._mcp_underlying_names[mcp_config.server_id] = set()
-                listing_failed = True
-
-        if not registration_failed and not listing_failed:
-            self._mcp_registration_done = True
-        return self._sync_governance_allowlist()
+        return await self._mcp_lease.ensure(ctx)
 
     async def release_skill_mcp_servers(self) -> None:
-        """Release the resource-layer MCP registrations this rail created.
+        """Release the resource-layer MCP registrations this rail leased.
 
-        Only ``server_id`` values this rail itself brought up (tracked in
-        ``_mcp_resource_added``) are removed; pre-existing registrations are
-        shared and stay. A release scheduled by ``uninit`` that has not run
-        yet is folded in (and cancelled), so the ids are released exactly
-        once.
+        Lease-aware delegation to the
+        :class:`McpServerLeaseManager
+        <openjiuwen.harness.rails.skills.mcp_lease.McpServerLeaseManager>`:
+        a server is removed only when no other rail still holds a lease on
+        it; a creator releasing while reusers run leaves the registration in
+        place (the last holder's release performs the removal). External
+        (``config.mcps``) registrations are never removed.
 
         Callers:
 
@@ -1982,89 +1667,16 @@ class SkillUseRail(DeepAgentRail):
           old registration is released — this method is the targeted escape
           hatch short of the process-wide
           ``Runner.resource_mgr.release()``.
-
-        Removal is lease-aware: the server is removed only when no other rail
-        still holds a lease on it, so a creator releasing while reusers run
-        leaves the registration in place (the last holder's release performs
-        the removal).
         """
-        pending_ids = self._cancel_pending_mcp_release()
-        server_ids = sorted(set(self._mcp_leased_ids) | set(self._mcp_resource_added) | pending_ids)
-        self._mcp_leased_ids.clear()
-        self._mcp_resource_added.clear()
-        if not server_ids:
-            return
-        await self._release_mcp_server_ids(server_ids)
+        await self._mcp_lease.release()
 
     def _cancel_pending_mcp_release(self) -> Set[str]:
-        """Cancel a not-yet-run uninit-scheduled release; return its ids.
-
-        The rail re-initializing before the scheduled release runs means its
-        servers stay alive, so the pending task is cancelled and the ids
-        remain this rail's own.
-        """
-        task = self._mcp_release_task
-        self._mcp_release_task = None
-        pending_ids = set(self._scheduled_release_ids)
-        self._scheduled_release_ids = set()
-        if task is not None and not task.done():
-            task.cancel()
-            return pending_ids
-        # The task already ran (or was never scheduled): the ids were
-        # released; nothing to fold back.
-        return set()
+        """Cancel a not-yet-run uninit-scheduled release; return its ids."""
+        return self._mcp_lease.reclaim_pending_release()
 
     async def _release_mcp_server_ids(self, server_ids: Sequence[str]) -> None:
-        """Remove the given resource-layer MCP registrations by exact id.
-
-        Lease-aware: a server is only removed once no other rail still holds
-        a lease on it (the reuser rails took leases at ensure). Serialized
-        under the per-server lock so a concurrent ensure cannot claim the
-        freed registration in the window between the lease drop and the
-        removal.
-        """
-        if not server_ids:
-            return
-        from openjiuwen.core.runner import Runner
-
-        for server_id in server_ids:
-            async with _mcp_server_lock(server_id):
-                if not _release_mcp_server_lease(self, server_id):
-                    logger.debug(
-                        "[SkillUseRail] MCP server '%s' still leased by another rail; "
-                        "deferring the resource-layer removal to the last holder",
-                        server_id,
-                    )
-                    continue
-                if server_id not in _MCP_RAIL_CREATED:
-                    # External (config.mcps / another agent) registration the
-                    # rail merely reused: the lease is dropped, but what this
-                    # rail did not create, it must not remove.
-                    logger.debug(
-                        "[SkillUseRail] MCP server '%s' was not created by a rail "
-                        "(external registration); lease dropped, removal skipped",
-                        server_id,
-                    )
-                    continue
-                _MCP_RAIL_CREATED.discard(server_id)
-                try:
-                    result = await Runner.resource_mgr.remove_mcp_server(
-                        server_id, skip_if_tag_not_exists=True, ignore_exception=True
-                    )
-                    results = result if isinstance(result, list) else [result]
-                    for item in results:
-                        if callable(getattr(item, "is_err", None)) and item.is_err():
-                            logger.warning(
-                                "[SkillUseRail] failed to release MCP server '%s': %s",
-                                server_id,
-                                item.msg(),
-                            )
-                except Exception as exc:
-                    logger.warning(
-                        "[SkillUseRail] failed to release MCP server '%s': %s",
-                        server_id,
-                        exc,
-                    )
+        """Remove the given resource-layer registrations (lease-aware)."""
+        await self._mcp_lease.release_server_ids(server_ids)
 
     def _sync_governance_allowlist(self) -> bool:
         """Cap each owned server's exposure at the include_tools union.
@@ -2117,6 +1729,16 @@ class SkillUseRail(DeepAgentRail):
         the next time something else triggers a re-list — on task-loop paths
         that never happens, and the gated tools would stay unavailable for
         the whole invoke.
+
+        After materialization the governed cards are pinned to
+        ``ToolExposure.DIRECT`` + declared so ProgressiveToolRail's
+        registration policy (which would mark non-allowlisted tools
+        ``DEFERRED``) cannot pull them into the deferred BM25 catalog —
+        that would let ``tool_search`` discover and ``tool_call`` execute a
+        skill-gated tool without the skill being activated (F3 门控绕过).
+        DIRECT also lets progressive's ``before_tool_call`` pass the nested
+        relay execution through (F3 反向拦截). The per-call filter and the
+        direct-call interception still enforce skill-gated visibility.
         """
         ability_manager = self._governance_ability_manager
         list_tool_info = getattr(ability_manager, "list_tool_info", None)
@@ -2130,244 +1752,143 @@ class SkillUseRail(DeepAgentRail):
                 "allowlist change: %s",
                 exc,
             )
+            return
+        # Pin every governed MCP card to DIRECT + declared so the exposure
+        # policy and the deferred catalog never pick them up.
+        governed = self._disclosure.governed_tool_names()
+        governed_mcp_names = governed.exact_names
+        if not governed_mcp_names:
+            return
+        get = getattr(ability_manager, "get", None)
+        if not callable(get):
+            return
+        for name in governed_mcp_names:
+            card = get(name)
+            if not isinstance(card, ToolCard):
+                continue
+            card.exposure = ToolExposure.DIRECT
+            card.set_exposure_declared(True)
+
+    def _rebind_tool_call_relay(self) -> None:
+        """Re-bind ``tool_call`` to this rail's relay (F3 unified-relay).
+
+        ``AbilityManager.add_ability`` refresh-overwrites a same-id tool to
+        the newest instance, so ProgressiveToolRail's init (lower priority,
+        runs after this rail's init) displaces this rail's ToolCallTool with
+        its own ``_call_discovered_tool``. ProgressiveToolRail does not
+        re-register ``tool_call`` in before_invoke, so re-binding here (after
+        ProgressiveToolRail's init has run) makes this rail's relay the live
+        dispatch again — and it stays so for the invoke. The short-circuit
+        avoids bumping the registry revision once the binding is already
+        ours: a re-bind is only needed on the first before_invoke after init
+        (or after any rail that re-claims ``tool_call``).
+        """
+        relay = self._tool_call_relay
+        if relay is None:
+            return
+        ability_manager = self._governance_ability_manager
+        if ability_manager is None:
+            return
+        get = getattr(ability_manager, "get", None)
+        if not callable(get):
+            return
+        our_card = self._owned_skill_tool_cards.get("tool_call")
+        if our_card is None:
+            return
+        current = get("tool_call")
+        if current is our_card:
+            # Already bound to this rail's relay — nothing to do.
+            return
+        add_ability = getattr(ability_manager, "add_ability", None)
+        if not callable(add_ability):
+            return
+        try:
+            add_ability(our_card, relay)
+        except Exception as exc:
+            logger.warning(
+                "[SkillUseRail] failed to re-bind tool_call relay in before_invoke: %s",
+                exc,
+            )
 
     def _find_skill_for_disclosure(self, skill_name: str, session: Any) -> Optional[Skill]:
         """Locate the activated skill's metadata, live view first.
 
-        The live view (``self.skills``, then the scan cache) is the same
-        source ``_sync_governance_allowlist`` reads, so include_tools-driven
-        disclosure and the allowlist cannot diverge when a SKILL.md is edited
-        mid-session. The session baseline is a start-of-session snapshot and
-        serves only as a last resort (a skill that is no longer on disk —
-        whose tools the live allowlist has stopped admitting anyway).
+        Thin delegation to
+        :meth:`SkillToolDisclosure.find_skill_for_disclosure
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.find_skill_for_disclosure>`:
+        the live view is the same source the allowlist sync reads, so
+        include_tools-driven disclosure and the allowlist cannot diverge
+        when a SKILL.md is edited mid-session.
         """
-        for skill in self.skills:
-            if skill.name == skill_name:
-                return skill
-        for skill in self._skill_cache.values():
-            if skill.name == skill_name:
-                return skill
-        try:
-            for skill in self.get_skills_for_session(session):
-                if skill.name == skill_name:
-                    return skill
-        except Exception:
-            logger.debug("[SkillUseRail] session skill lookup failed", exc_info=True)
-        return None
+        return self._disclosure.find_skill_for_disclosure(skill_name, session)
 
     async def _disclose_skill_tools_on_activation(
         self, ctx: AgentCallbackContext, inputs: Any
     ) -> None:
-        """Disclose the activated skill's ``include_tools`` for this session."""
-        if not self._skill_tool_governance_enabled():
-            return
-        # Success follows the framework's own convention (``_tool_call_succeeded``):
-        # ``tool_result.success`` is authoritative when present, with a
-        # fallback to the tool message content when the result object is
-        # missing — strictly requiring ``success is True`` would leave a
-        # successful read undisclosed on paths that fill only ``tool_msg``.
-        if not _tool_call_succeeded(
-            getattr(inputs, "tool_msg", None), getattr(inputs, "tool_result", None)
-        ):
-            return
-        tool_args = self._parse_tool_args(inputs)
-        if tool_args is None:
-            return
-        # Only the root SKILL.md read itself discloses; reading a helper file
-        # inside the skill directory does not. The path is normalized with
-        # the framework's own root-file determination so that e.g.
-        # ``./SKILL.md`` or a backslash path is judged exactly like
-        # ``is_root_skill_load`` judges it.
-        if normalize_relative_file_path(tool_args.get("relative_file_path")) != ROOT_SKILL_FILE:
-            return
-        skill_name = str(tool_args.get("skill_name", "") or "").strip()
-        if not skill_name:
-            return
+        """Disclose the activated skill's ``include_tools`` for this session.
 
-        session = getattr(ctx, "session", None)
-        context = getattr(ctx, "context", None)
-        skill = self._find_skill_for_disclosure(skill_name, session)
-        include_names = list(getattr(skill, "include_tools", None) or []) if skill is not None else []
-        if not include_names:
-            return
-
-        names = await self._resolve_disclosure_names(include_names, session)
-        if not names:
-            return
-        disclosed = self._load_disclosed_map(session, context)
-        merged = sorted(set(disclosed.get(skill_name, [])) | set(names))
-        disclosed[skill_name] = merged
-        self._save_disclosed_map(session, disclosed, context)
-        logger.info(
-            "[SkillUseRail] skill '%s' disclosed tools for this session: %s",
-            skill_name,
-            merged,
-        )
-        # Relay mode: the gated tools never enter the static tools array, so
-        # their schemas travel with the skill activation result instead —
-        # the model reads them together with the SKILL.md body and invokes
-        # the tools through ``tool_call``.
-        self._append_relayed_schemas(inputs, merged)
+        Thin delegation to
+        :meth:`SkillToolDisclosure.disclose_on_activation
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.disclose_on_activation>`.
+        """
+        await self._disclosure.disclose_on_activation(ctx, inputs)
 
     def _append_relayed_schemas(self, inputs: Any, disclosed_names: Sequence[str]) -> None:
         """Append the disclosed tools' schemas to the skill_tool result.
 
-        AFTER_TOOL_CALL rewrites of ``tool_msg`` / ``tool_result`` are a
-        supported channel, so the appendix reaches the model as part of the
-        skill activation's normal tool message.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.append_relayed_schemas
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.append_relayed_schemas>`.
         """
-        try:
-            appendix = self._build_relayed_schema_appendix(disclosed_names)
-            if not appendix:
-                return
-            tool_msg = getattr(inputs, "tool_msg", None)
-            content = getattr(tool_msg, "content", None)
-            if isinstance(content, str) and content:
-                tool_msg.content = f"{content}\n\n{appendix}"
-            tool_result = getattr(inputs, "tool_result", None)
-            data = getattr(tool_result, "data", None)
-            if isinstance(data, dict) and isinstance(data.get("content"), str):
-                data["content"] = f"{data['content']}\n\n{appendix}"
-        except Exception:
-            # Appendix is an enrichment, never a failure of the activation.
-            logger.debug("[SkillUseRail] appending relayed schemas failed", exc_info=True)
+        self._disclosure.append_relayed_schemas(inputs, disclosed_names)
 
     def _build_relayed_schema_appendix(self, disclosed_names: Sequence[str]) -> str:
-        """Render the authorized tools' schemas for the model."""
-        if not disclosed_names:
-            return ""
-        blocks: List[str] = []
-        for model_name in disclosed_names:
-            schema = self._governed_tool_schema(model_name)
-            if schema is None:
-                continue
-            parameters = schema.get("parameters") or {}
-            try:
-                parameters_json = json.dumps(parameters, ensure_ascii=False)
-            except (TypeError, ValueError):
-                parameters_json = str(parameters)
-            blocks.append(
-                f"### {model_name}\n{schema.get('description', '')}\n"
-                f"parameters: {parameters_json}"
-            )
-        if not blocks:
-            return ""
-        return (
-            "## Authorized tools (call via tool_call with {\"name\": ..., \"args\": {...}})\n"
-            + "\n\n".join(blocks)
-        )
+        """Render the authorized tools' schemas for the model.
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.build_relayed_schema_appendix
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.build_relayed_schema_appendix>`.
+        """
+        return self._disclosure.build_relayed_schema_appendix(disclosed_names)
 
     def _governed_tool_schema(self, model_name: str) -> Optional[Dict[str, Any]]:
-        """Schema of a governed model-facing name, or None if unavailable."""
-        if model_name in self._skill_tool_instance_names:
-            for instance in self._skill_tool_instances:
-                card = getattr(instance, "card", None)
-                if str(getattr(card, "name", "") or "") == model_name:
-                    return {
-                        "description": str(getattr(card, "description", "") or ""),
-                        "parameters": getattr(card, "input_params", None) or {},
-                    }
-            return None
-        for mcp_config in self._mcp_servers:
-            prefix = mcp_model_tool_prefix(mcp_config.server_name)
-            if model_name.startswith(prefix):
-                underlying = model_name[len(prefix):]
-                schema = self._mcp_tool_schemas.get(mcp_config.server_id, {}).get(underlying)
-                if schema is not None:
-                    return schema
-        return None
+        """Schema of a governed model-facing name, or None if unavailable.
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.governed_tool_schema
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.governed_tool_schema>`.
+        """
+        return self._disclosure.governed_tool_schema(model_name)
 
     async def _resolve_disclosure_names(
         self, include_names: Sequence[str], session: Any
     ) -> List[str]:
         """Map ``include_tools`` entries to model-facing tool names.
 
-        With a ``skill_tools`` resolver each name is resolved through it (sync
-        or async); the resolver is the candidate-pool cap — a name it answers
-        with nothing stays undisclosed. With list-form ``skill_tools``:
-        include entries matching an instance tool's registered name are
-        disclosed under that name (the deepagents ``tools=[BaseTool, ...]``
-        counterpart), and remaining names are matched against the owned MCP
-        servers' underlying tool names, disclosed under their
-        ``mcp_<server_name>_<tool>`` model-facing names.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.resolve_disclosure_names
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.resolve_disclosure_names>`:
+        resolver form (per-name candidate cap) or list form (instance names
+        plus owned-server ``mcp_<server_name>_<tool>`` names).
         """
-        if self._skill_tool_resolver is not None:
-            resolved_names: List[str] = []
-            for tool_name in include_names:
-                try:
-                    resolved = self._skill_tool_resolver(tool_name, session)
-                    if inspect.isawaitable(resolved):
-                        resolved = await resolved
-                except Exception as exc:
-                    # A failed resolution stays undisclosed (fail-closed).
-                    logger.warning(
-                        "[SkillUseRail] skill tool resolver failed for '%s': %s",
-                        tool_name,
-                        exc,
-                    )
-                    continue
-                for name in self._normalize_resolver_tool_names(
-                    _extract_ability_names(resolved)
-                ):
-                    # Contract check: the resolver may only return candidates
-                    # this rail governs (owned MCP tools / instance-form skill
-                    # tools). Anything else — an agent-level tool, another
-                    # rail's server — is unconditionally visible by design and
-                    # is dropped with a warning, so the disclosure map never
-                    # records a name the per-call filter cannot gate (which
-                    # would silently bypass the skill-gated disclosure).
-                    if self._is_governable_skill_tool_name(name):
-                        resolved_names.append(name)
-                    else:
-                        logger.warning(
-                            "[SkillUseRail] skill tool resolver returned '%s' for '%s', "
-                            "which is not an owned MCP tool or an instance-form skill "
-                            "tool; dropping it (pass such tools as skill_tools "
-                            "instances to gate them)",
-                            name,
-                            tool_name,
-                        )
-            return resolved_names
-
-        names: List[str] = [
-            tool_name
-            for tool_name in include_names
-            if tool_name in self._skill_tool_instance_names
-        ]
-        for tool_name in include_names:
-            for mcp_config in self._mcp_servers:
-                if tool_name in self._mcp_underlying_names.get(mcp_config.server_id, set()):
-                    names.append(mcp_model_tool_name(mcp_config.server_name, tool_name))
-        return names
+        return await self._disclosure.resolve_disclosure_names(include_names, session)
 
     def _normalize_resolver_tool_names(self, names: List[str]) -> List[str]:
         """Map resolver-returned names onto the model-facing tool names.
 
-        A resolver may answer with the MCP tool *instances* it picked from a
-        pool (the deepagents resolver contract); those carry the underlying,
-        unprefixed ``card.name``. Disclosure is compared against the
-        model-facing ``mcp_<server_name>_<tool>`` names in the per-call
-        filter, so an owned server's underlying name is prefixed here.
-        Already-prefixed names and non-MCP (instance) names pass through.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.normalize_resolver_tool_names
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.normalize_resolver_tool_names>`:
+        an owned server's underlying name is prefixed; already-prefixed and
+        instance names pass through.
         """
-        prefixes = tuple(
-            mcp_model_tool_prefix(mcp_config.server_name) for mcp_config in self._mcp_servers
-        )
-        normalized: List[str] = []
-        for name in names:
-            if prefixes and name.startswith(prefixes):
-                normalized.append(name)
-                continue
-            for mcp_config in self._mcp_servers:
-                if name in self._mcp_underlying_names.get(mcp_config.server_id, set()):
-                    normalized.append(mcp_model_tool_name(mcp_config.server_name, name))
-                    break
-            else:
-                normalized.append(name)
-        return normalized
+        return self._disclosure.normalize_resolver_tool_names(names)
 
     async def get_skill_mcp_tools(self, session: Any = None) -> List[Any]:
         """Return the tool instances of this rail's owned MCP servers.
+
+        Thin delegation to :meth:`McpServerLeaseManager.get_tools
+        <openjiuwen.harness.rails.skills.mcp_lease.McpServerLeaseManager.get_tools>`.
 
         The counterpart of the ``mcp_tools`` pool the deepagents demo fetches
         with an independent ``MultiServerMCPClient``: a ``skill_tools``
@@ -2387,272 +1908,103 @@ class SkillUseRail(DeepAgentRail):
         entries; the ``mcp_<server_name>_<tool>`` prefix exists only in the
         model-facing names the ability manager lists.
         """
-        if not self._mcp_servers:
-            return []
-        from openjiuwen.core.runner import Runner
-
-        tools: List[Any] = []
-        for mcp_config in self._mcp_servers:
-            try:
-                found = await Runner.resource_mgr.get_mcp_tool(
-                    None, mcp_config.server_id, session=session
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[SkillUseRail] failed to fetch tools of MCP server '%s': %s",
-                    mcp_config.server_id,
-                    exc,
-                )
-                continue
-            if isinstance(found, list):
-                tools.extend(t for t in found if t is not None)
-            elif found is not None:
-                tools.append(found)
-        return tools
+        return await self._mcp_lease.get_tools(session)
 
     def _revoke_disclosed_skill_tools(
         self, session: Any, skill_name: Optional[str] = None, context: Any = None
     ) -> None:
         """Drop the completed skill's disclosed tools (skill_complete).
 
-        Args:
-            session: Session whose disclosure map to update.
-            skill_name: The completed skill, taken from the skill_complete
-                call's ``skill_name`` argument when available; falls back to
-                the current attribution (``current_skill_name``).
-            context: The invoke's ModelContext — keys the sessionless slot.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.revoke_disclosed_skill_tools
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.revoke_disclosed_skill_tools>`.
         """
-        if not skill_name:
-            skill_name = get_current_skill_name(session)
-        if not skill_name:
-            return
-        disclosed = self._load_disclosed_map(session, context)
-        if skill_name in disclosed:
-            removed = disclosed.pop(skill_name)
-            self._save_disclosed_map(session, disclosed, context)
-            logger.info(
-                "[SkillUseRail] skill '%s' complete; revoked disclosed tools: %s",
-                skill_name,
-                removed,
-            )
+        self._disclosure.revoke_disclosed_skill_tools(session, skill_name=skill_name, context=context)
 
     def _sessionless_disclosed_slot(self, context: Any) -> Optional[Dict[str, List[str]]]:
         """The sessionless disclosed-tools store for one invocation.
 
-        ``context`` is the callback context's ModelContext — the one object
-        shared by every model call and tool call of a single invoke. When it
-        is available the disclosure map is keyed by ``id(context)`` **with a
-        strong reference to the context kept alongside**, so a live entry
-        can never be hit by id reuse (the referenced object owns its id
-        while the entry exists). Slots whose invoke skipped both boundary
-        hooks (aborted invoke) linger until the rail is dropped — a bounded
-        leak. ``None`` (no context reachable) falls back to the legacy
-        instance-level table, which is serial-invokes-only.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.sessionless_disclosed_slot
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.sessionless_disclosed_slot>`:
+        keyed by the invoke's ModelContext id with a strong reference kept
+        alongside, so a live entry can never be hit by id reuse.
         """
-        if context is None:
-            return None
-        key = id(context)
-        entry = self._disclosed_by_context.get(key)
-        if entry is None or entry[0] is not context:
-            # No entry, or a stale one left behind after a (theoretical)
-            # id-reuse race: (re)bind to the live context.
-            slot: Dict[str, List[str]] = {}
-            self._disclosed_by_context[key] = (context, slot)
-            return slot
-        return entry[1]
+        return self._disclosure.sessionless_disclosed_slot(context)
 
     def _drop_sessionless_disclosed_slot(self, context: Any) -> None:
         """Drop this invocation's sessionless disclosure slot (boundary)."""
-        if context is not None:
-            self._disclosed_by_context.pop(id(context), None)
+        self._disclosure.drop_sessionless_disclosed_slot(context)
 
     def _load_disclosed_map(self, session: Any, context: Any = None) -> Dict[str, List[str]]:
         """Read ``{skill_name: [model-facing tool names]}`` for this session.
 
-        A session that provides ``get_state`` is authoritative: an absent or
-        unparsable value means nothing has been disclosed *for that session*,
-        and the in-process fallback is deliberately not consulted —
-        otherwise a fresh session on the same rail would inherit the tools an
-        earlier session disclosed (a cross-session visibility leak). The
-        fallback serves only sessionless runs (``session is None`` or no
-        ``get_state``): keyed by the invoke's ModelContext when available
-        (isolating concurrent invokes), else the legacy instance-level table
-        — and either way invoke-scoped, so one invoke's model calls share a
-        disclosure while the next sessionless invoke starts clean.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.load_disclosed_map
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.load_disclosed_map>`:
+        a session that provides ``get_state`` is authoritative; sessionless
+        runs get invoke-scoped slots.
         """
-        if session is not None and callable(getattr(session, "get_state", None)):
-            try:
-                raw = session.get_state(_DISCLOSED_SKILL_TOOLS_KEY)
-            except Exception:
-                logger.debug("[SkillUseRail] read disclosed tools failed", exc_info=True)
-                return {}
-            if isinstance(raw, str):
-                try:
-                    raw = json.loads(raw)
-                except (TypeError, ValueError):
-                    raw = None
-            if isinstance(raw, dict):
-                return {
-                    str(key): [str(v) for v in value if str(v).strip()]
-                    for key, value in raw.items()
-                    if isinstance(value, list)
-                }
-            return {}
-        slot = self._sessionless_disclosed_slot(context)
-        if slot is None:
-            return {k: list(v) for k, v in self._disclosed_without_session.items()}
-        return {k: list(v) for k, v in slot.items()}
+        return self._disclosure.load_disclosed_map(session, context)
 
     def _save_disclosed_map(self, session: Any, disclosed: Dict[str, List[str]], context: Any = None) -> None:
         """Persist the disclosed-tools map for this session.
 
-        Mirrors the authority rule of :meth:`_load_disclosed_map`: a session
-        that provides ``get_state`` owns its disclosure state, so the map is
-        persisted through ``update_state`` and is **never** mirrored into the
-        in-process fallback — otherwise a later sessionless run on the same
-        rail would read the session's disclosures back (a cross-run
-        visibility leak). The sessionless fallback is keyed by the invoke's
-        ModelContext when available — concurrent sessionless invokes each
-        get their own slot — and otherwise uses the instance-level table,
-        which ``before_invoke`` / ``after_invoke`` clear so the next
-        sessionless invoke starts clean.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.save_disclosed_map
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.save_disclosed_map>`.
         """
-        if session is not None and callable(getattr(session, "get_state", None)):
-            if callable(getattr(session, "update_state", None)):
-                try:
-                    session.update_state(
-                        {_DISCLOSED_SKILL_TOOLS_KEY: json.dumps(disclosed, ensure_ascii=False, sort_keys=True)}
-                    )
-                except Exception:
-                    logger.debug("[SkillUseRail] persist disclosed tools failed", exc_info=True)
-            return
-        slot = self._sessionless_disclosed_slot(context)
-        if slot is None:
-            self._disclosed_without_session = {k: list(v) for k, v in disclosed.items()}
-        else:
-            slot.clear()
-            slot.update({k: list(v) for k, v in disclosed.items()})
+        self._disclosure.save_disclosed_map(session, disclosed, context)
 
     def _get_disclosed_tool_names(self, session: Any, context: Any = None) -> Set[str]:
         """Union of every skill's disclosed names, pruned to the current view.
 
-        A disclosure records what an activation revealed *at that moment*.
-        When a later refresh shrinks ``metadata.include_tools`` or removes
-        the granting skill, the stale names must stop counting — otherwise a
-        deleted skill's tools stay visible (most concretely for instance
-        tools, which no allowlist covers) and a re-added name would become
-        visible again without a fresh activation. Pruning at read time keeps
-        the session map untouched while making the filter follow the
-        "edit the include_tools line, next invoke takes effect" semantics.
-
-        With a ``skill_tools`` resolver the pruning is skipped: the resolver
-        owns the name mapping, and its disclosed names cannot be re-derived
-        from the include_tools union — pruning would misjudge them stale.
-        (A resolver configuration excludes instance tools, so the
-        allowlist-less instance leak does not apply there, and MCP listing
-        is still capped by the allowlist.)
+        Thin delegation to
+        :meth:`SkillToolDisclosure.get_disclosed_tool_names
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.get_disclosed_tool_names>`:
+        read-time pruning keeps the filter following the "edit the
+        include_tools line, next invoke takes effect" semantics; a resolver
+        configuration skips the pruning.
         """
-        disclosed: Set[str] = set()
-        for names in self._load_disclosed_map(session, context).values():
-            disclosed.update(names)
-        if not disclosed:
-            return set()
-        if self._skill_tool_resolver is not None:
-            return disclosed
-        return disclosed & self._current_disclosable_names()
+        return self._disclosure.get_disclosed_tool_names(session, context)
 
     def _current_disclosable_names(self) -> Set[str]:
         """Model-facing names the current include_tools union still admits.
 
-        Instance-governed names and owned-server MCP names derived from the
-        live skill view — the same source the allowlist sync reads, so the
-        filter and the ability cap cannot diverge on what a disclosure may
-        still reveal.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.current_disclosable_names
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.current_disclosable_names>`.
         """
-        union: Set[str] = set()
-        for skill in self.skills:
-            union.update(skill.include_tools or [])
-        names: Set[str] = set()
-        for tool_name in union:
-            if tool_name in self._skill_tool_instance_names:
-                names.add(tool_name)
-            for mcp_config in self._mcp_servers:
-                if tool_name in self._mcp_underlying_names.get(mcp_config.server_id, set()):
-                    names.add(mcp_model_tool_name(mcp_config.server_name, tool_name))
-        return names
+        return self._disclosure.current_disclosable_names()
 
     def _filter_undisclosed_skill_tools(self, ctx: AgentCallbackContext) -> None:
         """Keep governed skill tools out of the static model-facing tools array.
 
-        Relay mode: governed tools NEVER appear in the array — before or after
-        disclosure — so the array content is constant across the conversation
-        (prompt-cache friendly). The model receives their schemas with the
-        skill activation result and invokes them through the ``tool_call``
-        relay; per-session authorization is enforced by the relay and the
-        direct-call interception, not by the array.
-
-        Governed names are the model-facing tools of the owned MCP servers
-        and the registered instance-form skill tools. MCP membership is
-        decided exactly (``mcp_<server_name>_<tool>`` for a tool the owned
-        server actually lists) so that a server whose name merely *extends*
-        an owned server's name — e.g. an agent-level ``srv_extra`` next to an
-        owned ``srv`` — is never caught by the prefix. A server whose tool
-        names are *known to be empty* (listed, zero tools; or a failed
-        listing) governs nothing. Only a server whose names were **never
-        loaded** (no entry — task-loop paths that reach the model before
-        ``before_invoke``) falls back to a conservative prefix match, which
-        keeps gating fail-closed.
+        Thin delegation to
+        :meth:`SkillToolDisclosure.filter_undisclosed_skill_tools
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.filter_undisclosed_skill_tools>`:
+        relay mode keeps the array constant across the conversation
+        (prompt-cache friendly); the model receives the schemas with the
+        skill activation result and invokes them through ``tool_call``.
         """
-        governed = self._governed_tool_names()
-        if not governed.exact_names and not governed.unknown_prefixes and not governed.instance_names:
-            return
-        inputs = getattr(ctx, "inputs", None)
-        tools = getattr(inputs, "tools", None)
-        if not isinstance(tools, list) or not tools:
-            return
-        filtered = []
-        for tool in tools:
-            if self._is_governed_tool_name(str(getattr(tool, "name", "") or ""), governed):
-                continue
-            filtered.append(tool)
-        if len(filtered) != len(tools):
-            logger.debug(
-                "[SkillUseRail] keeping %d governed skill tool(s) out of the model call",
-                len(tools) - len(filtered),
-            )
-        inputs.tools = filtered
+        self._disclosure.filter_undisclosed_skill_tools(ctx)
 
-    @dataclass(frozen=True)
-    class _GovernedNames:
-        """The governed-name sets shared by the filter, interception and relay."""
-        exact_names: frozenset
-        unknown_prefixes: Tuple[str, ...]
-        instance_names: frozenset
+    # Historical nested alias of the collaborator's dataclass (the shared
+    # governed-name sets of the filter, interception and relay).
+    _GovernedNames = GovernedNames
 
     def _governed_tool_names(self) -> "SkillUseRail._GovernedNames":
-        """Compute the governed-name sets (exact MCP + instances + fallback)."""
-        exact_mcp_names: Set[str] = set()
-        unknown_prefixes: List[str] = []
-        for mcp_config in self._mcp_servers:
-            known = self._mcp_underlying_names.get(mcp_config.server_id)
-            prefix = mcp_model_tool_prefix(mcp_config.server_name)
-            if known is None:
-                unknown_prefixes.append(prefix)
-            else:
-                exact_mcp_names.update(f"{prefix}{tool}" for tool in known)
-        return SkillUseRail._GovernedNames(
-            exact_names=frozenset(exact_mcp_names),
-            unknown_prefixes=tuple(unknown_prefixes),
-            instance_names=frozenset(self._skill_tool_instance_names),
-        )
+        """Compute the governed-name sets (exact MCP + instances + fallback).
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.governed_tool_names
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.governed_tool_names>`.
+        """
+        return self._disclosure.governed_tool_names()
 
     def _is_governed_tool_name(self, name: str, governed: "SkillUseRail._GovernedNames") -> bool:
         """Whether a tool name is governed by this rail (relay-only access)."""
-        return (
-            name in governed.exact_names
-            or (bool(governed.unknown_prefixes) and name.startswith(governed.unknown_prefixes))
-            or (bool(governed.instance_names) and name in governed.instance_names)
-        )
+        return _is_governed_tool_name_fn(name, governed)
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
         """Drop skill activation at the end of an invoke to avoid cross-turn bleed.
@@ -2681,17 +2033,33 @@ class SkillUseRail(DeepAgentRail):
         # ensure the owned MCP servers are registered, their tool names
         # loaded and the allowlist synced there too (idempotent: a completed
         # registration is a no-op). The returned flag tells whether THIS
-        # ensure widened the allowlist (e.g. a retry that recovered from a
-        # transient listing failure) — the cards must then be materialized
-        # regardless of the prompt-sync path below.
+        # ensure changed any owned server's underlying tool names — the
+        # allowlist must then be re-synced (it was computed against the
+        # pre-change set, e.g. the empty set left by a prior listing
+        # failure) and the cards materialized, BEFORE the no-prompt-sync
+        # early return below so the no-system_prompt_builder path also
+        # recovers. ``_sync_governance_allowlist`` is the real change
+        # detector (returns whether the allowlist moved), so it gates the
+        # materialize and avoids the empty-allowlist no-op the unconditional
+        # call used to make.
         ensure_widened = await self._ensure_skill_mcp_servers(ctx)
 
         # Per-call visibility filter next: it must run even when the prompt
         # builder is unavailable.
         self._filter_undisclosed_skill_tools(ctx)
 
-        if ensure_widened:
+        if ensure_widened and self._sync_governance_allowlist():
             await self._materialize_governance_mcp_cards()
+
+        # Task-loop paths reach the model boundary without BEFORE_INVOKE, so
+        # the before_invoke tool_call re-bind never ran there: re-bind here
+        # too (idempotent — short-circuits when the binding is already ours,
+        # so no registry_revision bump on steady-state model calls). Without
+        # this, a task-loop iteration serves tool_call from
+        # ProgressiveToolRail's ``_call_discovered_tool``, which rejects
+        # skill-disclosed names and DIRECT governed cards.
+        if self._skill_tool_governance_enabled():
+            self._rebind_tool_call_relay()
 
         if self.system_prompt_builder is None:
             # No prompt sync means no skill scan here either — the rail stays
@@ -2888,11 +2256,27 @@ class SkillUseRail(DeepAgentRail):
         self._invalidate_if_language_changed()
         if self._skill_refresh_within_ttl():
             return True
-        # Off-load the signature walk: with the default TTL of 0 this runs
-        # before every model call, and a slow or mounted skill library would
-        # otherwise block the event loop (and every concurrent session on
-        # it) for each call.
-        current_signature = await asyncio.to_thread(self._build_skills_snapshot_signature)
+        # Capture the freshness token and the language/read-scope BEFORE the
+        # off-loop walk: the disk snapshot the walk returns is only valid to
+        # apply if the cache generation, scan sequence, language and read
+        # scope are all still the same after the await.
+        token = (self._cache_generation, self._scan_seq)
+        language = self._current_description_language()
+        scope = self._skill_read_scope()
+        _, _, signature = await asyncio.to_thread(self._discover_with_signature)
+        if token != (self._cache_generation, self._scan_seq):
+            return False
+        if language != self._current_description_language() or scope != self._skill_read_scope():
+            return False
+        # Keep subclass visibility decisions on the loop: the off-loop walk
+        # produced the snapshot, and the override bracket feeds it to the
+        # signature builder so a subclass override runs on the event loop
+        # using only that snapshot instead of re-walking on a worker thread.
+        self._override_discovery_signature = signature
+        try:
+            current_signature = self._build_skills_snapshot_signature()
+        finally:
+            self._override_discovery_signature = None
         if self._has_current_skill_view() and current_signature == self._skills_snapshot_signature:
             return True
 
@@ -2901,6 +2285,20 @@ class SkillUseRail(DeepAgentRail):
         if not self._visibility_conflict:
             self._last_full_refresh_ts = time.monotonic()
         return True
+
+    def _discover_with_signature(self):
+        """Walk the skill roots and return ``(roots, discovered, snapshot)``.
+
+        Bundles the directory normalization, the recursive discovery walk and
+        the snapshot signature into one off-loop call so a refresh can run the
+        whole disk-touching trio in a worker thread and then build the
+        subclass-aware signature on the event loop using only the returned
+        snapshot (via ``_override_discovery_signature``), keeping visibility
+        decisions off the worker thread.
+        """
+        roots = self._normalize_skill_dirs(self.skills_dir)
+        discovered = self._discover_skill_dirs(roots)
+        return roots, discovered, self._snapshot_signature(discovered)
 
     def _build_skills_snapshot_signature(self) -> Tuple[Tuple[str, float], ...]:
         """Build the same incremental-refresh signature used by _prepare_skills."""
@@ -3346,7 +2744,11 @@ class SkillUseRail(DeepAgentRail):
                     lines.append(self._evolution_texts[skill.name].strip())
             return "\n".join(lines)
 
-        lines = [] if compact else ["Skill 环境状态更新。请根据当前任务需要，按需调用相关 Skill。"]
+        lines = (
+            []
+            if compact
+            else ["Skill 环境状态更新。请根据当前任务需要，按需调用相关 Skill。"]
+        )
         if additions:
             lines.append("新增可用 Skill：")
             lines.append(self._render_skill_lines(additions))
@@ -3672,7 +3074,7 @@ class SkillUseRail(DeepAgentRail):
         skills_dir: Union[str, List[str]],
     ) -> List[Skill]:
         """Load skills from one or more skills directories."""
-        roots = cls._normalize_skill_dirs(skills_dir)
+        roots = await asyncio.to_thread(cls._normalize_skill_dirs, skills_dir)
         if not roots:
             raise ValueError("skills_dir is empty")
 

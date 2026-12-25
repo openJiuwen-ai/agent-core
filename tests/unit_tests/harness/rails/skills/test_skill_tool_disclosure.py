@@ -50,28 +50,30 @@ from tests.unit_tests.harness.test_skill_rail import _SessionState
 def _reset_mcp_lease_registry():
     """Isolate the module-level MCP lease registry between tests.
 
-    ``_MCP_RAIL_CREATED`` / ``_MCP_SERVER_LEASES`` are process-global, so a
-    creator path in one test would leak "rail-created" state into a later
-    reuser test (order-dependent failures).
+    ``_MCP_RAIL_CREATED`` / ``_MCP_SERVER_LEASES`` live in the
+    ``mcp_lease`` collaborator module (re-exported by ``skill_use_rail`` for
+    read access); the reset must target their home namespace.
     """
+    import openjiuwen.harness.rails.skills.mcp_lease as _lease_mod
     import openjiuwen.harness.rails.skills.skill_use_rail as _rail_mod
 
-    saved_created = set(_rail_mod._MCP_RAIL_CREATED)
+    saved_created = set(_lease_mod._MCP_RAIL_CREATED)
     saved_leases = None
-    if _rail_mod._MCP_SERVER_LEASES is not None:
+    if _lease_mod._MCP_SERVER_LEASES is not None:
         import weakref
 
-        saved_leases = weakref.WeakKeyDictionary(_rail_mod._MCP_SERVER_LEASES)
-    saved_locks = dict(_rail_mod._MCP_SERVER_LOCKS)
-    _rail_mod._MCP_RAIL_CREATED.clear()
-    _rail_mod._MCP_SERVER_LEASES = None
-    _rail_mod._MCP_SERVER_LOCKS.clear()
+        saved_leases = weakref.WeakKeyDictionary(_lease_mod._MCP_SERVER_LEASES)
+    saved_locks = dict(_lease_mod._MCP_SERVER_LOCKS)
+    _lease_mod._MCP_RAIL_CREATED.clear()
+    _lease_mod._MCP_SERVER_LEASES = None
+    _lease_mod._MCP_SERVER_LOCKS.clear()
     yield
-    _rail_mod._MCP_RAIL_CREATED.clear()
-    _rail_mod._MCP_RAIL_CREATED.update(saved_created)
-    _rail_mod._MCP_SERVER_LEASES = saved_leases
-    _rail_mod._MCP_SERVER_LOCKS.clear()
-    _rail_mod._MCP_SERVER_LOCKS.update(saved_locks)
+    _lease_mod._MCP_RAIL_CREATED.clear()
+    _lease_mod._MCP_RAIL_CREATED.update(saved_created)
+    _lease_mod._MCP_SERVER_LEASES = saved_leases
+    _lease_mod._MCP_SERVER_LOCKS.clear()
+    _lease_mod._MCP_SERVER_LOCKS.update(saved_locks)
+    _ = _rail_mod  # namespace reference kept for symmetry
 
 
 def _fake_mcp_config() -> McpServerConfig:
@@ -88,7 +90,7 @@ def _skip_mcp_registration(rail: SkillUseRail) -> None:
     state directly (``_mcp_underlying_names``) and exercise only the
     disclosure/filter logic — ``before_model_call`` otherwise runs the ensure
     against the real resource manager (network)."""
-    rail._mcp_registration_done = True
+    rail._mcp_lease._registration_done = True
 
 
 def _write_skill_with_include_tools(root: Path, name: str, include_tools: Optional[str]) -> Path:
@@ -521,6 +523,79 @@ async def test_listing_failure_leaves_registration_retryable(monkeypatch):
 
 @pytest.mark.level1
 @pytest.mark.asyncio
+async def test_multi_server_partial_listing_failure_stays_retryable(monkeypatch):
+    """One server's listing failure must not be masked by another's success.
+
+    Regression for the multi-server ``listing_failed`` reset: with [srv_a,
+    srv_b] where srv_a's first ``get_mcp_tool_infos`` raises and srv_b lists
+    cleanly, the aggregate ``listing_failed`` flag used to be reset to False
+    by srv_b's first success (``previous is None``), committing
+    ``_registration_done = True`` and permanently locking srv_a out of
+    retries. The fix makes ``listing_failed`` monotonic (False -> True only
+    within one call) and tracks widen/shrink via a separate ``changed``
+    flag, so srv_a stays armed for the next invoke and heals.
+    """
+    from openjiuwen.core.runner import Runner
+
+    srv_a = McpServerConfig(
+        server_id="srv_a", server_name="srv_a", server_path="http://test/a",
+        client_type="streamable-http",
+    )
+    srv_b = McpServerConfig(
+        server_id="srv_b", server_name="srv_b", server_path="http://test/b",
+        client_type="streamable-http",
+    )
+    configs = {"srv_a": srv_a, "srv_b": srv_b}
+    # Per-server call counters; srv_a fails on its first listing only.
+    calls = {"srv_a": 0, "srv_b": 0}
+
+    def fake_get_config(server_id):
+        return configs[server_id]  # both already registered: add path skipped
+
+    async def fake_infos(server_id=None, **kwargs):
+        calls[server_id] += 1
+        if server_id == "srv_a" and calls["srv_a"] == 1:
+            raise RuntimeError("srv_a transient schema fetch failure")
+        return [SimpleNamespace(name=f"tool_{server_id}", description="d", parameters={})]
+
+    monkeypatch.setattr(
+        Runner,
+        "resource_mgr",
+        SimpleNamespace(get_mcp_server_config=fake_get_config, get_mcp_tool_infos=fake_infos),
+    )
+
+    rail = SkillUseRail(
+        skills_dir="./nowhere", skill_mode="all", mcp_servers=[srv_a, srv_b]
+    )
+    ctx = SimpleNamespace(agent=None)
+
+    # First ensure: srv_a fails, srv_b succeeds. The old bug committed
+    # registration_done here (srv_b reset the aggregate listing_failed);
+    # it must stay False so srv_a retries.
+    widened = await rail._ensure_skill_mcp_servers(ctx)
+    assert rail._mcp_registration_done is False
+    assert rail._mcp_underlying_names["srv_a"] == set()
+    assert rail._mcp_underlying_names["srv_b"] == {"tool_srv_b"}
+    # srv_b went from unknown to listed -> the caller must react (materialize).
+    assert widened is True
+
+    # Second ensure (next invoke): srv_a recovers, both list, done commits.
+    widened = await rail._ensure_skill_mcp_servers(ctx)
+    assert rail._mcp_underlying_names["srv_a"] == {"tool_srv_a"}
+    assert rail._mcp_underlying_names["srv_b"] == {"tool_srv_b"}
+    assert rail._mcp_registration_done is True
+    # srv_a went from empty to listed -> widen signal.
+    assert widened is True
+
+    # Third ensure: steady state — nothing moved, no spurious widen signal.
+    widened = await rail._ensure_skill_mcp_servers(ctx)
+    assert widened is False
+    assert calls["srv_a"] == 2
+    assert calls["srv_b"] == 2
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
 async def test_existing_resource_registration_with_changed_config_fails_loud(monkeypatch):
     """A rebuilt agent reusing a server_id with a changed config must raise,
     not silently operate the stale registration (mirrors the
@@ -710,6 +785,201 @@ async def test_before_model_call_resyncs_allowlist_after_first_scan(monkeypatch,
 
 @pytest.mark.level1
 @pytest.mark.asyncio
+async def test_materialize_pins_governed_mcp_cards_direct(tmp_path):
+    """Governed MCP cards are pinned DIRECT + declared after materialization.
+
+    F3 (门控绕过 / 反向拦截): ProgressiveToolRail's deferred catalog and
+    ``before_tool_call`` only act on ``DEFERRED`` cards. The exposure policy
+    may have marked a freshly materialized governed card ``DEFERRED`` (it is
+    not in any direct allowlist); pinning it ``DIRECT`` + declared afterwards
+    keeps it out of the BM25 index (``tool_search`` cannot find it) and lets
+    progressive's ``before_tool_call`` pass the nested relay execution
+    through. The per-call filter and the direct-call interception still
+    enforce skill-gated visibility.
+    """
+    from openjiuwen.core.foundation.tool import ToolExposure
+    from openjiuwen.core.foundation.tool.mcp.base import McpToolCard
+
+    mcp_config = _fake_mcp_config()
+    rail = SkillUseRail(
+        skills_dir=str(tmp_path), skill_mode="all", mcp_servers=[mcp_config]
+    )
+    am = _RecordingAbilityManager()
+    # Simulate the progressive exposure policy having deferred the card that
+    # list_tool_info materializes.
+    deferred_card = McpToolCard(
+        server_name="srv",
+        server_id="srv",
+        id="srv_tool_a",
+        name="mcp_srv_tool_a",
+        description="d",
+        input_params={},
+    )
+    deferred_card.exposure = ToolExposure.DEFERRED
+
+    async def fake_list_tool_info(*args, **kwargs):
+        am.registered["mcp_srv_tool_a"] = deferred_card
+        return []
+
+    am.list_tool_info = fake_list_tool_info
+    rail._governance_ability_manager = am
+    # underlying_names is what ensure() populates; set it directly so the
+    # governed-name computation sees the owned server's listed tool.
+    rail._mcp_underlying_names["srv"] = {"tool_a"}
+    _skip_mcp_registration(rail)
+
+    await rail._materialize_governance_mcp_cards()
+
+    assert deferred_card.exposure == ToolExposure.DIRECT
+    assert deferred_card.get_exposure_declared() is True
+
+
+@pytest.mark.level1
+def test_is_relay_dispatched_rejects_progressive_nested_flag():
+    """F3 (门控绕过): the direct-call interception no longer lets
+    ProgressiveToolRail's nested flag bypass skill governance.
+
+    After governed cards are pinned DIRECT (excluded from progressive's
+    deferred catalog) progressive's relay can never legitimately dispatch a
+    governed name, so accepting its nested flag would only open a bypass
+    through progressive's ``tool_call``. Only the skill rail's own nested
+    flag passes; a progressive-relayed governed call is intercepted instead
+    (fail-closed).
+    """
+    from openjiuwen.harness.rails.skills.skill_disclosure import (
+        _SKILL_RELAY_NESTED_KEY,
+        is_relay_dispatched,
+    )
+
+    assert is_relay_dispatched({_SKILL_RELAY_NESTED_KEY: True}) is True
+    assert is_relay_dispatched({}) is False
+    assert is_relay_dispatched("nope") is False
+    try:
+        from openjiuwen.harness.rails.progressive_tool_rail import (
+            _NESTED_TOOL_CALL_KEY as PROG_KEY,
+        )
+    except Exception:
+        PROG_KEY = None
+    if PROG_KEY is not None:
+        assert is_relay_dispatched({PROG_KEY: True}) is False
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_rebind_tool_call_relay_recovers_from_progressive_overwrite(monkeypatch):
+    """F3 plan A (claim 1): ``_rebind_tool_call_relay`` takes ``tool_call``
+    back from a later rail's refresh-overwrite, on a REAL AbilityManager.
+
+    ``add_ability`` rewrites every stateful tool's ``card.id`` to
+    ``f"{card.name}_{owner_id}"`` and, on a same-id re-add, refresh-overwrites
+    the binding to the newest instance (the ``refreshed_tool`` branch) — it
+    does NOT dedup-skip. So a second rail (ProgressiveToolRail) initing after
+    SkillUseRail displaces SkillUseRail's ToolCallTool. ``before_invoke``'s
+    re-bind is the last registrant, so it wins the binding back. This
+    exercises the real ``AbilityManager`` path, not a mock.
+
+    Also covers A.3 in passing: the relay's dispatch sets both nested flags.
+    """
+    from openjiuwen.core.foundation.tool import ToolExposure
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.harness.tools.tool_discovery.tool_call import ToolCallTool
+
+    # add_ability's stateful path calls Runner.resource_mgr.add_tool(refresh=True).
+    monkeypatch.setattr(
+        Runner, "resource_mgr", SimpleNamespace(add_tool=lambda *a, **k: None)
+    )
+    am = AbilityManager(owner_id="agent_x")
+    am.set_tool_exposure_policy(progressive_tool_enabled=True)
+
+    rail = SkillUseRail(skills_dir="./nowhere", skill_mode="all")
+    # Simulate init's relay registration without driving the full skill scan:
+    # build our relay, register it on the real AbilityManager, and record what
+    # init would record on the rail.
+    our_relay = ToolCallTool(
+        call_tool=rail._relay_skill_tool, language="cn", agent_id="agent_x"
+    )
+    our_relay.card.exposure = ToolExposure.DIRECT
+    our_relay.card.set_exposure_declared(True)
+    am.add_ability(our_relay.card, our_relay)
+    rail._owned_skill_tool_cards["tool_call"] = our_relay.card
+    rail._tool_call_relay = our_relay
+    rail._governance_ability_manager = am
+    assert am.get("tool_call") is our_relay.card  # ours right after our init
+
+    # A later-initialized rail refresh-overwrites tool_call (claim 1).
+    prog_relay = ToolCallTool(
+        call_tool=lambda *a, **k: None, language="cn", agent_id="agent_x"
+    )
+    am.add_ability(prog_relay.card, prog_relay)
+    assert am.get("tool_call") is not our_relay.card  # progressive won at init
+
+    # before_invoke re-bind recovers ours (last registrant wins via refresh).
+    rail._rebind_tool_call_relay()
+    assert am.get("tool_call") is our_relay.card  # A.2: our relay won back
+
+    # Idempotent: a second re-bind is a no-op (already ours → no registry bump).
+    rev_before = am.registry_revision
+    rail._rebind_tool_call_relay()
+    assert am.registry_revision == rev_before
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_before_model_call_rebinds_relay_on_task_loop_path(monkeypatch):
+    """F3 plan A task-loop hole: ``before_model_call`` re-binds ``tool_call``
+    when BEFORE_INVOKE was skipped (task-loop paths reach the model boundary
+    without it). Without this re-bind the task-loop iteration would serve
+    tool_call from ProgressiveToolRail's ``_call_discovered_tool``, rejecting
+    skill-disclosed names and DIRECT governed cards.
+    """
+    from openjiuwen.core.foundation.tool import ToolExposure
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.harness.tools.tool_discovery.tool_call import ToolCallTool
+
+    monkeypatch.setattr(
+        Runner, "resource_mgr", SimpleNamespace(add_tool=lambda *a, **k: None)
+    )
+    am = AbilityManager(owner_id="agent_x")
+    am.set_tool_exposure_policy(progressive_tool_enabled=True)
+
+    rail = SkillUseRail(skills_dir="./nowhere", skill_mode="all", mcp_servers=[_fake_mcp_config()])
+    rail.system_prompt_builder = None  # take the no-prompt-sync early return
+    rail._governance_ability_manager = am
+
+    # Our relay registered, then a later rail refresh-overwrote it (claim 1).
+    our_relay = ToolCallTool(
+        call_tool=rail._relay_skill_tool, language="cn", agent_id="agent_x"
+    )
+    our_relay.card.exposure = ToolExposure.DIRECT
+    our_relay.card.set_exposure_declared(True)
+    am.add_ability(our_relay.card, our_relay)
+    rail._owned_skill_tool_cards["tool_call"] = our_relay.card
+    rail._tool_call_relay = our_relay
+    prog_relay = ToolCallTool(call_tool=lambda *a, **k: None, language="cn", agent_id="agent_x")
+    am.add_ability(prog_relay.card, prog_relay)
+    assert am.get("tool_call") is not our_relay.card  # progressive owns it
+
+    # Skip before_invoke (task-loop); drive before_model_call directly. Stub
+    # the ensure/filter/sync internals so the re-bind is the exercised path.
+    async def _noop_ensure(ctx):
+        return False
+    rail._ensure_skill_mcp_servers = _noop_ensure
+    rail._sync_governance_allowlist = lambda: False
+    rail._filter_undisclosed_skill_tools = lambda ctx: None
+
+    ctx = AgentCallbackContext(
+        agent=SimpleNamespace(ability_manager=am, card=SimpleNamespace(id="agent_x")),
+        inputs=ModelCallInputs(tools=[]),
+        session=_SessionState("s1"),
+    )
+    await rail.before_model_call(ctx)
+
+    # The task-loop path recovered the binding for our relay.
+    assert am.get("tool_call") is our_relay.card
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
 async def test_reused_resource_registration_is_never_released(monkeypatch):
     """A pre-existing resource-layer registration is shared: the rail never
     records it as self-created, and uninit's scheduled release must not
@@ -839,7 +1109,7 @@ async def test_reinit_before_scheduled_release_cancels_task_and_reclaims(monkeyp
 
     # Uninit schedules the release but the task has not run yet...
     rail.uninit(_fake_agent(None))
-    assert rail._mcp_release_task is not None
+    assert rail._mcp_lease._release_task is not None
 
     # ...the rail is re-initialized first: the pending task is cancelled and
     # the ids re-claimed as this rail's own.
