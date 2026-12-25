@@ -15,8 +15,10 @@ from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer, set_
 
 from openjiuwen.extensions.observability.semconv import (
     AT_MEMBER_NAME,
+    ENDUSER_ID,
     GEN_AI_AGENT_NAME,
     GEN_AI_CONVERSATION_ID,
+    OJ_GATEWAY_REQUEST_ID,
     OJ_REQUEST_ID,
     OJ_RUN_ID,
     OJ_STEP_ID,
@@ -105,8 +107,10 @@ def emit_native_trajectory_event(
     for routing_key in (
         AT_MEMBER_NAME,
         GEN_AI_AGENT_NAME,
+        ENDUSER_ID,
         OJ_TURN_ID,
         OJ_STEP_ID,
+        OJ_GATEWAY_REQUEST_ID,
         OJ_REQUEST_ID,
         OJ_RUN_ID,
         OJ_AGENT_MODE,
@@ -156,7 +160,13 @@ def record_native_trajectory_log_event(
         OJ_TRAJECTORY_RECORDED_AT_UNIX_NANO: recorded_at,
         OJ_TRAJECTORY_PAYLOAD: json.dumps(payload, ensure_ascii=False, default=str),
     }
-    for correlation_key in (OJ_TURN_ID, OJ_STEP_ID, OJ_REQUEST_ID):
+    for correlation_key in (
+        ENDUSER_ID,
+        OJ_TURN_ID,
+        OJ_STEP_ID,
+        OJ_GATEWAY_REQUEST_ID,
+        OJ_REQUEST_ID,
+    ):
         value = parent_span.attributes.get(correlation_key)
         if value not in (None, ""):
             attributes[correlation_key] = str(value)

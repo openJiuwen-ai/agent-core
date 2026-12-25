@@ -243,6 +243,7 @@ class TeamAgent(BaseAgent):
             model_group_label_getter=self._model_group_label,
             served_model_recorder=self._record_served_model,
             team_quiet_callback=self._on_team_quiet,
+            team_idle_callback=self._on_team_idle_observability,
         )
         # Goal mode wiring, built in ``_setup_agent`` when this member has it on.
         self._goal: TeamGoalCoordinator | None = None
@@ -607,6 +608,65 @@ class TeamAgent(BaseAgent):
         if self._goal is not None:
             self._goal.on_team_quiet()
 
+    def cancel_pending_team_idle_marker(self) -> None:
+        """Drop a pending team-idle marker when new input starts a turn."""
+        try:
+            role = getattr(self, "role", None)
+            if role is not None and role != TeamRole.LEADER:
+                return
+            controller = getattr(self, "_stream_controller", None)
+            if controller is not None:
+                controller.cancel_team_idle()
+        except Exception:
+            team_logger.debug("cancel pending team-idle marker failed", exc_info=True)
+
+    def _on_team_idle_observability(self) -> None:
+        """Close the current turn's Team root once the team-idle marker lands."""
+        try:
+            if getattr(self, "role", None) != TeamRole.LEADER:
+                return
+            team_name = self.team_name or ""
+            session_id = self.session_id or ""
+            if not session_id:
+                from openjiuwen.agent_teams.context import get_session_id
+
+                session_id = get_session_id() or ""
+            if not team_name or not session_id:
+                return
+            from openjiuwen.agent_teams.observability.setup import (
+                finalize_team_trace,
+                is_initialized,
+            )
+            from openjiuwen.agent_teams.observability.span_context import get_team_span
+
+            if not is_initialized() or get_team_span(session_id=session_id) is None:
+                return
+            harness = getattr(self, "harness", None)
+            state = getattr(harness, "state", None)
+            state_value = getattr(state, "value", state)
+            if state_value is not None and state_value != "idle":
+                return
+            pending_interrupt = getattr(self, "has_pending_interrupt", None)
+            if callable(pending_interrupt) and pending_interrupt():
+                return
+            spawn_manager = getattr(self, "_spawn_manager", None)
+            for handle in getattr(spawn_manager, "spawned_handles", {}).values():
+                member = getattr(handle, "agent_ref", None)
+                member_pending = getattr(member, "has_pending_interrupt", None)
+                if callable(member_pending) and member_pending():
+                    return
+            controller = (
+                getattr(harness, "background_task_controller", None)
+                if harness is not None
+                else getattr(self, "background_task_controller", None)
+            )
+            has_active = getattr(controller, "has_active_runs", None)
+            if callable(has_active) and has_active():
+                return
+            finalize_team_trace(team_name, session_id=session_id, flush=False)
+        except Exception as exc:
+            team_logger.debug("[{}] team-idle observability finalize failed: {}", self._member_name() or "?", exc)
+
     def _setup_goal(self, ctx: TeamRuntimeContext) -> None:
         """Wire goal mode onto the harness the configurator just built."""
         harness = self._configurator.harness
@@ -644,6 +704,7 @@ class TeamAgent(BaseAgent):
         # The runtime's single supervisor serialises inputs: send() starts a
         # round when idle, steers (use_steer) or queues a follow-up when running.
         # No transition-window race, so no manual branch / pending queue here.
+        self.cancel_pending_team_idle_marker()
         harness = self.harness
         if harness is None:
             return
@@ -778,6 +839,7 @@ class TeamAgent(BaseAgent):
         run_context: RunContext | None = None,
     ) -> DeliverResult:
         """Report actual answer admission, not completion of the resumed tool."""
+        self.cancel_pending_team_idle_marker()
         harness = self.harness
         if harness is None:
             return DeliverResult.failure("interrupt_resume_unavailable")
@@ -1038,6 +1100,7 @@ class TeamAgent(BaseAgent):
 
     async def invoke(self, inputs, session=None):
         team_logger.info("[{}] invoke start, role={}", self._member_name() or "?", self.role.value)
+        self.cancel_pending_team_idle_marker()
         self._stream_controller.stream_queue = asyncio.Queue()
         raw_query, routed_payloads = self._prepare_initial_input(inputs)
         with self._observability_execution_scope(session):
@@ -1096,6 +1159,7 @@ class TeamAgent(BaseAgent):
 
     async def stream(self, inputs, session=None, stream_modes=None):
         team_logger.info("[{}] stream start, role={}", self._member_name() or "?", self.role.value)
+        self.cancel_pending_team_idle_marker()
         self._stream_controller.stream_queue = asyncio.Queue()
         raw_query, routed_payloads = self._prepare_initial_input(inputs)
         with self._observability_execution_scope(session):

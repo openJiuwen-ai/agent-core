@@ -18,10 +18,12 @@ generated: true
 | [agent_evolving/trajectory](#module-agent_evolving-trajectory) |
 | [agent_evolving/ttse](#module-agent_evolving-ttse) |
 | [agent_teams](#module-agent_teams) |
+| [agent_teams/agent](#module-agent_teams-agent) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
 | [agent_teams/memory](#module-agent_teams-memory) |
 | [agent_teams/observability](#module-agent_teams-observability) |
+| [agent_teams/runtime](#module-agent_teams-runtime) |
 | [agent_teams/tools](#module-agent_teams-tools) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
 | [core.extension](#module-core-extension) |
@@ -31,6 +33,7 @@ generated: true
 | [core/controller](#module-core-controller) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/runner](#module-core-runner) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
 | [core/session](#module-core-session) |
 | [core/session/tracer](#module-core-session-tracer) |
@@ -40,6 +43,7 @@ generated: true
 | [extensions.tracer_otel](#module-extensions-tracer_otel) |
 | [extensions/a2a](#module-extensions-a2a) |
 | [extensions/observability](#module-extensions-observability) |
+| [extensions/sys_operation/sandbox](#module-extensions-sys_operation-sandbox) |
 | [extensions/tracer_otel](#module-extensions-tracer_otel) |
 | [harness](#module-harness) |
 | [harness/moa](#module-harness-moa) |
@@ -323,6 +327,14 @@ generated: true
 | [S_28_group-conversation-and-delegation](specs/agent_teams/S_28_group-conversation-and-delegation.md) | S | S_28 群聊输入与文件归档 | openJiuwen-bot | — |
 | [S_29_team-organization](specs/agent_teams/S_29_team-organization.md) | S | Team Organization | ZezeChang | — |
 
+<a id="module-agent_teams-agent"></a>
+
+## agent_teams/agent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](bugfix/agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
 <a id="module-agent_teams-group_chat"></a>
 
 ## agent_teams/group_chat
@@ -355,6 +367,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261123_1804_observability-export-gate](features/F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](bugfix/agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
+<a id="module-agent_teams-runtime"></a>
+
+## agent_teams/runtime
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](bugfix/agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-agent_teams-tools"></a>
 
@@ -455,6 +476,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
 
+<a id="module-core-runner"></a>
+
+## core/runner
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](bugfix/agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
 <a id="module-core-runner-drunner-dmessage_queue"></a>
 
 ## core/runner/drunner/dmessage_queue
@@ -540,6 +569,15 @@ generated: true
 | [F_20261123_1139_trajectory-sequence-store](features/F_20261123_1139_trajectory-sequence-store.md) | F | 演进轨迹消息序列共享 | zhangzhongteng | 无独立 D：依据用户在本次任务中提供并要求执行的方案，无独立 D 文件。 |
 | [F_20261123_1804_observability-export-gate](features/F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
 | [B_20261102_1120_avatar-child-session-trace-root](bugfix/agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](bugfix/agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
+<a id="module-extensions-sys_operation-sandbox"></a>
+
+## extensions/sys_operation/sandbox
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](bugfix/agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-extensions-tracer_otel"></a>
 
@@ -655,6 +693,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261123_1804_observability-export-gate](features/F_20261123_1804_observability-export-gate.md) | F | 采集需求与导出需求拆分：observability 导出闸门 | hh0205 | 无独立 D：落实 GitCode jiuwenswarm issue 4327 第 3 条（trajectory_ui 不能影响 observability 功能）的 Core 侧能力，无独立 D 文档。 |
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](bugfix/agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-harness-rails"></a>
 

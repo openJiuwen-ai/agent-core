@@ -46,6 +46,8 @@ Plus one method:
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
@@ -121,6 +123,35 @@ def _is_team_reject_kind(kind: object) -> bool:
     return kind in _TEAM_REJECT_KINDS
 
 
+def _run_context_from_inputs(inputs: object) -> object | None:
+    """Read an optional request context carried inside a Team inputs mapping."""
+    if isinstance(inputs, Mapping):
+        raw = inputs.get("run_context")
+        if raw is not None:
+            return normalize_run_context(raw)
+    return None
+
+
+def _interact_skips_turn_root(payload: Any) -> bool:
+    """Return whether an interact payload never starts a Team round."""
+    try:
+        from openjiuwen.agent_teams.interaction.payload import (
+            ExternalTeamEvent,
+            HumanAgentMessage,
+            HumanAgentToolCall,
+        )
+
+        if isinstance(payload, (ExternalTeamEvent, HumanAgentToolCall)):
+            return True
+        if isinstance(payload, dict) and payload.get("type") == "team.external_event":
+            return True
+        if isinstance(payload, HumanAgentMessage):
+            return str(payload.target or "").startswith("swarmflow:")
+    except Exception:  # noqa: BLE001 - classification must not break dispatch
+        pass
+    return False
+
+
 class _TeamRunnerMixin:
     """Team-runtime instance methods mixed into ``_RunnerImpl``."""
 
@@ -149,24 +180,32 @@ class _TeamRunnerMixin:
         spec = await self._resolve_team_agent_spec(team_name, session=session_id)
         runtime_manager = self._get_team_runtime_manager()
         activation = await runtime_manager.activate(spec, session_id, inputs)
+        team_session_id = activation.session.get_session_id()
         ran_turn = False
         try:
             if _is_team_reject_kind(activation.action.kind) or activation.agent is None:
                 return False
             await runtime_manager.organization_runtime_manager.ensure_team_binding(
                 team_id=team_name,
-                session_id=activation.session.get_session_id(),
+                session_id=team_session_id,
                 agent=activation.agent,
             )
-            self._maybe_attach_observability(activation.agent, activation.session.get_session_id())
+            self._maybe_attach_observability(
+                activation.agent,
+                team_session_id,
+                run_context=_run_context_from_inputs(inputs),
+                rotate=True,
+                isolated=True,
+            )
             ran_turn = True
             result = await activation.agent.invoke(inputs, session=activation.session)
             return result is not None
         finally:
             if ran_turn:
+                self._maybe_finalize_trace(spec.team_name, session_id=team_session_id)
                 await runtime_manager.finalize(
                     team_name=spec.team_name,
-                    session_id=activation.session.get_session_id(),
+                    session_id=team_session_id,
                 )
                 await activation.session.post_run()
 
@@ -225,29 +264,38 @@ class _TeamRunnerMixin:
         team_name_for_finally = spec.team_name
         with self._root_task_group_scope():
             activation = await self._get_team_runtime_manager().activate(spec, session, inputs)
+            team_session_id = activation.session.get_session_id()
+            observability_attached = False
             try:
                 action = activation.action
                 if _is_team_reject_kind(action.kind):
                     logger.warning(
                         "run_agent_team rejected for team/session ({}, {}), kind={}, reason={}",
                         spec.team_name,
-                        activation.session.get_session_id(),
+                        team_session_id,
                         action.kind.value,
                         action.reason or "",
                     )
                     return None
-                self._maybe_attach_observability(activation.agent, activation.session.get_session_id())
+                self._maybe_attach_observability(
+                    activation.agent,
+                    team_session_id,
+                    run_context=_run_context_from_inputs(inputs),
+                    rotate=True,
+                )
+                observability_attached = True
                 return await activation.agent.invoke(inputs, session=activation.session)
             finally:
-                self._maybe_finalize_trace(team_name_for_finally)
+                if observability_attached:
+                    self._maybe_finalize_trace(team_name_for_finally, session_id=team_session_id)
                 try:
                     await self._get_team_runtime_manager().finalize(
                         team_name=spec.team_name,
-                        session_id=activation.session.get_session_id(),
+                        session_id=team_session_id,
                     )
                     await self._close_team_interact_gate(
                         team_name=spec.team_name,
-                        session_id=activation.session.get_session_id(),
+                        session_id=team_session_id,
                     )
                     await activation.session.post_run()
                 except Exception:
@@ -380,13 +428,15 @@ class _TeamRunnerMixin:
         token = self._enter_root_task_group_context()
         try:
             activation = await self._get_team_runtime_manager().activate(spec, session, inputs)
+            team_session_id = activation.session.get_session_id()
+            observability_attached = False
             try:
                 action = activation.action
                 if _is_team_reject_kind(action.kind):
                     logger.warning(
                         "team streaming rejected for team/session ({}, {}), kind={}, reason={}",
                         spec.team_name,
-                        activation.session.get_session_id(),
+                        team_session_id,
                         action.kind.value,
                         action.reason or "",
                     )
@@ -396,15 +446,27 @@ class _TeamRunnerMixin:
                 leader_role = getattr(blueprint, "role", None)
                 ready_chunk = self._build_team_runtime_ready_chunk(
                     team_name=spec.team_name,
-                    session_id=activation.session.get_session_id(),
+                    session_id=team_session_id,
                     action_kind=action.kind,
                     leader_member_name=leader_member_name,
                     leader_role=leader_role,
                 )
                 if stream_logger is not None:
                     stream_logger.feed(ready_chunk)
+                effective_run_context = (
+                    run_context
+                    if run_context is not None
+                    else _run_context_from_inputs(inputs)
+                )
+                normalized_run_context = normalize_run_context(effective_run_context)
+                self._maybe_attach_observability(
+                    activation.agent,
+                    team_session_id,
+                    run_context=normalized_run_context,
+                    rotate=True,
+                )
+                observability_attached = True
                 yield ready_chunk
-                self._maybe_attach_observability(activation.agent, activation.session.get_session_id())
                 if background_task_controller is not None:
                     # Attach the embedder's pause/resume control surface to the
                     # leader brain; SwarmflowTool reads it to register run handles.
@@ -413,7 +475,6 @@ class _TeamRunnerMixin:
                     agent_stream = activation.agent.stream_runtime(session=activation.session)
                 else:
                     stream_inputs = inputs
-                    normalized_run_context = normalize_run_context(run_context)
                     if normalized_run_context is not None:
                         if isinstance(inputs, dict):
                             stream_inputs = dict(inputs)
@@ -431,15 +492,16 @@ class _TeamRunnerMixin:
             finally:
                 if stream_logger is not None:
                     stream_logger.flush()
-                self._maybe_finalize_trace(team_name_for_finally)
+                if observability_attached:
+                    self._maybe_finalize_trace(team_name_for_finally, session_id=team_session_id)
                 try:
                     await self._get_team_runtime_manager().finalize(
                         team_name=spec.team_name,
-                        session_id=activation.session.get_session_id(),
+                        session_id=team_session_id,
                     )
                     await self._close_team_interact_gate(
                         team_name=spec.team_name,
-                        session_id=activation.session.get_session_id(),
+                        session_id=team_session_id,
                     )
                     await activation.session.post_run()
                 except Exception:
@@ -592,33 +654,142 @@ class _TeamRunnerMixin:
         if team_name is None or session_id is None:
             return DeliverResult.failure("missing_target")
         with self._bind_interact_team_session(session_id):
+            normalized_run_context = normalize_run_context(run_context)
+            from openjiuwen.agent_teams.observability.span_context import get_team_span
+
+            root_before = (
+                get_team_span(session_id=session_id)
+                if team_name and session_id
+                else None
+            )
             # An interact wakes a member the same way a run does, and it is the
             # only thing that happens when the user addresses one directly. The
             # team root belongs to the team, not to the streaming run that
             # usually opens it: without it here, everything the woken member
-            # does goes unrecorded.
-            await self._maybe_attach_interact_observability(
-                team_name=team_name,
-                session_id=session_id,
-            )
-            return await self._get_team_runtime_manager().interact(
+            # does goes unrecorded. Lightweight payloads that never start a
+            # round must not rotate or create a turn root.
+            if not _interact_skips_turn_root(payload):
+                await self._maybe_attach_interact_observability(
+                    team_name=team_name,
+                    session_id=session_id,
+                    run_context=normalized_run_context,
+                )
+            result = await self._get_team_runtime_manager().interact(
                 payload,
                 team_name=team_name,
                 session_id=session_id,
-                run_context=normalize_run_context(run_context),
+                run_context=normalized_run_context,
             )
+            if not result:
+                # A rejected dispatch must not leave a phantom turn root. Only
+                # clean the root this call created; a pre-existing root is not ours.
+                try:
+                    from openjiuwen.agent_teams.observability.setup import (
+                        finalize_team_trace,
+                        is_initialized,
+                    )
 
-    async def _maybe_attach_interact_observability(self, *, team_name: str, session_id: str) -> None:
-        """Open the team root for an interact that reaches a live runtime.
+                    root_after = get_team_span(session_id=session_id)
+                    if (
+                        is_initialized()
+                        and root_after is not None
+                        and root_after is not root_before
+                    ):
+                        finalize_team_trace(team_name, session_id=session_id)
+                except Exception as exc:
+                    logger.debug("failed-interact root cleanup skipped: {}", exc)
+            return result
 
-        The streaming run closes the root in its ``finally``; an interact never
-        owns a run, so it only ever adds a root the next run finalizes.
-        """
+    @staticmethod
+    async def _team_turn_is_quiescent(agent: Any) -> bool:
+        """Return whether no member round, interrupt or background run is active."""
+        try:
+            pending = getattr(agent, "has_pending_interrupt", None)
+            if callable(pending) and pending():
+                return False
+            spawn_manager = getattr(agent, "_spawn_manager", None)
+            for handle in getattr(spawn_manager, "spawned_handles", {}).values():
+                member = getattr(handle, "agent_ref", None)
+                member_pending = getattr(member, "has_pending_interrupt", None)
+                if callable(member_pending) and member_pending():
+                    return False
+            harness = getattr(agent, "harness", None)
+            state = getattr(harness, "state", None)
+            state_value = getattr(state, "value", state)
+            if state_value in ("running", "pausing"):
+                return False
+            registry = getattr(getattr(agent, "state", None), "member_registry", None)
+            is_idle = getattr(registry, "is_idle", None)
+            if callable(is_idle) and not is_idle():
+                return False
+            board = getattr(agent, "is_task_board_settled", None)
+            if callable(board):
+                settled = board()
+                if inspect.isawaitable(settled):
+                    settled = await settled
+                if not settled:
+                    return False
+            controller = getattr(agent, "background_task_controller", None)
+            has_active = getattr(controller, "has_active_runs", None)
+            if callable(has_active) and has_active():
+                return False
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    async def _interact_starts_new_turn(
+        cls,
+        agent: Any,
+        session_id: str,
+        run_context: object | None,
+    ) -> bool:
+        """Return whether an interact opens a new user turn for the Team root."""
+        from openjiuwen.agent_teams.observability.span_context import (
+            get_team_span,
+            resolve_team_request_identity,
+        )
+        from openjiuwen.extensions.observability.semconv import (
+            OJ_GATEWAY_REQUEST_ID,
+            OJ_REQUEST_ID,
+        )
+
+        root = get_team_span(session_id=session_id)
+        if root is None:
+            return False
+        _, route_request_id, _ = resolve_team_request_identity(run_context)
+        root_request_id = str(
+            root.attributes.get(OJ_GATEWAY_REQUEST_ID)
+            or root.attributes.get(OJ_REQUEST_ID)
+            or ""
+        )
+        if route_request_id and root_request_id and route_request_id == root_request_id:
+            return False
+        return await cls._team_turn_is_quiescent(agent)
+
+    async def _maybe_attach_interact_observability(
+        self,
+        *,
+        team_name: str,
+        session_id: str,
+        run_context: object | None = None,
+    ) -> None:
+        """Open or rotate the team root for an interact that reaches a live runtime."""
         try:
             entry = await self._get_team_runtime_manager().pool.get(team_name)
             if entry is None or entry.current_session_id != session_id:
                 return
-            self._maybe_attach_observability(entry.agent, session_id)
+            rotate = await self._interact_starts_new_turn(entry.agent, session_id, run_context)
+            if rotate:
+                cancel_idle = getattr(entry.agent, "cancel_pending_team_idle_marker", None)
+                if callable(cancel_idle):
+                    cancel_idle()
+            self._maybe_attach_observability(
+                entry.agent,
+                session_id,
+                run_context=run_context,
+                rotate=rotate,
+            )
         except Exception as exc:
             logger.debug("interact observability attach skipped: {}", exc)
 
@@ -945,7 +1116,14 @@ class _TeamRunnerMixin:
         await entry.interact_gate.close_and_drain()
 
     @staticmethod
-    def _maybe_attach_observability(agent: Any, session_id: str) -> None:
+    def _maybe_attach_observability(
+        agent: Any,
+        session_id: str,
+        *,
+        run_context: object | None = None,
+        rotate: bool = False,
+        isolated: bool = False,
+    ) -> None:
         """Attach observability to a leader agent.
 
         Creates the team span so that callback handlers see the correct identity.
@@ -977,15 +1155,12 @@ class _TeamRunnerMixin:
             if not team_name:
                 return
             # No longer set team_name ContextVar - read from agent.team_name directly
-            from openjiuwen.agent_teams.observability.setup import get_tracer
-            from openjiuwen.agent_teams.observability.span_context import (
-                get_or_create_team_span,
-                get_team_span,
-            )
+            from openjiuwen.agent_teams.observability.setup import ensure_team_root
+            from openjiuwen.agent_teams.observability.span_context import get_team_span
             # Only a still-recording root of this very session is returned, so an
             # ended root simply reads as absent and a fresh one is opened below.
             existing = get_team_span(session_id=session_id)
-            if existing is not None:
+            if existing is not None and not rotate:
                 logger.info(
                     "_maybe_attach_observability: found existing team span name={} "
                     "session_id={} trace_id={:032x} span_id={:016x}",
@@ -993,16 +1168,18 @@ class _TeamRunnerMixin:
                     existing.context.trace_id, existing.context.span_id,
                 )
                 return
-            get_or_create_team_span(
+            ensure_team_root(
                 team_name,
-                get_tracer("openjiuwen.agent_teams.observability"),
                 session_id=session_id,
+                run_context=run_context,
+                rotate=rotate,
+                isolated=isolated,
             )
         except Exception as exc:
             logger.debug("observability attach skipped: {}", exc)
 
     @staticmethod
-    def _maybe_finalize_trace(team_name: str) -> None:
+    def _maybe_finalize_trace(team_name: str, *, session_id: str | None = None) -> None:
         """Finalize observability trace for a team when the runner exits."""
         try:
             from openjiuwen.agent_teams.observability.setup import (
@@ -1012,7 +1189,7 @@ class _TeamRunnerMixin:
 
             if is_initialized():
                 logger.info("_maybe_finalize_trace: calling finalize_team_trace for team={}", team_name)
-                finalize_team_trace(team_name)
+                finalize_team_trace(team_name, session_id=session_id)
             else:
                 logger.debug("_maybe_finalize_trace: observability not initialized, skip team={}", team_name)
         except Exception as exc:

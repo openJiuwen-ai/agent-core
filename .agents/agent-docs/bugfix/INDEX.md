@@ -15,8 +15,11 @@ generated: true
 | 模块 |
 |---|
 | [agent_teams](#module-agent_teams) |
+| [agent_teams/agent](#module-agent_teams-agent) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
+| [agent_teams/observability](#module-agent_teams-observability) |
+| [agent_teams/runtime](#module-agent_teams-runtime) |
 | [agent_teams/tools](#module-agent_teams-tools) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
 | [core.extension](#module-core-extension) |
@@ -24,6 +27,7 @@ generated: true
 | [core/controller](#module-core-controller) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/runner](#module-core-runner) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
 | [core/session](#module-core-session) |
 | [core/session/tracer](#module-core-session-tracer) |
@@ -32,9 +36,11 @@ generated: true
 | [core/workflow](#module-core-workflow) |
 | [extensions/a2a](#module-extensions-a2a) |
 | [extensions/observability](#module-extensions-observability) |
+| [extensions/sys_operation/sandbox](#module-extensions-sys_operation-sandbox) |
 | [extensions/tracer_otel](#module-extensions-tracer_otel) |
 | [harness](#module-harness) |
 | [harness/moa](#module-harness-moa) |
+| [harness/observability](#module-harness-observability) |
 | [harness/rails/memory](#module-harness-rails-memory) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/task_loop](#module-harness-task_loop) |
@@ -77,6 +83,14 @@ generated: true
 | [B_20261203_1644_event-bus-stale-shutdown-sentinel](agent_teams/B_20261203_1644_event-bus-stale-shutdown-sentinel.md) | B | EventBus 停启竞态遗留 SHUTDOWN 哨兵，恢复后循环立即退出、集群第二轮对话不消费 | zhanglongmin | 无独立 D：属 S_03_coordination-protocol 不变量 12（SHUTDOWN 哨兵契约）的缺陷修复与语义扩展。上游反馈 jiuwenswarm#7655（WorkSwarm 0.2.10 全量回归用例 0271），agent-core 关联 issue #2500。 |
 | [B_20261203_1742_complete-unblocked-facts](agent_teams/B_20261203_1742_complete-unblocked-facts.md) | B | 任务完成提示未携带解锁事实，依赖任务受益人为完成者时无人认领（agent-core#2502 / jiuwenswarm#7657） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户确认（完成返回携带解锁事实；不动事件路由与 _filter_self 不变量；不动系统提示词），无独立 D。渲染形态对称复用 F_120 的 upstream 模式。关联 issue：agent-core#2502（https://gitcode.com/openJiuwen/agent-core/issues/2502）、jiuwenswarm#7657（https://gitcode.com/openJiuwen/jiuwenswarm/issues/7657）。 |
 
+<a id="module-agent_teams-agent"></a>
+
+## agent_teams/agent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
 <a id="module-agent_teams-group_chat"></a>
 
 ## agent_teams/group_chat
@@ -92,6 +106,22 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261201_1222_steer-settle-race](agent_teams/B_20261201_1222_steer-settle-race.md) | B | steer 晚到撞上回合收尾被滞留共享队列，报数团队永久静止（#7296） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（交接复用 follow-up 准入、pause 不动、PAUSING 一律排队、abort 对称丢弃），无独立 D。队列语义依据见 openjiuwen/agent_teams/harness/AGENTS.md「输入队列」段与 S_18。关联 issue：jiuwenswarm#7296（<https://gitcode.com/openJiuwen/jiuwenswarm/issues/7296>），分析归档于 D:\issues\jiiuwenswarm\7296\analysis.md。 |
+
+<a id="module-agent_teams-observability"></a>
+
+## agent_teams/observability
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
+<a id="module-agent_teams-runtime"></a>
+
+## agent_teams/runtime
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-agent_teams-tools"></a>
 
@@ -154,6 +184,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-core-runner"></a>
+
+## core/runner
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-core-runner-drunner-dmessage_queue"></a>
 
@@ -220,6 +258,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261102_1120_avatar-child-session-trace-root](agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
+<a id="module-extensions-sys_operation-sandbox"></a>
+
+## extensions/sys_operation/sandbox
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-extensions-tracer_otel"></a>
 
@@ -248,6 +295,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-harness-observability"></a>
+
+## harness/observability
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-harness-rails-memory"></a>
 

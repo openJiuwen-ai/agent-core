@@ -368,7 +368,9 @@ def test_terminal_create_409_skips_conflict_recovery(monkeypatch):
         timeout=30,
         action="",
         environment_id=None,
+        environment_name=None,
         span_name=None,
+        request_id=None,
     ):
         calls.append((method, url))
         return 409, _terminal_rootfs_body()
@@ -403,7 +405,9 @@ def test_terminal_create_failure_is_negatively_cached(monkeypatch):
         timeout=30,
         action="",
         environment_id=None,
+        environment_name=None,
         span_name=None,
+        request_id=None,
     ):
         create_calls.append(action)
         if now[0] <= 160.0:

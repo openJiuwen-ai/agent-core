@@ -263,6 +263,10 @@ class BackgroundTaskController:
             return bool(self._paused)
         return run_id in self._paused
 
+    def has_active_runs(self) -> bool:
+        """Whether any background run is currently active."""
+        return bool(self._active)
+
     async def stop_by_owner(self, member_name: str | None, *, include_paused: bool = False) -> bool:
         """Terminal stop of every run owned by ``member_name``.
 

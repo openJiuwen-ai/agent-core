@@ -519,6 +519,77 @@ class TestRunOrganizationTurn:
         assert manager.activate.await_args.kwargs["preserve_conversation_mode"] is True
 
     @pytest.mark.asyncio
+    async def test_turn_finalizes_its_team_root_on_completion(self):
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        from openjiuwen.agent_teams.observability import (
+            ObservabilityConfig,
+            init_observability,
+            shutdown_observability,
+        )
+        from openjiuwen.agent_teams.observability.span_context import (
+            SESSION_MESSAGING_ROUTE_EXTRA_KEY,
+            get_team_span,
+            reset_all,
+        )
+        from openjiuwen.agent_teams.runtime.dispatch import RunAction, RunActionKind
+        from openjiuwen.agent_teams.runtime.manager import TeamRuntimeActivation
+        from openjiuwen.agent_teams.schema.stream import TeamOutputSchema
+
+        exporter = InMemorySpanExporter()
+        init_observability(
+            ObservabilityConfig(enabled=True, service_name="org-turn-test", sample_rate=1.0),
+            span_exporter_override=exporter,
+        )
+        try:
+            manager, entry, agent = self._paused_entry()
+            await manager.pool.add(entry)
+            session = MagicMock()
+            session.get_session_id.return_value = "session-1"
+            session.post_run = AsyncMock()
+
+            async def stream(*_args, **_kwargs):
+                yield TeamOutputSchema(
+                    type="message",
+                    index=0,
+                    payload={"event_type": "team.completed", "member_count": 1, "task_count": 0},
+                )
+
+            agent.stream = MagicMock(side_effect=stream)
+            manager.activate = AsyncMock(
+                return_value=TeamRuntimeActivation(
+                    agent=agent,
+                    session=session,
+                    action=RunAction(kind=RunActionKind.RESUME_FROM_PAUSE, require_spec=False),
+                )
+            )
+            manager.finalize = AsyncMock()
+            run_context = {
+                "extra": {
+                    SESSION_MESSAGING_ROUTE_EXTRA_KEY: {
+                        "session_id": "session-1",
+                        "request_id": "gw-org-1",
+                        "user_id": "admin",
+                    }
+                }
+            }
+
+            result = await manager.run_organization_turn(
+                team_name="team-a",
+                session_id="session-1",
+                inputs={"query": "wake", "run_context": run_context},
+            )
+
+            assert result is True
+            assert get_team_span(session_id="session-1") is None
+            roots = [s for s in exporter.get_finished_spans() if s.name == "team.team-a"]
+            assert roots
+            assert roots[-1].attributes.get("openjiuwen.gateway.request_id") == "gw-org-1"
+        finally:
+            shutdown_observability()
+            reset_all()
+
+    @pytest.mark.asyncio
     async def test_idle_marker_ends_turn_and_runs_finalize(self):
         from openjiuwen.agent_teams.runtime.dispatch import RunAction, RunActionKind
         from openjiuwen.agent_teams.runtime.manager import TeamRuntimeActivation
@@ -645,7 +716,13 @@ class TestRunOrganizationLeaderTurn:
 
         assert result is True
         agent.invoke.assert_awaited_once()
-        harness._mixin._maybe_attach_observability.assert_called_once_with(agent, "session-1")
+        harness._mixin._maybe_attach_observability.assert_called_once_with(
+            agent,
+            "session-1",
+            run_context=None,
+            rotate=True,
+            isolated=True,
+        )
         runtime_manager.finalize.assert_awaited_once_with(
             team_name="team-a",
             session_id="session-1",
