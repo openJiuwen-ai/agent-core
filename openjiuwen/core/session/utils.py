@@ -195,12 +195,29 @@ def delete_by_key(key: Union[str, int], source: dict) -> None:
     del source[key]
 
 
+def merge_literal_dict(update: dict, source: dict, ignore_delete: bool = False) -> None:
+    """Merge ``update`` into ``source`` using literal keys.
+
+    Nested dict values are merged recursively. Keys inside a stored value are
+    data, not nested-path expressions.
+    """
+    for key, value in update.items():
+        if value is None and not ignore_delete:
+            if key in source:
+                del source[key]
+            continue
+        if key in source and isinstance(source[key], dict) and isinstance(value, dict):
+            merge_literal_dict(value, source[key], ignore_delete=ignore_delete)
+        else:
+            source[key] = expand_nested_structure(value)
+
+
 def update_by_key(key: Union[str, int], new_value: Any, source: dict) -> None:
     if key not in source:
         source[key] = expand_nested_structure(new_value)
         return
     if isinstance(source[key], dict) and isinstance(new_value, dict):
-        update_dict(new_value, source[key], ignore_delete=False)
+        merge_literal_dict(new_value, source[key], ignore_delete=False)
     else:
         source[key] = expand_nested_structure(new_value)
 
@@ -212,11 +229,7 @@ def expand_nested_structure(data: Any) -> Any:
             result.append(expand_nested_structure(item))
         return result
     elif isinstance(data, dict):
-        result = {}
-        for key, value in data.items():
-            current_key, current = root_to_path(key, result, create_if_absent=True)
-            current[current_key] = expand_nested_structure(value)
-        return result
+        return {key: expand_nested_structure(value) for key, value in data.items()}
     elif isinstance(data, IMMUTABLE_ATOMIC):
         return data
     else:

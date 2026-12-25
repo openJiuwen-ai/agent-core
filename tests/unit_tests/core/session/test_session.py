@@ -102,6 +102,35 @@ class TestSession:
         assert data == {"a": {"a2": 2}, "b": {"b1": {"b11": "1", "b12": [1, 2, None], "b13": "2"}}}
 
     @staticmethod
+    def test_update_keeps_literal_keys_inside_values():
+        source = {}
+        update_dict({"teams": {"oc": {"spec": {"headers": {"glm-5.3": "v1"}}}}}, source)
+        assert source["teams"]["oc"]["spec"]["headers"] == {"glm-5.3": "v1"}
+
+        update_dict({"teams": {"oc": {"spec": {"headers": {"glm-5.3": "v2"}}}}}, source)
+        assert source["teams"]["oc"]["spec"]["headers"] == {"glm-5.3": "v2"}
+
+        update_dict({"a.b": {"foo.bar": 1}}, source)
+        assert source["a"]["b"] == {"foo.bar": 1}
+
+        update_dict({"box": {"glm-5.3": 1, "plain": 2}}, source)
+        update_dict({"box": {"glm-5.3": None}}, source)
+        assert source["box"] == {"plain": 2}
+
+    @staticmethod
+    def test_update_does_not_crash_on_dotted_or_indexed_value_keys():
+        cases = (
+            {"a": None, "a.b": 1},
+            {"glm-5": 0, "glm-5.1": 1},
+            {"a[1].b": 1},
+            {"glm-5.3": 1},
+        )
+        for case in cases:
+            source = {}
+            update_dict({"payload": case}, source)
+            assert source == {"payload": case}
+
+    @staticmethod
     def test_root_to_index():
         # Test 1: Basic creation with multiple levels
         source = []
