@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-16'
+path_topic: runtime-idle-clock-stall-nudge
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_65_runtime-idle-clock-stall-nudge.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_65_runtime-idle-clock-stall-nudge.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f74e9064679721c865b1e9d686a1d7ed7edd128c
+  migration_sha256: f980bb99fdf9ecab004f3b425bc84bd53b6760a079631ef5c30d8dd8aeb3fa98
+- migration_source: .agents/agent-docs/features/agent_teams/F_65_runtime-idle-clock-stall-nudge.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f74e9064679721c865b1e9d686a1d7ed7edd128c
+  migration_sha256: f980bb99fdf9ecab004f3b425bc84bd53b6760a079631ef5c30d8dd8aeb3fa98
+migration_source: .agents/agent-docs/features/agent_teams/F_65_runtime-idle-clock-stall-nudge.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: f74e9064679721c865b1e9d686a1d7ed7edd128c
+migration_sha256: f980bb99fdf9ecab004f3b425bc84bd53b6760a079631ef5c30d8dd8aeb3fa98
 ---
 
 # 运行时 idle 计时驱动的停滞唤醒（autonomous）

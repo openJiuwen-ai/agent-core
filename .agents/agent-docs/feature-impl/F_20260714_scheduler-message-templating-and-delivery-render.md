@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-14'
+path_topic: scheduler-message-templating-and-delivery-render
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_63_scheduler-message-templating-and-delivery-render.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_63_scheduler-message-templating-and-delivery-render.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 5fe808972a04b1bf6111ccc56a560b02403c41c8
+  migration_sha256: 4d9811efb14ccc62089b3578fb5f4a256691129beaab2e9c6a921c44116a030f
+- migration_source: .agents/agent-docs/features/agent_teams/F_63_scheduler-message-templating-and-delivery-render.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 5fe808972a04b1bf6111ccc56a560b02403c41c8
+  migration_sha256: 4d9811efb14ccc62089b3578fb5f4a256691129beaab2e9c6a921c44116a030f
+migration_source: .agents/agent-docs/features/agent_teams/F_63_scheduler-message-templating-and-delivery-render.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 5fe808972a04b1bf6111ccc56a560b02403c41c8
+migration_sha256: 4d9811efb14ccc62089b3578fb5f4a256691129beaab2e9c6a921c44116a030f
 ---
 
 # 调度器消息模板 + 投递时渲染

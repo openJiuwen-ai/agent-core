@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-08-05'
+path_topic: avatar-controller-channel-separation
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_73_avatar-controller-channel-separation.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_73_avatar-controller-channel-separation.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 25d9849fe77c7c207fcd0deccfd964828196f448
+  migration_sha256: ce2599de6439108560ed1d3969a4ee338d5e9b7995ac9073ba7faf35dfb70846
+- migration_source: .agents/agent-docs/features/agent_teams/F_73_avatar-controller-channel-separation.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 25d9849fe77c7c207fcd0deccfd964828196f448
+  migration_sha256: ce2599de6439108560ed1d3969a4ee338d5e9b7995ac9073ba7faf35dfb70846
+migration_source: .agents/agent-docs/features/agent_teams/F_73_avatar-controller-channel-separation.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 25d9849fe77c7c207fcd0deccfd964828196f448
+migration_sha256: ce2599de6439108560ed1d3969a4ee338d5e9b7995ac9073ba7faf35dfb70846
 ---
 
 # Avatar 的控制者通道与团队 `user` 分离

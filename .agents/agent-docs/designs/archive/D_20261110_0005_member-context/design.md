@@ -118,8 +118,8 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 直接实施记录和历史验证证据
 
 - [F_49 公开描述与私有提示词](../../../feature-impl/F_20260703_member-desc-prompt-split-and-spec-unification.md)
-- [F_68 成员身份移出共享前缀](../../../features/agent_teams/F_68_member-identity-out-of-prompt-prefix.md)
-- [F_70 团队上下文与会话基线](../../../features/agent_teams/F_70_team-context-into-history.md)
+- [F_68 成员身份移出共享前缀](../../../feature-impl/F_20260728_member-identity-out-of-prompt-prefix.md)
+- [F_70 团队上下文与会话基线](../../../feature-impl/F_20260729_team-context-into-history.md)
 
 章节背景
 

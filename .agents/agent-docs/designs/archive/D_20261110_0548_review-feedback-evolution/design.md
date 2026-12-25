@@ -136,6 +136,6 @@ flowchart LR
 
 ## 11. 参考与交接
 
-- 直接实施和历史验证见 [F_73 Reviewer Feedback 驱动的 Skill 演进（F_20261107_1732_agent-teams-reviewer-feedback-skill-evolution-boundaries）](../../../features/agent_teams/F_73_reviewer-feedback-skill-evolution-boundaries.md)。
+- 直接实施和历史验证见 [F_73 Reviewer Feedback 驱动的 Skill 演进（F_20261107_1732_agent-teams-reviewer-feedback-skill-evolution-boundaries）](../../../feature-impl/F_20260806_reviewer-feedback-skill-evolution-boundaries.md)。
 - [Team Skill 单库与可见性](../D_20261110_0548_skill-visibility/design.md)维护库、授权和运行时视图。[任务图调度 D](../../proposals/D_20260820_agent-team-scheduled-dispatch/design.md)维护任务状态、验证和反馈出口。
 - 后续调整轨迹证据、归因或审批时，按第 6 节的职责和第 8 节的通过条件核对。实施经过和验证结果留在对应 F。

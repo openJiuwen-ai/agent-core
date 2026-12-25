@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-29'
+path_topic: team-context-into-history
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_70_team-context-into-history.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_70_team-context-into-history.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 7350b9f6e48f301c8bd713b867e586b8b9572302
+  migration_sha256: 080443e1bba8e9b26946d6aa152fe7986c3a0b9a4304942f4becf2d44d542214
+- migration_source: .agents/agent-docs/features/agent_teams/F_70_team-context-into-history.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 7350b9f6e48f301c8bd713b867e586b8b9572302
+  migration_sha256: 080443e1bba8e9b26946d6aa152fe7986c3a0b9a4304942f4becf2d44d542214
+migration_source: .agents/agent-docs/features/agent_teams/F_70_team-context-into-history.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 7350b9f6e48f301c8bd713b867e586b8b9572302
+migration_sha256: 080443e1bba8e9b26946d6aa152fe7986c3a0b9a4304942f4becf2d44d542214
 ---
 
 # 团队上下文改走对话历史：数据产生时插入，只插不删，基线持久化

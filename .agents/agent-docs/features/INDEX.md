@@ -23,33 +23,9 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_57_tool-variants-and-templated-descriptions](agent_teams/F_57_tool-variants-and-templated-descriptions.md) | F | Tool Variants + Templated Descriptions（dispatch_mode 进入工具装配） | alan_cheng | 待核实 |
-| [F_59_condition-named-task-state-machine-with-verify-gate](agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md) | F | 条件命名任务状态机 + 验证闸（设计稿，待评审） | alan_cheng | 待核实 |
 | [F_60_native-harness-pause-abort-resume](agent_teams/F_60_native-harness-pause-abort-resume.md) | F | F_60 NativeHarness pause / abort / resume：iteration 级语义与原地续跑 | alan_cheng | 待核实 |
-| [F_61_cold-resume-across-stop-start](agent_teams/F_61_cold-resume-across-stop-start.md) | F | F_61 pause → stop → start 的冷恢复续跑 | alan_cheng | 待核实 |
-| [F_62_scheduled-dispatch-runtime-and-review-voting](agent_teams/F_62_scheduled-dispatch-runtime-and-review-voting.md) | F | 调度模式 runtime + 评审投票 | alan_cheng | 待核实 |
-| [F_63_scheduler-message-templating-and-delivery-render](agent_teams/F_63_scheduler-message-templating-and-delivery-render.md) | F | 调度器消息模板 + 投递时渲染 | alan_cheng | 待核实 |
-| [F_64_message-channel-policy-and-content-size-guard](agent_teams/F_64_message-channel-policy-and-content-size-guard.md) | F | 消息通道纪律：按内容形态分流 + `content` 硬上限 | alan_cheng | 待核实 |
-| [F_65_runtime-idle-clock-stall-nudge](agent_teams/F_65_runtime-idle-clock-stall-nudge.md) | F | 运行时 idle 计时驱动的停滞唤醒（autonomous） | alan_cheng | 待核实 |
-| [F_66_swarmflow-real-token-budget-enforcement](agent_teams/F_66_swarmflow-real-token-budget-enforcement.md) | F | Swarmflow token budget：真实用量 + 硬约束落地 | alan_cheng | 待核实 |
-| [F_67_intelli-router-allocation-strategy](agent_teams/F_67_intelli-router-allocation-strategy.md) | F | IntelliRouter Allocation Strategy | alan_cheng | 待核实 |
-| [F_68_member-identity-out-of-prompt-prefix](agent_teams/F_68_member-identity-out-of-prompt-prefix.md) | F | per-member 内容移出系统提示词前缀（team_identity attachment） | 待确认 | 待核实 |
 | [F_69_cwd-workspace-project-root-separation](agent_teams/F_69_cwd-workspace-project-root-separation.md) | F | cwd / workspace / project_root 三层解绑 | alan_cheng | 待核实 |
-| [F_69_stale-sweep-covers-assigned-unstarted-tasks](agent_teams/F_69_stale-sweep-covers-assigned-unstarted-tasks.md) | F | 已指派未开工的任务：自催扫描面覆盖 + 首启板巡视 | alan_cheng | 待核实 |
-| [F_70_team-context-into-history](agent_teams/F_70_team-context-into-history.md) | F | 团队上下文改走对话历史：数据产生时插入，只插不删，基线持久化 | alan_cheng | 待核实 |
-| [F_71_input-batch-hook-and-superseded-board-drop](agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md) | F | F_71 输入批次钩子与被覆盖看板的剔除 | alan_cheng | 待核实 |
-| [F_72_nested-team-note-inside-annotated-block](agent_teams/F_72_nested-team-note-inside-annotated-block.md) | F | 入站 XML 层级化：`<team-note>` 嵌进它所修饰的块 | alan_cheng | 待核实 |
-| [F_73_avatar-controller-channel-separation](agent_teams/F_73_avatar-controller-channel-separation.md) | F | Avatar 的控制者通道与团队 `user` 分离 | alan_cheng | 待核实 |
-| [F_73_reviewer-feedback-skill-evolution-boundaries](agent_teams/F_73_reviewer-feedback-skill-evolution-boundaries.md) | F | Reviewer Feedback 驱动的 Skill 演进边界 | 2401_87256159 | 待核实 |
-| [F_73_reviewer-role-split-and-flexible-verification](agent_teams/F_73_reviewer-role-split-and-flexible-verification.md) | F | 判断者角色拆分与弹性验证 | openJiuwen-bot | 待核实 |
-| [F_74_leader-member-activity-and-team-idle](agent_teams/F_74_leader-member-activity-and-team-idle.md) | F | F_74 Leader 侧成员活动登记与 team-idle 信号 | alan_cheng | 待核实 |
-| [F_75_fork-context-inheritance](agent_teams/F_75_fork-context-inheritance.md) | F | 团队 Fork 上下文继承 | dunphy1 | 待核实 |
-| [F_76_fork-checkpoint-persistence](agent_teams/F_76_fork-checkpoint-persistence.md) | F | Checkpoint 持久化 | dunphy1 | 待核实 |
-| [F_76_leader-progressive-policy-disclosure](agent_teams/F_76_leader-progressive-policy-disclosure.md) | F | Leader 协同准则的渐进式披露 | alan_cheng | 待核实 |
-| [F_77_team-idle-requires-a-settled-task-board](agent_teams/F_77_team-idle-requires-a-settled-task-board.md) | F | F_77 team.idle 追加任务板条件 | alan_cheng | 待核实 |
-| [F_78_steering-batch-quota-hook](agent_teams/F_78_steering-batch-quota-hook.md) | F | F_78 steering 消费配额钩子：每次 drain 取多少由 rail 现场决定 | alan_cheng | 待核实 |
 | [F_79_team-scoped-skill-library-and-visibility](agent_teams/F_79_team-scoped-skill-library-and-visibility.md) | F | Team 场景 Skill 单点化：一份库 + 可见性声明 | alan_cheng | 待核实 |
-| [F_80_fork-identity-conversion](agent_teams/F_80_fork-identity-conversion.md) | F | Fork 身份转换：继承上下文后显式声明当前身份 | sodawlh | 待核实 |
 | [F_80_task-loop-timeout-contract](agent_teams/F_80_task-loop-timeout-contract.md) | F | F_80 Task-loop timeout contract | ldstyle8 | 待核实 |
 | [F_81_agent-template-snapshot-loading](agent_teams/F_81_agent-template-snapshot-loading.md) | F | F_81 AgentTemplate 快照加载 | openJiuwen-bot | 待核实 |
 | [F_81_disband-requires-explicit-intent](agent_teams/F_81_disband-requires-explicit-intent.md) | F | 解散团队只认显式意图 | alan_cheng | 待核实 |

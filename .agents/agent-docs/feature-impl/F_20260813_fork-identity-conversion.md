@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: 3240101939@zju.edu.cn
+path_date: '2026-08-13'
+path_topic: fork-identity-conversion
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_80_fork-identity-conversion.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_80_fork-identity-conversion.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: f4cc31fcd566e40ea8890c895e5204abd638ec46
+  migration_sha256: 0cbdfcf70d607e82ebf26babb78ebcd07309c887da5aaa20a2d1b0861e611c95
+- migration_source: .agents/agent-docs/features/agent_teams/F_80_fork-identity-conversion.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: f4cc31fcd566e40ea8890c895e5204abd638ec46
+  migration_sha256: 0cbdfcf70d607e82ebf26babb78ebcd07309c887da5aaa20a2d1b0861e611c95
+migration_source: .agents/agent-docs/features/agent_teams/F_80_fork-identity-conversion.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: f4cc31fcd566e40ea8890c895e5204abd638ec46
+migration_sha256: 0cbdfcf70d607e82ebf26babb78ebcd07309c887da5aaa20a2d1b0861e611c95
 ---
 
 # Fork 身份转换：继承上下文后显式声明当前身份

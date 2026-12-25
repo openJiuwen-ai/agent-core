@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-09'
+path_topic: condition-named-task-state-machine-with-verify-gate
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 6d05421212bf60ed7efc272ecc4a995bbbbbc00e
+  migration_sha256: fdf4c51dd88ed4761bff3b6fbfe2d83286e7d86dad33a3f84b3ecd2cc16b75f7
+- migration_source: .agents/agent-docs/features/agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 6d05421212bf60ed7efc272ecc4a995bbbbbc00e
+  migration_sha256: fdf4c51dd88ed4761bff3b6fbfe2d83286e7d86dad33a3f84b3ecd2cc16b75f7
+migration_source: .agents/agent-docs/features/agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 6d05421212bf60ed7efc272ecc4a995bbbbbc00e
+migration_sha256: fdf4c51dd88ed4761bff3b6fbfe2d83286e7d86dad33a3f84b3ecd2cc16b75f7
 ---
 
 # 条件命名任务状态机 + 验证闸（设计稿，待评审）

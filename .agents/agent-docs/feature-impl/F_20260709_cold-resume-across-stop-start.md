@@ -10,6 +10,23 @@ files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
 author_email: chengshuo5@huawei.com
+path_date: '2026-07-09'
+path_topic: cold-resume-across-stop-start
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_61_cold-resume-across-stop-start.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_61_cold-resume-across-stop-start.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: 67d64e5ebde0759f4c89a9a11aa9b3e60c4b303c
+  migration_sha256: c6623ac15f3e93f11b82c01222500b7a4e0108c550dd9dfcdfc1d5960e9b558b
+- migration_source: .agents/agent-docs/features/agent_teams/F_61_cold-resume-across-stop-start.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: 67d64e5ebde0759f4c89a9a11aa9b3e60c4b303c
+  migration_sha256: c6623ac15f3e93f11b82c01222500b7a4e0108c550dd9dfcdfc1d5960e9b558b
+migration_source: .agents/agent-docs/features/agent_teams/F_61_cold-resume-across-stop-start.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: 67d64e5ebde0759f4c89a9a11aa9b3e60c4b303c
+migration_sha256: c6623ac15f3e93f11b82c01222500b7a4e0108c550dd9dfcdfc1d5960e9b558b
 ---
 
 # F_61 pause → stop → start 的冷恢复续跑

@@ -9,6 +9,23 @@ modules:
 files: []
 designs: null
 design_note: 历史设计关联待核实，不等同于没有关联设计
+path_date: '2026-07-28'
+path_topic: member-identity-out-of-prompt-prefix
+path_date_note: 原稿 .agents/agent-docs/features/agent_teams/F_68_member-identity-out-of-prompt-prefix.md
+  的原日期；固定 Git 来源见 migration_revision / migration_blob。
+migration_previous_sources:
+- migration_source: .agents/agent-docs/features/agent_teams/F_68_member-identity-out-of-prompt-prefix.md
+  migration_revision: 179dfeabd77309d2638b378fadb207d22ece03ac
+  migration_blob: b61dc016fc606af6c8e7cfd6f0a84361327893c2
+  migration_sha256: 4bbee18ce0acce2ed951b2744b80a410d8f8697374ce9d7b43460e7a5d6d4d31
+- migration_source: .agents/agent-docs/features/agent_teams/F_68_member-identity-out-of-prompt-prefix.md
+  migration_revision: 2374bcfa3bd0fe608eeea38dfe1c965736b7231d
+  migration_blob: b61dc016fc606af6c8e7cfd6f0a84361327893c2
+  migration_sha256: 4bbee18ce0acce2ed951b2744b80a410d8f8697374ce9d7b43460e7a5d6d4d31
+migration_source: .agents/agent-docs/features/agent_teams/F_68_member-identity-out-of-prompt-prefix.md
+migration_revision: 32250961369da125b5cd2d010db2d91017981192
+migration_blob: b61dc016fc606af6c8e7cfd6f0a84361327893c2
+migration_sha256: 4bbee18ce0acce2ed951b2744b80a410d8f8697374ce9d7b43460e7a5d6d4d31
 ---
 
 # per-member 内容移出系统提示词前缀（team_identity attachment）
