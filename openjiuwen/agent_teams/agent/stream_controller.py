@@ -133,12 +133,16 @@ class StreamController:
         model_group_label_getter: Optional[Callable[[], Optional[str]]] = None,
         served_model_recorder: Optional[Callable[[str], Awaitable[bool]]] = None,
         team_quiet_callback: Optional[Callable[[], None]] = None,
+        team_idle_callback: Optional[Callable[[], None]] = None,
     ):
         self._get_blueprint = blueprint_getter
         # Fired once the roster has held still for the debounce window,
         # whatever the task board says: goal mode uses it to give the
         # leader's open goal a turn. None when goal mode is off.
         self._team_quiet_callback = team_quiet_callback
+        # Fired when the team-idle marker actually reaches the stream: the
+        # current user turn is done and its Team root can close.
+        self._team_idle_callback = team_idle_callback
         self._state = state
         self._resources = resources
         self._update_status = status_updater
@@ -677,6 +681,16 @@ class StreamController:
             role=bp.role if bp else None,
         )
         self.stream_queue.put_nowait(marker)
+        callback = self._team_idle_callback
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                team_logger.exception(
+                    "[{}] team-idle observability callback failed: {}",
+                    self._member_name() or "?",
+                    marker,
+                )
 
     def emit_goal_blocked(self, reason: str) -> None:
         """Enqueue a goal-blocked marker chunk; the stream stays open.

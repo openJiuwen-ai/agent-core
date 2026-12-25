@@ -104,6 +104,7 @@ def open_agent_run_span(
             OJ_EXECUTION_SUBJECT_KIND,
             OJ_EXECUTION_SUBJECT_PARENT_ID,
             OJ_EXECUTION_SUBJECT_SESSION_ID,
+            OJ_GATEWAY_REQUEST_ID,
             OJ_REQUEST_ID,
             OJ_RUN_ID,
             OJ_TRACE_ROOT,
@@ -149,6 +150,7 @@ def open_agent_run_span(
             base_attributes[GEN_AI_CONVERSATION_ID] = session_id
         if request_id:
             base_attributes[OJ_REQUEST_ID] = request_id
+            base_attributes[OJ_GATEWAY_REQUEST_ID] = request_id
         if run_id:
             base_attributes[OJ_RUN_ID] = run_id
         if turn_id:

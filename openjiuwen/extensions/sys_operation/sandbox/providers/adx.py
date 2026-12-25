@@ -742,6 +742,17 @@ def _decode_mgmt_data(body: Any) -> dict[str, Any]:
 
 _TRACE_HEADER_KEYS = ("traceparent", "tracestate", "X-Trace-Id")
 _TRACEPARENT_MAX_LEN = 512
+_HEADER_SESSION_ID = "X-AgentOS-Session-Id"
+_HEADER_PARENT_REQUEST_ID = "X-AgentOS-Parent-Request-Id"
+_HEADER_REQUEST_ID = "X-Request-Id"
+_HEADER_ADX_REQUEST_ID = "X-ADX-Request-ID"
+_ATTR_ENVIRONMENT_ID = "environment.id"
+_ATTR_ENVIRONMENT_NAME = "environment.name"
+_ATTR_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
+_ATTR_PARENT_REQUEST_ID = "parent_request_id"
+_ATTR_ADX_REQUEST_ID = "adx.request_id"
+_ATTR_GATEWAY_REQUEST_ID = "openjiuwen.gateway.request_id"
+_ATTR_OJ_REQUEST_ID = "openjiuwen.request.id"
 
 
 def _lower_hex(value: str, length: int) -> bool:
@@ -762,14 +773,99 @@ def _normalize_traceparent(value: str) -> Optional[str]:
     return f"00-{parts[1]}-{parts[2]}-{flags:02x}"
 
 
+def _plain_text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _attribute_text(attributes: Any, key: str) -> str:
+    try:
+        value = attributes.get(key)
+    except Exception:  # noqa: BLE001 - span stubs may not expose attributes
+        return ""
+    return _plain_text(value)
+
+
+def _header_text(value: Any) -> str:
+    """Return a value safe to place in an HTTP header, or "" when unusable."""
+    text = _plain_text(value)
+    if not text or any(ord(char) < 32 or ord(char) > 126 for char in text):
+        return ""
+    return text
+
+
+def _span_identity(span: Any) -> Tuple[str, str]:
+    """Read ``(session_id, external_request_id)`` from one recording span."""
+    if span is None:
+        return "", ""
+    is_recording = getattr(span, "is_recording", None)
+    if callable(is_recording):
+        try:
+            if not is_recording():
+                return "", ""
+        except Exception:  # noqa: BLE001 - span stubs may not expose state
+            return "", ""
+    attributes = getattr(span, "attributes", None)
+    if attributes is None:
+        return "", ""
+    session_id = _attribute_text(attributes, _ATTR_GEN_AI_CONVERSATION_ID)
+    request_id = _attribute_text(attributes, _ATTR_GATEWAY_REQUEST_ID)
+    operation = _attribute_text(attributes, "gen_ai.operation.name")
+    if not request_id and operation != "chat":
+        # An LLM span's openjiuwen.request.id is its internal call id, not the
+        # host request serving the run.
+        request_id = _attribute_text(attributes, _ATTR_OJ_REQUEST_ID)
+    if not request_id:
+        request_id = _attribute_text(attributes, _ATTR_PARENT_REQUEST_ID)
+    return session_id, request_id
+
+
+def _current_trace_identity() -> Tuple[str, str]:
+    """Resolve the serving session and external request id for an ADX call."""
+    session_id = ""
+    parent_request_id = ""
+
+    def consider(span: Any) -> None:
+        nonlocal session_id, parent_request_id
+        sid, rid = _span_identity(span)
+        if sid and not session_id:
+            session_id = sid
+        if rid and not parent_request_id:
+            parent_request_id = rid
+
+    try:
+        from opentelemetry import trace
+
+        consider(trace.get_current_span())
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        pass
+    try:
+        from openjiuwen.extensions.observability.span_context import (
+            get_current_agent_span,
+            get_current_session_id,
+            get_current_tool_span,
+            get_root_span,
+        )
+
+        consider(get_current_tool_span())
+        consider(get_current_agent_span())
+        if not session_id:
+            session_id = _plain_text(get_current_session_id())
+        root = get_root_span(session_id=session_id) if session_id else get_root_span()
+        consider(root)
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        pass
+    return session_id, parent_request_id
+
+
 def _trace_headers() -> dict[str, str]:
-    """Propagate the current W3C trace context to ADX control-plane calls.
+    """Propagate the current W3C trace context and identity to ADX calls.
 
     ADX starts a new root span when neither ``traceparent`` nor a correlation
     id is supplied, which hides tool traffic from the caller trace. The active
     OpenTelemetry context wins; the process ``TRACEPARENT`` written by the
     Gateway sandbox launch is the fallback. A missing capability or a failed
-    injection must never affect the business request.
+    injection must never affect the business request. Identity headers travel
+    independently so a bad traceparent never drops them.
     """
     try:
         from opentelemetry import propagate
@@ -778,25 +874,38 @@ def _trace_headers() -> dict[str, str]:
         propagate.inject(carrier)
     except Exception:  # noqa: BLE001 - tracing must not break the caller
         carrier = {}
+    headers: dict[str, str] = {}
     raw_traceparent = str(carrier.get("traceparent") or "").strip()
+    traceparent = None
     if raw_traceparent:
         traceparent = _normalize_traceparent(raw_traceparent)
-        if traceparent is None:
-            return {}
-        carrier["traceparent"] = traceparent
+        if traceparent is not None:
+            carrier["traceparent"] = traceparent
+        else:
+            carrier = {}
     else:
         traceparent = _normalize_traceparent(os.environ.get("TRACEPARENT", "").strip())
-        if traceparent is None:
-            return {}
-        tracestate = os.environ.get("TRACESTATE", "").strip()
-        carrier = {"traceparent": traceparent}
-        if tracestate:
-            carrier["tracestate"] = tracestate
-    parts = traceparent.split("-")
-    # ADX only derives the same trace id from a 32-hex correlation value.
-    if len(parts) == 4 and _lower_hex(parts[1], 32):
-        carrier["X-Trace-Id"] = parts[1]
-    return {key: value for key, value in carrier.items() if key in _TRACE_HEADER_KEYS}
+        if traceparent is not None:
+            tracestate = os.environ.get("TRACESTATE", "").strip()
+            carrier = {"traceparent": traceparent}
+            if tracestate:
+                carrier["tracestate"] = tracestate
+    if traceparent is not None:
+        parts = traceparent.split("-")
+        # ADX only derives the same trace id from a 32-hex correlation value.
+        if len(parts) == 4 and _lower_hex(parts[1], 32):
+            carrier["X-Trace-Id"] = parts[1]
+        headers.update(
+            {key: value for key, value in carrier.items() if key in _TRACE_HEADER_KEYS}
+        )
+    session_id, parent_request_id = _current_trace_identity()
+    session_header = _header_text(session_id)
+    if session_header:
+        headers[_HEADER_SESSION_ID] = session_header
+    parent_header = _header_text(parent_request_id)
+    if parent_header:
+        headers[_HEADER_PARENT_REQUEST_ID] = parent_header
+    return headers
 
 
 def _adx_tracer() -> Any:
@@ -857,6 +966,8 @@ def _start_client_span(
     url: str,
     action: str = "",
     environment_id: Optional[str] = None,
+    environment_name: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> Any:
     span = None
     try:
@@ -865,6 +976,7 @@ def _start_client_span(
         tracer = _adx_tracer()
         if tracer is None:
             return None
+        session_id, parent_request_id = _current_trace_identity()
         span = tracer.start_span(name, kind=SpanKind.CLIENT, context=_span_parent_context())
         if not _valid_span_context(span):
             return None
@@ -878,6 +990,15 @@ def _start_client_span(
             span.set_attribute("adx.action", action)
         if environment_id:
             span.set_attribute("adx.environment_id", environment_id)
+            span.set_attribute(_ATTR_ENVIRONMENT_ID, environment_id)
+        if environment_name:
+            span.set_attribute(_ATTR_ENVIRONMENT_NAME, environment_name)
+        if session_id:
+            span.set_attribute(_ATTR_GEN_AI_CONVERSATION_ID, session_id)
+        if parent_request_id:
+            span.set_attribute(_ATTR_PARENT_REQUEST_ID, parent_request_id)
+        if request_id:
+            span.set_attribute(_ATTR_ADX_REQUEST_ID, request_id)
         return span
     except Exception:  # noqa: BLE001 - tracing must not break the caller
         if span is not None:
@@ -931,6 +1052,8 @@ def _client_span(
     url: str,
     action: str = "",
     environment_id: Optional[str] = None,
+    environment_name: Optional[str] = None,
+    request_id: Optional[str] = None,
 ):
     span = _start_client_span(
         name=name,
@@ -938,6 +1061,8 @@ def _client_span(
         url=url,
         action=action,
         environment_id=environment_id,
+        environment_name=environment_name,
+        request_id=request_id,
     )
     if span is None:
         yield None
@@ -983,6 +1108,81 @@ def _trace_headers_for_call(span: Any = None) -> dict[str, str]:
         return _trace_headers()
 
 
+def _explicit_header(headers: Optional[dict[str, str]], name: str) -> str:
+    for key, value in (headers or {}).items():
+        if str(key).lower() == name.lower():
+            return _header_text(value)
+    return ""
+
+
+def _operation_request_id(headers: Optional[dict[str, str]], request_id: Optional[str]) -> str:
+    """Resolve the ADX operation request id, reusing explicit retry keys."""
+    if request_id:
+        return _header_text(request_id)
+    for name in (_HEADER_ADX_REQUEST_ID, _HEADER_REQUEST_ID):
+        value = _explicit_header(headers, name)
+        if value:
+            return value
+    return uuid.uuid4().hex
+
+
+def _response_headers(headers: Any) -> dict[str, str]:
+    if headers is None:
+        return {}
+    try:
+        items = headers.items()
+    except Exception:  # noqa: BLE001 - tolerate test doubles
+        return {}
+    return {str(key).lower(): str(value) for key, value in items}
+
+
+def _response_request_id(body: Any, headers: dict[str, str]) -> str:
+    for key in ("x-request-id", "x-adx-request-id"):
+        value = _header_text(headers.get(key))
+        if value:
+            return value
+    if isinstance(body, dict):
+        direct = _header_text(body.get("requestId"))
+        if direct:
+            return direct
+        detail = _error_detail(body)
+        nested = _header_text(detail.get("requestId"))
+        if nested:
+            return nested
+        data = body.get("data")
+        if isinstance(data, dict):
+            nested = _header_text(data.get("requestId"))
+            if nested:
+                return nested
+    return ""
+
+
+def _record_response_identity(
+    span: Any,
+    *,
+    action: str,
+    status: int,
+    headers: dict[str, str],
+    body: Any,
+) -> None:
+    if span is None:
+        return
+    try:
+        request_id = _response_request_id(body, headers)
+        if request_id:
+            span.set_attribute(_ATTR_ADX_REQUEST_ID, request_id)
+        if action == "environment.create" and status == 200:
+            try:
+                environment_id = _decode_mgmt_data(body).get("environmentId")
+            except Exception:  # noqa: BLE001 - identity is best effort
+                environment_id = None
+            if isinstance(environment_id, str) and environment_id:
+                span.set_attribute("adx.environment_id", environment_id)
+                span.set_attribute(_ATTR_ENVIRONMENT_ID, environment_id)
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        pass
+
+
 def _adx_request(
     method: str,
     url: str,
@@ -992,8 +1192,11 @@ def _adx_request(
     timeout: float = 30,
     action: str = "",
     environment_id: Optional[str] = None,
+    environment_name: Optional[str] = None,
     span_name: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> tuple[int, Any]:
+    operation_id = _operation_request_id(headers, request_id)
     if action in _ADX_SPAN_ACTIONS:
         name = span_name or (f"adx.{action}" if action else f"adx.http.{method.lower()}")
         span_context = _client_span(
@@ -1002,6 +1205,8 @@ def _adx_request(
             url=url,
             action=action,
             environment_id=environment_id,
+            environment_name=environment_name,
+            request_id=operation_id,
         )
     else:
         span_context = nullcontext(None)
@@ -1013,6 +1218,11 @@ def _adx_request(
             req_headers["Content-Type"] = "application/json"
         # Caller-supplied headers are applied last and keep precedence.
         req_headers.update(_trace_headers_for_call(span))
+        if operation_id:
+            if not _explicit_header(headers, _HEADER_REQUEST_ID):
+                req_headers[_HEADER_REQUEST_ID] = operation_id
+            if not _explicit_header(headers, _HEADER_ADX_REQUEST_ID):
+                req_headers[_HEADER_ADX_REQUEST_ID] = operation_id
         logger.info(
             "[adx] request method=%s url=%s timeout=%s action=%s",
             method,
@@ -1023,22 +1233,49 @@ def _adx_request(
         request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         for key, value in (headers or {}).items():
             request.add_unredirected_header(key, value)
+        response_headers: dict[str, str] = {}
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 status = response.status
+                response_headers = _response_headers(getattr(response, "headers", None))
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             status = exc.code
+            response_headers = _response_headers(getattr(exc, "headers", None))
             raw = exc.read()
         _set_client_status(span, status)
         if not raw:
-            return status, {}
+            body: Any = {}
+            _record_response_identity(
+                span,
+                action=action,
+                status=status,
+                headers=response_headers,
+                body=body,
+            )
+            return status, body
         try:
-            return status, json.loads(raw)
+            body = json.loads(raw)
         except ValueError:
             if status >= 400:
-                return status, {"message": raw.decode("utf-8", errors="replace")}
+                body = {"message": raw.decode("utf-8", errors="replace")}
+                _record_response_identity(
+                    span,
+                    action=action,
+                    status=status,
+                    headers=response_headers,
+                    body=body,
+                )
+                return status, body
             raise
+        _record_response_identity(
+            span,
+            action=action,
+            status=status,
+            headers=response_headers,
+            body=body,
+        )
+        return status, body
 
 
 def _invoke_url(base_url: str, environment_id: str) -> str:
@@ -1230,6 +1467,7 @@ class _AdxProviderMixin:
             headers=self._auth_headers,
             timeout=self._request_timeout(body.get("createTimeoutSeconds")),
             action="environment.create",
+            environment_name=body["name"],
         )
         if _is_terminal_create_error(status, response):
             raise _terminal_create_error(status, response)
@@ -1243,6 +1481,8 @@ class _AdxProviderMixin:
                     return recovered, executor
                 if retry_conflict:
                     # The paused record disappeared between create and attach.
+                    # This is a new create operation: ADX caches the rejected
+                    # attempt by request id, so it must carry a fresh one.
                     return self._create_instance(retry_conflict=False)
             raise AdxHttpError(status, _http_error_message(response))
         if status != 200:
@@ -1352,6 +1592,7 @@ class _AdxProviderMixin:
         processing_ms = int(max(0.0, timeout - ADX_PROCESSING_TIMEOUT_MARGIN_SECONDS) * 1000)
         if processing_ms > 0:
             headers[ADX_PROCESSING_TIMEOUT_HEADER] = str(processing_ms)
+        request_id = uuid.uuid4().hex
         for attempt in range(ADX_RESUME_RETRIES):
             status, body = _adx_request(
                 "POST",
@@ -1362,6 +1603,7 @@ class _AdxProviderMixin:
                 action=action,
                 environment_id=environment_id,
                 span_name="adx.environment.invoke",
+                request_id=request_id,
             )
             if status == 429:
                 message = "file search max_results exceeded; narrow the search"
@@ -1648,7 +1890,10 @@ class _AdxProviderMixin:
         query = urllib.parse.urlencode({"path": path, "type": "file"}, quote_via=urllib.parse.quote)
         quoted = urllib.parse.quote(environment_id, safe="")
         url = URL(f"{self._base_url()}{_ADX_INVOKE}/{quoted}/{action}?{query}", encoded=True)
+        operation_id = uuid.uuid4().hex
         headers = {"Accept-Encoding": "identity", **_trace_headers_for_call(), **self._auth_headers}
+        headers[_HEADER_REQUEST_ID] = operation_id
+        headers[_HEADER_ADX_REQUEST_ID] = operation_id
         if size is not None:
             headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(size)})
         timeout = self._request_timeout()

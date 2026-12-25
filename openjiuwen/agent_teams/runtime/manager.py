@@ -580,6 +580,19 @@ class TeamRuntimeManager:
             if activation.action.kind in _REJECT_KINDS or activation.agent is None:
                 return False
             ran_turn = True
+            try:
+                from openjiuwen.agent_teams.observability.setup import ensure_team_root
+
+                run_context = inputs.get("run_context") if isinstance(inputs, dict) else None
+                ensure_team_root(
+                    team_name,
+                    session_id=session_id,
+                    run_context=run_context,
+                    rotate=True,
+                    isolated=True,
+                )
+            except Exception as exc:
+                team_logger.debug("organization turn observability attach skipped: {}", exc)
             if callable(on_activated):
                 await on_activated()
             stream = activation.agent.stream(inputs, session=activation.session)
@@ -610,6 +623,16 @@ class TeamRuntimeManager:
             return False
         finally:
             if ran_turn and activation is not None:
+                try:
+                    from openjiuwen.agent_teams.observability.setup import (
+                        finalize_team_trace,
+                        is_initialized,
+                    )
+
+                    if is_initialized():
+                        finalize_team_trace(team_name, session_id=session_id)
+                except Exception as exc:
+                    team_logger.debug("organization turn observability finalize skipped: {}", exc)
                 if not finalized:
                     await self.finalize(team_name=team_name, session_id=session_id)
                 current = await self._resolve_entry(team_name=team_name, session_id=session_id)

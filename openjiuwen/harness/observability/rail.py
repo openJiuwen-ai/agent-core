@@ -61,6 +61,7 @@ from openjiuwen.extensions.observability.semconv import (
     DA_TASK_IS_FOLLOW_UP,
     DA_TASK_ITERATION,
     DA_TASK_LOOP_EVENT,
+    ENDUSER_ID,
     ERROR_TYPE,
     GEN_AI_AGENT_DESCRIPTION,
     GEN_AI_AGENT_ID,
@@ -74,6 +75,7 @@ from openjiuwen.extensions.observability.semconv import (
     GEN_AI_TOOL_DESCRIPTION,
     GEN_AI_TOOL_NAME,
     GEN_AI_TOOL_TYPE,
+    OJ_GATEWAY_REQUEST_ID,
     OJ_REQUEST_ID,
     OJ_RUN_ID,
     OJ_EXECUTION_SUBJECT_DISPLAY_NAME,
@@ -1042,8 +1044,10 @@ class AgentObservabilityRail(DeepAgentRail):
             GEN_AI_AGENT_ID,
             GEN_AI_AGENT_NAME,
             GEN_AI_AGENT_VERSION,
+            OJ_GATEWAY_REQUEST_ID,
             OJ_REQUEST_ID,
             OJ_RUN_ID,
+            ENDUSER_ID,
             OJ_TURN_ID,
             OJ_TURN_NUMBER,
             OJ_EXECUTION_SUBJECT_ID,
@@ -1200,8 +1204,10 @@ class AgentObservabilityRail(DeepAgentRail):
         if root_span is not None:
             for key in (
                 GEN_AI_CONVERSATION_ID,
+                OJ_GATEWAY_REQUEST_ID,
                 OJ_REQUEST_ID,
                 OJ_RUN_ID,
+                ENDUSER_ID,
                 OJ_TURN_ID,
                 OJ_TURN_NUMBER,
                 OJ_EXECUTION_SUBJECT_ID,
@@ -1215,6 +1221,16 @@ class AgentObservabilityRail(DeepAgentRail):
                     span.set_attribute(key, value)
         if scope_parent is not None and scope_parent.attributes.get(OJ_TURN_ID) is not None:
             for key in (OJ_TURN_ID, OJ_TURN_NUMBER):
+                value = scope_parent.attributes.get(key)
+                if value is not None:
+                    span.set_attribute(key, value)
+        if scope_parent is not None:
+            for key in (
+                OJ_GATEWAY_REQUEST_ID,
+                OJ_REQUEST_ID,
+                OJ_RUN_ID,
+                ENDUSER_ID,
+            ):
                 value = scope_parent.attributes.get(key)
                 if value is not None:
                     span.set_attribute(key, value)

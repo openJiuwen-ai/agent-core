@@ -45,7 +45,11 @@ from openjiuwen.extensions.observability.semconv import (
     AT_TEAM_ID,
     AT_TEAM_LEADER,
     AT_TEAM_NAME,
+    ENDUSER_ID,
     GEN_AI_CONVERSATION_ID,
+    OJ_GATEWAY_REQUEST_ID,
+    OJ_REQUEST_ID,
+    OJ_RUN_ID,
     OJ_SPAN_INPUT,
     OJ_SPAN_OUTPUT,
 )
@@ -93,6 +97,16 @@ _ALL_TEAM_EVENT_TYPES: frozenset[str] = frozenset(
     getattr(TeamEvent, name)
     for name in dir(TeamEvent)
     if not name.startswith("_") and isinstance(getattr(TeamEvent, name), str)
+)
+
+# Root identity copied onto Team event and task spans so readers can join
+# them to the serving request, session and user without a second lookup.
+_IDENTITY_ATTRIBUTE_KEYS = (
+    GEN_AI_CONVERSATION_ID,
+    OJ_GATEWAY_REQUEST_ID,
+    OJ_REQUEST_ID,
+    OJ_RUN_ID,
+    ENDUSER_ID,
 )
 
 
@@ -146,16 +160,46 @@ class OtelTeamMonitorHandler:
         self._task_spans.clear()
         self._force_flush_provider()
 
-    def close_team_spans(self, team_name: str) -> None:
-        """Close task spans for a specific team."""
+    def close_team_spans(
+        self,
+        team_name: str,
+        *,
+        session_id: str | None = None,
+        flush: bool = True,
+    ) -> None:
+        """Close task spans for a specific team (optionally one session)."""
         for task_id, span in list(self._task_spans.items()):
-            if span.is_recording():
-                span_team = span.attributes.get(AT_TEAM_NAME, "")
-                if span_team == team_name:
-                    span.set_status(Status(StatusCode.OK))
-                    span.end()
-                    self._task_spans.pop(task_id, None)
-        self._force_flush_provider()
+            if not span.is_recording():
+                continue
+            span_team = span.attributes.get(AT_TEAM_NAME, "")
+            if span_team != team_name:
+                continue
+            if session_id:
+                span_session = span.attributes.get(GEN_AI_CONVERSATION_ID)
+                if span_session not in (None, "", session_id):
+                    continue
+            span.set_status(Status(StatusCode.OK))
+            span.end()
+            self._task_spans.pop(task_id, None)
+        if flush:
+            self._force_flush_provider()
+
+    @staticmethod
+    def _copy_identity(
+        source: Span | None,
+        target: Span,
+        *,
+        overwrite: bool = False,
+    ) -> None:
+        """Copy the serving request identity from one span onto another."""
+        if source is None:
+            return
+        for key in _IDENTITY_ATTRIBUTE_KEYS:
+            value = source.attributes.get(key)
+            if value in (None, ""):
+                continue
+            if overwrite or target.attributes.get(key) in (None, ""):
+                target.set_attribute(key, value)
 
     @staticmethod
     def _force_flush_provider() -> None:
@@ -351,6 +395,7 @@ class OtelTeamMonitorHandler:
             context=parent_ctx,
             kind=SpanKind.INTERNAL,
         )
+        self._copy_identity(team_span, span)
         for k, v in attrs.items():
             span.set_attribute(k, v)
         if team_name:
@@ -376,8 +421,8 @@ class OtelTeamMonitorHandler:
             team_logger.debug("otel monitor: _open_task_span: task {} already exists", task_id)
             return
 
-        # Team span is ONLY created in callback_handler.on_agent_invoke_input.
-        # Monitor must never create a team span — only use the existing one.
+        # Use the turn's existing Team root; only a background event with no
+        # live root opens a fresh one.
         team_span = get_team_span()
         if team_span is None:
             team_logger.warning(
@@ -396,6 +441,7 @@ class OtelTeamMonitorHandler:
             context=parent_ctx,
             kind=SpanKind.INTERNAL,
         )
+        self._copy_identity(team_span, span)
         team_logger.debug(
             "monitor: task span created, task={}, span_id={}",
             task_id, span.context.span_id
@@ -448,6 +494,7 @@ class OtelTeamMonitorHandler:
             kind=SpanKind.INTERNAL,
         )
         created_span.set_attributes(created_attrs)
+        self._copy_identity(span, created_span)
         created_span.set_attribute(OJ_SPAN_INPUT, f"task:{task_id}")
         created_span.set_attribute(OJ_SPAN_OUTPUT, "created")
         created_span.set_status(Status(StatusCode.OK))
@@ -496,6 +543,7 @@ class OtelTeamMonitorHandler:
             kind=SpanKind.INTERNAL,
         )
         close_span.set_attributes(close_attrs)
+        self._copy_identity(span, close_span)
         close_span.set_attribute(OJ_SPAN_INPUT, f"task:{task_id}")
         close_span.set_attribute(OJ_SPAN_OUTPUT, status_label)
         close_span.set_status(Status(StatusCode.OK))
@@ -531,6 +579,7 @@ class OtelTeamMonitorHandler:
             context=parent_ctx,
             kind=SpanKind.INTERNAL,
         )
+        self._copy_identity(team_span, span)
         span.set_attribute(AT_TASK_ID, task_id)
         if team_name:
             span.set_attribute(AT_TEAM_ID, team_name)
@@ -614,6 +663,7 @@ class OtelTeamMonitorHandler:
                 kind=SpanKind.INTERNAL,
             )
             status_span.set_attributes(attrs)
+            self._copy_identity(task_span, status_span)
             if in_val is not None:
                 status_span.set_attribute(OJ_SPAN_INPUT, in_val)
             if out_val is not None:

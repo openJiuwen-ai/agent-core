@@ -481,6 +481,11 @@ class LlmSpanState:
     span: Span
     start_ns: int
     call_id: str = ""
+    # External host request the model call serves, separate from ``call_id``.
+    gateway_request_id: str = ""
+    # openjiuwen.request.id propagated from the root/agent span at open time.
+    propagated_request_id: str = ""
+    enduser_id: str = ""
     is_streaming: bool = False
     first_chunk_ns: int | None = None
     last_chunk_ns: int | None = None

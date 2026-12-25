@@ -30,6 +30,7 @@ from opentelemetry.trace import (
     set_span_in_context,
 )
 
+from openjiuwen.extensions.observability.output_text import extract_output_text
 from openjiuwen.extensions.observability.redaction import (
     redact_completion,
     redact_error_summary,
@@ -114,6 +115,9 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_MODEL_REQUEST_INPUT_REF,
     OJ_MODEL_REQUEST_MANAGEMENT,
     OJ_MODEL_REQUEST_OPERATION_STATUS,
+    ENDUSER_ID,
+    OJ_GATEWAY_REQUEST_ID,
+    OJ_LLM_REQUEST_ID,
     OJ_REQUEST_ID,
     OJ_REQUEST_MESSAGE_COUNT,
     OJ_REQUEST_NUMBER,
@@ -1219,10 +1223,12 @@ class OtelCallbackHandler:
                 session_id = session.get_session_id() if session else None
                 root_span = get_root_span(session_id=session_id) if session_id else get_root_span()
                 if root_span is not None and root_span.is_recording():
-                    root_span.set_attribute(
-                        OJ_SPAN_OUTPUT,
-                        redact_completion(str(result), self._config),
-                    )
+                    output_text = extract_output_text(result)
+                    if output_text:
+                        root_span.set_attribute(
+                            OJ_SPAN_OUTPUT,
+                            redact_completion(output_text, self._config),
+                        )
         except Exception as exc:
             logger.exception("otel: on_agent_invoke_output failed: {}", exc)
         return kwargs.get("result")
@@ -1263,8 +1269,6 @@ class OtelCallbackHandler:
             kind=SpanKind.CLIENT,
             context=parent_ctx,
         )
-        if call_id:
-            span.set_attribute(OJ_REQUEST_ID, call_id)
         span.set_attribute(OJ_INFERENCE_ID, f"{span.context.span_id:016x}")
         span.set_attribute(GEN_AI_OPERATION_NAME, "chat")
         span.set_attribute(OJ_TRAJECTORY_SCHEMA_VERSION, TRAJECTORY_SPAN_SCHEMA_VERSION)
@@ -1344,10 +1348,18 @@ class OtelCallbackHandler:
             occurrence_ids=message_occurrence_ids,
             source_metadata=message_metadata,
         )
+        propagated_request_id = str(span.attributes.get(OJ_REQUEST_ID) or "")
+        external_request_id = str(
+            span.attributes.get(OJ_GATEWAY_REQUEST_ID)
+            or propagated_request_id
+        )
         _llm_st = LlmSpanState(
             span=span,
             start_ns=time.monotonic_ns(),
             call_id=call_id,
+            gateway_request_id=external_request_id,
+            propagated_request_id=propagated_request_id,
+            enduser_id=str(span.attributes.get(ENDUSER_ID) or ""),
             is_streaming=is_streaming,
             request_purpose=request_purpose,
             message_occurrence_ids=message_occurrence_ids,
@@ -1525,6 +1537,13 @@ class OtelCallbackHandler:
         span = state.span
         if state.call_id:
             span.set_attribute(OJ_REQUEST_ID, state.call_id)
+            span.set_attribute(OJ_LLM_REQUEST_ID, state.call_id)
+        elif state.propagated_request_id:
+            span.set_attribute(OJ_REQUEST_ID, state.propagated_request_id)
+        if state.gateway_request_id:
+            span.set_attribute(OJ_GATEWAY_REQUEST_ID, state.gateway_request_id)
+        if state.enduser_id:
+            span.set_attribute(ENDUSER_ID, state.enduser_id)
         span.set_attribute(OJ_INFERENCE_ID, f"{span.context.span_id:016x}")
         span.set_attribute(GEN_AI_OPERATION_NAME, "chat")
         span.set_attribute(OJ_TRAJECTORY_SCHEMA_VERSION, TRAJECTORY_SPAN_SCHEMA_VERSION)
@@ -2404,8 +2423,10 @@ class OtelCallbackHandler:
                     continue
                 for key in (
                     GEN_AI_CONVERSATION_ID,
+                    OJ_GATEWAY_REQUEST_ID,
                     OJ_REQUEST_ID,
                     OJ_RUN_ID,
+                    ENDUSER_ID,
                     OJ_TURN_ID,
                     OJ_TURN_NUMBER,
                     OJ_GOAL_ID, OJ_GOAL_ATTEMPT_NUMBER,
@@ -2451,7 +2472,9 @@ class OtelCallbackHandler:
             GEN_AI_AGENT_ID,
             GEN_AI_AGENT_NAME,
             GEN_AI_AGENT_VERSION,
+            ENDUSER_ID,
             OJ_INFERENCE_ID,
+            OJ_GATEWAY_REQUEST_ID,
             OJ_REQUEST_ID,
             OJ_RUN_ID,
             OJ_TURN_ID,

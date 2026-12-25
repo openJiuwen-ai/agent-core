@@ -29,9 +29,19 @@ from openjiuwen.agent_teams.observability import (
     init_observability,
     shutdown_observability,
 )
+from openjiuwen.agent_teams.observability.span_context import (
+    SESSION_MESSAGING_ROUTE_EXTRA_KEY,
+)
 from openjiuwen.agent_teams.schema.blueprint import TeamAgentSpec
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.common.logging import team_logger
+from openjiuwen.extensions.observability.semconv import (
+    AT_TEAM_ID,
+    OJ_GATEWAY_REQUEST_ID,
+    OJ_REQUEST_ID,
+    OJ_RUN_ID,
+    OJ_SPAN_OUTPUT,
+)
 from tests.unit_tests.fixtures.mock_llm import (
     create_reasoning_response,
     mock_llm_context,
@@ -88,6 +98,16 @@ async def test_leader_single_iteration_trace_via_runner(
 
     team_name = f"obs_ut_{uuid.uuid4().hex[:6]}"
     session_id = f"ut_session_{uuid.uuid4().hex[:6]}"
+    route_request_id = f"ut_request_{uuid.uuid4().hex[:6]}"
+    run_context = {
+        "extra": {
+            SESSION_MESSAGING_ROUTE_EXTRA_KEY: {
+                "session_id": session_id,
+                "request_id": route_request_id,
+                "user_id": "ut-user",
+            }
+        }
+    }
 
     spec_dict = {
         "team_name": team_name,
@@ -125,10 +145,12 @@ async def test_leader_single_iteration_trace_via_runner(
     completed = False
     answers: list[str] = []
 
+    queued_answer = "Hello! I'm ready to help."
+
     with mock_llm_context(mock_memory=False) as mock_llm:
         mock_llm.set_responses([
             create_reasoning_response(
-                content="Hello! I'm ready to help.",
+                content=queued_answer,
                 reasoning_content="The user is saying hello. I should respond briefly.",
             ),
         ])
@@ -139,6 +161,7 @@ async def test_leader_single_iteration_trace_via_runner(
                 agent_team=spec,
                 inputs={"query": "Say hello"},
                 session=session_id,
+                run_context=run_context,
             ):
                 chunk_type = getattr(chunk, "type", "")
                 payload = getattr(chunk, "payload", None)
@@ -184,14 +207,32 @@ async def test_leader_single_iteration_trace_via_runner(
                          s.parent.span_id if s.parent else 0)
 
     # --- 1. Team span is ROOT ---
+    assert answers, "leader must emit an answer chunk for the team root output"
     team_spans = _spans_by_name(in_memory_exporter, f"team.{team_name}")
     assert len(team_spans) >= 1, f"want >=1 team span, got {len(team_spans)}"
     for ts in team_spans:
         assert ts.parent is None, f"team span {ts.name} must be ROOT"
+        assert _attr(ts, OJ_GATEWAY_REQUEST_ID) == route_request_id
+        assert _attr(ts, OJ_REQUEST_ID) == route_request_id
+        assert _attr(ts, OJ_RUN_ID) == route_request_id
+        # The background image-modality probe may consume the queued response
+        # before the leader's call, so assert against the answer actually
+        # emitted instead of a fixed mock fallback.
+        assert _attr(ts, OJ_SPAN_OUTPUT) == answers[-1], (
+            "leader answer text must be stamped on the team root"
+        )
 
     # --- 2. At least one agent span exists ---
     agent_spans = [s for s in all_spans if s.name.startswith("agent.")]
     assert len(agent_spans) >= 1, f"want >=1 agent spans, got {len(agent_spans)}"
+    for a in agent_spans:
+        assert _attr(a, OJ_GATEWAY_REQUEST_ID) == route_request_id, \
+            f"agent span {a.name} lost the serving request identity"
+    for a in agent_spans:
+        if ".task_iteration." not in a.name and not a.name.endswith(".invoke"):
+            continue
+        assert _attr(a, AT_TEAM_ID) == team_name, \
+            f"agent span {a.name} lost its NativeHarness team identity"
 
     # The agent tier is itself nested — a react_iteration Step hangs under the
     # task_iteration Turn — so an agent span's parent is either the team span
