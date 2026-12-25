@@ -29,7 +29,7 @@ import urllib.error
 import uuid
 import urllib.parse
 import urllib.request
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, ClassVar, Dict, List, Literal, Optional, Tuple, TypeVar
@@ -97,6 +97,13 @@ _ADX_INSTANCES = "/api/instances"
 _ADX_INVOKE = "/direct"
 _ADX_RESUME_TIMEOUT_SECONDS = 330.0
 _ADX_TRACER_NAME = "openjiuwen.adx"
+_ADX_SPAN_ACTIONS = frozenset({
+    "process.exec",
+    "environment.create",
+    "environment.state",
+    "environment.resume",
+    "environment.delete",
+})
 ADX_CREATE_FAILURE_TTL_SECONDS = 60.0
 _PROCESS_IDENTITY = uuid.uuid4().hex
 
@@ -817,20 +824,27 @@ def _valid_span_context(span: Any) -> bool:
         return False
 
 
+def _current_tool_span() -> Any:
+    try:
+        from openjiuwen.extensions.observability.span_context import get_current_tool_span
+
+        tool_span = get_current_tool_span()
+        if tool_span is not None and _valid_span_context(tool_span):
+            return tool_span
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _span_parent_context() -> Any:
     try:
         from opentelemetry import context as otel_context
         from opentelemetry.trace import set_span_in_context
 
         current = otel_context.get_current()
-        try:
-            from openjiuwen.extensions.observability.span_context import get_current_tool_span
-
-            tool_span = get_current_tool_span()
-            if tool_span is not None and _valid_span_context(tool_span):
-                return set_span_in_context(tool_span, current)
-        except Exception:  # noqa: BLE001
-            pass
+        tool_span = _current_tool_span()
+        if tool_span is not None:
+            return set_span_in_context(tool_span, current)
         return current
     except Exception:  # noqa: BLE001
         return None
@@ -950,7 +964,9 @@ def _client_span(
             pass
 
 
-def _trace_headers_for_span(span: Any) -> dict[str, str]:
+def _trace_headers_for_call(span: Any = None) -> dict[str, str]:
+    if span is None:
+        span = _current_tool_span()
     if span is None:
         return _trace_headers()
     try:
@@ -978,21 +994,25 @@ def _adx_request(
     environment_id: Optional[str] = None,
     span_name: Optional[str] = None,
 ) -> tuple[int, Any]:
-    name = span_name or (f"adx.{action}" if action else f"adx.http.{method.lower()}")
-    with _client_span(
-        name=name,
-        method=method,
-        url=url,
-        action=action,
-        environment_id=environment_id,
-    ) as span:
+    if action in _ADX_SPAN_ACTIONS:
+        name = span_name or (f"adx.{action}" if action else f"adx.http.{method.lower()}")
+        span_context = _client_span(
+            name=name,
+            method=method,
+            url=url,
+            action=action,
+            environment_id=environment_id,
+        )
+    else:
+        span_context = nullcontext(None)
+    with span_context as span:
         req_headers = {"Accept": "application/json"}
         data = None
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             req_headers["Content-Type"] = "application/json"
         # Caller-supplied headers are applied last and keep precedence.
-        req_headers.update(_trace_headers())
+        req_headers.update(_trace_headers_for_call(span))
         logger.info(
             "[adx] request method=%s url=%s timeout=%s action=%s",
             method,
@@ -1628,35 +1648,18 @@ class _AdxProviderMixin:
         query = urllib.parse.urlencode({"path": path, "type": "file"}, quote_via=urllib.parse.quote)
         quoted = urllib.parse.quote(environment_id, safe="")
         url = URL(f"{self._base_url()}{_ADX_INVOKE}/{quoted}/{action}?{query}", encoded=True)
-        span = _start_client_span(
-            name=f"adx.environment.file.{action}",
-            method=method,
-            url=str(url),
-            action=f"environment.file.{action}",
-            environment_id=environment_id,
-        )
-        status_code: Optional[int] = None
-        try:
-            headers = {"Accept-Encoding": "identity", **_trace_headers_for_span(span), **self._auth_headers}
-            if size is not None:
-                headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(size)})
-            timeout = self._request_timeout()
-            limits = aiohttp.ClientTimeout(sock_connect=timeout, sock_read=timeout)
-            async with aiohttp.ClientSession(timeout=limits, auto_decompress=False) as session:
-                async with session.request(method, url, data=data, headers=headers, allow_redirects=False) as response:
-                    status_code = response.status
-                    _set_client_status(span, status_code)
-                    if response.status == 404 and method == "GET":
-                        raise FileNotFoundError(f"ADX file not found: {path}")
-                    if response.status != 200:
-                        raise AdxHttpError(response.status, f"ADX {action} returned HTTP {response.status}")
-                    yield response
-        except Exception as exc:  # noqa: BLE001
-            if status_code is None or status_code < 400:
-                _record_client_error(span, exc)
-            raise
-        finally:
-            _end_client_span(span)
+        headers = {"Accept-Encoding": "identity", **_trace_headers_for_call(), **self._auth_headers}
+        if size is not None:
+            headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(size)})
+        timeout = self._request_timeout()
+        limits = aiohttp.ClientTimeout(sock_connect=timeout, sock_read=timeout)
+        async with aiohttp.ClientSession(timeout=limits, auto_decompress=False) as session:
+            async with session.request(method, url, data=data, headers=headers, allow_redirects=False) as response:
+                if response.status == 404 and method == "GET":
+                    raise FileNotFoundError(f"ADX file not found: {path}")
+                if response.status != 200:
+                    raise AdxHttpError(response.status, f"ADX {action} returned HTTP {response.status}")
+                yield response
 
 
 def _delete_environment(base_url: str, environment_id: str, headers: Dict[str, str]) -> bool:
