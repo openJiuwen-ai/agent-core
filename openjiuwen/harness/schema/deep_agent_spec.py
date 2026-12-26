@@ -506,6 +506,14 @@ class DeepAgentSpec(BaseModel):
     JSON-serializable — typically a dict matching ``ContextEngineConfig``
     or the model itself when used in-process.
     """
+    agent_ras: dict[str, Any] | bool | None = None
+    """Agent RAS configuration forwarded to ``resolve_deep_agent_parts()``.
+
+    ``None`` keeps the factory default (enabled). ``False`` disables RAS.
+    A dict is validated as ``AgentRASConfig``. The value is JSON-serializable
+    so a containing ``TeamAgentSpec`` can carry it across member spawn and
+    recovery boundaries.
+    """
 
     def _resolve_tools(
         self,
@@ -631,6 +639,7 @@ class DeepAgentSpec(BaseModel):
             completion_timeout=self.completion_timeout,
             context_engine_config=context_engine_config,
             kv_cache_affinity_config=self.kv_cache_affinity_config,
+            agent_ras=self.agent_ras,
             trajectory_span_processor=getattr(build_ctx, "trajectory_span_processor", None),
             **self._progressive_tool_kwargs(),
         )
