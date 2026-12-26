@@ -138,7 +138,8 @@ class JsonOutputParser(BaseOutputParser):
                         metadata={"content": buffer}
                     )
                 return parsed, ""
-            buffer = buffer[match.end():].strip()
+            # 分片可能刚好结束在下一个 json 围栏的起始行，保留行尾换行。
+            buffer = buffer[match.end():].lstrip()
         return parsed, buffer
 
     async def stream_parse(self, streaming_inputs: AsyncIterator[Union[str, AssistantMessageChunk]]) -> AsyncIterator[

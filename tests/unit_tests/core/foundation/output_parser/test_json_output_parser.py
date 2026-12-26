@@ -109,6 +109,15 @@ class TestJsonOutputParser:
         results = [result async for result in self.parser.stream_parse(self._async_iter(chunks))]
         assert results == [{"a": 1}, {"b": 2}, {"c": 3}]
 
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+    async def test_stream_parse_chunk_ends_after_next_opening_fence(self, newline):
+        chunks = [
+            '```json\n{"a": 1}\n```\n```json' + newline,
+            '{"b": 2}\n```',
+        ]
+        results = [result async for result in self.parser.stream_parse(self._async_iter(chunks))]
+        assert results == [{"a": 1}, {"b": 2}]
+
     async def test_stream_parse_fragmented_json_chunks(self):
         """测试流式解析分片的JSON块"""
         chunks = [
