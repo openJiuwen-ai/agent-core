@@ -198,6 +198,8 @@ class SentenceSplitter(Splitter):
                 continue
             # Char spans stay parent sentence (fine for indexing); text is the sub-window.
             out.append((text, sent_start, sent_end))
+            if window_end >= n_ids:
+                break
         return out if out else [(sent_text, sent_start, sent_end)]
 
     def _flush(
