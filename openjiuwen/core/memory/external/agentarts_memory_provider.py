@@ -85,6 +85,7 @@ class AgentArtsMemoryProvider(MemoryProvider):
         assistant_id: str | None = None,
         session_mapping_store: BaseKVStore | None = None,
         verify_ssl: bool = True,
+        sync_turn_enabled: bool = True,
     ):
         self._base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self._api_key = api_key
@@ -99,6 +100,7 @@ class AgentArtsMemoryProvider(MemoryProvider):
         self._initialized = False
         self._consecutive_failures = 0
         self._verify_ssl = verify_ssl
+        self._sync_turn_enabled = sync_turn_enabled
 
     @property
     def name(self) -> str:
@@ -312,6 +314,8 @@ class AgentArtsMemoryProvider(MemoryProvider):
         return memory_session_id
 
     async def sync_turn(self, user_msg: str, assistant_msg: str, **kwargs: Any) -> None:
+        if not self._sync_turn_enabled:
+            return
         logger.info("[AgentArtsMemoryProvider] sync_turn with params: %s", json.dumps(kwargs))
         if not user_msg or not assistant_msg:
             return
