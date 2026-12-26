@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -36,6 +37,7 @@ from openjiuwen.agent_teams.worktree.lifecycle import (
     TeammateWorktreeLifecycle,
     WorktreeContributionState,
 )
+from openjiuwen.core.sys_operation import cwd
 from openjiuwen.harness.tools.worktree import WorktreeConfig
 from openjiuwen.harness.tools.worktree.models import WorktreeChangeSummary
 
@@ -250,8 +252,13 @@ async def test_creates_teammate_worktree_under_session_system_dir(tmp_path):
     manager = _FakeWorktreeManager()
     spawn_manager = _spawn_manager(member, manager, project_dir)
 
+    cwd.init_cwd(str(tmp_path / "caller"))
+    sibling = copy_context()
     ctx = await spawn_manager.build_context_from_db("dev-one")
 
+    updated = str((tmp_path / "updated").resolve())
+    sibling.run(cwd.set_cwd, updated)
+    assert cwd.get_cwd() == updated
     assert ctx is not None
     assert ctx.worktree_path == os.path.join(managed_root, slug)
     assert manager.create_calls == [(slug, project_dir)]

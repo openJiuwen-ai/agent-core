@@ -7,7 +7,9 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
+from contextvars import Context
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,12 +24,14 @@ from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessage
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.single_agent.rail.base import AgentRail
+from openjiuwen.core.sys_operation import cwd
 from openjiuwen.harness import create_deep_agent
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.moa import MoAConfig
 from openjiuwen.harness.rails.task_completion_rail import TaskCompletionRail
 from openjiuwen.harness.schema.interaction import RoundWorkItem
+from openjiuwen.harness.workspace.workspace import Workspace
 from tests.unit_tests.fixtures.mock_llm import create_text_response, create_tool_call_response
 from tests.unit_tests.harness.moa.helpers import agent as create_moa_test_agent
 
@@ -397,6 +401,47 @@ async def test_pending_completion_rail_mounts_after_agent_was_initialized(
         assert agent.ability_manager.get("get_current_goal") is current_card
         assert replacement._goal_report_sink is sink
         _assert_completion_callbacks(agent, replacement)
+    finally:
+        await _close_agent(agent)
+
+
+@pytest.mark.asyncio
+async def test_replacing_completion_rail_preserves_active_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    configured = tmp_path.resolve() / "configured"
+    active = configured / "active-worktree"
+    active.mkdir(parents=True)
+    agent = _make_agent(monkeypatch, _ScriptModel([]))
+    agent.configure(replace(agent.deep_config, workspace=Workspace(root_path=configured), cwd=str(configured)))
+    observed = []
+
+    class CwdProbeRail(TaskCompletionRail):
+        def init(self, agent: DeepAgent) -> None:
+            observed.append((cwd.get_cwd(), cwd.get_original_cwd()))
+            super().init(agent)
+
+    async def read_independent_cwd() -> str:
+        await agent.ensure_initialized()
+        return cwd.get_cwd()
+
+    await Runner.start()
+    try:
+        await agent.ensure_initialized()
+        await _start_agent(agent)
+        original = agent._task_completion_rail
+        assert original is not None
+        await agent.unregister_rail(original)
+        cwd.set_cwd(str(active))
+        cwd.set_original_cwd(str(active))
+        agent.add_rail(CwdProbeRail())
+        assert not agent.is_initialized
+
+        await agent.ensure_initialized()
+
+        assert observed == [(str(active), str(active))]
+        assert (cwd.get_cwd(), cwd.get_original_cwd()) == (str(active), str(active))
+        assert await asyncio.create_task(read_independent_cwd(), context=Context()) == str(configured)
     finally:
         await _close_agent(agent)
 
