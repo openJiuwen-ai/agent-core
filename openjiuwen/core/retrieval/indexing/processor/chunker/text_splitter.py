@@ -46,8 +46,7 @@ class CharSplitter(TextSplitter):
 
     def split(self, doc: TextChunk | Document) -> list[TextChunk]:
         text = doc.text or ""
-        # Keep metadata and exclusion fields for subsequent indexing/deletion
-        doc_id = doc.id_
+        doc_id = doc.doc_id if isinstance(doc, TextChunk) else doc.id_
         meta = doc.metadata or {}
 
         res: list[TextChunk] = []
