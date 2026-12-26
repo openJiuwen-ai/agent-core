@@ -15,6 +15,7 @@ from openjiuwen.core.common.logging import (  # noqa: E402
     LogManager,
     set_session_id,
 )
+from openjiuwen.core.common.logging.default import DefaultLogger  # noqa: E402
 from openjiuwen.core.common.logging.events import (  # noqa: E402
     LogEventType,
     create_log_event,
@@ -170,6 +171,70 @@ def test_initialize_can_switch_to_loguru_backend_via_argument(tmp_path, capsys):
 
         output = capsys.readouterr().out
         assert "common | TRACE-ARG | value=42" in output
+
+
+def test_lazy_logger_follows_explicit_backend_instead_of_yaml_backend(tmp_path):
+    """Lazily created logger must take class and config from the same backend."""
+    config_file_path = os.path.join(tmp_path, "loguru_explicit_default.yaml")
+    write_yaml_config(config_file_path, _make_loguru_config(tmp_path))
+
+    with patched_logging_config(config_file_path):
+        LogManager.initialize(backend="default")
+        # A non-builtin log type only reaches the lazy branch, which is where class and config
+        # used to be resolved from two different backends.
+        logger = LogManager.get_logger("agent")
+
+        assert isinstance(logger, DefaultLogger)
+        assert not isinstance(logger, _get_loguru_logger_class())
+
+
+def test_set_default_logger_class_survives_lazy_logger_creation(tmp_path):
+    """Explicitly configured default logger class must not be replaced by the configured backend."""
+    config_file_path = os.path.join(tmp_path, "loguru_custom_class.yaml")
+    write_yaml_config(config_file_path, _make_loguru_config(tmp_path))
+
+    class RecordingLogger:
+        def __init__(self, log_type, config):
+            self.log_type = log_type
+            self.config = config
+
+    with patched_logging_config(config_file_path):
+        LogManager.set_default_logger_class(RecordingLogger)
+        logger = LogManager.get_logger("agent")
+
+        assert isinstance(logger, RecordingLogger)
+        assert LogManager._default_logger_class is RecordingLogger
+
+
+def test_failed_backend_switch_rederives_class_on_retry(tmp_path):
+    """A class derived before a failed initialize() must be re-derived by the retry."""
+    config_file_path = os.path.join(tmp_path, "default_backend_loguru_retry.yaml")
+    write_yaml_config(config_file_path, _make_default_config(tmp_path))
+
+    with patched_logging_config(config_file_path):
+        # The default config declares no routes, so building loguru configs fails after the class
+        # had already been derived for loguru.
+        with pytest.raises(BaseError):
+            LogManager.initialize(backend="loguru")
+        assert LogManager._initialized is False
+
+        LogManager.initialize(backend="default")
+        logger = LogManager.get_logger("common")
+
+        assert isinstance(logger, DefaultLogger)
+        assert not isinstance(logger, _get_loguru_logger_class())
+
+
+def test_explicit_builtin_class_conflicts_with_other_backend(tmp_path):
+    """A builtin class pinned by the caller must not be paired with another backend's config."""
+    config_file_path = os.path.join(tmp_path, "loguru_explicit_class_conflict.yaml")
+    write_yaml_config(config_file_path, _make_loguru_config(tmp_path))
+
+    with patched_logging_config(config_file_path):
+        LogManager.set_default_logger_class(DefaultLogger)
+
+        with pytest.raises(RuntimeError, match="incompatible with backend 'loguru'"):
+            LogManager.initialize(backend="loguru")
 
 
 def test_yaml_backend_can_bootstrap_loguru_backend(tmp_path, capsys):
