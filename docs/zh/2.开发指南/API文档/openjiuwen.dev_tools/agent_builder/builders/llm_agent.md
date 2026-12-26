@@ -23,7 +23,7 @@ class openjiuwen.dev_tools.agent_builder.builders.llm_agent.builder.LlmAgentBuil
 
 **参数**：
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
 * **history_manager**([HistoryManager](../executor.md))：会话历史。
 
 ### property agent_config_info -> Optional[str]
@@ -46,7 +46,7 @@ class openjiuwen.dev_tools.agent_builder.builders.llm_agent.builder.LlmAgentBuil
 
 **参数**：
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
 
 ### staticmethod parse_resource_output(resource_output: str, available_resources: Dict[Any, Any]) -> Tuple[str, Dict[str, List[str]]]
 
@@ -68,7 +68,7 @@ class openjiuwen.dev_tools.agent_builder.builders.llm_agent.builder.LlmAgentBuil
 
 **参数**：
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
 
 ### staticmethod parse_info(content: str) -> Dict[str, Any]
 
@@ -100,7 +100,7 @@ class openjiuwen.dev_tools.agent_builder.builders.llm_agent.builder.LlmAgentBuil
 
 **参数**：
 
-* **llm**：大模型实例（与 [Model](../../../../openjiuwen.core/foundation/llm/llm.md) 一致）。
+* **llm**：大模型实例（与 [Model](../../../openjiuwen.core/foundation/llm/llm.md) 一致）。
 
 ### staticmethod extract_intent(inputs: str) -> Dict[str, Any]
 

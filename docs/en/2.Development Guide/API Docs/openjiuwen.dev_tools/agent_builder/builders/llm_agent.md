@@ -23,7 +23,7 @@ Extends [BaseAgentBuilder](../builders.md). In `INITIAL`, uses `Clarifier` then 
 
 **Parameters**:
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
 * **history_manager**([HistoryManager](../executor.md)): Session history.
 
 ### property agent_config_info -> Optional[str]
@@ -46,7 +46,7 @@ Requirement clarifier: extracts Agent factors, then plans resources.
 
 **Parameters**:
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
 
 ### staticmethod parse_resource_output(resource_output: str, available_resources: Dict[Any, Any]) -> Tuple[str, Dict[str, List[str]]]
 
@@ -68,7 +68,7 @@ Generates structured Agent fields from clarification output, then merges resourc
 
 **Parameters**:
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
 
 ### staticmethod parse_info(content: str) -> Dict[str, Any]
 
@@ -100,7 +100,7 @@ Detects whether the user wants to refine clarified requirements (`need_refined`)
 
 **Parameters**:
 
-* **llm**: Same as [Model](../../../../openjiuwen.core/foundation/llm/llm.md).
+* **llm**: Same as [Model](../../../openjiuwen.core/foundation/llm/llm.md).
 
 ### staticmethod extract_intent(inputs: str) -> Dict[str, Any]
 

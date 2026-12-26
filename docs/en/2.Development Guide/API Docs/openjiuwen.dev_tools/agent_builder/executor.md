@@ -2,7 +2,7 @@
 
 `openjiuwen.dev_tools.agent_builder.executor` handles **build execution and dialog history**:
 
-- Maps `model_info` to framework [Model](../../../openjiuwen.core/foundation/llm/llm.md) and constructs `AgentBuilderExecutor` to drive [BaseAgentBuilder](builders.md);
+- Maps `model_info` to framework [Model](../../openjiuwen.core/foundation/llm/llm.md) and constructs `AgentBuilderExecutor` to drive [BaseAgentBuilder](builders.md);
 - Provides `HistoryManager` / `HistoryCache` for multi-turn dialogs.
 
 **Exports**: `AgentBuilderExecutor`, `HistoryManager`, `HistoryCache`.
@@ -11,7 +11,7 @@
 
 ## func openjiuwen.dev_tools.agent_builder.executor.executor.create_core_model
 
-Maps a caller `model_info` dict to [Model](../../../openjiuwen.core/foundation/llm/llm.md) (builds `ModelClientConfig` and `ModelRequestConfig`; see [llm.md](../../../openjiuwen.core/foundation/llm/llm.md)).
+Maps a caller `model_info` dict to [Model](../../openjiuwen.core/foundation/llm/llm.md) (builds `ModelClientConfig` and `ModelRequestConfig`; see [llm.md](../../openjiuwen.core/foundation/llm/llm.md)).
 
 **Parameters**:
 
@@ -19,7 +19,7 @@ Maps a caller `model_info` dict to [Model](../../../openjiuwen.core/foundation/l
 
 **Returns**:
 
-**[Model](../../../openjiuwen.core/foundation/llm/llm.md)** with client and request configuration.
+**[Model](../../openjiuwen.core/foundation/llm/llm.md)** with client and request configuration.
 
 **Raises**:
 

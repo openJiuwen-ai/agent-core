@@ -43,7 +43,7 @@ Unified Agent build entry point. Keeps per-session [HistoryManager](executor.md)
 
 **Parameters**:
 
-* **model_info**(Dict[str, Any], optional): LLM configuration passed to the executor to construct [Model](../../../openjiuwen.core/foundation/llm/llm.md#class-openjiuwencorefoundationllmmodelmodel). Should include `model_provider` (or `client_provider`), `model_name` (or `model`), `api_key`, etc. Default: `{}`.
+* **model_info**(Dict[str, Any], optional): LLM configuration passed to the executor to construct [Model](../../openjiuwen.core/foundation/llm/llm.md#class-openjiuwencorefoundationllmmodelmodel). Should include `model_provider` (or `client_provider`), `model_name` (or `model`), `api_key`, etc. Default: `{}`.
 * **history_manager_map**(Dict[str, HistoryManager], optional): Map of `session_id` to reusable history managers. Default: `None` (empty dict internally).
 * **agent_builder_map**(Dict[str, BaseAgentBuilder], optional): Map of `session_id` to reusable builder instances. Default: `None` (empty dict internally).
 
