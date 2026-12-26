@@ -1459,7 +1459,11 @@ class FsOperation(BaseFsOperation):
         # Start small for short files and amortize executor calls on larger files.
         read_size = DEFAULT_READ_STREAM_CHUNK_SIZE
         async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
-            while block := await f.read(read_size):
+            while True:
+                block = await f.read(read_size)
+                if not block:
+                    break
+
                 read_size = min(read_size * 2, _MAX_LINE_READ_CHARS)
                 # Preserve decode errors anywhere in the file before yielding any results.
                 if current_line > end:
