@@ -1084,7 +1084,11 @@ class ProgressiveToolRail(DeepAgentRail):
 
         missing_catalog = catalog_in_attachment and bool(current_tools) and existing_attachment is None
         if force_rebuild or missing_catalog:
-            version = next_version
+            # In attachment mode the model has seen no directory before the first
+            # publication. Tools registered since before_invoke (for example by
+            # turn.start handlers) belong to that first version, not to an update.
+            if initialized or not catalog_in_attachment:
+                version = next_version
             next_delta_count = 0
             mode = "snapshot"
             content = render_deferred_tool_catalog_snapshot(current_tools, language=str(language), version=version)
