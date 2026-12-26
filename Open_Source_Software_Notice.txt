@@ -106,7 +106,7 @@ Copyright (c) 2020 Derrick Gilland
 
 License: MIT License
 Please see above
-Software: certifi 2025.10.5
+Software: certifi 2026.11.20
 Copyright notice:
 (c) 2006 Entrust, Inc. Label Entrust Root Certification
 (c) 2009 Entrust, Inc.
@@ -783,7 +783,7 @@ Copyright (c) Pydantic Services Inc. 2025
 
 License: MIT License
 Please see above
-Software: urllib3 2.5.0
+Software: urllib3 2.8.1
 Copyright notice:
 Copyright 2019-2022, Pyodide
 Copyright (c) 2008-2020 Andrey Petrov and contributors
