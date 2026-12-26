@@ -199,11 +199,11 @@ documents:
     references:
       openjiuwen/symphony: {disposition: mapped, targets: *id001, reason: 新增 symphony，作为 Core 顶层逻辑模块，负责能力检索、能力编排与经验沉淀；两篇文档的 Symphony 及 shared/fingerprint 声明关联到该模块。}
   designs/active/D_20261110_1839_leader-external-harness/design.md:
-    source_sha256: 4965199947548bce69570bee757ef927a5017c78212cbb369d09e18a0b38e0a7
+    source_sha256: eb296dce5345961f09c35821c1794905b0d07787e717c85816ef4ab35421d12a
     references:
       harness_providers: {disposition: mapped, targets: [harness, external-harness], reason: 原登记已把共享 factory/io_adapter/telemetry 等文件归 harness，具体 Claude/Codex/DSH 归 external-harness。可按本文正文与 files 做文档级拆分，不能把整个根目录做成单一全局别名。}
   designs/active/D_20261125_1725_team-prompt-event-identity/design.md:
-    source_sha256: 1a5a16307cd8ca1039c3a9e4d458b6eea9790b34ac8d467988c3911fc5939353
+    source_sha256: 71de3beafdce5790557155666f3e3f0607959fe2a914fc45d4b647bed5e725a0
     references:
       core/events: {disposition: mapped, targets: [events], reason: 新增 events，父级 agent-foundation，负责公共事件定义、发布与分发；ControllerAgent 专属事件处理仍归 controller。}
       core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}

@@ -349,4 +349,4 @@ Leader：用户输入 → 立 goal → 建队、拆任务 → 一轮结束进 ID
   `S_08` / `S_12` / `S_18` / `S_03`；`D-20261110-1839-leader-external-harness`（Leader 跑三方 Harness 时
   本特性不可用）。
 - 开发交接：范围见 §2.3；关键决策见 §4.2；无待决事项；验收场景见 §8.1。
-- 关联实施归档：尚无。
+- 关联实施归档：[F_20261110_1922_team-goal-mode](../../../feature-impl/F_20261110_1922_team-goal-mode.md)。

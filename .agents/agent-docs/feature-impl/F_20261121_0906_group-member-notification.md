@@ -32,7 +32,7 @@ migration_sha256: faabbf8b0141dc5b42513695c31e7bf4e6664f8c1692b5f53edbc4efcb9d5e
 
 ## 关联依据
 
-- 设计：`D-20261121-0832-group-member-notification`（草稿，未经评审；需求方在 2026-11-21 要求开始实现）。
+- 设计：[D-20261121-0832-group-member-notification](../designs/proposals/D_20261121_0832_group-member-notification/design.md)（草稿，未经评审；需求方在 2026-11-21 要求开始实现）。
 - spec：`S_28_group-conversation-and-delegation` 新增“成员通知”一节。
 - 日期：2026-11-21。
 - 实际实施范围：通知动态表、DAO 的写入、三处寻址查询与已读标记、`TeamBackend.notify_group_member`、`GroupNotificationResult`。未改 `context_for`、消息处理器和外部客户端。

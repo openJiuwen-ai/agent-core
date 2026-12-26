@@ -73,4 +73,4 @@ core 契约在本仓维护，Swarm 只记录其适配责任及依赖条件。
 
 覆盖真实 callback 采集、评估前后主窗口一致、报告 continue 后下一轮、错误与取消恢复、并发 scope 隔离、
 同目标多次评估、消息重建、保留 checkpoint 与实时/归档投影一致；验证浏览器折叠详情及中英文界面。
-实际实施与证据维护于 feature-impl/F_20261112_1120_goal-assessment-isolation.md，不回填设计。
+实际实施与证据维护于 [F_20261112_1120_goal-assessment-isolation](../../../feature-impl/F_20261112_1120_goal-assessment-isolation.md)，不回填设计。

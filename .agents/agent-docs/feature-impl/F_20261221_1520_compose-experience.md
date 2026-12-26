@@ -39,7 +39,7 @@ migration_sha256: 5aff8dcb9f969a4666960167a1849b206385dd3744ce4368cb911d1a6b4e82
 
 ## 决策及交接
 
-按 D-20261221-1454-compose-experience 接入普通路由，契约见 S_02_compose-experience。保持 SkillPack 格式和沉淀流程，新增声明式经验候选、单一经验 ID 和可延迟的普通计划。为避免把模型消息当作执行凭据，普通计划在宿主本轮持有，快照保存任务和可见性摘要，回传后重新校验选择。执行前复核、成员权限及失败保护归 JiuwenSwarm。
+按 [D-20261221-1454-compose-experience](../designs/active/D-20261221-1454-compose-experience/design.md) 接入普通路由，契约见 S_02_compose-experience。保持 SkillPack 格式和沉淀流程，新增声明式经验候选、单一经验 ID 和可延迟的普通计划。为避免把模型消息当作执行凭据，普通计划在宿主本轮持有，快照保存任务和可见性摘要，回传后重新校验选择。执行前复核、成员权限及失败保护归 JiuwenSwarm。
 
 ## 2026-12-21 行为验证
 
