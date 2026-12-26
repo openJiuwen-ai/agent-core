@@ -23,6 +23,7 @@ class BrowserProfile:
     debug_port: int = 0
     host: str = "127.0.0.1"
     extra_args: List[str] = field(default_factory=list)
+    cdp_owner_id: str = ""
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "BrowserProfile":
@@ -40,6 +41,7 @@ class BrowserProfile:
             debug_port=debug_port,
             host=str(raw.get("host") or "127.0.0.1").strip() or "127.0.0.1",
             extra_args=[str(x) for x in (raw.get("extra_args") or []) if str(x).strip()],
+            cdp_owner_id=str(raw.get("cdp_owner_id") or "").strip(),
         )
 
     def to_dict(self) -> Dict[str, Any]:

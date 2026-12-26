@@ -191,20 +191,20 @@ def test_check_connection_raises_when_managed_driver_not_ready() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_check_connection_clears_driver_when_endpoint_not_owned() -> None:
+def test_check_connection_stops_driver_when_endpoint_not_owned() -> None:
     async def _test():
         svc = _make_service()
         driver = MagicMock()
         driver._is_endpoint_ready = MagicMock(return_value=True)
         driver.is_endpoint_owned = MagicMock(return_value=False)
-        driver.clear = MagicMock()
+        driver.stop = MagicMock()
         svc._managed_driver = driver
         try:
             await svc._check_connection()
             assert False, "Expected RuntimeError"
         except RuntimeError as exc:
             assert "owned" in str(exc).lower()
-        driver.clear.assert_called_once()
+        driver.stop.assert_called_once()
 
     _run(_test())
 
