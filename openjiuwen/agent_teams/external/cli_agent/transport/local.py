@@ -15,6 +15,8 @@ it); a local fork has no connection to release.
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
 from typing import cast
 
 from openjiuwen.agent_teams.external.cli_agent.transport.base import ProcessLike
@@ -47,8 +49,15 @@ class LocalTransport:
             BaseError: ``AGENT_TEAM_EXECUTION_ERROR`` when the subprocess did
                 not expose stdin/stdout pipes.
         """
+        launch_argv = list(argv)
+        if os.name == "nt" and launch_argv:
+            search_path = (env.get("PATH") if env else None) or os.environ.get("PATH")
+            resolved = shutil.which(launch_argv[0], path=search_path)
+            if resolved:
+                launch_argv[0] = resolved
+
         process = await asyncio.create_subprocess_exec(
-            *argv,
+            *launch_argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
