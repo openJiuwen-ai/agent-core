@@ -346,10 +346,11 @@ async def read_memory_with_context(
         if not sys_op:
             logger.error("Read memory failed, no available sys_operation")
             return {"success": False, "path": path, "error": "Read failed, no available sys_operation."}
-        read_result = await sys_op.fs().read_file(
-            full_path,
-            line_range=_line_range_to_fs_read(offset, limit),
-        )
+        # Read the whole file and let _view_lines slice the requested page:
+        # total_lines and the truncation flag describe the whole file, which a
+        # windowed read cannot know -- and slicing the window a second time by
+        # offset returned empty content for any offset past the first page.
+        read_result = await sys_op.fs().read_file(full_path)
         line_list = (read_result.data.content or "").split("\n")
         body, n_total, start_idx, end_idx, truncated = _view_lines(
             line_list, offset, limit
