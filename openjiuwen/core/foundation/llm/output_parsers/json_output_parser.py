@@ -12,6 +12,9 @@ from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessage
 from openjiuwen.core.common.logging import llm_logger, LogEventType
 
 
+_JSON_FENCE = re.compile(r"```json\r?\n(.*?)```", re.DOTALL)
+
+
 class JsonOutputParser(BaseOutputParser):
     """
     JsonOutputParser
@@ -47,7 +50,7 @@ class JsonOutputParser(BaseOutputParser):
         if not text:
             return None
 
-        match = re.search(r"```json\n(.*?)```", text, re.DOTALL)
+        match = _JSON_FENCE.search(text)
         if match:
             json_str = match.group(1).strip()
         else:
@@ -97,7 +100,7 @@ class JsonOutputParser(BaseOutputParser):
         """
         parsed: list = []
         while True:
-            match = re.search(r"```json\n(.*?)```", buffer, re.DOTALL)
+            match = _JSON_FENCE.search(buffer)
             if not match:
                 break
             json_str = match.group(1).strip()
@@ -135,7 +138,8 @@ class JsonOutputParser(BaseOutputParser):
                         metadata={"content": buffer}
                     )
                 return parsed, ""
-            buffer = buffer[match.end():].strip()
+            # 分片可能刚好结束在下一个 json 围栏的起始行，保留行尾换行。
+            buffer = buffer[match.end():].lstrip()
         return parsed, buffer
 
     async def stream_parse(self, streaming_inputs: AsyncIterator[Union[str, AssistantMessageChunk]]) -> AsyncIterator[
@@ -218,7 +222,7 @@ class JsonOutputParser(BaseOutputParser):
             rest = buffer.strip()
             if not rest:
                 return
-            match = re.search(r"```json\n(.*?)```", rest, re.DOTALL)
+            match = _JSON_FENCE.search(rest)
             if match:
                 json_str = match.group(1).strip()
             elif rest[:1] in '{["-0123456789tfn':
