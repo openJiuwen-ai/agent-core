@@ -110,17 +110,42 @@ async def test_same_size_edit_is_re_read(agent_md: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sandbox_reads_are_never_cached(agent_md: Path) -> None:
-    """Under a sandbox the path names a file inside it, not this host's copy.
-
-    Stamping against a same-named host file would serve content that was never
-    read, so sandbox reads must stay on the uncached path.
-    """
+async def test_sandbox_host_file_is_read_locally_and_cached(agent_md: Path) -> None:
+    """A bind-mounted context file is the host copy, so the sandbox backend is skipped."""
     sys_op = _FakeSysOperation(mode=OperationMode.SANDBOX)
     workspace = _FakeWorkspace(agent_md)
 
+    results = [await _read_context_file(sys_op, workspace, "AGENT.md") for _ in range(3)]
+
+    assert sys_op.fs().reads == []
+    assert all(item == results[0] for item in results)
+    assert "real content" in results[0]
+    assert str(agent_md) in context_module._CONTEXT_FILE_CACHE
+
+
+@pytest.mark.asyncio
+async def test_sandbox_host_file_edit_is_re_read(agent_md: Path) -> None:
+    """Host-backed sandbox reads still invalidate when the host file changes."""
+    sys_op = _FakeSysOperation(mode=OperationMode.SANDBOX)
+    workspace = _FakeWorkspace(agent_md)
+    await _read_context_file(sys_op, workspace, "AGENT.md")
+
+    agent_md.write_text("# Agent\n\ncompletely different content here\n", encoding="utf-8")
+    result = await _read_context_file(sys_op, workspace, "AGENT.md")
+
+    assert sys_op.fs().reads == []
+    assert "completely different" in result
+
+
+@pytest.mark.asyncio
+async def test_sandbox_missing_host_file_stays_on_sys_operation(tmp_path: Path) -> None:
+    """A sandbox path with no host copy must still go through sys_operation."""
+    missing = tmp_path / "remote" / "AGENT.md"
+    sys_op = _FakeSysOperation(mode=OperationMode.SANDBOX)
+    workspace = _FakeWorkspace(missing)
+
     for _ in range(3):
-        await _read_context_file(sys_op, workspace, "AGENT.md")
+        assert await _read_context_file(sys_op, workspace, "AGENT.md") is None
 
     assert len(sys_op.fs().reads) == 3
     assert context_module._CONTEXT_FILE_CACHE == {}

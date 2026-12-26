@@ -10,13 +10,17 @@ import threading
 
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.sys_operation.base import OperationMode
+from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.prompts.workspace_content.workspace_header import (
     CONTEXT_HEADER,
     CONTEXT_FILE_TITLES,
     CONTEXT_FILES,
 )
+from openjiuwen.harness.workspace.host_visible_read import (
+    read_host_text,
+    sandbox_host_file_is_readable,
+)
 from openjiuwen.harness.workspace.workspace import WorkspaceNode
-from openjiuwen.harness.prompts.sections import SectionName
 
 if TYPE_CHECKING:
     from openjiuwen.harness.prompts.builder import PromptSection
@@ -117,15 +121,15 @@ DAILY_MEMORY_GUIDANCE = {
 # folded into the system prompt, but they hold an agent's identity and change
 # about as often as its configuration does.
 #
-# Only LOCAL sys operations are cached. Under a sandbox the path names a file
-# inside the sandbox, so a same-named file on the host would stamp content that
-# was never read — the check below keeps that case on the uncached path rather
-# than serving a wrong answer.
+# LOCAL reads are cached against the host file. SANDBOX reads are cached only
+# when the same path is a host file, because the sandbox bind-mounts that file
+# and the host copy is what the internal reader actually uses. A sandbox path
+# that is not on this host stays uncached.
 _CONTEXT_FILE_CACHE: dict[str, tuple[tuple[int, int], str | None]] = {}
 _CONTEXT_FILE_CACHE_LOCK = threading.Lock()
 
 
-def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int] | None:
+def _context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int] | None:
     """Return the identity a cached read of this context file is keyed on.
 
     Args:
@@ -133,10 +137,14 @@ def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int]
         full_path: Absolute path of the context file.
 
     Returns:
-        ``(mtime_ns, size)`` for a local, stat-able file; None when the read is
-        not local or the file cannot be stat'd, meaning it must not be cached.
+        ``(mtime_ns, size)`` when the read is host-visible and the file can be
+        stat'd; None when the read must not be cached.
     """
-    if getattr(sys_operation, "mode", None) != OperationMode.LOCAL:
+    mode = getattr(sys_operation, "mode", None)
+    host_visible = mode == OperationMode.LOCAL or sandbox_host_file_is_readable(
+        sys_operation, full_path
+    )
+    if not host_visible:
         return None
     try:
         stat_result = full_path.stat()
@@ -145,12 +153,21 @@ def _local_context_file_stamp(sys_operation, full_path: Path) -> tuple[int, int]
     return stat_result.st_mtime_ns, stat_result.st_size
 
 
+def _resolved_context_content(file_key: str, content: str) -> str | None:
+    """Return prompt-ready context content, or None for empty/template files."""
+    if file_key == WorkspaceNode.IDENTITY_MD.value and _identity_has_filled_name(content):
+        return content
+    if content and not _is_unfilled_template(content):
+        return content
+    return None
+
+
 async def _read_context_file(
         sys_operation,
         workspace,
         file_key: str,
 ) -> str | None:
-    """Read a single context file using sys_operation.
+    """Read a single context file from the host when sandbox-mounted, else sys_operation.
 
     The resolved result is cached against the file's mtime and size, so an
     unchanged file is not re-read on every model call. Both outcomes are cached:
@@ -177,7 +194,7 @@ async def _read_context_file(
     if full_path is None:
         return None
 
-    stamp = _local_context_file_stamp(sys_operation, full_path)
+    stamp = _context_file_stamp(sys_operation, full_path)
     cache_key = str(full_path)
     if stamp is not None:
         with _CONTEXT_FILE_CACHE_LOCK:
@@ -186,15 +203,24 @@ async def _read_context_file(
             return cached[1]
 
     resolved: str | None = None
-    result = await sys_operation.fs().read_file(str(full_path))
-    if result.code == 0 and result.data:
-        content = result.data.content
-        if file_key == WorkspaceNode.IDENTITY_MD.value and _identity_has_filled_name(content):
-            resolved = content
-        elif content and not _is_unfilled_template(content):
-            resolved = content
+    host_read_ok = False
+    host_readable = sandbox_host_file_is_readable(sys_operation, full_path)
+    if host_readable:
+        try:
+            resolved = _resolved_context_content(
+                file_key, await read_host_text(full_path)
+            )
+            host_read_ok = True
+        except (OSError, UnicodeDecodeError):
+            host_read_ok = False
 
-    if stamp is not None:
+    if not host_read_ok:
+        result = await sys_operation.fs().read_file(str(full_path))
+        if result.code == 0 and result.data:
+            resolved = _resolved_context_content(file_key, result.data.content)
+
+    cacheable = stamp is not None and not (host_readable and not host_read_ok)
+    if cacheable:
         with _CONTEXT_FILE_CACHE_LOCK:
             _CONTEXT_FILE_CACHE[cache_key] = (stamp, resolved)
     return resolved
@@ -299,11 +325,20 @@ async def build_context_file_sections(
         sys_operation,
         workspace,
         language: str = "cn",
+        file_keys: Optional[tuple[str, ...]] = None,
 ) -> dict[str, "PromptSection"]:
     """Build one PromptSection per configured context file.
 
     Each section is named by ``CONTEXT_SECTION_BY_FILE`` so stable files can
     live in the system prompt while dynamic files can remain attachments.
+
+    Args:
+        sys_operation: SysOperation instance.
+        workspace: Workspace object with root_path attribute.
+        language: 'cn' or 'en'.
+        file_keys: Context files to read. Defaults to every ``CONTEXT_FILES``
+            entry. Callers that only inject a subset should pass that subset
+            so unused files are not read.
     """
     from openjiuwen.harness.prompts.builder import PromptSection
 
@@ -312,7 +347,7 @@ async def build_context_file_sections(
 
     titles = CONTEXT_FILE_TITLES.get(language, CONTEXT_FILE_TITLES["cn"])
     sections: dict[str, PromptSection] = {}
-    for file_key in CONTEXT_FILES:
+    for file_key in CONTEXT_FILES if file_keys is None else file_keys:
         section_name = CONTEXT_SECTION_BY_FILE.get(file_key)
         if not section_name:
             continue
