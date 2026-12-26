@@ -60,7 +60,7 @@ async def new_session() -> AsyncIterator[aiohttp.ClientSession]:
 
 
 async def _read_capped(resp: aiohttp.ClientResponse, max_bytes: int | None) -> tuple[bytes, bool]:
-    """Read a response body, stopping once ``max_bytes`` is reached.
+    """Read a response body, stopping once ``max_bytes`` is exceeded.
 
     Args:
         resp: The aiohttp response to read.
@@ -72,8 +72,13 @@ async def _read_capped(resp: aiohttp.ClientResponse, max_bytes: int | None) -> t
     buf = bytearray()
     truncated = False
     async for chunk in resp.content.iter_chunked(_READ_CHUNK_SIZE):
-        buf.extend(chunk)
+        if not chunk:
+            continue
         if max_bytes is not None and len(buf) >= max_bytes:
+            truncated = True
+            break
+        buf.extend(chunk)
+        if max_bytes is not None and len(buf) > max_bytes:
             truncated = True
             break
     return bytes(buf), truncated

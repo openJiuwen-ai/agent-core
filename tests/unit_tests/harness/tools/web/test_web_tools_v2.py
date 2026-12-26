@@ -858,6 +858,41 @@ async def test_read_capped_reads_all_when_unbounded():
     assert body == b"x" * 10 + b"y" * 5
 
 
+@pytest.mark.asyncio
+async def test_read_capped_exact_limit_is_not_truncated():
+    resp = _FakeResp([b"x"])
+    body, truncated = await _read_capped(resp, max_bytes=1)
+    assert truncated is False
+    assert body == b"x"
+
+
+@pytest.mark.asyncio
+async def test_read_capped_exact_limit_across_chunks_and_empty_trailing_chunk():
+    resp = _FakeResp([b"a" * 100, b"b" * 50, b""])
+    body, truncated = await _read_capped(resp, max_bytes=150)
+    assert truncated is False
+    assert body == b"a" * 100 + b"b" * 50
+
+
+@pytest.mark.asyncio
+async def test_read_capped_exceeded_by_chunk_after_exact_limit():
+    resp = _FakeResp([b"a" * 100, b"b" * 50, b"c" * 10])
+    body, truncated = await _read_capped(resp, max_bytes=150)
+    assert truncated is True
+    assert body == b"a" * 100 + b"b" * 50
+
+
+@pytest.mark.asyncio
+async def test_read_capped_zero_limit():
+    empty_body, empty_truncated = await _read_capped(_FakeResp([]), max_bytes=0)
+    assert empty_truncated is False
+    assert empty_body == b""
+
+    non_empty_body, non_empty_truncated = await _read_capped(_FakeResp([b"x"]), max_bytes=0)
+    assert non_empty_truncated is True
+    assert non_empty_body == b""
+
+
 # --------------------------------------------------------------------------- #
 # _request transport contract (against a fake aiohttp session)
 # --------------------------------------------------------------------------- #
