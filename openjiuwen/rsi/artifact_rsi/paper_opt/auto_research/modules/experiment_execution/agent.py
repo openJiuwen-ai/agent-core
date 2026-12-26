@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -422,8 +422,16 @@ def _kill_process_tree(pid: int) -> None:
 class ExperimentExecutionAgent:
     """Runs an already-implemented, smoke-tested experiment codebase for real."""
 
-    def __init__(self, config: dict[str, Any]):
+    def __init__(
+        self,
+        config: dict[str, Any],
+        *,
+        before_variant: Callable[[ImplementedVariant], None] | None = None,
+        variant_env_hook: Callable[[dict[str, str]], dict[str, str]] | None = None,
+    ):
         self.config = config
+        self._before_variant = before_variant
+        self._variant_env_hook = variant_env_hook
         self._active_process: subprocess.Popen | None = None
         self._cancel_generation: int = 0
 
@@ -508,6 +516,8 @@ class ExperimentExecutionAgent:
         notes_parts: list[str] = []
         try:
             for variant in selected:
+                if self._before_variant is not None:
+                    self._before_variant(variant)
                 result, run = self._run_variant(
                     variant,
                     code_dir=code_dir,
@@ -576,6 +586,12 @@ class ExperimentExecutionAgent:
 
         try:
             env = _variant_env(artifact_path)
+            cfg_env = (self.config.get("experiment_execution") or {}).get("variant_env")
+            if isinstance(cfg_env, dict):
+                for k, v in cfg_env.items():
+                    env[str(k)] = str(v)
+            if self._variant_env_hook is not None:
+                env = dict(self._variant_env_hook(env))
             popen_kwargs: dict[str, Any] = {}
             if sys.platform == "win32":
                 popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
