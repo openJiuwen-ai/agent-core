@@ -1,3 +1,5 @@
+from functools import partial
+
 import pytest
 
 from openjiuwen.core.common.constants.constant import CONFIG_KEY
@@ -62,7 +64,26 @@ class MockSubWorkflowComponent(WorkflowComponent):
         return flow
 
 
+class CallableCondition:
+    def __call__(self):
+        return True
+
+
 class TestBranchComponent:
+    @pytest.mark.parametrize("condition", [partial(bool, True), CallableCondition()], ids=["partial", "callable-object"])
+    async def test_traced_branch_routes_callable_conditions_without_function_names(self, condition):
+        workflow = Workflow()
+        workflow.set_start_comp("start", Start())
+        branch = BranchComponent()
+        branch.add_branch(condition=condition, target="end")
+        workflow.add_workflow_comp("branch", branch)
+        workflow.set_end_comp("end", End(), inputs_schema={"result": "selected"})
+        workflow.add_connection("start", "branch")
+
+        result = await workflow.invoke({}, create_workflow_session())
+
+        assert result.result == {"output": {"result": "selected"}}
+
     async def test_sub_workflow_with_branch(self):
         workflow = Workflow()
         workflow.set_start_comp("s", Start(), inputs_schema={"input": "${data}"})
