@@ -150,6 +150,9 @@ def _read_xlsx_text(file_path: str) -> str:
     return "\n\n".join(parts)
 
 
+_WriteOwner = Tuple[weakref.ReferenceType, Optional[str]]
+
+
 @dataclass
 class _FileReadState:
     """State recorded when a file is read; used by EditFileTool for pre-read validation."""
@@ -166,6 +169,48 @@ class _FileReadState:
     #              partial reads — at which point write_file is allowed.
     total_lines: int = 0
     read_ranges: list = None  # list of (start, end) tuples; None == not yet tracking
+    # A completed write is known to its own operation/session, not to other readers.
+    write_owner: Optional[_WriteOwner] = None
+
+    def available_to(self, owner: _WriteOwner) -> bool:
+        if self.write_owner is None:
+            return True
+        operation, session_id = self.write_owner
+        return operation() is owner[0]() and session_id == owner[1]
+
+    def covers_file(self) -> bool:
+        if self.total_lines == 0:
+            return self.size_bytes == 0
+        return bool(self.read_ranges and _ranges_cover(self.read_ranges, 1, self.total_lines))
+
+
+def _write_owner(tool: Tool, session: Any) -> _WriteOwner:
+    current = get_current_session() if session is None else session
+    sid = getattr(current, "get_session_id", lambda: None)()
+    # Avoid retaining a session's operation in the process-wide registry.
+    try:
+        return weakref.ref(tool.operation), sid
+    except TypeError:
+        return weakref.ref(tool), sid
+
+
+def _raw_line_count(text: str) -> int:
+    return len(text.splitlines()) if text else 0
+
+
+def _written_state(path: str, content: str, owner: _WriteOwner, *, complete: bool = True) -> _FileReadState:
+    stat = os.stat(path)
+    normalized = content.replace("\r\n", "\n")
+    total = _raw_line_count(normalized)
+    return _FileReadState(
+        mtime_ns=stat.st_mtime_ns,
+        size_bytes=stat.st_size,
+        is_partial=not complete,
+        content=normalized,
+        total_lines=total,
+        read_ranges=[(1, total)] if complete and total else [],
+        write_owner=owner,
+    )
 
 
 @dataclass(frozen=True)
@@ -775,10 +820,6 @@ class ReadFileTool(Tool):
         """Rough token estimate: ~4 UTF-8 characters per token."""
         return max(1, len(text) // 4)
 
-    @staticmethod
-    def _raw_line_count(text: str) -> int:
-        return len(text.splitlines()) if text else 0
-
     def _is_text_read_for_edit(self, file_path: str) -> bool:
         return (
             not self._is_image(file_path)
@@ -803,7 +844,7 @@ class ReadFileTool(Tool):
             if isinstance(content, bytes):
                 content = content.decode("utf-8", errors="replace")
             normalized = str(content).replace("\r\n", "\n")
-            return _RawTextState(content=normalized, line_count=self._raw_line_count(normalized))
+            return _RawTextState(content=normalized, line_count=_raw_line_count(normalized))
         except Exception:
             return None
 
@@ -830,6 +871,9 @@ class ReadFileTool(Tool):
         # filled — yet any still-unread range keeps the overwrite blocked,
         # preventing data loss from overwriting unseen content.
         existing = _FILE_READ_REGISTRY.get(file_path)
+        # Never merge a writer's private snapshot into a new reader's coverage.
+        if existing is not None and existing.write_owner is not None:
+            existing = None
 
         # Stale check: if the file changed externally since the last read, the
         # accumulated coverage is no longer valid — reset and recompute total.
@@ -1568,6 +1612,7 @@ class WriteFileTool(Tool):
         old_content: Optional[str] = None
         observed_bytes: Optional[bytes] = None
         operation_type = "create"
+        owner = _write_owner(self, kwargs.get("session"))
 
         if not is_unc:
             try:
@@ -1601,22 +1646,10 @@ class WriteFileTool(Tool):
                     # This unblocks large files (which can only be read in
                     # partial windows) while still refusing to overwrite a file
                     # that was only partially read.
+                    if read_state is not None and not read_state.available_to(owner):
+                        read_state = None
                     ranges = read_state.read_ranges if read_state else None
-                    # A file that was empty when read has no lines to cover, so
-                    # that read already saw all of it. The mtime/size check below
-                    # still rejects the write if the file changed since.
-                    read_empty_file = (
-                        read_state is not None
-                        and read_state.total_lines == 0
-                        and read_state.size_bytes == 0
-                    )
-                    is_logically_complete = read_empty_file or (
-                        read_state is not None
-                        and read_state.total_lines > 0
-                        and ranges is not None
-                        and _ranges_cover(ranges, 1, read_state.total_lines)
-                    )
-                    if read_state is None or not is_logically_complete:
+                    if read_state is None or not read_state.covers_file():
                         if read_state is None:
                             msg = (
                                 f"Error: File has not been read yet: {path}. "
@@ -1631,8 +1664,7 @@ class WriteFileTool(Tool):
                             msg = (
                                 f"Error: File has not been fully read yet. "
                                 f"You have read {lines_read} of {read_state.total_lines} lines. "
-                                f"Continue with read_file offset={resume_offset} before writing."
-                                f"until the whole file is covered, then write. "
+                                f"Continue with read_file offset={resume_offset} until the whole file is covered. "
                                 f"A full-file overwrite cannot use partial reads — "
                                 f"it would lose the unread content."
                             )
@@ -1641,7 +1673,11 @@ class WriteFileTool(Tool):
                     old_content, encoding, observed_bytes = await self._read_existing_text(path)
                     old_content_lf = old_content.replace("\r\n", "\n")
 
-                    if read_state.mtime_ns != stat.st_mtime_ns or read_state.size_bytes != stat.st_size:
+                    if (
+                        read_state.write_owner is not None
+                        or read_state.mtime_ns != stat.st_mtime_ns
+                        or read_state.size_bytes != stat.st_size
+                    ):
                         content_unchanged = read_state.content is not None and old_content_lf == read_state.content
                         if not content_unchanged:
                             _FILE_READ_REGISTRY.pop(path, None)
@@ -1704,13 +1740,7 @@ class WriteFileTool(Tool):
 
         if not is_unc:
             try:
-                stat_after = os.stat(path)
-                _FILE_READ_REGISTRY[path] = _FileReadState(
-                    mtime_ns=stat_after.st_mtime_ns,
-                    size_bytes=stat_after.st_size,
-                    is_partial=False,
-                    content=content.replace("\r\n", "\n"),
-                )
+                _FILE_READ_REGISTRY[path] = _written_state(path, content, owner)
             except OSError:
                 _FILE_READ_REGISTRY.pop(path, None)
 
@@ -1975,6 +2005,10 @@ class EditFileTool(Tool):
         async with _get_file_edit_lock(resolved_path):
             return await self._invoke_unlocked(inputs, **kwargs)
 
+    def _can_edit_unread(self, path: str) -> bool:
+        """Allow subclasses to opt in to unique, literal edits without a prior read."""
+        return False
+
     async def _invoke_unlocked(self, inputs: Dict[str, Any], **kwargs) -> ToolOutput:  # noqa: C901
         file_path: Optional[str] = inputs.get("file_path")
         old_str: str = inputs.get("old_string", "")
@@ -2038,6 +2072,7 @@ class EditFileTool(Tool):
             )
 
         is_unc = _is_unc_path(file_path)
+        owner = _write_owner(self, kwargs.get("session"))
         file_exists = os.path.exists(file_path) if not is_unc else True
         if self.enable_conditional_writes and not file_exists and _FILE_READ_REGISTRY.get(file_path) is not None:
             _FILE_READ_REGISTRY.pop(file_path, None)
@@ -2097,15 +2132,9 @@ class EditFileTool(Tool):
                 return ToolOutput(success=False, error=f"Create failed: {write_res.message}")
             # Register the new file as read so subsequent edits don't require a re-read.
             try:
-                _st = os.stat(file_path)
-                _FILE_READ_REGISTRY[file_path] = _FileReadState(
-                    mtime_ns=_st.st_mtime_ns,
-                    size_bytes=_st.st_size,
-                    is_partial=False,
-                    content=new_str.replace("\r\n", "\n"),
-                )
+                _FILE_READ_REGISTRY[file_path] = _written_state(file_path, new_str, owner)
             except OSError:
-                pass
+                _FILE_READ_REGISTRY.pop(file_path, None)
             return ToolOutput(success=True, data={"file_path": file_path, "replacements": 0, "created": True})
 
         # ---- File must exist for non-empty old_string ----------------------------
@@ -2148,7 +2177,18 @@ class EditFileTool(Tool):
         # read_file itself forces into partial reads via MAX_LINES_TO_READ /
         # MAX_TOKENS — permanently uneditable.
         read_state = _FILE_READ_REGISTRY.get(file_path)
-        if read_state is None:
+        direct = (
+            read_state is None
+            and not is_unc
+            and not replace_all
+            and isinstance(old_str, str)
+            and bool(old_str.strip())
+            and self._can_edit_unread(file_path)
+        )
+        if direct:
+            # Internal reading authorizes only this exact edit, never a full overwrite.
+            read_state = _FileReadState(current_mtime, current_size, is_partial=True)
+        if read_state is None or not read_state.available_to(owner):
             return ToolOutput(
                 success=False,
                 error=(
@@ -2217,6 +2257,14 @@ class EditFileTool(Tool):
 
         # ---- Matching + quote tolerance ------------------------------------------
         match_str = old_str_clean
+        if direct:
+            match_str = old_str.replace("\r\n", "\n")
+            start = content_lf.find(match_str)
+            if start < 0 or content_lf.find(match_str, start + 1) >= 0:
+                return ToolOutput(
+                    success=False,
+                    error="No edit made. Read the file and provide exact text matching one location.",
+                )
         if match_str not in content_lf:
             variant = self._try_quote_variants(content_lf, old_str_clean)
             if variant is None:
@@ -2269,6 +2317,14 @@ class EditFileTool(Tool):
                 if persistent_expected_hash is not None
                 else hashlib.sha256(raw).hexdigest()
             }
+        if direct:
+            try:
+                latest = os.lstat(file_path)
+            except OSError as exc:
+                return ToolOutput(success=False, error=str(exc))
+            version_fields = ("st_dev", "st_ino", "st_mtime_ns", "st_ctime_ns", "st_size")
+            if any(getattr(latest, key) != getattr(_stat, key) for key in version_fields):
+                return ToolOutput(success=False, error="File changed during edit. Read it again.")
         write_res = await self.operation.fs().write_file(file_path, new_content, **write_kwargs)
         if write_res.code != StatusCode.SUCCESS.code:
             if (
@@ -2284,12 +2340,10 @@ class EditFileTool(Tool):
 
         # Update registry so the next edit doesn't require a re-read.
         try:
-            _st2 = os.stat(file_path)
-            _FILE_READ_REGISTRY[file_path] = _FileReadState(
-                mtime_ns=_st2.st_mtime_ns,
-                size_bytes=_st2.st_size,
-                is_partial=False,
-                content=new_content_lf,
+            # An exact edit must not turn a partial read into full overwrite permission.
+            complete = read_state.covers_file() and read_state.content == content_lf
+            _FILE_READ_REGISTRY[file_path] = _written_state(
+                file_path, new_content_lf, owner, complete=complete,
             )
         except OSError:
             _FILE_READ_REGISTRY.pop(file_path, None)

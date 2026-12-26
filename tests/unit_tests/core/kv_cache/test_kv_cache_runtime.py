@@ -204,6 +204,109 @@ async def test_root_prepare_waits_for_child_offload_before_cascade() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup", ["cancel_then_release", "close"])
+async def test_terminal_cleanup_joins_dispatched_root_evict(cleanup: str) -> None:
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    class SlowEvictModel(FakeModel):
+        async def evict_kvc(self, **kwargs) -> bool:
+            await super().evict_kvc(**kwargs)
+            started.set()
+            await finish.wait()
+            return True
+
+    model = SlowEvictModel()
+    kvc_runtime = runtime()
+    identity = KVCacheIdentity("session", "session")
+    await kvc_runtime.register_binding(identity, model)
+    first = asyncio.create_task(kvc_runtime.release(identity))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    if cleanup == "cancel_then_release":
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        second = asyncio.create_task(kvc_runtime.release(identity))
+        await asyncio.sleep(0)
+        finish.set()
+        assert await second is True
+        await kvc_runtime.close()
+    else:
+        closing = asyncio.create_task(kvc_runtime.close())
+        await asyncio.sleep(0)
+        finish.set()
+        await closing
+        assert await first is True
+    assert model.calls == [("evict", "session", "session")]
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_inflight_child_evict_and_evicts_root_once() -> None:
+    child = KVCacheIdentity("team/agent-a", "team")
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    finish = asyncio.Event()
+
+    class SlowChildEvictModel(FakeModel):
+        async def evict_kvc(self, **kwargs) -> bool:
+            await super().evict_kvc(**kwargs)
+            if kwargs["session_id"] == child.cache_id:
+                started.set()
+                try:
+                    await finish.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            return True
+
+    model = SlowChildEvictModel()
+    kvc_runtime = KVCacheRuntime(KVCacheRuntimeConfig(evict_timeout=10))
+    await kvc_runtime.register_binding(child, model)
+    release = asyncio.create_task(kvc_runtime.release(child))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(kvc_runtime.close(), timeout=1)
+        assert cancelled.is_set()
+        assert model.calls == [
+            ("evict", "team/agent-a", "team"),
+            ("evict", "team", "team"),
+        ]
+    finally:
+        finish.set()
+        await release
+
+
+@pytest.mark.asyncio
+async def test_failed_terminal_evict_can_retry_via_fallback() -> None:
+    class RetryModel(FakeModel):
+        async def evict_kvc(self, **kwargs) -> bool:
+            await super().evict_kvc(**kwargs)
+            return len(self.calls) > 1
+
+    model = RetryModel()
+    kvc_runtime = KVCacheRuntime(binding_provider=lambda: model)
+    identity = KVCacheIdentity("session", "session")
+    assert not await kvc_runtime.release(identity)
+    assert await kvc_runtime.release(identity)
+    await kvc_runtime.close()
+    assert len(model.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_release_keeps_domains_separate_and_allows_new_binding() -> None:
+    kvc_runtime = runtime()
+    identity = KVCacheIdentity("same", "same")
+    models = [FakeModel(), FakeModel()]
+    for i, model in enumerate(models):
+        await kvc_runtime.register_binding(identity, model, model_name=f"m{i}")
+    assert await kvc_runtime.release(identity)
+    await kvc_runtime.register_binding(identity, models[0])
+    assert await kvc_runtime.release(identity)
+    await kvc_runtime.close()
+    assert [len(m.calls) for m in models] == [2, 1]
+
+
+@pytest.mark.asyncio
 async def test_duplicate_suspend_is_coalesced() -> None:
     kvc_runtime = runtime()
     model = FakeModel()

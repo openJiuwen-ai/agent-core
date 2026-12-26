@@ -43,6 +43,7 @@ class KVCacheRuntime:
         self._bindings: dict[BindingKey, BindingState] = {}
         self._root_index: dict[RootKey, set[BindingKey]] = {}
         self._action_states: dict[ActionKey, ActionState] = {}
+        self._releases: dict[KVCacheIdentity, asyncio.Task[bool]] = {}
         self._tasks: set[asyncio.Task[bool]] = set()
         self._condition = asyncio.Condition()
         self._closed = False
@@ -217,38 +218,59 @@ class KVCacheRuntime:
 
     async def release(self, identity: KVCacheIdentity) -> bool:
         keys = await self._identity_action_keys(identity)
-        actions: list[asyncio.Task[bool]] = []
-        for key in keys:
-            async with self._condition:
-                state = self._state(key)
-                state.admission = Admission.TERMINAL
-                pending = self._enqueue_locked(key, ActionKind.EVICT)
-                if pending is not None:
-                    actions.append(pending.task)
+        if not keys:
+            return False
+        async with self._condition:
+            if self._closed:
+                return False
+            task = self._releases.get(identity)
+            if task is None:
+                actions = []
+                for key in keys:
+                    self._state(key).admission = Admission.TERMINAL
+                    pending = self._enqueue_locked(key, ActionKind.EVICT)
+                    if pending is not None:
+                        actions.append(pending.task)
+                task = asyncio.create_task(self._finish_release(identity, actions))
+                self._releases[identity] = task
+                task.add_done_callback(self._consume_task)
+        # Cancelling one caller must not cancel a dispatched evict or its cleanup.
+        return await asyncio.shield(task)
 
-        succeeded = False
-        if actions:
-            try:
-                results = await asyncio.wait_for(
-                    asyncio.gather(*actions, return_exceptions=True),
-                    timeout=self._config.action_timeout + self._config.evict_timeout,
-                )
-                succeeded = any(result is True for result in results)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[KVCacheRuntime] Session evict timed out: cache_id=%s",
-                    identity.cache_id,
-                )
-        await self._forget(identity)
-        return succeeded
+    async def _finish_release(
+        self, identity: KVCacheIdentity, actions: list[asyncio.Task[bool]],
+    ) -> bool:
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*actions, return_exceptions=True),
+                timeout=self._config.action_timeout + self._config.evict_timeout,
+            )
+            return any(result is True for result in results)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[KVCacheRuntime] Session evict timed out: cache_id=%s",
+                identity.cache_id,
+            )
+            return False
+        finally:
+            await self._forget(identity)
 
     async def close(self) -> None:
         async with self._condition:
             if self._closed:
                 return
             self._closed = True
-            tasks = tuple(self._tasks)
+            # Join root releases by control domain. A child eviction does not
+            # replace its parent's terminal eviction.
+            releasing = {}
+            for key, state in self._action_states.items():
+                if key.scope is not ActionScope.ROOT or state.admission is not Admission.TERMINAL:
+                    continue
+                if state.action_tail is not None:
+                    releasing[(key.cache_id, key.control_domain)] = state.action_tail
+            tasks = self._tasks.difference(releasing.values())
             bindings = tuple(state.binding for state in self._bindings.values())
+            self._condition.notify_all()
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -262,13 +284,13 @@ class KVCacheRuntime:
                 binding,
             )
         evictions = [
-            self._call_model(
+            releasing.get((parent_cache_id, domain)) or self._call_model(
                 binding,
                 ActionKind.EVICT,
                 cache_id=parent_cache_id,
                 parent_cache_id=parent_cache_id,
             )
-            for (parent_cache_id, _), binding in roots.items()
+            for (parent_cache_id, domain), binding in roots.items()
         ]
         if evictions:
             try:
@@ -591,6 +613,7 @@ class KVCacheRuntime:
 
     async def _forget(self, identity: KVCacheIdentity) -> None:
         async with self._condition:
+            self._releases.pop(identity, None)
             if identity.cache_id == identity.parent_cache_id:
                 binding_keys = []
                 for root_key, indexed_keys in self._root_index.items():

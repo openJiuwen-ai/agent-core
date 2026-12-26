@@ -210,6 +210,72 @@ async def test_write_file_tool_requires_read_before_overwrite(sys_op, temp_dir):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("create_by_edit", [False, True])
+async def test_write_file_reuses_own_complete_snapshot(sys_op, tmp_path, create_by_edit):
+    target = tmp_path / "report.txt"
+    path = str(target)
+    writer = WriteFileTool(sys_op)
+    if create_by_edit:
+        first = await EditFileTool(sys_op).invoke({"file_path": path, "old_string": "", "new_string": "a\nb\n"})
+    else:
+        first = await writer.invoke({"file_path": path, "content": "a\nb\n"})
+    assert first.success
+    assert _FILE_READ_REGISTRY[path].read_ranges == [(1, 2)]
+    assert (await writer.invoke({"file_path": path, "content": "revised"})).success
+    assert target.read_text() == "revised"
+    assert _FILE_READ_REGISTRY[path].read_ranges == [(1, 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_write_file_after_edit_requires_known_whole_file(sys_op, tmp_path, partial):
+    target = tmp_path / "target.txt"
+    target.write_text("first\nsecond\n")
+    path = str(target)
+    read = await ReadFileTool(sys_op).invoke({"file_path": path, "limit": 1 if partial else 2})
+    assert read.success
+    edit = await EditFileTool(sys_op).invoke({
+        "file_path": path, "old_string": "first", "new_string": "changed\nextra",
+    })
+    assert edit.success
+    assert _FILE_READ_REGISTRY[path].total_lines == 3
+    result = await WriteFileTool(sys_op).invoke({"file_path": path, "content": "final"})
+    assert result.success == (not partial)
+    assert target.read_text() == ("changed\nextra\nsecond\n" if partial else "final")
+
+
+@pytest.mark.asyncio
+async def test_write_file_snapshot_does_not_grant_another_session_full_coverage(sys_op, tmp_path):
+    target = tmp_path / "shared.txt"
+    path = str(target)
+    writer = WriteFileTool(sys_op)
+    first = SimpleNamespace(get_session_id=lambda: "first")
+    other = SimpleNamespace(get_session_id=lambda: "other")
+    assert (await writer.invoke({"file_path": path, "content": "a\nb"}, session=first)).success
+    overwrite = {"file_path": path, "content": "replacement"}
+    assert not (await writer.invoke(overwrite, session=other)).success
+    assert (await ReadFileTool(sys_op).invoke({"file_path": path, "limit": 1}, session=other)).success
+    assert not (await writer.invoke(overwrite, session=other)).success
+    assert target.read_text() == "a\nb"
+    assert (await ReadFileTool(sys_op).invoke({"file_path": path, "offset": 1}, session=other)).success
+    assert (await writer.invoke(overwrite, session=other)).success
+
+
+@pytest.mark.asyncio
+async def test_write_file_snapshot_detects_external_change_with_same_metadata(sys_op, tmp_path):
+    target = tmp_path / "shared.txt"
+    writer = WriteFileTool(sys_op)
+    assert (await writer.invoke({"file_path": str(target), "content": "mine"})).success
+    before = target.stat()
+    target.write_text("peer")
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    result = await writer.invoke({"file_path": str(target), "content": "lost"})
+    assert not result.success
+    assert "modified" in result.error
+    assert target.read_text() == "peer"
+
+
+@pytest.mark.asyncio
 async def test_write_file_tool_updates_existing_file_after_read(sys_op, temp_dir):
     write_tool = WriteFileTool(sys_op)
     read_tool = ReadFileTool(sys_op)
