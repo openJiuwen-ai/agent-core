@@ -20,6 +20,7 @@ through this module, so the two paths cannot drift apart.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 # ``error.type`` for a call that returned a failing result instead of raising.
@@ -46,7 +47,7 @@ def tool_failure_reason(output: Any) -> str | None:
         not report a failure.
     """
 
-    if isinstance(output, dict):
+    if isinstance(output, Mapping):
         success = output.get("success")
         error = output.get("error")
     else:
