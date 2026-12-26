@@ -22,6 +22,10 @@ SSE 和 Streamable HTTP 默认校验远端服务的 HTTPS 证书。若某个 MCP
 可在它的 `McpServerConfig` 上设置 `params={"server_tls_verify": False}`。
 此时客户端无法验证该服务的身份。删除该参数或设为 `True` 后，新建连接恢复校验。
 
+设置 `params={"use_system_truststore": True}` 可使用操作系统信任的 CA 校验该服务。
+容器部署时，需将企业根 CA 安装到容器的系统信任库中。不设置此参数时沿用 SDK 默认行为。
+显式设置 `server_tls_verify=False` 时优先关闭校验。同一服务 ID 更换信任策略时，需先移除再重新注册。
+
 ### 安装依赖
 
 ```bash

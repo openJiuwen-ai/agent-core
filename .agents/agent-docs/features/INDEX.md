@@ -24,6 +24,7 @@ generated: true
 | [core.session.tracer](#module-core-session-tracer) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/tool/mcp](#module-core-foundation-tool-mcp) |
+| [core/runner/resources_manager](#module-core-runner-resources_manager) |
 | [core/sys_operation](#module-core-sys_operation) |
 | [extensions.tracer_otel](#module-extensions-tracer_otel) |
 | [extensions/observability](#module-extensions-observability) |
@@ -275,6 +276,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1654_mcp-server-tls](F_20261204_1654_mcp-server-tls.md) | F | MCP 传输按服务校验证书 | hemxzp | 无独立 D：按公仓 issue 7795 确认的范围直接实施。 |
+| [F_20261226_2110_mcp-system-truststore](F_20261226_2110_mcp-system-truststore.md) | F | MCP 客户端按服务使用系统信任库 | kdgmpw | 无独立 D：按已确认的 AgentOS 单向 TLS 方案扩展既有 MCP 服务端校验。 |
+
+<a id="module-core-runner-resources_manager"></a>
+
+## core/runner/resources_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261226_2110_mcp-system-truststore](F_20261226_2110_mcp-system-truststore.md) | F | MCP 客户端按服务使用系统信任库 | kdgmpw | 无独立 D：按已确认的 AgentOS 单向 TLS 方案扩展既有 MCP 服务端校验。 |
 
 <a id="module-core-sys_operation"></a>
 

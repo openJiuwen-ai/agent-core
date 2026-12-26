@@ -113,11 +113,17 @@ class ToolMgr:
         async with self._mcp_server_lock(server_config.server_id):
             existing = self._mcp_server_resources.get(server_config.server_id)
             if existing is not None:
-                if existing.config.server_tls_verify != server_config.server_tls_verify:
+                if (
+                    existing.config.server_tls_verify != server_config.server_tls_verify
+                    or existing.config.use_system_truststore != server_config.use_system_truststore
+                ):
                     raise build_error(
                         StatusCode.RESOURCE_MCP_SERVER_PARAM_INVALID,
                         server_config=server_config.server_id,
-                        reason="remove the registered server before changing server_tls_verify",
+                        reason=(
+                            "remove the registered server before changing "
+                            "server_tls_verify or use_system_truststore"
+                        ),
                     )
                 # Already registered — return the cached tool cards so the
                 # caller observes a successful add without spinning up a

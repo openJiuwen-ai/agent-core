@@ -155,6 +155,15 @@ class McpServerConfig(BaseModel):
         """Whether HTTPS connections for this MCP transport verify the peer certificate."""
         return self.params.get("server_tls_verify") is not False
 
+    @property
+    def use_system_truststore(self) -> bool:
+        """Use native trust roots only for verified remote MCP transports."""
+        return (
+            self.server_tls_verify
+            and self.client_type in ("sse", "streamable-http", "streamable_http")
+            and self.params.get("use_system_truststore") is True
+        )
+
 
 class McpToolResult(BaseModel):
     """Tool result carrying failure status or multimodal data from an MCP server.

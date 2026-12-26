@@ -23,6 +23,11 @@ For a server that requires an explicit exception, set `params={"server_tls_verif
 on its `McpServerConfig`. That connection can no longer authenticate the server.
 Omit the parameter or set it to `True` to restore verification on new connections.
 
+Set `params={"use_system_truststore": True}` to verify this server with the operating system's
+trusted CAs. In a container, install the enterprise root CA in the container's trust store.
+Omitting this option preserves the SDK defaults. An explicit `server_tls_verify=False` takes
+precedence. Remove and register the server again when changing the trust policy for the same server ID.
+
 ### Install Dependencies
 
 ```bash

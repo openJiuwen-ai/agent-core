@@ -18,7 +18,9 @@ generated: true
 | [agent_teams](#module-agent_teams) |
 | [core/context_engine](#module-core-context_engine) |
 | [core/controller](#module-core-controller) |
+| [core/foundation/tool/mcp](#module-core-foundation-tool-mcp) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
+| [core/runner/resources_manager](#module-core-runner-resources_manager) |
 | [core/session](#module-core-session) |
 | [extensions/a2a](#module-extensions-a2a) |
 | [harness](#module-harness) |
@@ -85,6 +87,14 @@ generated: true
 |---|---|---|---|---|
 | [S_01_runtime-data-compatibility](core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
 
+<a id="module-core-foundation-tool-mcp"></a>
+
+## core/foundation/tool/mcp
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_mcp-server-tls](core_runtime/S_02_mcp-server-tls.md) | S | 远程 MCP 服务端证书校验 | kdgmpw | — |
+
 <a id="module-core-runner-drunner-dmessage_queue"></a>
 
 ## core/runner/drunner/dmessage_queue
@@ -92,6 +102,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_runtime-data-compatibility](core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+
+<a id="module-core-runner-resources_manager"></a>
+
+## core/runner/resources_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_mcp-server-tls](core_runtime/S_02_mcp-server-tls.md) | S | 远程 MCP 服务端证书校验 | kdgmpw | — |
 
 <a id="module-core-session"></a>
 
