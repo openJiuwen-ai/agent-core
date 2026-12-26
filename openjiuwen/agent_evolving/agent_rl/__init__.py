@@ -15,7 +15,7 @@ Sub-packages:
 - optimizer/   : User-facing entrypoints (OfflineRLOptimizer, OnlineRLOptimizer, TaskRunners)
 - rl_trainer/  : PPO training core pipeline (VerlTrainingExecutor, run_ppo_step)
 - offline/     : Offline RL specific modules
-- online/      : Online RL (gateway, scheduler, storage, trainer; see examples/jiuwenrl_online)
+- online/      : Online RL (gateway, backends, storage, trainer; see examples/jiuwenrl_online)
 """
 
 from openjiuwen.core.common.logging import logger

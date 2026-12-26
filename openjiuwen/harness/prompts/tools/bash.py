@@ -23,7 +23,12 @@ DESCRIPTION: Dict[str, str] = {
         "用 workdir 指定目录。彼此独立的工具调用在同一条消息中发出，依赖命令在同一次调用中用 && 串联。"
         "用 glob 查找文件，用 grep 定位文本，用 read_file 读取文件。新建文件用 write_file，局部修改用 edit_file。"
         "同一份日志或 CSV 的多项统计尽量用一个脚本完成，只返回关键结果。"
-        "后台任务用 run_in_background，命令末尾无需加 &，等待完成通知即可。超限输出可按返回路径读取。"
+        "长任务可设 run_in_background=true 立即转后台，不要在命令末尾加 &。"
+        "收到带任务 ID 的后台启动回执后，系统会自动通知结果，输出仅含摘录。"
+        "继续处理不依赖该结果的工作，否则结束本轮。不要轮询、休眠等待或重复执行。"
+        "仅返回 PID 时不会自动通知。前台输出若附文件路径，可按路径读取。"
+        "本地 Windows（auto/powershell）下，单条字面量 Start-Process -Verb RunAs 仅支持前台，"
+        "即使省略 -Wait 也会等程序退出。超时返回 unknown，程序可能仍在运行，勿重复启动。"
         "删除或移动前核对路径，按当前审批规则处理。"
         "Git 优先新提交和安全操作，未经明确授权不绕过 hooks 或签名。"
         "源码分析先克隆，worktree 建在项目的 .worktrees/<name>，默认基线为 HEAD。"
@@ -35,8 +40,13 @@ DESCRIPTION: Dict[str, str] = {
         "Use glob to find files, grep to locate text, and read_file to read files. "
         "Use write_file to create files and edit_file for targeted edits. "
         "Collect related statistics from the same log or CSV in one script and return only key results. "
-        "For background work use run_in_background without trailing & and await notification. "
-        "Read clipped output from the returned path. Check paths before moving/deleting and "
+        "For long commands, set run_in_background=true to start in the background. Do not append &. "
+        "A background task ID means you will be notified on completion. Output is limited to an excerpt. "
+        "Continue independent work or end the turn. Do not poll, sleep, or rerun the command. "
+        "A PID alone means no notification. Read foreground overflow if a file path is provided. "
+        "On local Windows (auto/powershell), a standalone literal Start-Process -Verb RunAs is foreground only "
+        "and waits for exit even without -Wait. A timeout returns unknown; the app may still be running. Do not retry. "
+        "Check paths before moving/deleting and "
         "follow approval rules. Prefer new Git commits and safer operations; do not bypass hooks "
         "or signing without explicit authorization. Clone for source analysis. Use "
         "project/.worktrees/<name> with HEAD as the default base."
@@ -68,11 +78,13 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
     },
     "run_in_background": {
         "cn": (
-            "仅在无需立即获取结果时设为 true。完成后通知。"
+            "无需立即获取结果时设为 true。设为 false 或省略时先在前台运行。"
+            "启用自动转后台时，前台等待达到阈值（默认 60 秒）后，未结束的命令可转入后台。原超时仍然有效。"
         ),
         "en": (
-            "Only when output is not needed immediately and later completion notification is "
-            "acceptable."
+            "Set true if you do not need the result immediately. Set false or omit to start in the foreground. "
+            "If enabled, automatic handoff can move a running command to the background after "
+            "the foreground wait (default 60 seconds). The original timeout still applies."
         ),
     },
     "workdir": {
@@ -83,8 +95,9 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
         ),
     },
     "max_output_chars": {
-        "cn": "输出字符上限，默认 20000。超限时返回完整输出文件的路径，0 表示不限。",
-        "en": "Output cap (default 20000); overflow path returned. 0=unlimited; use carefully.",
+        "cn": "前台输出字符上限，默认 20000。超限时返回输出文件路径，0 表示不限。受管后台任务只返回有界摘录。",
+        "en": "Foreground output cap (default 20000); overflow may include a path. 0=unlimited. "
+              "Managed background results include a bounded excerpt only.",
     },
     "shell_type": {
         "cn": (

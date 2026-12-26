@@ -160,6 +160,7 @@ class HarnessIOAdapter:
         self._stop_on_unsupported_force_abort = stop_on_unsupported_force_abort
         self._output_queue: asyncio.Queue[Any] = asyncio.Queue()
         self._event_task: asyncio.Task[None] | None = None
+        self._provider_stopped = True
         self._stopped = True
         self._output_index = 0
         # Output ids are only unique within a turn (Claude numbers messages
@@ -184,6 +185,17 @@ class HarnessIOAdapter:
     @property
     def harness(self) -> HarnessProtocol:
         return self._harness
+
+    @property
+    def stopped(self) -> bool:
+        """Report whether the adapter has finished closing its output stream."""
+        return self._stopped
+
+    @property
+    def producers_stopped(self) -> bool:
+        """Report whether provider Stop succeeded and the event pump has exited."""
+        task = self._event_task
+        return self._provider_stopped and (task is None or task.done())
 
     @property
     def state(self) -> HarnessState:
@@ -257,6 +269,7 @@ class HarnessIOAdapter:
             except BaseException:
                 await self._safe_stop_harness()
                 raise
+            self._provider_stopped = False
             self._stopped = False
             self._event_task = asyncio.create_task(
                 self._pump_events(cursor),
@@ -271,14 +284,16 @@ class HarnessIOAdapter:
             if self._stopped:
                 return
             self._fail_pending(InteractionCancelReason.HARNESS_STOPPED)
-            await self._harness.stop()
+            if not self._provider_stopped:
+                await self._harness.stop()
+                self._provider_stopped = True
             task = self._event_task
-            self._event_task = None
-            if task is not None:
+            if task is not None and not task.cancelled():
                 try:
                     await task
                 except Exception:
                     logger.exception("harness IO adapter event pump failed during stop")
+            self._event_task = None
             self._output_queue.put_nowait(_END)
             self._stopped = True
 
@@ -549,9 +564,7 @@ class HarnessIOAdapter:
             last_chunk=True,
         )
 
-    def _project_turn_lifecycle(
-        self, turn_id: str | None, event: TurnLifecycleEvent
-    ) -> OutputSchema | None:
+    def _project_turn_lifecycle(self, turn_id: str | None, event: TurnLifecycleEvent) -> OutputSchema | None:
         if event.kind is not TurnEventKind.STARTED and event.kind not in TERMINAL_TURN_EVENT_KINDS:
             return None
         payload: dict[str, Any] = {"turn_id": turn_id or "", "kind": event.kind.value}
@@ -577,7 +590,7 @@ class HarnessIOAdapter:
             emitted = text
             self._output_text[output.output_id] = text
         elif text.startswith(previous):
-            emitted = text[len(previous):]
+            emitted = text[len(previous):]  # fmt: skip
             self._output_text[output.output_id] = text
         else:
             # OutputSchema has append-only semantics.  The protocol event stays
@@ -689,10 +702,15 @@ def _response_for(request: HarnessInteractionRequest, value: Any) -> HarnessInte
             remember = answer["action"] == "allow_always"
         else:
             # Editing the arguments approves the edited call, as it always did.
-            approved = bool(answer.get("approved", "updated_arguments" in answer))
-            remember = bool(answer.get("auto_confirm"))
-            if remember and answer.get("persist_allow") is not False:
-                # auto_confirm without persist_allow=False allows permanently; the native harness honours it.
+            if "approved" in answer:
+                approved = _flag_is_true(answer.get("approved"))
+            else:
+                approved = "updated_arguments" in answer
+            remember = _flag_is_true(answer.get("auto_confirm"))
+            persist_allow = answer.get("persist_allow")
+            # Omitted persist_allow still means permanent; explicit form strings
+            # like "false"/"no" must not be treated as permanent allow.
+            if remember and (persist_allow is None or _flag_is_true(persist_allow)):
                 provider_data["persist_allow"] = True
         if not approved:
             decision = ToolApprovalDecision.DENY
@@ -714,6 +732,21 @@ def _response_for(request: HarnessInteractionRequest, value: Any) -> HarnessInte
         status=InteractionResponseStatus.COMPLETED,
         content=_json_ready(value),
     )
+
+
+def _flag_is_true(value: Any) -> bool:
+    """True only for boolean ``True`` or an approval word (``yes``, ``true``, …).
+
+    A dict answer may carry ``approved`` / ``auto_confirm`` /
+    ``persist_allow`` as form strings (``"false"``, ``"no"``).
+    ``bool("false")`` is True, so those must be parsed with the same word
+    list as a bare-text answer; any other type is a denial.
+    """
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return interrupt_answer(InterruptKind.CONFIRM, text=value).get("approved") is True
+    return False
 
 
 def _approval_answer(value: Any) -> dict[str, Any]:

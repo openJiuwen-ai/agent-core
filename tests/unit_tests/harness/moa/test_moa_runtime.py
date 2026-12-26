@@ -71,8 +71,9 @@ def test_direct_configuration_mounts_moa_without_new_factory() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("skip_initial_consultation", [False, True], ids=["legacy", "skip-initial"])
 @pytest.mark.level0
-async def test_verifier_initial_consult_and_non_improvement() -> None:
+async def test_verifier_initial_consult_and_non_improvement(skip_initial_consultation: bool) -> None:
     primary_model = primary(
         AssistantMessage(content="step 1", tool_calls=[ToolCall(id="a", type="function", name="echo", arguments="{}")]),
         AssistantMessage(content="step 2", tool_calls=[ToolCall(id="b", type="function", name="echo", arguments="{}")]),
@@ -88,15 +89,97 @@ async def test_verifier_initial_consult_and_non_improvement() -> None:
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=scorer,
-            verifier=VerifierConfig(interval=1, n_evaluations=3, max_reference_calls=2),
+            verifier=VerifierConfig(
+                interval=1, n_evaluations=3, max_reference_calls=2,
+                skip_initial_consultation=skip_initial_consultation,
+            ),
         ),
         tools=[Echo()],
     )
     result = await deep.invoke("task", session=Session(session_id="moa-verifier", card=deep.card))
     assert result["output"] == "done"
     assert reference.invoke.await_count == 2
-    assert scorer.await_count >= 2
-    assert "proposal" in str(primary_model.invoke.await_args_list[0].kwargs["messages"])
+    assert [len(call.args[1]) for call in scorer.await_args_list] == [1, 2, 3]
+    requests = [str(call.kwargs["messages"]) for call in primary_model.invoke.await_args_list]
+    first_advice = 2 if skip_initial_consultation else 0
+    assert all("proposal" not in request for request in requests[:first_advice])
+    assert "proposal" in requests[first_advice]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_demand", [True, False], ids=["with-skill", "without-skill"])
+@pytest.mark.level0
+async def test_verifier_short_answer_does_not_wait_for_references(on_demand: bool) -> None:
+    async def wait_for_reference(**_kwargs) -> AssistantMessage:
+        await asyncio.Event().wait()
+        return AssistantMessage(content="unreachable")
+
+    primary_model = primary(AssistantMessage(content="direct answer"))
+    reference = model()
+    reference.invoke = AsyncMock(side_effect=wait_for_reference)
+    scorer = AsyncMock(return_value=0.5)
+    deep = agent(primary_model, MoAConfig(
+        mode="verifier_routed",
+        reference_models=(reference,),
+        scorer=scorer,
+        verifier=VerifierConfig(
+            interval=1, consultation_on_demand=on_demand, skip_initial_consultation=not on_demand,
+        ),
+    ))
+    session = Session(session_id="moa-verifier-short-answer", card=deep.card)
+    result = await asyncio.wait_for(deep.invoke("task", session=session), timeout=5)
+
+    assert result["output"] == "direct answer"
+    primary_model.invoke.assert_awaited_once()
+    reference.invoke.assert_not_awaited()
+    scorer.assert_not_awaited()
+    if on_demand:
+        assert deep.ability_manager.get("skill_tool") is not None
+    assert (deep.ability_manager.get(CONSULT_TOOL) is not None) is on_demand
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persist", [False, True])
+@pytest.mark.level0
+async def test_on_demand_verifier_delivers_advice_and_updates_scores_without_duplicate_consultation(persist) -> None:
+    primary_model = primary(
+        AssistantMessage(content="first step", tool_calls=[
+            ToolCall(id="a", type="function", name="echo", arguments="{}"),
+        ]),
+        consult_call(),
+        AssistantMessage(content="progress", tool_calls=[
+            ToolCall(id="b", type="function", name="echo", arguments="{}"),
+        ]),
+        AssistantMessage(content="stalled", tool_calls=[
+            ToolCall(id="c", type="function", name="echo", arguments="{}"),
+        ]),
+        AssistantMessage(content="done"),
+    )
+    reference = model()
+    reference.invoke = AsyncMock(side_effect=[
+        AssistantMessage(content="explicit advice"),
+        AssistantMessage(content="checkpoint advice"),
+    ])
+    scorer = AsyncMock(side_effect=[0.8, 0.4, 0.6, 0.6])
+    deep = agent(primary_model, MoAConfig(
+        mode="verifier_routed",
+        reference_models=(reference,),
+        scorer=scorer,
+        verifier=VerifierConfig(interval=1, consultation_on_demand=True),
+        persist_reference_proposals=persist,
+    ), tools=[Echo()])
+    session = Session(session_id=f"moa-verifier-requested-advice-{persist}", card=deep.card)
+    result = await deep.invoke("task", session=session)
+
+    assert result["output"] == "done"
+    assert reference.invoke.await_count == 2
+    assert all(call.kwargs["tools"] is None for call in reference.invoke.await_args_list)
+    requests = [str(call.kwargs["messages"]) for call in primary_model.invoke.await_args_list]
+    assert "explicit advice" not in requests[1]
+    assert "explicit advice" in requests[2]
+    assert "checkpoint advice" not in requests[3]
+    assert "checkpoint advice" in requests[4]
+    assert [len(call.args[1]) for call in scorer.await_args_list] == [1, 2, 3, 4]
 
 
 @pytest.mark.asyncio
@@ -110,12 +193,20 @@ async def test_disabled_moa_keeps_original_model() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["aggregator_on_demand", "verifier_routed"])
 @pytest.mark.level1
-async def test_first_turn_consultation_is_rejected() -> None:
+async def test_first_turn_consultation_is_rejected(mode: str) -> None:
     primary_model = primary(consult_call(), AssistantMessage(content="done"))
     reference = model()
     reference.invoke = AsyncMock(side_effect=RuntimeError("unavailable"))
-    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False, reference_models=(reference,)))
+    verifier_enabled = mode == "verifier_routed"
+    deep = agent(primary_model, MoAConfig(
+        mode=mode,
+        persist_reference_proposals=False,
+        reference_models=(reference,),
+        scorer=AsyncMock(return_value=0.5) if verifier_enabled else None,
+        verifier=VerifierConfig(consultation_on_demand=verifier_enabled),
+    ))
     result = await deep.invoke("task", session=Session(session_id="moa-first-turn", card=deep.card))
     assert result["output"] == "done"
     reference.invoke.assert_not_awaited()

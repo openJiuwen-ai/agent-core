@@ -35,7 +35,7 @@ present it writes `pending_create`. `TeamAgent._mark_team_built` and
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/agent/session_manager.py`、`openjiuwen/agent_teams/agent/recovery_manager.py`、`openjiuwen/agent_teams/runtime/metadata.py`、`openjiuwen/agent_teams/context.py` |
-| 最近一次修订日期 | 2026-10-26 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联 feature | `F_01_coordination-protocol-cleanup.md`、`F_05_lifecycle-finalize-relocation.md`、`F_83_session-ddl-under-write-lock.md`、`B_07_team-interrupt-resume-entry-and-leader-ready.md` |
 
 ## 范围 / 边界
@@ -145,6 +145,7 @@ state["teams"][team_name] = {
     "lifecycle":             Optional["running" | "paused"],
     "db_state":              Optional["pending_create" | "created" | "cleaned"],
     "checkpoints":           Optional[dict[str, dict]],  # {name: {count, description, created_by}} 命名 fork 快照
+    "pending_model_remap":   Optional[str],              # 旧会话模型名，成员行待迁移；None 表示无
 }
 ```
 
@@ -187,6 +188,27 @@ session 切换有两条入口，差异**只在是否先清理旧 handle**：
 
 两条入口在 leader-only 路径下都收敛到 `RecoveryManager.restart_for_session_switch`，
 区别只剩 `cleanup_first`。teammate / 非 leader 路径直接早返回。
+
+### I-10 重建跟随本次请求的会话模型
+
+检查点保存的是团队建立时的选择。`TeamAgent.recover_from_session(session, team_name, runtime_spec)`
+在 `runtime_spec` 带模型池时，以**本次请求的会话模型**（`requested_session_model`，见 S_06
+不变量 16）分配 leader 的 `ctx.member_model` 和 `spec.leader.model_name`，不再沿用检查点里的
+模型名；请求没有给出单一模型（模型组或 leader 规格无模型）时保持原有行为。检查点里 leader 的旧模型名取自
+`context.member_model`，没有时取 leader 角色规格的模型（与 `agent_model` 在 harness 没有记录模型时的取法相同；宿主 jiuwenswarm 构建的
+leader 没有已分配的模型，运行的是 leader 角色规格里的模型）。会话模型与旧模型的模型名或服务地址不同时（`session_model_identity`，与 S_06 不变量 16、17 的比较相同）：
+
+1. 规格里模型名等于旧会话模型名的角色改为请求的模型（`_follow_requested_model`），没有单独
+   指定模型的成员重启后由此跟随新模型；使用其他模型的角色不动。leader 的 `context.member_model`
+   设为请求的模型，覆盖上面按模型池分配的结果。
+2. 在 team bucket 写入 `pending_model_remap` = 旧会话模型名。`persist_leader_config` 的整体覆盖
+   会保留这个标记。
+3. leader 启动时，`CoordinationKernel.start` 在 `recover_team()` **之前**执行
+   `_migrate_member_models`：清除成员行里 `model_ref.model_name` 等于旧会话模型名的引用
+   （`MemberDao.clear_member_model_refs_for_model`，单事务），然后把标记置为 `None`。
+   顺序保证被重启的成员读到的是迁移后的行。标记只在迁移之后清除，迁移中断会在下次启动时重做。
+
+原地替换（S_06 不变量 17）走同一套标记与迁移，所以"重建"和"原地替换"之后保存的记录一致。
 
 **`WARM_RECOVER` / `NEW_TEAM_IN_SESSION_WARM` 两条入口已下线**（见 F_05）：跨 session
 切换不再复用 pool 里的同一个 `TeamAgent` 实例，由 `manager.activate` 在 dispatch
@@ -371,12 +393,17 @@ def write_team_namespace(session, team_name: str, payload: dict[str, Any]) -> No
 def merge_team_namespace(session, team_name: str, partial: dict[str, Any]) -> None: ...
 def merge_team_db_state(session, team_name: str, state: str) -> None: ...
 def merge_team_checkpoints(session, team_name: str, mapping: dict[str, dict]) -> None: ...
+def read_pending_model_remap(session, team_name: str) -> str | None: ...
+def merge_pending_model_remap(session, team_name: str, model_name: str) -> None: ...
+def clear_pending_model_remap(session, team_name: str) -> None: ...
 def remove_team_namespace(session, team_name: str) -> bool: ...
 ```
 
 写语义统一：先 `read_teams_bucket` 取当前 map，本地 mutate 后整张 map 一起写
 回 `session.update_state({TEAMS_KEY: teams})`。这是因为 `update_state` 在 root
 做的是浅合并——如果只回写 `teams[team_name]`，会把别的 team bucket 抹掉。
+嵌套的 bucket 是合并写入的：bucket 里已有的键不能靠"写一份不含它的 bucket"删除，
+需要清除的键用 `None` 覆盖（`clear_pending_model_remap`）。
 **该模块是 namespace 写入的唯一合法入口**，I-6 不变量靠它收敛。
 
 ### `openjiuwen.agent_teams.context`

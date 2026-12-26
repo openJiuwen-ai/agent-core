@@ -17,9 +17,10 @@ from openjiuwen.harness.rails.interrupt.interrupt_base import ApproveResult, Int
 from openjiuwen.harness.rails.security import tool_security_rail
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
 from openjiuwen.harness.security.host import ToolPermissionHost
-from openjiuwen.harness.security.models import PermissionConfirmResponse
-from openjiuwen.harness.security.permission_engine.fileguard.shell_paths import analyze_posix_shell_paths
-from openjiuwen.harness.security.permission_engine.shell_path_context import shell_path_call
+from openjiuwen.harness.security.models import PermissionConfirmResponse, PermissionLevel
+from agent_shield.tool_permission.fileguard.shell_paths import analyze_posix_shell_paths
+
+from openjiuwen.harness.security.shell_path_context import shell_path_call
 
 
 def test_session_remember_calls_session_persist_hook() -> None:
@@ -35,6 +36,8 @@ def test_session_remember_calls_session_persist_hook() -> None:
             "defaults": {"*": "allow"},
             "rules": [],
             "approval_overrides": [],
+            # shield 新增判定面：本文件聚焦 ASK 记忆流程，显式关闭 default-30 allowlist。
+            "shell_allowlist": None,
         },
     )
     rail = PermissionInterruptRail(
@@ -43,6 +46,7 @@ def test_session_remember_calls_session_persist_hook() -> None:
             "tools": {"bash": "ask"},
             "defaults": {"*": "allow"},
             "rules": [],
+            "shell_allowlist": None,
         },
         host=host,
     )
@@ -68,6 +72,7 @@ def test_permanent_remember_calls_user_persist_hook() -> None:
             "defaults": {"*": "allow"},
             "rules": [],
             "approval_overrides": [],
+            "shell_allowlist": None,
         },
     )
     rail = PermissionInterruptRail(
@@ -76,6 +81,7 @@ def test_permanent_remember_calls_user_persist_hook() -> None:
             "tools": {"bash": "ask"},
             "defaults": {"*": "allow"},
             "rules": [],
+            "shell_allowlist": None,
         },
         host=host,
     )
@@ -168,6 +174,7 @@ def _ask_bash_rail(*, persist_session=None, persist_permanent=None):
         "defaults": {"*": "allow"},
         "rules": [],
         "approval_overrides": [],
+        "shell_allowlist": None,
     }
     host = ToolPermissionHost(
         persist_allow_rule=persist_permanent,
@@ -198,7 +205,12 @@ async def test_partial_shell_remember_allows_once_and_asks_again(tmp_path, monke
         writes.append(config)
         return True
 
-    config = {"enabled": True, "tools": {"bash": "ask"}, "defaults": {"*": "allow"}}
+    config = {
+        "enabled": True,
+        "tools": {"bash": "ask"},
+        "defaults": {"*": "allow"},
+        "shell_allowlist": None,
+    }
     host = ToolPermissionHost(
         request_permission_confirmation=confirm if hosted else None,
         persist_allow_rule=persist,
@@ -241,6 +253,7 @@ async def test_complete_shell_remember_can_save_exact_path_without_a_cache_key(t
         "enabled": True,
         "tools": {"bash": "ask"},
         "defaults": {"*": "allow"},
+        "shell_allowlist": None,
         "file_guard": {"enabled": True, "paths": [{"path": target, "read": "ask"}]},
     }
     host = ToolPermissionHost(
@@ -520,6 +533,7 @@ async def test_first_check_snapshot_forwards_ctx_session_id() -> None:
                 "action": "allow",
             }
         ],
+        "shell_allowlist": None,
     }
 
     def snapshot(session_id: str | None = None) -> dict:
@@ -527,7 +541,10 @@ async def test_first_check_snapshot_forwards_ctx_session_id() -> None:
         return dict(overlay)
 
     host = ToolPermissionHost(get_permissions_snapshot=snapshot)
-    rail = PermissionInterruptRail(config={"enabled": True, "tools": {"bash": "ask"}}, host=host)
+    rail = PermissionInterruptRail(
+        config={"enabled": True, "tools": {"bash": "ask"}, "shell_allowlist": None},
+        host=host,
+    )
     ctx = AgentCallbackContext(agent=object(), session=_SessionWithId("chat-sess-42"))
     tool_call = ToolCall(
         id="c1",
@@ -540,22 +557,21 @@ async def test_first_check_snapshot_forwards_ctx_session_id() -> None:
 
 
 def test_builtin_deny_does_not_persist_session_allow() -> None:
-    from openjiuwen.harness.security.permission_engine.toolguard.builtin_rules import inline_package_command_rules
+    # 引擎删除前的二次 tiered 预检（merge 内「仅 ASK 才落规则」）随引擎退场：
+    # agent_shield 判定入口全 async，同步 persist 路径无法原地复用。该保障由
+    # 判定层承担——shutdown 类命令被 shield 判 DENY，不产生 ASK 卡片，用户没有
+    # 「记住」入口，persist 流程不可达。本测试锁定判定层的 DENY 语义。
+    import asyncio
 
-    session_calls: list[dict] = []
-    effective = inline_package_command_rules(
-        {
-            "enabled": True,
-            "tools": {"bash": "allow"},
-            "defaults": {"*": "allow"},
-            "rules": [],
-        }
+    from agent_shield.tool_permission.engine import PermissionEngine as ShieldEngine
+
+    effective = {
+        "enabled": True,
+        "tools": {"bash": "allow"},
+        "defaults": {"*": "allow"},
+        "rules": [],
+    }
+    result = asyncio.run(
+        ShieldEngine(effective).check_permission("bash", {"command": "shutdown -h now"})
     )
-    host = ToolPermissionHost(
-        persist_session_allow_rule=lambda cfg: session_calls.append(cfg) or True,
-        get_permissions_snapshot=lambda: effective,
-    )
-    rail = PermissionInterruptRail(config=effective, host=host)
-    ok = rail._persist_session_allow("bash", {"command": "shutdown -h now"})
-    assert ok is False
-    assert session_calls == []
+    assert result.permission == PermissionLevel.DENY

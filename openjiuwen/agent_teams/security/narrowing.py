@@ -14,12 +14,62 @@ from typing import Any
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import raise_error
-from openjiuwen.harness.security.permission_engine.models import PermissionLevel
-from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import (
-    _baseline_level,
-    _parse_level,
-    strictest,
-)
+from openjiuwen.core.common.logging import team_logger
+from openjiuwen.harness.security.models import PermissionLevel
+
+logger = team_logger
+
+# strictest 排序与 agent_shield tiered ``_STRICTNESS`` 一致（DENY 数值最小 = 最严；
+# UNDETERMINED 介于 ASK 与 ALLOW 之间）。配置里出现 ``undetermined`` 时不再 KeyError。
+_STRICT_ORDER = {
+    PermissionLevel.DENY: 0,
+    PermissionLevel.ASK: 1,
+    PermissionLevel.UNDETERMINED: 2,
+    PermissionLevel.ALLOW: 3,
+}
+
+
+def _parse_level(value: str) -> PermissionLevel:
+    v = (value or "").strip().lower()
+    return PermissionLevel(v)
+
+
+def strictest(*levels: PermissionLevel) -> PermissionLevel:
+    if not levels:
+        return PermissionLevel.ASK
+    return min(levels, key=lambda p: _STRICT_ORDER[p])
+
+
+def _baseline_level(
+    tools_cfg: dict[str, Any], tool_name: str,
+) -> tuple[PermissionLevel | None, str | None]:
+    if tool_name not in tools_cfg:
+        return None, None
+    raw = tools_cfg[tool_name]
+    if isinstance(raw, str):
+        try:
+            return _parse_level(raw), f"tools.{tool_name}"
+        except ValueError:
+            logger.warning(
+                "[PermissionEngine] permission.tiered_policy.invalid_tool_level tool=%s value=%r",
+                tool_name,
+                raw,
+            )
+            return None, None
+    if isinstance(raw, dict) and isinstance(raw.get("*"), str):
+        try:
+            logger.warning(
+                "[PermissionEngine] permission.tiered_policy.tools_dict_non_scalar tool=%s using=asterisk_only",
+                tool_name,
+            )
+            return _parse_level(raw["*"]), f"tools.{tool_name}.*"
+        except ValueError:
+            return None, None
+    logger.warning(
+        "[PermissionEngine] permission.tiered_policy.invalid_tool_baseline tool=%s reason=non_scalar_level",
+        tool_name,
+    )
+    return None, None
 
 
 def narrow_permissions(
@@ -47,17 +97,29 @@ def narrow_permissions(
             folded away. Invalid explicit baselines are rejected; only
             missing or None baselines use the existing defaults fallback.
         tools_override: Flat ``{tool_name: level_string}`` dict.
-            Only ``"allow"`` / ``"ask"`` / ``"deny"`` are valid values.
+            Only ``"allow"`` / ``"ask"`` / ``"deny"`` are valid values;
+            ``"undetermined"`` is rejected because the override is a
+            user-facing surface (spawn_teammate permissions) with
+            three-value semantics. Base levels may still be
+            ``"undetermined"`` (engine output) and pass through untouched.
 
     Returns:
         Deep-copied config dict with the ``tools`` field narrowed.
     """
     narrowed = copy.deepcopy(base_config)
-    base_tools = narrowed.get("tools", {})
-    defaults = narrowed.get("defaults", {})
+    base_tools = narrowed.get("tools") or {}
+    defaults = narrowed.get("defaults") or {}
 
     for tool_name, override_level_str in tools_override.items():
         override_level = PermissionLevel(override_level_str)
+        if override_level is PermissionLevel.UNDETERMINED:
+            raise_error(
+                StatusCode.AGENT_TEAM_CONFIG_INVALID,
+                reason=(
+                    f"Override level for tool {tool_name} must be "
+                    f"allow, ask or deny, got {override_level_str!r}"
+                ),
+            )
         base_level_str = base_tools.get(tool_name)
 
         if isinstance(base_level_str, dict):
@@ -124,8 +186,8 @@ def format_base_permissions_for_desc(
         Multi-line string describing current base permissions and narrowing
         rules.  Returns empty string if ``tools`` is empty or missing.
     """
-    tools = config.get("tools", {})
-    defaults = config.get("defaults", {})
+    tools = config.get("tools") or {}
+    defaults = config.get("defaults") or {}
     if not tools and not defaults:
         return ""
 

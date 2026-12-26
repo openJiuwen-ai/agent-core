@@ -2,7 +2,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 import asyncio
-from contextlib import contextmanager
+import inspect
+from contextlib import contextmanager, suppress
 from typing import (
     Any,
     AsyncIterator,
@@ -475,7 +476,13 @@ class _RunnerImpl(_TeamRunnerMixin):
                 async for chunk in agent_instance.stream(inputs, session=None):
                     yield chunk
             else:
-                async for chunk in agent_instance.stream(inputs, session=agent_session):
+                stream_options = {}
+                if stream_modes is not None:
+                    # Older user-defined agents may implement stream(inputs, session) only.
+                    with suppress(TypeError, ValueError):
+                        inspect.signature(agent_instance.stream).bind_partial(stream_modes=stream_modes)
+                        stream_options["stream_modes"] = stream_modes
+                async for chunk in agent_instance.stream(inputs, session=agent_session, **stream_options):
                     yield chunk
                 await agent_session.post_run()
         finally:

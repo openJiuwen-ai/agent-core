@@ -298,7 +298,10 @@ STRINGS: dict[str, str] = {
     "submit_plan._desc": "在 plan_mode 任务执行前提交已写好的执行计划 Markdown 文件",
     "submit_plan.task_id": "执行前需要提交计划的任务 ID",
     "submit_plan.plan_id": "可选。成员计划 ID；不传时系统自动生成。Leader 后续用该 plan_id 审批",
-    "submit_plan.plan_path": "成员已经写好的 Markdown 计划文件路径；系统会复制为受管快照供 Leader 审批",
+    "submit_plan.plan_path": (
+        "成员已经写好的 Markdown 计划文件路径，须符合该成员生效的本地文件访问策略，或位于受管计划目录内。"
+        "本地文件策略不可用时只接受受管目录的文件；系统会复制为受管快照供 Leader 审批"
+    ),
     # ===== approve_tool ========================================================
     # approve_tool._desc lives in descs/cn/member/approve_tool.md
     "approve_tool.member_name": "发起该工具审批请求的成员 member_name（语义化 slug，不是显示名）",
@@ -478,7 +481,8 @@ STRINGS: dict[str, str] = {
     "send_message.content": "消息内容，应包含明确的行动指引或信息",
     "send_message.summary": "5-10 词摘要，用于消息预览和日志",
     "send_message.broadcast_receipt_pending": (
-        "广播已登记，由各成员决定何时接收或丢弃。此结果不确认任何成员已收到。"
+        "广播已登记。无法据此确认 Jev 是否执行或各成员如何处理，Jev 不可用时按原机制投递。"
+        "不要仅为确认收到而重复私信。此结果不确认任何成员已收到。"
         "没有明确回执时，只能说“尚未确认收到”；任务完成也不代表已收到。"
     ),
     "send_message.error_group_to_user": (

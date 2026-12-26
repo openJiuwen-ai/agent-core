@@ -70,6 +70,10 @@ class MessageDao:
         (and read-back correct) without any path stored in the DB. Empty
         content (templated messages, UC-B6) stays inline — ``""`` is not a
         placeholder, so no file is created and no read is triggered.
+
+        Message files cannot be overwritten. A conflicting file (including an
+        orphan from a rolled-back insert) falls back inline; the database still
+        decides which message ID is accepted without changing an existing body.
         """
         if not content:
             return content
@@ -169,6 +173,17 @@ class MessageDao:
             return rows
         return await asyncio.to_thread(self._hydrate_rows, rows)
 
+    async def get_message_identity(
+        self, message_id: str, *, session_id: str | None = None,
+    ) -> tuple[str, str] | None:
+        """Read a message's team and sender without hydrating text or changing read state."""
+        model = _get_message_model(session_id)
+        async with self._sessions.read() as session:
+            row = (await session.execute(select(model.team_name, model.from_member_name).where(
+                model.message_id == message_id,
+            ))).one_or_none()
+            return (row.team_name, row.from_member_name) if row is not None else None
+
     async def get_message(self, message_id: str) -> Optional[TeamMessageBase]:
         """Get message information by ID."""
         message_model = _get_message_model()
@@ -176,6 +191,26 @@ class MessageDao:
             result = await session.execute(select(message_model).where(message_model.message_id == message_id))
             row = result.scalar_one_or_none()
         return await self._hydrate_row_off_loop(row)
+
+    async def get_delivery_states(self, team_name: str, message_ids: list[str]) -> list[dict]:
+        """Read at most 100 IDs without bodies or read-state changes.
+
+        ``is_read`` is returned only for private messages. Broadcast consumption
+        is per recipient in ``meta.delivery_feedback[member].handled``; missing
+        feedback is unknown, not an unread receipt.
+        """
+        if len(message_ids) > 100:
+            raise ValueError("Delivery state queries accept at most 100 message IDs")
+        model = _get_message_model()
+        async with self._sessions.read() as session:
+            result = await session.execute(select(
+                model.message_id, model.to_member_name, model.broadcast, model.is_read, model.meta,
+            ).where(model.team_name == team_name, model.message_id.in_(message_ids)))
+            states = [dict(row) for row in result.mappings()]
+            for state in states:
+                if state["broadcast"]:
+                    state.pop("is_read", None)
+            return states
 
     @staticmethod
     def _receiver_routed_clause(session, message_model):
@@ -197,7 +232,7 @@ class MessageDao:
         }
 
     async def save_delivery_mode(self, message_id: str, member_name: str, mode: str, target_tasks: dict) -> None:
-        """Remember only a deferred broadcast decision; read state stays in mark_read."""
+        """Remember the receiver decision; read state stays in mark_read."""
         async with self._sessions.write() as session:
             model = _get_message_model()
             row = (await session.execute(select(model).where(
@@ -289,6 +324,7 @@ class MessageDao:
         content: str,
         recipients: List[tuple[str, str]],
         protocol: str = "plain",
+        meta: dict | None = None,
     ) -> int:
         """Insert N point-to-point messages (same content) in ONE transaction.
 
@@ -356,6 +392,7 @@ class MessageDao:
                                 timestamp=timestamp,
                                 broadcast=False,
                                 protocol=protocol,
+                                meta=json.dumps(meta, ensure_ascii=False) if meta else None,
                                 is_read=False,
                             )
                         )
@@ -832,6 +869,13 @@ class MessageDao:
                 await session.flush()
             elif read_status.read_at is None or message.timestamp > read_status.read_at:
                 read_status.read_at = message.timestamp
+            # Commit the group receipt and read watermark in the same transaction.
+            meta = json.loads(message.meta or "{}")
+            if meta.get("type") == "group_chat":
+                entry = meta.get("delivery_feedback", {}).get(member_name)
+                if entry and entry.get("mode") and entry.get("state") == "pending":
+                    entry.update(handled=True, state="submitted")
+                    message.meta = json.dumps(meta, ensure_ascii=False)
             notification_model = _get_group_notification_model()
             pending = (
                 notification_model.team_name == message.team_name,

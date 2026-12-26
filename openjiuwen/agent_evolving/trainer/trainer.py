@@ -9,6 +9,7 @@ Unified access to evolvable operators via agent.get_operators().
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,6 +18,7 @@ from tqdm import tqdm
 from openjiuwen.agent_evolving.dataset import Case, EvaluatedCase, CaseLoader
 from openjiuwen.agent_evolving.constant import TuneConstant
 from openjiuwen.agent_evolving.updater import Updater
+from openjiuwen.agent_evolving.trainer.admission import AdmissionFn
 from openjiuwen.agent_evolving.evaluator import BaseEvaluator
 from openjiuwen.agent_evolving.trainer.progress import Progress, Callbacks
 from openjiuwen.agent_evolving.trajectory.model import Trajectory
@@ -24,6 +26,8 @@ from openjiuwen.agent_evolving.trajectory.offline import TrajectoryExtractor
 from openjiuwen.agent_evolving.checkpointing import FileCheckpointStore, DefaultCheckpointManager
 from openjiuwen.core.operator import Operator
 from openjiuwen.core.session.agent import create_agent_session
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.single_agent import BaseAgent
 
@@ -53,6 +57,7 @@ class Trainer:
         checkpoint_every_n_epochs: int = 1,
         checkpoint_on_improve: bool = True,
         checkpoint_manager: Any = None,
+        admission: Optional[AdmissionFn] = None,
     ):
         """
         Args:
@@ -67,6 +72,10 @@ class Trainer:
             checkpoint_every_n_epochs: Save checkpoint every N epochs.
             checkpoint_on_improve: Also save when validation improves.
             checkpoint_manager: Custom manager; defaults to DefaultCheckpointManager.
+            admission: Gate for proposed updates, both those the updater returns and those it writes to the
+                operators itself. When set, an update is kept only if it is accepted against the
+                validation results of the version kept so far; otherwise the operators are restored,
+                so tunable operators need a non-empty get_state(). None (default) applies every update.
         """
         self._updater = updater
         self._evaluator = evaluator
@@ -78,6 +87,7 @@ class Trainer:
 
         self._checkpoint_store = FileCheckpointStore(checkpoint_dir) if checkpoint_dir else None
         self._resume_from = resume_from
+        self._admission = admission
         self._checkpoint_manager = checkpoint_manager or (
             DefaultCheckpointManager(
                 save_every_n_epochs=checkpoint_every_n_epochs,
@@ -118,6 +128,11 @@ class Trainer:
             return
 
         ckpt = self._checkpoint_store.load_checkpoint(self._resume_from)
+        if ckpt is None:
+            # Corrupt/schema-drifted checkpoint: resume would crash the whole
+            # training run, so start fresh instead.
+            logger.warning(f"[resume] checkpoint {self._resume_from} is unreadable; starting fresh")
+            return
         restored = self._checkpoint_manager.restore(agent=agent, checkpoint=ckpt)
         progress.start_epoch = int(restored.get("start_epoch", 0))
         progress.best_score = float(restored.get("best_score", 0.0))
@@ -167,26 +182,38 @@ class Trainer:
         """
         progress = Progress(max_epoch=num_iterations)
         val_cases = val_cases or train_cases
+        if self._admission is not None and (val_cases is None or not val_cases.get_cases()):
+            raise build_error(
+                StatusCode.TOOLCHAIN_AGENT_PARAM_ERROR,
+                error_msg="admission requires validation or training cases to compare versions on",
+            )
 
         operators = self._get_operator_registry(agent)
+        if self._admission is not None:
+            self._require_restorable(operators)
         if self._bind_updater(operators, config=kwargs) == 0:
             logger.error("[Trainer] no operator matches updater targets; soft-exit without training.")
             return agent
 
         self._resume_if_needed(agent, progress)
 
-        if self._updater_requires_forward():
+        if self._updater_requires_forward() or self._admission is not None:
             progress.current_epoch_score, cur_epoch_evaluated = self.evaluate(agent, val_cases)
-            progress.best_score = max(progress.best_score, progress.current_epoch_score)
+            # With admission, best_score describes the kept version, so a resumed score is re-measured.
+            previous_best = 0.0 if self._admission is not None else progress.best_score
+            progress.best_score = max(previous_best, progress.current_epoch_score)
         else:
             # Black-box optimizer: skip initial validation baseline (uses internal evaluation)
             progress.current_epoch_score = 0.0
             cur_epoch_evaluated = []
 
-        self._callbacks.on_train_begin(agent, progress, cur_epoch_evaluated)
+        # Always the evaluation of the version the agent holds. Handed out as copies: a gate may pair both
+        # versions case by case, so a callback sorting its list must not reorder the one compared next.
+        final_evaluated = cur_epoch_evaluated
+        self._callbacks.on_train_begin(agent, progress, list(final_evaluated))
 
         if progress.best_score >= self._early_stop_score:
-            self._callbacks.on_train_end(agent, progress, cur_epoch_evaluated)
+            self._callbacks.on_train_end(agent, progress, final_evaluated)
             return agent
 
         for _ in progress.run_epoch():
@@ -200,32 +227,56 @@ class Trainer:
                 trajectories, evaluated = [], []
                 progress.current_epoch_score = 0.0
 
-            updated = asyncio.run(self._updater.update(trajectories, evaluated, config=kwargs))
+            kept_state: Dict[str, Dict[str, Any]] = {}
+            if self._admission is not None:
+                # Copied: an updater may edit a prompt's messages in place, which would change a plain snapshot too.
+                kept_state = copy.deepcopy(self._snapshot_operators_state(operators))
+            try:
+                updated = asyncio.run(self._updater.update(trajectories, evaluated, config=kwargs))
+            except BaseException:
+                # It may have written to the operators before failing. Without admission kept_state is empty.
+                self._restore_operators_state(operators, kept_state)
+                raise
 
-            if isinstance(updated, list):
-                val_score, val_evaluated = self._select_best_candidate_on_val(
+            if self._admission is not None:
+                accepted, rejection = self._admit_updates(
                     agent=agent,
                     operators=operators,
-                    candidates=updated,
+                    proposals=updated if isinstance(updated, list) else [updated or {}],
+                    kept_state=kept_state,
+                    kept_evaluated=final_evaluated,
                     val_cases=val_cases,
                 )
+                # improved: the kept version changed, so it is worth a checkpoint.
+                improved = accepted is not None
+                if accepted is not None:
+                    progress.best_score, final_evaluated = accepted
+                if rejection is not None:
+                    self._callbacks.on_update_rejected(agent, progress, rejection[1], rejection[2])
             else:
-                updates: Updates = updated or {}
-                self.apply_updates(operators, updates)
-                val_score, val_evaluated = self.evaluate(agent, val_cases)
+                if isinstance(updated, list):
+                    val_score, final_evaluated = self._select_best_candidate_on_val(
+                        agent=agent,
+                        operators=operators,
+                        candidates=updated,
+                        val_cases=val_cases,
+                    )
+                else:
+                    updates: Updates = updated or {}
+                    self.apply_updates(operators, updates)
+                    val_score, final_evaluated = self.evaluate(agent, val_cases)
+                improved = val_score > progress.best_score
+                if improved:
+                    progress.best_score = val_score
 
-            improved = val_score > progress.best_score
-            if improved:
-                progress.best_score = val_score
-
-            self._callbacks.on_train_epoch_end(agent, progress, val_evaluated)
+            self._callbacks.on_train_epoch_end(agent, progress, list(final_evaluated))
 
             self._save_checkpoint_if_needed(agent, progress, improved=improved)
 
             if progress.best_score >= self._early_stop_score:
                 break
 
-        self._callbacks.on_train_end(agent, progress, cur_epoch_evaluated)
+        self._callbacks.on_train_end(agent, progress, final_evaluated)
 
         return agent
 
@@ -253,10 +304,17 @@ class Trainer:
         best_state: Optional[Dict[str, Dict[str, Any]]] = None
 
         for idx, cand_updates in enumerate(candidates):
-            self._restore_operators_state(operators, base_state)
-            self.apply_updates(operators, cand_updates or {})
+            try:
+                self._restore_operators_state(operators, base_state)
+                self.apply_updates(operators, cand_updates or {})
 
-            cand_score, cand_evaluated = self.evaluate(agent, val_cases)
+                cand_score, cand_evaluated = self.evaluate(agent, val_cases)
+            except BaseException:
+                # A failed or cancelled candidate must not leave its
+                # mutations applied: fall back to the pre-loop baseline
+                # and re-raise so the caller sees the original failure.
+                self._restore_operators_state(operators, base_state)
+                raise
             logger.info(f"[candidate] idx={idx} val_score={cand_score:.4f}")
 
             if cand_score > best_score:
@@ -270,6 +328,72 @@ class Trainer:
 
         self._restore_operators_state(operators, base_state)
         return self.evaluate(agent, val_cases)
+
+    def _admit_updates(
+        self,
+        *,
+        agent: BaseAgent,
+        operators: Dict[str, Operator],
+        proposals: List[Updates],
+        kept_state: Dict[str, Dict[str, Any]],
+        kept_evaluated: List[EvaluatedCase],
+        val_cases: CaseLoader,
+    ) -> Tuple[Optional[Tuple[float, List[EvaluatedCase]]], Optional[Tuple[float, List[EvaluatedCase], str]]]:
+        """
+        Evaluate each proposal and commit the highest scoring accepted one, or restore the kept state.
+
+        A proposal starts from the state update() left behind, so what the updater wrote to the
+        operators itself is judged together with the updates it returned.
+
+        Returns:
+            (accepted, rejection). accepted is (score, evaluated) of the committed proposal.
+            rejection is (score, evaluated, reason), set only when proposals were evaluated and
+            none was accepted. Both are None when no proposal differs from the kept state.
+        """
+        accepted: Optional[Tuple[float, List[EvaluatedCase]]] = None
+        rejection: Optional[Tuple[float, List[EvaluatedCase], str]] = None
+        commit_state = kept_state
+
+        # Copied both ways: an operator may hand out, or keep, the very objects a later proposal edits in place.
+        def snapshot() -> Dict[str, Dict[str, Any]]:
+            return copy.deepcopy(self._snapshot_operators_state(operators))
+
+        def restore(state: Dict[str, Dict[str, Any]]) -> None:
+            self._restore_operators_state(operators, copy.deepcopy(state))
+
+        try:
+            written_state = snapshot()
+            for idx, updates in enumerate(proposals or [{}]):
+                restore(written_state)
+                self.apply_updates(operators, updates or {})
+                proposed_state = snapshot()
+                if proposed_state == kept_state:
+                    continue
+                score, evaluated = self.evaluate(agent, val_cases)
+                decision = self._admission(list(kept_evaluated), list(evaluated))
+                logger.info(
+                    "[admission] idx=%s val_score=%.4f accepted=%s: %s", idx, score, decision.accepted, decision.reason
+                )
+                if decision.accepted:
+                    if accepted is None or score > accepted[0]:
+                        accepted, commit_state = (score, evaluated), proposed_state
+                elif rejection is None or score > rejection[0]:
+                    rejection = (score, evaluated, decision.reason)
+        except BaseException:
+            restore(kept_state)
+            raise
+        restore(commit_state)
+        return accepted, None if accepted is not None else rejection
+
+    @staticmethod
+    def _require_restorable(operators: Dict[str, Operator]) -> None:
+        """Refuse tunable operators with an empty get_state(): a change to them can be neither seen nor undone."""
+        for operator_id, op in (operators or {}).items():
+            if op.get_tunables() and not op.get_state():
+                raise build_error(
+                    StatusCode.TOOLCHAIN_AGENT_PARAM_ERROR,
+                    error_msg=f"admission cannot restore operator {operator_id}: its get_state() is empty",
+                )
 
     def forward(
         self,

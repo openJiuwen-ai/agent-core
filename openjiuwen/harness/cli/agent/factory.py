@@ -416,6 +416,7 @@ def _load_vision_config(cfg: CLIConfig) -> Any:
         return VisionModelConfig(
             api_key=cfg.api_key,
             base_url=cfg.api_base,
+            verify_ssl=os.getenv("VISION_SSL_VERIFY", "true").strip().lower() not in ("0", "false", "no"),
         )
     except Exception:  # noqa: BLE001
         logger.debug(
@@ -528,6 +529,7 @@ def create_agent(
         api_key=cfg.api_key,
         api_base=cfg.api_base,
         max_tokens=cfg.max_tokens,
+        ssl_cert=cfg.ssl_cert,
     )
 
     system_prompt = build_system_prompt(

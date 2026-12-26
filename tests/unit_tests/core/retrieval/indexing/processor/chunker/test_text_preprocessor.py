@@ -186,6 +186,19 @@ class TestURLEmailRemover:
         assert "test@example.com" not in result
 
     @staticmethod
+    @pytest.mark.parametrize(
+        "text, replacement",
+        [
+            ("https://example.com", r"C:\Users\masked"),
+            ("example.org", r"\n"),
+            ("user@example.edu", r"\1"),
+        ],
+    )
+    def test_literal_replacement(text, replacement):
+        """Replacement strings are literal text, including backslashes."""
+        assert URLEmailRemover(replacement=replacement).process(text) == replacement
+
+    @staticmethod
     def test_disable_url_removal():
         """Test disabling URL removal"""
         remover = URLEmailRemover(remove_urls=False)

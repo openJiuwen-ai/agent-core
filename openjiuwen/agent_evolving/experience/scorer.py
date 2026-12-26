@@ -322,6 +322,10 @@ class ExperienceScorer:
         self._llm = llm
         self._model = model
 
+    def update_language(self, language: str) -> None:
+        """Update runtime prompt language for hot reload."""
+        self._language = str(language or "cn")
+
     async def evaluate(
         self,
         conversation_snippet: str,

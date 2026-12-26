@@ -27,6 +27,8 @@ _MESSAGES = {
     "directory_navigation": "PCS_ORGANIZATION_DIRECTORY_NAVIGATION",
     "directory_capacity": "PCS_ORGANIZATION_DIRECTORY_CAPACITY",
     "missing_page_target": "PCS_ORGANIZATION_MISSING_PAGE_TARGET",
+    "invalid_reference": "PCS_ORGANIZATION_INVALID_REFERENCE",
+    "invalid_source_reference": "PCS_ORGANIZATION_INVALID_SOURCE_REFERENCE",
     "balanced_response": "PCS_ORGANIZATION_BALANCED_RESPONSE",
     "timeout": "PCS_ORGANIZATION_TIMEOUT",
     "request": "PCS_ORGANIZATION_REQUEST_FAILED",
@@ -39,15 +41,96 @@ _MESSAGES = {
     "publication": "PCS_ORGANIZATION_PUBLICATION_FAILED",
 }
 
+# Bounded failure summaries. They carry stage, Context-relative path, cause,
+# counts and impact only: never page bodies, absolute paths or credentials.
+# They travel as a separate structured field so the stable message token that
+# hosts match exactly keeps its own meaning.
+_DIAGNOSTIC_FIELDS = ("stage", "reason", "path", "baseline", "candidate", "limit", "impact")
+_DIAGNOSTIC_TOKEN = re.compile(r"[a-z0-9_]{1,32}")
+_DIAGNOSTIC_COUNT = re.compile(r"[0-9]{1,6}")
+_DIAGNOSTIC_PATH = re.compile(r"[^\x00-\x1f\x7f\"'<>|]{1,120}")
 
-def quality_error(reason: str, message: str, *, paths: Sequence[str] = (), exhausted: bool = False) -> BaseError:
+
+def _sanitized_diagnostic(detail: Mapping[str, object]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for field in _DIAGNOSTIC_FIELDS:
+        value = detail.get(field)
+        if field == "path":
+            text = value.replace("\\", "/").strip() if isinstance(value, str) else ""
+            if not text or text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+                continue
+            if ".." not in text.split("/") and _DIAGNOSTIC_PATH.fullmatch(text) is not None:
+                result[field] = text
+            continue
+        if field in {"baseline", "candidate", "limit"}:
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int) and 0 <= value <= 999999:
+                result[field] = str(value)
+            elif isinstance(value, str) and _DIAGNOSTIC_COUNT.fullmatch(value) is not None:
+                # Already-projected details are sanitized again when they reach a message.
+                result[field] = value
+            continue
+        token = value.strip().casefold() if isinstance(value, str) else ""
+        if _DIAGNOSTIC_TOKEN.fullmatch(token) is not None:
+            result[field] = token
+    return result
+
+
+def organization_diagnostic_detail(
+    *,
+    stage: str,
+    reason: str,
+    impact: str,
+    path: str = "",
+    counts: Mapping[str, int] | None = None,
+) -> dict[str, str]:
+    """Describe one failure by stage, relative path, cause, counts and impact."""
+    return _sanitized_diagnostic({
+        "stage": stage, "reason": reason, "path": path, "impact": impact,
+        **{str(key): value for key, value in (counts or {}).items()},
+    })
+
+
+def _diagnostic_detail(detail: object) -> dict[str, str]:
+    return _sanitized_diagnostic(detail) if isinstance(detail, Mapping) else {}
+
+
+def diagnostic_detail_is_safe(value: object) -> bool:
+    """Return whether one projected diagnostic already satisfies the status contract.
+
+    Status and history re-check whatever crosses the boundary: a detail is
+    accepted only when sanitizing it again changes nothing, so an unknown
+    field, a non-string value, an absolute or escaping path and any text
+    outside the bounded token and count shapes are rejected there instead of
+    being silently dropped.
+    """
+
+    if not isinstance(value, Mapping) or not value:
+        return False
+    return _sanitized_diagnostic(value) == dict(value)
+
+
+def quality_error(
+    reason: str,
+    message: str,
+    *,
+    paths: Sequence[str] = (),
+    exhausted: bool = False,
+    diagnostic: Mapping[str, str] | None = None,
+) -> BaseError:
     """Tag a failure where an existing content validator actually detected it."""
     if reason not in QUALITY_REASONS:
         raise ValueError("unknown PCS organization quality reason")
+    details: dict[str, object] = {
+        "quality_reason": reason, "quality_paths": list(paths), "repair_exhausted": exhausted,
+    }
+    if diagnostic:
+        details["organization_diagnostic"] = _sanitized_diagnostic(diagnostic)
     return build_error(
         StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR,
         error_msg=message,
-        details={"quality_reason": reason, "quality_paths": list(paths), "repair_exhausted": exhausted},
+        details=details,
     )
 
 
@@ -67,7 +150,36 @@ def exhausted_quality(error: BaseException) -> BaseError:
     return quality_error(
         str(details["quality_reason"]), str(getattr(error, "message", "content validation failed")),
         paths=details.get("quality_paths", ()), exhausted=True,
+        diagnostic=details.get("organization_diagnostic") if isinstance(details, Mapping) else None,
     )
+
+
+_REFERENCE_FAILURES = frozenset({"invalid_reference", "invalid_source_reference"})
+
+
+def reference_validation_error(message: str, *, logical_id: str | None = None) -> BaseError:
+    """Tag a real reference failure without sharing content or sandbox paths."""
+
+    details = {"organization_reason": "invalid_reference"}
+    if logical_id is not None:
+        details = {
+            "organization_reason": "invalid_source_reference",
+            "reference_source_logical_id": logical_id,
+        }
+    return build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg=message, details=details)
+
+
+def reference_failure_info(error: BaseError) -> tuple[str, str | None] | None:
+    """Return a stable run reason and, when proven, the private source identity."""
+
+    details = error.details
+    if not isinstance(details, Mapping):
+        return None
+    reason = details.get("organization_reason")
+    if not isinstance(reason, str) or reason not in _REFERENCE_FAILURES:
+        return None
+    logical_id = details.get("reference_source_logical_id")
+    return f"[{error.code}] {_MESSAGES['invalid_reference']}", logical_id if isinstance(logical_id, str) else None
 
 
 def organization_diagnostic(error: BaseException, *, item_ref: str, failed_at: str) -> dict[str, Any]:
@@ -79,7 +191,10 @@ def organization_diagnostic(error: BaseException, *, item_ref: str, failed_at: s
     )
     chain: BaseException | None = error
     seen: set[int] = set()
-    while reason not in QUALITY_REASONS and reason != "unassigned" and chain is not None and id(chain) not in seen:
+    while (
+        reason not in QUALITY_REASONS and reason not in _REFERENCE_FAILURES
+        and reason != "unassigned" and chain is not None and id(chain) not in seen
+    ):
         seen.add(id(chain))
         if (isinstance(chain, TimeoutError) or "timeout" in type(chain).__name__.casefold()
                 or re.search(r"\b(?:timed?\s*out|timeout)\b", str(chain), re.IGNORECASE)):
@@ -110,7 +225,15 @@ def organization_diagnostic(error: BaseException, *, item_ref: str, failed_at: s
     code = getattr(error, "code", None)
     if not isinstance(code, int):
         code = build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg="organization failed").code
-    return {"item_ref": item_ref[:256] or "PCS", "code": code, "message": _MESSAGES[reason], "failed_at": failed_at}
+    projected: dict[str, Any] = {
+        "item_ref": item_ref[:256] or "PCS", "code": code, "message": _MESSAGES[reason], "failed_at": failed_at,
+    }
+    # The message stays one exact token: hosts localize by full match. Bounded
+    # details travel beside it as an optional field the current host keeps.
+    detail = _diagnostic_detail(details.get("organization_diagnostic") if isinstance(details, Mapping) else None)
+    if detail:
+        projected["detail"] = detail
+    return projected
 
 
 async def request_balanced_items(

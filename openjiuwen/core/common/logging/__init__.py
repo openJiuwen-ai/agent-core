@@ -184,6 +184,9 @@ mcp_logger = LazyLogger(lambda: LogManager.get_logger("mcp"))
 
 team_logger = LazyLogger(lambda: LogManager.get_logger("team"))
 
+# Security module logger - for permission engine and security rails
+security_logger = LazyLogger(lambda: LogManager.get_logger("security"))
+
 # Server module logger - for agent server entry point related logs
 server_logger = LazyLogger(lambda: LogManager.get_logger("server"))
 
@@ -226,6 +229,7 @@ __all__ = [
     # Protocol and extension module loggers
     "mcp_logger",
     "team_logger",
+    "security_logger",
     "server_logger",
     # Event definitions
     "LogEventType",

@@ -43,7 +43,8 @@ from openjiuwen.harness.rails._multimodal import (
 from openjiuwen.harness.rails.skills.skill_lifecycle_events import (
     is_skill_complete_call,
 )
-from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter
+from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
+from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter, starts_skill_front_matter
 from openjiuwen.harness.tools import BashTool, ReadFileTool, ListSkillTool, SkillTool
 from openjiuwen.agent_evolving.checkpointing import EvolutionStore
 
@@ -326,6 +327,30 @@ class SkillUseRail(DeepAgentRail):
         """Return all managed skills."""
         return list(self.skills)
 
+    def fork_for_agent(self) -> "SkillUseRail":
+        """Return a separate rail for one sub-agent run.
+
+        Sub-agent specs are reusable templates. Reusing this rail object would
+        also reuse its scan cache, pending refresh and prompt-builder binding,
+        so concurrent parent and child model calls could overwrite each other's
+        skill view. Copy only construction settings; runtime state starts empty.
+        """
+        skills_dir = list(self.skills_dir) if isinstance(self.skills_dir, list) else self.skills_dir
+        return SkillUseRail(
+            skills_dir=skills_dir,
+            skill_mode=self.skill_mode,
+            list_skill_model=self.list_skill_model,
+            enable_cache=self.enable_cache,
+            include_tools=self.include_tools,
+            enabled_skills=sorted(self.enabled_skills) or None,
+            disabled_skills=sorted(self.disabled_skills),
+            evolution_store=self.evolution_store,
+            multimodal_skill_mode=self.multimodal_skill_mode,
+            max_skills=self.max_skills,
+            max_total_chars=self.max_total_chars,
+            catalog_attachment=self._catalog_attachment,
+        )
+
     async def _refresh_view(self) -> Optional[Tuple[int, int]]:
         """Scan the skill roots, fetch the evolution texts and stamp the signature.
 
@@ -520,7 +545,7 @@ class SkillUseRail(DeepAgentRail):
         refresh: bool = False,
     ) -> None:
         """Validate a required skill against discovery, visibility and session state."""
-        self.check_skill_source(name, directory)
+        await asyncio.to_thread(self.check_skill_source, name, directory)
         if refresh:
             await self.reload_skills()
         expected = Path(directory).resolve()
@@ -595,15 +620,14 @@ class SkillUseRail(DeepAgentRail):
             otherwise, with the cache, its order and the discovery snapshot
             that produced it committed together.
         """
-        roots = self._normalize_skill_dirs(self.skills_dir)
+        roots, discovered, discovered_snapshot = await asyncio.to_thread(self._discover_with_signature)
+        if not self._scan_still_current(scan):
+            return False
         if not roots:
             raise ValueError("skills_dir is empty")
-
-        discovered = self._discover_skill_dirs(roots)
         # The exact snapshot the loads below are based on. The disk can move
         # while a read is awaited, and a signature walked later would then
         # describe files this scan never loaded.
-        discovered_snapshot = self._snapshot_signature(discovered)
         # One consistent view of the cache for the whole scan: what a newer
         # scan commits meanwhile is not this scan's to reuse.
         reuse_cache = self.enable_cache and self._cached_read_scope == scan.read_scope
@@ -617,8 +641,7 @@ class SkillUseRail(DeepAgentRail):
         staged_skills: Dict[str, Skill] = {}
         staged_update_at: Dict[str, float] = {}
 
-        for item, update_at in discovered:
-            key = str(item.resolve())
+        for (item, update_at), (key, _) in zip(discovered, discovered_snapshot):
             ordered_keys.append(key)
 
             skill = cache_snapshot.get(key)
@@ -739,17 +762,23 @@ class SkillUseRail(DeepAgentRail):
         )
 
         if self.include_tools:
-            tools.extend(
-                [
-                    ReadFileTool(
-                        self.sys_operation,
-                        language=lang,
-                        agent_id=agent_id,
-                        enable_image_multimodal=enable_read_image_multimodal,
-                    ),
-                    BashTool(self.sys_operation, language=lang, agent_id=agent_id),
-                ]
+            tools.append(
+                ReadFileTool(
+                    self.sys_operation,
+                    language=lang,
+                    agent_id=agent_id,
+                    enable_image_multimodal=enable_read_image_multimodal,
+                )
             )
+            if getattr(agent, SysOperationRail.SHELL_DISABLED_ATTR, False):
+                logger.debug(
+                    "[SkillUseRail] shell is explicitly disabled on this agent; "
+                    "skip the fallback bash tool registration"
+                )
+            else:
+                tools.append(
+                    BashTool(self.sys_operation, language=lang, agent_id=agent_id)
+                )
 
         if self.skill_mode == self.SKILL_MODE_AUTO_LIST:
             tools.append(
@@ -1102,7 +1131,20 @@ class SkillUseRail(DeepAgentRail):
         self._invalidate_if_language_changed()
         if self._skill_refresh_within_ttl():
             return True
-        current_signature = self._build_skills_snapshot_signature()
+        token = (self._cache_generation, self._scan_seq)
+        language = self._current_description_language()
+        scope = self._skill_read_scope()
+        _, _, signature = await asyncio.to_thread(self._discover_with_signature)
+        if token != (self._cache_generation, self._scan_seq):
+            return False
+        if language != self._current_description_language() or scope != self._skill_read_scope():
+            return False
+        # Keep subclass visibility decisions on the loop, using only the off-loop disk snapshot.
+        self._override_discovery_signature = signature
+        try:
+            current_signature = self._build_skills_snapshot_signature()
+        finally:
+            self._override_discovery_signature = None
         if self._has_current_skill_view() and current_signature == self._skills_snapshot_signature:
             return True
 
@@ -1111,6 +1153,11 @@ class SkillUseRail(DeepAgentRail):
         if not self._visibility_conflict:
             self._last_full_refresh_ts = time.monotonic()
         return True
+
+    def _discover_with_signature(self):
+        roots = self._normalize_skill_dirs(self.skills_dir)
+        discovered = self._discover_skill_dirs(roots)
+        return roots, discovered, self._snapshot_signature(discovered)
 
     def _build_skills_snapshot_signature(self) -> Tuple[Tuple[str, float], ...]:
         """Build the same incremental-refresh signature used by _prepare_skills."""
@@ -1714,7 +1761,7 @@ class SkillUseRail(DeepAgentRail):
         parsed = self._split_front_matter(head_text)
         if parsed is not None:
             return parsed[0]
-        if not head_text.startswith("---"):
+        if not starts_skill_front_matter(head_text):
             return None
         yaml_data, _ = await self._load_yaml(path)
         return yaml_data
@@ -1875,7 +1922,7 @@ class SkillUseRail(DeepAgentRail):
         skills_dir: Union[str, List[str]],
     ) -> List[Skill]:
         """Load skills from one or more skills directories."""
-        roots = cls._normalize_skill_dirs(skills_dir)
+        roots = await asyncio.to_thread(cls._normalize_skill_dirs, skills_dir)
         if not roots:
             raise ValueError("skills_dir is empty")
 
@@ -1887,7 +1934,7 @@ class SkillUseRail(DeepAgentRail):
             include_tools=False,
         )
 
-        for item, update_at in cls._discover_skill_dirs(roots):
+        for item, update_at in await asyncio.to_thread(cls._discover_skill_dirs, roots):
             skill = await loader._load_skill(item, update_at)
 
             if skill.name in skill_map:

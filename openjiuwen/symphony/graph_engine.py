@@ -25,7 +25,7 @@ from openjiuwen.symphony.orchestration import (
 from openjiuwen.symphony.observation import GraphEvolutionInput, GraphSnapshot, ObservationReceipt
 from openjiuwen.symphony.observation.service import GraphObservationService
 
-from openjiuwen.symphony.orchestration.routing import PlanningContext
+from openjiuwen.symphony.orchestration.routing import PlanningContext, PreparedRoute
 
 ProgressCallback = Callable[[OrchestrationProgress], Any]
 LOGGER = logging.getLogger(__name__)
@@ -269,10 +269,14 @@ class SymphonyGraphEngine:
         inputs: Sequence[PlanningInput | Mapping[str, Any]] = (),
         context: PlanningContext | Mapping[str, Any] | None = None,
         prepare_skill_graph: Callable[[], Any] | None = None,
+        defer_planning: bool = False,
+        prepared_route: PreparedRoute | None = None,
     ) -> OrchestrationPlan:
         """Route automatically, or prepare context for an explicitly selected planner."""
         if type not in {"auto", "skill", "expert"}:
             raise ValueError(f"Unsupported orchestration type: {type}")
+        if type != "auto" and (defer_planning or prepared_route is not None):
+            raise ValueError("Deferred routing requires type=auto")
         if type != "skill" and (graph_scope_id is not None or merged_revision is not None):
             raise ValueError("Skill graph revisions require type=skill.")
         if type != "skill" and task_cluster_id is not None:
@@ -302,6 +306,8 @@ class SymphonyGraphEngine:
                 mode=mode,
                 inputs=inputs,
                 context=context,
+                defer_planning=defer_planning,
+                prepared_route=prepared_route,
                 _prepare_context=prepare_context,
                 dynamic_overlay=options.get("dynamic_overlay"), graph_revision=options.get("graph_revision"),
                 graph_snapshot=options.get("graph_snapshot"), task_cluster_id=options.get("task_cluster_id"),

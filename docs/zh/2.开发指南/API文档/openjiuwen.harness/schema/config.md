@@ -13,6 +13,7 @@ class VisionModelConfig:
     base_url: str = DEFAULT_OPENAI_BASE_URL
     model: str = DEFAULT_OPENAI_VISION_MODEL
     max_retries: int = 3
+    verify_ssl: bool = True
 ```
 
 所有 DeepAgent 视觉工具的共享运行时配置。
@@ -25,6 +26,7 @@ class VisionModelConfig:
 | `base_url` | `str` | `"https://api.openai.com/v1"` | API 基础 URL |
 | `model` | `str` | `"gpt-4.1-mini"` | 视觉模型名称 |
 | `max_retries` | `int` | `3` | 最大重试次数 |
+| `verify_ssl` | `bool` | `True` | 是否校验 HTTPS 证书；设为 `False` 可关闭校验（`from_env` 读取 `VISION_SSL_VERIFY`，`false` 关闭） |
 
 ### from_env
 
@@ -33,7 +35,7 @@ class VisionModelConfig:
 def from_env(cls) -> VisionModelConfig
 ```
 
-从环境变量构建视觉配置。按优先级依次读取 `VISION_API_KEY` → `OPENROUTER_API_KEY` → `OPENAI_API_KEY`。
+从环境变量构建视觉配置。按优先级依次读取 `VISION_API_KEY` → `OPENROUTER_API_KEY` → `OPENAI_API_KEY`；`VISION_SSL_VERIFY`（默认 `true`）控制是否校验 HTTPS 证书。
 
 **返回值**: `VisionModelConfig` — 从环境变量构建的配置实例。
 

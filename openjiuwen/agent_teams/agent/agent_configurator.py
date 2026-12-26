@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -59,6 +60,8 @@ from openjiuwen.harness.prompts import resolve_language as _resolve_language
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.agent.member_runtime import MemberRuntime
+    from openjiuwen.harness.schema.build_context import BuildContext
+    from openjiuwen.harness.schema.deep_agent_spec import DeepAgentSpec
     from openjiuwen.agent_teams.memory.manager import TeamMemoryManager
     from openjiuwen.agent_teams.models.allocator import Allocation, ModelAllocator
     from openjiuwen.agent_teams.team_workspace.manager import TeamWorkspaceManager
@@ -233,6 +236,13 @@ def _derive_swarmflow_external_cli_agents(spec: TeamAgentSpec) -> tuple[Any, ...
     """The swarmflow third-party allowlist lives on the blueprint spec only —
     the runtime ``TeamSpec`` never carries ``external_cli_agents``."""
     return tuple(spec.external_cli_agents)
+
+
+@dataclass
+class _MemberAssembly:
+    spec: DeepAgentSpec
+    context: BuildContext
+    finish: Callable[[Any], MemberRuntime]
 
 
 class AgentConfigurator:
@@ -545,6 +555,24 @@ class AgentConfigurator:
         *,
         member_runtime: Optional["MemberRuntime"] = None,
     ) -> "MemberRuntime":
+        assembly = self._prepare_agent(spec, ctx, member_runtime=member_runtime)
+        if isinstance(assembly, _MemberAssembly):
+            return assembly.finish(None)
+        return assembly
+
+    async def setup_agent_async(self, spec: TeamAgentSpec, ctx: TeamRuntimeContext) -> MemberRuntime:
+        """Resolve async host providers after deriving the member workspace and model."""
+        assembly = self._prepare_agent(spec, ctx)
+        if isinstance(assembly, _MemberAssembly):
+            parts = await assembly.spec.resolve_parts_async(
+                assembly.context, prepare_rails=TeamHarness.prepare_visibility_rails,
+            )
+            return assembly.finish(parts)
+        return assembly
+
+    def _prepare_agent(
+        self, spec: TeamAgentSpec, ctx: TeamRuntimeContext, *, member_runtime: MemberRuntime | None = None,
+    ) -> MemberRuntime | _MemberAssembly:
         """Phase 2: build the member runtime and set up coordination.
 
         The default path builds a ``TeamHarness`` over DeepAgent. When
@@ -1029,6 +1057,7 @@ class AgentConfigurator:
             swarmflow_budget=swarmflow_budget,
             swarmflow_external_cli_agents=swarmflow_external_cli_agents,
             swarmflow_expert_specs=swarmflow_expert_specs,
+            swarmflow_group=getattr(infra, "agent_group_name", None) or spec.agent_group_name,
             reliability_components=reliability_components,
             reliability_pending=reliability_pending,
             permissions_override=ctx.permissions_override,
@@ -1089,57 +1118,61 @@ class AgentConfigurator:
         # see the team's evolved prompt values.
         self._attach_workspace_cache(spec, ctx, resolved_language)
 
-        self.harness = TeamHarness.build(
-            agent_spec=build_spec,
-            role=ctx.role,
-            member_name=member_name,
-            initial_plan_mode=is_team_plan_leader,
-            build_context=member_build_context,
-            task_event_tracker=self._resources.task_event_tracker,
-            goal=to_stop_config(goal_spec) if goal_spec is not None else None,
-            track_completed_turn_fork=(
-                spec.enable_fork and spec.spawn_mode == "inprocess" and ctx.role == TeamRole.TEAMMATE
-            ),
-        )
-
-        # A member's own model calls (decision / tool use / script generation)
-        # bill the session budget — NOT the per-run budget. Every member whose
-        # swarmflow handles are wired carries this rail (the leader that
-        # constructed them, an in-process teammate that received the share):
-        # "whoever holds the ledger bills it", so teammate loops draw down the
-        # same session pool the leader's and the workers' calls do. The
-        # per-run ledger is passed as None so the rail only adds to the
-        # session pool; a member without injected handles mounts no rail
-        # (behaviour unchanged). TinyAgent intent classify gets the same
-        # treatment in avatar_session_backend.
-        if swarmflow_budget is not None:
-            from openjiuwen.agent_teams.workflow.backends.budget_rail import SwarmflowBudgetRail
-
-            self.harness.add_rail(SwarmflowBudgetRail(swarmflow_budget, workflow_budget=None))
-        organization_workspace_manager = getattr(self.team_backend, "organization_workspace_manager", None)
-        if organization_workspace_manager is not None and workspace_root_path:
-            organization_workspace_manager.mount_into_workspace(workspace_root_path)
-            from openjiuwen.agent_teams.organization.workspace_rail import (
-                OrganizationWorkspaceRail,
+        def finish(parts: Any) -> MemberRuntime:
+            self.harness = TeamHarness.build(
+                agent_spec=build_spec,
+                resolved_parts=parts,
+                role=ctx.role,
+                member_name=member_name,
+                initial_plan_mode=is_team_plan_leader,
+                build_context=member_build_context,
+                task_event_tracker=self._resources.task_event_tracker,
+                goal=to_stop_config(goal_spec) if goal_spec is not None else None,
+                track_completed_turn_fork=(
+                    spec.enable_fork and spec.spawn_mode == "inprocess" and ctx.role == TeamRole.TEAMMATE
+                ),
             )
 
-            self.harness.add_rail(
-                OrganizationWorkspaceRail(
-                    organization_workspace_manager,
-                    team_id=resolved_team_name,
-                    member_name=member_name,
-                    summary_team=bool((spec.metadata or {}).get("summary_team")),
+            # A member's own model calls (decision / tool use / script generation)
+            # bill the session budget — NOT the per-run budget. Every member whose
+            # swarmflow handles are wired carries this rail (the leader that
+            # constructed them, an in-process teammate that received the share):
+            # "whoever holds the ledger bills it", so teammate loops draw down the
+            # same session pool the leader's and the workers' calls do. The
+            # per-run ledger is passed as None so the rail only adds to the
+            # session pool; a member without injected handles mounts no rail
+            # (behaviour unchanged). TinyAgent intent classify gets the same
+            # treatment in avatar_session_backend.
+            if swarmflow_budget is not None:
+                from openjiuwen.agent_teams.workflow.backends.budget_rail import SwarmflowBudgetRail
+
+                self.harness.add_rail(SwarmflowBudgetRail(swarmflow_budget, workflow_budget=None))
+            organization_workspace_manager = getattr(self.team_backend, "organization_workspace_manager", None)
+            if organization_workspace_manager is not None and workspace_root_path:
+                organization_workspace_manager.mount_into_workspace(workspace_root_path)
+                from openjiuwen.agent_teams.organization.workspace_rail import (
+                    OrganizationWorkspaceRail,
                 )
-            )
 
-        # Team memory manager (only when explicitly enabled in the spec).
-        self.memory_manager = self._build_memory_manager(spec, ctx, agent_spec, resolved_language, member_name)
+                self.harness.add_rail(
+                    OrganizationWorkspaceRail(
+                        organization_workspace_manager,
+                        team_id=resolved_team_name,
+                        member_name=member_name,
+                        summary_team=bool((spec.metadata or {}).get("summary_team")),
+                    )
+                )
 
-        # Assembly: write the evolvable workspace files (idempotent on every
-        # spawn / session recovery).
-        self._assemble_member_workspace(spec, ctx, resolved_language)
+            # Team memory manager (only when explicitly enabled in the spec).
+            self.memory_manager = self._build_memory_manager(spec, ctx, agent_spec, resolved_language, member_name)
 
-        return self.harness
+            # Assembly: write the evolvable workspace files (idempotent on every
+            # spawn / session recovery).
+            self._assemble_member_workspace(spec, ctx, resolved_language)
+
+            return self.harness
+
+        return _MemberAssembly(build_spec, member_build_context, finish)
 
     def _build_memory_manager(
         self,

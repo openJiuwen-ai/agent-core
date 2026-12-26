@@ -18,6 +18,7 @@ import aiofiles
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 from openjiuwen.core.sys_operation.fs import BaseFsOperation, DEFAULT_READ_STREAM_CHUNK_SIZE, DEFAULT_READ_CHUNK_SIZE, \
     DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_UPLOAD_STREAM_CHUNK_SIZE, DEFAULT_DOWNLOAD_CHUNK_SIZE, \
     DEFAULT_DOWNLOAD_STREAM_CHUNK_SIZE, TAIL_CHUNK_SIZE
@@ -589,7 +590,7 @@ class FsOperation(BaseFsOperation):
             method_params=method_params
         ))
         try:
-            src = pathlib.Path(local_path).expanduser().resolve()
+            src = self._resolve_path(local_path)
             dst = self._resolve_path(target_path, create_parent=create_parent_dirs)
             if not src.is_file():
                 return self._create_error_result("upload_file", f"Source not found: {src}", UploadFileResult,
@@ -660,7 +661,7 @@ class FsOperation(BaseFsOperation):
         ))
 
         try:
-            src = pathlib.Path(local_path).expanduser().resolve()
+            src = self._resolve_path(local_path)
             dst = self._resolve_path(target_path, create_parent=create_parent_dirs)
             if not src.is_file():
                 yield self._create_error_result("upload_file_stream", f"Source not found: {src}",
@@ -747,7 +748,7 @@ class FsOperation(BaseFsOperation):
         ))
         try:
             src = self._resolve_path(source_path)
-            dst = pathlib.Path(local_path).expanduser().resolve()
+            dst = self._resolve_path(local_path)
             if not src.is_file():
                 return self._create_error_result("download_file", f"Source not found: {src}",
                                                  DownloadFileResult,
@@ -822,7 +823,7 @@ class FsOperation(BaseFsOperation):
 
         try:
             src = self._resolve_path(source_path)
-            dst = pathlib.Path(local_path).expanduser().resolve()
+            dst = self._resolve_path(local_path)
             if not src.is_file():
                 yield self._create_error_result("download_file_stream", f"Source not found: {src}",
                                                 DownloadFileStreamResult,
@@ -1124,11 +1125,7 @@ class FsOperation(BaseFsOperation):
         workspace stays a private artifact directory elsewhere, so cwd is not
         necessarily inside either of the other two roots.
         """
-        from openjiuwen.core.sys_operation.cwd import (
-            get_cwd,
-            get_project_root,
-            get_workspace,
-        )
+        from openjiuwen.core.sys_operation.cwd import get_cwd
 
         # Path resolution: based on ContextVar CWD. Resolve symlinks with
         # strict=False so the comparison matches sandbox roots (which are
@@ -1141,13 +1138,7 @@ class FsOperation(BaseFsOperation):
         # Sandbox check: based on config (independent of CWD)
         restrict = getattr(self._run_config, 'restrict_to_sandbox', False)
         if restrict:
-            configured = getattr(self._run_config, 'sandbox_root', None)
-            if configured:
-                roots = list(configured)
-            else:
-                roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
-
-            resolved_roots = [pathlib.Path(r).expanduser().resolve() for r in roots]
+            resolved_roots = [pathlib.Path(r).expanduser().resolve() for r in self.sandbox_roots(self._run_config)]
             if not any(self._is_within(normalized, root) for root in resolved_roots):
                 raise build_error(
                     status=StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR,
@@ -1162,6 +1153,14 @@ class FsOperation(BaseFsOperation):
         if create_parent:
             final_path.parent.mkdir(parents=True, exist_ok=True)
         return final_path
+
+    @staticmethod
+    def sandbox_roots(config: LocalWorkConfig) -> list[str]:
+        """Return the configured roots or the file sandbox's cwd-derived roots."""
+        from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
+
+        configured = getattr(config, "sandbox_root", None)
+        return list(configured) if configured else [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
 
     @staticmethod
     def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:

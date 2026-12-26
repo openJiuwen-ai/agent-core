@@ -212,6 +212,9 @@ class BackgroundTaskController:
                     launcher.relaunch(h.inputs, h.session_id)
                 except Exception:
                     team_logger.debug("[bg-ctl] relaunch failed for %s", rid, exc_info=True)
+                    # The run was not restarted — keep the ticket parked so a
+                    # later resume can retry instead of losing the paused run.
+                    continue
                 self._paused.pop(rid, None)
                 dispatched = True
             return bool(targets) and dispatched
@@ -256,6 +259,60 @@ class BackgroundTaskController:
             for rid in paused_targets:
                 self._paused.pop(rid, None)
             return bool(active_targets or paused_targets)
+
+    async def cancel_by_task_id(self, task_id: str, *, native: Any = None) -> bool:
+        """Terminal silent cancel of an active or paused run identified by ``task_id``.
+
+        Entry point for ``async_task_cancel``:
+        - Active run: runs the same three-step abort as ``stop`` (engine
+          ``abort_event`` → ``backend.abort_sessions()`` → top-level task
+          cancel + unwind wait) with reason ``"cancel"``. The engine seals the
+          WAL and publishes ``WORKFLOW_STOPPED`` so the Monitor and idle guard
+          leave the running state cleanly, while ``SwarmflowTool`` re-raises
+          ``CancelledError`` instead of ``BackendError`` so the async-tool
+          runtime keeps the cancel silent (``error="cancelled"``, no
+          completion injection back to the caller).
+        - Paused run: already unwound, so its resume ticket is dropped from
+          ``_paused`` (and ``WORKFLOW_STOPPED`` is announced via the launcher
+          when available) so a subsequent ``resume()`` / ``resume(None)``
+          cannot revive an explicitly cancelled run.
+
+        When ``native`` is given, only a handle owned by that harness matches,
+        preserving per-harness task isolation across members sharing one
+        session controller.
+        """
+        if not task_id:
+            return False
+        async with self._lock:
+            for rid, h in self._active.items():
+                if h.task_id == task_id and (native is None or h.native is native):
+                    team_logger.info(
+                        "[bg-ctl] cancel_by_task_id active task_id=%s run_id=%s ctl=%x",
+                        task_id, rid, id(self),
+                    )
+                    await self._abort_one(h, "cancel")
+                    self._active.pop(rid, None)  # terminal: NOT into _paused
+                    return True
+            for rid, h in self._paused.items():
+                if h.task_id == task_id and (native is None or h.native is native):
+                    team_logger.info(
+                        "[bg-ctl] cancel_by_task_id paused task_id=%s run_id=%s ctl=%x",
+                        task_id, rid, id(self),
+                    )
+                    self._paused.pop(rid, None)  # terminal: drop resume ticket
+                    launcher = h.launcher if h.launcher is not None else self._launcher
+                    announce = getattr(launcher, "_announce_stopped", None)
+                    if callable(announce):
+                        try:
+                            await announce(rid)
+                        except Exception:
+                            team_logger.debug(
+                                "[bg-ctl] paused cancel stopped announce failed for %s",
+                                rid,
+                                exc_info=True,
+                            )
+                    return True
+            return False
 
     def is_paused(self, run_id: str | None = None) -> bool:
         """Whether ``run_id`` (any run when None) is currently paused."""

@@ -217,6 +217,7 @@ class CoordinationKernel:
                 # teams. Disbanding is an explicit act: the temporary leader's
                 # clean_team tool, or the operator's delete_agent_team.
                 team_row_present = True
+                await self._migrate_member_models(backend)
                 await host.recover_team()
                 recovering_team = True
             elif blueprint is not None and blueprint.spec.bootstrap_mode == "framework":
@@ -288,19 +289,24 @@ class CoordinationKernel:
                     query=host.state.pending_user_query or "",
                 )
 
-        # On recovery, receive notifications before snapshotting the roster.
-        # A teammate can become READY during that read. The event bus queues
-        # its notification until dispatch starts below, after the seed.
-        if recovering_team and not self._event_bus.is_running:
-            team_name = host.team_name
-            if team_name and infra.messager and not self._subscribed_topics:
-                await self.subscribe_transport(team_name)
+        team_name = host.team_name
+        needs_transport = infra.messager is not None and not self._subscribed_topics
+        recovering_before_dispatch = recovering_team and not self._event_bus.is_running
+        # Receive recovery notifications while the roster snapshot is being read.
+        if team_name and needs_transport and recovering_before_dispatch:
+            await self.subscribe_transport(team_name)
 
         # Re-baseline the leader's member activity view before reporting
         # READY: that first status update is what can produce this cycle's
         # team-idle edge, so it must be evaluated against the roster the
         # database actually holds. No-op for every other role.
         await host.seed_member_registry()
+        if team_name and needs_transport:
+            if not self._subscribed_topics:
+                await self.subscribe_transport(team_name)
+            # Subscribe before reading meeting state, and finish the read before reporting READY.
+            if infra.team_backend is not None:
+                await infra.team_backend.get_meeting()
         harness = resources.harness
         approval_startup = harness.pending_approval_startup() if isinstance(harness, TeamHarness) else None
         if approval_startup is None:
@@ -319,18 +325,10 @@ class CoordinationKernel:
                 raise RuntimeError("CoordinationKernel.start() requires setup() before start()")
             if approval_startup is None:
                 await self._event_bus.start(wake_callback=self._build_wake_callback())
-        if infra.messager:
-            team_name = host.team_name
-            if team_name and not self._subscribed_topics:
-                await self.subscribe_transport(team_name)
-            # Publish build-time events ``build_team`` buffered because the
-            # framework bootstrapper runs before these subscriptions exist.
-            # The buffer lives on the backend, so a mid-``start`` failure that
-            # skipped this flush is retried by the next start — recovery
-            # included. No-op for leader mode (events already published) and
-            # for an empty buffer.
-            if infra.team_backend:
-                await infra.team_backend.flush_pending_build_events()
+        if infra.messager and infra.team_backend:
+            # Flush build events after transport is ready, including events parked
+            # on the backend by an earlier startup attempt.
+            await infra.team_backend.flush_pending_build_events()
         await self._event_bus.enqueue(InnerEventMessage(event_type=InnerEventType.REFRESH_TEAM_CONTEXT))
         # Re-arm the team-completion rising-edge guard on every start (cold
         # start / resume / recover) so each run cycle evaluates completion
@@ -438,6 +436,14 @@ class CoordinationKernel:
         team_logger.info("[{}] coordination pausing (persistent)", host.member_name or "?")
         if self._scheduler is not None:
             self._scheduler.deactivate()
+        # Quiesce inbound transport and event-bus dispatch before pausing the
+        # round or tearing down teammates so late teammate events cannot wake
+        # an idle leader into a new round mid-pause.
+        await self.unsubscribe_transport()
+        if self._event_bus:
+            await self._event_bus.stop()
+        if self._dispatcher is not None:
+            await self._dispatcher.group_message.cancel_host_notifications()
         # Pause, do not tear down: the round stops at a clean inner-iteration
         # boundary and stays resumable in place. This used to hard-cancel via
         # ``drain_agent_task`` → ``abort(immediate=True)``, which threw away
@@ -481,11 +487,6 @@ class CoordinationKernel:
                     )
                 except Exception as e:
                     team_logger.error("Failed to publish TEAM_STANDBY: {}", e)
-        await self.unsubscribe_transport()
-        if self._event_bus:
-            await self._event_bus.stop()
-        if self._dispatcher is not None:
-            await self._dispatcher.group_message.cancel_host_notifications()
         self.close_stream()
         host.session_manager.release_session()
         # team_member status update is owned by ``TeamRuntimeManager.finalize_member``
@@ -589,12 +590,45 @@ class CoordinationKernel:
         from openjiuwen.agent_teams.runtime.metadata import merge_pending_resume
 
         try:
-            merge_pending_resume(session, team_name, {"query": harness.paused_query or ""})
+            payload: dict[str, Any] = {"query": harness.paused_query or ""}
+            if getattr(harness, "paused_needs_query_replay", False):
+                payload["replay_query"] = True
+            merge_pending_resume(session, team_name, payload)
         except Exception as e:
             team_logger.warning(
                 "[{}] failed to persist pending resume: {}",
                 host.member_name or "?",
                 e,
+            )
+
+    async def _migrate_member_models(self, backend: Any) -> None:
+        """Move members off a session model that was switched while the team was stopped.
+
+        Runs before any member is restarted, so a restarted member resolves its
+        model from the migrated row. The marker is cleared only after the
+        migration, which makes an interrupted migration repeat on the next start.
+        """
+        host = self._host
+        session = host.session_manager.team_session
+        team_name = host.team_name
+        if session is None or team_name is None:
+            return
+        from openjiuwen.agent_teams.runtime.metadata import (
+            clear_pending_model_remap,
+            read_pending_model_remap,
+        )
+
+        old_name = read_pending_model_remap(session, team_name)
+        if old_name is None:
+            return
+        changed = await backend.db.member.clear_member_model_refs_for_model(team_name, old_name)
+        clear_pending_model_remap(session, team_name)
+        if changed:
+            team_logger.info(
+                "[{}] members {} follow the team's default model again; the session model {!r} was switched",
+                host.member_name or "?",
+                changed,
+                old_name,
             )
 
     def _read_pending_resume(self) -> dict | None:
@@ -777,6 +811,10 @@ class CoordinationKernel:
 
         await messager.register_direct_message_handler(_enqueue_transport)
         for topic in TeamTopic:
+            if topic == TeamTopic.MEETING_QUEUE:
+                # Host audio consumers may subscribe via MeetingCoordinator.queue_topic;
+                # agent runtimes do not process queue wakes.
+                continue
             topic_str = topic.build(session_id, team_name)
             self._subscribed_topics.append(topic_str)
             await messager.subscribe(topic_str, _filter_self)
@@ -837,7 +875,8 @@ class CoordinationKernel:
 
         The counterpart of ``enqueue_initial_mailbox_poll``: the mailbox
         sweep picks up messages sent while the member was down, this one
-        picks up *work* assigned while it was down. A task assigned at
+        picks up work assigned while it was down and work left active by the
+        previous runtime. A task assigned at
         creation time is announced only by a transient ``TASK_CLAIMED``
         event, which a member that has not started yet — ``spawn_member``
         leaves it ``UNSTARTED`` — can never receive.
@@ -856,6 +895,25 @@ class CoordinationKernel:
         await self._event_bus.enqueue(
             InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK),
         )
+
+    async def pause_polls(self) -> bool:
+        """Stop the periodic mailbox and task-board polling until ``resume_polls()``.
+
+        Used while a team's model is replaced: a poll must not wake an agent
+        in the middle of it. Returns whether this call paused the polling;
+        polling that was already paused belongs to whoever paused it and is
+        left alone.
+        """
+        bus = self._event_bus
+        if bus is None or bus.polls_paused:
+            return False
+        await bus.pause_polls()
+        return True
+
+    async def resume_polls(self) -> None:
+        """Restart periodic polling stopped by ``pause_polls()``."""
+        if self._event_bus is not None:
+            await self._event_bus.resume_polls()
 
     async def drain_agent_task(self) -> None:
         """Hard-cancel the in-flight round. Stop / teardown paths only."""
@@ -909,6 +967,7 @@ class CoordinationKernel:
         )
         await self._host.stream_controller.resume_agent(
             query=str(pending.get("query") or ""),
+            replay_query=bool(pending.get("replay_query", False)),
         )
         self._clear_pending_resume()
 

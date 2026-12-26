@@ -1,5 +1,10 @@
 # Harness
 
+新 F 直接平铺于仓库根 `.agents/agent-docs/feature-impl/`，使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）；存量 F 在对应迁移批次前保留原位置、编号和入口。现行建档遵循根 `AGENTS.md`，原有关系声明保持。
+
+受管 F 由 `.agents/agent-docs/feature-impl/INDEX.md` 导航，原稿通过迁移映射和固定 Git 版本追溯。业务目录中的 F 保留原路径、编号和阅读入口。
+
+
 `openjiuwen.harness` 编码智能体框架。构建在 core 原语（`ReActAgent` / `AgentRail` / `Runner` /
 session）之上，为编码场景提供**深度代理**：模型调用、工具执行、rails 行为约束、子代理、
 任务循环、工作空间、权限引擎的完整闭环。
@@ -45,8 +50,9 @@ harness/
 ├── prompts/               # 提示词构建：builder / sections/ / tools/ / l10n（S_06）
 ├── rails/                 # 行为约束层：三层基类 + 事件路由 + priority（见 rails/AGENTS.md，S_04）
 ├── resources/             # 扩展包：extension_loader / extension_resolver / template_card（展示卡片）（S_13）
+├── revert/                # 工具操作撤销：manager / rail / tool / planning / models / store / workspace / manifest / objects / effects / dependencies / external / lock / presentation / reasons（S_20）
 ├── schema/                # 数据模型：config / state / task / stop_condition / interaction（S_07）
-├── security/              # 工具权限引擎：tiered_policy / file_guard / shell_ast（S_08）
+├── security/              # 权限宿主契约层（models / host / factory / permission_checks / approval_rules / skill_authorization）；判定引擎在 agent_shield（openjiuwen-security 包）（S_08）
 ├── skills/                # skill 库状态（library_state）（S_16）
 ├── subagent_runtime/      # 子代理运行时：registry / instance / control / persistence（S_10）
 ├── subagents/             # 内置子代理：browser / code / cua / explore / mobile_gui / plan / research / verification（S_18）
@@ -68,7 +74,7 @@ harness/
 | 工具契约 | `tools/`（注册 / 描述 / lifecycle） | `S_05` |
 | 提示词与 i18n | `prompts/` | `S_06` |
 | 数据模型 | `schema/`（state / loop_event / task） | `S_07` |
-| 安全引擎 | `security/` + `rails/security/` | `S_08` |
+| 安全引擎 | `agent_shield`（openjiuwen-security 包）+ `security/`（宿主契约层）+ `rails/security/` | `S_08` |
 | 工作空间 | `workspace/` | `S_09` |
 | 子代理运行时 | `subagent_runtime/` | `S_10` |
 | 目标与评估 | `goal/` | `S_11` |
@@ -80,6 +86,7 @@ harness/
 | 个人上下文 | `personal_context/` | `S_17` |
 | 子代理与生命周期 | `subagents/` + `subagent_lifecycle.py` | `S_18` |
 | 协议 Harness 实现 / IO adapter / manifest 工厂 | `openjiuwen/harness_providers/`（同级包，见其 `AGENTS.md`） | `S_19` |
+| 工具操作撤销 | `revert/` | `S_20` |
 
 ## 架构铁律
 
@@ -95,8 +102,11 @@ harness/
    详规在 `rails/AGENTS.md`，由
    `tests/unit_tests/harness/test_deep_agent_rail_event_routing.py` 强制。
 
-3. **工具必须过权限引擎**：工具描述 / 注册归 `tools/`，执行安全归 `security/`（tiered policy、
-   file_guard、shell AST 校验）。`PermissionInterruptRail` 拦截全量工具、`BaseSecurityRail` 多事件
+3. **工具必须过权限引擎**：工具描述 / 注册归 `tools/`；权限判定引擎在 `agent_shield`
+   （`openjiuwen-security` 包：tiered policy、file_guard、shell AST 校验、meta-tool 展开），
+   `security/` 只保留宿主契约层（`models` / `host` / `factory` / `permission_checks` /
+   `approval_rules` / `skill_authorization`，经 `agent_shield.tool_permission` 消费引擎）。
+   `PermissionInterruptRail` 拦截全量工具、`BaseSecurityRail` 多事件
    安全检查。安全 rail 忘了声明 `supported_events` 的子类一个回调都不会注册——这是坑不是特性。
 
 4. **扩展走 Manifest 声明式装配**：`@harness_element` 注册的元素（rail / tool / prompt section /
@@ -128,14 +138,14 @@ harness/
 新 feature 使用分钟时间命名，历史文件名保留；spec 沿用已有编号。
 
 前置铁律——**文档先是设计的输入，才是提交的产出**。动手改任何代码设计**之前**，先 `grep` +
-读相关的 `.agents/agent-docs/specs/harness/S_NN_*`（现有契约 / 不变量 / 边界）与 `.agents/agent-docs/features/F_YYYYMMDD_HHMM_*`（为什么长
+读相关的 `.agents/agent-docs/specs/harness/S_NN_*`（现有契约 / 不变量 / 边界）与 `.agents/agent-docs/feature-impl/F_YYYYMMDD_HHMM_*`（为什么长
 这样、当初拒绝了哪些方案），拿它们校准方案；方案定了**当场**同步改掉对应 S / F。先码后档、
 拖到提交前才补文档是把流程做反了。
 
 三条强制约束，提交时必查：
 
 1. **每次特性更新必须归档 feature 文档，且特性代码、测试代码、文档拆成三个连续提交**：在
-   `.agents/agent-docs/features/` 下新增 `F_YYYYMMDD_HHMM_<slug>.md`，记录决策、拒绝的方案、验证基线、已知遗留。落地
+   `.agents/agent-docs/feature-impl/` 下新增 `F_YYYYMMDD_HHMM_<slug>.md`，记录决策、拒绝的方案、验证基线、已知遗留。落地
    顺序固定为三个紧邻的提交——提交 1 特性代码（`feat(harness): ...` 或对应 type），提交 2 单测
    （`test(harness): ...`），提交 3 文档（`docs(harness): ...`，含 `F_YYYYMMDD_HHMM_*.md` 新增 +
    `S_NN_*.md` 修订）。
@@ -143,7 +153,7 @@ harness/
    API 形态变化时同步修订 `.agents/agent-docs/specs/harness/S_NN_<slug>.md`；新规约 = 新 spec 文件（编号 = 目录内
    现有最大号 + 1）。
 3. **双向同步：读到与代码不一致的描述必须当场修文档**。在本模块任何一份 `AGENTS.md` /
-   `.agents/agent-docs/specs/harness/S_*` / `.agents/agent-docs/features/harness/F_*` 里读到的接口名、枚举值、truth table 行数、文件路径、
+   `.agents/agent-docs/specs/harness/S_*` / `.agents/agent-docs/feature-impl/F_*` 里读到的接口名、枚举值、truth table 行数、文件路径、
    不变量只要与当前代码不符，**不要**把过时表述当作新约束执行、也不要原样转述给用户；先
    `grep` 代码、以代码为准刷新文档，在同一次改动里落地。`AGENTS.md` 里每条点名了"X 个分支 /
    Y 路 dispatch / Z 方法"的句子都是契约的一部分。**更新目标是 `AGENTS.md`，不是 `CLAUDE.md`**。
@@ -167,11 +177,11 @@ harness/
 footer 用 `Refs: #<issue>` 格式关联 issue。issue 号若无法从当前上下文明确，必须先询问用户，
 不要臆造或留空。
 
-涉及 `.agents/agent-docs/features/harness/F_*` / `.agents/agent-docs/specs/harness/S_*` 文档更新的特性改动，**特性代码、测试代码、文档拆
+涉及 `.agents/agent-docs/feature-impl/F_*` / `.agents/agent-docs/specs/harness/S_*` 文档更新的特性改动，**特性代码、测试代码、文档拆
 成三个连续提交**（`feat(harness)` → `test(harness)` → `docs(harness)`），细则见上文「设计文档
 归档与双向同步」约束 #1。
 
-新 F 文档直接放 `.agents/agent-docs/features/`，模块以 frontmatter modules 标注；历史子目录通过 features/INDEX.md 定位。作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 自动同步索引。
+受管 F 直接放 `.agents/agent-docs/feature-impl/`，通过该目录的 `INDEX.md` 定位。模块以 frontmatter modules 标注，作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 同步索引。
 
 ## 工具执行环境
 

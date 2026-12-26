@@ -8,17 +8,12 @@ import copy
 
 import pytest
 
-from openjiuwen.agent_teams.security.narrowing import narrow_permissions
+from openjiuwen.agent_teams.security.narrowing import (
+    format_base_permissions_for_desc,
+    narrow_permissions,
+)
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.harness.security.permission_engine.models import PermissionLevel
-
-
-def test_tiered_policy_shim_exports_parse_level() -> None:
-    from openjiuwen.harness.security.tiered_policy import _parse_level, strictest
-
-    assert _parse_level(" ASK ") is PermissionLevel.ASK
-    assert strictest(PermissionLevel.ALLOW, PermissionLevel.ASK) is PermissionLevel.ASK
 
 
 def test_narrow_permissions_import_and_tighten() -> None:
@@ -91,3 +86,71 @@ def test_no_override_preserves_legacy_base_unchanged():
     base = {"tools": {"write_file": {"*": "ask"}}, "defaults": {"*": "allow"}}
     result = narrow_permissions(base, {})
     assert result == base and result is not base
+
+
+def test_strictest_handles_undetermined_without_key_error():
+    """排序表补 UNDETERMINED（与 agent_shield tiered _STRICTNESS 对齐），配置
+    出现 ``undetermined`` 基线时不再 KeyError。"""
+    from agent_shield.tool_permission import PermissionLevel
+
+    from openjiuwen.agent_teams.security.narrowing import strictest
+
+    assert strictest(PermissionLevel.UNDETERMINED, PermissionLevel.ALLOW) == PermissionLevel.UNDETERMINED
+    assert strictest(PermissionLevel.DENY, PermissionLevel.UNDETERMINED) == PermissionLevel.DENY
+
+    result = narrow_permissions(
+        {"tools": {"write_file": "undetermined"}, "defaults": {"*": "allow"}},
+        {"write_file": "allow"},
+    )
+    assert result["tools"]["write_file"] == "undetermined"
+
+
+@pytest.mark.parametrize("base", [{}, {"tools": {"write_file": "allow"}}])
+def test_override_rejects_undetermined_three_value_surface(base):
+    """override 是 spawn_teammate.permissions 用户面，只收三值；
+    ``undetermined`` 仅允许作为基线直通，作为 override 显式拒绝。"""
+    with pytest.raises(BaseError) as raised:
+        narrow_permissions(base, {"write_file": "undetermined"})
+    assert raised.value.status == StatusCode.AGENT_TEAM_CONFIG_INVALID
+
+
+@pytest.mark.parametrize(
+    ("base_config", "override", "expected_tools"),
+    [
+        ({"tools": None, "defaults": {"*": "allow"}}, {"bash": "ask"}, {"bash": "ask"}),
+        ({"tools": None, "defaults": {"*": "deny"}}, {"bash": "allow"}, {"bash": "deny"}),
+        ({"tools": {"read_file": "allow"}, "defaults": None}, {"bash": "allow"}, {"read_file": "allow", "bash": "ask"}),
+        ({"tools": None, "defaults": None}, {"bash": "allow"}, {"bash": "ask"}),
+        ({"tools": None, "defaults": {"*": "allow"}}, {}, {}),
+    ],
+)
+def test_narrow_permissions_handles_null_tools_and_defaults(base_config, override, expected_tools):
+    """YAML empty mappings (null) for tools/defaults fall back to empty dicts without AttributeError."""
+    result = narrow_permissions(base_config, override)
+    assert result["tools"] == expected_tools
+
+
+def test_format_base_permissions_handles_null_tools_and_defaults():
+    """format_base_permissions_for_desc treats None tools/defaults identically to empty dicts."""
+    desc_null_tools = format_base_permissions_for_desc(
+        {"tools": None, "defaults": {"*": "ask"}},
+        lang="en",
+    )
+    assert desc_null_tools == format_base_permissions_for_desc(
+        {"tools": {}, "defaults": {"*": "ask"}},
+        lang="en",
+    )
+    assert "Other tools not listed above: ask" in desc_null_tools
+
+    desc_null_defaults = format_base_permissions_for_desc(
+        {"tools": {"read_file": "allow"}, "defaults": None},
+        lang="en",
+    )
+    assert desc_null_defaults == format_base_permissions_for_desc(
+        {"tools": {"read_file": "allow"}, "defaults": {}},
+        lang="en",
+    )
+    assert "- read_file: allow" in desc_null_defaults
+
+    assert format_base_permissions_for_desc({"tools": None, "defaults": None}, lang="en") == ""
+    assert format_base_permissions_for_desc({"tools": None, "defaults": None}, lang="cn") == ""

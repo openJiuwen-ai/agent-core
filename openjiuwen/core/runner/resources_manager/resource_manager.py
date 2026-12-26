@@ -1105,6 +1105,39 @@ class ResourceMgr:
                 results.append(Error(e))
         return results
 
+    async def _inner_refresh_mcp_tool_cards(self, server_id: str, *, ignore_exception: bool = False) -> None:
+        """Refresh one MCP server's tools and keep the card cache and tags in step.
+
+        ``ToolMgr`` replaces its own tool registrations on refresh, but
+        ``ResourceMgr`` mirrors every MCP tool card in ``_id_to_card`` and
+        ``_tag_mgr``. Without this sync, tools the server dropped stay visible
+        through ``get_mcp_tool_infos``, refreshed tools keep exposing their old
+        schema, and tools added by the server never show up at all.
+        """
+        tool_mgr = self._resource_registry.tool()
+        previous_tool_ids = list(tool_mgr.get_mcp_tool_id(server_id) or [])
+        try:
+            cards = await tool_mgr.refresh_tool_server(server_id, skip_not_exist=True)
+        except Exception as e:
+            if not ignore_exception:
+                raise e
+            cards = []
+        current_tool_ids = list(tool_mgr.get_mcp_tool_id(server_id) or [])
+        if not cards and current_tool_ids == previous_tool_ids:
+            # Nothing was refreshed: the server is unknown or not expired yet.
+            return
+        current_tool_id_set = set(current_tool_ids)
+        for tool_id in previous_tool_ids:
+            if tool_id in current_tool_id_set:
+                continue
+            self._tag_mgr.remove_resource(tool_id)
+            self._id_to_card.pop(tool_id, None)
+        server_tags = self._tag_mgr.get_resources_tags(server_id) or [GLOBAL]
+        for card in cards:
+            self._id_to_card[card.id] = card
+            if not self._tag_mgr.has_resource(card.id):
+                self._tag_mgr.tag_resource(card.id, server_tags)
+
     async def get_mcp_tool(self,
                            name: str | list[str] = None,
                            server_id: str | list[str] = None,
@@ -1137,11 +1170,7 @@ class ResourceMgr:
         results = []
         tool_names = [name] if isinstance(name, str) else name
         for mcp_server_id in server_ids_to_get:
-            try:
-                await self._resource_registry.tool().refresh_tool_server(mcp_server_id, skip_not_exist=True)
-            except Exception as e:
-                if not ignore_exception:
-                    raise e
+            await self._inner_refresh_mcp_tool_cards(mcp_server_id, ignore_exception=ignore_exception)
             if tool_names is None:
                 tools = self._resource_registry.tool().get_mcp_tools(mcp_server_id, session)
                 if tools:
@@ -1187,11 +1216,7 @@ class ResourceMgr:
         tool_names = [name] if isinstance(name, str) else name
         results = []
         for mcp_server_id in server_ids_to_get:
-            try:
-                await self._resource_registry.tool().refresh_tool_server(mcp_server_id, skip_not_exist=True)
-            except Exception as e:
-                if not ignore_exception:
-                    raise e
+            await self._inner_refresh_mcp_tool_cards(mcp_server_id, ignore_exception=ignore_exception)
             tool_ids = []
             if tool_names is None:
                 server_tool_ids = self._resource_registry.tool().get_mcp_tool_id(mcp_server_id)

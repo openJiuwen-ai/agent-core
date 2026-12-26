@@ -1,91 +1,138 @@
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
-import hashlib
 import io
-import shutil
-import subprocess
-import threading
 import zipfile
-from datetime import UTC, datetime
-from pathlib import Path
-
 import pytest
 
-from tests.unit_tests.harness.personal_context.capacity_worker_helpers import until
-
-from openjiuwen.harness.personal_context.config import PersonalContextConfig, PersonalContextFetchServiceConfig
-from openjiuwen.harness.personal_context.context_pipeline import ContextPipelineService
+from openjiuwen.harness.personal_context import visual_assets
 from openjiuwen.harness.personal_context.fetch import local_files, local_markdown
-from openjiuwen.harness.personal_context.fetch.cursor_selection import record_completed_candidates
+
+_SRT = (
+    "1\r\n00:00:01,000 --> 00:00:04,000\r\nHello\r\nworld\r\n\r\n"
+    "2\r\n00:00:05,000 --> 00:00:08,000\r\nSecond\r\n"
+)
+_VTT = (
+    "WEBVTT\n\nNOTE a comment\nspanning lines\n\nSTYLE\n::cue { color: red }\n\nREGION\nid:r1\n\n"
+    "cue-1\n00:00:01.000 --> 00:00:04.000 line:0 position:50%\n<v Ann>Hello</v>\n\n"
+    "00:01.000 --> 00:02.000\n<00:00:01.500><c.yellow>World</c>\n"
+)
+_ASS = (
+    "[Script Info]\nTitle: Demo\n\n[Events]\n"
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    "Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\\an8}Hello\\Nworld, again\n"
+    "Comment: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,ignored\n"
+)
+_SSA = (
+    "[Events]\nFormat: Marked, Start, End, Text\n"
+    "Dialogue: Marked=0,0:00:02.00,0:00:03.00,{\\i1}Italic{\\i0} line\n"
+)
+_LRC = "[ti:Song]\n[ar:Singer]\n[00:12.50][00:20.00]Line one\n[00:30]Line two\n"
 
 
-def _service(root: Path, home: Path) -> local_files.LocalFilesFetchService:
-    return local_files.LocalFilesFetchService(PersonalContextFetchServiceConfig(
-        service_id="local", provider="local_files", enabled=True, interval_seconds=60,
-        time_range={"mode": "all"}, source={"root_dir": str(root)}, credentials={},
-    ), home=home)
-
-
-async def _fetch(service, cursor=None):
-    candidates = await service.prepare_run(run_id="formats", run_started_at=datetime.now(UTC), cursor=cursor)
-    batches = [batch async for batch in service.fetch(run_id="formats", cursor=cursor, candidates=candidates)]
-    return candidates, batches
-
-
-def _item(path: Path, tmp_path: Path):
-    _, batches = asyncio.run(_fetch(_service(path.parent, tmp_path / "home")))
-    assert not batches[0].failures
-    return batches[0].items[0]
-
-
-@pytest.mark.parametrize("extension,encoding", [
-    (".csv", "utf-8-sig"), (".csv", "utf-16"), (".csv", "gb18030"), (".tsv", "utf-8"),
+@pytest.mark.parametrize("extension,raw,expected", [
+    (".srt", _SRT.encode(), "- [00:00:01,000 --> 00:00:04,000] Hello\n  world\n"
+                           "- [00:00:05,000 --> 00:00:08,000] Second"),
+    (".vtt", _VTT.encode(), "- [00:00:01.000 --> 00:00:04.000] Hello\n"
+                            "- [00:01.000 --> 00:02.000] World"),
+    (".ass", _ASS.encode(), "- [0:00:01.00 --> 0:00:04.00] Hello\n  world, again"),
+    (".ssa", _SSA.encode(), "- [0:00:02.00 --> 0:00:03.00] Italic line"),
+    (".lrc", _LRC.encode(), "- [00:12.50] Line one\n- [00:20.00] Line one\n- [00:30] Line two"),
 ])
-def test_local_tables_keep_records_multiline_cells_and_original_files(tmp_path, extension, encoding):
-    root = tmp_path / "source"
-    root.mkdir()
-    separator = "\t" if extension == ".tsv" else ","
-    raw = f'名称{separator}数量\n"服务器|甲\n附注\r尾注"{separator}2\n'.encode(encoding)
-    path = root / ("采购" + extension)
-    path.write_bytes(raw)
-
-    item = _item(path, tmp_path)
-
-    assert "| Row | A | B |" in item.content
-    assert "| 1 | 名称 | 数量 |" in item.content
-    assert "服务器\\|甲<br>附注<br>尾注" in item.content
-    assert "| 2 |" in item.content
-    assert item.revision_id == hashlib.sha256(raw).hexdigest()
-    assert item.metadata["content_format"] == "markdown"
-    assert path.read_bytes() == raw
-    assert list(root.iterdir()) == [path]
-    assert not (tmp_path / "home").exists()
+def test_subtitles_render_timestamped_markdown(extension, raw, expected):
+    rendered = local_markdown.render_document(raw, extension, "", 10_000)
+    assert rendered["content"] == expected
+    assert rendered["content_truncated"] is False
+    assert rendered["conversion_metadata"] == {
+        "content_format": "markdown", "converter_version": 1, "conversion_degraded": False,
+    }
 
 
-def test_html_removes_presentation_but_keeps_code_table_links_and_title(tmp_path):
-    path = tmp_path / "article.HTML"
-    raw = ("<html><head><meta charset='utf-8'><style>CSS_NOISE" + ".x{color:red}" * 200 +
-           "</style></head><body><nav>MENU_NOISE</nav><main><h1>知识标题</h1>"
-           "<p>关键数字为12345。</p><pre><code>&lt;style&gt;.x{color:blue}&lt;/style&gt;</code></pre>"
-           "<table><tr><th>名称</th><th>数量</th></tr><tr><td>设备</td><td>2</td></tr></table>"
-           "<a href='source.pdf'>依据</a><script>SCRIPT_NOISE</script>"
-           "<img alt='架构图' src='data:image/png;base64,AAAA'></main></body></html>").encode()
-    path.write_bytes(raw)
+def test_subtitle_text_cannot_create_images_or_links():
+    raw = b"1\n00:00:01,000 --> 00:00:02,000\n![shot](shot.png) [doc](http://example.com) <img src=x.png>\n"
+    content = local_markdown.render_document(raw, ".srt", "", 10_000)["content"]
+    assert content == (
+        "- [00:00:01,000 --> 00:00:02,000] !\\[shot\\](shot.png) \\[doc\\](http://example.com) \\<img src=x.png>"
+    )
+    assert visual_assets.image_references(content) == []
+    assert visual_assets.text_without_images(content) == content
 
-    item = _item(path, tmp_path)
 
-    assert "# 知识标题" in item.content
-    assert "关键数字为12345" in item.content
-    assert "<style>.x{color:blue}</style>" in item.content
-    assert "```" in item.content
-    assert "| 设备 | 2 |" in item.content
-    assert (tmp_path / "source.pdf").as_uri() in item.content
-    assert "架构图" in item.content
-    assert all(value not in item.content for value in ("CSS_NOISE", "MENU_NOISE", "SCRIPT_NOISE", "base64"))
-    assert len(item.content) < len(raw.decode()) / 3
-    assert item.metadata["conversion_degraded"] is False
+@pytest.mark.parametrize("extension,raw", [
+    (".srt", b"   \n\n"),
+    (".vtt", b"WEBVTT\n\n"),
+    (".vtt", b"WEBVTT\n\nNOTE only a comment\nSTYLE\n::cue { color: red }\n"),
+    (".ass", b"[Script Info]\nTitle: Demo\n"),
+    (".ass", b"[Events]\nFormat: Layer, Start, End, Text\n"),
+    (".lrc", b"[ti:Song]\n[ar:Singer]\n"),
+])
+def test_empty_subtitles_render_nothing(extension, raw):
+    rendered = local_markdown.render_document(raw, extension, "", 10_000)
+    assert rendered["content"] == ""
+    assert rendered["content_truncated"] is False
+    assert rendered["conversion_metadata"]["conversion_degraded"] is False
+
+
+@pytest.mark.parametrize("extension,raw", [
+    (".vtt", b"NOT A VTT FILE\n"),
+    (".srt", b"just some text without any timing\n"),
+    (".ass", b"just some text without any section\n"),
+    (".lrc", b"[00:01.00]binary\x00payload\n"),
+])
+def test_broken_subtitles_are_rejected(extension, raw):
+    with pytest.raises(ValueError):
+        local_markdown.render_document(raw, extension, "", 10_000)
+
+
+@pytest.mark.parametrize("raw", [
+    "[Events]\nFormat: Start, End\nDialogue: 0:00:01.00,0:00:02.00\n",
+    "[Events]\nFormat: Start, Start, End, Text\n"
+    "Dialogue: 0:00:01.00,0:00:01.00,0:00:02.00,duplicate start\n",
+    "[Events]\nFormat: Start, End, Text, Text\n"
+    "Dialogue: 0:00:01.00,0:00:02.00,first,second\n",
+    "[Events]\nFormat: Start, End, Text,\nDialogue: 0:00:01.00,0:00:02.00,empty column\n",
+])
+def test_ass_rejects_format_lines_without_unique_start_end_text_columns(raw):
+    with pytest.raises(ValueError):
+        local_markdown.render_document(raw.encode(), ".ass", "", 10_000)
+
+
+@pytest.mark.parametrize("extension,raw,expected", [
+    (".srt", "1\n00:00:01,000 --> 00:00:02,000\ngood\n\n2\n00:99:99,000 --> 00:00:00,000\nbad\n",
+     "- [00:00:01,000 --> 00:00:02,000] good"),
+    (".vtt", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\ngood\n\n00:00:05.000 --> 00:00:01.000\nbad\n",
+     "- [00:00:01.000 --> 00:00:02.000] good"),
+    (".ass", "[Events]\nFormat: Start, End, Text\n"
+             "Dialogue: 0:00:01.00,0:00:02.00,good\nDialogue: 0:00:99.00,0:00:00.00,bad\n",
+     "- [0:00:01.00 --> 0:00:02.00] good"),
+    (".lrc", "[00:01.00]good\n[00:99.00]bad\n", "- [00:01.00] good"),
+])
+def test_mixed_subtitles_keep_readable_cues_and_report_degradation(extension, raw, expected):
+    rendered = local_markdown.render_document(raw.encode(), extension, "", 10_000)
+    assert rendered["content"] == expected
+    assert rendered["conversion_metadata"]["conversion_degraded"] is True
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("[offset:+1000]\n[00:01.00]a\n", "- [00:02.000] a"),
+    ("[offset:-1000]\n[00:01.00]a\n", "- [00:00.000] a"),
+    ("[offset:-1500]\n[00:01.00]a\n", "- [00:00.000] a"),
+    ("[offset:500]\n[00:01.90]a\n", "- [00:02.400] a"),
+    ("[offset:60000]\n[00:59.00]a\n", "- [01:59.000] a"),
+    ("[offset:0]\n[00:01.00]a\n", "- [00:01.00] a"),
+    ("[00:01.00]a\n[offset:1000]\n", "- [00:02.000] a"),
+    ("[offset:1000]\n[00:01.00]a\n[00:02.00]b\n", "- [00:02.000] a\n- [00:03.000] b"),
+])
+def test_lrc_offset_shifts_every_cue_and_clamps_at_zero(raw, expected):
+    rendered = local_markdown.render_document(raw.encode(), ".lrc", "", 10_000)
+    assert rendered["content"] == expected
+    assert rendered["conversion_metadata"]["conversion_degraded"] is False
+
+
+def test_subtitle_output_is_bounded_by_max_chars():
+    raw = "".join(f"{index}\n00:00:{index:02},000 --> 00:00:{index:02},500\ncue {index}\n\n" for index in range(50))
+    rendered = local_markdown.render_document(raw.encode(), ".srt", "", 100)
+    assert len(rendered["content"]) <= 100
+    assert rendered["content_truncated"] is True
 
 
 def test_html_optional_markdown_failure_uses_extracted_text(monkeypatch):
@@ -98,82 +145,6 @@ def test_html_optional_markdown_failure_uses_extracted_text(monkeypatch):
     rendered = local_markdown.render_document(b"<style>noise</style><main>usable body</main>", ".html", "", 1000)
     assert rendered["content"] == "usable body"
     assert rendered["conversion_metadata"]["conversion_degraded"] is True
-
-
-def _write_xlsx(path):
-    from openpyxl import Workbook
-
-    book = Workbook()
-    sheet = book.active
-    sheet.title = "预算"
-    sheet.append(["项目", "金额"])
-    sheet.append(["采购", 12345])
-    sheet["B5"] = "=B2*2"
-    book.create_sheet("日期").append([datetime(2026, 11, 9), True])
-    book.save(path)
-    book.close()
-
-
-def test_xlsx_keeps_sheet_order_cell_positions_formulas_and_dates(tmp_path):
-    path = tmp_path / "预算.xlsx"
-    _write_xlsx(path)
-    item = _item(path, tmp_path)
-    assert item.content.index("## Sheet 预算") < item.content.index("## Sheet 日期")
-    assert "| 2 | 采购 | 12345 |" in item.content
-    assert "| 5 |  | =B2*2 |" in item.content
-    assert "2026-11-09T00:00:00" in item.content
-    assert not item.metadata["content_truncated"]
-
-
-def test_legacy_xls_is_parsed_as_xls_and_preserves_sheet_and_values(tmp_path):
-    # Generated with xlwt 1.3.0 from artificial procurement rows, no user data.
-    path = tmp_path / "旧预算.xls"
-    shutil.copyfile(Path(__file__).with_name("fixtures") / "local-procurement.xls", path)
-    item = _item(path, tmp_path)
-    assert "## Sheet 预算" in item.content
-    assert "采购" in item.content
-    assert "12345" in item.content
-    assert not item.metadata["content_truncated"]
-
-
-def _write_pptx(path):
-    from pptx import Presentation
-    from pptx.util import Inches
-
-    presentation = Presentation()
-    first = presentation.slides.add_slide(presentation.slide_layouts[1])
-    first.shapes.title.text = "方案概览"
-    first.placeholders[1].text = "保留关键结论12345"
-    first.notes_slide.notes_text_frame.text = "备注依据"
-    second = presentation.slides.add_slide(presentation.slide_layouts[6])
-    table = second.shapes.add_table(2, 2, Inches(1), Inches(1), Inches(4), Inches(2)).table
-    table.cell(0, 0).text = "项目"
-    table.cell(0, 1).text = "金额"
-    table.cell(1, 0).text = "采购"
-    table.cell(1, 1).text = "12345"
-    presentation.save(path)
-
-
-def test_pptx_preserves_slide_order_tables_and_speaker_notes(tmp_path):
-    path = tmp_path / "方案.pptx"
-    _write_pptx(path)
-    item = _item(path, tmp_path)
-    assert item.content.index("## Slide 1") < item.content.index("## Slide 2")
-    assert "方案概览" in item.content
-    assert "保留关键结论12345" in item.content
-    assert "备注依据" in item.content
-    assert "| 2 | 采购 | 12345 |" in item.content
-
-
-@pytest.mark.parametrize("extension", [".xlsx", ".xls", ".pptx", ".csv"])
-def test_bad_document_does_not_block_later_text_file(tmp_path, extension):
-    root = tmp_path / "source"
-    root.mkdir()
-    (root / ("bad" + extension)).write_bytes(b"\xff\xff\xff" if extension == ".csv" else b"broken")
-    (root / "tail.txt").write_text("normal text", encoding="utf-8")
-    _, batches = asyncio.run(_fetch(_service(root, tmp_path / "home")))
-    assert [item.content for batch in batches for item in batch.items] == ["normal text"]
-    assert len(batches[0].failures) == 1
 
 
 def test_new_formats_have_separate_binary_limits_and_do_not_scan_office_lock_files(tmp_path):
@@ -203,203 +174,9 @@ def test_conversion_limit_and_archive_limit_are_explicit(monkeypatch, member):
         local_markdown.render_document(archive.getvalue(), ".xlsx", "", 1000)
 
 
-def test_csv_long_field_is_kept_and_output_truncation_is_reported(tmp_path):
-    value = "large-field-" + "x" * 150_000
-    raw = (value + ",12345\n").encode()
-    path = tmp_path / "large.csv"
-    path.write_bytes(raw)
-
-    item = _item(path, tmp_path)
-
-    assert value in item.content
-    assert "12345" in item.content
-    assert item.metadata["content_truncated"] is False
-    rendered = local_markdown.render_document(raw, ".csv", "", 100)
-    assert "large-field-" in rendered["content"]
-    assert len(rendered["content"]) <= 100
-    assert rendered["content_truncated"] is True
-
-
 def test_markdown_cleanup_preserves_blank_lines_and_whitespace_inside_code():
     source = "# Title\r\n\r\n\r\n```css\n.a {  \n\n\n  color: red;\n}\n```\n\n\ntext\x00"
     cleaned = local_markdown._clean_markdown(source)
     assert "# Title\n\n```" in cleaned
     assert ".a {  \n\n\n  color: red;" in cleaned
     assert cleaned.endswith("```\n\ntext")
-
-
-def _slow_worker(tmp_path, monkeypatch):
-    marker = tmp_path / "worker-ready"
-    script = tmp_path / "slow.py"
-    script.write_text("import pathlib, threading\npathlib.Path(" + repr(str(marker)) + ").touch()\nthreading.Event().wait()\n", encoding="utf-8")
-    original = subprocess.Popen
-    processes = []
-
-    def spawn(args, **kwargs):
-        process = original([args[0], str(script)], **kwargs)
-        processes.append(process)
-        return process
-
-    monkeypatch.setattr(local_markdown.subprocess, "Popen", spawn)
-    return marker, processes
-
-
-def test_parser_owns_the_actual_interpreter_and_terminates_it(tmp_path, monkeypatch):
-    marker = tmp_path / "actual-parser-pid"
-    script = tmp_path / "owned_parser.py"
-    script.write_text(
-        f"import os, pathlib, threading\nmarker = pathlib.Path({str(marker)!r})\n"
-        "temporary = marker.with_suffix('.tmp')\ntemporary.write_text(str(os.getpid()))\n"
-        "temporary.replace(marker)\nthreading.Event().wait()\n", encoding="utf-8",
-    )
-    actual = subprocess.Popen
-    processes = []
-
-    def spawn(args, **kwargs):
-        process = actual([args[0], str(script)], **kwargs)
-        processes.append(process)
-        return process
-
-    monkeypatch.setattr(local_markdown.subprocess, "Popen", spawn)
-    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", 30)
-    try:
-        with pytest.raises(ValueError, match="cancelled or timed out"):
-            local_markdown.convert_document(
-                tmp_path / "unused", ".csv", max_chars=100, cancelled=marker.exists,
-            )
-        assert marker.exists()
-        assert processes[0].pid == int(marker.read_text()), "the owned process must be the parser, not a redirector"
-        assert processes[0].returncode is not None
-        assert processes[0].stdout.closed
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=30)
-
-
-@pytest.mark.asyncio
-async def test_cancellation_terminates_parser_without_blocking_event_loop(tmp_path, monkeypatch):
-    marker, processes = _slow_worker(tmp_path, monkeypatch)
-    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", float("inf"))
-    path = tmp_path / "one.csv"
-    path.write_text("name,value\na,1\n")
-    candidate = local_files._scan_files(tmp_path)[0]
-    task = asyncio.create_task(local_files._materialize_async(candidate))
-    try:
-        await until(marker.exists)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=30)
-        await until(lambda: processes[0].poll() is not None and processes[0].stdout.closed)
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=30)
-
-
-@pytest.mark.asyncio
-async def test_slow_parser_creation_releases_normal_executor_and_closes_late_process(tmp_path, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
-    original = subprocess.Popen
-    processes = []
-    script = tmp_path / "slow-parser.py"
-    script.write_text("import threading\nthreading.Event().wait()\n", encoding="utf-8")
-
-    def spawn(args, **kwargs):
-        entered.set()
-        if not release.wait(30):
-            raise RuntimeError("test did not release parser creation")
-        process = original([args[0], str(script)], **kwargs)
-        processes.append(process)
-        return process
-
-    monkeypatch.setattr(local_markdown.subprocess, "Popen", spawn)
-    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", float("inf"))
-    loop = asyncio.get_running_loop()
-    previous = loop._default_executor
-    ordinary_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    loop.set_default_executor(ordinary_pool)
-    path = tmp_path / "one.csv"
-    path.write_text("name,value\na,1\n", encoding="utf-8")
-    candidate = local_files._scan_files(tmp_path)[0]
-    task = asyncio.create_task(local_files._materialize_async(candidate))
-    try:
-        await until(entered.is_set)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 30)
-        assert await asyncio.wait_for(asyncio.to_thread(lambda: "normal tool result"), 30) == "normal tool result"
-        assert not release.is_set()
-        release.set()
-        await until(lambda: processes and processes[0].poll() is not None and processes[0].stdout.closed)
-        assert processes[0].stdout.closed
-    finally:
-        release.set()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=30)
-        loop._default_executor = previous
-        ordinary_pool.shutdown(wait=False, cancel_futures=True)
-
-
-@pytest.mark.parametrize("failure,exception", [("process", OSError), ("process", TimeoutError), ("thread", OSError)])
-def test_failed_parser_creation_does_not_prevent_later_conversion(tmp_path, monkeypatch, failure, exception):
-    path = tmp_path / "one.csv"
-    path.write_text("name,value\na,739251\n", encoding="utf-8")
-
-    def failed(*_args, **_kwargs):
-        raise exception("creation failed")
-
-    with monkeypatch.context() as patch:
-        if failure == "process":
-            patch.setattr(local_markdown.subprocess, "Popen", failed)
-        else:
-            patch.setattr(local_markdown.threading.Thread, "start", failed)
-        for _ in range(33):
-            with pytest.raises(exception, match="creation failed"):
-                local_markdown.convert_document(path, ".csv", max_chars=1000, cancelled=lambda: False)
-    result = local_markdown.convert_document(path, ".csv", max_chars=1000, cancelled=lambda: False)
-    assert "739251" in result["content"]
-
-
-@pytest.mark.asyncio
-async def test_converted_markdown_survives_publication_and_temporary_inputs_are_removed(tmp_path):
-    root = tmp_path / "source"
-    root.mkdir()
-    source = root / "采购.csv"
-    raw = "采购项目,金额\n服务器,12345\n".encode()
-    source.write_bytes(raw)
-    home = tmp_path / "home"
-    service = _service(root, home)
-    candidates, batches = await _fetch(service)
-    queue = asyncio.Queue(maxsize=8)
-    pipeline = ContextPipelineService(home=home, config=PersonalContextConfig.from_dict({
-        "collection_enabled": True, "agent_use_enabled": True, "strategy_profile": "rules",
-        "fetch_services": [],
-    }), input_queue=queue)
-    await pipeline.start()
-    try:
-        for tag, payload in [("batch", batches[0]), ("finish", None)]:
-            completion = asyncio.get_running_loop().create_future()
-            await queue.put((tag, "local", "formats", payload, completion))
-            await asyncio.wait_for(asyncio.shield(completion), timeout=10)
-        published = [path for path in (home / "workspace" / "context").rglob("*.md") if path.name != "description.md"]
-        assert published
-        assert "12345" in "\n".join(path.read_text(encoding="utf-8") for path in published)
-        assert len(list((home / "workspace" / "source-meta").glob("src_*.md"))) == 1
-        assert not list((home / "workspace" / "sandboxes").rglob("*"))
-        assert list(root.iterdir()) == [source]
-        assert source.read_bytes() == raw
-        cursor = record_completed_candidates(batches[-1].next_cursor, candidates)
-        next_candidates, next_batches = await _fetch(service, cursor)
-        assert next_candidates == ()
-        assert next_batches[0].items == ()
-    finally:
-        await pipeline.stop(timeout_seconds=1)

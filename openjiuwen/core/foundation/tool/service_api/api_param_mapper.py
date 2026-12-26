@@ -1,9 +1,9 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 from enum import Enum
-from typing import Dict, Any, Optional, Type
+from typing import Any, Dict, Optional, Type
 
-from openai import BaseModel
+from pydantic import BaseModel
 
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 

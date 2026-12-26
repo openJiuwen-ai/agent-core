@@ -13,8 +13,10 @@ from typing import (
     Optional,
 )
 
+from openjiuwen.agent_teams._member_io import MemberPreparationCancelled
 from openjiuwen.agent_teams.spawn.inprocess_handle import InProcessSpawnHandle
 from openjiuwen.core.common.logging import team_logger
+from openjiuwen.harness.schema.deep_agent_spec import supports_member_preparation
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.agent.team_agent import TeamAgent
@@ -84,7 +86,13 @@ async def inprocess_spawn(
     # resolver instances (one L1/L3 authority and one token pool per team),
     # and it must precede configure for the same reason as above.
     team_agent.share_swarmflow_with(teammate)
-    teammate.configure(spec, ctx)
+    if supports_member_preparation(getattr(spec, "build_context", None)):
+        try:
+            await teammate.configure_async(spec, ctx)
+        except asyncio.CancelledError as exc:
+            raise MemberPreparationCancelled() from exc
+    else:
+        teammate.configure(spec, ctx)
     harness = teammate.resources.harness
     binding = None
     track_checkpoint = track_approval_checkpoint or approval_checkpoint is not None

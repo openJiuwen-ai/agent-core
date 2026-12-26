@@ -320,7 +320,7 @@ ReActAgent 配置类，提供链式配置方法。
 
 **ReActAgentConfig**，self，支持链式调用。
 
-### configure_model_client(provider: str, api_key: str, api_base: str, model_name: str, verify_ssl: bool = False) -> 'ReActAgentConfig'
+### configure_model_client(provider: str, api_key: str, api_base: str, model_name: str, verify_ssl: bool = True, *, ssl_cert: str | None = None) -> 'ReActAgentConfig'
 
 配置模型客户端，用于 LLM 初始化。
 
@@ -330,7 +330,8 @@ ReActAgent 配置类，提供链式配置方法。
 * **api_key**(str)：API 密钥。
 * **api_base**(str)：API 基础 URL。
 * **model_name**(str)：模型名称。
-* **verify_ssl**(bool，可选)：是否验证 SSL。默认值：`False`。
+* **verify_ssl**(bool，可选)：是否验证 SSL。默认值：`True`。
+* **ssl_cert**(str，可选)：`SAFE_CERT_DIR` 内的额外 PEM CA 证书束。
 
 **返回**：
 

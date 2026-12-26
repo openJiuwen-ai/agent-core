@@ -88,6 +88,7 @@ class CLIConfig:
         workspace: Agent workspace directory for rail state
             (memory, todo, skills, etc.).
         verbose: Enable verbose logging.
+        ssl_cert: Optional CA bundle path for model connections.
     """
 
     provider: str = "OpenAI"
@@ -100,6 +101,7 @@ class CLIConfig:
     cwd: str = field(default_factory=os.getcwd)
     workspace: str = field(default_factory=_default_workspace)
     verbose: bool = False
+    ssl_cert: str | None = None
 
     def validate(self) -> None:
         """Validate configuration values.
@@ -123,6 +125,13 @@ class CLIConfig:
             raise ValueError(
                 f"max_iterations={self.max_iterations} must be >= 1."
             )
+        if self.ssl_cert is not None:
+            if not isinstance(self.ssl_cert, str) or not self.ssl_cert.strip():
+                raise ValueError("OPENJIUWEN_SSL_CERT must point to a CA bundle file.")
+            cert = Path(self.ssl_cert).expanduser()
+            if not cert.is_file():
+                raise ValueError("OPENJIUWEN_SSL_CERT must point to a CA bundle file.")
+            self.ssl_cert = str(cert.resolve())
 
 
 def _int_setting(value: object, *, option: str) -> int:
@@ -222,6 +231,7 @@ def load_config(
             or _default_workspace()
         ),
         verbose=verbose,
+        ssl_cert=os.getenv("OPENJIUWEN_SSL_CERT") or settings.get("sslCert"),
     )
     cfg.validate()
     return cfg

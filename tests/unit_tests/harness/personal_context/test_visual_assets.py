@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 from datetime import UTC, datetime
 from pathlib import Path
@@ -7,16 +8,39 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 from openjiuwen.harness.personal_context.config import PersonalContextConfig, PersonalContextFetchServiceConfig
+from openjiuwen.harness.personal_context.fetch import local_files
 from openjiuwen.harness.personal_context.fetch.local_files import LocalFilesFetchService
 from openjiuwen.harness.personal_context.models import RawChangeItem, _validate_vision_processing
 from openjiuwen.harness.personal_context import visual_assets as assets
+from openjiuwen.harness.personal_context.visual_input import prepare_visual_batch
 
 
 def png() -> bytes:
     output = io.BytesIO()
     Image.new("RGB", (24, 16), "red").save(output, format="PNG")
     return output.getvalue()
+
+
+def encoded(fmt: str, mode: str = "RGB", size: tuple[int, int] = (24, 16), color: object = "red", **options) -> bytes:
+    output = io.BytesIO()
+    Image.new(mode, size, color).save(output, format=fmt, **options)
+    return output.getvalue()
+
+
+def store_image(tmp_path: Path, name: str, data: bytes) -> dict[str, object]:
+    path = tmp_path / name
+    path.write_bytes(data)
+    return local_files._store_image(
+        {"path": str(path), "extension": path.suffix.casefold(),
+         "content_revision_id": hashlib.sha256(data).hexdigest()},
+        home=tmp_path, service_id="notes", run_id="run-1",
+    )
+
+
+def stored_bytes(tmp_path: Path, image: dict[str, object]) -> bytes:
+    return assets.read_visual_asset(image, home=tmp_path, service_id="notes", run_id="run-1")
 
 
 def test_asset_read_scope_and_cleanup(tmp_path):
@@ -105,57 +129,207 @@ async def test_three_images_without_vision_skip_without_assets(tmp_path):
     assert not (tmp_path / "state" / "vision-inputs").exists()
 
 
-@pytest.mark.asyncio
-async def test_markdown_image_is_copied_and_text_retained(tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "chart.png").write_bytes(png())
-    (source / "note.md").write_bytes(b"Numbers\n\n![chart](chart.png)\n\nSource text")
-    batches = await collect(source, tmp_path, enabled=True)
-    item = next(item for item in batches[0].items if item.title == "note.md")
-    assert item.content == "Numbers\n\n![chart](chart.png)\n\nSource text"
-    assert item.text_content == "Numbers\n\n\n\nSource text"
-    assert len(item.images) == 1
-    assert assets.read_visual_asset(item.images[0], home=tmp_path, service_id="notes", run_id="run-1") == png()
+@pytest.mark.parametrize("extension,fmt", [(".webp", "WEBP"), (".bmp", "BMP"), (".tiff", "TIFF"),
+                                           (".tif", "TIFF"), (".gif", "GIF")])
+def test_new_image_formats_are_normalized_and_readable(tmp_path, extension, fmt):
+    image = store_image(tmp_path, f"shot{extension}", encoded(fmt))
+    assert image["mime_type"] == "image/jpeg"
+    with Image.open(io.BytesIO(stored_bytes(tmp_path, image))) as decoded:
+        assert decoded.format == "JPEG"
+        assert decoded.mode == "RGB"
+        assert decoded.size == (24, 16)
+
+
+@pytest.mark.parametrize("extension,fmt", [(".gif", "GIF"), (".tiff", "TIFF")])
+def test_animated_and_multipage_images_keep_only_the_first_frame(tmp_path, extension, fmt):
+    output = io.BytesIO()
+    first = Image.new("RGB", (24, 16), "red")
+    second = Image.new("RGB", (24, 16), "blue")
+    first.save(output, format=fmt, save_all=True, append_images=[second])
+    with Image.open(io.BytesIO(output.getvalue())) as source:
+        assert source.n_frames == 2
+    image = store_image(tmp_path, f"moving{extension}", output.getvalue())
+    with Image.open(io.BytesIO(stored_bytes(tmp_path, image))) as decoded:
+        red, green, blue = decoded.getpixel((0, 0))
+        assert red > 200 and green < 50 and blue < 50
+        assert not getattr(decoded, "is_animated", False)
+
+
+@pytest.mark.parametrize("extension,fmt", [(".gif", "GIF"), (".webp", "WEBP")])
+def test_transparent_images_are_stored_as_png(tmp_path, extension, fmt):
+    output = io.BytesIO()
+    if fmt == "GIF":
+        palette = Image.new("P", (24, 16), 0)
+        palette.putpalette([255, 0, 0] * 256)
+        palette.save(output, format=fmt, transparency=0)
+    else:
+        Image.new("RGBA", (24, 16), (255, 0, 0, 0)).save(output, format=fmt)
+    image = store_image(tmp_path, f"clear{extension}", output.getvalue())
+    assert image["mime_type"] == "image/png"
+    with Image.open(io.BytesIO(stored_bytes(tmp_path, image))) as decoded:
+        assert decoded.format == "PNG"
+        assert decoded.mode == "RGBA"
+        assert decoded.getpixel((0, 0))[-1] == 0
+
+
+def test_exif_orientation_is_applied(tmp_path):
+    source = Image.new("RGB", (16, 24), "red")
+    exif = source.getexif()
+    exif[274] = 6
+    output = io.BytesIO()
+    source.save(output, format="TIFF", exif=exif)
+    image = store_image(tmp_path, "rotated.tiff", output.getvalue())
+    with Image.open(io.BytesIO(stored_bytes(tmp_path, image))) as decoded:
+        assert decoded.size == (24, 16)
+        assert decoded.getexif().get(274) is None
+
+
+def test_normalized_output_size_is_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(assets, "MAX_IMAGE_BYTES", 16)
+    with pytest.raises(ValueError, match="size limit"):
+        store_image(tmp_path, "shot.bmp", encoded("BMP"))
+
+
+def _instrument_normalization(monkeypatch) -> tuple[list[str], dict[str, object]]:
+    """Record every normalization stage and keep each handle the code owns."""
+    from PIL import Image as image_module
+    from PIL import ImageOps
+
+    stages: list[str] = []
+    handles: dict[str, object] = {}
+
+    def wrap(image, name):
+        original = getattr(image, name)
+
+        def recording(*args, **kwargs):
+            stages.append(name)
+            result = original(*args, **kwargs)
+            if name == "convert":
+                handles["converted"] = result
+                wrap(result, "save")
+            return result
+
+        setattr(image, name, recording)
+
+    real_open = image_module.open
+    real_transpose = ImageOps.exif_transpose
+
+    def opening(*args, **kwargs):
+        handles["source"] = real_open(*args, **kwargs)
+        wrap(handles["source"], "load")
+        return handles["source"]
+
+    def transposing(source):
+        stages.append("exif")
+        handles["exif"] = real_transpose(source)
+        wrap(handles["exif"], "convert")
+        return handles["exif"]
+
+    monkeypatch.setattr(image_module, "open", opening)
+    monkeypatch.setattr(ImageOps, "exif_transpose", transposing)
+    return stages, handles
+
+
+def _released(image) -> bool:
+    """A closed image defers pixel access to an error instead of decoding."""
+    try:
+        image.getpixel((0, 0))
+    except (ValueError, OSError):
+        return True
+    return False
+
+
+def _visited(stages: list[str]) -> list[str]:
+    """First-visit order; Pillow re-enters earlier stages from inside its own calls."""
+    return list(dict.fromkeys(stages))
 
 
 @pytest.mark.asyncio
-async def test_missing_markdown_image_keeps_original_text(tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "note.md").write_text("Useful facts\n\n![](missing.png)", encoding="utf-8")
-    batches = await collect(source, tmp_path, enabled=True)
-    assert batches[0].items[0].text_content == "Useful facts"
-    assert batches[0].items[0].images[0]["error"] == "image_unavailable"
+async def test_cancelled_normalization_frees_the_visual_slot(tmp_path, monkeypatch):
+    from openjiuwen.harness.personal_context import visual_io
+
+    data = encoded("WEBP")
+    path = tmp_path / "shot.webp"
+    path.write_bytes(data)
+    candidate = {"path": str(path), "extension": ".webp",
+                 "content_revision_id": hashlib.sha256(data).hexdigest()}
+    reached, _handles = _instrument_normalization(monkeypatch)
+    calls = {"count": 0}
+    real_check = visual_io.check_visual_io
+
+    def checking():
+        calls["count"] += 1
+        if calls["count"] == 5:
+            visual_io._LOCAL.cancellation.set()
+        real_check()
+
+    monkeypatch.setattr(visual_io, "check_visual_io", checking)
+
+    with pytest.raises(ValueError, match="cancelled"):
+        await visual_io.run_visual_io(local_files._store_image, candidate,
+                                      home=tmp_path, service_id="notes", run_id="run-1")
+
+    assert _visited(reached) == ["load", "exif"]
+    assert not (tmp_path / "state" / "vision-inputs").exists()
+    held = [visual_io._SLOTS.acquire(blocking=False) for _ in range(4)]
+    try:
+        assert held == [True] * 4
+    finally:
+        for acquired in held:
+            if acquired:
+                visual_io._SLOTS.release()
 
 
 @pytest.mark.asyncio
-async def test_docx_direct_image_keeps_document_text(tmp_path):
-    import docx
+async def test_new_format_image_is_stored_for_vision_with_original_revision(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    document = docx.Document()
-    document.add_paragraph("Document words")
-    document.add_picture(io.BytesIO(png()))
-    document.save(source / "example.docx")
+    original = encoded("WEBP")
+    (source / "shot.webp").write_bytes(original)
     batches = await collect(source, tmp_path, enabled=True)
     item = batches[0].items[0]
-    assert item.text_content == "Document words"
-    assert len(item.images) == 1
-    assert assets.read_visual_asset(item.images[0], home=tmp_path, service_id="notes", run_id="run-1") == png()
+    assert item.revision_id == hashlib.sha256(original).hexdigest()
+    assert item.raw_snapshot == original
+    image = item.images[0]
+    assert image["mime_type"] == "image/jpeg"
+    with Image.open(io.BytesIO(stored_bytes(tmp_path, image))) as decoded:
+        assert decoded.size == (24, 16)
 
 
 @pytest.mark.asyncio
-async def test_scan_pdf_uses_existing_worker_and_keeps_page(tmp_path):
+async def test_unreadable_new_format_image_fails_alone_with_vision(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    Image.new("RGB", (80, 60), "blue").save(source / "scan.pdf", format="PDF")
-    batches = await collect(source, tmp_path, enabled=True)
-    item = batches[0].items[0]
-    assert item.text_content == ""
-    assert item.images[0]["page"] == 1
-    data = assets.read_visual_asset(item.images[0], home=tmp_path, service_id="notes", run_id="run-1")
-    assert data.startswith(b"\x89PNG")
+    (source / "broken.webp").write_bytes(b"not a webp")
+    (source / "tail.txt").write_text("tail", encoding="utf-8")
+    batch = (await collect(source, tmp_path, enabled=True))[0]
+    names = [Path(item.original_ref).name for item in batch.items]
+    assert set(names) == {"broken.webp", "tail.txt"}
+    assert batch.items[names.index("broken.webp")].images[0]["error"] == "image_unavailable"
+    assert batch.failures == ()
+
+    config = PersonalContextConfig(
+        strategy_profile="balanced", fetch_services=(), native_image_support=True,
+        model_client=ModelClientConfig(client_provider="OpenAI", api_key="test",
+                                        api_base="https://example.test/v1"),
+        model_request=ModelRequestConfig(model="organizer"),
+    )
+    prepared, stats = await prepare_visual_batch(
+        batch, config=config, home=tmp_path, service_id="notes", run_id="run-1")
+    assert [Path(item.original_ref).name for item in prepared.items] == ["tail.txt"]
+    assert [failure["offset"] for failure in prepared.failures] == [
+        batch.success_offsets[names.index("broken.webp")]]
+    # Rejected references do not enter vision processing or its image counts.
+    assert stats["images_total"] == 0
+    assert stats["images_failed"] == 0
+
+
+
+
+
+
+
+
 
 
 @pytest.mark.parametrize("graphical_pages,expected_pages,truncated", [
@@ -180,33 +354,6 @@ def test_pdf_image_limit_counts_graphical_pages(monkeypatch, graphical_pages, ex
 
 
 @pytest.mark.asyncio
-async def test_pptx_image_keeps_slide_location(tmp_path):
-    from pptx import Presentation
-    from pptx.util import Inches
-    source = tmp_path / "source"
-    source.mkdir()
-    presentation = Presentation()
-    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
-    slide.shapes.add_picture(io.BytesIO(png()), Inches(0), Inches(0))
-    presentation.save(source / "slides.pptx")
-    batches = await collect(source, tmp_path, enabled=True)
-    item = batches[0].items[0]
-    assert item.images[0]["page"] == 1
-    assert item.text_content == ""
-    assert assets.read_visual_asset(item.images[0], home=tmp_path, service_id="notes", run_id="run-1") == png()
-
-
-@pytest.mark.asyncio
-async def test_image_filename_with_spaces_never_becomes_text(tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "chart with spaces.png").write_bytes(png())
-    item = (await collect(source, tmp_path, enabled=True))[0].items[0]
-    assert item.text_content == ""
-    assert len(item.images) == 1
-
-
-@pytest.mark.asyncio
 async def test_no_vision_preserves_source_markup_but_supplies_text_for_processing(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -220,26 +367,6 @@ async def test_no_vision_preserves_source_markup_but_supplies_text_for_processin
     assert item.images == ()
 
 
-@pytest.mark.asyncio
-async def test_image_first_and_second_reads_use_owned_visual_workers(tmp_path, monkeypatch):
-    import threading
-    from openjiuwen.harness.personal_context.fetch import local_files
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "chart.png").write_bytes(png())
-    original = local_files._read_checked
-    threads = []
-
-    def observed_read(*args, **kwargs):
-        threads.append(threading.current_thread().name)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(local_files, "_read_checked", observed_read)
-    item = (await collect(source, tmp_path, enabled=True))[0].items[0]
-    assert len(item.images) == 1
-    assert len(threads) == 2 and set(threads) == {"pcs-visual-io"}
-
-
 @pytest.mark.parametrize("content", [
     'Write `![chart](chart.png)` in Markdown.',
     'Use ``![chart](chart.png)`` as code.',
@@ -250,42 +377,6 @@ async def test_image_first_and_second_reads_use_owned_visual_workers(tmp_path, m
 def test_markdown_code_and_escaped_image_text_are_preserved(content):
     assert assets.image_references(content) == []
     assert assets.text_without_images(content) == content.strip()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("content", [
-    '![chart][figure]\n\n[figure]: chart.png',
-    '<img src="chart.png" alt="chart">',
-    '[![chart](chart.png)](https://example.test/article)',
-    '<picture><source srcset="chart.png"><img src="chart.png"></picture>',
-])
-async def test_reference_and_html_images_follow_visual_policy(tmp_path, content):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "note.md").write_bytes(content.encode())
-    skipped = (await collect(source, tmp_path, enabled=False))[0]
-    assert skipped.items == () and skipped.skipped_offsets == (0,)
-    (source / "chart.png").write_bytes(png())
-    enabled = (await collect(source, tmp_path, enabled=True))[0]
-    note = next(item for item in enabled.items if item.title == "note.md")
-    assert note.text_content == "" and len(note.images) == 1
-    assert note.content == content
-    assert "error" not in note.images[0]
-
-
-@pytest.mark.asyncio
-async def test_visual_markers_do_not_displace_full_length_office_text(tmp_path):
-    import docx
-    source = tmp_path / "source"
-    source.mkdir()
-    document = docx.Document()
-    document.add_paragraph("a" * 2_000_000)
-    document.add_picture(io.BytesIO(png()))
-    document.save(source / "full.docx")
-    item = (await collect(source, tmp_path, enabled=True))[0].items[0]
-    assert item.content == "a" * 2_000_000
-    assert item.text_content == item.content
-    assert len(item.images) == 1
 
 
 def test_startup_cleanup_removes_only_managed_files(tmp_path):

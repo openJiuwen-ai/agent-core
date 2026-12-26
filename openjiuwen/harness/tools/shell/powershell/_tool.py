@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import (
     Any,
     AsyncIterator,
@@ -15,10 +17,14 @@ from typing import (
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
-from openjiuwen.core.foundation.tool.base import Tool
+from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig
+from openjiuwen.core.single_agent.tool_runtime import background_request_value, current_tool_execution
 from openjiuwen.core.sys_operation import SysOperation
+from openjiuwen.core.sys_operation.managed_shell import managed_shell_scope, supports_managed_shell
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.shell._windows_elevation import observe_elevation
+from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.tools.shell.powershell._output import (
     CommandOutput,
     render_partial_on_failure,
@@ -42,6 +48,9 @@ from openjiuwen.harness.tools.filesystem import (
 )
 
 
+_CALL_TIMEOUT_GRACE_SECONDS = 30
+
+
 @dataclass(frozen=True)
 class _PowerShellInputs:
     """Parsed and clamped inputs for a PowerShellTool invocation."""
@@ -49,13 +58,16 @@ class _PowerShellInputs:
     command: str
     timeout: int
     workdir: str
-    background: bool
+    run_in_background: bool
     max_output_chars: int
     description: str
 
 
 class PowerShellTool(Tool):
     """PowerShell command executor with truncation, permissions, and security checks."""
+
+    background_request_parameter = "run_in_background"
+    background_request_alias = "background"
 
     def __init__(
             self,
@@ -67,7 +79,10 @@ class PowerShellTool(Tool):
             agent_id: Optional[str] = None,
             **_kwargs: Any,
     ) -> None:
-        super().__init__(build_tool_card("powershell", "PowerShellTool", language, agent_id=agent_id))
+        card = build_tool_card("powershell", "PowerShellTool", language, agent_id=agent_id)
+        if supports_managed_shell(operation):
+            card.background = ToolBackgroundConfig(allow_background=True, allow_auto_background=True)
+        super().__init__(card)
         self._operation = operation
         self._permission = PermissionConfig(
             mode=PermissionMode(permission_mode),
@@ -111,17 +126,29 @@ class PowerShellTool(Tool):
         max_chars = max(200, max_chars)
         return max(200, min(value, max_chars))
 
-    @staticmethod
-    def _parse_inputs(inputs: Dict[str, Any]) -> _PowerShellInputs:
+    def _parse_inputs(self, inputs: Dict[str, Any]) -> _PowerShellInputs:
         """Parse and clamp tool inputs."""
         return _PowerShellInputs(
             command=(inputs.get("command") or "").strip(),
-            timeout=PowerShellTool._resolve_timeout(inputs.get("timeout", 300)),
+            timeout=self._resolve_timeout(inputs.get("timeout", 300)),
             workdir=inputs.get("workdir", ""),
-            background=bool(inputs.get("background", False)),
-            max_output_chars=PowerShellTool._resolve_max_output_chars(inputs.get("max_output_chars", 20000)),
+            run_in_background=bool(background_request_value(self, inputs)),
+            max_output_chars=self._resolve_max_output_chars(inputs.get("max_output_chars", 20000)),
             description=inputs.get("description", ""),
         )
+
+    def get_call_timeout(self, inputs: dict[str, Any], *, default_timeout: float) -> float:
+        """Allow the foreground command budget plus process cleanup time."""
+        if background_request_value(self, inputs):
+            return default_timeout
+        timeout = self._resolve_timeout(inputs.get("timeout", 300))
+        return float(timeout + _CALL_TIMEOUT_GRACE_SECONDS)
+
+    def get_background_timeout(self, inputs: dict[str, Any]) -> float | None:
+        """Return the command budget only for the owned local backend."""
+        if supports_managed_shell(self._operation):
+            return self._resolve_timeout(inputs.get("timeout", 300))
+        return None
 
     def _build_history_path(self, session: Any) -> str:
         from openjiuwen.core.sys_operation.cwd import get_agent_history_root
@@ -139,20 +166,31 @@ class PowerShellTool(Tool):
         if not p.command:
             return ToolOutput(success=False, error="command cannot be empty")
 
-        current_cwd = get_cwd()
+        execution = current_tool_execution(self.card)
+        current_cwd = execution.cwd if execution is not None else get_cwd()
         resolved_cwd = p.workdir or current_cwd
+        if execution is not None and p.workdir:
+            resolved_cwd = str(Path(current_cwd) / Path(p.workdir).expanduser())
 
         if os.getenv("OPENJIUWEN_BASH_STRICT") == "1":
             guard = self._guard(p)
             if guard is not None:
                 return guard
 
+        observation = await observe_elevation(
+            self._operation, p.command, cwd=resolved_cwd, timeout=p.timeout,
+            background=p.run_in_background, shell_type="powershell",
+        )
+        if observation is not None:
+            return observation
+
         warning = get_destructive_warning(p.command)
 
         if p.description:
             sys_operation_logger.debug("PowerShellTool: %s - %s", p.description, p.command)
 
-        if p.background:
+        # Preserve the old PID-only contract when no managed execution is attached.
+        if p.run_in_background and execution is None:
             res = await self._operation.shell().execute_cmd_background(
                 p.command,
                 cwd=resolved_cwd,
@@ -160,7 +198,8 @@ class PowerShellTool(Tool):
             )
             if res.code != StatusCode.SUCCESS.code:
                 return ToolOutput(success=False, error=res.message)
-            return ToolOutput(success=True, data={"pid": res.data.pid, "status": "started"})
+            return BackgroundShellOutput(success=True, data={"pid": res.data.pid, "status": "started"},
+                                         ownership_receipt=getattr(res.data, "ownership_receipt", None))
 
         # ── pre-execution: record explicit Remove-Item targets ────
         _session = get_current_session()
@@ -171,13 +210,18 @@ class PowerShellTool(Tool):
             if ps_targets:
                 await _record_rm_targets_before_deletion(_history_path, ps_targets, self._operation)
 
-        res = await self._operation.shell().execute_cmd(
-            p.command,
-            cwd=resolved_cwd,
-            timeout=p.timeout,
-            shell_type="powershell",
-        )
+        shell = self._operation.shell()
+        scope = managed_shell_scope(shell, execution.shell) if execution is not None else nullcontext()
+        with scope:
+            res = await shell.execute_cmd(
+                p.command,
+                cwd=resolved_cwd,
+                timeout=p.timeout,
+                shell_type="powershell",
+            )
         if res.code != StatusCode.SUCCESS.code:
+            if execution is not None and not execution.shell.keeps_foreground_output:
+                return ToolOutput(success=False, error=res.message)
             # A post-launch failure (e.g. timeout) still carries output collected
             # before the kill in res.data; surface it instead of dropping it.
             partial = None
@@ -207,6 +251,14 @@ class PowerShellTool(Tool):
         # ── post-execution: cross-reference history for missed deletions ──
         if _history_path is not None and not meaning.is_error:
             await _detect_and_record_deletions(_history_path)
+
+        if execution is not None and not execution.shell.keeps_foreground_output:
+            excerpt, _ = execution.shell.excerpt()
+            return ToolOutput(
+                success=not meaning.is_error,
+                data={"content": excerpt},
+                error=(meaning.message or f"Command exited with code {exit_code}") if meaning.is_error else None,
+            )
 
         content, is_error = render_tool_content(
             CommandOutput(
@@ -249,6 +301,14 @@ class PowerShellTool(Tool):
             if guard is not None:
                 yield guard
                 return
+
+        observation = await observe_elevation(
+            self._operation, p.command, cwd=resolved_cwd, timeout=p.timeout,
+            background=p.run_in_background, shell_type="powershell",
+        )
+        if observation is not None:
+            yield observation
+            return
 
         warning = get_destructive_warning(p.command)
 

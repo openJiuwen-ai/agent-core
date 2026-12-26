@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import replace
 from pathlib import Path
@@ -18,10 +19,12 @@ from openjiuwen.symphony.config import RetrievalConfig
 from openjiuwen.symphony.discovery import CapabilityCandidate, SkillDCICommandResult, SkillFS, read_fingerprints
 from openjiuwen.symphony.discovery.directory_toolkit import CapabilitySearchOptions, _CapabilityDirectory
 from openjiuwen.symphony.discovery.skillfs import (
-    _UNSET_SNAPSHOT, SkillIndexSnapshot, VisibleSkillNames, capture_index_snapshot, project_index_snapshot,
+    _UNSET_SNAPSHOT, SkillIndexSnapshot, VisibleSkillNames, capture_index_snapshot,
+    estimate_candidate_tokens, project_index_snapshot,
 )
 from openjiuwen.symphony.inventory import DirectoryInventory, RuntimeStorage, expert_manifest_path
 from openjiuwen.symphony.shared.fingerprint import FingerprintService
+from openjiuwen.symphony.shared.storage import run_artifact_io
 
 
 class TreeEngine:
@@ -128,7 +131,6 @@ class TreeEngine:
 
     async def build(self, *, force=False, progress=None, prepare_artifact=None,
                     capability_directories=None, disabled_capability_ids=None, source_by_id=None):
-        self._check(write=True)
         if self._task is not None and not self._task.done():
             raise RuntimeError("A Symphony tree build is already running")
         from openjiuwen.symphony.model_bridge import _bind_model_to_loop
@@ -180,7 +182,11 @@ class TreeEngine:
 
         worker = None
         try:
-            records, _ = await asyncio.to_thread(
+            # Reserve the task before yielding for the first storage lock.
+            await run_artifact_io(self._check, write=True)
+            if self._cancel.is_set():
+                raise asyncio.CancelledError
+            records, _ = await run_artifact_io(
                 self._build_records, capability_directories, disabled_capability_ids, source_by_id,
             )
             if not records:
@@ -198,13 +204,15 @@ class TreeEngine:
                 finally:
                     self._fingerprint_task = None
             toolkit = self._toolkit(records=records, model=_bind_model_to_loop(self.model, loop))
-            before = self._status(toolkit)["counts"]
+            before = (await run_artifact_io(self._status, toolkit))["counts"]
+            if self._cancel.is_set():
+                raise asyncio.CancelledError
             worker = asyncio.create_task(asyncio.to_thread(
                 toolkit.build_index, force=force, progress_callback=report,
                 cancel_token=self._cancel, prepare_artifact=prepare,
             ))
             result = await asyncio.shield(worker)
-            status = self._status(toolkit)
+            status = await run_artifact_io(self._status, toolkit)
             operation = (result.get("data", {}).get("build") or {}).get("operation")
             if operation == "build" or not result.get("success"):
                 before["reused_count"] = 0
@@ -222,12 +230,17 @@ class TreeEngine:
     def status(self, *, build_id=None, capability_directories=None, disabled_capability_ids=None, source_by_id=None):
         if not self.config.enabled:
             return {"enabled": False, "status": "disabled", "build_id": "", "version": "",
-                    "index_exists": False, "counts": {}, "diagnostics": []}
+                    "index_exists": False, "counts": {}, "diagnostics": [], "build_supported": False}
         self._check()
         records, errors = self._build_records(
             capability_directories, disabled_capability_ids, source_by_id, allow_partial=True,
         )
         status = self._status(self._toolkit(records=records), build_id=build_id)
+        estimated = estimate_candidate_tokens(
+            (item.worker_id.partition(":")[2] if self._storage.scoped else item.worker_id, item.description)
+            for item in records
+        )
+        status["build_supported"] = estimated >= self.config.prompt.candidate_budget_tokens
         if errors:
             status["fresh"] = False
             status["diagnostics"].extend(error.to_dict() for error in errors)
@@ -253,9 +266,15 @@ class TreeEngine:
         return {**result, "build_id": result["version"], "diagnostics": []}
 
     async def cancel_build(self, *, build_id=None):
-        self._check()
-        if build_id and self._status(self._toolkit())["build_id"] != build_id:
-            return self.status(build_id=build_id)
+        owner = self._task
+
+        def matches_owner():
+            self._check()
+            return not build_id or self._status(self._toolkit())["build_id"] == build_id
+
+        matches = await run_artifact_io(matches_owner)
+        if not matches or self._task is not owner:
+            return await run_artifact_io(self.status, build_id=build_id)
         self._cancel.set()
         if self._fingerprint_task is not None:
             self._fingerprint_task.cancel()
@@ -264,7 +283,13 @@ class TreeEngine:
                 await asyncio.shield(self._task)
             except asyncio.CancelledError:
                 pass
-        return self.status(build_id=build_id)
+        return await run_artifact_io(self.status, build_id=build_id)
+
+    @contextmanager
+    def search_initialization(self) -> Iterator[None]:
+        """Share physical scans across synchronous bindings of one new session."""
+        with self._inventory.skill_scan_scope():
+            yield
 
     def bind_search(
         self, *,

@@ -11,6 +11,7 @@ from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from openjiuwen.harness.personal_context._organization import diagnostic_detail_is_safe
 from openjiuwen.harness.personal_context._run_token_usage_store import valid_usage_summary
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -54,6 +55,23 @@ def _validate_capacity_maintenance(value: object) -> None:
     for key in counts & value.keys():
         if type(value[key]) is not int or value[key] < 0:
             raise ValueError("invalid capacity maintenance count")
+
+
+def _validate_collection_coverage(value: object) -> None:
+    if not isinstance(value, dict) or set(value) - {"speech_configuration_required"} != {
+        "pending_items", "incomplete_lanes",
+    }:
+        raise ValueError("invalid collection coverage")
+    if "speech_configuration_required" in value and not isinstance(value["speech_configuration_required"], bool):
+        raise ValueError("invalid speech configuration state")
+    pending = value["pending_items"]
+    if isinstance(pending, bool) or not isinstance(pending, int) or pending < 0:
+        raise ValueError("invalid deferred item count")
+    lanes = value["incomplete_lanes"]
+    if not isinstance(lanes, list) or len(lanes) > 24 or any(
+        not isinstance(lane, str) or not re.fullmatch(r"[a-z_]{1,64}", lane) for lane in lanes
+    ):
+        raise ValueError("invalid incomplete lanes")
 
 
 def _validate_vision_processing(value: object) -> None:
@@ -145,14 +163,27 @@ class PersonalContextStatus(BaseModel):
         cls,
         value: dict[str, dict[str, object]],
     ) -> dict[str, dict[str, object]]:
+        optional_fields = {
+            "capacity_maintenance", "token_usage", "vision_processing",
+            "collection_coverage", "phase", "collection_audit",
+        }
         for service_id, progress in value.items():
-            if not service_id or set(progress) - {"capacity_maintenance", "token_usage", "vision_processing"} not in (
+            if not service_id or set(progress) - optional_fields not in (
                 _FETCH_RUN_PROGRESS_FIELDS,
                 _FETCH_RUN_PROGRESS_FIELDS | _FETCH_RUN_RESULT_FIELDS,
             ):
                 raise ValueError("fetch run progress has an invalid shape")
+            if "phase" in progress and progress["phase"] not in {
+                "queued", "processing", "organizing", "validating", "committing", "reviewing",
+                "repairing_1", "reviewing_1", "repairing_2", "reviewing_2",
+            }:
+                raise ValueError("fetch run progress has an invalid phase")
+            if "collection_audit" in progress and progress["collection_audit"] not in {"completed", "incomplete"}:
+                raise ValueError("fetch run progress has an invalid collection audit status")
             if "capacity_maintenance" in progress:
                 _validate_capacity_maintenance(progress["capacity_maintenance"])
+            if "collection_coverage" in progress:
+                _validate_collection_coverage(progress["collection_coverage"])
             if "vision_processing" in progress:
                 _validate_vision_processing(progress["vision_processing"])
             if progress["service_id"] != service_id:
@@ -202,13 +233,15 @@ class PersonalContextStatus(BaseModel):
             if not isinstance(item_errors, (list, tuple)) or len(item_errors) > 20:
                 raise ValueError("fetch run progress item_errors must be a bounded list")
             for item_error in item_errors:
-                if not isinstance(item_error, Mapping) or set(item_error) != {
+                if not isinstance(item_error, Mapping) or set(item_error) - {"detail"} != {
                     "item_ref",
                     "code",
                     "message",
                     "failed_at",
                 }:
                     raise ValueError("fetch run progress item_error has an invalid shape")
+                if "detail" in item_error and not diagnostic_detail_is_safe(item_error["detail"]):
+                    raise ValueError("fetch run progress item_error detail must be a bounded diagnostic")
                 code = item_error["code"]
                 if isinstance(code, bool) or not isinstance(code, int):
                     raise ValueError("fetch run progress item_error code must be an integer")
@@ -236,8 +269,12 @@ class PersonalContextStatus(BaseModel):
                 if percent != 100:
                     raise ValueError("succeeded fetch run progress must be 100 percent")
             elif run_state == "partial_succeeded":
-                if completed == 0 or failed == 0 or completed + failed != total:
-                    raise ValueError("partial fetch run progress requires completed and failed items")
+                coverage = progress.get("collection_coverage", {})
+                deferred = coverage.get("pending_items") or coverage.get("incomplete_lanes")
+                partial_result = completed > 0 and (failed > 0 or deferred)
+                deferred_only = total == 0 and deferred
+                if completed + failed != total or not (partial_result or deferred_only):
+                    raise ValueError("partial fetch run progress requires mixed outcomes or deferred coverage")
                 if percent != 100:
                     raise ValueError("partial fetch run progress must be 100 percent")
             if run_state == "idle":

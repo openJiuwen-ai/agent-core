@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -21,7 +22,10 @@ from opentelemetry.trace import Span
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.call_scope import get_current_llm_call_id
 from openjiuwen.extensions.observability.semconv import (
+    DEFAULT_EXECUTION_SUBJECT_ID,
+    GEN_AI_CONVERSATION_ID,
     GEN_AI_OPERATION_NAME,
+    OJ_EXECUTION_SUBJECT_ID,
     OJ_SPAN_FORCED_CLOSE,
     OJ_SPAN_FORCED_CLOSE_REASON,
     OJ_TRACE_FORCED_CLOSE,
@@ -521,13 +525,196 @@ _root_registry: dict[str, Span] = {}
 _root_registry_lock = threading.RLock()
 _execution_subject_request_sequences: dict[tuple[str, str], int] = {}
 _execution_subject_request_sequence_lock = threading.Lock()
-_trajectory_sequence_epoch = uuid.uuid4().hex
+_trajectory_subject_epochs: dict[tuple[str, str], str] = {}
 _trajectory_subject_sequences: dict[tuple[str, str], int] = {}
 _trajectory_subject_states: dict[
     tuple[str, str],
     tuple[str, tuple[tuple[str, str], ...]],
 ] = {}
 _trajectory_subject_state_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class TrajectoryExecution:
+    """Identify one execution of a trajectory subject."""
+
+    session_id: str
+    subject_id: str
+    token: str
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """Return the trajectory subject key."""
+        return self.session_id, self.subject_id
+
+
+@dataclass
+class _TrajectoryExecutionState:
+    execution: TrajectoryExecution
+    producers: int = 0
+    finished: bool = False
+    preserve_window: bool = False
+
+
+_trajectory_executions: dict[tuple[str, str], _TrajectoryExecutionState] = {}
+_trajectory_execution: ContextVar[TrajectoryExecution | None] = ContextVar("trajectory_execution", default=None)
+_suppressed_trajectory_keys: ContextVar[frozenset[tuple[str, str]]] = ContextVar(
+    "suppressed_trajectory_keys",
+    default=frozenset(),
+)
+
+
+def begin_trajectory_execution(session_id: str, subject_id: str) -> TrajectoryExecution:
+    """Register an execution before it can produce trajectory events."""
+    execution = TrajectoryExecution(_normalize_session_id(session_id), subject_id, uuid.uuid4().hex)
+    with _trajectory_subject_state_lock:
+        _trajectory_executions[execution.key] = _TrajectoryExecutionState(execution)
+    return execution
+
+
+def claim_trajectory_execution(session_id: str, subject_id: str) -> TrajectoryExecution | None:
+    """Claim an unowned subject and report conflicts without replacing its owner."""
+    execution = TrajectoryExecution(_normalize_session_id(session_id), subject_id, uuid.uuid4().hex)
+    with _trajectory_subject_state_lock:
+        if execution.key not in _trajectory_executions:
+            _trajectory_executions[execution.key] = _TrajectoryExecutionState(execution)
+            return execution
+    logger.warning(
+        "Trajectory window claim rejected for session %s, subject %s: execution already owns the window",
+        execution.session_id,
+        execution.subject_id,
+    )
+    return None
+
+
+def is_trajectory_execution_active(execution: TrajectoryExecution) -> bool:
+    """Return whether the execution still owns the subject and can accept producers."""
+    with _trajectory_subject_state_lock:
+        state = _trajectory_executions.get(execution.key)
+        return state is not None and state.execution == execution and not state.finished
+
+
+def current_trajectory_execution() -> TrajectoryExecution | None:
+    """Return the execution bound to this producer."""
+    return _trajectory_execution.get()
+
+
+def is_trajectory_subject_suppressed(key: tuple[str, str]) -> bool:
+    """Return whether the active scope suppresses writes for this subject."""
+    return key in _suppressed_trajectory_keys.get()
+
+
+def _release_trajectory_execution_locked(state: _TrajectoryExecutionState) -> None:
+    key = state.execution.key
+    if state.finished and not state.producers and _trajectory_executions.get(key) is state:
+        _trajectory_executions.pop(key, None)
+        if not state.preserve_window:
+            _trajectory_subject_states.pop(key, None)
+            _trajectory_subject_sequences.pop(key, None)
+            _trajectory_subject_epochs.pop(key, None)
+
+
+def finish_trajectory_execution(execution: TrajectoryExecution, *, preserve_window: bool = False) -> None:
+    """Finish an execution, optionally keeping its window for a recorder rebuild."""
+    with _trajectory_subject_state_lock:
+        state = _trajectory_executions.get(execution.key)
+        if state is not None and state.execution == execution:
+            state.finished = True
+            state.preserve_window |= preserve_window
+            _release_trajectory_execution_locked(state)
+
+
+def _retain_trajectory_producer(execution: TrajectoryExecution) -> _TrajectoryExecutionState | None:
+    with _trajectory_subject_state_lock:
+        state = _trajectory_executions.get(execution.key)
+        if state is not None and state.execution == execution and not state.finished:
+            state.producers += 1
+            return state
+    return None
+
+
+def _leave_trajectory_producer(state: _TrajectoryExecutionState) -> None:
+    with _trajectory_subject_state_lock:
+        state.producers -= 1
+        _release_trajectory_execution_locked(state)
+
+
+def track_trajectory_task(task: asyncio.Task[Any]) -> TrajectoryExecution | None:
+    """Retain the current execution until the background task exits and return its token."""
+    execution = current_trajectory_execution()
+    if execution is None:
+        return None
+    state = _retain_trajectory_producer(execution)
+    if state is None:
+        return None
+    task.add_done_callback(lambda _: _leave_trajectory_producer(state))
+    return execution
+
+
+@contextmanager
+def trajectory_producer(
+    execution: TrajectoryExecution | None,
+    *,
+    inherit: bool = True,
+    suppress_key: tuple[str, str] | None = None,
+) -> Iterator[None]:
+    """Bind a producer, optionally isolating a rejected or unbound scheduler round."""
+    if execution is None and inherit and suppress_key is None:
+        yield
+        return
+    state = _retain_trajectory_producer(execution) if execution is not None else None
+    binding = _trajectory_execution.set(execution)
+    suppression = None
+    if suppress_key is not None:
+        suppression = _suppressed_trajectory_keys.set(_suppressed_trajectory_keys.get() | {suppress_key})
+    try:
+        yield
+    finally:
+        # An abandoned async iterator can be finalized in a different context.
+        with suppress(ValueError):
+            if suppression is not None:
+                _suppressed_trajectory_keys.reset(suppression)
+            _trajectory_execution.reset(binding)
+        if state is not None:
+            _leave_trajectory_producer(state)
+
+
+@contextmanager
+def standalone_trajectory_execution(session_id: str) -> Iterator[None]:
+    """Own a direct ReAct invocation when no outer runtime owns its window."""
+    root = get_current_agent_span() or get_root_span(session_id=session_id)
+    if root is None:
+        yield
+        return
+    key = (
+        str(root.attributes.get(GEN_AI_CONVERSATION_ID) or session_id),
+        str(root.attributes.get(OJ_EXECUTION_SUBJECT_ID) or DEFAULT_EXECUTION_SUBJECT_ID),
+    )
+    if is_trajectory_subject_suppressed(key):
+        yield
+        return
+    current = current_trajectory_execution()
+    if current is not None and current.key == key and is_trajectory_execution_active(current):
+        yield
+        return
+    execution = claim_trajectory_execution(*key)
+    try:
+        with trajectory_producer(execution, suppress_key=key if execution is None else None):
+            yield
+    finally:
+        if execution is not None:
+            finish_trajectory_execution(execution)
+
+
+def _trajectory_write_allowed_locked(key: tuple[str, str]) -> bool:
+    if is_trajectory_subject_suppressed(key):
+        return False
+    execution = current_trajectory_execution()
+    state = _trajectory_executions.get(key)
+    if execution is None or execution.key != key:
+        return state is None
+    return state is not None and state.execution == execution and (not state.finished or state.producers > 0)
+
 # One subject's compaction operations, in the order they were first seen, so
 # every attempt of one operation reports the same number.
 _context_compaction_numbers: dict[tuple[str, str], dict[str, int]] = {}
@@ -632,7 +819,7 @@ def advance_context_window(
     subject_id: str,
     window_id: str,
     messages: list[dict[str, Any]],
-) -> tuple[str, int, str | None, list[dict[str, Any]], bool]:
+) -> tuple[str, int, str | None, list[dict[str, Any]], bool] | None:
     """Atomically advance one subject's canonical context-window state.
 
     Occurrence identity is the message_id carried by each canonical message.
@@ -647,10 +834,11 @@ def advance_context_window(
         for message in messages
     )
     with _trajectory_subject_state_lock:
+        if not _trajectory_write_allowed_locked(key):
+            return None
         previous = _trajectory_subject_states.get(key)
         is_epoch_baseline = previous is None
-        sequence_epoch = _trajectory_sequence_epoch
-        sequence = _next_trajectory_subject_sequence_locked(key)
+        sequence_epoch, sequence = _next_trajectory_subject_position_locked(key)
         base_window_id = previous[0] if previous is not None else None
         before = previous[1] if previous is not None else ()
 
@@ -699,18 +887,23 @@ def advance_context_window(
         return sequence_epoch, sequence, base_window_id, delta, is_epoch_baseline
 
 
-def next_trajectory_subject_position(*, session_id: str, subject_id: str) -> tuple[str, int]:
+def next_trajectory_subject_position(*, session_id: str, subject_id: str) -> tuple[str, int] | None:
     """Allocate one epoch-scoped sequence shared by every v2 event kind."""
     key = (_normalize_session_id(session_id), str(subject_id))
     with _trajectory_subject_state_lock:
-        sequence = _next_trajectory_subject_sequence_locked(key)
-        return _trajectory_sequence_epoch, sequence
+        if not _trajectory_write_allowed_locked(key):
+            return None
+        return _next_trajectory_subject_position_locked(key)
 
 
-def _next_trajectory_subject_sequence_locked(key: tuple[str, str]) -> int:
+def _next_trajectory_subject_position_locked(key: tuple[str, str]) -> tuple[str, int]:
+    epoch = _trajectory_subject_epochs.get(key)
+    if epoch is None:
+        epoch = uuid.uuid4().hex
+        _trajectory_subject_epochs[key] = epoch
     sequence = _trajectory_subject_sequences.get(key, 0) + 1
     _trajectory_subject_sequences[key] = sequence
-    return sequence
+    return epoch, sequence
 
 
 def set_root_span(span: Span, *, session_id: str | None = None) -> None:
@@ -1107,8 +1300,6 @@ def pop_any_tool_span() -> Span | None:
 
 def reset_state() -> None:
     """Reset all per-task span trackers. Used by tests between cases."""
-    global _trajectory_sequence_epoch
-
     clear_root_span()
     _current_agent_span.set(None)
     _tool_span_map.set({})
@@ -1119,9 +1310,10 @@ def reset_state() -> None:
     with _execution_subject_request_sequence_lock:
         _execution_subject_request_sequences.clear()
     with _trajectory_subject_state_lock:
-        _trajectory_sequence_epoch = uuid.uuid4().hex
+        _trajectory_subject_epochs.clear()
         _trajectory_subject_sequences.clear()
         _trajectory_subject_states.clear()
+        _trajectory_executions.clear()
     with _context_compaction_number_lock:
         _context_compaction_numbers.clear()
 

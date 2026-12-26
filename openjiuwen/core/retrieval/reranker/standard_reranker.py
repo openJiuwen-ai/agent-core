@@ -117,5 +117,12 @@ class StandardReranker(Reranker):
                 error_msg="input to reranker must be either list[str | Document]",
             )
         headers = self._request_headers()
-        params = self._request_params(query=query, documents=documents, top_n=len(documents), instruct=instruct)
+        request_kwargs = {
+            "top_n": len(documents),
+            **(kwargs or {}),
+            "query": query,
+            "documents": documents,
+            "instruct": instruct,
+        }
+        params = self._request_params(**request_kwargs)
         return headers, params

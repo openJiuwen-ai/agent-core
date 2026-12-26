@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any, Literal, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.security.path_checker import is_sensitive_path
@@ -27,9 +28,11 @@ Provider = Literal[
     "browser_bookmarks",
     "zhihu_reader",
     "toutiao_reader",
+    "bilibili",
     "rss_feed",
 ]
 
+_MAX_FETCH_SERVICES_PER_PROVIDER = 20
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WINDOWS_SENSITIVE_PATH = re.compile(r"^[a-z]:\\windows\\(?:system32|syswow64|system)(?:\\|$)", re.IGNORECASE)
 _REPOSITORY_RESOURCES = ("readme", "issues", "pull_requests", "commits", "code")
@@ -300,6 +303,16 @@ def _normalize_service_source(provider: str, source: object) -> dict[str, Any]:
             raise ValueError("profile_url must be a Toutiao profile homepage URL")
         return {"profile_url": profile_url}
 
+    if provider == "bilibili":
+        if set(raw) != {"profile_url"}:
+            raise ValueError("bilibili source must contain only profile_url")
+        text = _non_empty_text(raw["profile_url"], name="profile_url")
+        parsed = urlsplit(text)
+        if (parsed.scheme != "https" or parsed.netloc.casefold() != "space.bilibili.com"
+                or not re.fullmatch(r"/[1-9][0-9]{0,19}(?:/(?:upload/video|upload/article|dynamic))?/?", parsed.path)):
+            raise ValueError("profile_url must be a Bilibili UP homepage URL")
+        return {"profile_url": f"https://space.bilibili.com/{parsed.path.split('/')[1]}"}
+
     if provider == "rss_feed":
         if set(raw) != {"feed_url"}:
             raise ValueError("rss_feed source must contain only feed_url")
@@ -310,7 +323,9 @@ def _normalize_service_source(provider: str, source: object) -> dict[str, Any]:
 
 def _normalize_credentials(provider: str, credentials: object) -> dict[str, str]:
     raw = _mapping(credentials, name="credentials")
-    if provider in {"local_files", "feishu", "browser_bookmarks", "zhihu_reader", "toutiao_reader", "rss_feed"}:
+    if provider in {
+        "local_files", "feishu", "browser_bookmarks", "zhihu_reader", "toutiao_reader", "rss_feed", "bilibili",
+    }:
         if raw:
             raise ValueError(f"{provider} does not accept credentials")
         return {}
@@ -365,6 +380,9 @@ class PersonalContextConfig(BaseModel):
     collection_enabled: bool = False
     agent_use_enabled: bool = False
     strategy_profile: Literal["rules", "balanced", "agent"]
+    maintenance_enabled: bool = Field(default=False, strict=True)
+    maintenance_max_directories: int = Field(default=5, strict=True, ge=1, le=50)
+    maintenance_max_documents: int = Field(default=50, strict=True, ge=1, le=500)
     max_context_size_mb: int = Field(default=50, strict=True, ge=10, le=10000)
     max_pages_per_directory: int = Field(
         default=DEFAULT_MAX_PAGES_PER_DIRECTORY,
@@ -399,15 +417,17 @@ class PersonalContextConfig(BaseModel):
             if not isinstance(config, dict):
                 raise TypeError("PersonalContext configuration must be a dictionary")
             result = cls.model_validate(deepcopy(config))
-        except BaseError:
+        except Exception as exc:
+            message = "invalid PersonalContext configuration"
+            details = None
+            if isinstance(exc, ValidationError) and exc.error_count() == 1:
+                # Only expose the known limit error, never raw configuration or credentials.
+                error = exc.errors(include_input=False)[0]
+                if error["type"] == "fetch_service_limit" and not error["loc"]:
+                    message = error["msg"]
+                    details = {"reason": error["type"], **error["ctx"]}
             safe_error = build_error(
-                StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID,
-                error_msg="invalid PersonalContext configuration",
-            )
-        except Exception:
-            safe_error = build_error(
-                StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID,
-                error_msg="invalid PersonalContext configuration",
+                StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID, error_msg=message, details=details,
             )
         if safe_error is not None:
             raise safe_error from None
@@ -419,6 +439,7 @@ class PersonalContextConfig(BaseModel):
         if not isinstance(value, Mapping):
             return value
         copied = deepcopy(dict(value))
+        copied.setdefault("maintenance_enabled", copied.get("strategy_profile") == "agent")
         services = copied.get("fetch_services")
         if isinstance(services, (list, tuple)):
             copied["fetch_services"] = sorted(
@@ -433,10 +454,21 @@ class PersonalContextConfig(BaseModel):
         if len(service_ids) != len(set(service_ids)):
             raise ValueError("fetch_services service_id values must be unique")
         provider_counts: dict[str, int] = {}
+        bilibili_profiles: set[str] = set()
         for service in self.fetch_services:
+            if service.provider == "bilibili":
+                profile = service.source["profile_url"]
+                if profile in bilibili_profiles:
+                    raise ValueError("a Bilibili UP profile may define only one fetch service")
+                bilibili_profiles.add(profile)
             provider_counts[service.provider] = provider_counts.get(service.provider, 0) + 1
-            if provider_counts[service.provider] > 20:
-                raise ValueError(f"{service.provider} may define at most 20 fetch services")
+            if provider_counts[service.provider] > _MAX_FETCH_SERVICES_PER_PROVIDER:
+                count = sum(item.provider == service.provider for item in self.fetch_services)
+                raise PydanticCustomError(
+                    "fetch_service_limit",
+                    "{provider} may define at most {limit} fetch services (got {count})",
+                    {"provider": service.provider, "count": count, "limit": _MAX_FETCH_SERVICES_PER_PROVIDER},
+                )
         has_client = self.model_client is not None
         if self.vision_model_request is not None and self.vision_model_client is None:
             raise ValueError("vision_model_request requires vision_model_client")

@@ -16,10 +16,12 @@ from __future__ import annotations
 import asyncio
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Awaitable, Callable
 from typing import (
     TYPE_CHECKING,
+    Any,
+    Literal,
     Optional,
 )
 
@@ -57,6 +59,8 @@ from openjiuwen.agent_teams.runtime.dispatch import (
     decide_run_action,
 )
 from openjiuwen.agent_teams.runtime.metadata import (
+    clear_pending_model_remap,
+    merge_pending_model_remap,
     read_team_db_state,
     read_team_names_in_session,
     read_team_namespace,
@@ -89,6 +93,7 @@ from openjiuwen.core.session.agent_team import (
 from openjiuwen.core.session.checkpointer import CheckpointerFactory
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.harness_protocol.state import HarnessState
+from openjiuwen.harness.schema.deep_agent_spec import supports_member_preparation
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams import extensions as team_extensions
@@ -122,6 +127,47 @@ class TeamSessionReleaseInfo:
 _INTERRUPT_RESUME_BUSY_WAIT_SECONDS = 15.0
 _INTERRUPT_RESUME_UNOWNED_WAIT_SECONDS = 15.0
 _INTERRUPT_RESUME_RETRY_DELAY_SECONDS = 0.25
+# How often the model switch checks whether the rounds that were executing
+# when it started have ended.
+_MODEL_SWITCH_ROUND_WAIT_SECONDS = 0.5
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSwitchResult:
+    """Outcome of switching the session model of a pooled team in place."""
+
+    kind: Literal["switched", "busy", "failed"]
+    detail: str = ""
+
+
+def _agent_model(agent: object) -> object:
+    """Return the model an agent runs on: its allocated one, or else its role's."""
+    from openjiuwen.agent_teams.agent.team_agent import agent_model
+
+    return agent_model(agent)
+
+
+def _session_model_identity(model: object) -> tuple[str, str] | None:
+    """Return ``(model name, endpoint)`` of a member model config, or ``None``."""
+    from openjiuwen.agent_teams.agent.team_agent import session_model_identity
+
+    return session_model_identity(model)
+
+
+def _agent_label(agent: object) -> str:
+    """Return the name of an agent for a log line."""
+    return str(getattr(agent, "member_name", None) or "leader")
+
+
+def _switchable_in_place(agent: object) -> bool:
+    """Return whether ``agent`` runs on a harness whose model can be replaced.
+
+    External CLI members and a leader on an external harness run on another
+    kind of runtime. It cannot replace its model, so a team with such an
+    agent changes models only through a rebuild.
+    """
+    harness = getattr(agent, "harness", None)
+    return harness is None or callable(getattr(harness, "replace_model", None))
 
 
 def _member_round_in_flight(agent: object) -> bool:
@@ -189,6 +235,58 @@ def _wait_for_sibling_interrupt(leader: "TeamAgent", result: DeliverResult) -> b
     if result.reason != "interrupt_resume_unavailable":
         return False
     return _in_flight_teammate_may_own_answer(leader)
+
+
+def _advance_stream_activity_epoch(agent: object) -> tuple[tuple[str, int] | None, bool]:
+    """Advance the leader stream's activity epoch before admitting work.
+
+    Returns ``(epoch_token, cancelled_pending_idle)``, where
+    ``cancelled_pending_idle`` is ``True`` only when this call cancelled an
+    already-armed ``team.idle`` debounce timer.
+    """
+    controller = getattr(agent, "stream_controller", None)
+    advance = getattr(controller, "advance_activity_epoch", None)
+    if not callable(advance):
+        return None, False
+    had_pending_idle = bool(getattr(controller, "has_pending_team_idle", False))
+    token = advance()
+    if not isinstance(token, tuple) or len(token) != 2:
+        return None, False
+    stream_id, epoch = token
+    if isinstance(stream_id, str) and isinstance(epoch, int):
+        return (stream_id, epoch), had_pending_idle
+    return None, False
+
+
+def _reschedule_stream_idle_if_idle(agent: object) -> None:
+    """Re-arm the leader's idle debounce when an armed timer was cancelled."""
+    controller = getattr(agent, "stream_controller", None)
+    reschedule = getattr(controller, "reschedule_team_idle_if_idle", None)
+    if callable(reschedule):
+        reschedule()
+
+
+def _attach_activity_epoch(
+    result: DeliverResult,
+    epoch_token: tuple[str, int] | None,
+) -> DeliverResult:
+    """Stamp ``(stream_id, activity_epoch)`` onto a successful ``DeliverResult``."""
+    if not result.ok or epoch_token is None:
+        return result
+    return replace(result, stream_id=epoch_token[0], activity_epoch=epoch_token[1])
+
+
+def _payloads_wake_team_activity(payloads: list[InteractPayload]) -> bool:
+    """Return whether dispatching ``payloads`` can wake asynchronous team work."""
+    for item in payloads:
+        if isinstance(
+            item,
+            (GodViewMessage, OperatorMessage, HumanAgentMessage, HumanAgentToolCall),
+        ):
+            return True
+        if isinstance(item, GroupChatMessage) and bool(item.mentions):
+            return True
+    return False
 
 
 async def _admit_interactive_input(
@@ -306,6 +404,8 @@ class TeamRuntimeManager:
         self._pool: TeamRuntimePool = TeamRuntimePool()
         self._organization_runtime_manager: "OrganizationRuntimeManager | None" = None
         self._extension_bus: "ExtensionEventBusProtocol | None" = None
+        # One switch for a team at a time, by team name.
+        self._model_switch_locks: dict[str, asyncio.Lock] = {}
 
     @staticmethod
     def set_expert_catalog(catalog: "ExpertCatalog | None") -> None:
@@ -413,8 +513,21 @@ class TeamRuntimeManager:
             selection_changed = live_pool_signature != requested_pool_signature or (
                 (live_pool_signature or requested_pool_signature) and live_strategy != requested_strategy
             )
+            change_reason = "pool" if live_pool_signature != requested_pool_signature else "strategy"
+            if not selection_changed:
+                # The session's model can be switched while the team is paused,
+                # and the pool does not show it: selecting a single model keeps
+                # every configured endpoint in the pool. A paused leader still
+                # runs the model it was built on, so a different model for this
+                # request rebuilds it from the current selection.
+                from openjiuwen.agent_teams.agent.team_agent import requested_session_model
+
+                live_identity = _session_model_identity(_agent_model(pool_entry.agent))
+                requested_identity = _session_model_identity(requested_session_model(spec))
+                if live_identity and requested_identity and live_identity != requested_identity:
+                    selection_changed = True
+                    change_reason = "session_model"
             if selection_changed:
-                change_reason = "pool" if live_pool_signature != requested_pool_signature else "strategy"
                 team_logger.info(
                     "activate: model {} changed for paused team {}; rebuilding runtime",
                     change_reason,
@@ -475,6 +588,223 @@ class TeamRuntimeManager:
                 agent=activation.agent,
             )
         return activation
+
+    async def switch_model(
+        self,
+        team_name: str,
+        session_id: str,
+        spec: "TeamAgentSpec",
+        *,
+        on_model_replaced: Callable[["TeamAgent"], Awaitable[None]] | None = None,
+    ) -> ModelSwitchResult:
+        """Switch the session model of a running team without restarting it.
+
+        Switches for one team run one after the other: each one finds the
+        team as the previous one left it, and keeps the polls paused until
+        it has replaced the model.
+
+        Every agent that runs on the team's session model moves to the model
+        ``spec`` selects for the leader. The new model's clients are built
+        first, then the saved team state and the member rows change, then the
+        running agents. So when this raises, either nothing was changed or
+        every running agent still runs on its old model.
+
+        ``switched`` means the team runs on that model from now on. ``busy``
+        means an agent was waiting for the user's answer or approval; such a
+        round does not end by itself, so the switch does not wait for it. A
+        round that is merely executing is waited for: it ends on the agent's
+        current model, and the replacement happens between two rounds.
+        ``failed`` means the team cannot be switched in place; ``detail`` says
+        why. Nothing is changed in the last two cases. A team that is not
+        running in this process, a paused one for example, is not switched
+        here: the next ``activate`` builds it again on the requested model.
+        ``on_model_replaced`` runs for each replaced agent, so the host can
+        move parts of its own that depend on the model.
+        """
+        lock = self._model_switch_locks.setdefault(team_name, asyncio.Lock())
+        async with lock:
+            return await self._switch_model_alone(
+                team_name, session_id, spec, on_model_replaced=on_model_replaced
+            )
+
+    async def _switch_model_alone(
+        self,
+        team_name: str,
+        session_id: str,
+        spec: "TeamAgentSpec",
+        *,
+        on_model_replaced: Callable[["TeamAgent"], Awaitable[None]] | None,
+    ) -> ModelSwitchResult:
+        """``switch_model`` for one team; the caller holds the team's switch lock."""
+        from openjiuwen.agent_teams.agent.team_agent import requested_session_model
+
+        pool_entry = await self._pool.get(team_name)
+        if (
+            pool_entry is None
+            or pool_entry.current_session_id != session_id
+            or pool_entry.state != RuntimeState.RUNNING
+        ):
+            return ModelSwitchResult("failed", "the team is not running in this process")
+        leader = pool_entry.agent
+        live_identity = _session_model_identity(_agent_model(leader))
+        model = requested_session_model(spec)
+        identity = _session_model_identity(model)
+        if live_identity is None or identity is None or model is None:
+            return ModelSwitchResult("failed", "the team does not run on a single model")
+        if live_identity == identity:
+            return ModelSwitchResult("switched")
+
+        members: list["TeamAgent"] = []
+        for member_name, handle in leader.spawn_manager.spawned_handles.items():
+            if not getattr(handle, "is_alive", False):
+                continue
+            member = getattr(handle, "agent_ref", None)
+            if member is None:
+                return ModelSwitchResult("failed", f"member {member_name!r} runs in another process")
+            members.append(member)
+
+        agents = [leader, *members]
+        # Checked before anything is paused or changed.
+        for agent in agents:
+            if not _switchable_in_place(agent):
+                name = getattr(agent, "member_name", None) or "leader"
+                return ModelSwitchResult("failed", f"agent {name!r} runs on a third-party runtime")
+        polls_paused: list["TeamAgent"] = []
+        try:
+            # The polls are paused first, so that no poll wakes an agent
+            # before the replacement.
+            for agent in agents:
+                if await agent.coordination.pause_polls():
+                    polls_paused.append(agent)
+            outcome = self._refused_while_an_agent_waits_for_user(agents)
+            if outcome is None:
+                outcome = await self._wait_for_rounds(team_name, pool_entry, agents)
+            if outcome is not None:
+                return outcome
+            replaced = await self._switch_team_model(leader, members, model, live_identity[0], spec)
+        finally:
+            # Polls that were already paused, for a standby team for example,
+            # are left alone.
+            for agent in reversed(polls_paused):
+                await agent.coordination.resume_polls()
+        if on_model_replaced is not None:
+            for agent in replaced:
+                await on_model_replaced(agent)
+        # A member with unfinished work continues on the new model, as it does
+        # after a start: its board survey wakes it only if there is work for it.
+        for member in replaced[1:]:
+            await member.coordination.enqueue_initial_task_poll()
+        return ModelSwitchResult("switched")
+
+    @staticmethod
+    def _refused_while_an_agent_waits_for_user(agents: list["TeamAgent"]) -> ModelSwitchResult | None:
+        """Return ``busy`` when an agent's round is suspended until the user answers or approves something.
+
+        Such a round does not end by itself, so the switch does not wait for
+        it.
+        """
+        waiting = [agent for agent in agents if agent.has_pending_interrupt()]
+        if not waiting:
+            return None
+        team_logger.info(
+            "switch_model: an agent is waiting for the user, not switching: {}",
+            [_agent_label(agent) for agent in waiting],
+        )
+        return ModelSwitchResult("busy")
+
+    async def _wait_for_rounds(
+        self,
+        team_name: str,
+        pool_entry: "ActiveTeam",
+        agents: list["TeamAgent"],
+    ) -> ModelSwitchResult | None:
+        """Wait for the rounds that are executing when the switch starts.
+
+        A round that is already running ends on the agent's current model, for
+        example one that a poll started just before the polls were paused. No
+        further round starts that way meanwhile.
+
+        Returns:
+            ``None`` once no agent is executing. ``failed`` when the team
+            stopped running in this process while the switch waited.
+            ``busy`` when an agent comes to wait for the user.
+        """
+        waiting = self._executing(agents)
+        if not waiting:
+            return None
+        team_logger.info(
+            "switch_model: waiting for {} agent(s) to finish their round: {}",
+            len(waiting),
+            [_agent_label(agent) for agent in waiting],
+        )
+        while True:
+            await asyncio.sleep(_MODEL_SWITCH_ROUND_WAIT_SECONDS)
+            entry = await self._pool.get(team_name)
+            if entry is not pool_entry or entry.state != RuntimeState.RUNNING:
+                team_logger.info("switch_model: team {} stopped running while the switch waited for it", team_name)
+                return ModelSwitchResult("failed", "the team is not running in this process")
+            outcome = self._refused_while_an_agent_waits_for_user(agents)
+            if outcome is not None:
+                return outcome
+            if not self._executing(agents):
+                return None
+
+    @staticmethod
+    def _executing(agents: list["TeamAgent"]) -> list["TeamAgent"]:
+        """Return the agents that are executing a round."""
+        return [agent for agent in agents if _member_round_in_flight(agent)]
+
+    @staticmethod
+    async def _switch_team_model(
+        leader: "TeamAgent",
+        members: list["TeamAgent"],
+        model: Any,
+        old_name: str,
+        spec: "TeamAgentSpec",
+    ) -> list["TeamAgent"]:
+        """Move the leader and the members on ``old_name`` to ``model``.
+
+        Every agent must be idle. The new clients are built before anything
+        is changed, so an error there leaves the team as it is. Returns the
+        agents that were replaced, the leader first.
+        """
+        team_session = leader.session_manager.team_session
+        backend = leader.team_backend
+        if team_session is None or backend is None:
+            raise_error(
+                StatusCode.AGENT_TEAM_STATE_INVALID,
+                reason="the team has no session or backend to switch the model on",
+            )
+        team_name = backend.team_name
+        # The leader and the members on the team's model move. A member on a
+        # model of its own keeps that model.
+        replaced = [leader]
+        for member in members:
+            member_identity = _session_model_identity(_agent_model(member))
+            if member_identity is not None and member_identity[0] == old_name:
+                replaced.append(member)
+        # Everything that can fail happens before anything is changed.
+        clients = [model.build() for _ in replaced]
+        # Saved records first. A switch interrupted after this point is finished
+        # by a rebuild, which reads these records.
+        merge_pending_model_remap(team_session, team_name, old_name)
+        # A request that names no pool leaves the team's pool as it is.
+        leader.apply_session_model(model, old_name, pool=list(spec.model_pool) if spec.model_pool else None)
+        await backend.db.member.clear_member_model_refs_for_model(team_name, old_name)
+        clear_pending_model_remap(team_session, team_name)
+        leader.persist_team_state()
+        # Then the running agents. Only assignments are left, so this cannot
+        # stop halfway.
+        for agent, client in zip(replaced, clients):
+            agent.apply_member_model(model, client=client)
+        team_logger.info(
+            "switch_model: team {} moved from model {!r} to {!r}; {} agent(s) replaced",
+            team_name,
+            old_name,
+            _session_model_identity(model)[0],
+            len(replaced),
+        )
+        return replaced
 
     async def finalize(
         self,
@@ -864,9 +1194,15 @@ class TeamRuntimeManager:
                 ticket = await entry.interact_gate.admit()
                 if ticket is None:
                     return DeliverResult.failure("gate_closed")
+                epoch_token, cancelled_pending_idle = _advance_stream_activity_epoch(entry.agent)
                 try:
-                    return await _resume_interactive_input(entry.agent, payload, run_context=run_context)
+                    result = await _resume_interactive_input(entry.agent, payload, run_context=run_context)
+                    if result.ok:
+                        return _attach_activity_epoch(result, epoch_token)
+                    return result
                 finally:
+                    if cancelled_pending_idle:
+                        _reschedule_stream_idle_if_idle(entry.agent)
                     await entry.interact_gate.consume_done(ticket)
 
             return await _resume_interactive_input_when_ready(entry.agent, _attempt_interactive_input)
@@ -874,19 +1210,29 @@ class TeamRuntimeManager:
         ticket = await entry.interact_gate.admit()
         if ticket is None:
             return DeliverResult.failure("gate_closed")
+        epoch_token, cancelled_pending_idle = (
+            _advance_stream_activity_epoch(entry.agent)
+            if _payloads_wake_team_activity(payloads)
+            else (None, False)
+        )
         try:
             # Strict-match ``@<member>`` recipients against the live
             # roster once we hold the ticket. Unknown mentions are not
             # routing directives — they fold back into a no-mention
             # message for the leader / avatar instead of silently
             # writing a bus message to a non-existent member.
-            return await self.dispatch_payloads(
+            result = await self.dispatch_payloads(
                 entry.agent,
                 payloads,
                 entry=entry,
                 run_context=run_context,
             )
+            if result.ok:
+                return _attach_activity_epoch(result, epoch_token)
+            return result
         finally:
+            if cancelled_pending_idle:
+                _reschedule_stream_idle_if_idle(entry.agent)
             await entry.interact_gate.consume_done(ticket)
 
     async def deliver_organization_prompt(
@@ -1555,8 +1901,8 @@ class TeamRuntimeManager:
             return None
         return entry
 
+    @staticmethod
     async def _inspect_session(
-        self,
         spec: "TeamAgentSpec",
         team_session: AgentTeamSession,
         team_name: str,
@@ -1642,7 +1988,8 @@ class TeamRuntimeManager:
         await bridge.start()
         return bridge
 
-    async def _stop_monitor_event_bridge(self, entry: ActiveTeam) -> None:
+    @staticmethod
+    async def _stop_monitor_event_bridge(entry: ActiveTeam) -> None:
         """Dismount the entry's bridge: stop accepting, drain nothing, detach.
 
         Stop order: the bridge stops accepting and its consumer exits
@@ -1657,6 +2004,12 @@ class TeamRuntimeManager:
         entry.monitor_event_bridge = None
         await bridge.stop()
         entry.agent.remove_event_listener(bridge.on_internal_event)
+
+    @staticmethod
+    async def _build_leader(spec: TeamAgentSpec, requested_mode: str | None) -> TeamAgent:
+        if supports_member_preparation(getattr(spec, "build_context", None)):
+            return await spec.build_async(conversation_mode="group_chat" if requested_mode == "group_chat" else "team")
+        return spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
 
     async def _apply_action(
         self,
@@ -1720,7 +2073,12 @@ class TeamRuntimeManager:
             # is always streamed right after, so spawning teammates eagerly here
             # would just rebuild the same members the coordination start spawns
             # — a redundant second restart per teammate every cold recover.
-            agent = TeamAgent.recover_from_session(team_session, team_name, runtime_spec=spec)
+            if supports_member_preparation(getattr(spec, "build_context", None)) or getattr(
+                spec, "build_context_seed", None,
+            ):
+                agent = await TeamAgent.recover_from_session_async(team_session, team_name, spec)
+            else:
+                agent = TeamAgent.recover_from_session(team_session, team_name, runtime_spec=spec)
             backend = agent.team_backend
             leader_name = agent.member_name
             if backend is None or leader_name is None:
@@ -1732,7 +2090,7 @@ class TeamRuntimeManager:
         elif kind is RunActionKind.NEW_TEAM_IN_SESSION:
             self._inject_extension_bus(spec)
             await self._pre_run_with_inputs(team_session, inputs)
-            agent = spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
+            agent = await self._build_leader(spec, requested_mode)
             await agent.resume_for_new_session(team_session)
             # team_in_db is True at this point — the team row exists, so there
             # may be teammate rows left over from before the stop (status
@@ -1747,7 +2105,7 @@ class TeamRuntimeManager:
         elif kind is RunActionKind.CREATE:
             self._inject_extension_bus(spec)
             await self._pre_run_with_inputs(team_session, inputs)
-            agent = spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
+            agent = await self._build_leader(spec, requested_mode)
             await self._flush_team_manifest(agent, team_session)
         else:
             raise RuntimeError(f"Unhandled RunActionKind: {kind!r}")

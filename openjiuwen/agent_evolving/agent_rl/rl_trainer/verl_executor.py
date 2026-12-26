@@ -21,18 +21,15 @@ Class hierarchy::
 
     RayPPOTrainer              (verl)
       └─ BaseVerlTrainingExecutor   (abstract – shared training logic)
-           ├─ OfflineVerlTrainingExecutor  (async_rollout_manager lifecycle)
-           └─ OnlineVerlTrainingExecutor   (checkpoint_manager lifecycle)
+           ├─ OfflineVerlTrainingExecutor  (rollout lifecycle, version-dispatched)
 
 ``VerlTrainingExecutor`` is a backward-compatible alias for
 ``OfflineVerlTrainingExecutor``.
 """
 
-import importlib
-import importlib.util
-import inspect
 from abc import abstractmethod
 from copy import deepcopy
+from typing import Any, Callable
 
 import torch
 from omegaconf import OmegaConf
@@ -49,18 +46,22 @@ from verl.trainer.ppo.ray_trainer import (
     compute_response_mask,
 )
 from verl.utils.metric import reduce_metrics
-try:
-    from verl.utils.py_functional import rename_dict
-except ImportError:
-    def rename_dict(data: dict, prefix: str) -> dict:
-        return {f"{prefix}{key}": value for key, value in data.items()}
 from verl.utils.tracking import Tracking
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
-from openjiuwen.agent_evolving.agent_rl.rl_trainer.ppo_step import run_ppo_step
 from openjiuwen.agent_evolving.agent_rl.offline.store.metrics_tracker import TrainingDiagnostics
+from openjiuwen.agent_evolving.agent_rl.rl_trainer.ppo_step import run_ppo_step
+from openjiuwen.agent_evolving.agent_rl.verl_compat import (
+    get_rename_dict,
+    has_reward_model_worker,
+    resolve_rollout_lifecycle,
+    trainer_accepts_reward_fn,
+    uses_tensordict_worker_api,
+)
+
+rename_dict = get_rename_dict()
 
 
 class BaseVerlTrainingExecutor(RayPPOTrainer):
@@ -86,7 +87,6 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
         collate_fn,
         train_sampler,
     ):
-        parent_params = inspect.signature(super().__init__).parameters
         init_kwargs = dict(
             config=config,
             tokenizer=tokenizer,
@@ -99,7 +99,7 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
             collate_fn=collate_fn,
             train_sampler=train_sampler,
         )
-        if "reward_fn" in parent_params:
+        if trainer_accepts_reward_fn(super().__init__):
             init_kwargs["reward_fn"] = reward_fn
             init_kwargs["val_reward_fn"] = val_reward_fn
         super().__init__(**init_kwargs)
@@ -120,29 +120,7 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
         self.pad_size = None
         self.preserve_provided_old_log_probs = False
         self._diagnostics = TrainingDiagnostics(tokenizer) if config.trainer.get("develop_mode", False) else None
-        self._tensordict_worker_api = self._detect_tensordict_worker_api()
-
-    @staticmethod
-    def _detect_tensordict_worker_api() -> bool:
-        """Whether the actor workers take TensorDict (verl >= 0.8) or DataProto.
-
-        The helpers the tensordict path needs exist on 0.7 as well, so capability
-        alone does not tell the versions apart: 0.7's ``compute_log_prob`` still
-        takes a ``DataProto`` and reads ``data.meta_info``. ``fsdp_workers`` is
-        the module 0.8 moved away from, so its presence marks the old protocol.
-        """
-        try:
-            if importlib.util.find_spec("verl.workers.fsdp_workers") is not None:
-                return False
-            padding = importlib.import_module("verl.workers.utils.padding")
-            return (
-                hasattr(DataProto, "to_tensordict")
-                and hasattr(DataProto, "from_tensordict")
-                and hasattr(padding, "left_right_2_no_padding")
-                and hasattr(padding, "no_padding_2_padding")
-            )
-        except Exception:
-            return False
+        self._tensordict_worker_api = uses_tensordict_worker_api()
 
     @staticmethod
     def _padding_helpers():
@@ -247,6 +225,16 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
             batch.batch["attention_mask"], dim=-1
         ).tolist()
         if self.use_rm:
+            if not has_reward_model_worker(self):
+                # Newer verl versions route reward through a reward loop and
+                # never create ``rm_wg``; the reward model is not usable there.
+                raise build_error(
+                    StatusCode.AGENT_RL_DEPENDENCY_INIT_FAILED,
+                    error_msg=(
+                        "use_rm requires a reward-model worker group; this verl "
+                        "routes reward through the reward loop instead"
+                    ),
+                )
             rm_scores = self.rm_wg.compute_rm_score(batch)
             batch = batch.union(rm_scores)
         if self._diagnostics:
@@ -531,10 +519,7 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
                 tu, left_right_2_no_padding, _ = self._padding_helpers()
                 batch_td = left_right_2_no_padding(batch.to_tensordict())
                 actor_cfg = self.config.actor_rollout_ref.actor
-                ppo_mini_batch_size = (
-                    actor_cfg.ppo_mini_batch_size
-                    * self.config.actor_rollout_ref.rollout.n
-                )
+                ppo_mini_batch_size = self.actor_global_mini_batch_size()
                 calculate_entropy = actor_cfg.calculate_entropy or (
                     actor_cfg.entropy_coeff != 0.0
                 )
@@ -611,46 +596,58 @@ class BaseVerlTrainingExecutor(RayPPOTrainer):
 
 
 class OfflineVerlTrainingExecutor(BaseVerlTrainingExecutor):
-    """Offline training executor using async_rollout_manager for rollout lifecycle.
+    """Offline training executor owning the rollout sleep/wake cycle.
 
-    In offline mode, the rollout manager handles vLLM inference server
-    sleep/wake cycles to enable GPU memory sharing between training and
-    inference on the same devices.
+    The cycle is what lets vLLM inference and the FSDP actor share one GPU. Which
+    API provides it depends on the verl major; ``verl_compat`` resolves that in a
+    single place.
     """
 
+    @staticmethod
+    def _run_rollout_step(
+        label: str, step: Callable[[], Any], *, fatal: bool = False
+    ) -> None:
+        """Run one lifecycle step.
+
+        ``fatal`` is for steps whose failure would leave training silently wrong
+        (weight sync) rather than merely slow it down (sleep/wake).
+        """
+        try:
+            step()
+        except Exception as e:
+            if fatal:
+                raise build_error(
+                    StatusCode.AGENT_RL_DEPENDENCY_INIT_FAILED,
+                    cause=e,
+                    error_msg=f"failed to {label}: {e}",
+                ) from e
+            logger.error("Failed to %s: %s", label, e)
+
     def sleep_rollout(self):
-        """Puts the async rollout manager into a sleep state to free GPU memory."""
-        if self.async_rollout_manager is not None:
-            self.async_rollout_manager.sleep()
+        """Release rollout replica GPU memory so the training step can run."""
+        lifecycle = resolve_rollout_lifecycle(self)
+        # A failed sleep leaves the engine holding GPU memory, so the actor
+        # update will OOM or silently stall; keep going but make it loud.
+        self._run_rollout_step("put rollout replicas to sleep", lifecycle.sleep)
 
     def wake_up_rollout(self) -> list:
-        """Wakes up the rollout manager and returns vLLM server addresses."""
-        if self.async_rollout_manager is not None:
-            self.async_rollout_manager.wake_up()
-            return self.async_rollout_manager.server_addresses
-        return []
-
-
-class OnlineVerlTrainingExecutor(BaseVerlTrainingExecutor):
-    """Online training executor using checkpoint_manager for rollout lifecycle.
-
-    In online mode, the checkpoint_manager handles weight synchronisation
-    and replica sleep/wake cycles.  The async_rollout_manager provides
-    the server addresses for the active vLLM backends.
-    """
-
-    def sleep_rollout(self):
-        """Puts rollout replicas to sleep via checkpoint_manager to free GPU memory."""
-        if hasattr(self, "checkpoint_manager") and self.checkpoint_manager is not None:
-            self.checkpoint_manager.sleep_replicas()
-
-    def wake_up_rollout(self) -> list:
-        """Syncs latest weights and returns vLLM server addresses."""
-        if hasattr(self, "checkpoint_manager") and self.checkpoint_manager is not None:
-            self.checkpoint_manager.update_weights(self.global_steps)
-        if self.async_rollout_manager is not None:
-            return self.async_rollout_manager.server_addresses
-        return []
+        """Wake rollout replicas, sync weights, and return server addresses."""
+        lifecycle = resolve_rollout_lifecycle(self)
+        if lifecycle.wake is not None:
+            # On 0.7 ``wake`` is the only step that syncs weights (see
+            # RolloutLifecycle), so a failure here leaves the rollout running
+            # stale weights while training reports normal metrics. Treat it as
+            # fatal for the same reason ``sync_weights`` is.
+            self._run_rollout_step(
+                "wake up rollout replicas and sync actor weights",
+                lifecycle.wake,
+                fatal=True,
+            )
+        if lifecycle.sync_weights is not None:
+            self._run_rollout_step(
+                "sync actor weights to rollout", lifecycle.sync_weights, fatal=True
+            )
+        return lifecycle.addresses()
 
 
 VerlTrainingExecutor = OfflineVerlTrainingExecutor

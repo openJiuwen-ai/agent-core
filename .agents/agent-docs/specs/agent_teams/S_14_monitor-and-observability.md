@@ -38,7 +38,7 @@ author_email: chengshuo5@huawei.com
    - `semconv.py` / `redaction.py`：属性常量 + 脱敏
    - `subagent_elements.py`：在 team 侧 subagent 工厂只注入 agent rail（`maybe_agent_observability_rail()`，idempotent）——subagent 不是 member，不挂 team rail，团队归属靠嵌在 member span 下体现
 
-  Span 树结构、生命周期、ActiveSpanTracker 详细设计见 [F_37_observability-otel-trace.md](../../features/agent_teams/F_37_observability-otel-trace.md)。
+  Span 树结构、生命周期、ActiveSpanTracker 详细设计见 [F_37_observability-otel-trace.md](../../feature-impl/F_20260723_observability-otel-trace.md)。
 
 **不管**的事情：
 
@@ -76,6 +76,7 @@ author_email: chengshuo5@huawei.com
     完整查找与可读导出刷新整条链。TTL 清理先移除过期项的独立查找资格，再释放从有效查找项无法到达的
     节点和正文。仍被有效后继持有的前缀继续计入 registry 容量，仅由消费者持有的内容从 registry 账目移除。
     已取得的头在清理或 reset 后仍可读取。超容量或登记失败时，handler 保留原内联值。
+20. **窗口与 v2 顺序状态按主体归属。** Core 按 `(session_id, subject_id)` 分配 epoch 和序号。执行终态收尾用原令牌释放窗口，仍有生产者时延后。下一次执行从新 epoch 的基线继续。Core 配置或注入的 OTel exporter 跳过 `context.window.commit`，本地轨迹处理器继续接收。
 
 ## 接口契约
 

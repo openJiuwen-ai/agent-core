@@ -288,6 +288,12 @@ class ExitWorktreeTool(_WorktreeToolBase):
                 error="No active worktree session to exit.",
             )
 
+        if not isinstance(inputs, dict):
+            return ToolOutput(
+                success=False,
+                error="Tool inputs must be a JSON object.",
+            )
+
         action = inputs.get("action")
         if action not in ("keep", "remove"):
             return ToolOutput(
@@ -296,6 +302,14 @@ class ExitWorktreeTool(_WorktreeToolBase):
             )
 
         discard = inputs.get("discard_changes", False)
+        if not isinstance(discard, bool):
+            # A stringified "false" is truthy in Python and would skip the
+            # confirmation gate and force-remove the worktree with uncommitted
+            # changes. Only a real boolean may reach that path.
+            return ToolOutput(
+                success=False,
+                error="'discard_changes' must be a boolean.",
+            )
 
         # Count changes before exit for reporting (remove + discard only).
         discarded_files: int | None = None

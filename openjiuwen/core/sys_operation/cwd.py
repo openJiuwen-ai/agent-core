@@ -88,6 +88,14 @@ def get_cwd() -> str:
     return s.cwd or s.original_cwd or os.getcwd()
 
 
+def get_initialized_cwd() -> str | None:
+    """Return the agent's cwd without falling back to the process cwd."""
+    state = _cwd_state.get()
+    if state is None or state.original_cwd is None:
+        return None
+    return state.cwd or state.original_cwd
+
+
 def set_cwd(cwd: str) -> None:
     """Update CWD in current agent context.
 

@@ -391,14 +391,23 @@ async def test_ready_claim_completion_and_cancellation_cleanup(tmp_path, monkeyp
         assert await backend.approve_tool("worker", "call-a", True)
         await poll_completion(leader)
 
-        await asyncio.wait_for(ready_written.wait(), 2)
-        handle = manager.spawned_handles["worker"]
-        status = MemberStatus.READY if outcome == "ready" else MemberStatus.RESTARTING
-        assert (await backend.get_member("worker")).status == status.value
-        assert not handle.agent_ref._coordination.is_running
-        stop = asyncio.create_task(leader.stop_coordination()) if cancel_count else None
-        waiter = stop if cancel_count else asyncio.gather(*manager.recovery_tasks)
+        recovery, = manager.recovery_tasks
+
+        async def reached_ready_write():
+            if recovery.done():
+                pytest.fail(f"Recovery exited before the READY transition: {recovery.result()!r}")
+            return ready_written.is_set()
+
+        waiter = recovery
         try:
+            # Worker startup includes database I/O. Use the same bound as the other recovery tests.
+            await eventually(reached_ready_write)
+            handle = manager.spawned_handles["worker"]
+            status = MemberStatus.READY if outcome == "ready" else MemberStatus.RESTARTING
+            assert (await backend.get_member("worker")).status == status.value
+            assert not handle.agent_ref.coordination.is_running
+            stop = asyncio.create_task(leader.stop_coordination()) if cancel_count else None
+            waiter = stop if stop is not None else recovery
             async with asyncio.timeout(2):
                 while cancel_count and not handle._task.cancelling():
                     await asyncio.sleep(0)
@@ -411,7 +420,7 @@ async def test_ready_claim_completion_and_cancellation_cleanup(tmp_path, monkeyp
                     await asyncio.sleep(0)
             await asyncio.sleep(0)
             assert not claims[0].done() and not handle.approval_checkpoint.ready_written
-            assert not handle.agent_ref._coordination.is_running
+            assert not handle.agent_ref.coordination.is_running
         finally:
             finish_ready.set()
             done, _ = await asyncio.wait((waiter,), timeout=2)

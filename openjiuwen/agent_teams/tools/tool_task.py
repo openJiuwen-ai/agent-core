@@ -25,6 +25,7 @@ from openjiuwen.agent_teams.tools.tool_member import (
 )
 from openjiuwen.core.common.logging import team_logger
 from openjiuwen.core.foundation.tool.base import ToolCard
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 if TYPE_CHECKING:
@@ -1150,6 +1151,39 @@ def _subtask_node_schema(t: Translator) -> dict:
     return _task_node_schema(properties, extra_required=["assignee"])
 
 
+def _validate_subtask_owner(
+    spec: dict,
+    *,
+    leader_member_name: str | None,
+    roster_statuses: dict[str, str | None],
+    humans: set[str],
+) -> str | None:
+    """Validate one subtask assignee against existence, leader, human, and retired rules."""
+    label = _spec_label(spec)
+    assignee = (spec.get("assignee") or "").strip()
+    error: str | None = None
+    if not assignee:
+        error = (
+            f"Task {label!r} missing required 'assignee' — "
+            f"assigned tasks must name a non-leader team member"
+        )
+    elif leader_member_name and assignee == leader_member_name:
+        error = (
+            f"Task {label!r}: assignee {assignee!r} is the team leader; "
+            f"assign the task to a non-leader member"
+        )
+    elif assignee not in roster_statuses:
+        error = f"Task {label!r}: member {assignee!r} not found in the team"
+    elif assignee in humans:
+        error = (
+            f"Task {label!r}: {assignee!r} is a human member; subtasks go to "
+            f"agent members only — ask the leader to involve a human"
+        )
+    else:
+        error = _retired_assignee_error(label, assignee, roster_statuses[assignee])
+    return error
+
+
 class MemberSubtaskCreateTool(TeamTool):
     """Split the caller's executing task into subtasks (scheduled members, F_128).
 
@@ -1189,35 +1223,31 @@ class MemberSubtaskCreateTool(TeamTool):
         }
 
     async def _validate_owners(self, tasks: list[dict]) -> str | None:
-        """Existing non-leader owners, and no live human — the leader cannot cancel their tasks.
+        """Existing non-leader, non-retired owners, and no live human — the leader cannot cancel their tasks.
 
-        Three reads for the whole batch (leader name, roster, live humans)
-        instead of two per subtask; the roster projection leaves out the
-        caller, who is a valid owner of its own subtasks.
+        Uses the narrow roster projection (which already carries each teammate's
+        status and excludes the caller) plus the live human set; the caller's
+        own status is queried only when a subtask is assigned to self.
         """
         leader_member_name = await self.agent_team.resolve_leader_member_name()
-        roster = {entry.member_name for entry in await self.agent_team.list_member_roster()}
-        roster.add(self.agent_team.member_name)
+        roster_statuses: dict[str, str | None] = {
+            entry.member_name: entry.status for entry in await self.agent_team.list_member_roster()
+        }
+        caller_name = self.agent_team.member_name
+        if any((spec.get("assignee") or "").strip() == caller_name for spec in tasks):
+            roster_statuses[caller_name] = await self.agent_team.get_member_status(caller_name)
+        else:
+            roster_statuses[caller_name] = None
         humans = await self.agent_team.live_human_agent_names()
         for spec in tasks:
-            assignee = (spec.get("assignee") or "").strip()
-            if not assignee:
-                return (
-                    f"Task {_spec_label(spec)!r} missing required 'assignee' — "
-                    f"assigned tasks must name a non-leader team member"
-                )
-            if leader_member_name and assignee == leader_member_name:
-                return (
-                    f"Task {_spec_label(spec)!r}: assignee {assignee!r} is the team leader; "
-                    f"assign the task to a non-leader member"
-                )
-            if assignee not in roster:
-                return f"Task {_spec_label(spec)!r}: member {assignee!r} not found in the team"
-            if assignee in humans:
-                return (
-                    f"Task {_spec_label(spec)!r}: {assignee!r} is a human member; subtasks go to "
-                    f"agent members only — ask the leader to involve a human"
-                )
+            error = _validate_subtask_owner(
+                spec,
+                leader_member_name=leader_member_name,
+                roster_statuses=roster_statuses,
+                humans=humans,
+            )
+            if error:
+                return error
         return None
 
     async def invoke(self, inputs: dict[str, Any], **kwargs) -> ToolOutput:
@@ -1871,13 +1901,9 @@ class UpdateTaskTool(TeamTool):
                 updated.append("content")
             revision_info = await self._revision_info(task, result.data or {})
 
-        # Assign task to member. When the task is already owned by a
-        # different member, treat this as a leader-driven reassignment: live
-        # owners keep status; departed owners with an IN_PROGRESS task take
-        # the directed-pending path (pending + new assignee) so a not-yet-
-        # ready replacement still sees the work on startup survey and idle
-        # teammates cannot race the claimable pool. The former assignee is
-        # told via TASK_REVOKED; same-member is idempotent.
+        # Reassignment of executing work writes directed pending atomically.
+        # Only the replacement can start it, even if it misses the claim event.
+        # The former owner receives TASK_REVOKED. Same-owner assignment is idempotent.
         if assignee:
             # One active task per member: reject before any state change so a
             # rejected assign never disturbs the current owner or this task.
@@ -2046,6 +2072,7 @@ class SubmitPlanTool(TeamTool):
         *,
         name: str = "submit_plan",
         tool_id: str = "team.submit_plan",
+        work_config: LocalWorkConfig | None = None,
     ):
         super().__init__(
             ToolCard(
@@ -2055,6 +2082,7 @@ class SubmitPlanTool(TeamTool):
             )
         )
         self.task_manager = task_manager
+        self._work_config = work_config
         self.card.input_params = {
             "type": "object",
             "properties": {
@@ -2070,6 +2098,7 @@ class SubmitPlanTool(TeamTool):
             task_id=inputs.get("task_id"),
             plan_id=inputs.get("plan_id"),
             plan_path=inputs.get("plan_path") or "",
+            work_config=self._work_config,
         )
         return ToolOutput(
             success=bool(result.get("success")),
@@ -2149,6 +2178,21 @@ class ClaimTaskTool(TeamTool):
             claim_result = await self.task_manager.claim(task_id=task_id)
             if not claim_result.ok:
                 return ToolOutput(success=False, error=claim_result.reason)
+            # Idempotent re-claim (a late "go claim" instruction): no state
+            # changed, so there is no status transition to report — carry the
+            # task's facts (owner and current status) so the renderer can
+            # state them, rather than fabricating a pending→in_progress
+            # transition.
+            already = (claim_result.data or {}).get("already")
+            if already:
+                return ToolOutput(
+                    success=True,
+                    data={
+                        "task_id": task_id,
+                        "assignee": (claim_result.data or {}).get("assignee"),
+                        "current_status": (claim_result.data or {}).get("status"),
+                    },
+                )
             status_change = {"from": task.status, "to": TaskStatus.IN_PROGRESS.value}
             # Claiming is when an autonomous member starts the work, so this is
             # when it needs to know what its direct upstream delivered (F_120).
@@ -2231,6 +2275,24 @@ class ClaimTaskTool(TeamTool):
         if not output.success:
             return output.error or "Task not found"
         d = output.data
+        current = d.get("current_status")
+        if current is not None:
+            # Idempotent re-claim: no transition happened, the facts speak.
+            owner = d.get("assignee") or "you"
+            if current == TaskStatus.COMPLETED.value:
+                return (
+                    f"Task #{d['task_id']} is already completed (assignee: {owner}) — no action needed. "
+                    "Call view_task to find your next available task."
+                )
+            if current == TaskStatus.IN_REVIEW.value:
+                return (
+                    f"Task #{d['task_id']} is already submitted for review (assignee: {owner}) — "
+                    "waiting for the verdict. No action needed."
+                )
+            return (
+                f"Task #{d['task_id']} is already in progress (assignee: {owner}) — "
+                "continue your current work."
+            )
         sc = d["status_change"]
         result = f"Task #{d['task_id']} {sc['from']} → {sc['to']}"
         if d.get("upstream"):

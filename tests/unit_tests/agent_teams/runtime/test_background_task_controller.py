@@ -111,6 +111,31 @@ async def test_resume_without_launcher_keeps_ticket():
     assert "wf_1" in ctl._paused  # parked until a launcher exists
 
 
+class _FailingLauncher:
+    def __init__(self):
+        self.relaunched = 0
+
+    def relaunch(self, inputs, session_id):
+        self.relaunched += 1
+        raise RuntimeError("relaunch boom")
+
+
+@pytest.mark.asyncio
+async def test_resume_relaunch_failure_keeps_ticket():
+    """A failed relaunch must keep the ticket parked and report not dispatched."""
+    ctl = BackgroundTaskController()
+    ctl.register(_make_handle("wf_1"))
+    await ctl.pause("wf_1")
+    launcher = _FailingLauncher()
+    ctl.set_launcher(launcher)
+
+    ok = await ctl.resume("wf_1")
+
+    assert ok is False
+    assert launcher.relaunched == 1
+    assert "wf_1" in ctl._paused  # parked for a retry with a working launcher
+
+
 # ---------------------------------------------------------------------------
 # Per-run launcher routing (C3): each run's ticket carries its launching tool;
 # resume routes home instead of always using the single global slot.
@@ -632,3 +657,79 @@ async def test_teardown_survives_controller_failure():
     await harness.dispose()
 
     assert teardown == ["native_dispose"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_by_task_id_aborts_with_cancel_reason_and_is_terminal():
+    """cancel_by_task_id runs the three-step abort with reason='cancel' and drops the handle."""
+    ctl = BackgroundTaskController()
+    h = _make_handle("wf_1", task_id="w_task_1")
+    ctl.register(h)
+
+    ok = await ctl.cancel_by_task_id("w_task_1")
+
+    assert ok is True
+    assert h.abort_event.is_set() is True
+    assert h.abort_event.reason == "cancel"
+    assert h.backend.aborted is True
+    assert h.native.cancelled == "w_task_1"
+    assert "wf_1" not in ctl._active
+    assert "wf_1" not in ctl._paused
+
+
+@pytest.mark.asyncio
+async def test_cancel_by_task_id_respects_native_isolation():
+    """Passing native restricts matching to runs owned by that harness."""
+    ctl = BackgroundTaskController()
+    h = _make_handle("wf_1", task_id="w_task_1")
+    ctl.register(h)
+    other_native = _FakeNative()
+
+    assert await ctl.cancel_by_task_id("w_task_1", native=other_native) is False
+    assert h.abort_event.is_set() is False
+    assert "wf_1" in ctl._active
+
+    assert await ctl.cancel_by_task_id("w_task_1", native=h.native) is True
+    assert h.abort_event.reason == "cancel"
+    assert "wf_1" not in ctl._active
+
+
+@pytest.mark.asyncio
+async def test_cancel_by_task_id_unknown_or_empty_returns_false():
+    ctl = BackgroundTaskController()
+    ctl.register(_make_handle("wf_1", task_id="w_task_1"))
+
+    assert await ctl.cancel_by_task_id("") is False
+    assert await ctl.cancel_by_task_id("unknown") is False
+    assert "wf_1" in ctl._active
+
+
+@pytest.mark.asyncio
+async def test_cancel_by_task_id_drops_paused_ticket_and_blocks_resume():
+    """Cancelling a paused run by task_id drops its _paused ticket so resume cannot revive it."""
+    ctl = BackgroundTaskController()
+    announced: list[str] = []
+
+    class _AnnouncingLauncher(_FakeLauncher):
+        async def _announce_stopped(self, run_id: str) -> bool:
+            announced.append(run_id)
+            return True
+
+    launcher = _AnnouncingLauncher()
+    h = _make_handle("wf_1", task_id="w_task_paused", launcher=launcher)
+    ctl.register(h)
+    await ctl.pause("wf_1")
+    assert "wf_1" in ctl._paused
+
+    # Wrong native must not drop another harness's paused ticket.
+    other_native = _FakeNative()
+    assert await ctl.cancel_by_task_id("w_task_paused", native=other_native) is False
+    assert "wf_1" in ctl._paused
+
+    ok = await ctl.cancel_by_task_id("w_task_paused", native=h.native)
+    assert ok is True
+    assert "wf_1" not in ctl._paused
+    assert announced == ["wf_1"]
+    assert await ctl.resume("wf_1") is False
+    assert await ctl.resume(None) is False
+    assert launcher.relaunched == []

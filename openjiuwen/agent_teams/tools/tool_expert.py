@@ -748,12 +748,14 @@ class ExpertTemplateResolver:
         bound_group: BoundAgentGroup | None = None,
         persona_workspace: str | None = None,
         persona_language: str | None = None,
+        list_on_miss: bool = True,
     ):
         self._catalog = catalog
         self._language = language
         self._bound_group = bound_group
         self._persona_workspace = persona_workspace
         self._persona_language = persona_language
+        self._list_on_miss = list_on_miss
 
     async def resolve(self, expert: str, group: str | None) -> ExpertTemplate:
         """Resolve one expert template; ``ExpertUnavailable`` (model-facing message) when it cannot be."""
@@ -783,6 +785,8 @@ class ExpertTemplateResolver:
         try:
             location = await self._catalog.locate_expert(expert)
         except ValueError as exc:
+            if not self._list_on_miss:
+                raise ExpertUnavailable(f"Expert '{expert}' is not available") from exc
             installed = [item.name for item in await self._catalog.list_expert_packages()]
             team_logger.warning("[expert] spawn_expert cannot locate expert {!r}: {}", expert, exc)
             raise ExpertUnavailable(
@@ -801,6 +805,8 @@ class ExpertTemplateResolver:
         try:
             location = await self._catalog.locate_group(group)
         except ValueError as exc:
+            if not self._list_on_miss:
+                raise ExpertUnavailable(f"Expert group '{group}' is not available") from exc
             installed = [item.name for item in await self._catalog.list_group_packages()]
             team_logger.warning("[expert] spawn_expert cannot locate expert group {!r}: {}", group, exc)
             raise ExpertUnavailable(

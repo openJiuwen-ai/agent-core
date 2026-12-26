@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import uuid
+from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from enum import Enum
 from contextlib import suppress
@@ -60,7 +61,7 @@ class SendInputRequest:
 class RoundWorkItem:
     """One unit of work consumed by the single interaction supervisor."""
 
-    kind: Literal["user", "goal"]
+    kind: Literal["user", "goal", "background"]
     request_id: Optional[str]
     inputs: Dict[str, object]
     context: Dict[str, object] = field(default_factory=dict)
@@ -106,6 +107,12 @@ class RoundWorkItem:
             },
         )
 
+    @classmethod
+    def background(cls, request_id: str) -> "RoundWorkItem":
+        """Internal follow-up work. Its query is scheduler metadata, not user text."""
+        return cls("background", request_id, {"query": "background_tool_notification"},
+                   {"reset_loop": True}, is_follow_up=True)
+
     @property
     def query(self) -> object:
         """The task-loop query; intentionally derived from ``inputs`` only."""
@@ -124,7 +131,7 @@ class ActiveInteractionRound:
     task_id: Optional[str] = None
 
     @property
-    def run_kind(self) -> Literal["user", "goal"]:
+    def run_kind(self) -> Literal["user", "goal", "background"]:
         return self.work.kind
 
     @property
@@ -189,6 +196,7 @@ class RoundOutcome:
     next_work: Optional[RoundWorkItem] = None
     error_code: Optional[str] = None
     error_message: Optional[str] = None
+    waiting_for_input: bool | None = None
 
 
 @dataclass
@@ -198,6 +206,9 @@ class OutputLease:
     token: str
     closed: asyncio.Event
     finishing: bool = False
+    allow_background_rounds: bool = True
+    background_request_id: str | None = None
+    execution_context: Context | None = None
 
 
 class InteractionOutputStream:
@@ -256,11 +267,18 @@ class OutputLeaseManager:
         lease = self.current_lease()
         return lease.token if lease is not None else None
 
-    async def attach(self) -> Optional[OutputLease]:
+    async def attach(
+        self, *, allow_background_rounds: bool = True, background_request_id: str | None = None,
+    ) -> Optional[OutputLease]:
         async with self._lock:
             if self._closed or self.has_consumer():
                 return None
-            lease = OutputLease(token=uuid.uuid4().hex, closed=asyncio.Event())
+            lease = OutputLease(
+                token=uuid.uuid4().hex, closed=asyncio.Event(),
+                allow_background_rounds=allow_background_rounds,
+                background_request_id=background_request_id,
+                execution_context=copy_context() if background_request_id is not None else None,
+            )
             self._lease = lease
             return lease
 

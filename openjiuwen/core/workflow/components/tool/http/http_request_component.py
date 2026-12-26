@@ -222,6 +222,10 @@ class HTTPRequestExecutable(ComponentExecutable):
         # Process body
         body_config = self.request_params.body
         if body_config:
+            # Resolve on a copy: the executable is reused across invocations, and
+            # writing the resolved payload back into the shared config would make
+            # every later call send the first call's body.
+            body_config = body_config.model_copy(deep=True)
             if isinstance(body_config.json_data, str):
                 body_config.json_data = self._resolve_template_to_dict(body_config.json_data, inputs)
             processed['body'] = body_config

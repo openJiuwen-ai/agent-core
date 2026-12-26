@@ -63,7 +63,7 @@ async def test_checkpointer_pre_agent_execute_with_inputs(checkpointer, mock_age
 
 @pytest.mark.asyncio
 async def test_checkpointer_interrupt_agent_execute(checkpointer, mock_agent_session):
-    """Test interrupt_agent_execute saves state."""
+    """Test interrupt_agent_execute writes an interrupt step record, not a blob."""
     session, session_id, agent_id = mock_agent_session
 
     # Set state using update method
@@ -71,8 +71,10 @@ async def test_checkpointer_interrupt_agent_execute(checkpointer, mock_agent_ses
 
     await checkpointer.interrupt_agent_execute(session)
 
-    # Verify state was saved by checking exists
-    assert await checkpointer._agent_storage.exists(session) is True
+    # HITL interrupt appends an interrupt step record instead of a full blob.
+    prefix = checkpointer._step_storage._prefix(session_id, agent_id)
+    assert await checkpointer._redis_store.get_by_prefix(prefix)
+    assert await checkpointer._agent_storage.exists(session) is False
 
 
 @pytest.mark.asyncio

@@ -55,7 +55,9 @@ Create the browser sub-agent. On top of a plain deep agent, this factory:
 1. Resolves the requested `browser_capabilities` against the trusted capability catalog (unknown names raise `ValueError` listing the available capabilities).
 2. Builds a [`BrowserAgentRuntime`](#class-openjiuwenharnesstoolsbrowser_moveplaywright_runtimeruntimebrowseragentruntime) from `settings` (or from the model's client config / environment when `settings` is omitted).
 3. Appends the [runtime helper tools](../tools/browser_tools.md#runtime-helper-tools) to any caller-provided `tools`.
-4. Appends a [`BrowserRuntimeRail`](#class-openjiuwenharnesstoolsbrowser_moveplaywright_runtimeruntimebrowserruntimerail) to any caller-provided `rails`.
+4. Appends a [`BrowserRuntimeRail`](#class-openjiuwenharnesstoolsbrowser_moveplaywright_runtimeruntimebrowserruntimerail) to any caller-provided `rails`, plus a `MultimodalContextSummarizerRail(tool_images_only=True)` that keeps only the 3 latest screenshots as images and never archives images the user sent (skipped when the caller passes one).
+
+When the model accepts images, `browser_take_screenshot` is offered and its screenshot reaches the model as an image, unless the model passes `filename` (Playwright MCP then only saves the file). Models without image support get no screenshot images: the tool is hidden from them, and the worker that `browser_task` starts gets a text placeholder. A screenshot the model was shown counts as evidence for its answer, so an answer read from a screenshot can end as `completed`.
 
 The default system prompt (locale-specific, `cn`/`en`) instructs the agent to prefer compact probes over snapshots, to use `browser_run_code` only with a known selector, and to claim completion only when the outcome is evidenced on the page.
 
@@ -248,8 +250,9 @@ Headed operation is the safer default for sites with bot detection and for debug
 
 ### Timeouts
 
-- **Per tool call**: `PLAYWRIGHT_MCP_TIMEOUT_S` / `BROWSER_TIMEOUT_S` (default `180`) bounds each MCP tool invocation.
-- **Per task attempt**: `BrowserRunGuardrails.timeout_s` (default `180`) bounds a whole delegated browser task; see [Guardrails](#class-openjiuwenharnesstoolsbrowser_moveplaywright_runtimeconfigbrowserrunguardrails).
+- **Direct browser agent (including TaskTool)**: simple/complex queries default to 300/600 seconds. Set `simple_task_timeout_s` / `complex_task_timeout_s` in the parent agent's `subagent_timeouts["browser_agent"]` to change them. Startup and a focused resume share the original deadline.
+- **Playwright MCP transport**: `PLAYWRIGHT_MCP_TIMEOUT_S` (fallback: `BROWSER_TIMEOUT_S`, default 600 seconds) configures the MCP client timeout, not the query deadline.
+- **Compatibility worker**: `BrowserService.run_task(timeout_s=...)` uses its own budget across all internal attempts. If no positive timeout is passed, it uses [BrowserRunGuardrails.timeout_s](#class-openjiuwenharnesstoolsbrowser_moveplaywright_runtimeconfigbrowserrunguardrails). Setting `BROWSER_TIMEOUT_S=1800` does not grant a direct browser query 1800 seconds.
 - **Per batch step**: `browser_batch_interact` clamps step timeouts to 250–30000 ms with a global batch cap of 90 s.
 
 ### Output directories
@@ -310,6 +313,15 @@ Use `build_runtime_settings(instance)` to resolve everything from environment va
 
 ## class openjiuwen.harness.tools.browser_move.playwright_runtime.config.BrowserRunGuardrails
 
+Whole-query deadlines are independent of individual tool timeouts. On the parent agent,
+`subagent_timeouts={"browser_agent": {"simple_task_timeout_s": 900, "complex_task_timeout_s": 1800}}`
+overrides the default 300 / 600 seconds. A focused resume uses the original absolute deadline;
+startup, inference and the time between calls all count. A shorter host deadline still wins.
+An explicitly configured `task_tool` card or tool timeout also bounds transport and cleanup:
+with a 120-second cap the browser can work for at most 115 seconds. Up to five seconds (at most
+half of a very short cap) are reserved for returning the result. The factory's 720-second
+fallback for other subagents is not a browser ceiling.
+
 ```python
 @dataclass
 class BrowserRunGuardrails
@@ -319,9 +331,9 @@ Limits applied to browser task runs. Built from environment variables by `build_
 
 **Attributes**:
 
-- **max_steps** (int): Maximum worker iterations per task (becomes the nested worker's ReAct iteration cap). Default `20` (`BROWSER_GUARDRAIL_MAX_STEPS`).
-- **max_failures** (int): Failure budget communicated to the worker. Default `2` (`BROWSER_GUARDRAIL_MAX_FAILURES`).
-- **timeout_s** (int): Wall-clock timeout per task attempt. Default `180` (`BROWSER_TIMEOUT_S` / `PLAYWRIGHT_TOOL_TIMEOUT_S`).
+- **max_steps** (int): Maximum worker iterations per task (becomes the nested worker's ReAct iteration cap). Default `100` (`BROWSER_GUARDRAIL_MAX_STEPS`).
+- **max_failures** (int): Failure budget communicated to the worker. Default `4` (`BROWSER_GUARDRAIL_MAX_FAILURES`).
+- **timeout_s** (int): Default execution budget for one compatibility `BrowserService.run_task` call. It starts after service startup and is shared by retries. Default `600` (`BROWSER_TIMEOUT_S`, then `PLAYWRIGHT_TOOL_TIMEOUT_S`). It is not a second limit on direct browser queries.
 - **retry_once** (bool): Retry a failed attempt once with a failure-context prompt. Default `True` (`BROWSER_GUARDRAIL_RETRY_ONCE`).
 - **resume_on_max_iterations** (bool): After a max-iterations stop, run one extra attempt that resumes from the recorded progress instead of restarting the task. Default `False` (`BROWSER_GUARDRAIL_RESUME_ON_MAX_ITERATIONS`).
 
@@ -452,9 +464,9 @@ keyboard binding. Optional focus diagnostics are bounded structural metadata, no
 or executable identities. An outer RPC timeout with no returned steps declares
 step_receipts_available=false; it does not imply that nothing was dispatched or permit replay.
 Dedicated logs append on reopen; changing/disabling their path closes prior owned handlers.
-Use a separate configured path for tests. Rotation remains the host's responsibility.
+Tests can set a separate path with `OPENJIUWEN_BROWSER_AGENT_LOG_FILE`.
 
-- **Dedicated log file** — Browser activity is written to `./logs/browser_agent.log` through the `openjiuwen.browser_agent` logger, keeping it separate from the common application log. Override the path with `OPENJIUWEN_BROWSER_AGENT_LOG_FILE` (a falsy value such as `0`/`off` disables the file), the level with `OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL` (default `INFO`), and mirroring into the common log with `OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON` (default off).
+- `openjiuwen.browser_agent` writes `browser_agent.log` under `log_path` with the default backend's level and rotation settings. `loggers.browser_agent` can override those settings. `OPENJIUWEN_BROWSER_AGENT_LOG_FILE` and `OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL` override the path and level. Set the file variable to `0` or `off` to disable the dedicated file. Set `OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON=1` to mirror records to the common log.
 - **Status telemetry** — When `BROWSER_SUBAGENT_STATUS_LOG` is enabled (default on), compact JSON records tagged `[BROWSER_SUBAGENT]` are emitted for task/model/tool start, end, and exceptions, including per-tool counts, batch step aggregates, and detection of fallbacks from a failed batch to primitive tools. Sensitive values are redacted and URLs are query-stripped.
 
 ---
@@ -469,8 +481,8 @@ Model and provider settings resolve from the `Model` object when it carries a cl
 | Working directory | `PLAYWRIGHT_RUNTIME_MCP_CWD` / `BROWSER_RUNTIME_MCP_CWD` (default: current working directory; `screenshots/`, `artifacts/`, and `.browser-profiles/` live under it) |
 | Driver selection | `BROWSER_DRIVER` (`remote` \| `managed` \| `extension`; default `remote`), `PLAYWRIGHT_MCP_CDP_ENDPOINT` / `PLAYWRIGHT_CDP_URL`, `PLAYWRIGHT_MCP_CDP_HEADERS`, `PLAYWRIGHT_MCP_CDP_TIMEOUT`, `PLAYWRIGHT_MCP_EXTENSION` (+ `_TOKEN`) |
 | Managed Chrome | `BROWSER_MANAGED_HOST` (`127.0.0.1`), `BROWSER_MANAGED_PORT` (`9333`), `BROWSER_MANAGED_USER_DATA_DIR`, `BROWSER_MANAGED_BINARY`, `BROWSER_MANAGED_ARGS` (add `--headless=new` here for headless managed Chrome), `BROWSER_MANAGED_KILL_EXISTING`, `BROWSER_PROFILE_NAME`, `BROWSER_PROFILE_STORE_PATH` |
-| Guardrails | `BROWSER_GUARDRAIL_MAX_STEPS` (`20`), `BROWSER_GUARDRAIL_MAX_FAILURES` (`2`), `BROWSER_GUARDRAIL_RETRY_ONCE` (`true`), `BROWSER_GUARDRAIL_RESUME_ON_MAX_ITERATIONS` (`false`), `BROWSER_TIMEOUT_S` / `PLAYWRIGHT_TOOL_TIMEOUT_S` (`180`) |
+| Compatibility worker guardrails | `BROWSER_GUARDRAIL_MAX_STEPS` (`100`), `BROWSER_GUARDRAIL_MAX_FAILURES` (`4`), `BROWSER_GUARDRAIL_RETRY_ONCE` (`true`), `BROWSER_GUARDRAIL_RESUME_ON_MAX_ITERATIONS` (`false`), `BROWSER_TIMEOUT_S` / `PLAYWRIGHT_TOOL_TIMEOUT_S` (`600`) |
 | Worker sampling | `BROWSER_WORKER_TEMPERATURE` (`0.2`), `BROWSER_WORKER_TOP_P` (`0.1`) |
 | Probe selector cache | `OPENJIUWEN_BROWSER_SELECTOR_CACHE` (`~/.openjiuwen/browser_selector_cache.json`) |
 | File uploads | `BROWSER_UPLOAD_ROOT` (unset: `list_upload_files` reports an error) |
-| Logging | `BROWSER_SUBAGENT_STATUS_LOG` (on), `OPENJIUWEN_BROWSER_AGENT_LOG_FILE` (`./logs/browser_agent.log`), `OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL` (`INFO`), `OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON` (off) |
+| Logging | `BROWSER_SUBAGENT_STATUS_LOG` (on), `OPENJIUWEN_BROWSER_AGENT_LOG_FILE` and `OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL` (inherit the logging configuration), `OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON` (off) |

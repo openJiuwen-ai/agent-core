@@ -98,7 +98,15 @@ async def test_actual_anomaly_rail_and_browser_rail_share_existing_retry_budget(
     session, _ = cart_session()
     anomaly = ModelAnomalyDetectionRail(max_retries=2)
     runtime = Rail(MagicMock())
-    ctx = AgentCallbackContext(agent=MagicMock(), session=session, exception=RuntimeError(REPEAT),
+    from openjiuwen.core.common.exception.codes import StatusCode
+    from openjiuwen.core.common.exception.errors import build_error
+
+    localized = build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        msg="模型调用失败，原因: 检测到模型重复输出，已停止重试。",
+        error_msg="LLM repeated stream output detected: field=content",
+    )
+    ctx = AgentCallbackContext(agent=MagicMock(), session=session, exception=localized,
                                extra={"__browser_task_deadline__": time.monotonic() + 120})
     for attempt in range(3):
         ctx.retry_attempt = attempt

@@ -4,11 +4,18 @@
 from unittest.mock import MagicMock
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
 
-from openjiuwen.core.session.agent import create_agent_session
+from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.checkpointer.step_storage import StepResume
-from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 from openjiuwen.core.session.interaction.base import AgentInterrupt
+from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
+from openjiuwen.extensions.observability.span_context import (
+    advance_context_window,
+    bind_root_span_context,
+    current_context_window_messages,
+    current_trajectory_execution,
+)
 from tests.unit_tests.fixtures.mock_llm import (
     MockLLMModel,
     create_text_response,
@@ -365,7 +372,8 @@ async def test_switch_off_run_merges_leftover_step_records(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_switch_off_rejected_run_keeps_leftover_resume(monkeypatch):
+@pytest.mark.parametrize("enable_iteration_checkpoint", [False, True])
+async def test_switch_off_rejected_run_keeps_leftover_resume(monkeypatch, enable_iteration_checkpoint: bool):
     """A rejected invoke must not settle a resume point the run never used."""
     from openjiuwen.core.session.checkpointer import CheckpointerFactory
     from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointer
@@ -373,7 +381,7 @@ async def test_switch_off_rejected_run_keeps_leftover_resume(monkeypatch):
     from tests.unit_tests.core.session.checkpointer.test_step_storage import keys
 
     kv = MockKVStore()
-    agent = make_step_agent("step-off-rejected", enable_iteration_checkpoint=False)
+    agent = make_step_agent("step-off-rejected", enable_iteration_checkpoint=enable_iteration_checkpoint)
     await _seed_leftover_step(kv, agent, "sess-off-rejected", ["q", "a1"])
 
     cp = PersistenceCheckpointer(kv)
@@ -382,12 +390,14 @@ async def test_switch_off_rejected_run_keeps_leftover_resume(monkeypatch):
     try:
         session = create_agent_session(session_id="sess-off-rejected", card=agent.card)
         await session.pre_run(inputs=None)
+        stored_before = dict(kv._store)
 
         with pytest.raises(ValueError):
             await agent.invoke({"query": ""}, session=session)
 
         assert cp.peek_agent_step_resume(session._inner) is not None
         assert len(keys(kv, "sess-off-rejected", "step-off-rejected")) == 1
+        assert kv._store == stored_before
     finally:
         CheckpointerFactory.set_default_checkpointer(original)
 
@@ -458,3 +468,38 @@ def test_mock_session_has_no_step_sink():
     from unittest.mock import MagicMock
 
     assert ReActAgent._session_has_step_sink(MagicMock()) is False
+
+
+@pytest.mark.asyncio
+async def test_step_teardown_failure_closes_standalone_trajectory(monkeypatch: pytest.MonkeyPatch) -> None:
+    llm = MockLLMModel()
+    llm.set_responses([create_text_response("done")])
+    agent, session, _ = await _run(monkeypatch, card_id="step-failure", llm=llm)
+    session_id = session.get_session_id()
+    keys: list[tuple[str, str]] = []
+
+    async def fail_end_steps(_session: Session, *, interrupted: bool) -> None:
+        assert not interrupted
+        execution = current_trajectory_execution()
+        assert execution is not None
+        keys.append(execution.key)
+        assert advance_context_window(
+            session_id=execution.session_id,
+            subject_id=execution.subject_id,
+            window_id="step-failure",
+            messages=[{"message_id": "user"}],
+        ) is not None
+        raise RuntimeError("step cleanup failed")
+
+    monkeypatch.setattr(agent, "_end_agent_steps", fail_end_steps)
+    provider = TracerProvider()
+    try:
+        with provider.get_tracer(__name__).start_as_current_span("root") as span:
+            with bind_root_span_context(span, session_id=session_id):
+                with pytest.raises(RuntimeError, match="step cleanup failed"):
+                    await agent.invoke({"query": "hello"}, session=session)
+        assert current_trajectory_execution() is None
+        assert len(keys) == 1
+        assert current_context_window_messages(session_id=keys[0][0], subject_id=keys[0][1]) is None
+    finally:
+        provider.shutdown()

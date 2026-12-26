@@ -108,7 +108,7 @@ Pass `COMMITS=N` to check recent commits instead.
 适用范围包括 `openjiuwen/symphony/`、`tests/unit_tests/symphony/`、`scripts/export_symphony_config.py`，
 以及目录外调用方中影响 Symphony 行为的改动。
 
-实际资产位于 `.agents/agent-docs/` 的 `designs/`、`specs/`、`features/`、`bugfix/`。
+实际资产位于 `.agents/agent-docs/` 的 `designs/`、`specs/`、`feature-impl/`、`bugfix/`。
 新 design 使用 `D-YYYYMMDD-HHMM-<slug>`；feature / bugfix 使用 `F_` / `B_` 加 `YYYYMMDD_HHMM` 和主题。时间均采用 Asia/Singapore，
 精确到分钟；历史编号不调整，spec 沿用原命名规则。具体位置与交接规则见对应 skill。
 不运行格式化工具或静态检查，不运行 ruff、pylint、mypy、make check 或 make format。
@@ -123,13 +123,13 @@ Pass `COMMITS=N` to check recent commits instead.
 | 类型 | 用途 | 位置 |
 |---|---|---|
 | D | 开发前方案、取舍与真实评审/确认 | `designs/proposals/` → `active/` → `archive/`，保留 D/SDD 标识 |
-| F | 实际实施、开发决策、设计偏差、验证与遗留 | 新文件直接放 `features/F_YYYYMMDD_HHMM_<slug>.md`，不再分模块子目录 |
+| F | 实际实施、开发决策、设计偏差、验证与遗留 | 新文件直接放 `feature-impl/F_YYYYMMDD_HHMM_<design-topic>[_<implementation-topic>].md`，不再分模块子目录 |
 | B | 故障现象、根因、修复决策与回归证据 | `bugfix/<module>/B_YYYYMMDD_HHMM_<slug>.md` |
 | S | 当前有效契约、接口、状态与不变量 | `specs/<module>/S_NN_<slug>.md`，沿用已有编号 |
 
 受管文档（含说明与生成索引）必须有 YAML frontmatter。新建时用当前仓库有效的 Git user.name 和 user.email 填写 author 和 author_email。新模板以 `author_pending: true` 标识待署名资料，首次同步可用 `--document` 或限定范围的 `--scope`。工具确认署名后移除标记。后续维护保留原署名，历史缺失邮箱留待核实。
 不再使用 owner 字段；历史 owner 就是 author，迁移时优先将原值保留为 author，不丢失或用 Git 推断值覆盖。只有原 owner/author 均不存在且无法可靠追溯时才以 null 和 author_note 明示；模板占位在创建时由工具填入。
-F/B 必须显式声明 designs；有 D 填完整标识列表，无独立 D 填 [] 并写 design_note，历史待核实用 null 并说明。
+新 F 的 designs 只填一个本仓 D 的稳定标识，正文与该 D 相互链接，并声明实际业务模块和涉及文件。外仓协作注明仓库和版本。历史 F 与 B 保留原有的多关联、空列表及未知语义。
 modules/files 记录实际模块和代码范围，不能用作者表示长期维护权或把历史设计当成当前实现事实。
 文档收尾按 [只读检查与必要同步](.agents/skills/jw-design/references/document-metadata.md#同步与索引)：只读任务只运行 `python -B .agents/skills/jw-design/scripts/sync_documents.py --check`；仅改正文或链接时检查通过即可。新建、改名、迁移、元数据或必要索引更新才在已有授权内执行下述写入同步，检查失败不自动扩大写入范围：
 
@@ -139,3 +139,21 @@ python .agents/skills/jw-design/scripts/sync_documents.py --document <本次新�
 
 执行 Python 前按本仓要求初始化环境；--document 只处理指定文档；批量维护用可重复的 --scope 指明文档根内的实际文件或子目录。省略两者时仅刷新索引，不清理或重署源文档作者。写入前阻断选中资料/实际输出的错误及本次新造成的引用问题；无关未改资料的既有断链仍由全仓 --check 报告。工具维护根总索引及 D/F/B/S 分类索引，F 平铺后通过作者、模块、文件和关联 D 定位，不手工改索引。
 这项同步是写作收尾，不安装 watcher/Git hook，不授权提交；检视阶段保持候选只读。转测资料继续由 jw-testing 独立管理，不进入正式索引。
+
+## 模块概览与架构
+
+业务模块登记在 `.agents/agent-docs/architecture/MODULES.yaml`，各仓独立维护。
+MODULES.yaml 只定义模块标识、名称、职责、parent 与必要的跨仓 imports。
+逻辑关联和代码范围在源文档 modules/files 中维护，不从目录推断所属模块。
+M 固定使用 `architecture/<模块父链>/overview.md` 和 `architecture.md`，不进入 D 生命周期。
+总索引每篇文档只列一次，展示逻辑模块、代码路径及来源和文档的映射；分类索引保留原有分组。
+旧声明优先复用带固定 Git 来源的 DOCUMENT_MODULE_MAP.yaml，明确标注历史登记映射；未覆盖或有歧义时保留待映射。
+源文档原声明不改，不补造当前代码归属；不额外生成每模块 INDEX.md。
+已核实的文档级关联和辅助/治理范围的不适用结论写入过渡映射的 documents，限定具体路径与原声明，保留代码路径；源文档指纹变化后重新核对。
+企业专属职责统一关联 enterprise 下的逻辑子模块；混合文档通过 documents.associations 叠加企业关联，保留原公共关联。
+外仓业务范围明确标为“外仓引用”，保留来源仓库和原路径，不标为辅助、不编造未提供的外仓模块 ID。跨仓新模块仅兼容已核实指纹的旧登记；损坏、身份错误或未核实的对端登记仍报错。
+architecture/INDEX.md 仅导航实际存在的模块概览与架构文档，不为无文档模块生成空页面。
+生成与只读校验复用 `sync_documents.py`，保留 develop 的作者与邮箱规则。
+未迁移类型继续通过现有路径查阅，跨仓 imports 仅在实际引用外仓模块时读取。
+
+受管 F 只写入 `.agents/agent-docs/feature-impl/`。旧目录及分类索引已退役，历史来源按迁移映射和固定 Git 版本追溯。业务模块已有的 `docs/features/` 原稿及入口保留。

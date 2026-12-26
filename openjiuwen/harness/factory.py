@@ -187,10 +187,17 @@ def build_general_purpose_agent_config(
     if not any(isinstance(r, SysOperationRail) for r in gp_rails):
         gp_rails = [SysOperationRail(), *gp_rails]
     gp_rails = gp_rails or None
+    # SubagentRail renders ``spec.tools`` verbatim into the task_tool description, while
+    # ``create_subagent`` re-enters ``create_deep_agent``, where a disabled free_search is
+    # dropped again. Advertise only what the child will actually receive, and keep ``Tool``
+    # instances as they are: downgrading them to cards would stop the child from binding its
+    # own instances, and reusing the caller's ``normalized_tools`` would also leak the
+    # vision tool cards (parent-scoped ids, and no ``vision_model_config`` is forwarded).
+    inherited_tools = [tool for tool in (tools or []) if not _is_disabled_free_search_tool(tool)]
     return SubAgentConfig(
         agent_card=AgentCard(name="general-purpose", description=desc),
         system_prompt=system_prompt or "",
-        tools=list(tools or []),
+        tools=inherited_tools,
         mcps=list(mcps or []),
         model=model,
         skills=skills,
@@ -291,6 +298,8 @@ def resolve_deep_agent_parts(
     tool_owner_id: Optional[str] = None,
     tool_registration_mode: Literal["legacy", "event"] = "legacy",
     subagent_registration_mode: Literal["legacy", "event"] = "legacy",
+    rail_registration_mode: Literal["legacy", "event"] = "legacy",
+    rail_registration_meta: Optional[dict[str, str]] = None,
     system_prompt: Optional[str] = None,
     tools: Optional[List[Tool | ToolCard]] = None,
     event_tool_instances: Optional[List[Tool]] = None,
@@ -466,6 +475,8 @@ def resolve_deep_agent_parts(
         tool_owner_id=tool_owner_id,
         tool_registration_mode=tool_registration_mode,
         subagent_registration_mode=subagent_registration_mode,
+        rail_registration_mode=rail_registration_mode,
+        rail_registration_meta=dict(rail_registration_meta) if rail_registration_meta is not None else None,
         event_subagent_configs=event_subagent_configs,
         system_prompt=system_prompt,
         enable_task_loop=enable_task_loop,
@@ -637,6 +648,8 @@ def create_deep_agent(
     tool_owner_id: Optional[str] = None,
     tool_registration_mode: Literal["legacy", "event"] = "legacy",
     subagent_registration_mode: Literal["legacy", "event"] = "legacy",
+    rail_registration_mode: Literal["legacy", "event"] = "legacy",
+    rail_registration_meta: Optional[dict[str, str]] = None,
     system_prompt: Optional[str] = None,
     tools: Optional[List[Tool | ToolCard]] = None,
     event_tool_instances: Optional[List[Tool]] = None,
@@ -742,6 +755,8 @@ def create_deep_agent(
         tool_owner_id=tool_owner_id,
         tool_registration_mode=tool_registration_mode,
         subagent_registration_mode=subagent_registration_mode,
+        rail_registration_mode=rail_registration_mode,
+        rail_registration_meta=rail_registration_meta,
         system_prompt=system_prompt,
         tools=tools,
         event_tool_instances=event_tool_instances,

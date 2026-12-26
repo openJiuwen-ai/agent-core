@@ -414,3 +414,32 @@ def test_inherited_filter_is_reused_verbatim(library):
 
     test_logger.info(f"filtered names with empty allow and deny=[beta]: {filtered}")
     assert filtered == ["alpha", "gamma"]
+
+
+@pytest.mark.level0
+def test_fork_for_agent_keeps_visibility_provider(library):
+    """A forked team rail must keep the member visibility provider."""
+    provider = StaticSkillVisibilityProvider(enabled=[], disabled=["beta"])
+    rail = TeamSkillUseRail(
+        skills_dir=[str(library)],
+        visibility_provider=provider,
+        skill_mode="all",
+        include_tools=False,
+    )
+    rail.skills = [Skill(name="alpha", description="", directory=library / "alpha")]
+    rail._scan_seq = 4
+
+    forked = rail.fork_for_agent()
+    skills = [Skill(name=name, description="", directory=library / name) for name in LIBRARY_SKILLS]
+    filtered = [skill.name for skill in forked._filter_skills(skills)]
+
+    assert isinstance(forked, TeamSkillUseRail)
+    assert forked is not rail
+    assert forked.visibility_provider is provider
+    assert forked.skills_dir == [str(library)]
+    assert forked.skills_dir is not rail.skills_dir
+    assert forked.skill_mode == "all"
+    assert forked.include_tools is False
+    assert forked.skills == []
+    assert forked._scan_seq == 0
+    assert filtered == ["alpha", "gamma"]

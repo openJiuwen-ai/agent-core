@@ -37,6 +37,26 @@ def _expert(root, name, description="Reconcile invoices", **fields):
     return manifest
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("budget", "supported"), [(6, True), (7, True), (8, False)])
+async def test_build_budget_counts_skill_and_expert_metadata(tmp_path, budget, supported):
+    skills, experts = tmp_path / "skills", tmp_path / "experts"
+    experts.mkdir()
+    _skill(skills, "ledger", "one")
+    config = _config(tmp_path, [("skill", skills), ("expert", experts)]).model_dump()
+    config["retrieval"]["prompt"]["context_window_tokens"] = budget * 100
+    runtime = SymphonyRuntime(None, SymphonyConfig.model_validate(config))
+    try:
+        assert not runtime.retrieval.status()["build_supported"]
+        _expert(experts / "ledger", "ledger", "two")
+        # "- ledger: one" and "- ledger: two" occupy 27 characters including the newline.
+        assert runtime.retrieval.status()["build_supported"] is supported
+        assert not runtime.retrieval.status(disabled_capability_ids=["ledger"])["build_supported"]
+        assert not runtime.retrieval.artifact_root.exists()
+    finally:
+        await runtime.aclose()
+
+
 class _HandoffModel(GraphModel):
     model_config = SimpleNamespace(model_name="handoff-fixture")
 
@@ -243,6 +263,49 @@ async def test_mixed_graph_qualifies_skill_observations_without_learning_same_na
             else:
                 assert outcome.graph_receipt is None
         assert len(runtime.flow.store.read_evidence()) == 1
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_same_named_expert_and_skill_publish_distinct_classified_leaves(tmp_path):
+    skills, experts = tmp_path / "skills", tmp_path / "experts"
+    _skill(skills, "ledger", "Reconcile invoices")
+    _expert(experts / "ledger", "ledger", "Review audits")
+    config = _config(tmp_path, [("skill", skills), ("expert", experts)]).model_dump()
+    config["retrieval"]["index_build"]["task"]["allow_fallback_tree"] = False
+
+    class Model(GraphModel):
+        fail = False
+
+        async def invoke(self, messages, **kwargs):
+            if "### skill:ledger" in messages[-1]["content"]:
+                if self.fail:
+                    raise ValueError("classification unavailable")
+                return SimpleNamespace(content=json.dumps({
+                    "skills/invoices": ["skill:ledger"],
+                    "skills/audits": ["expert:ledger"],
+                }))
+            return await super().invoke(messages, **kwargs)
+
+    model = Model()
+    runtime = SymphonyRuntime(model, SymphonyConfig.model_validate(config))
+    try:
+        for force in (False, True):
+            result = await runtime.retrieval.build(force=force)
+            assert result["success"], result
+            tree = runtime.retrieval.read()["data"]["tree"]
+            leaves = [(branch["id"], leaf["worker_id"], leaf["capability_type"], leaf["capability_id"])
+                      for branch in tree for leaf in branch["children"]]
+            assert sorted(leaves) == [
+                ("audits", "expert:ledger", "expert", "ledger"),
+                ("invoices", "skill:ledger", "skill", "ledger"),
+            ]
+        published = runtime.retrieval.read()
+        model.fail = True
+        failed = await runtime.retrieval.build(force=True)
+        assert not failed["success"]
+        assert runtime.retrieval.read() == published
     finally:
         await runtime.aclose()
 

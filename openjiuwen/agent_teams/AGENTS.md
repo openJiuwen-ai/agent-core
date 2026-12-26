@@ -1,5 +1,10 @@
 # Agent Teams
 
+新 F 直接平铺于仓库根 `.agents/agent-docs/feature-impl/`，使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）；存量 F 在对应迁移批次前保留原位置、编号和入口。现行建档遵循根 `AGENTS.md`，原有关系声明保持。
+
+受管 F 由 `.agents/agent-docs/feature-impl/INDEX.md` 导航，原稿通过迁移映射和固定 Git 版本追溯。业务目录中的 F 保留原路径、编号和阅读入口。
+
+
 多智能体团队协作子系统。一个 Leader + 若干 Teammate，通过消息总线与任务数据库协同完成复杂任务。
 
 本文件是本模块的入口索引。深入细节时跳转到：
@@ -116,7 +121,7 @@ MCP server。Codex 例外：团队工具以裸名注册为顶层 Dynamic Tools�
 ### rails/ — 团队 Rail 注入 + manifest 声明
 
 team rail 全部经 **manifest 声明式装配**（`@harness_element` provider），不再手搓 `new` —— 见
-`.agents/agent-docs/features/agent_teams/F_32_declarative-harness-assembly.md`。`AgentConfigurator` 把 team rail 作为
+`.agents/agent-docs/feature-impl/F_20260604_declarative-harness-assembly.md`。`AgentConfigurator` 把 team rail 作为
 `RailSpec` 注入 `build_spec.rails`，live handle 经 `BuildContext.extras` 传给工厂，rail 随
 `spec.build` + `ensure_initialized` 自动挂载 / init（不再有 `_MountedRails` / 手动 set/init /
 customizer 后处理）。
@@ -129,7 +134,7 @@ customizer 后处理）。
 | `tool_approval_rail.py` | `TeamToolApprovalRail`：teammate 调工具时通过消息向 leader 申请审批的中断 rail（`enable_permissions=False` 时使用） |
 | `team_tool_rail.py` / `team_plan_mode_rail.py` | `TeamToolRail`（协同工具注册；注册前对每张卡片 `declare_team_tool_direct`，成员开了渐进式工具暴露时协作工具仍直达，F_123）/ `TeamPlanModeRail`（plan mode 提示叠加） |
 | `team_goal_rail.py` | `TeamGoalRail`（manifest `core.team.goal`，仅开了 goal 的非 leader 成员挂）：`claim_task(claimed)` 成功后把该任务立为成员的 goal；完成工具（`claim_task(completed)` / `member_complete_task`）在任务落库**之前**过评估，不通过则工具不执行并把剩余工作作为工具结果返回。工具本身一行未改——外部 CLI 成员经 MCP 复用同一批工具，它们没有 harness。见 F_20261110_1922 |
-| `team_skill_use_rail.py` | `TeamSkillUseRail(SkillUseRail)` + `create_team_skill_use_rail`：Skill 实体唯一存放于 `paths.global_skills_dir()`，成员/团队各自只有一份 `skills-visibility.json`。**只覆写两个方法**——`_filter_skills`（先按声明重算 allow/deny 再调 `super()`）与 `_build_skills_snapshot_signature`（把合成后的授权本身并进签名，否则授权变了库里没动、提示词不刷新），另加 `get_skills_for_session` 复查（session 基线是持久化状态）。**单 agent 的 `harness/rails/skills/skill_use_rail.py` 一字未改**：team 行为靠继承 + `agent_configurator` 把 `skills=[]`/`enable_skill_discovery=False` 写进 `build_spec` 关掉通用 rail。见 F_79 |
+| `team_skill_use_rail.py` | `TeamSkillUseRail(SkillUseRail)` + `create_team_skill_use_rail`：Skill 实体唯一存放于 `paths.global_skills_dir()`，成员/团队各自只有一份 `skills-visibility.json`。覆写 `_filter_skills`（先按声明重算 allow/deny 再调 `super()`）、`_build_skills_snapshot_signature`（把合成后的授权本身并进签名，否则授权变了库里没动、提示词不刷新），以及 `fork_for_agent`（返回仍持有同一 `visibility_provider` 的 team rail，避免子代理丢掉成员授权）。另加 `get_skills_for_session` 复查（session 基线是持久化状态）。team 行为靠继承 + `agent_configurator` 把 `skills=[]`/`enable_skill_discovery=False` 写进 `build_spec` 关掉通用 rail。见 F_79 |
 | `elements.py` | 7 个 team rail 的 `@harness_element` 工厂 + `ConstructionInput`（`core.team.tool`/`core.team.policy`/`core.team.workspace`/`core.team.tool_approval`/`core.team.plan_mode`/`core.team.reliability`/`core.team.skill_use`/`core.team.observability`）。agent span 的 `core.observability` 是 harness 内置，不在这里声明。**没有 `core.team.permission`**——`TeamPermissionRail` 由平台（jiuwenswarm）自己挂，`enable_permissions=True` 时替代 `TeamToolApprovalRail`，agent_teams 下不声明它 |
 | `team_context.py` | `TeamHandleKey` + accessor + `inject_team_handles`：team live handle 经 `BuildContext.extras` 的 key 常量 + 类型化读取。rail 不缓存——需跨重建存活的状态（如 `reliability_components`）作为复用对象注入，由每轮新建的 rail 包装 |
 | `builtin_elements.py` | openjiuwen 内置 `core.*` rail/tool（`core.task_planning`/`core.skill_use`/`core.web_search` 等）名字常量的**薄再导出**——声明的真身已上移到 `harness/manifest/builtin_elements.py`，本文件只为保持既有 import 路径（对象 `is`-一致） |
@@ -150,7 +155,7 @@ task.py            # TaskSummary / TaskDetail —— 任务返回模型
 - `Spec` 统一含义：**可 JSON 序列化的装配蓝图**。用 `model_dump()` 可跨进程；不放运行时资源引用。
 - `TeamRuntimeContext`：运行时上下文，携带 role / messager_config / db_config 等资源配置，是 `Spec → Runtime` 的边界。
 - 新增 spec 字段要想清楚：**属于装配数据**（放 Spec）还是**运行时资源**（放 Config/Manager/Runtime）。不要让 Spec 持有 `Runner`、`Session`、文件句柄。
-- **Session checkpoint 状态结构按 team 分桶**：`session.update_state` 的全局状态根上有一个 `teams` namespace —— `state["teams"][team_name] = {spec, context, model_allocator_state, lifecycle, db_state, pending_resume}`。同一 session 可以承载多个 team 的状态；读写一律走 `runtime/metadata.py` 的 `read_team_namespace / merge_team_namespace / read_team_db_state / merge_team_db_state / read_pending_resume / merge_pending_resume / clear_pending_resume`，不要直接在 root 上 `update_state({"spec": ...})`。`db_state` 用 `pending_create / created / cleaned` 标记 team DB row 生命周期；`pending_resume`（`{"query": ...}`，leader-only）由 `kernel.pause` 写、`kernel.start` 尾部消费，使 `pause → stop → start` 等价于 `pause → resume`（见 [[F_61]]）。
+- **Session checkpoint 状态结构按 team 分桶**：`session.update_state` 的全局状态根上有一个 `teams` namespace —— `state["teams"][team_name] = {spec, context, model_allocator_state, lifecycle, db_state, pending_resume}`。同一 session 可以承载多个 team 的状态；读写一律走 `runtime/metadata.py` 的 `read_team_namespace / merge_team_namespace / read_team_db_state / merge_team_db_state / read_pending_resume / merge_pending_resume / clear_pending_resume`，不要直接在 root 上 `update_state({"spec": ...})`。`db_state` 用 `pending_create / created / cleaned` 标记 team DB row 生命周期；`pending_resume`（`{"query": ...}`，leader-only）由 `kernel.pause` 写、`kernel.start` 尾部消费，使 `pause → stop → start` 等价于 `pause → resume`（见 [[F_61]]）。`pending_model_remap`（旧会话模型名，可选）标记成员行尚未离开被切换的会话模型：`recover_from_session` 与 `TeamRuntimeManager.switch_model` 写入，leader 启动时 `_migrate_member_models` 在重启成员之前清除指向它的 `model_ref` 后把它置为 `None`（session state 对嵌套 map 是合并写入，已有的键删不掉，只能覆盖）。读写入口是 `read_pending_model_remap / merge_pending_model_remap / clear_pending_model_remap`（见 S_04 不变量 I-10、S_06 不变量 16 与 17）。
 - `MemberStatus` 状态流转：`UNSTARTED`（DB 记录已创建，agent 进程未启动）→ `STARTING`（CAS guard 占位，正在 spawn）→ `READY`（agent 进程已就绪）→ `BUSY`/`PAUSED`/`STOPPED`/`SHUTDOWN`/`ERROR`。`STARTING` 是过渡态——只有第一个 startup 路径能 CAS 成功 `UNSTARTED→STARTING`，第二个并发路径查到 STARTING/READY 直接跳过。spawn 失败时 rollback `STARTING→UNSTARTED` 保证可重试。`PAUSED` 是自然 round-end idle（persistent team）；`STOPPED` 是外部 `stop_team` 拆掉 runtime、但 team 仍 live；`ERROR` 保留真实失败并等待显式消息/调度或冷恢复；`SHUTDOWN` 是显式退场，冷恢复不得自动复活（状态表保留 `SHUTDOWN→RESTARTING` 仅供显式复活能力）；`DORMANT`（F_118）是任务内联成员按 `options.lifetime="dormant"` 的有意休眠——runtime 拆掉、行留名册、冷恢复不复活，只有点名（单播/多播 `send_message`、调度器交接、interact `@name`）经 `recover_member` 的 `DORMANT→RESTARTING` CAS 唤醒；退场请求只有 `SHUTDOWN_REQUESTED` 一个状态，终态由 `retire_target(lifetime, force)` 解析。`schema.team.TeamLifecycle`（temporary / persistent）描述静态团队类型，`runtime.pool.RuntimeState`（running / paused）描述对象池中 team 的运行时状态——和 MemberStatus 是不同层次的枚举，不要混用。
 - **成员状态的三组子集回答三个不同问题，任何两组都不要合并**：`MEMBER_DEPARTED_STATUSES` / `MEMBER_UNREACHABLE_STATUSES`（退场的两道门槛，见 `status.py` 头部注释）；`MEMBER_SETTLED_STATUSES`（"干完了吗"，喂团队完成判定，故排除 `UNSTARTED` / `ERROR`）；`MEMBER_QUIESCENT_STATUSES`（"现在动没动"，喂 leader 的 team-idle 信号，故包含 `UNSTARTED` / `ERROR`，活跃补集是 `STARTING` / `BUSY` / `RESTARTING` / `SHUTDOWN_REQUESTED`）。`DORMANT` 归 settled 与 quiescent，不归 departed / unreachable。见 [[F_74_leader-member-activity-and-team-idle]] / [[F_118_task-scoped-member-lifetime]]。
 - **leader 的流上有四种框架标记 chunk**（都是 `TeamOutputSchema`，`payload.event_type` 以 `team.` 开头）：`team.completed`（完成，随后关流）、`team.idle`（全员静止**持续 2s**、**且**其后复查任务板无非终态任务（空板也算）才发，**不关流**；窗口内任一成员再动就取消，见 [[F_77_team-idle-requires-a-settled-task-board]]）、`team.interact.failed`（首轮路由失败）、`team.recovered`（`kernel.start()` 尾部 leader-only 发射：读到它即可安全 interact——bus 已订阅、harness 已 start、paused round 已恢复；`is_team_recovered_marker` 是专用判定，B_07）。`is_team_event_marker` 是它们的统一判定，`TeamAgent.invoke` 用它把标记排除在返回值之外——非流式调用方要的是 agent 产出的内容，不是框架记账。
@@ -238,7 +243,7 @@ Messager 是点对点 + broadcast 的统一抽象，**任何直接新建 socket 
 
 三种交互视角（`GodViewMessage` / `OperatorMessage` / `HumanAgentMessage`）+ `UserInbox` / `HumanAgentInbox` 的实现层，所有 HITT runtime 表面（`enable_hitt` 分层开关、人类成员来源、一致性约束、运行约束）也落在这里。
 
-Bridge Agent 把外部独立 agent（claudecode / codex / openclaw / hermes 等）以"团队成员"形式接入：`bridge_protocol.py` 定义纯文本 `BridgeProtocolAdapter`（connect / relay / close），`BridgeMemberSpec(TeamMemberSpec)` 子类 + `enable_bridge` 是 capability ceiling，dynamic spawn 走 `spawn_bridge_agent` 工具；bridge avatar 本地是完整 teammate，远程做实际工作，框架在 mailbox 路径自动转发原消息给远程并把回复组合进 avatar context（参见 `agent/coordination/handlers/message.py:_bridge_deliverable_for`）。详见 `.agents/agent-docs/features/agent_teams/F_07_bridge-agent.md`。
+Bridge Agent 把外部独立 agent（claudecode / codex / openclaw / hermes 等）以"团队成员"形式接入：`bridge_protocol.py` 定义纯文本 `BridgeProtocolAdapter`（connect / relay / close），`BridgeMemberSpec(TeamMemberSpec)` 子类 + `enable_bridge` 是 capability ceiling，dynamic spawn 走 `spawn_bridge_agent` 工具；bridge avatar 本地是完整 teammate，远程做实际工作，框架在 mailbox 路径自动转发原消息给远程并把回复组合进 avatar context（参见 `agent/coordination/handlers/message.py:_bridge_deliverable_for`）。详见 `.agents/agent-docs/feature-impl/F_20260513_bridge-agent.md`。
 
 详见 [`interaction/AGENTS.md`](interaction/AGENTS.md)。
 
@@ -355,8 +360,8 @@ claude `--append-system-prompt` / codex `-c developer_instructions` / 其余 pre
 stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内成员同路 fan-out。
 详见 [[F_22]] 与 [[F_25_external-cli-hardening-and-gemini]]。
 
-设计文档见 `.agents/agent-docs/features/agent_teams/F_21_external-agent-access.md`（接入面 + spawn 接线）与
-`.agents/agent-docs/features/agent_teams/F_22_external-cli-spawn-member-and-mcp-injection.md`（external_cli spawn 工具 +
+设计文档见 `.agents/agent-docs/feature-impl/F_20260520_external-agent-access.md`（接入面 + spawn 接线）与
+`.agents/agent-docs/feature-impl/F_20260525_external-cli-spawn-member-and-mcp-injection.md`（external_cli spawn 工具 +
 静态 spec 配置 + MCP 自动注入）。
 
 ### worktree — Git worktree 隔离
@@ -410,13 +415,13 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
 
 本模块文档已集中到仓库根 `.agents/agent-docs/{designs,specs,features,bugfix}/agent_teams/`。设计阶段使用 `.agents/skills/jw-design/SKILL.md`，开发记忆规则使用 `.agents/skills/jw-dev/SKILL.md`。新 feature / bugfix 使用 `YYYYMMDD_HHMM` 分钟时间命名，历史文件名保持不变。
 
-把 **`openjiuwen/agent_teams/` 下的代码 + 仓库根 `.agents/agent-docs/specs/agent_teams/` + `.agents/agent-docs/features/agent_teams/` + `.agents/agent-docs/bugfix/agent_teams/`
+把 **`openjiuwen/agent_teams/` 下的代码 + 仓库根 `.agents/agent-docs/specs/agent_teams/` + `.agents/agent-docs/feature-impl/` + `.agents/agent-docs/bugfix/agent_teams/`
 + 各级 `<subdir>/AGENTS.md`** 当作**一个一致性单元**来维护——`agent_teams` 子系统
 对契约一致性的要求高于仓库其它模块（多角色 + 多进程 + 持久化状态 + 公共 SDK 表面），
 所以本节的强制约束**只限于** `openjiuwen/agent_teams/` 子树，不上推到仓库其它模块。
 
 **前置铁律——文档先是设计的输入，才是提交的产出。** 动手改任何代码设计**之前**，先
-`grep` + 读相关的 `.agents/agent-docs/specs/agent_teams/S_NN_*`（现有契约 / 不变量 / 边界）与 `.agents/agent-docs/features/F_YYYYMMDD_HHMM_*`
+`grep` + 读相关的 `.agents/agent-docs/specs/agent_teams/S_NN_*`（现有契约 / 不变量 / 边界）与 `.agents/agent-docs/feature-impl/F_YYYYMMDD_HHMM_*`
 （为什么长这样、当初拒绝了哪些方案），拿它们校准方案——spec 说"系统是什么样"、feature 说
 "为什么这么改"，先读才不会撞坏既有契约、也不会重蹈已被拒绝的方案。方案定了**当场**同步改掉
 对应 S / F，让文档和方案一起成形。**先码后档、拖到提交前才补文档是把流程做反了**：那样文档
@@ -425,11 +430,11 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
 
 三条强制约束，提交时必查：
 
-1. **每次特性更新必须归档 feature 文档，且 `feat` 改动的特性代码、测试代码、文档拆成三个连续提交**：在 `.agents/agent-docs/features/`
+1. **每次特性更新必须归档 feature 文档，且 `feat` 改动的特性代码、测试代码、文档拆成三个连续提交**：在 `.agents/agent-docs/feature-impl/`
    下新增一份 `F_YYYYMMDD_HHMM_<slug>.md`，记录决策、拒绝的方案、验证基线、已知遗留。commit message 只写
    what，feature 文档负责写 why / why-not。`feat` 改动落地顺序**固定为三个紧邻的提交**——提交 1 落特性代码
    （`feat(swarm): ...`），提交 2 落本次新增/改动的单测（`test(swarm): ...`），提交 3
-   落本次涉及的全部文档：`.agents/agent-docs/features/F_YYYYMMDD_HHMM_*.md` 新增 + 下面 #2 要求的 `.agents/agent-docs/specs/agent_teams/S_NN_*.md`
+   落本次涉及的全部文档：`.agents/agent-docs/feature-impl/F_YYYYMMDD_HHMM_*.md` 新增 + 下面 #2 要求的 `.agents/agent-docs/specs/agent_teams/S_NN_*.md`
    修订（`docs(swarm): ...`）。特性代码、测试、文档不再混进同一次 commit——既不让大段文档 diff 淹没
    代码评审，也让测试改动独立可审，还避免文档归档拖延导致设计上下文随时间漂移。
    **只有 `feat` 拆**：`fix` / `refactor` / `perf` 等其它类型的改动，代码、测试、文档（含 `.agents/agent-docs/bugfix/agent_teams/B_YYYYMMDD_HHMM_*.md`、
@@ -439,7 +444,7 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
    公共 API 形态发生变化时，同步修订对应 `.agents/agent-docs/specs/agent_teams/S_NN_<slug>.md`；新规约 = 新 spec 文件。
    规约变了但 specs 没改，下次读 spec 的人就被误导——这是设计债，不是文档懒。
 3. **双向同步：读到与代码不一致的描述必须当场修文档**。在本模块任何一份
-   `AGENTS.md` / `.agents/agent-docs/specs/agent_teams/S_*` / `.agents/agent-docs/features/agent_teams/F_*` 里读到的接口名、枚举值、
+   `AGENTS.md` / `.agents/agent-docs/specs/agent_teams/S_*` / `.agents/agent-docs/feature-impl/F_*` 里读到的接口名、枚举值、
    truth table 行数、文件路径、不变量等只要与当前代码不符，**不要**把过时表述当作新约束去执行、
    也不要原样转述给用户；先 `grep` 代码、以代码为准刷新文档，在同一次改动里落地。
    `AGENTS.md` 里每条点名了"X 个分支 / Y 路 dispatch / Z 方法"的句子都是契约的一部分。
@@ -464,6 +469,6 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
 
 footer 用 `Refs: #<issue>` 格式关联 issue。issue 号若无法从当前上下文明确，必须先询问用户，不要臆造或留空。
 
-**只有 `feat` 改动拆提交**：涉及 `.agents/agent-docs/features/agent_teams/F_*` / `.agents/agent-docs/specs/agent_teams/S_*` 文档更新的 `feat` 改动，特性代码、测试代码、文档拆成三个连续提交（提交 1 特性代码 `feat(swarm)`，提交 2 单测 `test(swarm)`，提交 3 文档 `docs(swarm)`），细则见上文「设计文档归档与双向同步」约束 #1。`fix` / `refactor` 等其它类型一律不拆，代码、测试、文档合并为一个对应 type 的提交。
+**只有 `feat` 改动拆提交**：涉及 `.agents/agent-docs/feature-impl/F_*` / `.agents/agent-docs/specs/agent_teams/S_*` 文档更新的 `feat` 改动，特性代码、测试代码、文档拆成三个连续提交（提交 1 特性代码 `feat(swarm)`，提交 2 单测 `test(swarm)`，提交 3 文档 `docs(swarm)`），细则见上文「设计文档归档与双向同步」约束 #1。`fix` / `refactor` 等其它类型一律不拆，代码、测试、文档合并为一个对应 type 的提交。
 
-新 F 文档直接放 `.agents/agent-docs/features/`，模块以 frontmatter modules 标注；历史子目录通过 features/INDEX.md 定位。作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 自动同步索引。
+受管 F 直接放 `.agents/agent-docs/feature-impl/`，通过该目录的 `INDEX.md` 定位。模块以 frontmatter modules 标注，作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 同步索引。

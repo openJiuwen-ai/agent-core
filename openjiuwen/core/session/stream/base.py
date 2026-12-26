@@ -46,5 +46,15 @@ class CustomSchema(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
 
 
+def stream_mode_for_chunk(chunk: Any) -> BaseStreamMode | None:
+    """Identify a native writer's channel from its validated envelope."""
+    if isinstance(chunk, OutputSchema):
+        return BaseStreamMode.OUTPUT
+    if isinstance(chunk, TraceSchema):
+        return BaseStreamMode.TRACE
+    if isinstance(chunk, CustomSchema):
+        return BaseStreamMode.CUSTOM
+    return None
+
 
 StreamSchemas = Union[OutputSchema, CustomSchema, TraceSchema]

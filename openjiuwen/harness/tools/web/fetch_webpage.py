@@ -41,6 +41,7 @@ from openjiuwen.harness.tools.web._common import (
 from openjiuwen.harness.tools.web._decode import _decode_response_text
 from openjiuwen.harness.tools.web._budget import WebResearchBudget, get_web_budget
 from openjiuwen.harness.tools.web._quality import WebContentError, challenge_reason
+from openjiuwen.harness.tools.web._reachability import JINA_READER_HOST as _JINA_READER_HOST, is_dead
 
 
 def _raise_fetch_http_error(url: str, status: int, body: bytes) -> None:
@@ -343,6 +344,11 @@ class WebFetchWebpageTool(Tool):
                 remaining = request.budget.remaining(remaining)
             if remaining <= 0:
                 raise WebContentError("budget_exhausted", "No time remains for reader fallback.")
+            reader_url = f"https://{_JINA_READER_HOST}/{request.url}"
+            if is_dead(_JINA_READER_HOST) and not _http.uses_proxy(
+                reader_url, request.proxy_url, session=request.session
+            ):
+                raise ValueError("reader proxy is currently unreachable")
             return await WebFetchWebpageTool._fetch_via_jina_reader(
                 request.session, request.url, remaining, request.byte_cap, proxy_url=request.proxy_url,
             )
