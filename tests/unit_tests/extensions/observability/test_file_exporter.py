@@ -86,6 +86,18 @@ def test_export_writes_immediately(tmp_path: Path) -> None:
     assert spans[0]["name"] == "llm.call"
 
 
+def test_append_error_reports_failure_without_raising(tmp_path: Path) -> None:
+    """An ordinary file cannot serve as the export directory, even when run as root."""
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("unchanged", encoding="utf-8")
+    exporter = TraceFileExporter(root_dir=str(blocked))
+
+    result = exporter.export([_make_span()])
+
+    assert result == SpanExportResult.FAILURE
+    assert blocked.read_text(encoding="utf-8") == "unchanged"
+
+
 def test_empty_batch_neither_creates_a_file_nor_touches_mtime(tmp_path: Path) -> None:
     """An export with no encodable span leaves the filesystem untouched.
 
