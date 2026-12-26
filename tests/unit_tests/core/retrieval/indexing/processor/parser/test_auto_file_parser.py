@@ -113,6 +113,22 @@ class TestAutoFileParser:
                         os.unlink(temp_path)
 
     @pytest.mark.asyncio
+    async def test_parse_files_without_doc_id(self, tmp_path):
+        first_file = tmp_path / "first.json"
+        first_file.write_text('{"name": "first"}', encoding="utf-8")
+        second_file = tmp_path / "second.json"
+        second_file.write_text('{"name": "second"}', encoding="utf-8")
+        parser = AutoFileParser()
+
+        first, = await parser.parse(str(first_file))
+        second, = await parser.parse(str(second_file))
+
+        assert first.id_ and second.id_
+        assert first.id_ != second.id_
+        assert first.metadata["doc_id"] == first.id_
+        assert second.metadata["doc_id"] == second.id_
+
+    @pytest.mark.asyncio
     async def test_parse_json_file(self):
         """Test parsing JSON file"""
         parser = AutoFileParser()
@@ -131,6 +147,19 @@ class TestAutoFileParser:
             assert documents[0].metadata["file_ext"] == ".json"
         finally:
             os.unlink(temp_path)
+
+    @pytest.mark.asyncio
+    async def test_parse_image_without_doc_id(self, tmp_path):
+        image = tmp_path / "example.png"
+        image.touch()
+        with patch("openjiuwen.core.retrieval.indexing.processor.parser.image_parser.ImageCaptioner") as captioner:
+            captioner.return_value.cp_image.return_value = str(image)
+            captioner.return_value.caption_images = AsyncMock(return_value=["a caption"])
+            document, = await AutoFileParser().parse(str(image))
+
+        assert document.id_
+        assert document.metadata["doc_id"] == document.id_
+        assert document.metadata["image_path"] == str(image)
 
     @pytest.mark.asyncio
     async def test_parse_file_not_found(self):
