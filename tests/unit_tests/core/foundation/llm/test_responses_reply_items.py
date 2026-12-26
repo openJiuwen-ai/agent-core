@@ -56,7 +56,7 @@ def _done(item: dict, output_index: int) -> dict:
     return {"type": "response.output_item.done", "output_index": output_index, "item": item}
 
 
-def _text(delta: str, output_index: int, item_id: str | None = None) -> dict:
+def _text(delta: str, output_index: int | None, item_id: str | None = None) -> dict:
     return {"type": "response.output_text.delta", "item_id": item_id, "output_index": output_index, "delta": delta}
 
 
@@ -158,6 +158,69 @@ async def test_done_items_are_saved_in_output_order_when_the_closing_event_lists
         {"type": "message", "role": "assistant", "status": "completed", "phase": "final_answer"},
         {"type": "function_call", "call_id": "call_1", "name": "search", "status": "completed"},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta_item_id", [pytest.param("msg_1", id="delta_names_the_item"),
+                                           pytest.param(None, id="delta_without_an_item_id")])
+@pytest.mark.parametrize("closing_lists", [pytest.param(False, id="closing_output_empty"),
+                                           pytest.param(True, id="closing_lists_it_without_text")])
+@pytest.mark.parametrize("with_call", [pytest.param(True, id="text_then_call"),
+                                       pytest.param(False, id="final_answer")])
+async def test_a_message_whose_text_came_only_as_deltas_is_saved(with_call, closing_lists, delta_item_id):
+    """The done event and the closing list may leave the text out; the reasoning must still go before it."""
+    call = _call(1, "search", "{}")
+    no_text = _message("", "msg_1")
+    events = [_done(_REASONING, 0), _text("Let me check.", 1, delta_item_id), _done(no_text, 1),
+              *([_done(call, 2)] if with_call else [])]
+    output = [_REASONING, no_text, *([call] if with_call else [])] if closing_lists else []
+
+    chunks = await _chunks(events + [_completed(output)], reply_origin=_ORIGIN)
+
+    assert _merged(chunks).content == "Let me check."
+    saved = chunks[-1].metadata["responses_items"]["items"]
+    assert [item["type"] for item in saved] == ["reasoning", "message", *(["function_call"] if with_call else [])]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closing_lists", [pytest.param(False, id="closing_output_empty"),
+                                           pytest.param(True, id="closing_lists_them_without_text")])
+@pytest.mark.parametrize("message_ids", [pytest.param(("msg_1", "msg_2"), id="messages_with_ids"),
+                                         pytest.param((None, None), id="messages_without_ids")])
+async def test_deltas_without_item_ids_keep_only_their_own_message(message_ids, closing_lists):
+    """Found by output index, the deltas' text keeps its message; a message that never got text is still left out."""
+    texted, empty = _message("", message_ids[0]), _message("", message_ids[1])
+    second = {**_REASONING, "id": "rs_2"}
+    call = _call(1, "search", "{}")
+    events = [_done(_REASONING, 0), _text("Let me check.", 1), _done(texted, 1), _done(second, 2), _done(empty, 3),
+              _done(call, 4)]
+    output = [_REASONING, texted, second, empty, call] if closing_lists else []
+
+    chunks = await _chunks(events + [_completed(output)], reply_origin=_ORIGIN)
+
+    saved = chunks[-1].metadata["responses_items"]["items"]
+    assert [item["type"] for item in saved] == ["reasoning", "message", "reasoning", "function_call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("item_id", "output_index"), [
+    pytest.param("msg_1", None, id="by_item_id"),
+    pytest.param(None, 1, id="by_output_index"),
+    pytest.param("msg_x", 1, id="by_output_index_under_another_item_id"),
+    # With neither, the delta could be any message's, so every message is kept.
+    pytest.param(None, None, id="by_neither"),
+])
+async def test_each_way_a_delta_names_its_message_keeps_that_message(item_id, output_index):
+    """No done event for the message, and the closing list has it without text: only the delta says it had some."""
+    call = _call(1, "search", "{}")
+    events = [_done(_REASONING, 0), _text("Let me check.", output_index, item_id), _done(call, 2)]
+
+    chunks = await _chunks(events + [_completed([_REASONING, _message("", "msg_1"), call])], reply_origin=_ORIGIN)
+
+    assert _merged(chunks).content == "Let me check."
+    saved = chunks[-1].metadata["responses_items"]["items"]
+    assert [item["type"] for item in saved] == ["reasoning", "message", "function_call"]
 
 
 _TEXT_DELTAS = [

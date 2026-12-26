@@ -1462,6 +1462,8 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
             if previous is not None:
                 # pylint: disable=protected-access
                 client._responses_request_fallback = previous._responses_request_fallback
+                # The retry of a refused sealed copy builds the text form the new config's endpoint takes.
+                client._responses_request_fallback.use_readable_reasoning(client._with_readable_reasoning)
                 client._affinity_warning_logged = previous._affinity_warning_logged
                 client._warned_settings = previous._warned_settings
         return client
