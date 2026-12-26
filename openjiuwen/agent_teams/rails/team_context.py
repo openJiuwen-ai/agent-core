@@ -71,6 +71,7 @@ class TeamHandleKey:
     RELIABILITY_COMPONENTS = "team.reliability_components"
     PERMISSIONS_OVERRIDE = "team.permissions_override"
     WORKTREE_MANAGER = "team.worktree_manager"
+    DELIVERY_VERIFICATION_SYSOP_FACTORY = "team.delivery_verification_sysop_factory"
 
 
 def inject_team_handles(
@@ -93,6 +94,7 @@ def inject_team_handles(
     reliability_components: Optional["ReliabilityComponents"] = None,
     permissions_override: Optional[dict[str, str]] = None,
     worktree_manager: Optional["WorktreeManager"] = None,
+    delivery_verification_sysop_factory: Optional[Callable[..., Any]] = None,
 ) -> None:
     """Write the team live handles into ``extras`` (configurator-side).
 
@@ -129,6 +131,10 @@ def inject_team_handles(
             specified at spawn time.
         worktree_manager: The owner-scoped worktree manager, if worktree
             isolation is enabled for this team.
+        delivery_verification_sysop_factory: Optional upper-layer callback that
+            builds a read-only delivery verification SysOperationCard. It is
+            only invoked by ``DeliveryHardeningRail`` for an independent
+            reviewer of a protected task that entered review.
     """
     extras[TeamHandleKey.TEAM_BACKEND] = team_backend
     extras[TeamHandleKey.WORKSPACE_MANAGER] = workspace_manager
@@ -147,6 +153,9 @@ def inject_team_handles(
     extras[TeamHandleKey.RELIABILITY_COMPONENTS] = reliability_components
     extras[TeamHandleKey.PERMISSIONS_OVERRIDE] = permissions_override
     extras[TeamHandleKey.WORKTREE_MANAGER] = worktree_manager
+    extras[TeamHandleKey.DELIVERY_VERIFICATION_SYSOP_FACTORY] = (
+        delivery_verification_sysop_factory
+    )
 
 
 def _get(context: Any, key: str) -> Any:
@@ -249,6 +258,13 @@ def get_worktree_manager(context: Any) -> Optional["WorktreeManager"]:
     return _get(context, TeamHandleKey.WORKTREE_MANAGER)
 
 
+def get_delivery_verification_sysop_factory(
+    context: Any,
+) -> Optional[Callable[..., Any]]:
+    """Return the optional delivery verification SysOperationCard factory."""
+    return _get(context, TeamHandleKey.DELIVERY_VERIFICATION_SYSOP_FACTORY)
+
+
 __all__ = [
     "ExpertBinding",
     "TeamHandleKey",
@@ -270,4 +286,5 @@ __all__ = [
     "get_expert_binding",
     "get_reliability_components",
     "get_worktree_manager",
+    "get_delivery_verification_sysop_factory",
 ]

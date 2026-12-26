@@ -239,6 +239,10 @@ class AgentConfigurator:
         self._resources = PrivateAgentResources()
         self.leader_allocation: Optional[Allocation] = None
         self._on_teammate_created: Optional[Any] = None
+        # Optional upper-layer hook (JiuwenSwarm's
+        # ``create_delivery_verification_sysop_card`` partial). It is passed to
+        # the delivery hardening rail only; no ordinary request invokes it.
+        self.delivery_verification_sysop_factory: Optional[Callable[..., Any]] = None
 
     # ------------------------------------------------------------------
     # Field forwarding to TeamInfra / PrivateAgentResources
@@ -625,6 +629,7 @@ class AgentConfigurator:
             OBSERVABILITY,
             TEAM_OBSERVABILITY,
             TEAM_DEBATE_ROUND_CAP,
+            TEAM_DELIVERY_HARDENING,
             TEAM_PLAN_MODE,
             TEAM_POLICY,
             TEAM_RELIABILITY,
@@ -684,6 +689,21 @@ class AgentConfigurator:
                 },
             ),
         ]
+        # Protected-delivery hardening is mounted for leaders and teammates.
+        # Every hook short-circuits unless this request explicitly selected and
+        # loaded ``deliberative-delivery``: no prompt section, tool or event is
+        # added to the ordinary path.
+        if ctx.role in {TeamRole.LEADER, TeamRole.TEAMMATE}:
+            team_rail_specs.append(
+                RailSpec(
+                    type=TEAM_DELIVERY_HARDENING,
+                    params={
+                        "team_name": resolved_team_name,
+                        "dispatch_mode": spec.dispatch_mode,
+                        "workspace_root": workspace_root_path,
+                    },
+                )
+            )
         if self.workspace_manager:
             team_rail_specs.append(RailSpec(type=TEAM_WORKSPACE, params={}))
 
@@ -891,6 +911,10 @@ class AgentConfigurator:
             reliability_components=reliability_components,
             permissions_override=ctx.permissions_override,
             worktree_manager=self.worktree_manager,
+            delivery_verification_sysop_factory=(
+                self.delivery_verification_sysop_factory
+                or member_build_context.extras.get("team.delivery_verification_sysop_factory")
+            ),
         )
 
         # Fold the team rails into the spec rails (after the user rails, to keep

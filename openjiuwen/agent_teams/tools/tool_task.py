@@ -1054,6 +1054,7 @@ class ClaimTaskTool(TeamTool):
                 "task_id": task_id,
                 "updated_fields": ["status"],
                 "status_change": status_change,
+                "filter_notice": (complete_result.data or {}).get("filter_notice") if status == "completed" else "",
             },
         )
 
@@ -1066,6 +1067,8 @@ class ClaimTaskTool(TeamTool):
             return d.get("message") or f"Task #{d.get('task_id')} already settled; nothing to complete"
         sc = d["status_change"]
         result = f"Task #{d['task_id']} {sc['from']} → {sc['to']}"
+        if d.get("filter_notice"):
+            result += "\n" + d["filter_notice"]
         if sc["to"] == TaskStatus.COMPLETED.value:
             result += "\n\nTask completed. Call view_task now to find your next available task."
         return result
@@ -1166,6 +1169,7 @@ class MemberCompleteTaskTool(TeamTool):
                 "task_id": task_id,
                 "status": outcome,
                 "note": note,
+                "filter_notice": (result.data or {}).get("filter_notice"),
             },
         )
 
@@ -1179,6 +1183,8 @@ class MemberCompleteTaskTool(TeamTool):
             line = f"Task #{d['task_id']} submitted for review — awaiting a reviewer's verdict"
         else:
             line = f"Task #{d['task_id']} completed"
+        if d.get("filter_notice"):
+            line += "\n" + d["filter_notice"]
         if d.get("note"):
             line += f" (note: {d['note']})"
         return line
@@ -1242,6 +1248,12 @@ class VerifyTaskTool(TeamTool):
             return output.error or "Failed to verify task"
         d = output.data
         tally = d.get("tally")
+        if tally and tally.get("retry_review"):
+            return (f"Review incomplete ({tally['retry_review']}). No revision requested. "
+                    "Retest the same candidate once using a suitable method or restored environment. "
+                    "Report all IDs again. A second unresolved result preserves without publishing.")
+        if tally and tally.get("outcome"):
+            return f"Delivery outcome: {tally['outcome']} for task #{d['task_id']}."
         if tally:
             return (
                 f"Vote recorded for task #{d['task_id']}: {d['decision']} "

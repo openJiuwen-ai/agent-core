@@ -217,7 +217,10 @@ class _TeamRunnerMixin:
                     )
                     return None
                 self._maybe_attach_observability(activation.agent, spec)
-                return await activation.agent.invoke(inputs, session=activation.session)
+                from openjiuwen.agent_teams.skill.request_scope import selected_from_inputs, selected_skills
+
+                with selected_skills(spec.team_name, activation.session.get_session_id(), selected_from_inputs(inputs)):
+                    return await activation.agent.invoke(inputs, session=activation.session)
             finally:
                 self._maybe_finalize_trace(team_name_for_finally)
                 try:
@@ -297,10 +300,13 @@ class _TeamRunnerMixin:
                     # Attach the embedder's pause/resume control surface to the
                     # leader brain; SwarmflowTool reads it to register run handles.
                     activation.agent.set_background_task_controller(background_task_controller)
-                async for chunk in activation.agent.stream(inputs, session=activation.session):
-                    if stream_logger is not None:
-                        stream_logger.feed(chunk)
-                    yield chunk
+                from openjiuwen.agent_teams.skill.request_scope import selected_from_inputs, selected_skills
+
+                with selected_skills(spec.team_name, activation.session.get_session_id(), selected_from_inputs(inputs)):
+                    async for chunk in activation.agent.stream(inputs, session=activation.session):
+                        if stream_logger is not None:
+                            stream_logger.feed(chunk)
+                        yield chunk
             finally:
                 if stream_logger is not None:
                     stream_logger.flush()

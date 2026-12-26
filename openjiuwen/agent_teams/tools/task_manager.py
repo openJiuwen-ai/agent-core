@@ -6,18 +6,22 @@
 This module provides task management functionality for agent teams.
 """
 
+import asyncio
+import csv
 import json
 import shutil
 from collections import defaultdict
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+from threading import RLock
 import uuid
 from typing import (
     Any,
     List,
     Optional,
 )
+import weakref
 
 from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.paths import team_home
@@ -39,6 +43,8 @@ from openjiuwen.agent_teams.schema.events import (
     TaskUnblockedEvent,
     TaskUpdatedEvent,
     TaskVerifiedEvent,
+    DeliveryProgressEvent,
+    DeliveryResultEvent,
     TeamTopic,
 )
 from openjiuwen.agent_teams.schema.status import (
@@ -58,6 +64,17 @@ from openjiuwen.agent_teams.schema.task import (
     TaskSummary,
 )
 from openjiuwen.agent_teams.context import get_session_id
+from openjiuwen.agent_teams.delivery.models import (
+    DeliveryOutcome,
+    DeliveryRegistration,
+    DeliveryStatus,
+)
+from openjiuwen.agent_teams.delivery.runtime import DeliveryHardeningService
+from openjiuwen.agent_teams.delivery.store import DeliveryStore, DeliveryStoreError
+from openjiuwen.agent_teams.skill.request_scope import (
+    DELIBERATIVE_DELIVERY_SKILL,
+    get_active_scope,
+)
 from openjiuwen.agent_teams.tools.database import (
     TeamDatabase,
     TeamTaskBase,
@@ -77,6 +94,22 @@ def _safe_token(value: str, fallback: str = "item") -> str:
     return normalized[:96] or fallback
 
 
+def _normalize_delivery_paths(
+    values: list[str] | tuple[str, ...] | None,
+) -> tuple[list[str], str | None]:
+    """Normalize required deliverable paths; reject absolute / traversal."""
+    normalized: list[str] = []
+    for raw in values or []:
+        text = str(raw or "").strip().replace("\\", "/")
+        path = PurePosixPath(text)
+        if not text or path.is_absolute() or ".." in path.parts:
+            return [], f"'required_paths' contains an invalid relative path: {raw!r}"
+        normalized.append(path.as_posix())
+    if not normalized:
+        return [], "'required_paths' must contain at least one relative path"
+    return normalized, None
+
+
 def _json_read(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
@@ -91,6 +124,105 @@ def _json_read(path: Path) -> dict[str, Any]:
 def _json_write(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# Protected-delivery registrations are shared by every TeamTaskManager in this
+# process that talks to the same database (leader + inprocess teammates), so
+# the author's submit path and the reviewer's verdict path can find them
+# without reading delivery records. A WeakKeyDictionary keeps ordinary teams
+# cheap and lets a closed database release its entries.
+_registry_lock = RLock()
+_delivery_registrations: "weakref.WeakKeyDictionary[Any, dict[tuple[str, str, str], DeliveryRegistration]]" = (
+    weakref.WeakKeyDictionary()
+)
+# ``request_token -> task_id`` for every request that already registered a
+# final delivery task. Kept process-wide (keyed by database) rather than on one
+# manager instance: leader / inprocess teammate managers may be different
+# objects, but they must still agree that a request can register only once.
+_delivery_request_tasks: "weakref.WeakKeyDictionary[Any, dict[str, str]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _register_delivery_task(db: Any, registration: DeliveryRegistration) -> None:
+    with _registry_lock:
+        table = _delivery_registrations.get(db)
+        if table is None:
+            table = {}
+            _delivery_registrations[db] = table
+        table[(registration.team_name, registration.session_id, registration.task_id)] = registration
+
+
+def _register_delivery_request_task(db: Any, request_token: str, task_id: str) -> None:
+    with _registry_lock:
+        table = _delivery_request_tasks.get(db)
+        if table is None:
+            table = {}
+            _delivery_request_tasks[db] = table
+        table[str(request_token)] = str(task_id)
+
+
+def _delivery_task_for_request(db: Any, request_token: str) -> str | None:
+    with _registry_lock:
+        table = _delivery_request_tasks.get(db)
+        return table.get(str(request_token)) if table else None
+
+
+def registered_delivery_task(db: Any, team: str, session: str, task_id: str) -> DeliveryRegistration | None:
+    """Return the in-process registration for ``task_id`` (dict lookup only)."""
+    with _registry_lock:
+        table = _delivery_registrations.get(db)
+        return table.get((team, session, task_id)) if table else None
+
+
+def delivery_task_for_request(db: Any, request_token: str) -> str | None:
+    """Return the final delivery task already registered by this request."""
+    return _delivery_task_for_request(db, request_token)
+
+
+def clear_delivery_registry(db: Any | None = None) -> None:
+    """Drop process-local delivery registrations (test / teardown helper)."""
+    with _registry_lock:
+        if db is None:
+            _delivery_registrations.clear()
+            _delivery_request_tasks.clear()
+        else:
+            _delivery_registrations.pop(db, None)
+            _delivery_request_tasks.pop(db, None)
+
+
+def _submission_error(manifest, staging: Path, inherited=None) -> str:
+    """Read only frozen data. Never run author code or record reviewer evidence."""
+    if not manifest.safe:
+        return "unsafe candidate"
+    if manifest.missing_required or manifest.empty_required:
+        return f"missing/empty: {manifest.missing_required + manifest.empty_required}"
+    paths = {entry.relative_path for entry in manifest.files}
+    for entry in manifest.files:
+        if inherited and inherited.get(entry.relative_path) == entry.sha256:
+            continue
+        path = staging / "payload" / entry.relative_path
+        try:
+            if path.suffix.lower() in (".md", ".mdx"):
+                # Only explicit file references to non-shipped working files.
+                text = path.read_text(encoding="utf-8-sig", errors="replace")
+                for match in re.finditer(
+                    r"(?:`|\]\()((?:_deliberation|_modules|inputs)/[^`\n)]+\.\w+)(?:`|\))", text
+                ):
+                    if match[1] not in paths:
+                        return f"{entry.relative_path}: reference to unpublished file {match[1]}"
+            elif path.suffix.lower() == ".json":
+                json.loads(path.read_text(encoding="utf-8-sig"))
+            elif path.suffix.lower() == ".csv":
+                with path.open(encoding="utf-8-sig", newline="") as stream:
+                    rows = csv.reader(stream, strict=True)
+                    width = len(next(rows, []))
+                    for row in rows:
+                        if row and len(row) != width:
+                            return f"{entry.relative_path}:{rows.line_num} expected {width} columns, got {len(row)}"
+        except (OSError, ValueError, csv.Error, RecursionError) as exc:
+            return f"{entry.relative_path}: {exc}"
+    return ""
 
 
 class TeamTaskManager:
@@ -142,6 +274,10 @@ class TeamTaskManager:
         self.team_plan_id = _safe_token(team_plan_id or get_session_id() or team_name, "team_plan")
         self.leader_member_name = str(leader_member_name or "").strip()
         self._dispatch_mode = dispatch_mode
+        # Delivery hardening is entirely lazy: no store root is resolved and
+        # no directory exists until this manager actually registers a
+        # protected final task.
+        self._delivery_service: DeliveryHardeningService | None = None
 
     def configure_plan_storage(
         self,
@@ -154,6 +290,308 @@ class TeamTaskManager:
             self.plans_dir = Path(plans_dir)
         if team_plan_id is not None:
             self.team_plan_id = _safe_token(team_plan_id, "team_plan")
+
+    def _ensure_delivery_service(
+        self,
+        registration: DeliveryRegistration | None = None,
+    ) -> DeliveryHardeningService:
+        """Resolve the delivery service rooted at the registration's store."""
+        if registration is not None:
+            root = Path(registration.delivery_root)
+        else:
+            root = DeliveryStore.for_plans_dir(self.plans_dir).root
+        if self._delivery_service is None or self._delivery_service.store.root != root:
+            self._delivery_service = DeliveryHardeningService(DeliveryStore(root))
+        return self._delivery_service
+
+    def get_delivery_registration(self, task_id: str) -> DeliveryRegistration | None:
+        """Return the protected-delivery registration for ``task_id``, if any."""
+        session = get_session_id()
+        record = registered_delivery_task(self.db, self.team_name, session, task_id)
+        if record is not None and not self._matches_delivery(record, task_id):
+            return None
+        return record
+
+    def _matches_delivery(self, record: DeliveryRegistration, task_id: str) -> bool:
+        session = get_session_id()
+        scope = get_active_scope(self.team_name, session)
+        return (
+            record.team_name == self.team_name and record.session_id == session
+            and record.task_id == task_id
+            and Path(record.delivery_root).resolve() == DeliveryStore.for_plans_dir(self.plans_dir).root.resolve()
+            and (scope is None or record.request_token == scope.request_token)
+        )
+
+    async def restore_delivery_registration(self, task_id: str) -> DeliveryRegistration | None:
+        """Restore a previously registered task before choosing the verdict path."""
+        registration = self.get_delivery_registration(task_id)
+        if registration is not None:
+            return registration
+        store = DeliveryStore.for_plans_dir(self.plans_dir)
+
+        def read_existing() -> DeliveryRegistration | None:
+            path = store.registration_path(task_id)
+            try:
+                path.stat()
+            except FileNotFoundError:
+                return None
+            record = store.read_registration(task_id)
+            if record is None or not self._matches_delivery(record, task_id):
+                raise DeliveryStoreError(f"Invalid protected delivery registration for {task_id}")
+            return record
+
+        registration = await asyncio.to_thread(read_existing)
+        if registration is not None:
+            _register_delivery_task(self.db, registration)
+            _register_delivery_request_task(self.db, registration.request_token, task_id)
+        return registration
+
+    def get_delivery_service(self, task_id: str) -> DeliveryHardeningService | None:
+        """Return the service bound to a protected task (``None`` otherwise)."""
+        registration = self.get_delivery_registration(task_id)
+        if registration is None:
+            return None
+        return self._ensure_delivery_service(registration)
+
+    async def register_delivery_task(
+        self,
+        task_id: str,
+        *,
+        decision_ref: str,
+        output_root: str | Path,
+        publish_target_dir: str | Path,
+        required_paths: list[str] | tuple[str, ...],
+        protected_paths: list[str] | tuple[str, ...] | None = None,
+        input_digests: dict[str, str] | None = None,
+        max_review_rounds: int = 2,
+        preserve_draft: bool = False,
+        inherit_from: str = "",
+        deleted_paths: tuple[str, ...] = (),
+        publish_scope: str = "all",
+        extra_publish_paths: list[str] | tuple[str, ...] | None = None,
+    ) -> TaskOpResult:
+        """Bind one final delivery task to this explicit Skill request.
+
+        Guards: the request must have selected ``deliberative-delivery`` and
+        the ``skill_tool`` must have loaded it; one final task per request;
+        the task must have a distinct author and reviewer; and no downstream
+        task may depend on it (cancel releases dependents, so a protected
+        terminal failure must not start downstream work).
+
+        Only autonomous dispatch is supported: scheduled teams settle reviews
+        through a separate vote/settlement path that is not hardened yet.
+        """
+        if self._dispatch_mode == "scheduled":
+            return TaskOpResult.fail(
+                "delivery hardening is only available for autonomous dispatch; "
+                "scheduled review settlement is not integrated"
+            )
+        scope = get_active_scope(self.team_name, get_session_id())
+        if scope is None or DELIBERATIVE_DELIVERY_SKILL not in scope.selected:
+            return TaskOpResult.fail(
+                f"{DELIBERATIVE_DELIVERY_SKILL} was not explicitly selected for this request; "
+                "delivery hardening is unavailable"
+            )
+        evidence = scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL)
+        if evidence is None or not str(evidence.get("digest") or ""):
+            return TaskOpResult.fail(
+                f"{DELIBERATIVE_DELIVERY_SKILL} was selected but not loaded by skill_tool; "
+                "delivery hardening is unavailable"
+            )
+        if _delivery_task_for_request(self.db, scope.request_token) is not None:
+            return TaskOpResult.fail(
+                "this request already registered its final delivery task; "
+                "at most one final delivery task is allowed per request"
+            )
+
+        if not str(decision_ref or "").strip():
+            return TaskOpResult.fail("'decision_ref' is required")
+        if not str(output_root or "").strip():
+            return TaskOpResult.fail("'output_root' is required")
+        if not str(publish_target_dir or "").strip():
+            return TaskOpResult.fail("'publish_target_dir' is required")
+
+        normalized_required, required_error = _normalize_delivery_paths(required_paths)
+        if required_error:
+            return TaskOpResult.fail(required_error)
+        if publish_scope not in ("all", "declared_only"):
+            return TaskOpResult.fail("'publish_scope' must be 'all' or 'declared_only'")
+        normalized_extra: list[str] = []
+        if extra_publish_paths:
+            normalized_extra, extra_error = _normalize_delivery_paths(extra_publish_paths)
+            if extra_error:
+                return TaskOpResult.fail(extra_error.replace("'required_paths'", "'extra_publish_paths'"))
+        normalized_protected = [str(item) for item in (protected_paths or []) if str(item).strip()]
+        normalized_inputs = {
+            str(key): str(value)
+            for key, value in (input_digests or {}).items()
+            if str(key).strip()
+        }
+        try:
+            ceiling = int(max_review_rounds)
+        except (TypeError, ValueError):
+            return TaskOpResult.fail("'max_review_rounds' must be an integer >= 1")
+        if ceiling < 1:
+            return TaskOpResult.fail("'max_review_rounds' must be an integer >= 1")
+
+        task = await self.get(task_id)
+        if task is None:
+            return TaskOpResult.fail(f"Task {task_id} not found")
+        if registered_delivery_task(self.db, self.team_name, get_session_id(), task_id) is not None:
+            return TaskOpResult.fail(f"Task {task_id} is already a protected delivery task")
+        if task.status in (TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value):
+            return TaskOpResult.fail(
+                f"Task {task_id} is already in terminal status '{task.status}'"
+            )
+        if not str(task.assignee or "").strip():
+            return TaskOpResult.fail(
+                f"Task {task_id} must be assigned to an author before delivery registration"
+            )
+        reviewers = task.reviewers()
+        if not reviewers:
+            return TaskOpResult.fail(
+                f"Task {task_id} must have at least one reviewer before delivery registration"
+            )
+        if any(reviewer == task.assignee for reviewer in reviewers):
+            return TaskOpResult.fail(
+                f"Task {task_id} reviewer must be different from the author '{task.assignee}'"
+            )
+
+        dependents = await self.db.task.get_dependent_task_ids(task_id)
+        if dependents:
+            return TaskOpResult.fail(
+                f"Task {task_id} cannot be a protected delivery task while downstream tasks "
+                f"depend on it: {', '.join(sorted(dependents))}"
+            )
+
+        plan = {}
+        validator_spec: dict[str, Any] = {}
+        validator_version = 0
+        if evidence.get("independent_review"):
+            from openjiuwen.agent_teams.delivery.acceptance import (
+                ACCEPTANCE_FORMAT_HINT, EVIDENCE_FORMAT_HINT,
+                parse_plan,
+                requires_independent_validator,
+            )
+            hint = EVIDENCE_FORMAT_HINT if evidence.get("evidence_review") else ACCEPTANCE_FORMAT_HINT
+            if len(reviewers) != 1 or reviewers[0] not in scope.plans:
+                return TaskOpResult.fail(
+                    "Protected delivery is enabled for this request; do NOT bypass registration "
+                    "or write directly to the project root. Assign one independent reviewer. "
+                    f"Before registration they must send_message to Leader: {hint} "
+                    "Then retry view_task."
+                )
+            plan = parse_plan(scope.plans[reviewers[0]])
+            if evidence.get("evidence_review") and any(not isinstance(v, str) for v in plan.values()):
+                return TaskOpResult.fail("Only text criteria may be frozen for evidence review")
+        store = DeliveryStore.for_plans_dir(self.plans_dir)
+        pending_validator = scope.validators.get(reviewers[0]) if reviewers else None
+        needs_validator = evidence.get("independent_review") and not evidence.get("evidence_review")
+        if needs_validator and not pending_validator and requires_independent_validator(normalized_required):
+            return TaskOpResult.fail(
+                "Protected delivery is enabled for this request; do NOT bypass registration "
+                "or write directly to the project root. Structured/code deliverables "
+                f"({', '.join(normalized_required)}) require an independent property validator "
+                f"with positive/negative fixture selftest. Ask reviewer '{reviewers[0]}' to "
+                f"resend {ACCEPTANCE_FORMAT_HINT} Then retry view_task."
+            )
+        if pending_validator:
+            try:
+                validator_spec = await asyncio.to_thread(
+                    store.promote_validator_snapshot, pending_validator, task_id, 1
+                )
+                validator_version = 1
+            except (OSError, DeliveryStoreError) as exc:
+                return TaskOpResult.fail(f"Failed to freeze independent validator: {exc}")
+        baseline_root, baseline_hashes = "", {}
+        if inherit_from:
+            from openjiuwen.agent_teams.delivery.incremental import baseline
+            from uuid import uuid4
+            if publish_scope != "declared_only":
+                return TaskOpResult.fail("Incremental delivery requires declared_only")
+            try:
+                baseline_root, baseline_hashes = await asyncio.to_thread(
+                    baseline, publish_target_dir, inherit_from, deleted_paths, normalized_required + normalized_extra
+                )
+                publish_target_dir = Path(publish_target_dir).resolve() / ("verified-" + uuid4().hex[:12])
+            except (ValueError, RuntimeError, OSError) as exc:
+                return TaskOpResult.fail(f"Invalid baseline: {exc}")
+        elif deleted_paths:
+            return TaskOpResult.fail("Explicit deletion requires inherit_from")
+        delivery_root = str(store.root)
+        registration = DeliveryRegistration(
+            task_id=task_id,
+            team_name=self.team_name,
+            session_id=get_session_id(),
+            request_token=scope.request_token,
+            skill_name=DELIBERATIVE_DELIVERY_SKILL,
+            skill_digest=str(evidence.get("digest")),
+            skill_directory=str(evidence.get("skill_directory") or ""),
+            decision_ref=str(decision_ref).strip(),
+            output_root=str(output_root),
+            publish_target_dir=str(publish_target_dir),
+            delivery_root=delivery_root,
+            required_paths=normalized_required,
+            protected_paths=normalized_protected,
+            input_digests=normalized_inputs,
+            max_review_rounds=ceiling,
+            assignee=str(task.assignee),
+            reviewers=list(reviewers),
+            acceptance_plan=plan,
+            evidence_review=bool(evidence.get("evidence_review")),
+            publish_scope=publish_scope,
+            extra_publish_paths=normalized_extra,
+            baseline_root=baseline_root,
+            baseline_hashes=baseline_hashes,
+            deleted_paths=list(deleted_paths),
+            validator_spec=validator_spec,
+            validator_version=validator_version,
+            registered_at=_now_iso(),
+        )
+        service = self._ensure_delivery_service(registration)
+        # Reserve across managers before the first persistence await. A losing
+        # coroutine must not create a second receipt or overwrite the winner.
+        with _registry_lock:
+            owner = _delivery_task_for_request(self.db, scope.request_token)
+            if owner is not None:
+                return TaskOpResult.fail(f"Final delivery already reserved by {owner}")
+            _register_delivery_request_task(self.db, scope.request_token, task_id)
+        committed = False
+        try:
+            if store.registration_path(task_id).exists():
+                existing = await service.read_registration(task_id)
+                if existing is None or existing != registration.model_copy(
+                    update={"registered_at": existing.registered_at}
+                ):
+                    return TaskOpResult.fail("Persisted registration differs; use a new delivery ID")
+                registration = existing
+            else:
+                if plan and preserve_draft:
+                    await service.freeze_initial_draft(registration)
+                await service.register(registration)
+            _register_delivery_task(self.db, registration)
+            committed = True
+        except (OSError, DeliveryStoreError) as exc:
+            return TaskOpResult.fail(f"Task {task_id} delivery registration could not be persisted: {exc}")
+        finally:
+            if not committed:
+                with _registry_lock:
+                    if _delivery_task_for_request(self.db, scope.request_token) == task_id:
+                        _delivery_request_tasks[self.db].pop(scope.request_token, None)
+        await self.notify_delivery_progress(task_id)
+        team_logger.info(
+            "Task %s registered as a protected final delivery task (skill digest %s)",
+            task_id,
+            registration.skill_digest[:12],
+        )
+        return TaskOpResult.success(
+            data={
+                "task_id": task_id,
+                "request_token": registration.request_token,
+                "skill_digest": registration.skill_digest,
+                "max_review_rounds": registration.max_review_rounds,
+            }
+        )
 
     async def _validate_task_owner(self, member_name: str) -> TaskOpResult:
         """Validate that a task owner exists and is not the team leader."""
@@ -212,6 +650,17 @@ class TeamTaskManager:
                 f"Team '{self.team_name}' is not built yet. "
                 "Call build_team before create_task."
             )
+        for spec in specs:
+            for dependency in spec.depends_on:
+                try:
+                    protected = await self.restore_delivery_registration(dependency)
+                except (OSError, DeliveryStoreError) as exc:
+                    return TaskGraphResult.fail(str(exc))
+                if protected is not None:
+                    return TaskGraphResult.fail(
+                        f"Task {spec.task_id or spec.title!r} cannot depend on protected "
+                        f"delivery task {dependency!r}"
+                    )
 
         new_tasks: list[NewTaskSpec] = []
         edges: list[tuple[str, str]] = []
@@ -517,6 +966,20 @@ class TeamTaskManager:
         if not depends_on_ids:
             return TaskOpResult.success()
 
+        try:
+            protected_deps = [
+                dep_id for dep_id in depends_on_ids
+                if await self.restore_delivery_registration(dep_id) is not None
+            ]
+        except (OSError, DeliveryStoreError) as exc:
+            return TaskOpResult.fail(str(exc))
+        if protected_deps:
+            return TaskOpResult.fail(
+                f"Task {task_id} cannot depend on protected delivery task(s) "
+                f"{', '.join(sorted(protected_deps))}; protected final delivery tasks may "
+                "not release downstream work"
+            )
+
         mutation = await self.db.task.mutate_dependency_graph(
             team_name=self.team_name,
             add_edges=[(task_id, dep_id) for dep_id in depends_on_ids],
@@ -666,6 +1129,13 @@ class TeamTaskManager:
                     f"to pass or fail it — nothing to complete"
                 )
             elif task.status == TaskStatus.CANCELLED.value:
+                # A cancelled protected delivery must never acknowledge a new submission.
+                try:
+                    registration = await self.restore_delivery_registration(task_id)
+                except (OSError, DeliveryStoreError) as exc:
+                    return TaskOpResult.fail(str(exc))
+                if registration is not None:
+                    return TaskOpResult.fail(f"Protected delivery {task_id} is cancelled; cannot resubmit")
                 message = f"Task {task_id} is already cancelled; nothing to complete"
             else:
                 message = f"Task {task_id} is already completed; nothing to complete"
@@ -680,6 +1150,21 @@ class TeamTaskManager:
         # member's mental model is unchanged ("I finished"); whether it enters
         # review is driven by the task's reviewer list, not the member.
         gated = await self.db.task.get_task(task_id)
+        if gated and str(gated.title).startswith("[FINAL]") and not gated.reviewers():
+            scope = get_active_scope(self.team_name, get_session_id())
+            if (scope and scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL)) or self.get_delivery_registration(task_id):
+                return TaskOpResult.fail("Final delivery requires independent review")
+        if gated and str(gated.title).startswith("[FINAL]") and not self.get_delivery_registration(task_id):
+            scope = get_active_scope(self.team_name, get_session_id())
+            if scope and scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL):
+                try:
+                    restored = await self.restore_delivery_registration(task_id)
+                except (OSError, DeliveryStoreError) as exc:
+                    return TaskOpResult.fail(str(exc))
+                if restored is None:
+                    return TaskOpResult.fail(
+                        "Delivery pending. Leader must retry update_task with reviewer before submission."
+                    )
         if gated is not None and gated.reviewers():
             return await self._submit_for_review(gated)
 
@@ -742,6 +1227,13 @@ class TeamTaskManager:
         ``TASK_SUBMITTED_FOR_REVIEW`` carrying the reviewer list for the
         framework to dispatch/notify.
         """
+        try:
+            registration = await self.restore_delivery_registration(task.task_id)
+        except (OSError, DeliveryStoreError) as exc:
+            return TaskOpResult.fail(str(exc))
+        if registration is not None:
+            return await self._submit_delivery_for_review(task, registration)
+
         submitted = await self.db.task.submit_for_review(task.task_id)
         if not submitted:
             return TaskOpResult.fail(
@@ -760,8 +1252,179 @@ class TeamTaskManager:
         )
         return TaskOpResult.success()
 
-    async def verify_task(self, task_id: str, decision: str, feedback: str = "") -> TaskOpResult:
+    async def approve_delivery_files(self, task_id: str, paths: list[str], token: str) -> TaskOpResult:
+        """Approve additive paths before first review without changing frozen criteria."""
+        if not self.member_name or self.member_name != await self._resolve_leader_member_name():
+            return TaskOpResult.fail("Only the team leader can approve files")
+        reg = self.get_delivery_registration(task_id)
+        wrong_request = not reg or not token
+        if wrong_request or reg.request_token != token or reg.publish_scope != "declared_only":
+            return TaskOpResult.fail("No matching protected delivery")
+        if not isinstance(paths, list) or not all(isinstance(x, str) for x in paths):
+            return TaskOpResult.fail("Expected a list of file paths")
+        names, error = _normalize_delivery_paths(paths)
+        if error or "." in names:
+            return TaskOpResult.fail(error or "Expected relative file paths")
+        service = self._ensure_delivery_service(reg)
+        async with service.task_lock(task_id):
+            task = await self.get(task_id)
+            current = await service.read_registration(task_id)
+            missing_context = not current or current.request_token != token or not task
+            if missing_context or task.review_round or task.status != TaskStatus.IN_PROGRESS.value:
+                return TaskOpResult.fail("Files must be approved before the first review")
+            if set(names).intersection(current.deleted_paths):
+                return TaskOpResult.fail("Cannot add a path marked for deletion")
+            approved = sorted(set(current.extra_publish_paths).union(names) - set(current.required_paths))
+            updated = current.model_copy(update={"extra_publish_paths": approved})
+            await service.register(updated)
+            _register_delivery_task(self.db, updated)
+            return TaskOpResult.success(data={"approved": names})
+
+    async def _submit_delivery_for_review(
+        self,
+        task,
+        registration: DeliveryRegistration,
+    ) -> TaskOpResult:
+        """Freeze the candidate, open the review round, then persist it.
+
+        Ordering matters: the freeze is pure (staging only) and a failure
+        leaves the task IN_PROGRESS; the native CAS opens the round; only then
+        is the staging snapshot atomically renamed into ``candidates/``. A CAS
+        loss (duplicate submit / concurrent author) leaves the staging
+        directory unreferenced and does not touch task state.
+        """
+        service = self._ensure_delivery_service(registration)
+        async with service.task_lock(task.task_id):
+            latest = await service.read_registration(task.task_id)
+            if latest and latest.request_token == registration.request_token:
+                registration = latest
+            next_round = int(task.review_round or 0) + 1
+            if next_round > int(registration.max_review_rounds):
+                return TaskOpResult.fail(
+                    f"Task {task.task_id} reached its delivery review-round ceiling "
+                    f"({registration.max_review_rounds}); a new review round cannot be opened"
+                )
+            try:
+                manifest, staging = await service.freeze_to_staging(
+                    registration, next_round
+                )
+            except Exception as exc:
+                team_logger.error(
+                    "Failed to freeze delivery candidate for task %s: %s", task.task_id, exc
+                )
+                return TaskOpResult.fail(
+                    f"Task {task.task_id} delivery candidate could not be frozen: {exc}"
+                )
+
+            notice = ""
+            if manifest.ignored_staging_files:
+                ignored = manifest.ignored_staging_files
+                notice = f"未列入交付清单，已过滤 {len(ignored)} 件：{ignored[:30]!r}"
+            if str(task.title).startswith("[FINAL]"):
+                issue = await asyncio.to_thread(_submission_error, manifest, staging, registration.baseline_hashes)
+                if notice and not registration.baseline_root:
+                    project = Path(registration.publish_target_dir)
+                    originals = [name for name in manifest.ignored_staging_files if (project / name).is_file()]
+                    if originals:
+                        issue = (f"{notice}。其中原项目已有文件：{originals[:30]!r}。"
+                                 "必要文件请 Leader 通过 [APPROVE_FILES] 明确批准，"
+                                 "其余移出暂存区。")
+                if issue:
+                    await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
+                    return TaskOpResult.fail(f"Preflight failed (review round unchanged): {issue}")
+
+            submitted = await self.db.task.submit_for_review(task.task_id)
+            if not submitted:
+                # This freeze lost the CAS race. Its staging snapshot carries
+                # this round's manifest but was never referenced by the task
+                # database; leaving it behind would confuse crash recovery.
+                await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
+                return TaskOpResult.fail(
+                    f"Task {task.task_id} cannot be submitted for review from status "
+                    f"'{task.status}' (must be in_progress)"
+                )
+
+            current = await self.db.task.get_task(task.task_id)
+            actual_round = int(current.review_round) if current else next_round
+            if actual_round != manifest.review_round:
+                manifest = manifest.model_copy(update={"review_round": actual_round})
+            try:
+                await service.persist_candidate(manifest, staging)
+            except (OSError, DeliveryStoreError) as exc:
+                team_logger.error(
+                    "Task %s entered review but its candidate could not be persisted: %s",
+                    task.task_id,
+                    exc,
+                )
+                return TaskOpResult.fail(
+                    f"Task {task.task_id} entered review but delivery candidate "
+                    f"persistence failed: {exc}"
+                )
+
+            team_logger.info(
+                "Task %s submitted for review with frozen candidate r%s (%s)",
+                task.task_id,
+                actual_round,
+                manifest.candidate_digest[:12],
+            )
+            await self.notify_delivery_progress(task.task_id)
+            await self._publish_task_event(
+                TaskSubmittedForReviewEvent(
+                    team_name=self.team_name,
+                    task_id=task.task_id,
+                    member_name=task.assignee,
+                    reviewer=task.reviewers(),
+                ),
+                error_label=f"Task submitted-for-review event for {task.task_id}",
+            )
+            return TaskOpResult.success(
+                data={
+                    "review_round": actual_round,
+                    "candidate_digest": manifest.candidate_digest,
+                    "safe": manifest.safe,
+                    "missing_required": list(manifest.missing_required),
+                    "filter_notice": notice,
+                }
+            )
+
+    async def verify_task(
+        self,
+        task_id: str,
+        decision: str,
+        feedback: str = "",
+        *,
+        candidate_digest: str | None = None,
+        review_round: int | None = None,
+    ) -> TaskOpResult:
         """Reviewer verdict on a task in the verify gate (reviewer only).
+
+        Protected delivery tasks (registered after an explicit
+        ``deliberative-delivery`` load) take the hardening path; every other
+        task calls the native implementation unchanged. ``candidate_digest``
+        and ``review_round`` are optional stale-verdict guards: a verdict for
+        a superseded candidate or round is rejected.
+        """
+        try:
+            registration = await self.restore_delivery_registration(task_id)
+        except (OSError, DeliveryStoreError) as exc:
+            return TaskOpResult.fail(str(exc))
+        if registration is not None:
+            return await self._verify_delivery_task(
+                registration,
+                decision,
+                feedback,
+                candidate_digest=candidate_digest,
+                review_round=review_round,
+            )
+        return await self._verify_task_native(task_id, decision, feedback)
+
+    async def _verify_task_native(
+        self,
+        task_id: str,
+        decision: str,
+        feedback: str = "",
+    ) -> TaskOpResult:
+        """Native reviewer verdict (byte-for-byte behavior of the base path).
 
         The verdict policy depends on the team's effective dispatch mode:
 
@@ -913,7 +1576,7 @@ class TeamTaskManager:
             return await self._verify_pass(task)
         return await self._verify_fail(task, feedback)
 
-    async def _verify_pass(self, task) -> TaskOpResult:
+    async def _verify_pass(self, task, *, emit_drained: bool = True) -> TaskOpResult:
         """Pass verdict: IN_REVIEW -> COMPLETED, unblocking dependents.
 
         Reuses ``complete_task`` (which resolves dependencies + cascades) —
@@ -935,7 +1598,8 @@ class TeamTaskManager:
             error_label=f"Task verified event for {task.task_id}",
         )
         await self._handle_unblocked_tasks(unblocked_tasks)
-        await self._maybe_publish_task_list_drained()
+        if emit_drained:
+            await self._maybe_publish_task_list_drained()
         return TaskOpResult.success()
 
     async def _verify_fail(self, task, feedback: str) -> TaskOpResult:
@@ -954,6 +1618,413 @@ class TeamTaskManager:
             error_label=f"Task revision-requested event for {task.task_id}",
         )
         return TaskOpResult.success()
+
+    async def _verify_delivery_task(
+        self,
+        registration: DeliveryRegistration,
+        decision: str,
+        feedback: str,
+        *,
+        candidate_digest: str | None,
+        review_round: int | None,
+    ) -> TaskOpResult:
+        """Hardened verdict path for a registered final delivery task."""
+        normalized = decision.strip().lower()
+        if normalized not in ("pass", "fail"):
+            return TaskOpResult.fail(
+                f"verify_task decision must be 'pass' or 'fail', got '{decision}'"
+            )
+
+        task = await self.get(registration.task_id)
+        if not task:
+            return TaskOpResult.fail(f"Task {registration.task_id} not found")
+        if task.status != TaskStatus.IN_REVIEW.value:
+            return TaskOpResult.fail(
+                f"Task {task.task_id} is not under review (status '{task.status}'); "
+                "nothing to verify"
+            )
+        reviewers = task.reviewers()
+        if self.member_name not in reviewers:
+            return TaskOpResult.fail(
+                f"{self.member_name} is not a reviewer of task {task.task_id}; cannot verify it"
+            )
+        if self.member_name == task.assignee:
+            return TaskOpResult.fail(
+                f"{self.member_name} cannot verify their own task {task.task_id}"
+            )
+
+        service = self._ensure_delivery_service(registration)
+        async with service.task_lock(task.task_id):
+            manifest = await service.current_manifest(task.task_id, int(task.review_round))
+            if manifest is None:
+                # A submit that won the review-round CAS but died before the
+                # atomic rename leaves a complete staging snapshot behind.
+                manifest = await service.recover_staged_candidate(
+                    task.task_id, int(task.review_round)
+                )
+            if manifest is None:
+                return TaskOpResult.fail(
+                    f"Task {task.task_id} has no frozen candidate for review round "
+                    f"{task.review_round}; the verdict cannot be applied"
+                )
+            if review_round is not None and int(review_round) != int(task.review_round):
+                return TaskOpResult.fail(
+                    f"Stale verdict: task {task.task_id} is in review round "
+                    f"{task.review_round}, not round {review_round}"
+                )
+            if candidate_digest is not None and str(candidate_digest) != manifest.candidate_digest:
+                return TaskOpResult.fail(
+                    f"Stale verdict: candidate {str(candidate_digest)[:12]} is not the "
+                    f"current candidate {manifest.candidate_digest[:12]}"
+                )
+
+            if registration.acceptance_plan:
+                from openjiuwen.agent_teams.delivery.acceptance import (
+                    evidence_version, parse_evidence, parse_findings,
+                )
+                if self.member_name not in registration.reviewers:
+                    return TaskOpResult.fail("Reviewer does not own the frozen plan")
+                try:
+                    if registration.evidence_review:
+                        findings = parse_evidence(registration, manifest, feedback, normalized)
+                        token = evidence_version(registration, manifest)
+                        prior = await asyncio.to_thread(service.store.read_findings, manifest, self.member_name)
+                        previous = prior.get("checks", {}) if prior.get("version") == token else {}
+                        for key, value in previous.items():
+                            if value.startswith("METHOD ") and findings[key].startswith("PASS "):
+                                if value.partition("|")[0][7:].strip() == findings[key].partition("|")[0][5:].strip():
+                                    return TaskOpResult.fail(f"{key}: use an independent replacement method")
+                        await asyncio.to_thread(
+                            service.store.save_findings, manifest, self.member_name, findings,
+                            evidence_version=token,
+                        )
+                        await self.notify_delivery_progress(task.task_id)
+                        if normalized == "fail" and not any(v.startswith("FAIL ") for v in findings.values()):
+                            category = ("environment_unavailable" if any(
+                                v.startswith("ENV ") for v in findings.values()
+                            ) else "method_unavailable")
+                            if not any(v.startswith(("METHOD ", "ENV ")) for v in previous.values()):
+                                return TaskOpResult.success(data={
+                                    "retry_review": category, "review_round": manifest.review_round,
+                                })
+                            return await self._finish_unverified(
+                                task, registration, manifest, service, feedback, category
+                            )
+                    else:
+                        findings = parse_findings(registration.acceptance_plan, manifest, feedback, normalized)
+                        await asyncio.to_thread(service.store.save_findings, manifest, self.member_name, findings)
+                except (ValueError, OSError, RecursionError) as exc:
+                    return TaskOpResult.fail(f"Independent review incomplete: {exc}")
+
+            if normalized == "pass":
+                return await self._delivery_verify_pass(task, registration, manifest, service, feedback)
+            return await self._delivery_verify_fail(
+                task, registration, manifest, service, feedback,
+                findings if registration.acceptance_plan else {},
+            )
+
+    async def _delivery_verify_pass(
+        self,
+        task,
+        registration: DeliveryRegistration,
+        manifest,
+        service: DeliveryHardeningService,
+        feedback: str = "",
+    ) -> TaskOpResult:
+        """Publish a verified candidate, then complete the task natively."""
+        blockers = await service.pass_blockers(
+            registration, manifest, reviewer=self.member_name
+        )
+        if blockers:
+            return TaskOpResult.fail(
+                f"Task {task.task_id} delivery pass refused: " + "; ".join(blockers)
+            )
+
+        already = await service.already_published(task.task_id, manifest.candidate_digest)
+        if already is not None:
+            # A duplicate / late verdict for an already published candidate
+            # must never trigger a second publish.
+            published_paths = list(already.published_paths)
+        else:
+            publish_result = await service.publish(registration, manifest)
+            if not publish_result.ok:
+                return TaskOpResult.fail(
+                    f"Task {task.task_id} delivery publish refused: {publish_result.reason}"
+                )
+            published_paths = list(publish_result.published_paths)
+
+        result = await self._verify_pass(task, emit_drained=False)
+        if not result.ok:
+            return result
+
+        manifest_summary = service.store.format_publish_manifest(
+            manifest,
+            published_paths,
+            validator_version=registration.validator_version,
+        )
+        is_p1 = bool(feedback and feedback.strip().startswith("[P1]"))
+        outcome_detail = (
+            feedback.strip()
+            if is_p1
+            else f"candidate published after verified acceptance checks | {manifest_summary}"
+        )
+        outcome = DeliveryOutcome(
+            task_id=task.task_id,
+            status=DeliveryStatus.PUBLISHED.value,
+            review_round=manifest.review_round,
+            candidate_digest=manifest.candidate_digest,
+            detail=outcome_detail,
+            published_paths=published_paths,
+            validator_version=registration.validator_version,
+            validator_erratum_used=registration.validator_erratum_used,
+            validator_erratum_reason=str(
+                (registration.validator_spec or {}).get("erratum_reason") or ""
+            ),
+            publish_manifest=manifest_summary,
+            created_at=_now_iso(),
+        )
+        try:
+            await service.write_outcome(outcome)
+        except OSError as exc:
+            team_logger.error(
+                "Task %s published but its delivery outcome could not be written: %s",
+                task.task_id,
+                exc,
+            )
+        await self._publish_delivery_result(
+            task_id=task.task_id,
+            outcome=DeliveryStatus.PUBLISHED.value,
+            review_round=manifest.review_round,
+            candidate_digest=manifest.candidate_digest,
+            safe_candidate_path=str(
+                service.store.candidate_dir(
+                    task.task_id,
+                    manifest.review_round,
+                    manifest.candidate_digest,
+                )
+            ),
+            published_paths=published_paths,
+            missing_required=list(manifest.missing_required),
+            blocking_reasons=list(manifest.blocking_reasons()),
+            detail=outcome.detail,
+        )
+        await self._maybe_publish_task_list_drained()
+        return result
+
+    async def _delivery_verify_fail(
+        self,
+        task,
+        registration: DeliveryRegistration,
+        manifest,
+        service: DeliveryHardeningService,
+        feedback: str,
+        findings: dict[str, str],
+    ) -> TaskOpResult:
+        """Allow a targeted second repair only on explicit reviewer request."""
+        review_round = int(task.review_round or 0)
+        ceiling = max(1, int(registration.max_review_rounds or 1))
+
+        local_patch = (feedback or "").strip().startswith("[PATCH] ")
+        if str(task.title).startswith("[FINAL]") and review_round == 2 and not local_patch:
+            ceiling = min(ceiling, 2)
+        repeated = await asyncio.to_thread(
+            service.store.repeated_failed_checks,
+            task.task_id,
+            review_round,
+            self.member_name,
+        )
+        effective_feedback = feedback or ""
+        if repeated:
+            escalation = (
+                f"[ESCALATION: REPEATED_CHECK_FAILURE] Check IDs failed consecutively across rounds: "
+                f"{', '.join(repeated)}. Leader should inspect disputed evidence and "
+                "issue [RULING] if validator is over-strict."
+            )
+            effective_feedback = f"{effective_feedback}\n{escalation}".strip()
+
+        if review_round < ceiling:
+            result = await self._verify_fail(task, effective_feedback)
+            if result.ok:
+                try:
+                    await service.write_rework_baseline(manifest)
+                    next_round = review_round + 1
+                    if next_round > int(registration.active_staging_round or 1):
+                        updated_reg = registration.model_copy(
+                            update={"active_staging_round": next_round}
+                        )
+                        await service.register(updated_reg)
+                        _register_delivery_task(self.db, updated_reg)
+                    blockers = await service.pass_blockers(registration, manifest)
+                    await service.write_outcome(
+                        DeliveryOutcome(
+                            task_id=task.task_id,
+                            status=DeliveryStatus.NEEDS_REWORK.value,
+                            review_round=review_round,
+                            candidate_digest=manifest.candidate_digest,
+                            detail=effective_feedback or "rework requested",
+                            repair_checks={
+                                k: v[:240]
+                                for k, v in findings.items()
+                                if v.startswith("FAIL [REPAIR] ")
+                                or (registration.evidence_review and v.startswith("FAIL "))
+                            },
+                            repair_contract_version=registration.contract_version,
+                            validator_version=registration.validator_version,
+                            blocking_reasons=blockers,
+                            created_at=_now_iso(),
+                        )
+                    )
+                    await self.notify_delivery_progress(task.task_id)
+                except OSError as exc:
+                    team_logger.error(
+                        "Task %s rework baseline could not be recorded: %s",
+                        task.task_id,
+                        exc,
+                    )
+            return result
+
+        return await self._finish_unverified(task, registration, manifest, service, feedback)
+
+    async def finish_unavailable_audit(self, verification, feedback: str):
+        """Only an authorized current verdict may end a review after the sandbox retry."""
+        from openjiuwen.agent_teams.delivery.acceptance import parse_evidence
+
+        task_id = verification.task_id
+        service = self.get_delivery_service(task_id)
+        async with service.task_lock(task_id):
+            reg = self.get_delivery_registration(task_id)
+            task = await self.get(task_id)
+            invalid_registration = not reg or not reg.evidence_review or reg != verification.registration
+            invalid_review = invalid_registration or not task or task.status != TaskStatus.IN_REVIEW.value
+            unauthorized = invalid_review or self.member_name not in reg.reviewers
+            if unauthorized or self.member_name not in task.reviewers() or task.assignee == self.member_name:
+                return TaskOpResult.fail("Inactive or unauthorized review")
+            current = await service.current_manifest(task_id, int(task.review_round))
+            if (not current or current.review_round != verification.manifest.review_round
+                    or current.candidate_digest != verification.manifest.candidate_digest):
+                return TaskOpResult.fail("Stale candidate")
+            try:
+                parse_evidence(reg, current, feedback, "pass")
+            except (ValueError, RecursionError) as exc:
+                return TaskOpResult.fail(str(exc))
+            return await self._finish_unverified(
+                task, reg, current, service, "Verification sandbox unavailable after retry",
+                "environment_unavailable",
+            )
+
+    async def _finish_unverified(self, task, registration, manifest, service, feedback, category=""):
+        """Preserve without publication. An unavailable test is not a writer failure."""
+        review_round = manifest.review_round
+        preserved_manifest = manifest
+        preserved_path: str | None = None
+        found = await service.preserve_latest_safe_candidate(
+            task.task_id, label="delivery"
+        )
+        if found is not None:
+            preserved_manifest, path = found
+            preserved_path = str(path)
+
+        checks = await service.load_checks(
+            task.task_id,
+            preserved_manifest.review_round,
+            preserved_manifest.candidate_digest,
+        )
+        eligible_reviewers = {
+            str(name) for name in registration.reviewers if str(name).strip()
+        }
+        eligible_reviewers.discard(str(registration.assignee or ""))
+        has_valid_check = any(
+            check.successful and check.reviewer in eligible_reviewers
+            for check in checks
+        )
+        if not manifest.safe:
+            status_value = DeliveryStatus.REJECTED_UNSAFE.value
+            failure_category = "artifact_defective"
+        elif category:
+            status_value = DeliveryStatus.UNVERIFIED_PRESERVED.value
+            failure_category = category
+        elif has_valid_check:
+            status_value = DeliveryStatus.PARTIAL_PRESERVED.value
+            failure_category = "budget_exhausted"
+        else:
+            status_value = DeliveryStatus.UNVERIFIED_PRESERVED.value
+            failure_category = "validator_fault"
+
+        blockers = await service.pass_blockers(registration, manifest)
+        if category:
+            blockers.append(category)
+        try:
+            await service.write_outcome(
+                DeliveryOutcome(
+                    task_id=task.task_id,
+                    status=status_value,
+                    review_round=review_round,
+                    candidate_digest=manifest.candidate_digest,
+                    detail=feedback or "delivery review round ceiling reached",
+                    preserved_path=preserved_path,
+                    blocking_reasons=blockers,
+                    failure_category=failure_category,
+                    created_at=_now_iso(),
+                )
+            )
+        except OSError as exc:
+            team_logger.error(
+                "Task %s delivery outcome could not be written: %s", task.task_id, exc
+            )
+
+        cancelled = await self.db.task.cancel_task(task.task_id)
+        if cancelled is None:
+            return TaskOpResult.fail(
+                f"Task {task.task_id} could not be cancelled after its delivery "
+                "review-round ceiling was reached"
+            )
+        cancelled_task = cancelled.get("task") or task
+        unblocked_tasks = cancelled.get("unblocked_tasks") or []
+        await self._publish_task_event(
+            TaskCancelledEvent(
+                team_name=self.team_name,
+                task_id=task.task_id,
+                member_name=getattr(cancelled_task, "assignee", task.assignee),
+            ),
+            error_label=f"Task cancelled event for protected delivery {task.task_id}",
+        )
+        await self._handle_unblocked_tasks(unblocked_tasks)
+        await self._publish_delivery_result(
+            task_id=task.task_id,
+            outcome=status_value,
+            review_round=review_round,
+            candidate_digest=manifest.candidate_digest,
+            safe_candidate_path=preserved_path
+            or (
+                str(
+                    service.store.candidate_dir(
+                        task.task_id,
+                        manifest.review_round,
+                        manifest.candidate_digest,
+                    )
+                )
+                if manifest.safe
+                else None
+            ),
+            published_paths=[],
+            missing_required=list(manifest.missing_required),
+            blocking_reasons=blockers,
+            detail=feedback or "delivery review round ceiling reached",
+        )
+        await self._maybe_publish_task_list_drained()
+        team_logger.info(
+            "Task %s delivery terminated as %s after review round %s",
+            task.task_id,
+            status_value,
+            review_round,
+        )
+        return TaskOpResult.success(
+            data={
+                "outcome": status_value,
+                "candidate_digest": manifest.candidate_digest,
+                "preserved_path": preserved_path,
+            }
+        )
 
     async def get_review_tasks(self, reviewer_name: str) -> List[TeamTaskBase]:
         """Return IN_REVIEW tasks whose reviewer list contains ``reviewer_name``.
@@ -1323,6 +2394,47 @@ class TeamTaskManager:
         except Exception as e:
             team_logger.error(f"Failed to publish {error_label}: {e}")
 
+    async def notify_delivery_progress(self, task_id: str) -> None:
+        """Announce a durable delivery change without exposing internal paths."""
+        await self._publish_task_event(
+            DeliveryProgressEvent(team_name=self.team_name, task_id=task_id),
+            error_label=f"Delivery progress for {task_id}",
+        )
+
+    async def _publish_delivery_result(
+        self,
+        *,
+        task_id: str,
+        outcome: str,
+        review_round: int,
+        candidate_digest: str,
+        safe_candidate_path: str | None,
+        published_paths: list[str],
+        missing_required: list[str],
+        blocking_reasons: list[str],
+        detail: str,
+    ) -> None:
+        """Publish the terminal delivery result for a protected task.
+
+        Only the delivery verdict paths call this; an ordinary task can never
+        reach it, so the native event stream stays unchanged.
+        """
+        await self._publish_task_event(
+            DeliveryResultEvent(
+                team_name=self.team_name,
+                task_id=task_id,
+                outcome=outcome,
+                review_round=int(review_round),
+                candidate_digest=str(candidate_digest),
+                safe_candidate_path=safe_candidate_path,
+                published_paths=list(published_paths),
+                missing_required=list(missing_required),
+                blocking_reasons=list(blocking_reasons),
+                detail=str(detail or ""),
+            ),
+            error_label=f"Delivery result event for {task_id}",
+        )
+
     async def _start_human_assigned_task_if_ready(self, task: TeamTaskBase) -> bool:
         """Start a ready task already assigned to a live human member."""
         if task.status != TaskStatus.PENDING.value or not task.assignee:
@@ -1495,6 +2607,13 @@ class TeamTaskManager:
         if not task:
             return TaskOpResult.fail(f"Task {task_id} not found")
 
+        if self.get_delivery_registration(task_id) or str(task.title).startswith("[FINAL]"):
+            try:
+                bound = await self.restore_delivery_registration(task_id)
+            except (OSError, DeliveryStoreError) as exc:
+                return TaskOpResult.fail(str(exc))
+            if bound and set(reviewer_names) != set(bound.reviewers):
+                return TaskOpResult.fail("Registered delivery reviewers cannot be removed or replaced")
         reviewer_json = json.dumps(list(reviewer_names)) if reviewer_names else None
         ok = await self.db.task.set_reviewer(task_id, reviewer_json)
         if not ok:

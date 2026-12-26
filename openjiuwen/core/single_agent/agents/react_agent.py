@@ -1919,6 +1919,9 @@ class ReActAgent(BaseAgent):
         # raw error marker back to the user. Runs after every rail has had its say
         # and before the request is logged, so logs match what the model sees.
         ctx.inputs.messages = self._neutralize_abort_markers(ctx.inputs.messages)
+        team_skill_filter = ctx.extra.get("team_explicit_skill_message_filter")
+        if team_skill_filter is not None:
+            ctx.inputs.messages = team_skill_filter(ctx.inputs.messages)
         self._last_model_tools = list(ctx.inputs.tools or [])
 
         log_llm_request(logger, ctx.inputs.messages, ctx.inputs.tools)

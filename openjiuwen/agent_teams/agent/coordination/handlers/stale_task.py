@@ -95,16 +95,45 @@ class StaleTaskHandler(BaseCoordinationHandler):
         # when the task leaves the set.
         self._stale_claim_streak: dict[str, int] = {}
         self._escalated_claims: set[str] = set()
+        self._resumed_review: tuple[str, str, int] | None = None
 
     async def on_poll_task(self, event: InnerEventMessage) -> None:
         """Periodic task-board sweep: flag stale CLAIMED + leader stale PENDING."""
         member_name = self._blueprint.member_name
         team_logger.debug("poll task: member_name={}, agent_running={}", member_name, self._round.is_agent_running())
         if member_name and self._infra.task_manager:
+            await self._resume_idle_review(member_name)
             await self._check_stale_claimed_tasks()
             await self._check_stale_pending_tasks()
             # if not host.is_agent_running():
             #     await self._nudge_idle_agent(member_name, from_poll=True)
+
+    async def _resume_idle_review(self, member_name: str) -> None:
+        """Re-deliver a stalled frozen review once per active request and round."""
+        from openjiuwen.agent_teams.context import get_session_id
+        from openjiuwen.agent_teams.skill.request_scope import DELIBERATIVE_DELIVERY_SKILL, get_active_scope
+
+        manager = self._infra.task_manager
+        scope = get_active_scope(manager.team_name, get_session_id())
+        if not scope or not (scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL) or {}).get("single_critic"):
+            return
+        if member_name not in scope.plans:
+            return
+        idle = self._round.idle_seconds()
+        if idle is None or idle < 120:
+            return
+        for task in await manager.get_review_tasks(member_name):
+            reg = manager.get_delivery_registration(task.task_id)
+            key = (scope.request_token, task.task_id, task.review_round)
+            already_handled = not reg or reg.request_token != scope.request_token or key == self._resumed_review
+            if already_handled or get_current_time() - task.updated_at < 120000 or self._round.is_agent_running():
+                continue
+            self._resumed_review = key
+            await self._round.deliver_input(render_event(
+                kind="task-review-request", task_id=task.task_id,
+                body=f"Resume {task.task_id} round {task.review_round}. Read Current via view_task. "
+                     "Verify that frozen candidate only. Report METHOD or ENV if blocked.",
+            ), use_steer=False)
 
     async def _own_stalled_tasks(self, task_manager) -> list[Any]:
         """The tasks this member owes work on right now.

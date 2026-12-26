@@ -18,6 +18,8 @@ from typing import Any
 import pytest
 
 from openjiuwen.agent_teams import paths
+from openjiuwen.agent_teams.context import reset_session_id, set_session_id
+from openjiuwen.agent_teams.skill.request_scope import selected_from_inputs, selected_skills
 from openjiuwen.agent_teams.rails.elements import build_team_skill_use_rail
 from openjiuwen.agent_teams.rails.team_skill_use_rail import (
     TeamSkillUseRail,
@@ -32,6 +34,8 @@ from openjiuwen.agent_teams.skill.visibility import (
     set_skill_visibility,
 )
 from openjiuwen.core.single_agent.skills.skill_manager import Skill
+from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, ToolMessage
+from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from tests.test_logger import logger as test_logger
 
 TEAM_NAME = "demo-team"
@@ -130,6 +134,86 @@ async def test_absent_declarations_inherit_the_whole_library(library, member_pat
 
     test_logger.info(f"visible without any declaration: {names}")
     assert names == sorted(LIBRARY_SKILLS)
+
+
+@pytest.mark.asyncio
+async def test_explicit_skill_is_scoped_to_one_team_request(library, member_path, team_path):
+    skill = library / "deliberative-delivery"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: deliberative-delivery\ndescription: delivery\n---\nbody\n",
+        encoding="utf-8",
+    )
+    (skill / "TEAM_EXPLICIT_ONLY").write_text("", encoding="utf-8")
+    rail = _build_rail(library, member_path, team_path)
+    token = set_session_id("request-session")
+    try:
+        assert "deliberative-delivery" not in await _visible_names(rail)
+        selected = selected_from_inputs({"query": "/deliberative-delivery Make a plan"})
+        with selected_skills(TEAM_NAME, "request-session", selected):
+            assert "deliberative-delivery" in await _visible_names(rail)
+        assert "deliberative-delivery" not in await _visible_names(rail)
+        assert selected_from_inputs({"query": "please discuss deliberative-delivery"}) == frozenset()
+        set_skill_visibility(
+            member_path, scope=SCOPE_MEMBER, entity_id=MEMBER_NAME,
+            allow=[], deny=["deliberative-delivery"],
+        )
+        with selected_skills(TEAM_NAME, "request-session", selected):
+            assert "deliberative-delivery" not in await _visible_names(rail)
+        set_skill_visibility(
+            member_path, scope=SCOPE_MEMBER, entity_id=MEMBER_NAME,
+            allow=["alpha"], deny=[],
+        )
+        with selected_skills(TEAM_NAME, "request-session", selected):
+            assert "deliberative-delivery" not in await _visible_names(rail)
+    finally:
+        reset_session_id(token)
+
+
+def test_explicit_skill_history_filter_keeps_other_tool_results():
+    calls = AssistantMessage(content="", tool_calls=[
+        ToolCall(id="selected", type="function", name="skill_tool",
+                 arguments='{"skill_name":"deliberative-delivery"}'),
+        ToolCall(id="other", type="function", name="skill_tool",
+                 arguments='{"skill_name":"xlsx"}'),
+    ])
+    selected = ToolMessage(tool_call_id="selected", content="private skill instructions")
+    other = ToolMessage(tool_call_id="other", content="spreadsheet instructions")
+    filtered = TeamSkillUseRail._filter_explicit_skill_history(
+        [calls, selected, other], {"deliberative-delivery"},
+    )
+    assert filtered[1].content == "[Skill instructions were used in a previous request.]"
+    assert filtered[2] is other
+    assert selected.content == "private skill instructions"
+
+    repeated_id = AssistantMessage(content="", tool_calls=[
+        ToolCall(id="selected", type="function", name="skill_tool",
+                 arguments='{"skill_name":"xlsx"}'),
+    ])
+    later = ToolMessage(tool_call_id="selected", content="later spreadsheet instructions")
+    filtered = TeamSkillUseRail._filter_explicit_skill_history(
+        [calls, selected, repeated_id, later], {"deliberative-delivery"},
+    )
+    assert filtered[-1] is later
+
+
+def test_explicit_skill_history_filter_accepts_dict_arguments():
+    """Tool-call arguments may already be decoded to a dict by the framework."""
+    calls = AssistantMessage(content="", tool_calls=[
+        ToolCall.model_construct(id="selected", type="function", name="skill_tool",
+                                 arguments={"skill_name": "deliberative-delivery"}),
+        ToolCall.model_construct(id="other", type="function", name="skill_tool",
+                                 arguments={"skill_name": "xlsx"}),
+    ])
+    selected = ToolMessage(tool_call_id="selected", content="private skill instructions")
+    other = ToolMessage(tool_call_id="other", content="spreadsheet instructions")
+
+    filtered = TeamSkillUseRail._filter_explicit_skill_history(
+        [calls, selected, other], {"deliberative-delivery"},
+    )
+
+    assert filtered[1].content == "[Skill instructions were used in a previous request.]"
+    assert filtered[2] is other
 
 
 @pytest.mark.asyncio

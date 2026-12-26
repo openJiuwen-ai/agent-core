@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import json
 
 from openjiuwen.harness.skills.library_state import collect_disabled_skills
 from openjiuwen.agent_teams.skill.visibility import (
@@ -38,7 +39,10 @@ from openjiuwen.agent_teams.skill.visibility import (
 )
 from openjiuwen.core.common.logging import team_logger
 from openjiuwen.core.single_agent.skills.skill_manager import Skill
-from openjiuwen.harness.rails.skills.skill_use_rail import SkillUseRail
+from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, ToolMessage
+from openjiuwen.harness.rails.skills.skill_use_rail import SkillUseRail, get_current_skill_name
+from openjiuwen.agent_teams.context import get_session_id
+from openjiuwen.agent_teams.skill.request_scope import DELIBERATIVE_DELIVERY_SKILL, current_selected
 
 # Provenance recorded in a member declaration seeded from the team blueprint.
 # Decisions read the document's ``authority`` field, never this string.
@@ -66,6 +70,8 @@ class TeamSkillUseRail(SkillUseRail):
         visibility_provider: SkillVisibilityProvider,
         skill_mode: str = "all",
         include_tools: bool = True,
+        team_name: str = "",
+        is_leader: bool = False,
     ) -> None:
         """Initialize the team Skill rail.
 
@@ -85,6 +91,9 @@ class TeamSkillUseRail(SkillUseRail):
             include_tools=include_tools,
         )
         self.visibility_provider = visibility_provider
+        self.team_name = team_name
+        self._is_leader = is_leader
+        self._explicit_prompt = None
         # Until the first successful provider read, empty allow must NOT mean
         # "whole library" (base-rail semantics) — that would leak Skills on a
         # first-read failure. See ``_visibility_ready``.
@@ -117,8 +126,25 @@ class TeamSkillUseRail(SkillUseRail):
                 )
             return
         self.enabled_skills = set(enabled)
-        self.disabled_skills = set(disabled)
+        selected = current_selected(self.team_name, get_session_id())
+        self.disabled_skills = set(disabled) | (self._explicit_only_names() - selected)
         self._visibility_ready = True
+
+    def _explicit_only_names(self) -> set[str]:
+        names: set[str] = set()
+        for root in self.normalize_skill_dirs(self.skills_dir):
+            try:
+                names.update(
+                    item.name for item in root.iterdir()
+                    if item.is_dir() and (
+                        item.name == DELIBERATIVE_DELIVERY_SKILL or (item / "TEAM_EXPLICIT_ONLY").is_file()
+                    )
+                )
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                team_logger.warning("Unable to inspect explicit team skills in {}: {}", root, exc)
+        return names
 
     def _is_skill_name_visible(self, skill_name: str) -> bool:
         """Return whether one Skill name survives the current allow / deny sets.
@@ -177,6 +203,10 @@ class TeamSkillUseRail(SkillUseRail):
                 skill_md_path = item / "SKILL.md"
                 if not skill_md_path.exists():
                     continue
+                if item.name in self.disabled_skills and (
+                    item.name == DELIBERATIVE_DELIVERY_SKILL or (item / "TEAM_EXPLICIT_ONLY").is_file()
+                ):
+                    continue
                 if self._is_plain_skill_directory(item):
                     key = str(item)
                 else:
@@ -225,6 +255,143 @@ class TeamSkillUseRail(SkillUseRail):
         merged = super().get_skills_for_session(session)
         return [skill for skill in merged if self._is_skill_name_visible(skill.name)]
 
+    def _load_session_baseline(self, session: Any) -> list[Skill]:
+        baseline = super()._load_session_baseline(session)
+        self._apply_visibility()
+        explicit_only = self._explicit_only_names()
+        return [
+            skill for skill in baseline
+            if skill.name not in explicit_only or self._is_skill_name_visible(skill.name)
+        ]
+
+    async def before_model_call(self, ctx: Any) -> None:
+        await super().before_model_call(ctx)
+        explicit_only = self._explicit_only_names()
+        selected = current_selected(self.team_name, get_session_id())
+        session = getattr(ctx, "session", None)
+        get_state = getattr(session, "get_state", None)
+        update_state = getattr(session, "update_state", None)
+        history_key = "team_explicit_skill_history"
+        remembered = get_state(history_key) if callable(get_state) else None
+        remembered = set(remembered) if isinstance(remembered, list) else set()
+        loaded = get_current_skill_name(session=session)
+        if loaded in selected and loaded in explicit_only and callable(update_state):
+            remembered.add(loaded)
+            update_state({history_key: sorted(remembered)})
+        hidden = (explicit_only | remembered) - selected
+        if hidden:
+            ctx.extra["team_explicit_skill_message_filter"] = (
+                lambda messages: self._filter_explicit_skill_history(messages, hidden)
+            )
+        else:
+            ctx.extra.pop("team_explicit_skill_message_filter", None)
+
+        from openjiuwen.agent_teams.skill.request_scope import get_active_scope
+        from openjiuwen.agent_teams.delivery.validator_contract import instructions
+
+        scope = get_active_scope(self.team_name, get_session_id())
+        protected = scope and (scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL) or {}).get("independent_review")
+        if (self._is_leader and DELIBERATIVE_DELIVERY_SKILL in selected) or protected:
+            # Model input only. Never persist the body in conversation history.
+            previous = ctx.extra.get("team_explicit_skill_message_filter")
+            try:
+                body = ""
+                if self._is_leader:
+                    body = await self._load_requested_delivery(session)
+                    # Loading records the marker after the original scope snapshot.
+                    scope = get_active_scope(self.team_name, get_session_id())
+                    protected = scope and (scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL) or {}).get(
+                        "independent_review"
+                    )
+                if protected:
+                    evidence_review = bool(scope.loaded_skill(DELIBERATIVE_DELIVERY_SKILL).get("evidence_review"))
+                    body = (body + "\n\n" + instructions(evidence_review=evidence_review)).strip()
+            except Exception as exc:
+                # Some rail runners log hook errors and continue. Enforce failure
+                # at the final model boundary too, before any unprotected turn.
+                reason = f"Explicit deliberative-delivery load failed: {exc}"
+
+                def reject(messages):
+                    raise RuntimeError(reason)
+
+                ctx.extra["team_explicit_skill_message_filter"] = reject
+                raise RuntimeError(reason) from exc
+
+            def inject(messages):
+                from openjiuwen.core.foundation.llm.schema.message import SystemMessage
+
+                items = list(previous(messages) if previous else messages)
+                if items and isinstance(items[0], SystemMessage) and isinstance(items[0].content, str):
+                    items[0] = items[0].model_copy(update={"content": items[0].content + "\n\n" + body})
+                else:
+                    items.insert(0, SystemMessage(content=body))
+                return items
+
+            ctx.extra["team_explicit_skill_message_filter"] = inject
+        else:
+            self._explicit_prompt = None
+
+    async def _load_requested_delivery(self, session: Any) -> str:
+        import hashlib
+        from openjiuwen.agent_teams.skill.request_scope import get_active_scope, record_loaded_skill
+        from openjiuwen.harness.tools.skills.skill_tool import SkillTool
+
+        name = DELIBERATIVE_DELIVERY_SKILL
+        sid = get_session_id()
+        scope = get_active_scope(self.team_name, sid)
+        if not scope or name not in scope.selected:
+            raise RuntimeError("request scope missing")
+        if not any(skill.name == name for skill in self.get_skills_for_session(session)):
+            raise RuntimeError("Skill missing or not granted to leader")
+        if self._explicit_prompt and self._explicit_prompt[0] == scope.request_token:
+            return self._explicit_prompt[1]
+        tool = SkillTool(operation=self.sys_operation, get_skills=self.get_skills_for_session)
+        result = await tool.invoke({"skill_name": name}, session=session)
+        if not result.success:
+            raise RuntimeError(result.error)
+        content = result.data["skill_content"]
+        directory = result.data["skill_directory"]
+        if not content.strip():
+            raise RuntimeError("empty SKILL.md")
+        record_loaded_skill(name, content=content, skill_directory=directory,
+                            team_name=self.team_name, session_id=sid)
+        active = get_active_scope(self.team_name, sid)
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        if (not active or active.request_token != scope.request_token
+                or (active.loaded_skill(name) or {}).get("digest") != digest):
+            raise RuntimeError("request or Skill changed during load")
+        body = f"Explicitly requested Skill /{name} (already loaded). Directory: {directory}\n{content}"
+        self._explicit_prompt = (scope.request_token, body)
+        team_logger.info("Preloaded explicit Skill {} team={} sha256={}", name, self.team_name, digest)
+        return body
+
+    @staticmethod
+    def _filter_explicit_skill_history(messages: list[Any], hidden: set[str]) -> list[Any]:
+        hidden_calls: dict[str, bool] = {}
+        filtered: list[Any] = []
+        for message in messages:
+            if isinstance(message, AssistantMessage):
+                for call in message.tool_calls or ():
+                    if not call.id:
+                        continue
+                    is_hidden = False
+                    if call.name == "skill_tool":
+                        try:
+                            if isinstance(call.arguments, dict):
+                                arguments = call.arguments
+                            else:
+                                arguments = json.loads(call.arguments)
+                            is_hidden = isinstance(arguments, dict) and arguments.get("skill_name") in hidden
+                        except (TypeError, ValueError):
+                            pass
+                    hidden_calls[call.id] = is_hidden
+            if isinstance(message, ToolMessage) and hidden_calls.get(message.tool_call_id):
+                message = message.model_copy(
+                    update={"content": "[Skill instructions were used in a previous request.]"},
+                )
+            filtered.append(message)
+        return filtered
+
 
 def global_disabled_skills(skills_dir: list[str]) -> list[str]:
     """Return the Skill names switched off globally in the shared library.
@@ -247,6 +414,7 @@ def global_disabled_skills(skills_dir: list[str]) -> list[str]:
 
 def create_team_skill_use_rail(
     *,
+    is_leader: bool = False,
     member_name: str,
     team_name: str,
     member_visibility_path: str | Path,
@@ -321,10 +489,12 @@ def create_team_skill_use_rail(
         global_disabled_loader=lambda: global_disabled_skills(skills_dir),
     )
     return TeamSkillUseRail(
+        is_leader=is_leader,
         skills_dir=skills_dir,
         visibility_provider=provider,
         skill_mode=skill_mode,
         include_tools=include_tools,
+        team_name=team_name,
     )
 
 
