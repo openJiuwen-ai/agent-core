@@ -116,6 +116,7 @@ from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.image_modality_probe import (
     get_cached_image_support,
+    get_declared_image_support,
     schedule_image_support_probe,
 )
 from openjiuwen.harness.rails import DeepAgentRail
@@ -1870,6 +1871,14 @@ class DeepAgent(BaseAgent):
         if config.model is None:
             logger.debug(
                 "[DeepAgent] no model configured; native image input remains unavailable",
+            )
+            return
+
+        declared = get_declared_image_support(config.model)
+        if declared is not None:
+            logger.info(
+                "[DeepAgent] read_file image multimodal from model declaration (supports_vision): %s",
+                declared,
             )
             return
 

@@ -176,6 +176,15 @@ def get_cached_image_support(llm) -> Optional[bool]:
     return _probe_results.get(key)
 
 
+def get_declared_image_support(llm) -> Optional[bool]:
+    """Return the per-model ``supports_vision`` declaration, or None when absent."""
+    client_config = getattr(llm, "model_client_config", None)
+    if client_config is None:
+        return None
+    value = getattr(client_config, "supports_vision", None)
+    return value if isinstance(value, bool) else None
+
+
 def set_cached_image_support(key: tuple[str, str], supported: bool) -> None:
     """Pre-populate the probe cache with a known verdict.
 
@@ -213,8 +222,14 @@ def schedule_image_support_probe(llm) -> None:
     Args:
         llm: The model to probe.
     """
+    if get_declared_image_support(llm) is not None:
+        return
+
     key = probe_cache_key(llm)
-    if key is None or key in _probe_results or key in _probe_tasks:
+    if key is None or key in _probe_results:
+        return
+    existing_task = _probe_tasks.get(key)
+    if existing_task is not None and not existing_task.done():
         return
 
     try:
@@ -228,7 +243,12 @@ def schedule_image_support_probe(llm) -> None:
         )
         return
     _probe_tasks[key] = task
-    task.add_done_callback(lambda _task: _probe_tasks.pop(key, None))
+
+    def _clear_task(done_task: "asyncio.Task[None]") -> None:
+        if _probe_tasks.get(key) is done_task:
+            _probe_tasks.pop(key, None)
+
+    task.add_done_callback(_clear_task)
 
 
 async def _probe_and_cache(llm, key: tuple[str, str]) -> None:
