@@ -864,3 +864,46 @@ class TestToolResultBudgetProcessorReload:
         )
 
         assert reloaded_messages == []
+
+    @pytest.mark.asyncio
+    async def test_shrink_round_skips_message_when_offload_returns_none(self):
+        """Regression test: _shrink_round_to_budget must not loop infinitely when offloading fails."""
+        from openjiuwen.core.context_engine.processor.offloader.tool_result_budget_processor import (
+            ToolResultBudgetProcessor,
+        )
+
+        processor = ToolResultBudgetProcessor(
+            ToolResultBudgetProcessorConfig(
+                tokens_threshold=10,
+                large_message_threshold=5,
+                trim_size=2,
+            )
+        )
+        processor.sys_operation = None
+        attempts = 0
+
+        async def _fail_offload(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts > 3:
+                raise RuntimeError("infinite loop detected")
+            return None
+
+        processor.offload_messages = _fail_offload  # type: ignore[method-assign]
+        ctx = type(
+            "StubCtx",
+            (),
+            {
+                "token_counter": lambda self: None,
+                "session_id": lambda self: "s-offload-fail",
+                "workspace_dir": lambda self: None,
+            },
+        )()
+        messages = [
+            UserMessage(content="run tool"),
+            ToolMessage(content="x" * 1000, tool_call_id="c-fail"),
+        ]
+        changed, modified = await processor._shrink_round_to_budget(messages, (0, 1), ctx)
+        assert changed is False
+        assert modified == []
+        assert attempts == 1
