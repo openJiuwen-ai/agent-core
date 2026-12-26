@@ -401,8 +401,14 @@ print(f"刷新结果: {result}")
 result = await Runner.resource_mgr.refresh_mcp_server(server_name="my-server")
 
 # 刷新后查看当前工具列表
-tools = Runner.resource_mgr.get_tool_ids()
-print(f"当前工具: {tools}")
+# get_tool_infos() 是异步方法，返回 ToolInfo 列表（每个元素含 name、description、parameters 等字段）
+# 传入 tool_type="mcp" 可只筛选 MCP 工具
+tools = await Runner.resource_mgr.get_tool_infos(tool_type="mcp")
+print(f"当前 MCP 工具: {[tool.name for tool in tools]}")
+
+# 只需要某个 MCP Server 下已注册的工具 ID 时，使用同步方法 get_mcp_tool_ids()，返回 list[str]
+tool_ids = Runner.resource_mgr.get_mcp_tool_ids(server_id="my-server")
+print(f"my-server 的工具 ID: {tool_ids}")
 ```
 
 ### Q4: 工具调用返回结果不符合预期

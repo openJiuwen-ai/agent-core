@@ -403,8 +403,14 @@ print(f"Refresh result: {result}")
 result = await Runner.resource_mgr.refresh_mcp_server(server_name="my-server")
 
 # View current tool list after refresh
-tools = Runner.resource_mgr.get_tool_ids()
-print(f"Current tools: {tools}")
+# get_tool_infos() is an async method that returns a list of ToolInfo (each with name, description, parameters, etc.)
+# Pass tool_type="mcp" to filter MCP tools only
+tools = await Runner.resource_mgr.get_tool_infos(tool_type="mcp")
+print(f"Current MCP tools: {[tool.name for tool in tools]}")
+
+# To get only the registered tool ids of one MCP Server, use the sync method get_mcp_tool_ids(), which returns list[str]
+tool_ids = Runner.resource_mgr.get_mcp_tool_ids(server_id="my-server")
+print(f"Tool ids of my-server: {tool_ids}")
 ```
 
 ### Q4: Tool Invocation Returns Unexpected Results
