@@ -1576,13 +1576,12 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 event_type=LogEventType.LLM_CALL_END,
                 model_name=params.get("model"),
                 model_provider=self.model_client_config.client_provider,
-                messages=params.get("messages"),
-                tools=params.get("tools"),
+                **self._content_log_fields(messages=params.get("messages"), tools=params.get("tools")),
                 temperature=params.get("temperature"),
                 top_p=params.get("top_p"),
                 max_tokens=params.get("max_tokens"),
                 is_stream=False,
-                metadata={"response": str(response)}
+                **self._content_log_fields(metadata={"response": str(response)}),
             )
 
             # Parse response and apply output parser
@@ -1625,8 +1624,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 event_type=LogEventType.LLM_CALL_ERROR,
                 model_name=params.get("model"),
                 model_provider=self.model_client_config.client_provider,
-                messages=params.get("messages"),
-                tools=params.get("tools"),
+                **self._content_log_fields(messages=params.get("messages"), tools=params.get("tools")),
                 temperature=params.get("temperature"),
                 top_p=params.get("top_p"),
                 max_tokens=params.get("max_tokens"),
@@ -1854,8 +1852,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 event_type=LogEventType.LLM_CALL_ERROR,
                 model_name=params.get("model"),
                 model_provider=self.model_client_config.client_provider,
-                messages=params.get("messages"),
-                tools=params.get("tools"),
+                **self._content_log_fields(messages=params.get("messages"), tools=params.get("tools")),
                 temperature=params.get("temperature"),
                 top_p=params.get("top_p"),
                 max_tokens=params.get("max_tokens"),
@@ -2040,7 +2037,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
             event_type=LogEventType.LLM_CALL_END,
             model_name=self.model_config.model_name,
             model_provider=self.model_client_config.client_provider,
-            response_content=content,
+            **self._content_log_fields(response_content=content),
             is_stream=False
         )
         llm_logger.info(
@@ -2060,7 +2057,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                     model_name=self.model_config.model_name,
                     model_provider=self.model_client_config.client_provider,
                     is_stream=False,
-                    metadata={"parser_content": parser_content}
+                    **self._content_log_fields(metadata={"parser_content": parser_content}),
                 )
             except Exception as e:
                 llm_logger.warning(

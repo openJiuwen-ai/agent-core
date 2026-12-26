@@ -13,6 +13,7 @@ import pytest
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import LogEventType
+from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig, UserMessage
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
     DEFAULT_OPENAI_ACCOUNT_BASE_URL,
@@ -125,6 +126,12 @@ def _account_client(handler) -> OpenAIAccountModelClient:
             openai_account_transport=OpenAIAccountResponsesTransport(transport=httpx.MockTransport(handler)),
         ),
     )
+
+
+@pytest.fixture
+def plain_logging(monkeypatch):
+    """These tests read conversation content from the log, which sensitive mode leaves out."""
+    monkeypatch.setattr(UserConfig, "is_sensitive", classmethod(lambda cls: False))
 
 
 def _info_calls(logger, message: str) -> list[dict]:
@@ -269,6 +276,7 @@ async def test_model_stream_failed_event_shows_code(monkeypatch):
 
 # A successful non-streamed Responses call is logged like Chat mode's invoke.
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("plain_logging")
 async def test_responses_invoke_logs_success(monkeypatch):
     async def handler(_request: httpx.Request) -> httpx.Response:
         return _sse(_OK_STREAM)
@@ -322,6 +330,7 @@ _SEALED_STREAM = (
 
 # The logs leave out saved reply items: sealed reasoning stays in the session, out of log files.
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("plain_logging")
 async def test_responses_logs_leave_out_saved_reply_items(monkeypatch):
     async def handler(_request: httpx.Request) -> httpx.Response:
         return _sse(_SEALED_STREAM) if len(bodies) == 1 else httpx.Response(429, json=_OPENROUTER_429)
@@ -343,6 +352,7 @@ async def test_responses_logs_leave_out_saved_reply_items(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("plain_logging")
 async def test_account_invoke_logs_success():
     bodies: list[dict] = []
 
