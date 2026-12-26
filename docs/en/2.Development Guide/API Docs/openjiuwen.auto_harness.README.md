@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness
+# openjiuwen.rsi.harness_rsi.auto_harness
 
 Auto Harness Agent — A self-optimizing coding agent built on the harness framework.
 

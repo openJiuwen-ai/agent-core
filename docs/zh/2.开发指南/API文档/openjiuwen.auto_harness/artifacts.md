@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.artifacts
+# openjiuwen.rsi.harness_rsi.auto_harness.artifacts
 
 制品存储原语模块，用于 Auto Harness 流水线各阶段之间的数据传递。通过会话级和任务级的双层命名空间实现制品隔离，支持跨阶段共享中间结果。
 
@@ -7,7 +7,7 @@
 
 ---
 
-## class openjiuwen.auto_harness.artifacts.store.ArtifactStore
+## class openjiuwen.rsi.harness_rsi.auto_harness.artifacts.store.ArtifactStore
 
 ```python
 @dataclass

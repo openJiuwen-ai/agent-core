@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.contexts
+# openjiuwen.rsi.harness_rsi.auto_harness.contexts
 
 执行上下文模块，为 Auto Harness 流水线和阶段提供运行时环境。包含任务运行时依赖封装、分层执行上下文基类，以及会话级和任务级上下文实现。
 
@@ -7,7 +7,7 @@
 
 ---
 
-## openjiuwen.auto_harness.contexts.execution.task_key
+## openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.task_key
 
 ```python
 def task_key(task: OptimizationTask) -> str
@@ -22,7 +22,7 @@ def task_key(task: OptimizationTask) -> str
 
 ---
 
-## class openjiuwen.auto_harness.contexts.execution.TaskRuntime
+## class openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.TaskRuntime
 
 ```python
 @dataclass
@@ -44,7 +44,7 @@ class TaskRuntime:
 
 ---
 
-## class openjiuwen.auto_harness.contexts.execution.BaseExecutionContext
+## class openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.BaseExecutionContext
 
 ```python
 @dataclass
@@ -158,7 +158,7 @@ def stage_result_output(
 
 ---
 
-## class openjiuwen.auto_harness.contexts.execution.SessionContext
+## class openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.SessionContext
 
 ```python
 @dataclass
@@ -170,7 +170,7 @@ class SessionContext(BaseExecutionContext):
 
 ---
 
-## class openjiuwen.auto_harness.contexts.execution.TaskContext
+## class openjiuwen.rsi.harness_rsi.auto_harness.contexts.execution.TaskContext
 
 ```python
 @dataclass

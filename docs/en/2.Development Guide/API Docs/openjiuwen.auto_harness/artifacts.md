@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.artifacts
+# openjiuwen.rsi.harness_rsi.auto_harness.artifacts
 
 Artifact storage primitives module for data passing between stages in the Auto Harness pipeline. Implements artifact isolation through a dual-level namespace of session and task scopes, supporting cross-stage sharing of intermediate results.
 
@@ -7,7 +7,7 @@ Submodules:
 
 ---
 
-## class openjiuwen.auto_harness.artifacts.store.ArtifactStore
+## class openjiuwen.rsi.harness_rsi.auto_harness.artifacts.store.ArtifactStore
 
 ```python
 @dataclass

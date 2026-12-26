@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.pipelines
+# openjiuwen.rsi.harness_rsi.auto_harness.pipelines
 
 Auto Harness 流水线实现子包，定义了流水线的基础接口和具体实现。流水线是 auto-harness 的核心编排单元，负责将多个阶段（stage）按顺序或依赖关系组合执行。内置两条流水线：`meta_evolve_pipeline`（默认的元演化流水线，执行评估、规划、实现、验证、提交、发布和经验总结）和 `extended_evolve_pipeline`（扩展演化流水线，执行竞品差距分析、扩展设计、并行实现/验证和激活合并）。
 
@@ -9,7 +9,7 @@ Auto Harness 流水线实现子包，定义了流水线的基础接口和具体�
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.normalize_pipeline_name
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.normalize_pipeline_name
 
 ```
 normalize_pipeline_name(name: str) -> str
@@ -24,11 +24,11 @@ normalize_pipeline_name(name: str) -> str
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.base.PipelineStageMap
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.base.PipelineStageMap
 
 ```
 @dataclass(frozen=True)
-class openjiuwen.auto_harness.pipelines.base.PipelineStageMap
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.base.PipelineStageMap
 ```
 
 Slot -> stage 类的绑定映射。用于声明流水线中每个阶段槽位对应的 stage 实现类。
@@ -50,10 +50,10 @@ Slot -> stage 类的绑定映射。用于声明流水线中每个阶段槽位对
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.base.BasePipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.base.BasePipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.base.BasePipeline
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.base.BasePipeline
 ```
 
 流水线编排的基础接口。子类通过设置 `name`、`description`、`expected_outputs`、`stage_map` 和 `stage_order` 类属性来声明流水线元数据和阶段绑定。提供 stage 流式执行、结果捕获和失败检测等通用能力。
@@ -99,10 +99,10 @@ async stream(self, ctx: 'SessionContext | TaskContext') -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.MetaEvolvePipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.MetaEvolvePipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.MetaEvolvePipeline(BasePipeline)
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.MetaEvolvePipeline(BasePipeline)
 ```
 
 内置元演化流水线。执行完整的评估 -> 规划 -> 实现 -> 验证 -> 提交 -> 发布 -> 经验总结流程。assess 和 plan 阶段在只读快照 worktree 中运行，确保分析基于最新的远程 base 分支。
@@ -173,7 +173,7 @@ async run_plan_stage_stream(self, ctx: SessionContext, *, result_holder: list) -
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.meta_evolve_task_pipeline.prepare_task_runtime
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.meta_evolve_task_pipeline.prepare_task_runtime
 
 ```
 async prepare_task_runtime(orchestrator: 'AutoHarnessOrchestrator', task: OptimizationTask) -> TaskRuntime
@@ -189,10 +189,10 @@ async prepare_task_runtime(orchestrator: 'AutoHarnessOrchestrator', task: Optimi
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.PRTaskPipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.PRTaskPipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.PRTaskPipeline(BasePipeline)
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.PRTaskPipeline(BasePipeline)
 ```
 
 元演化流水线的任务级流水线。执行单个任务的完整流程：实现 -> 验证 -> 提交 -> 发布 PR。每个阶段失败时停止后续阶段。
@@ -255,10 +255,10 @@ async run_publish_pr_stage_stream(self, ctx: TaskContext) -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.ExtendedEvolvePipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.ExtendedEvolvePipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.ExtendedEvolvePipeline(BasePipeline)
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.ExtendedEvolvePipeline(BasePipeline)
 ```
 
 隔离扩展演化的会话流水线。执行竞品差距评估 -> 扩展方案设计 -> 依赖波次并行实现/验证 -> 激活（单扩展直接激活，多扩展先合并再激活）。
@@ -280,7 +280,7 @@ async stream(self, ctx: SessionContext) -> AsyncIterator[Any]
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.build_extension_task
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.build_extension_task
 
 ```
 build_extension_task(design: ExtensionDesign) -> OptimizationTask
@@ -295,7 +295,7 @@ build_extension_task(design: ExtensionDesign) -> OptimizationTask
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.prepare_extension_task_runtime
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.prepare_extension_task_runtime
 
 ```
 async prepare_extension_task_runtime(orchestrator: 'AutoHarnessOrchestrator', design: ExtensionDesign, *, configure_shared_workspace: bool = True) -> TaskRuntime
@@ -312,11 +312,11 @@ async prepare_extension_task_runtime(orchestrator: 'AutoHarnessOrchestrator', de
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.VerifiedExtensionTask
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.VerifiedExtensionTask
 
 ```
 @dataclass
-class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.VerifiedExtensionTask
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.VerifiedExtensionTask
 ```
 
 已验证的扩展任务，准备进行串行激活。
@@ -328,10 +328,10 @@ class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.ExtensionTaskPipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.ExtensionTaskPipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.ExtensionTaskPipeline(BasePipeline)
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.ExtensionTaskPipeline(BasePipeline)
 ```
 
 单个运行时扩展的构建、验证、提交和 PR 发布流水线。

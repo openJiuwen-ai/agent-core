@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.registry
+# openjiuwen.rsi.harness_rsi.auto_harness.registry
 
 注册表与内置注册模块，提供 Auto Harness 元数据（阶段和流水线）的统一注册、查询机制。支持通过配置扩展自定义阶段和流水线注册器。
 
@@ -8,7 +8,7 @@
 
 ---
 
-## class openjiuwen.auto_harness.registry.base.BaseRegistry
+## class openjiuwen.rsi.harness_rsi.auto_harness.registry.base.BaseRegistry
 
 ```python
 @dataclass
@@ -80,7 +80,7 @@ def require(self, name: str) -> SpecT
 
 ---
 
-## class openjiuwen.auto_harness.registry.base.StageRegistry
+## class openjiuwen.rsi.harness_rsi.auto_harness.registry.base.StageRegistry
 
 ```python
 @dataclass
@@ -92,7 +92,7 @@ class StageRegistry(BaseRegistry[StageSpec]):
 
 ---
 
-## class openjiuwen.auto_harness.registry.base.PipelineRegistry
+## class openjiuwen.rsi.harness_rsi.auto_harness.registry.base.PipelineRegistry
 
 ```python
 @dataclass
@@ -104,7 +104,7 @@ class PipelineRegistry(BaseRegistry[PipelineSpec]):
 
 ---
 
-## openjiuwen.auto_harness.registry.builtin.register_builtin_stages
+## openjiuwen.rsi.harness_rsi.auto_harness.registry.builtin.register_builtin_stages
 
 ```python
 def register_builtin_stages(registry: StageRegistry) -> StageRegistry
@@ -119,7 +119,7 @@ def register_builtin_stages(registry: StageRegistry) -> StageRegistry
 
 ---
 
-## openjiuwen.auto_harness.registry.builtin.build_stage_registry
+## openjiuwen.rsi.harness_rsi.auto_harness.registry.builtin.build_stage_registry
 
 ```python
 def build_stage_registry(config: AutoHarnessConfig) -> StageRegistry
@@ -134,7 +134,7 @@ def build_stage_registry(config: AutoHarnessConfig) -> StageRegistry
 
 ---
 
-## openjiuwen.auto_harness.registry.builtin.build_pipeline_registry
+## openjiuwen.rsi.harness_rsi.auto_harness.registry.builtin.build_pipeline_registry
 
 ```python
 def build_pipeline_registry(config: AutoHarnessConfig, stage_registry: StageRegistry) -> PipelineRegistry
