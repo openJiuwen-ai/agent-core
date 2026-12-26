@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+import ssl
 import sys
 import types
 import unittest
@@ -8,11 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import truststore
 
 from openjiuwen.core.foundation.tool import McpServerConfig, McpToolCard
 from openjiuwen.core.foundation.tool.auth.auth import ToolAuthResult
 from openjiuwen.core.foundation.tool.auth.auth_callback import AuthHeaderAndQueryProvider
 from openjiuwen.core.foundation.tool.mcp.base import NO_TIMEOUT, extract_mcp_tool_result_content
+from openjiuwen.core.foundation.tool.mcp.client.sse_client import SseClient
 from openjiuwen.core.foundation.tool.mcp.client.streamable_http_client import (
     StreamableHttpClient,
 )
@@ -33,7 +36,35 @@ class TestStreamableHttpClient(unittest.IsolatedAsyncioTestCase):
             factory(headers={"X-Test": "1"}, timeout=5, auth=None)
             constructor.assert_called_once_with(verify=False, headers={"X-Test": "1"}, timeout=5, auth=None)
 
+    def test_system_truststore_factory_and_explicit_opt_out(self):
+        for transport, client_type in (("sse", SseClient), ("streamable-http", StreamableHttpClient)):
+            config = McpServerConfig(
+                server_name="demo", client_type=transport, server_path="https://example.test/mcp",
+                params={"use_system_truststore": True},
+            )
+            with patch("httpx.AsyncClient") as constructor:
+                factory = client_type(config)._http_client_factory_options()["httpx_client_factory"]
+                factory(headers={"X-Test": "1"}, timeout=5, auth=None)
+                ctx = constructor.call_args.kwargs["verify"]
+                self.assertIsInstance(ctx, truststore.SSLContext)
+                self.assertTrue(ctx.check_hostname)
+                self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            with patch("truststore.SSLContext", side_effect=RuntimeError("unavailable")):
+                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                    client_type(config)
+                config.params["server_tls_verify"] = False
+                with patch("httpx.AsyncClient") as constructor:
+                    factory = client_type(config)._http_client_factory_options()["httpx_client_factory"]
+                    factory()
+                    constructor.assert_called_once_with(verify=False)
+
     async def test_connect_with_new_streamable_http_client_signature(self):
+        await self._check_http_client(use_system_truststore=False)
+
+    async def test_system_truststore_with_new_streamable_http_client_signature(self):
+        await self._check_http_client(use_system_truststore=True)
+
+    async def _check_http_client(self, use_system_truststore: bool):
         provider = AuthHeaderAndQueryProvider({"Authorization": "Bearer token"}, {"ak": "key"})
         captured = {}
 
@@ -78,9 +109,23 @@ class TestStreamableHttpClient(unittest.IsolatedAsyncioTestCase):
                 ToolAuthResult(success=True, auth_data={"auth_provider": provider})
             ])),
         ):
-            client = StreamableHttpClient("http://127.0.0.1:8930/mcp", "test-server")
-            self.assertTrue(await client.connect(timeout=12.5))
-            self.assertEqual(captured["url"], "http://127.0.0.1:8930/mcp")
+            url = "http://127.0.0.1:8930/mcp"
+            if use_system_truststore:
+                url = "https://example.test/mcp"
+                client = StreamableHttpClient(McpServerConfig(
+                    server_name="test-server", server_path=url, client_type="streamable-http",
+                    params={"use_system_truststore": True},
+                ))
+            else:
+                client = StreamableHttpClient(url, "test-server")
+            with patch("httpx.AsyncClient", wraps=httpx.AsyncClient) as constructor:
+                self.assertTrue(await client.connect(timeout=12.5))
+                verify = constructor.call_args.kwargs["verify"]
+                if use_system_truststore:
+                    self.assertIsInstance(verify, truststore.SSLContext)
+                else:
+                    self.assertIs(verify, True)
+            self.assertEqual(captured["url"], url)
             http_client = captured["http_client"]
             self.assertIsInstance(http_client, httpx.AsyncClient)
             self.assertIs(http_client.auth, provider)

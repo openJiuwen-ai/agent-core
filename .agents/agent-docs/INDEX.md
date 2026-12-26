@@ -37,6 +37,7 @@ generated: true
 | [core/kv_cache](#module-core-kv_cache) |
 | [core/runner](#module-core-runner) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
+| [core/runner/resources_manager](#module-core-runner-resources_manager) |
 | [core/session](#module-core-session) |
 | [core/session/tracer](#module-core-session-tracer) |
 | [core/single_agent](#module-core-single_agent) |
@@ -486,6 +487,8 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1654_mcp-server-tls](features/F_20261204_1654_mcp-server-tls.md) | F | MCP 传输按服务校验证书 | hemxzp | 无独立 D：按公仓 issue 7795 确认的范围直接实施。 |
+| [F_20261226_2110_mcp-system-truststore](features/F_20261226_2110_mcp-system-truststore.md) | F | MCP 客户端按服务使用系统信任库 | kdgmpw | 无独立 D：按已确认的 AgentOS 单向 TLS 方案扩展既有 MCP 服务端校验。 |
+| [S_02_mcp-server-tls](specs/core_runtime/S_02_mcp-server-tls.md) | S | 远程 MCP 服务端证书校验 | kdgmpw | — |
 
 <a id="module-core-kv_cache"></a>
 
@@ -511,6 +514,15 @@ generated: true
 |---|---|---|---|---|
 | [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
 | [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+
+<a id="module-core-runner-resources_manager"></a>
+
+## core/runner/resources_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261226_2110_mcp-system-truststore](features/F_20261226_2110_mcp-system-truststore.md) | F | MCP 客户端按服务使用系统信任库 | kdgmpw | 无独立 D：按已确认的 AgentOS 单向 TLS 方案扩展既有 MCP 服务端校验。 |
+| [S_02_mcp-server-tls](specs/core_runtime/S_02_mcp-server-tls.md) | S | 远程 MCP 服务端证书校验 | kdgmpw | — |
 
 <a id="module-core-session"></a>
 

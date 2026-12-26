@@ -311,7 +311,7 @@ class StreamableHttpClient(McpClient):
                         httpx.AsyncClient(
                             timeout=httpx.Timeout(actual_timeout, read=300.0),
                             auth=self._auth_provider,
-                            verify=self._server_tls_verify,
+                            verify=self._tls_verify,
                             # An exception for this endpoint must not follow an arbitrary redirect.
                             follow_redirects=self._server_tls_verify,
                         )

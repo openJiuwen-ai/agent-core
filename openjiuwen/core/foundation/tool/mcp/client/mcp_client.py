@@ -8,6 +8,7 @@ import httpx
 
 from openjiuwen.core.foundation.tool.mcp.base import McpServerConfig, NO_TIMEOUT
 from openjiuwen.core.common.clients import BaseClient
+from openjiuwen.core.foundation.tool.mcp.tls import resolve_mcp_tls_verify
 
 
 class McpClient(BaseClient):
@@ -17,14 +18,15 @@ class McpClient(BaseClient):
         super().__init__()
         self._server_path = config.server_path
         self._server_tls_verify = config.server_tls_verify
+        self._tls_verify = resolve_mcp_tls_verify(config)
         self._include_image_content = bool(getattr(config, "include_image_content", False))
         self._last_connect_error: Optional[BaseException] = None
 
     def _http_client_factory_options(self) -> dict:
-        """Keep the SDK's default factory unless this server explicitly opts out."""
-        if self._server_tls_verify:
+        """Keep the SDK factory for the default trust policy."""
+        if self._tls_verify is True:
             return {}
-        return {"httpx_client_factory": partial(httpx.AsyncClient, verify=False)}
+        return {"httpx_client_factory": partial(httpx.AsyncClient, verify=self._tls_verify)}
 
     @abstractmethod
     async def connect(self, *, retry_times: int = 1, timeout: float = NO_TIMEOUT) -> bool:
