@@ -31,8 +31,9 @@ class SkillEvaluator:
     async def create_agent(self):
         load_dotenv()
 
-        skills_dir = Path(os.getenv("SKILLS_DIR", "openjiuwen/dev_tools/skill_evaluator/skills")).expanduser().resolve()
-        files_base_dir = os.getenv("FILES_BASE_DIR", str(Path(__file__).resolve().parent))
+        module_dir = Path(__file__).resolve().parent
+        skills_dir = Path(os.getenv("SKILLS_DIR", str(module_dir / "skills"))).expanduser().resolve()
+        files_base_dir = os.getenv("FILES_BASE_DIR", str(module_dir))
         max_iterations = int(os.getenv("MAX_ITERATIONS", 25))
         _output_dir = os.getenv("OUTPUT_DIR", "")
 

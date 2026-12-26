@@ -244,6 +244,7 @@ openjiuwen = [
     "agent_evolving/reward/metrics/personal_assistant.md",
     "**/harness/resources/*.yaml",
     "dev_tools/agent_builder/resource/*.json",
+    "dev_tools/skill_evaluator/skills/*/SKILL.md",
     "extensions/observability/schemas/*.json",
     "harness/moa/NOTICE",
     "**/harness/moa/skills/**/*.md",
