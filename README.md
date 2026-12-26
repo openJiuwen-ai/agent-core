@@ -21,7 +21,7 @@
 ### Installation
 
 - Operating System: Compatible with Windows, Linux, and macOS.
-- Python Version: Python version should be 3.11 or higher, but lower than 3.14. Please check your Python version before use, Python 3.11.4 is recommended.
+- Python Version: 3.11 or higher, but lower than 3.14. Please check your Python version before use; Python 3.11.4 is recommended.
 
 **Install from PyPI**
 
