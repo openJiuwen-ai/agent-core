@@ -375,7 +375,10 @@ class HTTPRequestExecutable(ComponentExecutable):
         # Determine response format
         response_format = self.request_params.response_handling.response_format
         if response_format == HttpResponseFormat.AUTODETECT:
-            content_type = headers.get('content-type', '').lower()
+            # make_request converts aiohttp's case-insensitive headers to a plain dict.
+            content_type = next(
+                (value.lower() for name, value in headers.items() if name.lower() == "content-type"), ""
+            )
             if 'application/json' in content_type:
                 response_format = HttpResponseFormat.JSON
             elif 'text/' in content_type:
