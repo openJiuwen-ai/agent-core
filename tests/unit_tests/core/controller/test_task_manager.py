@@ -198,6 +198,40 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result), 3)  # parent + 2 children
         self.assertEqual({t.task_id for t in result}, {"parent", "child1", "child2"})
 
+    async def test_get_task_with_children_no_duplicates_when_child_matches_filter(self):
+        """Test that a child matching both the primary filter and with_children is returned once"""
+        parent = Task(
+            session_id="session1",
+            task_id="parent",
+            task_type="test_task",
+            description="Parent",
+            priority=1,
+            status=TaskStatus.SUBMITTED
+        )
+        child = Task(
+            session_id="session1",
+            task_id="child",
+            task_type="test_task",
+            description="Child",
+            priority=1,
+            status=TaskStatus.SUBMITTED,
+            parent_task_id="parent"
+        )
+
+        await self.task_manager.add_task([parent, child])
+
+        result = await self.task_manager.get_task(
+            task_filter=TaskFilter(task_id=["parent", "child"], with_children=True)
+        )
+        self.assertEqual(len(result), 2)
+        self.assertEqual(sorted(t.task_id for t in result), ["child", "parent"])
+
+        popped = await self.task_manager.pop_task(
+            task_filter=TaskFilter(task_id=["parent", "child"], with_children=True)
+        )
+        self.assertEqual(len(popped), 2)
+        self.assertEqual(sorted(t.task_id for t in popped), ["child", "parent"])
+
     async def test_get_task_with_recursive_children(self):
         """Test getting tasks with recursive children"""
         parent = Task(
