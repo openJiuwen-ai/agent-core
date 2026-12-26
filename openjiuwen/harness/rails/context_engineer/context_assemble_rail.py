@@ -11,6 +11,7 @@ from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
 )
 from openjiuwen.harness.prompts.sections.context import (
+    CONTEXT_SECTION_BY_FILE,
     build_context_file_sections,
     build_tools_section,
 )
@@ -36,6 +37,13 @@ _ALL_SPLIT_CONTEXT_SECTIONS = (
     _SYSTEM_CONTEXT_SECTIONS
     | _DISABLED_CONTEXT_SECTIONS
     | _ATTACHMENT_CONTEXT_SECTIONS
+)
+
+_ACTIVE_CONTEXT_FILES = tuple(
+    file_key
+    for file_key, section_name in CONTEXT_SECTION_BY_FILE.items()
+    if section_name in _SYSTEM_CONTEXT_SECTIONS
+    or section_name in _ATTACHMENT_CONTEXT_SECTIONS
 )
 
 
@@ -130,6 +138,7 @@ class ContextAssembleRail(DeepAgentRail):
             self.sys_operation,
             workspace,
             lang,
+            file_keys=_ACTIVE_CONTEXT_FILES,
         )
 
         # Workspace remains available for initialization and file tools, but

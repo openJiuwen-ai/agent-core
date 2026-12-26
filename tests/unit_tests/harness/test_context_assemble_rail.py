@@ -25,6 +25,7 @@ from openjiuwen.harness.factory import create_deep_agent
 from openjiuwen.harness.rails.context_engineer.context_assemble_rail import ContextAssembleRail
 from openjiuwen.harness.prompts.sections.workspace import build_workspace_section
 from openjiuwen.harness.prompts.sections.context import build_context_section, build_tools_content
+from openjiuwen.harness.prompts.sections import context as context_module
 from openjiuwen.core.foundation.llm.model import init_model
 
 
@@ -403,6 +404,43 @@ async def test_before_model_call_skips_workspace_agent_and_soul_prompt_sections(
     assert (tmp_path / "SOUL.md").is_file()
     assert await _attachment(agent, "session.sess1.context") is None
     assert await _attachment(agent, "session.sess1.context.daily_memory") is None
+
+
+@pytest.mark.asyncio
+async def test_context_assemble_reads_only_injected_files(tmp_path: Path):
+    """Disabled persona files stay on disk and must not be read for the prompt."""
+    sys_operation = _make_sys_operation(tmp_path)
+    await sys_operation.fs().write_file(f"{tmp_path}/AGENT.md", "# Agent Config\nreal body")
+    await sys_operation.fs().write_file(f"{tmp_path}/SOUL.md", "# Soul Content\nreal body")
+    await sys_operation.fs().write_file(f"{tmp_path}/USER.md", "# User\nreal body")
+    await sys_operation.fs().write_file(f"{tmp_path}/IDENTITY.md", "# Identity\nName: Demo\n")
+    await sys_operation.fs().write_file(f"{tmp_path}/HEARTBEAT.md", "# Heartbeat Tasks\nreal body")
+
+    reads: list[str] = []
+    inner_fs = sys_operation.fs()
+    original_read = inner_fs.read_file
+
+    async def _spy_read(path: str, *args, **kwargs):
+        reads.append(str(path))
+        return await original_read(path, *args, **kwargs)
+
+    inner_fs.read_file = _spy_read
+
+    workspace = Workspace(root_path=str(tmp_path))
+    agent = _make_agent(sys_operation, workspace)
+    await agent.ensure_initialized()
+
+    ctx = _make_model_call_context(agent)
+    rail = ContextAssembleRail()
+    await agent.register_rail(rail)
+    context_module._CONTEXT_FILE_CACHE.clear()
+    reads.clear()
+    await rail.before_invoke(ctx)
+    await rail.before_model_call(ctx)
+
+    read_names = {Path(path).name for path in reads}
+    assert "HEARTBEAT.md" in read_names
+    assert read_names.isdisjoint({"AGENT.md", "SOUL.md", "USER.md", "IDENTITY.md"})
 
 
 @pytest.mark.asyncio
