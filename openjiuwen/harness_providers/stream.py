@@ -31,6 +31,12 @@ class BoundedEventBuffer:
         self._condition = asyncio.Condition()
         self._closed = False
         self._consumer_active = False
+        self._consumer_generation = 0
+        self._active_generation: int | None = None
+
+    def _lease_revoked(self, lease_id: int | None) -> bool:
+        """Return whether ``lease_id`` no longer matches the active consumer lease."""
+        return lease_id is not None and self._active_generation != lease_id
 
     async def put(self, event: HarnessEvent) -> None:
         """Append one event, blocking while the bounded buffer is full."""
@@ -43,24 +49,30 @@ class BoundedEventBuffer:
             self._items.append(event)
             self._condition.notify_all()
 
-    async def get(self) -> HarnessEvent | None:
-        """Return the next event, or ``None`` after close and drain."""
+    async def get(self, *, lease_id: int | None = None) -> HarnessEvent | None:
+        """Return the next event, or ``None`` after close, drain, or lease loss."""
 
         async with self._condition:
             while not self._items and not self._closed:
+                if self._lease_revoked(lease_id):
+                    return None
                 await self._condition.wait()
-            if not self._items:
+            if self._lease_revoked(lease_id) or not self._items:
                 return None
             event = self._items.popleft()
             self._condition.notify_all()
             return event
 
-    async def peek(self) -> HarnessEvent | None:
+    async def peek(self, *, lease_id: int | None = None) -> HarnessEvent | None:
         """Inspect the next event without freeing producer capacity."""
 
         async with self._condition:
             while not self._items and not self._closed:
+                if self._lease_revoked(lease_id):
+                    return None
                 await self._condition.wait()
+            if self._lease_revoked(lease_id):
+                return None
             return self._items[0] if self._items else None
 
     async def close(self) -> None:
@@ -75,13 +87,29 @@ class BoundedEventBuffer:
 
         if self._consumer_active:
             raise HarnessStateError("the harness observation stream already has an active consumer")
+        self._consumer_generation += 1
+        self._active_generation = self._consumer_generation
         self._consumer_active = True
-        return BufferedEventCursor(self, expected_turn_id=turn_id, per_turn=per_turn)
+        return BufferedEventCursor(
+            self,
+            expected_turn_id=turn_id,
+            per_turn=per_turn,
+            lease_id=self._active_generation,
+        )
 
-    def release_consumer(self) -> None:
+    def release_consumer(self, *, lease_id: int | None = None) -> None:
         """Release the consumer lease.  The operation is idempotent."""
 
-        self._consumer_active = False
+        if lease_id is None or self._active_generation == lease_id:
+            self._consumer_active = False
+            self._active_generation = None
+
+    async def release_consumer_and_notify(self, *, lease_id: int | None = None) -> None:
+        """Release the consumer lease and wake any blocked readers."""
+
+        self.release_consumer(lease_id=lease_id)
+        async with self._condition:
+            self._condition.notify_all()
 
 
 class BufferedEventCursor:
@@ -93,10 +121,12 @@ class BufferedEventCursor:
         *,
         expected_turn_id: str | None,
         per_turn: bool,
+        lease_id: int | None = None,
     ) -> None:
         self._buffer = buffer
         self._expected_turn_id = expected_turn_id
         self._per_turn = per_turn
+        self._lease_id = lease_id
         self._selected_turn_id: str | None = None
         self._closed = False
 
@@ -123,10 +153,12 @@ class BufferedEventCursor:
                 # removing it.  A pop-then-push-back sequence can race a
                 # producer that immediately fills the released slot and lose
                 # the STARTED event.
-                event = await self._buffer.peek()
+                event = await self._buffer.peek(lease_id=self._lease_id)
             else:
-                event = await self._buffer.get()
+                event = await self._buffer.get(lease_id=self._lease_id)
             if event is None:
+                if self._closed:
+                    raise StopAsyncIteration
                 selected_turn_id = self._selected_turn_id
                 await self.aclose()
                 if self._per_turn and selected_turn_id is not None:
@@ -142,7 +174,9 @@ class BufferedEventCursor:
             if self._selected_turn_id is None:
                 is_started = isinstance(payload, TurnLifecycleEvent) and payload.kind is TurnEventKind.STARTED
                 if not is_started:
-                    await self._buffer.get()
+                    skipped = await self._buffer.get(lease_id=self._lease_id)
+                    if skipped is None and self._closed:
+                        raise StopAsyncIteration
                     continue
                 if self._expected_turn_id is not None and event.turn_id != self._expected_turn_id:
                     await self.aclose()
@@ -150,8 +184,10 @@ class BufferedEventCursor:
                         "requested turn is not the next unconsumed turn: "
                         f"expected {self._expected_turn_id!r}, found {event.turn_id!r}"
                     )
-                consumed = await self._buffer.get()
+                consumed = await self._buffer.get(lease_id=self._lease_id)
                 if consumed is None:
+                    if self._closed:
+                        raise StopAsyncIteration
                     await self.aclose()
                     raise HarnessProtocolError("harness event stream changed while selecting a turn")
                 event = consumed
@@ -172,7 +208,7 @@ class BufferedEventCursor:
         if self._closed:
             return
         self._closed = True
-        self._buffer.release_consumer()
+        await self._buffer.release_consumer_and_notify(lease_id=self._lease_id)
 
 
 __all__ = ["BoundedEventBuffer", "BufferedEventCursor", "EventBufferClosed"]
