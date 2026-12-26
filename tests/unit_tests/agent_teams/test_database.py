@@ -2987,6 +2987,109 @@ class TestResetTask:
         assert task.status == "blocked"
 
 
+class TestReleasePendingAssignment:
+    """release_pending_assignment: clear an unstarted assignment."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_release_pending_with_assignee(self, db):
+        set_session_id("session_id")
+        await db.team.create_team(
+            team_name="team_release",
+            display_name="Release Team",
+            leader_member_name="leader1",
+        )
+        await db.task.create_task(
+            task_id="task_release",
+            team_name="team_release",
+            title="Release Task",
+            content="Content",
+            status="pending",
+        )
+        task_model = _get_task_model()
+        async with db.session_local() as session:
+            await session.execute(
+                update(task_model)
+                .where(task_model.task_id == "task_release")
+                .values(assignee="member1")
+            )
+            await session.commit()
+
+        # CAS 的 expected_assignee 不匹配时不得清掉别人（防并发重新指派被误清）
+        assert await db.task.release_pending_assignment(
+            "task_release", expected_assignee="other-member",
+        ) is None
+        still_assigned = await db.task.get_task("task_release")
+        assert still_assigned.assignee == "member1"
+
+        result = await db.task.release_pending_assignment(
+            "task_release", expected_assignee="member1",
+        )
+        assert result is not None
+        assert result.status == "pending"
+        assert result.assignee is None
+
+        task = await db.task.get_task("task_release")
+        assert task.status == "pending"
+        assert task.assignee is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_release_pending_without_assignee_is_noop(self, db):
+        set_session_id("session_id")
+        await db.team.create_team(
+            team_name="team_release_noop",
+            display_name="Release Noop Team",
+            leader_member_name="leader1",
+        )
+        await db.task.create_task(
+            task_id="task_release_noop",
+            team_name="team_release_noop",
+            title="Release Noop",
+            content="Content",
+            status="pending",
+        )
+        assert await db.task.release_pending_assignment("task_release_noop") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_release_non_pending_is_noop(self, db):
+        set_session_id("session_id")
+        await db.team.create_team(
+            team_name="team_release_active",
+            display_name="Release Active Team",
+            leader_member_name="leader1",
+        )
+        await db.task.create_task(
+            task_id="task_release_active",
+            team_name="team_release_active",
+            title="Active",
+            content="Content",
+            status="in_progress",
+        )
+        task_model = _get_task_model()
+        async with db.session_local() as session:
+            await session.execute(
+                update(task_model)
+                .where(task_model.task_id == "task_release_active")
+                .values(assignee="member1")
+            )
+            await session.commit()
+
+        assert await db.task.release_pending_assignment(
+            "task_release_active",
+        ) is None
+        task = await db.task.get_task("task_release_active")
+        assert task.status == "in_progress"
+        assert task.assignee == "member1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_release_nonexistent_is_noop(self, db):
+        set_session_id("session_id")
+        assert await db.task.release_pending_assignment("missing") is None
+
+
 class TestGetTasksByAssignee:
     """Test get_tasks_by_assignee functionality"""
 

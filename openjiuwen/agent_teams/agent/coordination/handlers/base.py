@@ -11,12 +11,13 @@ that returns the bound-method dict for framework registration.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Awaitable, Callable, ClassVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, ClassVar
 
 from openjiuwen.agent_teams.agent.blueprint import TeamAgentBlueprint
 from openjiuwen.agent_teams.agent.coordination.event_bus import CoordinationEvent
 from openjiuwen.agent_teams.agent.infra import TeamInfra
 from openjiuwen.agent_teams.tools.database.engine import team_storage_gone
+from openjiuwen.core.common.logging import team_logger
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.agent.coordination.dispatcher import (
@@ -49,11 +50,11 @@ class BaseCoordinationHandler:
     EVENT_METHOD_MAP: ClassVar[dict[str, str]] = {}
 
     def __init__(
-        self,
-        host: "DispatcherHost",
-        blueprint: TeamAgentBlueprint,
-        infra: TeamInfra,
-        poll_ctrl: "PollController",
+            self,
+            host: "DispatcherHost",
+            blueprint: TeamAgentBlueprint,
+            infra: TeamInfra,
+            poll_ctrl: "PollController",
     ) -> None:
         # ``host`` satisfies both AgentRoundController and
         # TeamLifecycleController (it is the owning TeamAgent);
@@ -71,6 +72,91 @@ class BaseCoordinationHandler:
         """Return ``event_key -> bound method`` for framework registration."""
         return {event_key: getattr(self, method_name) for event_key, method_name in self.EVENT_METHOD_MAP.items()}
 
+    def _member_exhausted(self) -> bool:
+        """Whether this member's dispatch cycle is exhausted.
+
+        Self-healing sweeps use this to avoid waking an exhausted member
+        again (its backlog may still carry a PENDING-with-assignee task).
+        Fail-open: a host without the capability reports False, keeping the
+        sweep's previous behavior for older wiring / test doubles.
+        """
+        probe = getattr(self._round, "is_member_exhausted", None)
+        if probe is None:
+            return False
+        try:
+            return probe() is True
+        except Exception:  # noqa: BLE001 - probe must not break the sweep
+            team_logger.warning(
+                "[{}] member exhaustion probe failed in stale sweep",
+                self._blueprint.member_name or "?",
+                exc_info=True,
+            )
+            return False
+
+    async def _deliver_unless_exhausted(self, content: Any) -> bool:
+        """Deliver a board-driven self wake-up unless this member exhausted.
+
+        An exhausted member is out of dispatch for the rest of the cycle
+        (its tasks are repooled and the dispatch gate rejects new ones).
+        Its own board notifications — assigned / revoked / cancelled /
+        updated / review — would otherwise start a fresh round on a dead
+        slot, the log-observed loop where a failed member restarts on
+        every board change. Leader / unwired hosts report not-exhausted,
+        so their deliveries are unchanged.
+
+        Args:
+            content: Rendered inbound prompt for this member.
+
+        Returns:
+            True when the content was delivered, False when suppressed.
+        """
+        if self._member_exhausted():
+            team_logger.info(
+                "[{}] skip self wake-up: member exhausted this dispatch cycle",
+                self._blueprint.member_name or "?",
+            )
+            return False
+        await self._round.deliver_input(content)
+        return True
+
+    def _takeover_nudge_pending(self) -> bool:
+        """Whether the leader's member-exhaustion takeover nudge is armed.
+
+        While the timer is pending, the takeover prompt already owns the
+        repooled unassigned work; the stale-pending sweep should defer to it
+        instead of waking the leader with a weaker duplicate. Fail-open: a
+        host without the probe reports False, keeping the old behavior.
+        """
+        probe = getattr(self._round, "has_pending_takeover_nudge", None)
+        if probe is None:
+            return False
+        try:
+            return probe() is True
+        except Exception:  # noqa: BLE001 - probe must not break the sweep
+            team_logger.warning(
+                "[{}] takeover nudge probe failed in stale sweep",
+                self._blueprint.member_name or "?",
+                exc_info=True,
+            )
+            return False
+
+    async def _promote_takeover_nudge(self) -> bool:
+        """Inject an armed takeover nudge now (fail-open False)."""
+        probe = getattr(
+            self._round, "promote_member_exhausted_takeover", None,
+        )
+        if probe is None:
+            return False
+        try:
+            return await probe() is True
+        except Exception:  # noqa: BLE001 - probe must not break the sweep
+            team_logger.warning(
+                "[{}] early takeover nudge failed in stale sweep",
+                self._blueprint.member_name or "?",
+                exc_info=True,
+            )
+            return False
+
     async def _retire_polls_if_storage_gone(self, exc: BaseException) -> bool:
         """团队存储已删除（session.delete 删表）时自我停轮，返回是否已处理。
 
@@ -82,7 +168,6 @@ class BaseCoordinationHandler:
         """
         if not team_storage_gone(exc):
             return False
-        from openjiuwen.core.common.logging import team_logger
 
         team_logger.warning(
             "[{}] team storage gone (deleted?), retiring periodic polls: {}",

@@ -113,9 +113,10 @@ class RosterDelta:
 
 
 # Fields whose change is worth announcing. ``member_name`` is the identity, so
-# it is the diff key rather than a tracked field; runtime status is deliberately
-# excluded — it churns constantly and is not roster membership.
-_TRACKED_MEMBER_FIELDS = ("display_name", "desc", "role")
+# it is the diff key rather than a tracked field; general runtime status is
+# deliberately excluded — it churns constantly and is not roster membership.
+# ``exhausted`` is the round-scoped availability flag, so it does belong here.
+_TRACKED_MEMBER_FIELDS = ("display_name", "desc", "role", "exhausted")
 
 
 def diff_roster(
@@ -176,6 +177,10 @@ def format_member_line(
     line = f"{head}member_name={member_name} display_name={display_name}"
     if mark_humans and member.get("role") == TeamRole.HUMAN_AGENT.value:
         line += " [human]"
+    if member.get("exhausted"):
+        # In-memory round roster: unavailable until the next dispatch cycle.
+        # Language-neutral like [human].
+        line += " [exhausted]"
     if desc:
         line += f" :: {desc}"
     return line
