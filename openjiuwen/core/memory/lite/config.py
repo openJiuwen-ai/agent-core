@@ -8,7 +8,7 @@ Configuration is passed through DeepAgentConfig.embedding_config or MemoryRail c
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from dataclasses import dataclass, field
 
 
@@ -25,6 +25,8 @@ class MemorySettings:
         store: Storage configuration.
         sync: Synchronization configuration.
         cache: Cache configuration.
+        dpapi_enabled: Opt in to independent Windows DPAPI copies. ``None`` reads
+            ``JIUWEN_MEMORY_LITE_DPAPI``; an explicit boolean overrides the environment.
     """
     model: str = "text-embedding-v3"
     sources: List[str] = field(default_factory=lambda: ["memory", "sessions"])
@@ -61,6 +63,8 @@ class MemorySettings:
         "enabled": True,
         "maxEntries": 10000
     })
+
+    dpapi_enabled: Optional[bool] = None
 
 
 def create_memory_settings(

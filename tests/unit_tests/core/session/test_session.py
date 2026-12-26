@@ -60,6 +60,29 @@ class TestSession:
         assert sub_node1_context.state().get('url') == '0.0.0.2'
 
     @staticmethod
+    def test_workflow_state_snapshot_restores_empty_containers():
+        sessions = (WorkflowSession(), NodeSession(WorkflowSession(), "node"))
+        for session in sessions:
+            snapshot = session.snapshot_state()
+            session.state().set_state({
+                'io_state': {},
+                'global_state': {'default': {'changed': True}},
+                'comp_state': {},
+                'workflow_state': {},
+            })
+            session.state().set_updates({
+                'io_state_updates': {},
+                'global_state_updates': {'default': [{'changed': True}]},
+                'comp_state_updates': {},
+                'workflow_state_updates': {},
+            })
+
+            session.restore_state_snapshot(snapshot)
+
+            assert session.state().get_state() == snapshot.get_state()
+            assert session.state().get_updates() == snapshot.get_updates()
+
+    @staticmethod
     def test_get_by_schema():
         source = {}
         # 增加a.b: nums属性

@@ -97,6 +97,37 @@ checkpointer = await CheckpointerFactory.create(config)
 - `db_enable_wal`: Whether to enable SQLite WAL (Write-Ahead Logging) mode, default: `True`. WAL mode improves write
   performance
 
+#### Protected SQLite checkpoints on Windows (explicit opt-in)
+
+On Windows, CurrentUser DPAPI protection can be enabled explicitly with `enable_protection=True`:
+
+```python
+from openjiuwen.core.session.checkpointer import CheckpointerFactory
+from openjiuwen.core.session.checkpointer.checkpointer import CheckpointerConfig
+
+config = CheckpointerConfig(
+    type="persistence",
+    conf={
+        "db_type": "sqlite",
+        "db_path": "checkpointer.db",
+        "enable_protection": True,
+        "db_timeout": 30,
+        "db_enable_wal": True,
+    }
+)
+checkpointer = await CheckpointerFactory.create(config)
+```
+
+The behavior and security boundaries are as follows:
+
+- The separate sibling file `checkpointer.protected.db` is used. The original `checkpointer.db` is never read, modified, or written as a plaintext mirror, and old records are not migrated automatically. Older versions can continue reading the legacy database with the original configuration. Repeated initialization reuses the same protected file.
+- Agent, Agent Team, Workflow state, Workflow updates, and Graph state share one protected record format. Values are encoded as JSON with a fixed type allowlist and encrypted with Windows CurrentUser DPAPI. Pickle and input-selected dynamic imports are not supported.
+- Every ciphertext is bound to the format version, internal data type, session, namespace, entity, and record kind. Copying a record to another context, tampering, pickle downgrade, corruption, and unknown formats fail explicitly. Workflow state and updates are both validated before either is restored into the session.
+- A save is encrypted and then immediately decrypted, decoded, and re-encoded for verification before SQLite replaces an older record. Unavailable DPAPI, non-Windows platforms, and verification failures never fall back to plaintext.
+- Supported values include JSON scalars, binary data, common containers, graph execution states/messages/interrupts, and built-in model messages. Unknown custom types fail at save time; adding a type requires an explicit code allowlist entry and round-trip tests.
+- DPAPI protects data for the current Windows user. Another program running as the same user can deliberately call DPAPI and may be able to decrypt the data. This mode is not an independent key vault and does not protect against full compromise of that account.
+- Protected mode requires file-backed SQLite and cannot be combined with `db_client`, `:memory:`, or Shelve. If `enable_protection` is omitted or `False`, the original path and format remain unchanged.
+
 # Using Shelve storage
 config = CheckpointerConfig(
     type="persistence",

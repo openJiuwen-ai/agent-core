@@ -13,6 +13,16 @@ from openjiuwen.core.memory.lite.conflict_types import WriteResult, WriteMode
 from openjiuwen.core.memory.lite.frontmatter import parse_frontmatter, validate_frontmatter, enrich_frontmatter, \
     rebuild_content_with_frontmatter, _extract_body
 from openjiuwen.core.memory.lite.manager import MemoryIndexManager
+from openjiuwen.core.memory.lite.dpapi_storage import (
+    coding_memory_storage_root,
+    is_dpapi_enabled,
+    protected_markdown_to_logical_path,
+    protected_path,
+    read_protected_markdown,
+    read_protected_markdown_snapshot,
+    transform_protected_markdown,
+    write_protected_markdown,
+)
 from openjiuwen.core.memory.manage.update.mem_update_checker import MemUpdateChecker, MemoryStatus
 
 if TYPE_CHECKING:
@@ -59,6 +69,35 @@ def _resolve_memory_dir(ctx: CodingMemoryToolContext, resolved_path: str) -> str
     return os.path.dirname(resolved_path)
 
 
+def _secure_storage_enabled(ctx: Optional[CodingMemoryToolContext]) -> bool:
+    return is_dpapi_enabled(ctx.settings if ctx else None)
+
+
+def _storage_root(ctx: CodingMemoryToolContext, resolved_path: str) -> str:
+    return coding_memory_storage_root(
+        str(ctx.workspace.root_path), _resolve_memory_dir(ctx, resolved_path)
+    )
+
+
+def _schedule_secure_sync(ctx: Optional[CodingMemoryToolContext], path: str) -> None:
+    if not _secure_storage_enabled(ctx):
+        return
+    if not ctx:
+        return
+    if not ctx.manager:
+        return
+    if ctx.manager.closed:
+        return
+    ctx.manager.schedule_watch_sync(path, "write")
+
+
+async def _write_coding_content(ctx: CodingMemoryToolContext, resolved: str, content: str) -> None:
+    if _secure_storage_enabled(ctx):
+        write_protected_markdown(resolved, _storage_root(ctx, resolved), content)
+        return
+    await ctx.sys_operation.fs().write_file(resolved, content=content, create_if_not_exist=True)
+
+
 async def _upsert_memory_index(
     ctx: CodingMemoryToolContext, 
     memory_dir: str, 
@@ -71,20 +110,28 @@ async def _upsert_memory_index(
     """
     async with _memory_index_lock:
         sys_op = ctx.sys_operation
-        if not sys_op:
+        if not sys_op and not _secure_storage_enabled(ctx):
             return
 
         index_path = os.path.join(memory_dir, "MEMORY.md")
         new_entry = f"- [{frontmatter['name']}]({filename}) — {frontmatter['description']}"
 
         lines: List[str] = []
-        try:
-            result = await sys_op.fs().read_file(index_path)
-            if result and hasattr(result, 'data') and result.data:
-                content = result.data.content
+        expected_protected_sha256 = None
+        if _secure_storage_enabled(ctx):
+            if os.path.exists(index_path) or os.path.isfile(protected_path(index_path)):
+                content, expected_protected_sha256 = read_protected_markdown_snapshot(
+                    index_path, _storage_root(ctx, index_path)
+                )
                 lines = content.split("\n") if content else []
-        except Exception as e:
-            logger.warning(f"Failed to read memory index: {e}")
+        else:
+            try:
+                result = await sys_op.fs().read_file(index_path)
+                if result and hasattr(result, 'data') and result.data:
+                    content = result.data.content
+                    lines = content.split("\n") if content else []
+            except Exception as e:
+                logger.warning(f"Failed to read memory index: {e}")
 
         found = False
         for i, line in enumerate(lines):
@@ -97,9 +144,18 @@ async def _upsert_memory_index(
             lines.insert(0, new_entry)
 
         new_content = "\n".join(lines[:MAX_INDEX_LINES])
-        await sys_op.fs().write_file(
-            index_path, content=new_content, create_if_not_exist=True, prepend_newline=False
-        )
+        if _secure_storage_enabled(ctx):
+            write_protected_markdown(
+                index_path,
+                _storage_root(ctx, index_path),
+                new_content,
+                expected_protected_sha256=expected_protected_sha256,
+            )
+            _schedule_secure_sync(ctx, index_path)
+        else:
+            await sys_op.fs().write_file(
+                index_path, content=new_content, create_if_not_exist=True, prepend_newline=False
+            )
 
 
 async def coding_memory_read_with_context(
@@ -116,18 +172,21 @@ async def coding_memory_read_with_context(
         if not is_valid:
             return {"success": False, "path": path, "content": "", "error": result}
         full_path = result
-        sys_op = ctx.sys_operation if ctx else None
-        if not sys_op:
-            logger.error("Read memory failed, no available sys_operation")
-            return {"success": False, "path": path, "error": "Read failed, no available sys_operation."}
-        if offset is not None and limit is not None:
-            fs_lines = (offset, offset + limit - 1)
-        elif offset is not None:
-            fs_lines = (offset, -1)
+        if _secure_storage_enabled(ctx):
+            data = read_protected_markdown(full_path, _storage_root(ctx, full_path))
         else:
-            fs_lines = None
-        payload = await sys_op.fs().read_file(full_path, line_range=fs_lines)
-        data = (payload.data.content or "")
+            sys_op = ctx.sys_operation if ctx else None
+            if not sys_op:
+                logger.error("Read memory failed, no available sys_operation")
+                return {"success": False, "path": path, "error": "Read failed, no available sys_operation."}
+            if offset is not None and limit is not None:
+                fs_lines = (offset, offset + limit - 1)
+            elif offset is not None:
+                fs_lines = (offset, -1)
+            else:
+                fs_lines = None
+            payload = await sys_op.fs().read_file(full_path, line_range=fs_lines)
+            data = (payload.data.content or "")
         # Split, then [from_idx, to_idx) in 0-based list indices; read_file offset is 1-based.
         rows = data.split("\n")
         n = len(rows)
@@ -180,6 +239,8 @@ async def _run_checker(
 
 async def _read_file_safe(ctx: CodingMemoryToolContext, filepath: str) -> str:
     try:
+        if _secure_storage_enabled(ctx):
+            return read_protected_markdown(filepath, _storage_root(ctx, filepath))
         sys_op = ctx.sys_operation if ctx else None
         if not sys_op:
             return ""
@@ -287,7 +348,21 @@ async def _snapshot_memory_files(ctx: CodingMemoryToolContext, memory_dir: str) 
     if snapshot is stale, conflict detection is retried.
     """
     try:
-        if not memory_dir or not ctx.sys_operation:
+        if not memory_dir:
+            return frozenset()
+        if _secure_storage_enabled(ctx):
+            if not os.path.isdir(memory_dir):
+                return frozenset()
+            names = []
+            for filename in os.listdir(memory_dir):
+                logical_name = protected_markdown_to_logical_path(filename)
+                if not logical_name or logical_name.casefold() == "memory.md":
+                    continue
+                candidate = os.path.join(memory_dir, logical_name)
+                if os.path.isfile(candidate) or os.path.isfile(protected_path(candidate)):
+                    names.append(logical_name)
+            return frozenset(names)
+        if not ctx.sys_operation:
             return frozenset()
         result = await ctx.sys_operation.fs().list_files(
             memory_dir, recursive=False
@@ -336,8 +411,24 @@ async def _append_to_existing_file(ctx: CodingMemoryToolContext, resolved: str, 
         body: Body content to append
         fm: Frontmatter dictionary
     """
-    if not ctx.sys_operation:
+    if not ctx.sys_operation and not _secure_storage_enabled(ctx):
         logger.error("_append_to_existing_file: coding_memory_sys_operation is None")
+        return
+
+    if _secure_storage_enabled(ctx):
+        def append_and_update(current: str) -> str:
+            full_content = current + "\n\n" + body
+            fm_parsed = parse_frontmatter(full_content)
+            if fm_parsed:
+                fm_parsed = enrich_frontmatter(fm_parsed, is_edit=True)
+                return rebuild_content_with_frontmatter(full_content, fm_parsed)
+            return full_content
+
+        transform_protected_markdown(
+            resolved,
+            _storage_root(ctx, resolved),
+            append_and_update,
+        )
         return
 
     # Append body
@@ -440,9 +531,7 @@ async def coding_memory_write_with_context(
                 else:
                     if not file_exists:
                         # Create new file
-                        await ctx.sys_operation.fs().write_file(
-                            resolved, content=content, create_if_not_exist=True
-                        )
+                        await _write_coding_content(ctx, resolved, content)
                     else:
                         # Append to existing file
                         await _append_to_existing_file(ctx, resolved, body, fm)
@@ -474,9 +563,7 @@ async def coding_memory_write_with_context(
         async with file_lock:
             file_exists_now = basename in (await _snapshot_memory_files(ctx, memory_dir))
             if not file_exists_now:
-                await ctx.sys_operation.fs().write_file(
-                    resolved, content=content, create_if_not_exist=True
-                )
+                await _write_coding_content(ctx, resolved, content)
             else:
                 await _append_to_existing_file(ctx, resolved, body, fm)
 
@@ -514,18 +601,24 @@ async def coding_memory_edit_with_context(
         memory_dir = _resolve_memory_dir(ctx, resolved)
 
         sys_op = ctx.sys_operation
-        if not sys_op:
+        if not sys_op and not _secure_storage_enabled(ctx):
             return {"success": False, "error": "no available sys_operation"}
 
         # Acquire file-level lock to protect read-then-write operation,
         # preventing races with other write/edit coroutines
         file_lock = await _get_file_lock(resolved)
+        expected_protected_sha256 = None
         async with file_lock:
-            read_result = await sys_op.fs().read_file(resolved)
-            if read_result is None or not hasattr(read_result, "data") or read_result.data is None:
-                return {"success": False, "error": f"failed to read file: {path}"}
+            if _secure_storage_enabled(ctx):
+                content, expected_protected_sha256 = read_protected_markdown_snapshot(
+                    resolved, _storage_root(ctx, resolved)
+                )
+            else:
+                read_result = await sys_op.fs().read_file(resolved)
+                if read_result is None or not hasattr(read_result, "data") or read_result.data is None:
+                    return {"success": False, "error": f"failed to read file: {path}"}
+                content = read_result.data.content
 
-            content = read_result.data.content
             occurrences = content.count(old_text)
             if occurrences == 0:
                 return {"success": False, "error": "old_text not found in file"}
@@ -536,7 +629,15 @@ async def coding_memory_edit_with_context(
                 }
 
             new_content = content.replace(old_text, new_text, 1)
-            await sys_op.fs().write_file(resolved, content=new_content, create_if_not_exist=True)
+            if _secure_storage_enabled(ctx):
+                write_protected_markdown(
+                    resolved,
+                    _storage_root(ctx, resolved),
+                    new_content,
+                    expected_protected_sha256=expected_protected_sha256,
+                )
+            else:
+                await sys_op.fs().write_file(resolved, content=new_content, create_if_not_exist=True)
 
         # Update index (index has its own lock, doesn't need to run inside file lock)
         fm = parse_frontmatter(new_content)
@@ -545,6 +646,7 @@ async def coding_memory_edit_with_context(
             if valid:
                 await _upsert_memory_index(ctx, memory_dir, os.path.basename(resolved), fm)
 
+        _schedule_secure_sync(ctx, resolved)
         return {"success": True, "path": resolved, "new_content": new_content}
 
     except Exception as e:

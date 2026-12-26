@@ -17,6 +17,12 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.memory.lite.coding_memory_tool_context import CodingMemoryToolContext
 from openjiuwen.core.memory.lite.config import create_memory_settings
+from openjiuwen.core.memory.lite.dpapi_storage import (
+    coding_memory_storage_root,
+    is_dpapi_enabled,
+    protected_markdown_to_logical_path,
+    read_protected_markdown,
+)
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     InvokeInputs,
@@ -472,21 +478,30 @@ class CodingMemoryRail(DeepAgentRail):
 
         return "\n\n---\n\n".join(parts), total
     
+    def _secure_storage_enabled(self) -> bool:
+        return is_dpapi_enabled(self._tool_ctx.settings if self._tool_ctx else None)
+
+    def _storage_root(self) -> str:
+        return coding_memory_storage_root(
+            str(self.workspace.root_path), self._coding_memory_dir
+        )
+
     async def _read_memory_index(self) -> str:
         """读取 MEMORY.md 索引文件.
         
         Returns:
             索引内容，文件不存在返回空字符串
         """
-        if not self.sys_operation:
+        if not self.sys_operation and not self._secure_storage_enabled():
             return ""
         try:
             index_path = os.path.join(self._coding_memory_dir, "MEMORY.md")
-            result = await self.sys_operation.fs().read_file(index_path)
-            if result and hasattr(result, 'data') and result.data:
-                lines = result.data.content.split("\n")[:200]
-                return "\n".join(lines).strip()
-            return ""
+            if self._secure_storage_enabled():
+                content = read_protected_markdown(index_path, self._storage_root())
+            else:
+                result = await self.sys_operation.fs().read_file(index_path)
+                content = result.data.content if result and hasattr(result, 'data') and result.data else ""
+            return "\n".join(content.split("\n")[:200]).strip()
         except Exception:
             return ""
     
@@ -528,9 +543,11 @@ class CodingMemoryRail(DeepAgentRail):
         Returns:
             文件内容，失败返回空字符串
         """
-        if not self.sys_operation:
+        if not self.sys_operation and not self._secure_storage_enabled():
             return ""
         try:
+            if self._secure_storage_enabled():
+                return read_protected_markdown(filepath, self._storage_root())
             result = await self.sys_operation.fs().read_file(filepath)
             if result and hasattr(result, 'data') and result.data:
                 return result.data.content
@@ -547,9 +564,21 @@ class CodingMemoryRail(DeepAgentRail):
         Returns:
             文件数量
         """
-        if not self.sys_operation:
+        if not self.sys_operation and not self._secure_storage_enabled():
             return 0
         try:
+            if self._secure_storage_enabled():
+                if not os.path.isdir(memory_dir):
+                    return 0
+                logical_names = set()
+                for filename in os.listdir(memory_dir):
+                    logical_name = protected_markdown_to_logical_path(filename)
+                    if not logical_name:
+                        continue
+                    if logical_name.casefold() == "memory.md":
+                        continue
+                    logical_names.add(logical_name)
+                return len(logical_names)
             result = await self.sys_operation.fs().list_files(
                 memory_dir,
                 recursive=False
