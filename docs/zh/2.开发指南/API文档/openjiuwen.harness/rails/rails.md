@@ -2,6 +2,8 @@
 
 DeepAgent 护栏扩展。Rails 在 `BEFORE_MODEL_CALL`、`AFTER_MODEL_CALL`、`BEFORE_TOOL_CALL`、`AFTER_TOOL_CALL` 等生命周期事件上注入行为，由 `DeepAgent._register_rail_selective` 自动路由到内层 ReActAgent 或外层 DeepAgent。
 
+流式调用的外层 `AFTER_INVOKE` 应同时检查 `ctx.exception` 和 `ctx.inputs.result`：最终 `answer` 的 `result_type="error"`，以及明确的 `controller_output/task_failed`，会归一为结构化错误结果。后者保留实际文本，不修改发给调用方的原始 chunk。普通控制器进度和可恢复工具错误不会因此变成外层失败；取消仍须独立处理，不能仅凭异常为空判断成功。
+
 ---
 
 ## 基类

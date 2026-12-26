@@ -13,6 +13,9 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from openjiuwen.core.context_engine import ContextEngineConfig
+from openjiuwen.core.controller.schema.controller_output import ControllerOutputChunk, ControllerOutputPayload
+from openjiuwen.core.controller.schema.dataframe import TextDataFrame
+from openjiuwen.core.controller.schema.event import EventType
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,
     Model,
@@ -672,6 +675,35 @@ async def test_stream_sets_result_before_after_invoke() -> None:
         "output": "hello world",
         "result_type": "answer",
     }
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.asyncio
+async def test_stream_controller_failure_reaches_outer_after_invoke(typed: bool) -> None:
+    chunk = (ControllerOutputChunk(index=0, last_chunk=True, payload=ControllerOutputPayload(
+        type=EventType.TASK_FAILED, data=[TextDataFrame(text="dependency unavailable")])) if typed else {
+        "type": "controller_output", "payload": {"type": "task_failed", "data": [{"text": "dependency unavailable"}]}})
+
+    class FailedTaskStreamingAgent(FakeReactAgent):
+        async def stream(self, inputs, session=None, stream_modes=None):
+            yield OutputSchema(type="llm_output", index=0, payload={"content": "partial answer"})
+            yield chunk
+
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=False))
+    rail = CountingRail()
+    agent.add_rail(rail)
+    agent.set_react_agent(FailedTaskStreamingAgent(), initialized=False)
+    chunks = [item async for item in agent.stream("stream_input")]
+    assert chunks[-1] is chunk
+    assert rail.after_invoke_count == 1
+    assert rail.after_invoke_result == {"output": "dependency unavailable", "result_type": "error"}
+
+
+@pytest.mark.parametrize("kind", ["task_completion", "task_interaction", "tool_result"])
+def test_stream_controller_normalizer_does_not_promote_recoverable_errors(kind: str) -> None:
+    chunk = {"type": "tool_result" if kind == "tool_result" else "controller_output",
+             "payload": {"type": kind, "data": [{"text": "error can recover"}]}}
+    assert DeepAgent._result_from_stream_chunk(chunk, []) is None
 
 
 @pytest.mark.asyncio
