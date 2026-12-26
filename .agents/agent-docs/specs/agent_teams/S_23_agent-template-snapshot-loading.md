@@ -18,7 +18,7 @@ author_email: cla@openjiuwen.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/schema/deep_agent_spec.py`、`openjiuwen/harness/deep_agent.py`、`openjiuwen/agent_teams/harness/native_harness.py` |
-| 最近一次修订日期 | 2026-08-19 |
+| 最近一次修订日期 | 2026-12-19 |
 | 关联 feature | `F_81_agent-template-snapshot-loading.md` |
 
 ## 范围 / 边界
@@ -47,10 +47,13 @@ async def DeepAgent.load_agent_template_spec(
     spec: AgentTemplateSpec,
     *,
     context: BuildContext | None = None,
+    announce_role: bool = True,
 ) -> LoadRecord: ...
 ```
 
 `load_agent_template_spec()` 是 `load_agent_template(path)` 的内存版本：调用方必须提供已经绝对化的文件路径；方法复用 `resolve_agent_template_parts()` 与 `apply_extension_hot()`，不改变宿主 AgentCard 和模型。
+
+两个加载入口默认启用专家角色通知。仅当当前会话已收到另一位仍生效的专家角色时，通知才宣布此前角色已取消。`announce_role=False` 对本次成功加载的模板生效。各会话在下一次调用时分别清理自己的旧提示并跳过新角色通知。加载失败时沿用当前模板及其通知设置。
 
 ## 数据流
 
