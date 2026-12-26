@@ -156,10 +156,22 @@ class TaskManager:
             if event_type:
                 await self._trigger_event(event_type, task)
 
+        # Publish TASK_CREATED before the task can start, so subscribers
+        # observe CREATED before RUNNING/COMPLETED even when publication
+        # itself suspends.
+        try:
+            await self._trigger_event(TaskManagerEvents.TASK_CREATED, task)
+        except BaseException:
+            # Not scheduled yet: drop the registry entry and close the
+            # coroutine, otherwise a cancelled publication leaves a task
+            # stuck in PENDING forever.
+            self.registry.remove_unsafe(task_id)
+            coro.close()
+            raise
+
         # Use task.execute() to run the coroutine
         tg.start_soon(task.execute, coro, callback_trigger, catch_exceptions)
 
-        await self._trigger_event(TaskManagerEvents.TASK_CREATED, task)
         logger.debug("Created task", event_type=LogEventType.CORO_MANAGER_TASK_STATUS_CHANGED,
                      metadata={"task_id": task_id, "name": name, "parent": task.parent_task_id,
                                "previous_status": "pending", "current_status": "running"})
