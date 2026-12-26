@@ -32,6 +32,14 @@ evaluator:
   solver_max_iterations_hard_limit: 300
   judge_agent_max_iterations: 300
   backend: single_harness
+  # backend: harness_provider answers each case with a third-party harness
+  # provider; only the Plugin's prompt sections are optimized. It needs:
+  # harness_provider:
+  #   provider_name: <provider entry-point name>
+  #   agent_template_path: <agent template package directory>
+  #   provider_config: {}
+  #   metadata: {}
+  #   turn_timeout_sec: 900
   evaluation_method: script-based
   transient_case_retry_limit: 2
 

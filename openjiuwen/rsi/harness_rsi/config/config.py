@@ -49,12 +49,54 @@ class ModelConfigs:
         )
 
 
+SINGLE_HARNESS_BACKEND = "single_harness"
+HARNESS_PROVIDER_BACKEND = "harness_provider"
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessProviderTargetConfig:
+    """Third-party harness provider answering cases for the ``harness_provider`` backend.
+
+    The agent template supplies the persona prompt the provider already receives
+    in a chat; the candidate Plugin's prompt sections are appended after it.
+    ``metadata`` is copied verbatim into every case's ``HarnessContext.metadata``.
+    """
+
+    provider_name: str = ""
+    agent_template_path: str = ""
+    provider_config: dict[str, Any] = field(default_factory=dict)
+    language: str = "cn"
+    metadata: dict[str, Any] = field(default_factory=dict)
+    turn_timeout_sec: int = 900
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.provider_config, dict):
+            raise ValueError("evaluator.harness_provider.provider_config must be a mapping")
+        if not isinstance(self.metadata, dict):
+            raise ValueError("evaluator.harness_provider.metadata must be a mapping")
+        if "rsi" in self.metadata:
+            raise ValueError("evaluator.harness_provider.metadata key 'rsi' is reserved")
+        if type(self.turn_timeout_sec) is not int or self.turn_timeout_sec < 1:
+            raise ValueError("evaluator.harness_provider.turn_timeout_sec must be a positive integer")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "HarnessProviderTargetConfig":
+        return cls(
+            provider_name=str(data.get("provider_name", "") or "").strip(),
+            agent_template_path=str(data.get("agent_template_path", "") or "").strip(),
+            provider_config=_mapping_value(data.get("provider_config"), "provider_config"),
+            language=str(data.get("language", "cn") or "cn"),
+            metadata=_mapping_value(data.get("metadata"), "metadata"),
+            turn_timeout_sec=_int_value(data.get("turn_timeout_sec"), default=900),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class EvaluatorConfig:
     """Standalone Harness execution and explicitly selected scoring."""
 
     model_config_ref: str = ""
-    backend: str = "single_harness"
+    backend: str = SINGLE_HARNESS_BACKEND
     evaluation_method: str = "script-based"
     judge_model_config_ref: str = ""
     judge_agent_max_iterations: int = 300
@@ -75,8 +117,16 @@ class EvaluatorConfig:
     jiuwenswarm_runtime_profile: str = "task86"
     solver_on_max_iterations: str = "error"
     solver_max_iterations_hard_limit: int = 300
+    harness_provider: HarnessProviderTargetConfig = field(default_factory=HarnessProviderTargetConfig)
 
     def __post_init__(self) -> None:
+        if self.backend == HARNESS_PROVIDER_BACKEND:
+            target = self.harness_provider
+            if not target.provider_name or not target.agent_template_path:
+                raise ValueError(
+                    "evaluator.harness_provider requires provider_name and agent_template_path"
+                    " when evaluator.backend is harness_provider"
+                )
         if self.score_mode not in {"binary", "continuous"}:
             raise ValueError("evaluator.score_mode must be binary or continuous")
         if not isinstance(self.judge_baseline_comparison, bool):
@@ -93,7 +143,7 @@ class EvaluatorConfig:
     def from_dict(cls, data: dict[str, Any]) -> "EvaluatorConfig":
         return cls(
             model_config_ref=str(data.get("model_config_ref", "")),
-            backend=str(data.get("backend", "single_harness")),
+            backend=str(data.get("backend", SINGLE_HARNESS_BACKEND)),
             evaluation_method=str(data.get("evaluation_method", "script-based")),
             judge_model_config_ref=str(data.get("judge_model_config_ref", "")),
             judge_agent_max_iterations=_int_value(
@@ -130,12 +180,18 @@ class EvaluatorConfig:
                 default=3600,
             ),
             jiuwenswarm_runtime_profile=str(data.get("jiuwenswarm_runtime_profile", "task86")),
+            harness_provider=HarnessProviderTargetConfig.from_dict(
+                _mapping_value(data.get("harness_provider"), "harness_provider")
+            ),
         )
 
 
 def evaluator_protocol_config(config: EvaluatorConfig) -> dict[str, Any]:
     """Keep historical evaluator fingerprints stable for legacy binary runs."""
     payload = asdict(config)
+    if config.backend != HARNESS_PROVIDER_BACKEND:
+        # Fingerprints written before the provider backend existed have no such key.
+        payload.pop("harness_provider")
     if config.score_mode == "binary":
         payload.pop("score_mode")
     if config.score_mode == "binary" or not config.judge_baseline_comparison:
@@ -460,6 +516,15 @@ def _mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _mapping_value(value: Any, name: str) -> dict[str, Any]:
+    """Return a copy of an optional mapping, rejecting any other type."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"evaluator.{name} must be a mapping")
+    return dict(value)
+
+
 def _string_list(value: Any, *, default: list[str] | None = None) -> list[str]:
     if value is None:
         return list(default or [])
@@ -520,8 +585,11 @@ __all__ = [
     "DataLoaderConfig",
     "EvaluationResultAnalyzerConfig",
     "EvaluatorConfig",
+    "HARNESS_PROVIDER_BACKEND",
+    "HarnessProviderTargetConfig",
     "MemberOptimizerConfig",
     "ModelConfigs",
     "OrchestratorSchedulingConfig",
     "PromotionConfig",
+    "SINGLE_HARNESS_BACKEND",
 ]

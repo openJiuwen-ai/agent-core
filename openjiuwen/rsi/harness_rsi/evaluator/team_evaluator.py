@@ -22,6 +22,7 @@ from openjiuwen.rsi.harness_rsi.config.config import evaluator_protocol_config
 from openjiuwen.rsi.harness_rsi.data_loader import load_json_cases
 from openjiuwen.rsi.harness_rsi.data_loader.case_files import file_fingerprint, validate_case_fields
 from openjiuwen.rsi.harness_rsi.evaluator.case_backend import (
+    CaseExecutionBackend,
     SingleHarnessExecutionBackend,
     build_backend,
 )
@@ -31,6 +32,7 @@ from openjiuwen.rsi.harness_rsi.evaluator.errors import EvaluationInfrastructure
 from openjiuwen.rsi.harness_rsi.evaluator.judger import build_judger
 from openjiuwen.rsi.harness_rsi.evaluator.judger.base import _is_execution_only_evaluation
 from openjiuwen.rsi.harness_rsi.evaluator.metrics_collector import MetricsCollector
+from openjiuwen.rsi.harness_rsi.evaluator.provider_backend import HarnessProviderExecutionBackend
 from openjiuwen.rsi.harness_rsi.evaluator.transport import transient_transport_error
 from openjiuwen.rsi.harness_rsi.schema import (
     DatasetArtifact,
@@ -38,19 +40,31 @@ from openjiuwen.rsi.harness_rsi.schema import (
 )
 
 CASE_RESULTS_DIR_NAME = "cases"
+# Backends whose cases are validated against the judger before any execution.
+_CASE_VALIDATING_BACKENDS = (SingleHarnessExecutionBackend, HarnessProviderExecutionBackend)
 _EVALUATION_INPUT_FILE = "evaluation_input.json"
 
 
 class TeamEvaluator:
     """Evaluate a Team Skill plus member harness set against a dataset."""
 
-    def __init__(self, config: EvaluatorConfig) -> None:
+    def __init__(self, config: EvaluatorConfig, *, backend: CaseExecutionBackend | None = None) -> None:
+        """Create the evaluator.
+
+        Args:
+            config: Evaluator configuration.
+            backend: Optional host-assembled execution backend shared by every
+                case runner, e.g. a ``HarnessProviderExecutionBackend`` carrying
+                the host environment hook. Defaults to ``build_backend(config)``.
+        """
         self.config = config
         self.metrics_collector = MetricsCollector()
+        self._backend = backend
         self.case_runner = self._make_case_runner()
 
     def _make_case_runner(self) -> CaseRunner:
-        backend = build_backend(config=self.config)
+        injected = getattr(self, "_backend", None)
+        backend = injected if injected is not None else build_backend(config=self.config)
         existing = getattr(self, "case_runner", None)
         if (isinstance(backend, SingleHarnessExecutionBackend)
                 and isinstance(existing, CaseRunner)
@@ -100,7 +114,7 @@ class TeamEvaluator:
                     raise EvaluationInfrastructureError("Candidate evaluation is missing its same-case baseline")
                 context.validate(case)
         if (isinstance(self.case_runner, CaseRunner)
-                and isinstance(self.case_runner.backend, SingleHarnessExecutionBackend)
+                and isinstance(self.case_runner.backend, _CASE_VALIDATING_BACKENDS)
                 and self.case_runner.judger is not None):
             for case in cases:
                 validate_case_fields(case)

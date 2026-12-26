@@ -28,6 +28,11 @@ from openjiuwen.rsi.harness_rsi.evaluator.requirement_results import (
     requirement_results_contract,
     requirement_results_from_judge_criteria,
 )
+from openjiuwen.rsi.harness_rsi.evaluator.provider_backend import (
+    HarnessProviderExecutionBackend,
+    ensure_prompt_only_plugin,
+    render_plugin_prompt,
+)
 from openjiuwen.rsi.harness_rsi.evaluator.team_evaluator import TeamEvaluator
 
 __all__ = [
@@ -37,6 +42,7 @@ __all__ = [
     "CaseExecutionResult",
     "EvaluationJudger",
     "ExactMatchJudger",
+    "HarnessProviderExecutionBackend",
     "JudgeResult",
     "LlmAsJudgeJudger",
     "MetricsCollector",
@@ -50,4 +56,6 @@ __all__ = [
     "SingleHarnessExecutionBackend",
     "TeamEvaluator",
     "build_judger",
+    "ensure_prompt_only_plugin",
+    "render_plugin_prompt",
 ]
