@@ -49,9 +49,20 @@ def _rows_to_documents(
         return docs
 
     headers = [_cell_str(v) for v in rows_iter[0]]
-    if not headers:
-        headers = [f"Column {i+1}" for i in range(len(rows_iter[0]) or 0)]
-    data_rows = rows_iter[1:]
+    # Trailing empty cells (e.g. a CSV line ending in a delimiter) are noise:
+    # trim them before sizing columns so they do not create phantom "Column N"
+    # headers or row-doc fragments.
+    data_rows = []
+    for raw_row in rows_iter[1:]:
+        row = list(raw_row)
+        while row and not _cell_str(row[-1]):
+            row.pop()
+        data_rows.append(row)
+    width = max([len(headers), *(len(row) for row in data_rows)])
+    headers = [
+        headers[i] if i < len(headers) and headers[i] else f"Column {i + 1}"
+        for i in range(width)
+    ]
 
     for row_idx, row in enumerate(data_rows, start=2):
         parts = []
