@@ -33,6 +33,7 @@ generated: true
 | [core/controller](#module-core-controller) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/kv_cache](#module-core-kv_cache) |
 | [core/runner](#module-core-runner) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
 | [core/session](#module-core-session) |
@@ -467,6 +468,7 @@ generated: true
 | [B_20261116_1636_glm53-flash-reasoning-levels](bugfix/core_runtime/B_20261116_1636_glm53-flash-reasoning-levels.md) | B | GLM-5.3-Flash 推理强度与禁用编码修复 | lizhiyuan | 无独立 D：用户已确认继续采用端点/模型族静态能力表；本次仅补齐既有 Zhipu 配置的一个模型族，无独立设计。 |
 | [B_20261116_1708_symphony-temperature-fallback](bugfix/core_runtime/B_20261116_1708_symphony-temperature-fallback.md) | B | Symphony 构图在模型拒绝温度参数后恢复 | lin-xiaoyu | 无独立 D：按已确认的发布线补丁方案扩展已有请求参数回退。 |
 | [B_20261204_1124_affinity-stream-usage](bugfix/core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
+| [B_20261223_1458_kvc-terminal-evict](bugfix/core_runtime/B_20261223_1458_kvc-terminal-evict.md) | B | 复用进行中的会话驱逐并限制亲和管理请求的生成量 | MengHan18 | 无独立 D：修正亲和管理已有的终态清理及输出边界，不增加公开接口。 |
 
 <a id="module-core-foundation-llm-model_clients"></a>
 
@@ -475,6 +477,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-core-kv_cache"></a>
+
+## core/kv_cache
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261223_1458_kvc-terminal-evict](bugfix/core_runtime/B_20261223_1458_kvc-terminal-evict.md) | B | 复用进行中的会话驱逐并限制亲和管理请求的生成量 | MengHan18 | 无独立 D：修正亲和管理已有的终态清理及输出边界，不增加公开接口。 |
 
 <a id="module-core-runner"></a>
 
@@ -635,6 +645,7 @@ generated: true
 | [F_20261110_1922_team-goal-mode](features/F_20261110_1922_team-goal-mode.md) | F | Team Leader 与成员 Goal 模式实施与决策归档 | alan_cheng | [D-20261110-1903-team-goal-mode](designs/active/D-20261110-1903-team-goal-mode/design.md) |
 | [F_20261112_1120_goal-assessment-isolation](features/F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
 | [F_20261126_1111_minimal-read-file](features/F_20261126_1111_minimal-read-file.md) | F | Minimal 复用 read_file 的分页与图片修复 | MengHan18 | 无独立 D：依据跨仓 docs_design/F-极简模式开发/02_方案/01_JiuwenSwarm极简模式方案.md v2，未另分配仓内 D 编号。 |
+| [F_20261226_1106_scoped-literal-file-edit](features/F_20261226_1106_scoped-literal-file-edit.md) | F | 按工具实例开放受限未读精确编辑 | MengHan18 | 无独立 D：用户确认按一体机 A 版最终时间线迁移，复用现有文件锁、版本检查和覆盖保护。 |
 | [F_20_react-iteration-limit](features/harness/F_20_react-iteration-limit.md) | F | F_20 ReAct 迭代耗尽后的结构化结果 | openJiuwen-bot | 待核实 |
 | [F_21_browser-decision-observation-handoff](features/harness/F_21_browser-decision-observation-handoff.md) | F | Browser decision observation and local handoff | 待确认 | 待核实 |
 | [F_21_cua-desktop-subagent](features/harness/F_21_cua-desktop-subagent.md) | F | cua_agent desktop subagent | kwangyyinc | 待核实 |
@@ -658,6 +669,7 @@ generated: true
 | [B_20261114_1107_interactive-memory-turn](bugfix/harness/B_20261114_1107_interactive-memory-turn.md) | B | 交互式中断恢复后记忆丢失修复 | robin1217 | 无独立 D：本次按对话中确认的 D3 收敛方案修复，未建立独立 D 文档；外部 F08 的 D3 是决策编号，不是设计资产标识。 |
 | [B_20261201_1844_team-memory-background-close](bugfix/harness/B_20261201_1844_team-memory-background-close.md) | B | 团队收尾与记忆后台写入解耦 | Wang Tao | 无独立 D：按已确认的缺陷修复方案调整 Team 清理，不新增持久化队列或抽取接口。 |
 | [B_20261211_1126_extension-hot-load-cancel-rollback](bugfix/harness/B_20261211_1126_extension-hot-load-cancel-rollback.md) | B | 插件热加载取消后回滚已绑定资源 | liangfuqi | 无独立 D：对现有 S_13 绑定/撤销契约内失败语义的小范围修复，未建立独立 D 文档。 |
+| [B_20261223_1636_file-write-coverage](bugfix/harness/B_20261223_1636_file-write-coverage.md) | B | 修复完整写入后再次覆盖被误拒 | MengHan18 | 无独立 D：修复文件工具现有读写记录，无独立设计。 |
 | [S_01_public-api-and-construction](specs/harness/S_01_public-api-and-construction.md) | S | S_01 公开 API 表面与构造流 | yangzequ | — |
 | [S_02_deep-agent-architecture](specs/harness/S_02_deep-agent-architecture.md) | S | S_02 DeepAgent 架构 | yangzequ | — |
 | [S_03_task-loop](specs/harness/S_03_task-loop.md) | S | S_03 TaskLoop 事件体系 | yangzequ | — |

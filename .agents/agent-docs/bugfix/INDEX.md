@@ -27,6 +27,7 @@ generated: true
 | [core/controller](#module-core-controller) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/kv_cache](#module-core-kv_cache) |
 | [core/runner](#module-core-runner) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
 | [core/session](#module-core-session) |
@@ -176,6 +177,7 @@ generated: true
 | [B_20261116_1636_glm53-flash-reasoning-levels](core_runtime/B_20261116_1636_glm53-flash-reasoning-levels.md) | B | GLM-5.3-Flash 推理强度与禁用编码修复 | lizhiyuan | 无独立 D：用户已确认继续采用端点/模型族静态能力表；本次仅补齐既有 Zhipu 配置的一个模型族，无独立设计。 |
 | [B_20261116_1708_symphony-temperature-fallback](core_runtime/B_20261116_1708_symphony-temperature-fallback.md) | B | Symphony 构图在模型拒绝温度参数后恢复 | lin-xiaoyu | 无独立 D：按已确认的发布线补丁方案扩展已有请求参数回退。 |
 | [B_20261204_1124_affinity-stream-usage](core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
+| [B_20261223_1458_kvc-terminal-evict](core_runtime/B_20261223_1458_kvc-terminal-evict.md) | B | 复用进行中的会话驱逐并限制亲和管理请求的生成量 | MengHan18 | 无独立 D：修正亲和管理已有的终态清理及输出边界，不增加公开接口。 |
 
 <a id="module-core-foundation-llm-model_clients"></a>
 
@@ -184,6 +186,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-core-kv_cache"></a>
+
+## core/kv_cache
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261223_1458_kvc-terminal-evict](core_runtime/B_20261223_1458_kvc-terminal-evict.md) | B | 复用进行中的会话驱逐并限制亲和管理请求的生成量 | MengHan18 | 无独立 D：修正亲和管理已有的终态清理及输出边界，不增加公开接口。 |
 
 <a id="module-core-runner"></a>
 
@@ -287,6 +297,7 @@ generated: true
 | [B_20261114_1107_interactive-memory-turn](harness/B_20261114_1107_interactive-memory-turn.md) | B | 交互式中断恢复后记忆丢失修复 | robin1217 | 无独立 D：本次按对话中确认的 D3 收敛方案修复，未建立独立 D 文档；外部 F08 的 D3 是决策编号，不是设计资产标识。 |
 | [B_20261201_1844_team-memory-background-close](harness/B_20261201_1844_team-memory-background-close.md) | B | 团队收尾与记忆后台写入解耦 | Wang Tao | 无独立 D：按已确认的缺陷修复方案调整 Team 清理，不新增持久化队列或抽取接口。 |
 | [B_20261211_1126_extension-hot-load-cancel-rollback](harness/B_20261211_1126_extension-hot-load-cancel-rollback.md) | B | 插件热加载取消后回滚已绑定资源 | liangfuqi | 无独立 D：对现有 S_13 绑定/撤销契约内失败语义的小范围修复，未建立独立 D 文档。 |
+| [B_20261223_1636_file-write-coverage](harness/B_20261223_1636_file-write-coverage.md) | B | 修复完整写入后再次覆盖被误拒 | MengHan18 | 无独立 D：修复文件工具现有读写记录，无独立设计。 |
 
 <a id="module-harness-moa"></a>
 

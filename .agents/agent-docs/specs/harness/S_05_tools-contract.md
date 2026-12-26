@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -304,6 +304,15 @@ class WorktreeLifecyclePolicy(str, Enum): ...
   依次识别 `main/master/develop`、最后才是当前分支）→ 缺失时 fetch → fetch 成功也须再次
   解析 `origin/<branch>`，失败回退本地 HEAD，不用不受控的 `FETCH_HEAD`。两种解析都以已
   解析的固定 SHA 创建工作树，展示元数据保留基线引用名，不切换或修改用户分支。
+
+### 完整写入后的文件覆盖检查
+
+成功新建或完整写入后，文件工具为同一操作对象与会话记录全文范围。再次覆盖前核对文件内容。
+精确编辑只有在原版本已完整掌握且与快照相符时才延续全文范围。局部读取后可以精确编辑，但不能据此覆盖全文。
+
+EditFileTool 的受保护扩展点 `_can_edit_unread(path)` 默认返回 False。指定子类可在已有输入校验、锁和后端写入策略内，允许没有读取状态的非空 old_string 做本地单处字面替换。此路径拒绝 replace_all、非唯一及需引号/XML 近似转换的匹配，写入前复核文件版本。隐式内部读取保持部分覆盖状态，不授予随后整份覆盖权限。目录、文件类型和大小限制由显式启用的调用方承担，已有过期读取状态仍走原校验。
+显式读取重新开始累计实际读取范围，不能继承其他写入者的全文记录。
+参见[写后覆盖回归](../../bugfix/harness/B_20261223_1636_file-write-coverage.md)。
 
 ### EditFileTool 后端条件写
 

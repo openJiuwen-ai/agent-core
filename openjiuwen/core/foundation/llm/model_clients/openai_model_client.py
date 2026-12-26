@@ -1130,9 +1130,8 @@ class OpenAIModelClient(BaseModelClient):
         if explicit_reasoning is not UNSET_REASONING:
             reasoning_kwargs["reasoning"] = explicit_reasoning
 
-        is_session_manage_request = bool(
-            kv_action and manage_request is True and kv_target == "session"
-        )
+        is_kvc_manage_request = bool(kv_action) and manage_request is True
+        is_session_manage_request = is_kvc_manage_request and kv_target == "session"
         build_messages = (
             [{"role": "user", "content": ""}]
             if is_session_manage_request
@@ -1204,7 +1203,6 @@ class OpenAIModelClient(BaseModelClient):
             params["messages"] = []
             params.pop("tools", None)
             params.pop("tool_choice", None)
-            params.pop("max_tokens", None)
 
         if kv_mode == "affinity" and session_id:
             kv_cache = self._kv_cache_config()
@@ -1232,6 +1230,17 @@ class OpenAIModelClient(BaseModelClient):
                     "Ignore invalid KVC affinity hint; continue normal inference: %s",
                     exc,
                 )
+
+        if kv_mode == "affinity" and session_id and is_kvc_manage_request:
+            # Management needs no generated text. Bound fallback decoding on
+            # endpoints that still run a completion for a control request.
+            params.pop("max_completion_tokens", None)
+            params["max_tokens"] = 1
+            if isinstance(params.get("extra_body"), dict):
+                extra_body = dict(params["extra_body"])
+                extra_body.pop("max_completion_tokens", None)
+                extra_body.pop("max_tokens", None)
+                params["extra_body"] = extra_body
 
         self._apply_openrouter_profile(params)
 

@@ -115,8 +115,9 @@ def test_format_exception_detail_includes_type_when_message_empty():
     assert _format_exception_detail(TimeoutError("late")) == "TimeoutError: late"
 
 
-def test_session_manage_request_omits_max_tokens():
+def test_session_manage_request_limits_output():
     client = _affinity_client()
+    overrides = {"max_tokens": 128, "max_completion_tokens": 64, "keep": True}
     params = client._build_request_params(
         messages=[{"role": "user", "content": "hello"}],
         tools=None,
@@ -131,9 +132,27 @@ def test_session_manage_request_omits_max_tokens():
         kv_action="evict",
         target="session",
         manage_request=True,
+        extra_body=overrides,
     )
-    assert "max_tokens" not in params
+    assert params["max_tokens"] == 1
+    assert params["extra_body"] == {"keep": True}
+    assert overrides["max_tokens"] == 128
     assert params["messages"] == []
+
+
+@pytest.mark.parametrize("target", ["messages", "tools"])
+@pytest.mark.parametrize("manage,limit", [(True, 1), (False, 512)])
+def test_range_edit_only_limits_explicit_management(target, manage, limit):
+    prefix = "msg" if target == "messages" else "tools"
+    messages = [{"role": "user", "content": "hello"}]
+    params = _affinity_client()._build_request_params(
+        messages=messages, tools=None, temperature=None, top_p=None, model=None,
+        stop=None, max_tokens=512, stream=False, session_id="sess", kv_action="evict",
+        manage_request=manage, target=target, **{f"{prefix}_start": 0, f"{prefix}_end": 1},
+    )
+    assert params["max_tokens"] == limit
+    assert params["messages"] == messages
+    assert params["agent_hint"]["context_management"]["edits"][0]["target"] == target
 
 
 def test_normal_affinity_request_keeps_explicit_max_tokens():
@@ -373,6 +392,7 @@ async def test_session_affinity_action_builds_one_messages_argument(action):
     )
     sent = sdk_client.chat.completions.create.call_args.kwargs
     assert sent["messages"] == []
+    assert sent["max_tokens"] == 1
     assert sent["extra_body"]["agent_hint"] == {
         "session_id": "child",
         "parent_session_id": "parent",
