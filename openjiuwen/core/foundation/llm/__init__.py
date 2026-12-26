@@ -74,6 +74,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_model_client import Ope
 from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.output_parsers.json_output_parser import JsonOutputParser
 from openjiuwen.core.foundation.llm.output_parsers.markdown_output_parser import MarkdownOutputParser
+from openjiuwen.core.foundation.llm.output_parsers.pydantic_output_parser import PydanticOutputParser
 
 
 # ============ Public API exports ============
@@ -168,6 +169,7 @@ _PREBUILT_MODEL_CLIENTS = [
 _PREBUILT_OUTPUT_PARSERS = [
     "JsonOutputParser",
     "MarkdownOutputParser",
+    "PydanticOutputParser",
 ]
 
 # Combine all public APIs
