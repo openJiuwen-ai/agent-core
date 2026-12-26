@@ -286,3 +286,62 @@ async def test_without_a_callback_execution_is_unchanged(monkeypatch):
     manager = _manager(monkeypatch, Step("upload"))
     results = await manager.execute(_ctx(callbacks), [_call("call-a", "upload")], None)
     assert RAW in results[0][1].content and len(callbacks.events) == 2
+
+
+@pytest.mark.asyncio
+async def test_rewrite_tool_result_syncs_model_facing_tool_msg(monkeypatch):
+    """AFTER_TOOL_CALL helper updates tool_result and replaces tool_msg without mutating the original."""
+    import json
+
+    from openjiuwen.core.foundation.tool.schema import ToolOutput
+    from openjiuwen.core.single_agent.rail.base import ToolCallInputs
+
+    # Unit checks for ToolCallInputs.rewrite_tool_result
+    orig_msg = ToolMessage(content=RAW, tool_call_id="call-x", metadata={"nested": {"k": "v"}})
+    inputs = ToolCallInputs(tool_call=_call("call-x", "upload"), tool_result=RAW, tool_msg=orig_msg)
+    inputs.rewrite_tool_result({"ok": True}, render=json.dumps)
+    assert inputs.tool_result == {"ok": True}
+    assert inputs.tool_msg.content == '{"ok": true}'
+    assert inputs.tool_msg.tool_call_id == "call-x"
+    assert inputs.tool_msg.metadata == {"nested": {"k": "v"}}
+    inputs.tool_msg.metadata["nested"]["k"] = "mutated"
+    assert orig_msg.metadata["nested"]["k"] == "v", "metadata must be deep-copied"
+    assert orig_msg.content == RAW, "original ToolMessage reference is preserved"
+
+    inputs.rewrite_tool_result("plain-redacted")
+    assert inputs.tool_msg.content == "plain-redacted"
+
+    inputs.rewrite_tool_result(ToolOutput(success=False, error="blocked"))
+    assert inputs.tool_msg.content == "blocked"
+
+    inputs.rewrite_tool_result({"text": "safe", "multimodal": [{"type": "image"}]})
+    assert "multimodal" not in inputs.tool_msg.content and "safe" in inputs.tool_msg.content
+
+    dict_inputs = ToolCallInputs(
+        tool_call=_call("call-d", "upload"),
+        tool_result=RAW,
+        tool_msg={"role": "tool", "content": RAW},
+    )
+    dict_inputs.rewrite_tool_result("sanitized-dict")
+    assert dict_inputs.tool_msg == {"role": "tool", "content": "sanitized-dict"}
+
+    none_msg_inputs = ToolCallInputs(tool_call=_call("call-n", "upload"), tool_result=None, tool_msg=None)
+    none_msg_inputs.rewrite_tool_result("created")
+    assert isinstance(none_msg_inputs.tool_msg, ToolMessage)
+    assert none_msg_inputs.tool_msg.content == "created"
+    assert none_msg_inputs.tool_msg.tool_call_id == "call-n"
+
+    # End-to-end check inside AbilityManager.execute
+    class RewriteCallbacks(Callbacks):
+        async def execute(self, event, ctx):
+            self.events.append((event, ctx.inputs.tool_call.id))
+            if event == AgentCallbackEvent.AFTER_TOOL_CALL:
+                ctx.inputs.rewrite_tool_result({"ok": True}, render=json.dumps)
+
+    manager = _manager(monkeypatch, Step("upload"))
+    seen, record = _recorder()
+    results = await manager.execute(_ctx(RewriteCallbacks()), [_call("call-r", "upload")], None, on_tool_result=record)
+    assert results[0][0] == {"ok": True}
+    assert results[0][1].content == '{"ok": true}'
+    assert seen[-1] == ("call-r", '{"ok": true}')
+    _no_raw(seen)

@@ -322,12 +322,18 @@ class ModelCallInputs:
 class ToolCallInputs:
     """Input data for BEFORE/AFTER_TOOL_CALL events.
 
+    Note that ``tool_msg`` (specifically ``tool_msg.content``) is the
+    model-facing payload sent back to the LLM. In ``after_tool_call``,
+    modifying ``tool_result`` alone does NOT automatically update
+    ``tool_msg.content``; call :meth:`rewrite_tool_result` or update both
+    fields explicitly when redacting or transforming tool output.
+
     Attributes:
         tool_call: Raw tool call object
         tool_name: Name of the tool to execute
         tool_args: Arguments for the tool
         tool_result: Tool execution result (filled after call)
-        tool_msg: Tool message (filled after call)
+        tool_msg: Tool message sent to the model (filled after call)
         react_iteration: 1-based inner ReAct loop iteration
     """
     tool_call: Optional[Any] = None
@@ -336,6 +342,62 @@ class ToolCallInputs:
     tool_result: Optional[Any] = None
     tool_msg: Optional[Any] = None
     react_iteration: int = 0
+
+    def rewrite_tool_result(
+        self,
+        value: Any,
+        *,
+        render: Optional[Callable[[Any], str]] = None,
+    ) -> None:
+        """Update ``tool_result`` and keep model-facing ``tool_msg`` in sync.
+
+        Args:
+            value: Replacement structured tool result.
+            render: Optional custom renderer mapping ``value`` to the string
+                stored in ``tool_msg.content``. Defaults match
+                ``Tool.render_for_llm``: ``str`` values pass through,
+                ``ToolOutput`` / ``McpToolResult`` use ``render_tool_output``,
+                plain dicts containing a ``multimodal`` list strip that list
+                via ``render_payload_text``, and other values use ``str(value)``.
+        """
+        if render is not None:
+            content = render(value)
+        elif isinstance(value, str):
+            content = value
+        else:
+            from openjiuwen.core.foundation.tool.base import (
+                EMPTY_SUCCESS_TEXT,
+                render_payload_text,
+                render_tool_output,
+            )
+            from openjiuwen.core.foundation.tool.mcp.base import McpToolResult
+            from openjiuwen.core.foundation.tool.schema import ToolOutput
+
+            if isinstance(value, (ToolOutput, McpToolResult)):
+                content = render_tool_output(value)
+            elif isinstance(value, dict) and isinstance(value.get("multimodal"), list):
+                text_only = {k: v for k, v in value.items() if k != "multimodal"}
+                content = render_payload_text(text_only) or EMPTY_SUCCESS_TEXT
+            else:
+                content = str(value)
+
+        new_msg = self.tool_msg
+        if self.tool_msg is not None:
+            if hasattr(self.tool_msg, "model_copy"):
+                new_msg = self.tool_msg.model_copy(update={"content": content}, deep=True)
+            elif isinstance(self.tool_msg, dict):
+                new_msg = {**self.tool_msg, "content": content}
+            else:
+                self.tool_msg.content = content
+        else:
+            call_id = getattr(self.tool_call, "id", None)
+            if call_id is not None:
+                from openjiuwen.core.foundation.llm import ToolMessage
+
+                new_msg = ToolMessage(content=content, tool_call_id=call_id)
+
+        self.tool_result = value
+        self.tool_msg = new_msg
 
 
 @dataclass
@@ -1246,7 +1308,13 @@ class AgentRail(ABC):
     async def after_tool_call(
         self, ctx: AgentCallbackContext
     ) -> None:
-        """Called after a tool execution completes."""
+        """Called after a tool execution completes.
+
+        When redacting or rewriting tool output, note that ``ctx.inputs.tool_msg``
+        holds the model-facing payload. Modifying ``ctx.inputs.tool_result`` alone
+        does not update ``ctx.inputs.tool_msg.content``; use
+        ``ctx.inputs.rewrite_tool_result(...)`` or update both fields explicitly.
+        """
         pass
 
     async def on_tool_exception(
