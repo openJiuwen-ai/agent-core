@@ -1,12 +1,26 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
-from typing import Union, Optional, Any, Callable, Self
+from copy import deepcopy
+from typing import Any, Callable, Optional, Self, Union
 
-from openjiuwen.core.common.utils.schema_utils import SchemaUtils
-from openjiuwen.core.session.state.base import State, CommitStateLike, DEFAULT_NODE_ID, DEFAULT_WORKFLOW_ID, \
-    IO_STATE_KEY, GLOBAL_STATE_KEY, COMP_STATE_KEY, WORKFLOW_STATE_KEY, IO_STATE_UPDATES_KEY, \
-    GLOBAL_STATE_UPDATES_KEY, COMP_STATE_UPDATES_KEY, WORKFLOW_STATE_UPDATES_KEY, InMemoryCommitState
+from openjiuwen.core.session.state.base import (
+    COMP_STATE_KEY,
+    COMP_STATE_UPDATES_KEY,
+    DEFAULT_NODE_ID,
+    DEFAULT_WORKFLOW_ID,
+    GLOBAL_STATE_KEY,
+    GLOBAL_STATE_UPDATES_KEY,
+    IO_STATE_KEY,
+    IO_STATE_UPDATES_KEY,
+    WORKFLOW_STATE_KEY,
+    WORKFLOW_STATE_UPDATES_KEY,
+    CommitStateLike,
+    InMemoryCommitState,
+    State,
+)
+
+USER_INPUTS_KEY = "user_inputs"
 
 
 class StateCollection(State):
@@ -91,11 +105,13 @@ class CommitState(StateCollection):
             parent_id: str = "",
             node_id: str = DEFAULT_NODE_ID,
             workflow_only=True,
+            user_inputs: dict = None,
     ):
         trace_state = trace_state or {}
         super().__init__(io_state=io_state, global_state=global_state, comp_state=comp_state, trace_state=trace_state,
                          workflow_state=workflow_state, parent_id=parent_id, node_id=node_id)
         self._workflow_only = workflow_only
+        self._user_inputs = user_inputs if user_inputs is not None else {}
 
     def get_workflow_state(self, key: Union[str, list, dict]) -> Optional[Any]:
         if self._workflow_state is None or key is None:
@@ -130,11 +146,22 @@ class CommitState(StateCollection):
         return self._io_state.get_by_transformer(transformer)
 
     def commit_user_inputs(self, inputs: Any) -> None:
-        if self._io_state is None or inputs is None:
+        if self._io_state is None:
             return
+        scope = "" if self._node_id == DEFAULT_NODE_ID else self._node_id
+        if inputs is None:
+            self._user_inputs.pop(scope, None)
+            return
+        self._user_inputs[scope] = inputs.copy() if isinstance(inputs, dict) else inputs
         io_data = {self._node_id: inputs} if self._node_id != DEFAULT_NODE_ID else inputs
         self._io_state.update_by_id_and_commit(self._node_id, io_data)
         self._global_state.update_by_id_and_commit(self._node_id, inputs)
+
+    def get_user_inputs(self) -> Optional[Any]:
+        """Return a copy of the workflow inputs committed for the current scope."""
+        if self._parent_id not in self._user_inputs:
+            return None
+        return deepcopy(self._user_inputs[self._parent_id])
 
     def commit(self) -> None:
         self._io_state.commit()
@@ -149,12 +176,16 @@ class CommitState(StateCollection):
         self._workflow_state.rollback(self._node_id)
 
     def get_state(self, **kwargs) -> dict:
-        return {
+        state = {
             IO_STATE_KEY: self._io_state.get_state(**kwargs),
             GLOBAL_STATE_KEY: self._global_state.get_state(**kwargs) if self._workflow_only else None,
             COMP_STATE_KEY: self._comp_state.get_state(**kwargs),
             WORKFLOW_STATE_KEY: self._workflow_state.get_state(**kwargs)
         }
+        if self._user_inputs:
+            copied = kwargs.get("copied", True) is not False
+            state[USER_INPUTS_KEY] = deepcopy(self._user_inputs) if copied else self._user_inputs
+        return state
 
     def set_state(self, state: dict) -> None:
         global_state = state.get(GLOBAL_STATE_KEY)
@@ -163,6 +194,10 @@ class CommitState(StateCollection):
         self._io_state.set_state(state.get(IO_STATE_KEY))
         self._comp_state.set_state(state.get(COMP_STATE_KEY))
         self._workflow_state.set_state(state.get(WORKFLOW_STATE_KEY))
+        user_inputs = state.get(USER_INPUTS_KEY)
+        self._user_inputs.clear()
+        if isinstance(user_inputs, dict):
+            self._user_inputs.update(deepcopy(user_inputs))
 
     def get_updates(self) -> dict:
         return {
@@ -183,7 +218,8 @@ class CommitState(StateCollection):
     def create_node_state(self, node_id: str, parent_id: str) -> Self:
         return CommitState(io_state=self._io_state, global_state=self._global_state,
                            comp_state=self._comp_state, workflow_state=self._workflow_state,
-                           trace_state=self._trace_state, node_id=node_id, parent_id=parent_id)
+                           trace_state=self._trace_state, node_id=node_id, parent_id=parent_id,
+                           user_inputs=self._user_inputs)
 
 
 class InMemoryState(CommitState):

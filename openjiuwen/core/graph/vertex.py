@@ -75,6 +75,7 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
         self._call_count: int = 0
         self._stream_call_count: int = 0
         self.is_end_node = False
+        self.passthrough_user_inputs = False
         self._is_started = asyncio.Event()
         self._is_call_started = asyncio.Event()
         self._node_config = None
@@ -428,7 +429,12 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
         inputs_schema = self._node_config.io_configs.inputs_schema if self._node_config else None
         inputs_transformer = inputs_schema if not isinstance(inputs_schema, dict) else None
         if inputs_transformer is None:
-            inputs = self._session.state().get_inputs(inputs_schema) if inputs_schema is not None else None
+            if inputs_schema is not None:
+                inputs = self._session.state().get_inputs(inputs_schema)
+            elif self.passthrough_user_inputs and hasattr(self._session.state(), "get_user_inputs"):
+                inputs = self._session.state().get_user_inputs()
+            else:
+                inputs = None
         else:
             inputs = self._session.state().get_inputs_by_transformer(inputs_transformer)
         if self.is_end_node and isinstance(inputs, dict) and isinstance(inputs_schema, dict):

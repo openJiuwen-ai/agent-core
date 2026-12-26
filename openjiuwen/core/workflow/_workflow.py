@@ -19,6 +19,7 @@ from openjiuwen.core.session.node import Session
 from openjiuwen.core.workflow import WorkflowCard
 from openjiuwen.core.workflow.components.component import ComponentComposable
 from openjiuwen.core.workflow.components.flow.branch_router import BranchRouter, WORKFLOW_DRAWABLE
+from openjiuwen.core.workflow.components.flow.start_comp import Start
 from openjiuwen.core.context_engine import ModelContext
 from openjiuwen.core.graph.base import Graph, Router, ExecutableGraph
 
@@ -29,6 +30,7 @@ from openjiuwen.core.session import RouterSession
 from openjiuwen.core.session import BaseSession
 from openjiuwen.core.session import WorkflowSession
 from openjiuwen.core.session.constants import SINGLE_COMPONENT_EXECUTION_KEY
+from openjiuwen.core.session.utils import extract_origin_key, is_ref_path, split_nested_path
 
 from openjiuwen.core.graph.stream_actor.base import StreamGraph
 from openjiuwen.core.workflow.workflow_config import WorkflowConfig, CompIOConfig, NodeSpec, ExceptionConfig
@@ -163,6 +165,53 @@ class ConnectionType(Enum):
     STREAM_CONNECTION = "stream_connection"
 
 
+def _collect_schema_refs(schema: Any) -> list[str]:
+    """Iteratively collect all `${...}` reference strings from a schema structure."""
+    refs: list[str] = []
+    stack = [schema]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if is_ref_path(item):
+                refs.append(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return refs
+
+
+def _extract_start_refs(refs: list[str], start_id: str) -> tuple[set[str], bool]:
+    """Return `(top_level_fields, whole_node_referenced)` targeting `start_id`."""
+    fields: set[str] = set()
+    whole_node = False
+    for ref in refs:
+        if not is_ref_path(ref):
+            continue
+        origin = extract_origin_key(ref)
+        if origin == start_id:
+            whole_node = True
+            continue
+        parts = split_nested_path(origin)
+        if len(parts) >= 2 and parts[0] == start_id and isinstance(parts[1], str):
+            fields.add(parts[1])
+    return fields, whole_node
+
+
+def _extract_bare_fields(refs: list[str]) -> set[str]:
+    """Extract top-level input keys referenced directly inside a Start `outputs_schema`."""
+    fields: set[str] = set()
+    for ref in refs:
+        if not is_ref_path(ref):
+            continue
+        origin = extract_origin_key(ref)
+        parts = split_nested_path(origin)
+        top = parts[0] if parts else origin
+        if isinstance(top, str) and top:
+            fields.add(top)
+    return fields
+
+
 class BaseWorkflow:
     def __init__(self, workflow_config: WorkflowConfig = None, new_graph: Graph = None):
         self._graph = new_graph if new_graph else PregelGraph()
@@ -171,6 +220,9 @@ class BaseWorkflow:
         self._workflow_spec = self._workflow_config.spec
         self._stream_actor = StreamGraph()
         self._session = ProxySession()
+        self._start_components: set[str] = set()
+        self._auto_inferred_start_schemas: set[str] = set()
+        self._registered_components: dict[str, ComponentComposable] = {}
         self._drawable = None
         drawable = os.environ.get(WORKFLOW_DRAWABLE, "false").lower() == "true"
         if drawable:
@@ -211,6 +263,9 @@ class BaseWorkflow:
             exception_config=exception_config,
             name=name)
         self._workflow_spec.comp_configs[comp_id] = node_spec
+        self._registered_components[comp_id] = workflow_comp
+        if isinstance(workflow_comp, Start):
+            self._start_components.add(comp_id)
         if wait_for_all is None:
             wait_for_all = False
         workflow_comp.add_component(graph=self._graph, node_id=comp_id, wait_for_all=wait_for_all)
@@ -366,6 +421,76 @@ class BaseWorkflow:
         self._complete_stream_node_abilities(edge_topology, user_provided)
         self._complete_invoke_abilities(edge_topology, user_provided)
         self._complete_stream_source_groups(edge_topology)
+        self._complete_start_node_inputs_schema()
+
+    def collect_ref_strings(self, exclude_comp_id: str = None) -> list[str]:
+        """Collect `${...}` references across component schemas, branch routers, and nested loop groups."""
+        refs: list[str] = []
+        comp_configs = getattr(self._workflow_spec, "comp_configs", {})
+        for comp_id, spec in comp_configs.items():
+            if comp_id == exclude_comp_id:
+                continue
+            if spec.io_configs and spec.io_configs.inputs_schema is not None:
+                refs.extend(_collect_schema_refs(spec.io_configs.inputs_schema))
+            if spec.stream_io_configs and spec.stream_io_configs.inputs_schema is not None:
+                refs.extend(_collect_schema_refs(spec.stream_io_configs.inputs_schema))
+        for branch_map in getattr(self._graph, "branches", {}).values():
+            for branch in branch_map.values():
+                if isinstance(branch.condition, BranchRouter):
+                    refs.extend(branch.condition.referenced_expressions())
+        for comp in self._registered_components.values():
+            loop_group = getattr(comp, "loop_group", None)
+            if isinstance(loop_group, BaseWorkflow):
+                refs.extend(loop_group.collect_ref_strings())
+        return refs
+
+    def _complete_start_node_inputs_schema(self) -> None:
+        """Auto-forward referenced workflow inputs for Start nodes registered without `inputs_schema`."""
+        for start_id in getattr(self._workflow_spec, "start_nodes", []):
+            self._complete_single_start_schema(start_id)
+
+    def _complete_single_start_schema(self, start_id: str) -> None:
+        if start_id not in self._start_components:
+            return
+        comp_configs = getattr(self._workflow_spec, "comp_configs", {})
+        node_spec = comp_configs.get(start_id)
+        if node_spec is None or node_spec.io_configs is None:
+            return
+        vertex = self._graph.get_nodes().get(start_id)
+        has_user_schema = (
+            node_spec.io_configs.inputs_schema is not None
+            and start_id not in self._auto_inferred_start_schemas
+        )
+        if has_user_schema:
+            if vertex is not None:
+                vertex.passthrough_user_inputs = False
+            return
+        fields, whole_node = self._infer_start_input_refs(start_id, node_spec)
+        stream_schema = node_spec.stream_io_configs.inputs_schema if node_spec.stream_io_configs else None
+        if isinstance(stream_schema, dict):
+            fields -= set(flatten_dict(stream_schema).keys())
+        if whole_node:
+            if vertex is not None:
+                vertex.passthrough_user_inputs = True
+            if start_id in self._auto_inferred_start_schemas:
+                node_spec.io_configs.inputs_schema = None
+                self._auto_inferred_start_schemas.discard(start_id)
+        elif fields:
+            node_spec.io_configs.inputs_schema = {key: f"${{{key}}}" for key in sorted(fields)}
+            self._auto_inferred_start_schemas.add(start_id)
+            if vertex is not None:
+                vertex.passthrough_user_inputs = False
+        elif vertex is not None:
+            vertex.passthrough_user_inputs = False
+
+    def _infer_start_input_refs(self, start_id: str, node_spec: NodeSpec) -> tuple[set[str], bool]:
+        outputs_schema = node_spec.io_configs.outputs_schema
+        if outputs_schema is not None:
+            if isinstance(outputs_schema, dict):
+                return _extract_bare_fields(_collect_schema_refs(outputs_schema)), False
+            return set(), True
+        refs = self.collect_ref_strings(exclude_comp_id=start_id)
+        return _extract_start_refs(refs, start_id)
 
     def _build_edge_topology(self) -> EdgeTopology:
         """Build edge topology context for ability inference."""
