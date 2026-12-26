@@ -81,6 +81,16 @@ python streamable_http/client_as_workflow.py
 
 # Terminal 2 — Runner / ResourceMgr
 python streamable_http/client_as_resources_runner.py
+
+# Terminal 2 — ReActAgent with an explicit tool allowlist (no LLM needed with --check)
+python streamable_http/client_as_react_agent.py --check
+
+# Or validate against a remote Streamable HTTP MCP server (e.g. battle.training)
+python streamable_http/client_as_react_agent.py \
+  --url https://api.battle.training/mcp \
+  --server-name battle-training \
+  --allow list_seasons,get_rules \
+  --check
 ```
 
 ### Playwright
