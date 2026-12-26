@@ -679,17 +679,15 @@ class TeamTaskManager:
                 f"Database rejected assign for task {task_id} (invalid state transition from {task.status})"
             )
 
-        await self.messager.publish(
-            topic_id=TeamTopic.TASK.build(get_session_id(), self.team_name),
-            message=EventMessage.from_event(
-                TaskClaimedEvent(
-                    team_name=self.team_name,
-                    task_id=task_id,
-                    member_name=assignee,
-                )
+        await self._publish_task_event(
+            TaskClaimedEvent(
+                team_name=self.team_name,
+                task_id=task_id,
+                member_name=assignee,
             ),
+            error_label=f"Task assigned event for {task_id}",
         )
-        team_logger.info(f"Task {task_id} assigned to {assignee}, notification sent")
+        team_logger.info(f"Task {task_id} assigned to {assignee}, notification published")
         return TaskOpResult.success()
 
     async def add_dependencies(self, task_id: str, depends_on_ids: List[str]) -> TaskOpResult:
