@@ -82,6 +82,8 @@ from openjiuwen.core.session.checkpointer import CheckpointerFactory
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 
 if TYPE_CHECKING:
+    from openjiuwen.core.events.protocol import ExtensionEventBusProtocol
+    from openjiuwen.agent_teams.extensions.monitor_event_bridge import TeamMonitorEventBridge
     from openjiuwen.agent_teams.agent.team_agent import TeamAgent
     from openjiuwen.agent_teams.schema.blueprint import TeamAgentSpec
 
@@ -203,6 +205,85 @@ class TeamRuntimeManager:
 
     def __init__(self) -> None:
         self._pool: TeamRuntimePool = TeamRuntimePool()
+        self._extension_bus: ExtensionEventBusProtocol | None = None
+
+    @property
+    def extension_bus(self) -> "ExtensionEventBusProtocol | None":
+        """The host-initialized extension bus injected for this Runner, if any.
+
+        None means no extension wiring: teams then run with the default
+        business behavior and no monitor-event bridge is mounted.
+        """
+        return self._extension_bus
+
+    def set_extension_bus(self, bus: "ExtensionEventBusProtocol | None") -> None:
+        """Inject the host-initialized extension bus (before first activate).
+
+        The bus must already have run ``ops.build`` — the team side only
+        triggers events and never registers on it. Passing None drops the
+        wiring; entries activated afterwards mount no bridge.
+
+        Args:
+            bus: A host-initialized bus, or None to unwire.
+        """
+        self._extension_bus = bus
+
+    async def _start_monitor_event_bridge(
+        self,
+        agent: "TeamAgent",
+        team_name: str,
+        session_id: str,
+    ) -> "TeamMonitorEventBridge | None":
+        """Mount the extension monitor-event bridge for a freshly built entry.
+
+        No bus wiring means no bridge and no listener — the zero-overhead
+        no-extension path. The listener registers before the consumer task
+        starts so no enqueued notification waits for a task that is not yet
+        draining.
+
+        Lazy imports: the extensions package pulls the prompts chain, which
+        the rest of manager.py keeps out of import time (same convention as
+        the TeamAgent import below).
+        """
+        bus = self._extension_bus
+        if bus is None:
+            return None
+        from openjiuwen.agent_teams.extensions.events import build_monitor_event_dispatcher
+        from openjiuwen.agent_teams.extensions.monitor_event_bridge import TeamMonitorEventBridge
+
+        async def dispatch(event, event_session_id: str) -> None:
+            # Teams can outlive a host extension restart. Resolve the current
+            # bus at delivery so this listener never owns a retired registry.
+            current = self._extension_bus
+            if current is not None:
+                await build_monitor_event_dispatcher(current)(event, event_session_id)
+
+        bridge = TeamMonitorEventBridge(
+            team_name=team_name,
+            session_id=session_id,
+            dispatcher=dispatch,
+        )
+        agent.add_event_listener(bridge.on_internal_event)
+        await bridge.start()
+        return bridge
+
+    @staticmethod
+    async def _stop_monitor_event_bridge(entry: ActiveTeam) -> None:
+        """Dismount the entry's bridge: stop accepting, drain nothing, detach.
+
+        Stop order: the bridge stops accepting and its consumer exits
+        (unprocessed notifications count as dropped, never replayed), then
+        the listener detaches so the soon-to-be-torn-down coordination loop
+        no longer delivers into a closed bridge. A pause keeps the bridge —
+        only the stop paths call this.
+        """
+        bridge = entry.monitor_event_bridge
+        if bridge is None:
+            return
+        entry.monitor_event_bridge = None
+        await bridge.stop()
+        entry.agent.remove_event_listener(bridge.on_internal_event)
+
 
     @property
     def pool(self) -> TeamRuntimePool:
@@ -826,6 +907,7 @@ class TeamRuntimeManager:
             async def stop_owned_runtime() -> None:
                 stop_t0 = time.perf_counter()
                 await entry.agent.stop_coordination()
+                await self._stop_monitor_event_bridge(entry)
                 await self._pool.remove(team_name, expected=entry)
                 team_logger.info(
                     "[{}] lifecycle_timing stop stop_team_total duration_ms={:.0f}",
@@ -1532,14 +1614,15 @@ class TeamRuntimeManager:
             raise RuntimeError(f"Unhandled RunActionKind: {kind!r}")
 
         await self._check_activation_entry(team_name, None)
-        await self._pool.add(
-            ActiveTeam(
-                team_name=team_name,
-                agent=agent,
-                current_session_id=session_id,
-                state=RuntimeState.RUNNING,
-            )
+        entry = ActiveTeam(
+            team_name=team_name, agent=agent, current_session_id=session_id, state=RuntimeState.RUNNING,
+            monitor_event_bridge=await self._start_monitor_event_bridge(agent, team_name, session_id),
         )
+        try:
+            await self._pool.add(entry)
+        except BaseException:
+            await self._stop_monitor_event_bridge(entry)
+            raise
         return TeamRuntimeActivation(agent=agent, session=team_session, action=action)
 
     @staticmethod

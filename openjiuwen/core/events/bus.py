@@ -228,6 +228,7 @@ class ExtensionEventBus:
         self._framework = AsyncCallbackFramework()
         self._events: dict[EventType, _EventRegistration] = {}
         self._handlers: dict[HandlerId, _HandlerRegistration] = {}
+        self._handler_revisions: dict[EventType, int] = {}
         self._builder: EventHandlerOpsBuilder | None = None
 
         register_builtins(self)
@@ -325,7 +326,19 @@ class ExtensionEventBus:
             # that no handler id can unregister.
             self._framework.unregister_sync(_wrap_registry_key(event_type), adapter)
             raise
+        self._invalidate_handlers(event_type)
         return handler_id
+
+    def has_event_handlers(self, event_type: EventType) -> bool:
+        """Whether any USER or BUILTIN handlers subscribe to this event."""
+        return any(item.event_type == event_type for item in self._handlers.values())
+
+    def handler_revision(self, event_type: EventType) -> int:
+        """Return the local subscription version for request projection caches."""
+        return self._handler_revisions.get(event_type, 0)
+
+    def _invalidate_handlers(self, event_type: EventType) -> None:
+        self._handler_revisions[event_type] = self.handler_revision(event_type) + 1
 
     # Every function in the framework chain (dispatch, adapters, core terminal)
     # shares one keyword contract:
@@ -496,6 +509,7 @@ class ExtensionEventBus:
             registration.wrap_handler,
         )
         del self._handlers[handler_id]
+        self._invalidate_handlers(registration.event_type)
 
     def unregister_event_type(self, event_type: EventType) -> None:
         """Remove an event type and all handlers registered for it."""
@@ -514,6 +528,7 @@ class ExtensionEventBus:
             )
             del self._handlers[handler_id]
         del self._events[event_type]
+        self._invalidate_handlers(event_type)
 
     async def trigger(
         self,

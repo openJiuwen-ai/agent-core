@@ -538,3 +538,60 @@ async def test_external_cli_spawn_keeps_explicit_initial_message(monkeypatch):
     await handle.force_kill()
 
     assert run_inputs == {"query": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_plugin_harness_is_created_adopted_and_stopped(monkeypatch):
+    from unittest.mock import MagicMock
+    from openjiuwen.agent_teams.agent.member_runtime import MemberRuntime
+    from openjiuwen.agent_teams.extensions.events import TEAM_BUILD_POLICY, TEAM_CREATE_HARNESS, register_team_event_types
+    from openjiuwen.agent_teams.extensions.models import TeamHarnessCreateOutput, TeamPolicyBuildOutput
+    from openjiuwen.core.events import ExtensionEventBus, Event
+    from openjiuwen.core.events.types import OPS_BUILD_EVENT_TYPE
+    from openjiuwen.core.single_agent.prompts.builder import PromptSection
+
+    runtime = MagicMock(spec=MemberRuntime)
+    runtime.card = SimpleNamespace(id="acme")
+    bus = ExtensionEventBus()
+    register_team_event_types(bus)
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    seen = []
+    started = asyncio.Event()
+
+    async def supply(event, ops, next_handler):
+        seen.append((event.event_input, ops.session_context.session_id))
+        return TeamHarnessCreateOutput(harness=runtime)
+
+    async def policy(event, ops, next_handler):
+        assert event.event_input.workspace_prompt_variant == "external"
+        return TeamPolicyBuildOutput(sections=(PromptSection(name="plugin", content={"cn": "policy text"}),))
+
+    async def run_member(agent, inputs, **kwargs):
+        seen.append(inputs["query"])
+        started.set()
+        await asyncio.Event().wait()
+
+    bus.register_event_handler(TEAM_BUILD_POLICY, policy, {})
+    bus.register_event_handler(TEAM_CREATE_HARNESS, supply, {"provider": "acme.agent"})
+    monkeypatch.setattr(Runner, "get_team_extension_bus", lambda: bus)
+    monkeypatch.setattr(Runner, "run_agent_team", run_member)
+    spec = TeamAgentSpec(
+        agents={"leader": DeepAgentSpec()}, team_name="ext_team", display_name="Ext",
+        external_cli_agents=[{"cli_agent": "acme.agent", "env": {"ONLY": "declared"}}],
+    )
+    ctx = TeamRuntimeContext(
+        role=TeamRole.TEAMMATE, member_name="reviewer", cli_agent="acme.agent", prompt="private agreement",
+        team_spec=TeamSpec(team_name="ext_team", display_name="Ext"),
+    )
+    handle = await spawn_mod.external_cli_spawn(
+        spec=spec, ctx=ctx, hitt_enabled=False, session_id="sess-1", initial_message="please review",
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        value, session_id = seen[0]
+        assert session_id == "sess-1" and value.member_name == "reviewer"
+        assert value.config["env"] == {"ONLY": "declared"}
+        assert "policy text" in seen[1] and "private agreement" in seen[1] and "please review" in seen[1]
+    finally:
+        await handle.force_kill()
+    runtime.stop.assert_awaited_once()

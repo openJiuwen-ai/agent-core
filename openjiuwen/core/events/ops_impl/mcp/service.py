@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import anyio
+
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 from openjiuwen.core.events.ops import EventHandlerOps
@@ -144,7 +146,8 @@ class McpService:
         try:
             resource_attempted = True
             timeout = resolve_timeout_ms(data.timeout_ms, DEFAULT_MCP_REGISTER_TIMEOUT_MS) / 1000
-            result = await self._resource_mgr.add_mcp_server(config, timeout=timeout)
+            with anyio.fail_after(timeout):
+                result = await self._resource_mgr.add_mcp_server(config)
             _require_mcp_add_success(result)
             added = manager.add(config)
             if not getattr(added, "added", False):
@@ -271,7 +274,8 @@ class McpService:
 
         timeout = resolve_timeout_ms(timeout_ms, DEFAULT_MCP_CONNECT_TIMEOUT_MS) / 1000
         try:
-            result = await self._resource_mgr.add_mcp_server(config, tag=package_id, timeout=timeout)
+            with anyio.fail_after(timeout):
+                result = await self._resource_mgr.add_mcp_server(config, tag=package_id)
         except Exception as error:
             if is_timeout_error(error):
                 return McpConnectOutput(

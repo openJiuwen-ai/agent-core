@@ -45,10 +45,18 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from openjiuwen.agent_teams.prompts.loader import load_template
+from openjiuwen.agent_teams.prompts.loader import load_template as _load_template
 from openjiuwen.agent_teams.prompts.messages import build_identity_text
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.core.single_agent.prompts.builder import PromptSection, SystemPromptBuilder
+
+
+def load_template(name: str, language: str):
+    """Honor a caller's scoped policy loader without replacing the process default."""
+    from openjiuwen.agent_teams.extensions.ops import current_policy_loader
+
+    return (current_policy_loader() or _load_template)(name, language)
+
 
 # ---------------------------------------------------------------------------
 # Section name constants

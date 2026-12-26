@@ -2140,7 +2140,12 @@ class TeamBackend:
                 f"(declared: {declared}); add a static config entry for it first"
             )
         if not is_known_backend(cli_agent):
-            return MemberOpResult.fail(f"Unknown cli_agent '{cli_agent}'; known: {', '.join(available_backends())}")
+            from openjiuwen.agent_teams.extensions.events import TEAM_CREATE_HARNESS
+            from openjiuwen.core.runner import Runner
+
+            bus = Runner.get_team_extension_bus()
+            if bus is None or not bus.has_event_handlers(TEAM_CREATE_HARNESS):
+                return MemberOpResult.fail(f"Unknown cli_agent '{cli_agent}'; known: {', '.join(available_backends())}")
 
         member_card = AgentCard(
             id=f"{self.team_name}_{member_name}",

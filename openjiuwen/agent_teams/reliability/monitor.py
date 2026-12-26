@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from openjiuwen.agent_teams.reliability.anomaly import Anomaly
 from openjiuwen.agent_teams.reliability.detectors.base import Detector
 from openjiuwen.agent_teams.reliability.remediation.action import RemediationAction
@@ -30,9 +32,61 @@ class ReliabilityMonitor:
         self._detectors = detectors
         self._reporter = reporter
         self._policy = policy
+        self._native_detectors = detectors
+        self._build_target = None
+        self._build_binding = None
+        self._build_lock = asyncio.Lock()
+
+    def configure_extensions(self, config, team_name: str, member_name: str, is_leader: bool) -> None:
+        """Keep detector windows on the monitor across fresh wrappers of the same member."""
+        self._build_target = (config, team_name, member_name, is_leader)
+
+    async def _refresh_detectors(self) -> None:
+        from openjiuwen.agent_teams.extensions.events import (
+            TEAM_BUILD_RELIABILITY, build_team_reliability_factories,
+        )
+        from openjiuwen.agent_teams.extensions.models import (
+            TeamDetectorContext, TeamReliabilityBuildInput, TeamReliabilityContext,
+        )
+        from openjiuwen.agent_teams.reliability.signals import SignalKind
+        from openjiuwen.agent_teams.schema.team import TeamRole
+        from openjiuwen.core.runner import Runner
+
+        async with self._build_lock:
+            bus = Runner.get_team_extension_bus()
+            if bus is None or not bus.has_event_handlers(TEAM_BUILD_RELIABILITY):
+                self._build_binding = None
+                self._detectors = self._native_detectors
+                return
+            binding = (id(bus), bus.handler_revision(TEAM_BUILD_RELIABILITY))
+            if self._build_binding == binding:
+                return
+            config, team_name, member, leader = self._build_target
+            role = TeamRole.LEADER if leader else TeamRole.TEAMMATE
+            context = TeamReliabilityContext(
+                enabled=config.enabled, monitor_roles=tuple(config.monitor_roles),
+                detectors=config.detectors.model_copy(deep=True), policy=config.policy.model_copy(deep=True),
+                restart_intensity=config.restart_intensity.model_copy(deep=True),
+            )
+            output = await build_team_reliability_factories(
+                TeamReliabilityBuildInput(team_name, role, member), context, bus=bus,
+            )
+            facts = TeamDetectorContext(member, frozenset(kind for kind in SignalKind if kind != SignalKind.MESSAGE))
+            detectors = [item.create(facts) for item in output.factories]
+            if not all(callable(getattr(item, "observe", None)) and callable(getattr(item, "reset", None))
+                       and getattr(item, "name", None) for item in detectors):
+                raise ValueError("Invalid team reliability detector")
+            self._detectors = detectors
+            self._build_binding = binding
 
     async def feed(self, signal: Signal) -> list[Anomaly]:
         """Run every detector against the signal; route and return anomalies."""
+        if self._build_target is not None:
+            try:
+                await self._refresh_detectors()
+            except Exception:
+                team_logger.warning("Failed to build team detectors, retaining native monitoring", exc_info=True)
+                self._detectors = self._native_detectors
         produced: list[Anomaly] = []
         for detector in self._detectors:
             try:
