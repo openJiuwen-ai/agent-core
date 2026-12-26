@@ -14,6 +14,7 @@ import pytest
 from aiohttp import ClientSession, ClientTimeout
 
 import openjiuwen.core.common.clients.http_client as http_client_module
+from openjiuwen.core.common.clients.connector_pool import ConnectorPoolConfig
 from openjiuwen.core.common.clients.http_client import HttpClient, HttpSession, HttpSessionManager, SessionConfig
 
 
@@ -60,6 +61,22 @@ class TestSessionConfig:
         key = config.generate_key()
         assert isinstance(key, str)
         assert len(key) > 0
+
+    def test_generate_key_uses_nested_pool_config_key(self):
+        """嵌套的 connector_pool_config 需复用其自身的 generate_key：
+        语义相同但 extend_params 插入顺序不同的配置应产生相同 key，字段值不同则 key 不同
+        """
+        config1 = SessionConfig(
+            connector_pool_config=ConnectorPoolConfig(extend_params={"a": 1, "b": 2}),
+        )
+        config2 = SessionConfig(
+            connector_pool_config=ConnectorPoolConfig(extend_params={"b": 2, "a": 1}),
+        )
+        config3 = SessionConfig(
+            connector_pool_config=ConnectorPoolConfig(extend_params={"a": 1, "b": 2}, limit=200),
+        )
+        assert config1.generate_key() == config2.generate_key()
+        assert config1.generate_key() != config3.generate_key()
 
 
 class TestHttpSession:
