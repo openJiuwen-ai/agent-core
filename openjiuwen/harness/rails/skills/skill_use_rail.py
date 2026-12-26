@@ -167,10 +167,17 @@ def _read_skill_refresh_ttl() -> float:
 _REFRESH_OUTCOME: ContextVar[Optional[List[Any]]] = ContextVar(
     "_skill_use_rail_refresh_outcome", default=None
 )
-# Active scan language carried out-of-band so existing 2-argument
-# ``_load_skill(skill_dir, update_at)`` subclass overrides keep working unchanged.
-_SCAN_LANGUAGE: ContextVar[Optional[str]] = ContextVar(
-    "_skill_use_rail_scan_language", default=None
+
+
+@dataclass
+class _SkillLoad:
+    language: str
+    read_failed: bool = False
+
+
+# Keep the two-argument _load_skill override contract and isolate concurrent scans.
+_ACTIVE_SKILL_LOAD: ContextVar[Optional[_SkillLoad]] = ContextVar(
+    "_skill_use_rail_active_load", default=None
 )
 
 
@@ -648,13 +655,18 @@ class SkillUseRail(DeepAgentRail):
             cached_update_at = update_at_snapshot.get(key)
 
             if skill is None or cached_update_at != update_at:
-                lang_token = _SCAN_LANGUAGE.set(scan.language)
+                load = _SkillLoad(scan.language)
+                token = _ACTIVE_SKILL_LOAD.set(load)
                 try:
                     skill = await self._load_skill(item, update_at)
                 finally:
-                    _SCAN_LANGUAGE.reset(lang_token)
+                    _ACTIVE_SKILL_LOAD.reset(token)
                 if not self._scan_still_current(scan):
                     return False
+                if load.read_failed:
+                    # Keep the fallback visible, but retry it on the next scan even if mtime is unchanged.
+                    staged_skills[key] = skill
+                    continue
             staged_skills[key] = skill
             staged_update_at[key] = update_at
 
@@ -677,6 +689,9 @@ class SkillUseRail(DeepAgentRail):
         try:
             description = await self._load_description(skill_md_path)
         except Exception as exc:
+            load = _ACTIVE_SKILL_LOAD.get()
+            if load is not None and isinstance(exc, OSError):
+                load.read_failed = True
             logger.warning(f"Failed to load description from {skill_md_path}: {exc}")
 
         skill = Skill(
@@ -999,7 +1014,9 @@ class SkillUseRail(DeepAgentRail):
         self, ctx: AgentCallbackContext, *, wait_for_view: bool = False
     ) -> None:
         """Refresh the stable skill section and the change-only attachment."""
-        if not await self._refresh_skill_prompt_if_changed(ctx):
+        # before_invoke already attempted a refresh. Only a model boundary should
+        # retry an unchanged but unreadable entry during this sync.
+        if not await self._refresh_skill_prompt_if_changed(ctx, retry_failed_reads=wait_for_view):
             await self._clear_stale_runtime_skill_attachment(ctx)
             if not wait_for_view:
                 return
@@ -1118,7 +1135,9 @@ class SkillUseRail(DeepAgentRail):
             return False
         return (time.monotonic() - self._last_full_refresh_ts) < ttl
 
-    async def _refresh_skill_prompt_if_changed(self, ctx: AgentCallbackContext) -> bool:
+    async def _refresh_skill_prompt_if_changed(
+        self, ctx: AgentCallbackContext, *, retry_failed_reads: bool = True
+    ) -> bool:
         """Refresh skills when visible skill directories or SKILL.md mtimes changed.
 
         Inside an opted-in TTL window the signature walk is the same directory
@@ -1145,7 +1164,10 @@ class SkillUseRail(DeepAgentRail):
             current_signature = self._build_skills_snapshot_signature()
         finally:
             self._override_discovery_signature = None
-        if self._has_current_skill_view() and current_signature == self._skills_snapshot_signature:
+        # Timestamps are a subset of cache keys: a failed read has a fallback
+        # skill but no timestamp, even when the discovery signature is unchanged.
+        pending_read = retry_failed_reads and len(self._skill_update_at) < len(self._skill_cache)
+        if not pending_read and self._has_current_skill_view() and current_signature == self._skills_snapshot_signature:
             return True
 
         if not await self._run_refresh_prompt(ctx):
@@ -1787,7 +1809,8 @@ class SkillUseRail(DeepAgentRail):
             raise KeyError("SKILL.md file does not contain a description field")
 
         if language is None:
-            language = _SCAN_LANGUAGE.get() or self._current_description_language()
+            load = _ACTIVE_SKILL_LOAD.get()
+            language = load.language if load is not None else self._current_description_language()
         localized_key = f"description_{language}"
         description = yaml_data.get(localized_key) or yaml_data.get("description")
         if not description:
