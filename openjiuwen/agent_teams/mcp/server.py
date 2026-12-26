@@ -32,7 +32,9 @@ contextvars are re-bound on every tool call (each call runs in its own task).
 from __future__ import annotations
 
 import json
-from typing import Any, Awaitable, Callable
+import os
+import sys
+from typing import Any, Awaitable, Callable, TextIO
 
 import anyio
 import mcp.types as types
@@ -292,16 +294,18 @@ def build_server(
     return server
 
 
-async def _serve() -> None:
+async def _serve(output: TextIO) -> None:
     """Run the server over stdio until the client disconnects."""
     server = build_server()
-    async with stdio_server() as (read_stream, write_stream):
+    async with stdio_server(stdout=anyio.wrap_file(output)) as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
 def main() -> None:
     """console_scripts entry point: serve over stdio."""
-    anyio.run(_serve)
+    with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as protocol:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        anyio.run(_serve, protocol)
 
 
 if __name__ == "__main__":
