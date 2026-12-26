@@ -20,7 +20,12 @@ import yaml
 from openjiuwen.harness.resources import load_plugin_package
 from openjiuwen.rsi.events import EventStatus, NodeStageEvent, OnEvent, emit
 from openjiuwen.rsi.harness_rsi.config import AutoCoordinatingHarnessConfig
-from openjiuwen.rsi.harness_rsi.config.config import EvaluatorConfig, evaluator_protocol_config
+from openjiuwen.rsi.harness_rsi.config.config import (
+    HARNESS_PROVIDER_BACKEND,
+    SINGLE_HARNESS_BACKEND,
+    EvaluatorConfig,
+    evaluator_protocol_config,
+)
 from openjiuwen.rsi.harness_rsi.data_loader import DataLoader, load_json_cases
 from openjiuwen.rsi.harness_rsi.evaluation_result_analyzer import (
     EvaluationResultAnalyzer,
@@ -86,6 +91,11 @@ from openjiuwen.rsi.usage import ModelUsageObserver, bind_model_usage, model_usa
 
 _ALLOWED_ACTION_GROUPS = ["prompt", "skill", "tool", "rail", "config"]
 _ALLOWED_PROMPT_SURFACES = ["prompt_section"]
+# A third-party harness provider receives only rendered prompt sections.
+_ACTION_GROUPS_BY_BACKEND = {
+    SINGLE_HARNESS_BACKEND: _ALLOWED_ACTION_GROUPS,
+    HARNESS_PROVIDER_BACKEND: ["prompt"],
+}
 
 
 def _raise_if_cancelled() -> None:
@@ -156,7 +166,9 @@ class SingleHarnessIterativeOptimizationOrchestrator:
     The member optimizer is machine-restricted to member-local Skill, Prompt
     Section, Tool, and Rail surfaces even when the caller omits those
     restrictions from YAML. Identity, soul, subagent, and Team Skill surfaces
-    stay closed.
+    stay closed. With the ``harness_provider`` backend the cases are answered
+    by a third-party provider, which only receives rendered prompt sections,
+    so the optimizer is restricted to the Prompt Section surface.
     """
 
     def __init__(
@@ -168,9 +180,11 @@ class SingleHarnessIterativeOptimizationOrchestrator:
         member_optimizer: Any | None = None,
         data_loader: Any | None = None,
     ) -> None:
-        if config.evaluator.backend != "single_harness":
+        action_groups = _ACTION_GROUPS_BY_BACKEND.get(config.evaluator.backend)
+        if action_groups is None:
             raise ValueError(
-                "SingleHarnessIterativeOptimizationOrchestrator requires config.evaluator.backend='single_harness'"
+                "SingleHarnessIterativeOptimizationOrchestrator requires config.evaluator.backend "
+                "'single_harness' or 'harness_provider'"
             )
         if not config.scheduling.full_evaluation_enabled:
             raise ValueError("iterative single-harness optimization requires the epoch full checkpoint")
@@ -179,8 +193,8 @@ class SingleHarnessIterativeOptimizationOrchestrator:
             raise ValueError("single-harness optimization requires one candidate and no improver evolution policy")
         restricted_member_config = replace(
             config.member_optimizer,
-            action_group_configs=list(_ALLOWED_ACTION_GROUPS),
-            allowed_action_groups=list(_ALLOWED_ACTION_GROUPS),
+            action_group_configs=list(action_groups),
+            allowed_action_groups=list(action_groups),
             allowed_prompt_surfaces=list(_ALLOWED_PROMPT_SURFACES),
             runtime_iteration_hard_limit=config.evaluator.solver_max_iterations_hard_limit,
             candidate_holdout_cases=0,
@@ -284,6 +298,7 @@ class SingleHarnessIterativeOptimizationOrchestrator:
             fingerprint=fingerprint,
             source_harness_refs_path=source_refs,
             dataset=dataset,
+            allowed_action_groups=self.config.member_optimizer.allowed_action_groups,
         )
         policy = asdict(self.config.promotion)
         stored_policy = dict(state.get("promotion_policy", {"policy_version": "legacy_epoch_v1"}))
@@ -2018,6 +2033,7 @@ def _load_or_create_state(
     fingerprint: dict[str, Any],
     source_harness_refs_path: str,
     dataset: DatasetArtifact,
+    allowed_action_groups: list[str] | None = None,
 ) -> dict[str, Any]:
     if resume and state_path.is_file():
         state = _read_yaml(state_path)
@@ -2046,7 +2062,9 @@ def _load_or_create_state(
         "mode": "single_harness_benchmark",
         "fingerprint": fingerprint,
         "dataset": asdict(dataset),
-        "allowed_action_groups": list(_ALLOWED_ACTION_GROUPS),
+        "allowed_action_groups": list(
+            _ALLOWED_ACTION_GROUPS if allowed_action_groups is None else allowed_action_groups
+        ),
         "allowed_prompt_surfaces": list(_ALLOWED_PROMPT_SURFACES),
         "source_harness_refs_path": source_harness_refs_path,
         "current_harness_refs_path": source_harness_refs_path,

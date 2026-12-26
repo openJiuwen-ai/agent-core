@@ -842,16 +842,24 @@ def _is_runtime_workspace_metadata(path: str) -> bool:
 _BACKEND_REGISTRY: dict[str, type] = {
     "single_harness": SingleHarnessExecutionBackend,
 }
+_SUPPORTED_BACKENDS = ("single_harness", "harness_provider")
 
 
 def build_backend(config: EvaluatorConfig) -> CaseExecutionBackend:
     """Instantiate the execution backend named by ``config.backend``.
 
-    RSI deliberately exposes only the standalone Harness backend.
+    ``single_harness`` runs the standalone Harness on an in-process DeepAgent;
+    ``harness_provider`` answers with the third-party provider named in
+    ``config.harness_provider``.
     """
     factory_cls = _BACKEND_REGISTRY.get(config.backend)
+    if factory_cls is None and config.backend == "harness_provider":
+        # Imported lazily: the provider backend reuses helpers of this module.
+        from openjiuwen.rsi.harness_rsi.evaluator.provider_backend import HarnessProviderExecutionBackend
+
+        factory_cls = HarnessProviderExecutionBackend
     if factory_cls is None:
-        raise ValueError(f"unknown backend type: {config.backend!r}; supported values: {list(_BACKEND_REGISTRY)}")
+        raise ValueError(f"unknown backend type: {config.backend!r}; supported values: {list(_SUPPORTED_BACKENDS)}")
     return factory_cls(config=config)
 
 
