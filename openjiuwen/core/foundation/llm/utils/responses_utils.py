@@ -246,7 +246,7 @@ def build_headers(
         headers["Authorization"] = f"Bearer {access_token}"
     headers["Accept"] = "application/json"
     headers["Content-Type"] = "application/json"
-    if session_id:
+    if session_id and session_id.isascii():
         headers["session_id"] = session_id
         headers["x-client-request-id"] = session_id
     return headers
