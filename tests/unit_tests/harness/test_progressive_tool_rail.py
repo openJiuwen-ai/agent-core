@@ -155,6 +155,47 @@ async def test_compact_root_progressive_tool_directory_uses_first_attachment(inv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "version_label"),
+    [("cn", "目录版本："), ("en", "Catalog version: ")],
+)
+async def test_first_published_catalog_is_version_one_when_tools_register_after_before_invoke(language, version_label):
+    rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True, language=language))
+    manager = PromptAttachmentManager(language=language)
+    agent = SimpleNamespace(
+        system_prompt_builder=SystemPromptBuilder(language=language),
+        ability_manager=_ToolRegistry([_deferred_card("calendar_query", "Read events")]),
+        prompt_attachment_manager=manager,
+    )
+    rail.enable_catalog_attachment()
+    session = _AttachmentSession()
+    ctx = AgentCallbackContext(agent=agent, session=session, inputs=ModelCallInputs(tools=[]))
+
+    # turn.start handlers run between before_invoke and the first model call.
+    await rail.before_invoke(ctx)
+    agent.ability_manager.cards.append(_deferred_card("memory_search", "Search memory"))
+    await rail.before_model_call(ctx)
+
+    (first,) = await manager.collect_for_session(session.session_id)
+    assert first.metadata["catalog_mode"] == "snapshot"
+    assert first.metadata["catalog_version"] == 1
+    assert f"{version_label}1\n" in first.content
+    assert "calendar_query" in first.content and "memory_search" in first.content
+
+    # An unchanged turn keeps the version; a change after publication advances it.
+    await rail.before_invoke(ctx)
+    await rail.before_model_call(ctx)
+    (unchanged,) = await manager.collect_for_session(session.session_id)
+    assert unchanged.metadata["catalog_version"] == 1
+
+    agent.ability_manager.cards.append(_deferred_card("calendar_update", "Update events"))
+    await rail.before_model_call(ctx)
+    (updated,) = await manager.collect_for_session(session.session_id)
+    assert updated.metadata["catalog_version"] == 2
+    assert "calendar_update" in updated.content
+
+
+@pytest.mark.asyncio
 async def test_deferred_catalog_uses_initial_snapshot_then_incremental_attachments():
     config = DeepAgentConfig(progressive_tool_enabled=True, language="cn")
     rail = ProgressiveToolRail(config)
