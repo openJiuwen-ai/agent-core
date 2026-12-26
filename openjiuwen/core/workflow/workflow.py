@@ -696,7 +696,8 @@ class Workflow(metaclass=_WorkflowMeta):
                 workflow_name=self._card.name,
                 exception=e
             )
-            raise build_error(StatusCode.WORKFLOW_EXECUTION_TIMEOUT, cause=e, timeout=timeout, card=self._card)
+            raise build_error(StatusCode.WORKFLOW_EXECUTION_TIMEOUT, cause=e, timeout=timeout, card=self._card,
+                              workflow=self._card.to_str()) from e
         except RecursionError as e:
             logger.error(
                 "Workflow execution recursion limit reached",

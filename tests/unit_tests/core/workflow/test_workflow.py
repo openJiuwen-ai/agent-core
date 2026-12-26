@@ -2668,3 +2668,24 @@ async def test_single_component_hitl_interrupt_not_logged_as_failure(monkeypatch
     assert result.payload is not None
     assert result.payload.value is not None
     mock_logger.warning.assert_not_called()
+
+
+async def test_execution_timeout_error_names_the_workflow():
+    class Sleep(WorkflowComponent):
+        async def invoke(self, inputs: Input, session: Session, context: ModelContext) -> Output:
+            await asyncio.sleep(10)
+            return {}
+
+    flow = Workflow(card=WorkflowCard(id="timeout_flow", name="slow_flow"))
+    flow.set_start_comp("start", Start(), inputs_schema={})
+    flow.add_workflow_comp("sleep", Sleep())
+    flow.set_end_comp("end", End(), inputs_schema={})
+    flow.add_connection("start", "sleep")
+    flow.add_connection("sleep", "end")
+    session = create_workflow_session(session_id="timeout_flow", envs={WORKFLOW_EXECUTE_TIMEOUT: 0.5})
+
+    with pytest.raises(BaseError) as error:
+        await flow.invoke({}, session)
+
+    assert error.value.status == StatusCode.WORKFLOW_EXECUTION_TIMEOUT
+    assert "workflow='id=timeout_flow,name=slow_flow'" in str(error.value)
