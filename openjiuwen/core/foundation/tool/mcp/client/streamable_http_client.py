@@ -7,7 +7,11 @@ import httpx
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import McpServerConfig, McpToolCard
-from openjiuwen.core.foundation.tool.mcp.base import NO_TIMEOUT, extract_mcp_tool_result_content
+from openjiuwen.core.foundation.tool.mcp.base import (
+    NO_TIMEOUT,
+    extract_mcp_tool_result_content,
+    summarize_arguments_for_log,
+)
 from openjiuwen.core.foundation.tool.mcp.client.mcp_client import McpClient
 from openjiuwen.core.foundation.tool.auth.auth import ToolAuthConfig, ToolAuthResult
 from openjiuwen.core.runner.callback.events import ToolCallEvents
@@ -165,7 +169,10 @@ class StreamableHttpClient(McpClient):
             raise RuntimeError("Not connected to streamable-http server")
 
         try:
-            logger.info(f"Calling tool '{tool_name}' via streamable-http with arguments: {arguments}")
+            logger.info(
+                f"Calling tool '{tool_name}' via streamable-http with arguments: "
+                f"{summarize_arguments_for_log(arguments)}"
+            )
             tool_result = await self._session.call_tool(tool_name, arguments=arguments)
             result_content = extract_mcp_tool_result_content(tool_result)
             logger.info(f"Tool '{tool_name}' call completed via streamable-http")

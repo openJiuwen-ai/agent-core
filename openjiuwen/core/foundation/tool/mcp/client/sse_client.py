@@ -7,7 +7,12 @@ from typing import Any, Callable, List, Optional
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import McpToolCard
 from openjiuwen.core.foundation.tool.auth.auth import ToolAuthConfig, ToolAuthResult
-from openjiuwen.core.foundation.tool.mcp.base import McpServerConfig, NO_TIMEOUT, extract_mcp_tool_result_content
+from openjiuwen.core.foundation.tool.mcp.base import (
+    McpServerConfig,
+    NO_TIMEOUT,
+    extract_mcp_tool_result_content,
+    summarize_arguments_for_log,
+)
 from openjiuwen.core.foundation.tool.mcp.client.mcp_client import McpClient
 from openjiuwen.core.foundation.tool.mcp.client.reconnect import with_reconnect, mark_reconnect_applied
 from openjiuwen.core.runner.callback.events import ToolCallEvents
@@ -331,7 +336,7 @@ class SseClient(McpClient):
         try:
             logger.info(
                 "[SseClient] Calling tool '%s' via SSE with arguments: %s",
-                tool_name, arguments
+                tool_name, summarize_arguments_for_log(arguments)
             )
             tool_result = await asyncio.wait_for(
                 self._session.call_tool(tool_name, arguments=arguments),
