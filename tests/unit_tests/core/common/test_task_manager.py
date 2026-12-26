@@ -944,6 +944,127 @@ class TestWaitMethods:
         with pytest.raises(ValueError, match="fail"):
             await manager.wait_all()
 
+    @pytest.mark.asyncio
+    async def test_wait_all_timeout(self, manager):
+        """wait_all raises TimeoutError when a task outlives the timeout"""
+        release = asyncio.Event()
+
+        async def blocked():
+            await release.wait()
+            return "done"
+
+        async with manager.task_group():
+            task = await manager.create_task(blocked())
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await manager.wait_all(timeout=0.2)
+            elapsed = time.monotonic() - start
+            assert elapsed < 1.0
+            # A deadline hit is not a task failure: the task keeps running
+            assert task.status == TaskStatus.RUNNING
+            release.set()
+
+    @pytest.mark.asyncio
+    async def test_wait_all_zero_timeout_is_immediate(self, manager):
+        """timeout=0 is an expired deadline, not 'no timeout'"""
+        release = asyncio.Event()
+
+        async def blocked():
+            await release.wait()
+            return "done"
+
+        async with manager.task_group():
+            await manager.create_task(blocked())
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await manager.wait_all(timeout=0)
+            assert time.monotonic() - start < 1.0
+            release.set()
+
+    @pytest.mark.asyncio
+    async def test_wait_all_timeout_is_one_deadline(self, manager):
+        """The timeout is a single deadline shared by all tasks, not restarted per task"""
+        release = asyncio.Event()
+
+        async def blocked():
+            await release.wait()
+            return "done"
+
+        async def slow():
+            await asyncio.sleep(0.4)
+            return "slow"
+
+        async with manager.task_group():
+            await manager.create_task(slow())
+            await manager.create_task(blocked())
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await manager.wait_all(timeout=0.5)
+            # Restarting the timeout per task would wait 0.4 + 0.5 = 0.9s
+            assert time.monotonic() - start < 0.75
+            release.set()
+
+    @pytest.mark.asyncio
+    async def test_wait_all_timeout_keeps_tasks_running(self, manager):
+        """wait_all with return_exceptions=True still raises on timeout without cancelling tasks"""
+        release = asyncio.Event()
+
+        async def blocked():
+            await release.wait()
+            return "done"
+
+        async with manager.task_group():
+            first = await manager.create_task(blocked())
+            second = await manager.create_task(blocked())
+            with pytest.raises(TimeoutError):
+                await manager.wait_all(timeout=0.2, return_exceptions=True)
+            assert first.status == TaskStatus.RUNNING
+            assert second.status == TaskStatus.RUNNING
+            release.set()
+
+    @pytest.mark.asyncio
+    async def test_wait_all_task_timeout_error_is_task_failure(self, manager):
+        """A task's own TimeoutError is a task failure, not this call's deadline expiring"""
+
+        async def raises_timeout():
+            raise TimeoutError("task-level timeout")
+
+        async def quick():
+            return "done"
+
+        async with manager.task_group():
+            failing = await manager.create_task(raises_timeout(), catch_exceptions=True)
+            succeeding = await manager.create_task(quick())
+            results = await manager.wait_all(timeout=5, return_exceptions=True)
+
+            assert isinstance(results[0], TimeoutError)
+            assert results[0].args == ("Task timeout",)
+            # A task failure must not cancel the remaining tasks
+            assert results[1] == "done"
+            assert failing.status == TaskStatus.TIMEOUT
+            assert succeeding.status == TaskStatus.COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_wait_all_task_timeout_error_raises_and_cancels_rest(self, manager):
+        """return_exceptions=False keeps the original contract for task-level TimeoutError"""
+        release = asyncio.Event()
+
+        async def raises_timeout():
+            raise TimeoutError("task-level timeout")
+
+        async def blocked():
+            await release.wait()
+            return "done"
+
+        async with manager.task_group():
+            await manager.create_task(raises_timeout(), catch_exceptions=True)
+            await manager.create_task(blocked())
+            start = time.monotonic()
+            # The raised error must be the task's own failure, not this call's deadline
+            with pytest.raises(TimeoutError, match="Task timeout"):
+                await manager.wait_all(timeout=5)
+            assert time.monotonic() - start < 1.0
+
 
 class TestEventBus:
     """Test event registration / deregistration"""
@@ -1670,3 +1791,5 @@ async def test_as_completed_closes_pending_waiters_without_cancelling_work() -> 
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
