@@ -29,6 +29,7 @@ Example::
 """
 
 from __future__ import annotations
+import hashlib
 from typing import Any, Dict, List, Optional
 
 from openjiuwen.core.common.logging import context_engine_logger as logger
@@ -249,10 +250,52 @@ class MilvusConnector:
             return text
         return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
+    @classmethod
+    def _ns_key(cls, namespace: str) -> str:
+        """Canonical namespace key used by both the writer and every reader.
+
+        save_to_db stores whatever this returns, so the filter on a read must
+        be built from the same value -- a raw-string filter silently matches
+        nothing once the VARCHAR limit is crossed.
+        """
+        return cls._compact(namespace, _NS_MAX_LEN)
+
+    @classmethod
+    def _id_key(cls, node_id: str) -> str:
+        """Canonical node-id key, mirroring the compaction applied on insert."""
+        return cls._compact(node_id, _ID_MAX_LEN)
+
+    @classmethod
+    def _compact(cls, value: str, max_bytes: int) -> str:
+        """A deterministic key that fits the column without prefix collisions.
+
+        A bare truncation would let distinct namespaces sharing the kept
+        prefix collapse into one key -- and because every reader filters on
+        that same key, one namespace's rows would be served, counted and
+        deleted as another's. Appending the digest of the full value keeps
+        the mapping one-to-one for any practical input while the total
+        stays within max_bytes.
+        """
+        encoded = value.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return value
+        digest = hashlib.sha256(encoded).hexdigest()
+        head = encoded[: max(max_bytes - len(digest) - 2, 1)].decode("utf-8", errors="ignore")
+        return f"{head}:{digest}"
+
+    @staticmethod
+    def _lit(value: str) -> str:
+        """Escape a string literal for a Milvus boolean expression.
+
+        namespace/node_id carry user-controlled text; a raw `"` or `\` would
+        corrupt (or rewrite the meaning of) the filter expression.
+        """
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+
     @staticmethod
     def ids_expr(ids: List[str]) -> str:
         """Build a Milvus ``id in [...]`` expression from a list of IDs."""
-        quoted = ", ".join(f'"{id_}"' for id_ in ids)
+        quoted = ", ".join(f'"{MilvusConnector._lit(id_)}"' for id_ in ids)
         return f'{_FIELD_ID} in [{quoted}]'
 
     def set_collection(self, collection: Any) -> None:
@@ -310,8 +353,8 @@ class MilvusConnector:
             if not emb:
                 skipped += 1
                 continue
-            ids.append(self.truncate(node_id, _ID_MAX_LEN))
-            namespaces.append(self.truncate(namespace, _NS_MAX_LEN))
+            ids.append(self._id_key(node_id))
+            namespaces.append(self._ns_key(namespace))
             contents.append(
                 self.truncate(node_data.get("content", ""), _CONTENT_MAX_LEN)
             )
@@ -371,7 +414,7 @@ class MilvusConnector:
         """
         try:
             collection = self._get_collection()
-            expr = f'{_FIELD_NS} == "{namespace}"'
+            expr = f'{_FIELD_NS} == "{self._lit(self._ns_key(namespace))}"'
             results = collection.query(
                 expr=expr,
                 output_fields=[
@@ -460,7 +503,7 @@ class MilvusConnector:
                 # ef must be >= top_k; larger values improve recall at the cost of latency
                 "params": {"ef": max(top_k * 2, 64)},
             }
-            expr = f'{_FIELD_NS} == "{namespace}"'
+            expr = f'{_FIELD_NS} == "{self._lit(self._ns_key(namespace))}"'
 
             raw = collection.search(
                 data=[embedding],
@@ -510,7 +553,7 @@ class MilvusConnector:
                 if not utility.has_collection(self.collection_name, using=self.alias):
                     return False
             collection = self._get_collection()
-            expr = f'{_FIELD_NS} == "{namespace}"'
+            expr = f'{_FIELD_NS} == "{self._lit(self._ns_key(namespace))}"'
             results = collection.query(
                 expr=expr,
                 output_fields=[_FIELD_ID],
@@ -534,7 +577,7 @@ class MilvusConnector:
         """
         try:
             collection = self._get_collection()
-            expr = f'{_FIELD_NS} == "{namespace}"'
+            expr = f'{_FIELD_NS} == "{self._lit(self._ns_key(namespace))}"'
             # Retrieve IDs first; Milvus delete is most reliable via PK expression
             results = collection.query(expr=expr, output_fields=[_FIELD_ID])
             if not results:
@@ -570,7 +613,7 @@ class MilvusConnector:
             return True
         try:
             collection = self._get_collection()
-            collection.delete(self.ids_expr(node_ids))
+            collection.delete(self.ids_expr([self._id_key(n) for n in node_ids]))
             collection.flush()
             logger.info(
                 "Deleted %d nodes from namespace '%s'", len(node_ids), namespace
@@ -685,7 +728,7 @@ class MilvusConnector:
         try:
             collection = self._get_collection()
             if namespace is not None:
-                expr = f'{_FIELD_NS} == "{namespace}"'
+                expr = f'{_FIELD_NS} == "{self._lit(self._ns_key(namespace))}"'
                 results = collection.query(expr=expr, output_fields=[_FIELD_ID])
                 return len(results)
             # num_entities is a fast property; may lag slightly after recent inserts
