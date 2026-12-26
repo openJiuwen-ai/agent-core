@@ -73,6 +73,38 @@ def _make_empty_header_xlsx(path: str) -> None:
     wb.close()
 
 
+def _make_xlsx_with_empty_rows(path: str) -> None:
+    """Header + middle/trailing empty rows; data at Excel rows 3 and 5."""
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["Name", "Dept", "Sales"])  # Excel row 1
+    ws.append([None, None, None])  # Excel row 2 — all empty
+    ws.append(["Alice", "Sales", 100])  # Excel row 3
+    ws.append(["", "  ", None])  # Excel row 4 — blank/whitespace
+    ws.append(["Bob", "Tech", 200])  # Excel row 5
+    ws.append([None, None, None])  # Excel row 6 — trailing empty
+    wb.save(path)
+    wb.close()
+
+
+def _make_xlsx_with_leading_empty_rows(path: str) -> None:
+    """Leading empty rows before header; data keeps original Excel row numbers."""
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append([None, None, None])  # Excel row 1 — empty
+    ws.append(["Name", "Dept", "Sales"])  # Excel row 2 — treated as header
+    ws.append([None, None, None])  # Excel row 3 — empty
+    ws.append(["Alice", "Sales", 100])  # Excel row 4
+    wb.save(path)
+    wb.close()
+
+
 # ---------------------------------------------------------------------------
 # _cell_str helper
 # ---------------------------------------------------------------------------
@@ -157,6 +189,20 @@ class TestRowsToDocuments:
         col_doc = next(d for d in docs if d.metadata["source_type"] == "column")
         assert "Column name:" not in col_doc.text
         assert "Alice" in col_doc.text or "30" in col_doc.text
+
+    @staticmethod
+    def test_data_row_numbers_preserve_original_indices():
+        """Explicit data_row_numbers drive row_index and doc_id (e.g. after skipping empties)."""
+        rows = [["Name", "Dept"], ["Alice", "Sales"], ["Bob", "Tech"]]
+        docs = _rows_to_documents(
+            rows, "S", "base", 0, data_row_numbers=[3, 5]
+        )
+        row_docs = sorted(
+            [d for d in docs if d.metadata["source_type"] == "row"],
+            key=lambda d: d.metadata["row_index"],
+        )
+        assert [d.metadata["row_index"] for d in row_docs] == [3, 5]
+        assert [d.id_ for d in row_docs] == ["base_s0_r3", "base_s0_r5"]
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +365,170 @@ class TestExcelParserXlsx:
         parser = ExcelParser()
         with pytest.raises(BaseError, match="does not exist"):
             await parser.parse("/nonexistent/file.xlsx", doc_id="x")
+
+    @pytest.mark.asyncio
+    async def test_parse_bloated_dimension_xlsx(self):
+        """Bloated sheet <dimension> (e.g. A1:XFD1048576) should not hang or emit phantom columns."""
+        import re
+        import zipfile
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            _make_sample_xlsx(path)
+            patched = path + ".patched"
+            with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(patched, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "xl/worksheets/sheet1.xml":
+                        text = data.decode("utf-8")
+                        text = re.sub(
+                            r'<dimension ref="[^"]*"\s*/>',
+                            '<dimension ref="A1:XFD1048576"/>',
+                            text,
+                        )
+                        data = text.encode("utf-8")
+                    zout.writestr(item, data)
+            os.replace(patched, path)
+
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="bloated")
+            row_docs = [d for d in docs if d.metadata.get("source_type") == "row"]
+            col_docs = [d for d in docs if d.metadata.get("source_type") == "column"]
+            assert len(row_docs) == 2
+            assert len(col_docs) == 3
+            assert {d.metadata["column_name"] for d in col_docs} == {"Name", "Dept", "Sales"}
+            row_docs.sort(key=lambda d: d.metadata["row_index"])
+            assert [d.metadata["row_index"] for d in row_docs] == [2, 3]
+            assert [d.id_ for d in row_docs] == ["bloated_s0_r2", "bloated_s0_r3"]
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.asyncio
+    async def test_parse_bloated_dimension_with_far_empty_styled_cells(self):
+        """Empty styled cells far from real data should be trimmed without phantom rows/columns."""
+        import re
+        import zipfile
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            _make_sample_xlsx(path)
+            patched = path + ".patched"
+            with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(patched, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "xl/worksheets/sheet1.xml":
+                        text = data.decode("utf-8")
+                        text = re.sub(
+                            r'<dimension ref="[^"]*"\s*/>',
+                            '<dimension ref="A1:XFD1048576"/>',
+                            text,
+                        )
+                        text = text.replace("</row>", '<c r="XFD1" s="1"/></row>', 1)
+                        extra_row = '<row r="10000"><c r="XFD10000" s="1"/></row>'
+                        text = text.replace("</sheetData>", extra_row + "</sheetData>")
+                        data = text.encode("utf-8")
+                    zout.writestr(item, data)
+            os.replace(patched, path)
+
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="styled")
+            row_docs = [d for d in docs if d.metadata.get("source_type") == "row"]
+            col_docs = [d for d in docs if d.metadata.get("source_type") == "column"]
+            assert len(row_docs) == 2
+            assert len(col_docs) == 3
+            assert {d.metadata["column_name"] for d in col_docs} == {"Name", "Dept", "Sales"}
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.asyncio
+    async def test_parse_empty_sheet_returns_empty_list(self):
+        """Sheet containing only empty/whitespace cells should produce no documents."""
+        from openpyxl import Workbook
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Blank"
+            ws.append([None, "   ", ""])
+            wb.save(path)
+            wb.close()
+
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="blank")
+            assert docs == []
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.asyncio
+    async def test_parse_trailing_empty_header_preserves_data_column(self):
+        """Trimming trailing empty cells must keep columns populated in later data rows."""
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            _make_empty_header_xlsx(path)
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="eh_data")
+            col_docs = [d for d in docs if d.metadata["source_type"] == "column"]
+            assert len(col_docs) == 3
+            col_map = {d.metadata["column_name"]: d.text for d in col_docs}
+            assert "Alice" in col_map["Column 1"]
+            assert "90" in col_map["Score"]
+            assert "pass" in col_map["Column 3"]
+        finally:
+            os.unlink(path)
+
+
+    @pytest.mark.asyncio
+    async def test_parse_preserves_original_row_numbers_with_empty_rows(self):
+        """Skipping all-empty rows must keep Excel row_index / doc_id (not compress)."""
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            _make_xlsx_with_empty_rows(path)
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="gaps")
+            row_docs = sorted(
+                [d for d in docs if d.metadata.get("source_type") == "row"],
+                key=lambda d: d.metadata["row_index"],
+            )
+            col_docs = [d for d in docs if d.metadata.get("source_type") == "column"]
+            assert len(row_docs) == 2
+            assert len(col_docs) == 3
+            assert [d.metadata["row_index"] for d in row_docs] == [3, 5]
+            assert [d.id_ for d in row_docs] == ["gaps_s0_r3", "gaps_s0_r5"]
+            assert "Alice" in row_docs[0].text
+            assert "Bob" in row_docs[1].text
+            # Compressed ids must not appear
+            assert not any(d.id_.endswith("_r2") or d.id_.endswith("_r4") for d in row_docs)
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.asyncio
+    async def test_parse_preserves_row_numbers_with_leading_empty_rows(self):
+        """Leading empty rows skipped for header selection; data keeps true Excel row numbers."""
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+            path = f.name
+        try:
+            _make_xlsx_with_leading_empty_rows(path)
+            parser = ExcelParser()
+            docs = await parser.parse(path, doc_id="lead")
+            row_docs = [d for d in docs if d.metadata.get("source_type") == "row"]
+            assert len(row_docs) == 1
+            assert row_docs[0].metadata["row_index"] == 4
+            assert row_docs[0].id_ == "lead_s0_r4"
+            assert "Alice" in row_docs[0].text
+            col_names = {
+                d.metadata["column_name"]
+                for d in docs
+                if d.metadata.get("source_type") == "column"
+            }
+            assert col_names == {"Name", "Dept", "Sales"}
+        finally:
+            os.unlink(path)
 
 
 # ---------------------------------------------------------------------------
