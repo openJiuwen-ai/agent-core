@@ -11,6 +11,13 @@ from openjiuwen.core.foundation.prompt.assemble.variables.dictable import Dictab
 from openjiuwen.core.foundation.prompt.assemble.variables.variable import Variable
 
 
+class _InputVariable(Variable):
+    """Keep a template input in its original type until the formatter uses it."""
+
+    def update(self, **kwargs):
+        self.value = kwargs[self.name]
+
+
 class PromptAssembler:
     """class for creating prompt based on a given prompt template"""
 
@@ -95,12 +102,9 @@ class PromptAssembler:
             if placeholder in variables:
                 variables[placeholder].name = placeholder
             else:
-                placeholder_str = f"{self.placeholder_prefix}{placeholder}{self.placeholder_suffix}"
-                variables[placeholder] = TextableVariable(
+                variables[placeholder] = _InputVariable(
                     name=placeholder,
-                    text=placeholder_str,
-                    prefix=self.placeholder_prefix,
-                    suffix=self.placeholder_suffix
+                    input_keys=[placeholder],
                 )
         return variables
 
