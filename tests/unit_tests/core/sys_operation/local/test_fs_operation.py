@@ -23,6 +23,7 @@ from filelock import ReadWriteLock, Timeout as FileLockTimeout
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.sys_operation import SysOperationCard, OperationMode, LocalWorkConfig
+from openjiuwen.core.sys_operation.fs import TAIL_CHUNK_SIZE
 from openjiuwen.core.sys_operation.local._async_read_write_lock import (
     HybridAsyncReadWriteLock,
     _ManagedAsyncReadWriteLock,
@@ -212,6 +213,38 @@ async def test_fs_read_tail(sys_op, work_dir):
     assert chunks[-1][1] == True
     # Join chunks and test content
     assert ''.join(line for line, _ in chunks) == "Line 4\nLine 5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+async def test_fs_read_tail_bom_across_chunks(sys_op, work_dir, encoding):
+    """A file signature applies once, even when the requested lines span several reads."""
+    path = Path(work_dir) / "tail.txt"
+    long_line = "x" * TAIL_CHUNK_SIZE + "\r\n"
+    path.write_bytes(("\ufeffskip\n" + long_line + "last").encode(encoding))
+
+    result = await sys_op.fs().read_file(path=str(path), encoding="auto", tail=2)
+    assert result.code == StatusCode.SUCCESS.code
+    assert result.data.content == long_line + "last"
+
+    chunks = []
+    async for chunk in sys_op.fs().read_file_stream(path=str(path), encoding="auto", tail=2):
+        assert chunk.code == StatusCode.SUCCESS.code
+        chunks.append((chunk.data.chunk_content, chunk.data.is_last_chunk))
+    assert chunks == [(long_line, False), ("last", True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["", "\ufeff"])
+async def test_fs_read_tail_utf8_sig_without_initial_bom(sys_op, work_dir, marker):
+    """Do not insert or strip U+FEFF at the start of a noninitial chunk."""
+    path = Path(work_dir) / "embedded.txt"
+    line = "prefix" + marker + "x" * (TAIL_CHUNK_SIZE - len(marker.encode("utf-8")))
+    path.write_bytes(("skip\n" + line).encode("utf-8"))
+
+    result = await sys_op.fs().read_file(path=str(path), encoding="utf-8-sig", tail=1)
+    assert result.code == StatusCode.SUCCESS.code
+    assert result.data.content == line
 
 
 @pytest.mark.asyncio
