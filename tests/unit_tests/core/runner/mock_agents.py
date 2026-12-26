@@ -5,6 +5,10 @@
 """Mock agents for spawn agent testing."""
 
 import asyncio
+import subprocess
+import sys
+import time
+from pathlib import Path
 from typing import Any, AsyncIterator, List, Optional
 
 from openjiuwen.core.session.stream import StreamMode
@@ -144,3 +148,43 @@ class MockShutdownIgnoringAgent(BaseAgent):
     ) -> AsyncIterator[Any]:
         await asyncio.sleep(self._duration)
         yield {"result": "should_not_reach_here"}
+
+
+class MockTreeSpawningAgent(BaseAgent):
+    """Mock agent that starts a long-lived grandchild process, reports its PID and then blocks.
+
+    The blocking sleep keeps the child event loop busy, so the agent cannot answer the
+    shutdown protocol and the parent has to end the tree through its forced path.
+    """
+
+    def __init__(self, pid_file: str, duration: float = 60.0):
+        card = AgentCard(id="mock_tree_spawning_agent")
+        super().__init__(card)
+        self._pid_file = pid_file
+        self._duration = duration
+
+    def configure(self, config) -> "MockTreeSpawningAgent":
+        return self
+
+    async def invoke(
+        self,
+        inputs: Any,
+        session: Session | None = None,
+    ) -> Any:
+        grandchild = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        Path(self._pid_file).write_text(str(grandchild.pid))
+        time.sleep(self._duration)
+        return {"grandchild_pid": grandchild.pid}
+
+    async def stream(
+        self,
+        inputs: Any,
+        session: Session | None = None,
+        stream_modes: Optional[List[StreamMode]] = None,
+    ) -> AsyncIterator[Any]:
+        yield await self.invoke(inputs, session)

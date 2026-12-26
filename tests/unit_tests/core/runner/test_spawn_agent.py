@@ -4,6 +4,8 @@
 
 import asyncio
 import importlib
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,7 +24,13 @@ from tests.unit_tests.core.runner.mock_agents import (
     MockStreamingAgent,
     MockLongRunningAgent,
     MockShutdownIgnoringAgent,
+    MockTreeSpawningAgent,
 )
+from tests.unit_tests.core.runner.process_tree_support import kill_if_running, process_is_running
+
+# A spawned agent imports the whole SDK before it can report anything; give it room on a busy host.
+_GRANDCHILD_PID_TIMEOUT = 60.0
+_GRANDCHILD_PID_POLL_INTERVAL = 0.05
 
 
 def _class_agent_config(agent_cls: type, **init_kwargs: Any) -> ClassAgentSpawnConfig:
@@ -31,6 +39,17 @@ def _class_agent_config(agent_cls: type, **init_kwargs: Any) -> ClassAgentSpawnC
         agent_class=agent_cls.__name__,
         init_kwargs=init_kwargs,
     )
+
+
+async def _wait_for_grandchild_pid(pid_file: Path) -> int:
+    """Wait until the spawned agent reports the PID of the process it started."""
+    for _ in range(int(_GRANDCHILD_PID_TIMEOUT / _GRANDCHILD_PID_POLL_INTERVAL)):
+        if pid_file.exists():
+            reported = pid_file.read_text().strip()
+            if reported:
+                return int(reported)
+        await asyncio.sleep(_GRANDCHILD_PID_POLL_INTERVAL)
+    raise AssertionError(f"Spawned agent did not report its grandchild PID in {pid_file}")
 
 
 class _DummyHandle:
@@ -382,3 +401,53 @@ class TestForceKillOnTimeout:
         assert result is False
         assert not handle.is_alive
         assert handle.exit_code is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+class TestForceKillReclaimsProcessTree:
+    """The force paths end the processes a spawned agent started, not only the agent process."""
+
+    async def _spawn_tree(self, runner, tmp_path: Path) -> tuple[Any, int]:
+        pid_file = tmp_path / "grandchild.pid"
+        handle = await runner.spawn_agent(
+            agent_config=_class_agent_config(MockTreeSpawningAgent, pid_file=str(pid_file)),
+            inputs={"query": "test"},
+        )
+        try:
+            return handle, await _wait_for_grandchild_pid(pid_file)
+        except BaseException:
+            # A missing report must not leave the agent and its grandchild behind.
+            await handle.force_kill()
+            raise
+
+    async def test_force_kill_terminates_grandchild(self, runner, tmp_path):
+        handle, grandchild_pid = await self._spawn_tree(runner, tmp_path)
+        try:
+            assert handle.is_alive
+            assert process_is_running(grandchild_pid)
+
+            await handle.force_kill()
+
+            assert not handle.is_alive
+            assert not process_is_running(grandchild_pid)
+        finally:
+            kill_if_running(grandchild_pid)
+            if handle.is_alive:
+                await handle.force_kill()
+
+    async def test_shutdown_timeout_terminates_grandchild(self, runner, tmp_path):
+        handle, grandchild_pid = await self._spawn_tree(runner, tmp_path)
+        try:
+            assert handle.is_alive
+            assert process_is_running(grandchild_pid)
+
+            graceful = await handle.shutdown(timeout=0.5)
+
+            assert graceful is False
+            assert not handle.is_alive
+            assert not process_is_running(grandchild_pid)
+        finally:
+            kill_if_running(grandchild_pid)
+            if handle.is_alive:
+                await handle.force_kill()
