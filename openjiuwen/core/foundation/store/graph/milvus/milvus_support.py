@@ -282,10 +282,12 @@ class MilvusGraphStore(GraphStore):
             collection,
             ranker_config,
             skip_ranking=False,
+            query_embedding=query_embedding,
             expr=expr,
             output_fields=output_fields,
             language=language,
             reranker=reranker,
+            min_score=min_score,
         )
 
         output_dict[collection] = results
