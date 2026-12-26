@@ -12,6 +12,11 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.memory.lite.config import create_memory_settings
+from openjiuwen.core.memory.lite.dpapi_storage import (
+    is_dpapi_enabled,
+    protected_path,
+    read_protected_markdown,
+)
 from openjiuwen.core.memory.lite.memory_tool_context import MemoryToolContext
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, InvokeInputs
 from openjiuwen.core.memory.lite.memory_tools import (
@@ -196,7 +201,10 @@ class MemoryRail(DeepAgentRail):
         Returns:
             Combined content of recent daily memory files, or None.
         """
-        if not self.workspace or not self.sys_operation:
+        if not self.workspace:
+            return None
+        secure = is_dpapi_enabled(self._tool_ctx.settings if self._tool_ctx else None)
+        if not self.sys_operation and not secure:
             return None
 
         memory_dir = self.workspace.get_node_path("memory")
@@ -222,14 +230,16 @@ class MemoryRail(DeepAgentRail):
         for date_str in dates:
             filename = f"{date_str}.md"
             filepath = os.path.join(daily_memory_dir, filename)
-            if not os.path.isfile(filepath):
+            if not os.path.isfile(filepath) and not (secure and os.path.isfile(protected_path(filepath))):
                 continue
             try:
-                result = await self.sys_operation.fs().read_file(filepath)
-                if result.data is not None:
-                    content = (result.data.content or "").strip()
-                    if content:
-                        parts.append(f"## {date_str}\n\n{content}")
+                if secure:
+                    content = read_protected_markdown(filepath, str(memory_dir)).strip()
+                else:
+                    result = await self.sys_operation.fs().read_file(filepath)
+                    content = (result.data.content or "").strip() if result.data is not None else ""
+                if content:
+                    parts.append(f"## {date_str}\n\n{content}")
             except Exception as e:
                 logger.warning(
                     f"[MemoryRail] Failed to read daily memory "

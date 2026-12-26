@@ -9,6 +9,11 @@ import math
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 
 from .types import MemoryChunk
+from .dpapi_storage import (
+    DPAPI_SUFFIX,
+    protected_markdown_to_logical_path,
+    read_protected_markdown,
+)
 
 if TYPE_CHECKING:
     from openjiuwen.harness.workspace.workspace import Workspace
@@ -33,67 +38,71 @@ def ensure_dir(path: str) -> None:
 def list_memory_files(
     workspace: "Workspace",
     extra_paths: Optional[List[str]] = None,
-    node_name: str = "memory"
+    node_name: str = "memory",
+    secure: bool = False,
 ) -> List[str]:
-    """List all memory files in workspace.
-    
-    Args:
-        workspace: Workspace instance.
-        extra_paths: Extra paths to include.
-        node_name: Workspace node name (e.g. "memory" or "coding_memory").
-    
-    Returns:
-        List of absolute paths to memory files.
-    """
+    """List logical Markdown paths, including secure copies without plaintext siblings."""
     files = []
     extra_paths = extra_paths or []
-    
+
+    def logical_name(filename: str) -> Optional[str]:
+        if secure:
+            return protected_markdown_to_logical_path(filename)
+        return filename if filename.endswith(".md") else None
+
+    def add_directory(directory: str) -> None:
+        if not os.path.isdir(directory):
+            return
+        for filename in os.listdir(directory):
+            mapped_name = logical_name(filename)
+            if not mapped_name:
+                continue
+            candidate = os.path.join(directory, mapped_name)
+            if os.path.isfile(candidate) or (secure and os.path.isfile(candidate + DPAPI_SUFFIX)):
+                files.append(candidate)
+
     memory_dir = workspace.get_node_path(node_name)
     if memory_dir and os.path.isdir(memory_dir):
-        for f in os.listdir(memory_dir):
-            if f.endswith(".md"):
-                filepath = os.path.join(memory_dir, f)
-                if os.path.isfile(filepath):
-                    files.append(filepath)
-        
+        add_directory(memory_dir)
         daily_rel = workspace.get_directory("daily_memory")
         if daily_rel:
-            daily_memory_dir = os.path.join(memory_dir, daily_rel)
-            if os.path.isdir(daily_memory_dir):
-                for f in os.listdir(daily_memory_dir):
-                    if f.endswith(".md"):
-                        filepath = os.path.join(daily_memory_dir, f)
-                        if os.path.isfile(filepath):
-                            files.append(filepath)
-    
+            add_directory(os.path.join(memory_dir, daily_rel))
+
     user_md_path = workspace.get_node_path("USER.md")
-    if user_md_path and os.path.isfile(user_md_path):
-        files.append(str(user_md_path))
-    
+    if user_md_path:
+        if os.path.isfile(user_md_path):
+            files.append(str(user_md_path))
+        elif secure:
+            if os.path.isfile(str(user_md_path) + DPAPI_SUFFIX):
+                files.append(str(user_md_path))
+
     for extra in extra_paths:
-        if memory_dir:
-            full_path = os.path.join(memory_dir, extra)
-        else:
-            full_path = extra
+        full_path = os.path.join(memory_dir, extra) if memory_dir else extra
         if os.path.isfile(full_path) and full_path.endswith(".md"):
             files.append(full_path)
+        elif secure and os.path.isfile(full_path + DPAPI_SUFFIX) and full_path.endswith(".md"):
+            files.append(full_path)
         elif os.path.isdir(full_path):
-            for f in os.listdir(full_path):
-                if f.endswith(".md"):
-                    filepath = os.path.join(full_path, f)
-                    if os.path.isfile(filepath):
-                        files.append(filepath)
-    
+            add_directory(full_path)
+
     return sorted(set(files))
 
 
-async def build_file_entry(abs_path: str, workspace_dir: str) -> Dict[str, Any]:
-    """Build file entry for indexing."""
-    stat = os.stat(abs_path)
-    
-    with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
-        content = f.read()
-    
+async def build_file_entry(
+    abs_path: str,
+    workspace_dir: str,
+    secure: bool = False,
+    storage_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build file entry for indexing, reading only ciphertext in secure mode."""
+    if secure:
+        content = read_protected_markdown(abs_path, storage_root or workspace_dir)
+        stat = os.stat(abs_path + DPAPI_SUFFIX)
+    else:
+        stat = os.stat(abs_path)
+        with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+
     content_hash = hash_text(content)
     
     return {

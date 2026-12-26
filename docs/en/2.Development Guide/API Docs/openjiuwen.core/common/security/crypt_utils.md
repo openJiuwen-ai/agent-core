@@ -245,3 +245,26 @@ decrypt_memory_if_needed(key, ciphertext) ->
   crypt.decrypt(key, ciphertext) -> return plaintext string
   Decryption exception -> log warning -> return ciphertext
 ```
+
+---
+
+## Related: Windows DPAPI bytes API
+
+Windows callers that do not need the crypt registry can use `openjiuwen.core.common.security.windows_dpapi` directly:
+
+```python
+from openjiuwen.core.common.security.windows_dpapi import protect_data, unprotect_data
+
+ciphertext = protect_data(
+    b"plaintext",
+    context="my-application",
+    optional_entropy=b"record-specific context",
+)
+plaintext = unprotect_data(
+    ciphertext,
+    context="my-application",
+    optional_entropy=b"record-specific context",
+)
+```
+
+Both functions accept and return `bytes`, use CurrentUser scope, and forbid system UI. `context` is a description verified during decryption. `optional_entropy` binds the bytes to caller-specific record context and must be identical when decrypting. Non-Windows platforms, Windows API failures, and description or entropy mismatches raise an explicit `DPAPIError` subclass; neither function returns plaintext input or falls back to another format.

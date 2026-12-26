@@ -10,6 +10,13 @@ from typing import Any, Dict, Optional, TYPE_CHECKING
 
 from openjiuwen.core.common.logging import memory_logger as logger
 from openjiuwen.core.memory.lite.memory_tool_context import MemoryToolContext
+from openjiuwen.core.memory.lite.dpapi_storage import (
+    is_dpapi_enabled,
+    protected_path,
+    read_protected_markdown,
+    read_protected_markdown_snapshot,
+    write_protected_markdown,
+)
 
 if TYPE_CHECKING:
     from openjiuwen.harness.workspace.workspace import Workspace
@@ -36,6 +43,28 @@ def validate_memory_path(path: str, workspace: "Workspace") -> tuple[bool, str]:
     if resolved_path is None:
         return (False, f"Cannot resolve path: {path}")
     return (True, str(resolved_path))
+
+
+def _secure_storage_enabled(ctx: Optional[MemoryToolContext]) -> bool:
+    return is_dpapi_enabled(ctx.settings if ctx else None)
+
+
+def _memory_root(workspace: "Workspace", resolved_path: str) -> str:
+    if os.path.basename(resolved_path) == "USER.md":
+        return str(workspace.root_path)
+    return str(workspace.get_node_path("memory"))
+
+
+def _schedule_secure_sync(ctx: Optional[MemoryToolContext], path: str) -> None:
+    if not _secure_storage_enabled(ctx):
+        return
+    if not ctx:
+        return
+    if not ctx.manager:
+        return
+    if ctx.manager.closed:
+        return
+    ctx.manager.schedule_watch_sync(path, "write")
 
 
 async def memory_search_with_context(
@@ -134,6 +163,25 @@ async def write_memory_with_context(
         if not is_valid:
             return {"success": False, "path": path, "error": result}
         resolved_path = result
+        if _secure_storage_enabled(ctx):
+            root = _memory_root(ws, resolved_path)
+            file_existed = os.path.exists(resolved_path) or os.path.isfile(protected_path(resolved_path))
+            write_protected_markdown(
+                resolved_path,
+                root,
+                content,
+                append=append,
+                prepend_newline=append,
+            )
+            logger.info(f"{'Appended to' if append else 'Wrote'} protected file: {resolved_path}")
+            _schedule_secure_sync(ctx, resolved_path)
+            return {
+                "success": True,
+                "path": resolved_path,
+                "fullPath": resolved_path,
+                "appended": append,
+                "fileExisted": file_existed,
+            }
         sys_op = ctx.sys_operation if ctx else None
         if sys_op:
             write_result = await sys_op.fs().write_file(
@@ -174,23 +222,45 @@ async def edit_memory_with_context(
             return {"success": False, "path": path, "error": result}
         resolved_path = result
         sys_op = ctx.sys_operation if ctx else None
-        if sys_op:
+        expected_protected_sha256 = None
+        if _secure_storage_enabled(ctx):
+            content, expected_protected_sha256 = read_protected_markdown_snapshot(
+                resolved_path, _memory_root(ws, resolved_path)
+            )
+        elif sys_op:
             read_result = await sys_op.fs().read_file(resolved_path)
             content = read_result.data.content
-            if old_text not in content:
-                return {
-                    "success": False,
-                    "path": path,
-                    "error": "old_text not found in file. Use read_memory tool to check exact content.",
-                }
-            occurrences = content.count(old_text)
-            if occurrences > 1:
-                return {
-                    "success": False,
-                    "path": path,
-                    "error": f"old_text appears {occurrences} times in file. Be more specific.",
-                }
-            new_content = content.replace(old_text, new_text, 1)
+        else:
+            logger.error("Edit failed, no available sys_operation")
+            return {
+                "success": False,
+                "path": path,
+                "error": "Edit failed, no available sys_operation.",
+            }
+
+        if old_text not in content:
+            return {
+                "success": False,
+                "path": path,
+                "error": "old_text not found in file. Use read_memory tool to check exact content.",
+            }
+        occurrences = content.count(old_text)
+        if occurrences > 1:
+            return {
+                "success": False,
+                "path": path,
+                "error": f"old_text appears {occurrences} times in file. Be more specific.",
+            }
+        new_content = content.replace(old_text, new_text, 1)
+        if _secure_storage_enabled(ctx):
+            write_protected_markdown(
+                resolved_path,
+                _memory_root(ws, resolved_path),
+                new_content,
+                expected_protected_sha256=expected_protected_sha256,
+            )
+            _schedule_secure_sync(ctx, resolved_path)
+        else:
             await sys_op.fs().write_file(
                 resolved_path,
                 content=new_content,
@@ -198,18 +268,12 @@ async def edit_memory_with_context(
                 prepend_newline=False,
                 append_newline=False,
             )
-            logger.info(f"Edited file: {resolved_path}")
-            return {
-                "success": True,
-                "path": resolved_path,
-                "replaced": old_text,
-                "new_text": new_text,
-            }
-        logger.error("Edit failed, no available sys_operation")
+        logger.info(f"Edited file: {resolved_path}")
         return {
-            "success": False,
-            "path": path,
-            "error": "Edit failed, no available sys_operation.",
+            "success": True,
+            "path": resolved_path,
+            "replaced": old_text,
+            "new_text": new_text,
         }
     except Exception as e:
         logger.error(f"Edit failed: {e}")
@@ -258,15 +322,19 @@ async def read_memory_with_context(
         if not is_valid:
             return {"success": False, "path": path, "content": "", "error": result}
         full_path = result
-        sys_op = ctx.sys_operation if ctx else None
-        if not sys_op:
-            logger.error("Read memory failed, no available sys_operation")
-            return {"success": False, "path": path, "error": "Read failed, no available sys_operation."}
-        read_result = await sys_op.fs().read_file(
-            full_path,
-            line_range=_line_range_to_fs_read(offset, limit),
-        )
-        line_list = (read_result.data.content or "").split("\n")
+        if _secure_storage_enabled(ctx):
+            content = read_protected_markdown(full_path, _memory_root(ws, full_path))
+            line_list = content.split("\n") if content else []
+        else:
+            sys_op = ctx.sys_operation if ctx else None
+            if not sys_op:
+                logger.error("Read memory failed, no available sys_operation")
+                return {"success": False, "path": path, "error": "Read failed, no available sys_operation."}
+            read_result = await sys_op.fs().read_file(
+                full_path,
+                line_range=_line_range_to_fs_read(offset, limit),
+            )
+            line_list = (read_result.data.content or "").split("\n")
         body, n_total, start_idx, end_idx, truncated = _view_lines(
             line_list, offset, limit
         )

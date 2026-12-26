@@ -12,6 +12,26 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict, Any, Set, TYPE_CHECKING
 from dataclasses import dataclass
 from openjiuwen.core.common.logging import memory_logger as logger
+from .types import MemoryChunk
+from .internal import (
+    ensure_dir, list_memory_files, build_file_entry, chunk_markdown,
+    hash_text, build_fts_query, bm25_rank_to_score, split_query_tokens
+)
+from .embeddings import EmbeddingProvider, create_embedding_provider
+from .config import MemorySettings
+from .dpapi_storage import (
+    DPAPI_SUFFIX,
+    MemoryStorageConflictError,
+    MemoryStorageWriteError,
+    coding_memory_storage_root,
+    is_dpapi_enabled,
+    open_dpapi_database,
+    read_protected_markdown,
+)
+
+if TYPE_CHECKING:
+    from openjiuwen.core.sys_operation.sys_operation import SysOperation
+    from openjiuwen.harness.workspace.workspace import Workspace
 
 
 @contextlib.contextmanager
@@ -78,19 +98,6 @@ def _cross_process_lock(lock_path: str, timeout: float = 30.0):
             except Exception as e:
                 logger.debug(f"Failed to release rebuild lock: {e}")
         os.close(fd)
-
-if TYPE_CHECKING:
-    from openjiuwen.core.sys_operation.sys_operation import SysOperation
-    from openjiuwen.harness.workspace.workspace import Workspace
-
-from .types import MemoryChunk
-from .internal import (
-    ensure_dir, list_memory_files, build_file_entry, chunk_markdown,
-    hash_text, build_fts_query, bm25_rank_to_score, is_memory_path,
-    split_query_tokens
-)
-from .embeddings import EmbeddingProvider, create_embedding_provider
-from .config import MemorySettings
 
 META_KEY = "memory_index_meta_v1"
 SNIPPET_MAX_CHARS = 700
@@ -233,6 +240,12 @@ class MemoryIndexManager:
         self.node_name = node_name
         self.memory_dir = str(workspace.get_node_path(node_name)) if workspace.get_node_path(node_name) else ""
         self.settings = settings
+        self.dpapi_enabled = is_dpapi_enabled(settings)
+        self.storage_root = (
+            coding_memory_storage_root(str(workspace.root_path), self.memory_dir)
+            if node_name == "coding_memory"
+            else self.memory_dir
+        )
 
         self.db: Optional[sqlite3.Connection] = None
         self.db_path: str = ""
@@ -291,14 +304,15 @@ class MemoryIndexManager:
         """
         node_path = params.workspace.get_node_path(params.node_name)
         memory_dir = str(node_path) if node_path else ""
-        cache_key = f"{params.agent_id}:{params.node_name}:{memory_dir}"
+        settings = params.settings or MemorySettings()
+        storage_mode = "dpapi" if is_dpapi_enabled(settings) else "plain"
+        cache_key = f"{params.agent_id}:{params.node_name}:{memory_dir}:{storage_mode}"
 
         if cache_key in INDEX_CACHE:
             manager = INDEX_CACHE[cache_key]
             if not manager.closed:
                 return manager
 
-        settings = params.settings or MemorySettings()
         manager = cls(params.agent_id, params.workspace, settings, params.node_name)
         manager.embedding_config = params.embedding_config
         manager.sys_operation = params.sys_operation
@@ -309,6 +323,8 @@ class MemoryIndexManager:
             return manager
         except Exception as e:
             logger.error(f"Failed to initialize memory manager: {e}")
+            if manager.dpapi_enabled:
+                raise
             return None
 
     async def initialize(self) -> None:
@@ -319,7 +335,10 @@ class MemoryIndexManager:
             self._event_loop = None
 
         self.db_path = self._resolve_db_path()
-        self.db = _open_database(self.db_path)
+        if self.dpapi_enabled:
+            self.db = open_dpapi_database(self.db_path, self.storage_root)
+        else:
+            self.db = _open_database(self.db_path)
         self._ensure_schema()
         await self._initialize_provider()
         await self._load_vector_extension()
@@ -634,7 +653,7 @@ class MemoryIndexManager:
             return False
         if not row or not row["sql"]:
             return False
-        return "tokenize=trigram" not in row["sql"].lower()
+        return "trigram" not in row["sql"].lower()
 
     async def _initialize_provider(self) -> None:
         """Initialize embedding provider."""
@@ -736,8 +755,16 @@ class MemoryIndexManager:
                     if not event.is_directory and self.manager.watcher_initialized:
                         self._handle_change(event.src_path, "deleted")
 
+                def on_moved(self, event):
+                    if not event.is_directory and self.manager.watcher_initialized:
+                        self._handle_change(event.dest_path, "moved")
+
                 def _handle_change(self, path: str, event_type: str):
-                    if path.endswith(".md"):
+                    if self.manager.dpapi_enabled and path.endswith(DPAPI_SUFFIX):
+                        logical_path = path[:-len(DPAPI_SUFFIX)]
+                        if logical_path.endswith(".md"):
+                            self.manager.schedule_watch_sync(logical_path, event_type)
+                    elif path.endswith(".md") and not self.manager.dpapi_enabled:
                         self.manager.schedule_watch_sync(path, event_type)
 
             watch_paths = set()
@@ -845,15 +872,46 @@ class MemoryIndexManager:
         self._interval_timer = asyncio.create_task(interval_sync())
         logger.info(f"Interval sync enabled: every {minutes} minutes")
 
+    async def _reload_secure_database(self) -> None:
+        """Replace a stale or failed connection with the latest durable image."""
+        if not self.dpapi_enabled:
+            return
+        if self.db:
+            self.db.close()
+        self.db = open_dpapi_database(self.db_path, self.storage_root)
+        self.vector_available = False
+        self.vector_dims = None
+        self.fts_available = False
+        self._ensure_schema()
+        await self._load_vector_extension()
+        self.dirty = True
+
+    async def _refresh_secure_database(self) -> None:
+        if self.dpapi_enabled and self.db and self.db.disk_changed():
+            await self._reload_secure_database()
+
     async def sync(
             self,
             reason: Optional[str] = None,
             force: bool = False
     ) -> None:
-        """Synchronize memory index."""
+        """Synchronize memory index, recovering stale secure connections explicitly."""
         if self.closed:
             return
 
+        for attempt in range(2):
+            try:
+                await self._refresh_secure_database()
+                await self._sync_once(reason=reason, force=force)
+                return
+            except (MemoryStorageConflictError, MemoryStorageWriteError) as exc:
+                if not self.dpapi_enabled or attempt >= 1:
+                    raise
+                logger.warning(f"Reloading protected memory after storage failure: {exc}")
+                await self._reload_secure_database()
+                force = True
+
+    async def _sync_once(self, reason: Optional[str], force: bool) -> None:
         needs_full_reindex = force or await self._should_full_reindex()
 
         if needs_full_reindex:
@@ -865,10 +923,10 @@ class MemoryIndexManager:
 
         if "memory" in self.settings.sources and self.dirty:
             await self._sync_memory_files()
-            self.dirty = False
 
         if "sessions" in self.settings.sources:
             await self._sync_session_files()
+        self.dirty = False
 
     async def _should_full_reindex(self) -> bool:
         """Check if full reindex is needed."""
@@ -920,7 +978,6 @@ class MemoryIndexManager:
         """
         if "memory" in self.settings.sources:
             await self._sync_memory_files(force=True)
-            self.dirty = False
 
         if "sessions" in self.settings.sources:
             await self._sync_session_files(force=True)
@@ -939,6 +996,7 @@ class MemoryIndexManager:
             meta["vectorDims"] = self.vector_dims
 
         self._write_meta(meta)
+        self.dirty = False
 
     async def _sync_memory_files(self, force: bool = False) -> None:
         """Sync memory files.
@@ -951,7 +1009,7 @@ class MemoryIndexManager:
         get re-embedded under the new model/dims. This is the intended meaning
         of "re-index already-indexed files on vector config switch" — not skip.
         """
-        files = list_memory_files(self.workspace, node_name=self.node_name)
+        files = list_memory_files(self.workspace, node_name=self.node_name, secure=self.dpapi_enabled)
 
         logger.debug(f"Syncing {len(files)} memory files (force={force})")
 
@@ -959,7 +1017,12 @@ class MemoryIndexManager:
 
         for filepath in files:
             base_dir = self._get_base_dir_for_file(filepath)
-            entry = await build_file_entry(filepath, base_dir)
+            entry = await build_file_entry(
+                filepath,
+                base_dir,
+                secure=self.dpapi_enabled,
+                storage_root=self._get_storage_root_for_file(filepath),
+            )
             active_paths.add(entry["path"])
 
             if not force:
@@ -985,6 +1048,12 @@ class MemoryIndexManager:
         if user_md_path and os.path.normpath(filepath) == os.path.normpath(str(user_md_path)):
             return str(self.workspace.root_path)
         return self.memory_dir
+
+    def _get_storage_root_for_file(self, filepath: str) -> str:
+        user_md_path = self.workspace.get_node_path("USER.md")
+        if user_md_path and os.path.normpath(filepath) == os.path.normpath(str(user_md_path)):
+            return str(self.workspace.root_path)
+        return self.storage_root
 
     async def _sync_session_files(self, force: bool = False) -> None:
         """Sync session transcript files.
@@ -1028,11 +1097,16 @@ class MemoryIndexManager:
     async def _index_file(self, entry: Dict[str, Any], source: str) -> None:
         """Index a single file."""
         try:
-            if self.sys_operation:
+            if self.dpapi_enabled and source == "memory":
+                content = read_protected_markdown(
+                    entry["absPath"], self._get_storage_root_for_file(entry["absPath"])
+                )
+            elif self.sys_operation:
                 read_result = await self.sys_operation.fs().read_file(entry["absPath"])
                 content = read_result.data.content
             else:
                 logger.error("no available sys_operation when _index_file")
+                raise RuntimeError("no available sys_operation when _index_file")
             chunks = chunk_markdown(content, self.settings.chunking)
 
             # Before deleting the old chunks, drop their vector rows too —
@@ -1074,6 +1148,8 @@ class MemoryIndexManager:
         except Exception as e:
             logger.error(f"Failed to index file {entry['path']}: {e}")
             self.db.rollback()
+            if self.dpapi_enabled:
+                raise
 
     async def _index_chunk(
             self,
@@ -1150,6 +1226,8 @@ class MemoryIndexManager:
         except Exception as e:
             logger.error(f"Failed to remove file from index: {e}")
             self.db.rollback()
+            if self.dpapi_enabled:
+                raise
 
     async def _get_embedding(self, text: str) -> Optional[List[float]]:
         """Get embedding for text (with caching)."""
@@ -1200,7 +1278,9 @@ class MemoryIndexManager:
         """
         opts = opts or {}
 
-        if self.settings.sync.get("onSearch", True) and self.dirty:
+        if self.dpapi_enabled:
+            await self.sync(reason="search")
+        elif self.settings.sync.get("onSearch", True) and self.dirty:
             try:
                 await self.sync(reason="search")
             except Exception as e:
@@ -1540,6 +1620,21 @@ class MemoryIndexManager:
         else:
             full_path = os.path.join(self.memory_dir, rel_path)
 
+        if self.dpapi_enabled:
+            content = read_protected_markdown(full_path, self._get_storage_root_for_file(full_path))
+            all_lines = content.split("\n") if content else []
+            total_lines = len(all_lines)
+            start = max(0, from_line - 1) if from_line is not None else 0
+            end = total_lines if lines is None else min(total_lines, start + lines)
+            content_lines = all_lines[start:end]
+            return {
+                "path": rel_path,
+                "text": "\n".join(content_lines),
+                "totalLines": total_lines,
+                "fromLine": from_line or 1,
+                "toLine": (from_line or 1) + len(content_lines) - 1
+            }
+
         if self.sys_operation:
             line_range = None
             if from_line is not None and lines is not None:
@@ -1661,7 +1756,8 @@ class MemoryIndexManager:
         if self.db:
             self.db.close()
 
-        cache_key = f"{self.agent_id}:{self.node_name}:{self.memory_dir}"
+        storage_mode = "dpapi" if self.dpapi_enabled else "plain"
+        cache_key = f"{self.agent_id}:{self.node_name}:{self.memory_dir}:{storage_mode}"
         if cache_key in INDEX_CACHE:
             del INDEX_CACHE[cache_key]
 

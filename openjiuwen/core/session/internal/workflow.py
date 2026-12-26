@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 import uuid
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from openjiuwen.core.session.config.base import Config
@@ -59,6 +60,14 @@ class WorkflowSession(BaseSession):
 
     def state(self) -> State:
         return self._state
+
+    def snapshot_state(self) -> State:
+        """Return an independent state snapshot for atomic checkpoint recovery."""
+        return deepcopy(self._state)
+
+    def restore_state_snapshot(self, snapshot: State) -> None:
+        """Restore a snapshot, including states and updates that are empty dictionaries."""
+        self._state = snapshot
 
     def tracer(self) -> Any:
         return self._tracer
@@ -149,6 +158,14 @@ class NodeSession(BaseSession):
 
     def state(self) -> State:
         return self._state
+
+    def snapshot_state(self) -> State:
+        """Return an independent state snapshot for atomic checkpoint recovery."""
+        return deepcopy(self._state)
+
+    def restore_state_snapshot(self, snapshot: State) -> None:
+        """Restore a snapshot, including states and updates that are empty dictionaries."""
+        self._state = snapshot
 
     def config(self) -> Config:
         return self._session.config()
