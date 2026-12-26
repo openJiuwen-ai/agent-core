@@ -15,8 +15,14 @@ from openjiuwen.core.controller.modules.task_scheduler import (
     TaskExecutorDependencies,
     TaskScheduler,
 )
-from openjiuwen.core.controller.schema import Task, TaskStatus, EventType, ControllerOutputChunk, \
-    ControllerOutputPayload, TextDataFrame
+from openjiuwen.core.controller.schema import (
+    ControllerOutputChunk,
+    ControllerOutputPayload,
+    EventType,
+    Task,
+    TaskStatus,
+    TextDataFrame,
+)
 from openjiuwen.core.session.agent import Session
 
 
@@ -114,8 +120,7 @@ def _completion_chunks(session):
     return [
         call.args[0]
         for call in session.write_stream.call_args_list
-        if call.args
-        and getattr(getattr(call.args[0], "payload", None), "type", None) == "all_tasks_processed"
+        if call.args and getattr(getattr(call.args[0], "payload", None), "type", None) == "all_tasks_processed"
     ]
 
 
@@ -237,8 +242,7 @@ def _failed_chunks(session):
     return [
         call.args[0]
         for call in session.write_stream.call_args_list
-        if call.args
-        and getattr(getattr(call.args[0], "payload", None), "type", None) == EventType.TASK_FAILED
+        if call.args and getattr(getattr(call.args[0], "payload", None), "type", None) == EventType.TASK_FAILED
     ]
 
 
@@ -298,15 +302,19 @@ async def test_publish_failure_after_completion_keeps_terminal_status(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("event_type", "failure_kind"), [
-    (EventType.TASK_COMPLETION, "handler"),
-    (EventType.TASK_INTERACTION, "handler"),
-    (EventType.TASK_INTERACTION, "construction"),
-    (EventType.TASK_COMPLETION, "spawn"),
-    (EventType.TASK_COMPLETION, "cleanup"),
-])
+@pytest.mark.parametrize(
+    ("event_type", "failure_kind"),
+    [
+        (EventType.TASK_COMPLETION, "handler"),
+        (EventType.TASK_INTERACTION, "handler"),
+        (EventType.TASK_INTERACTION, "construction"),
+        (EventType.TASK_COMPLETION, "spawn"),
+        (EventType.TASK_COMPLETION, "cleanup"),
+    ],
+)
 async def test_terminal_handler_failure_resolves_real_harness_future(
-    event_type: EventType, failure_kind: str,
+    event_type: EventType,
+    failure_kind: str,
 ) -> None:
     """A failed terminal callback must deliver an error without changing task outcome."""
     from openjiuwen.core.controller.modules.event_queue import EventQueue
@@ -349,22 +357,36 @@ async def test_terminal_handler_failure_resolves_real_harness_future(
         card=MagicMock(id="agent-1"),
     )
     from openjiuwen.harness.tools import SESSION_SPAWN_TASK_TYPE
+
     task_type = SESSION_SPAWN_TASK_TYPE if failure_kind == "spawn" else "test"
     if failure_kind == "cleanup":
         scheduler._prune_session_finished = AsyncMock(side_effect=RuntimeError("cleanup failed"))
-    task = Task(session_id=session.get_session_id(), task_id="terminal-task", task_type=task_type,
-                status=TaskStatus.SUBMITTED,
-                input_required_fields=None if failure_kind == "construction" else {"answer": "string"})
+    task = Task(
+        session_id=session.get_session_id(),
+        task_id="terminal-task",
+        task_type=task_type,
+        status=TaskStatus.SUBMITTED,
+        input_required_fields=None if failure_kind == "construction" else {"answer": "string"},
+    )
     await manager.add_task(task)
     dependencies = TaskExecutorDependencies(
-        config=config, ability_manager=MagicMock(), context_engine=MagicMock(), task_manager=manager, event_queue=queue,
+        config=config,
+        ability_manager=MagicMock(),
+        context_engine=MagicMock(),
+        task_manager=manager,
+        event_queue=queue,
     )
 
     class Executor(_GatedCompletingExecutor):
         async def execute_ability(self, task_id: str, session: object):
-            yield ControllerOutputChunk(index=0, type="controller_output", payload=ControllerOutputPayload(
-                type=event_type, data=[TextDataFrame(type="text", text="done")],
-            ))
+            yield ControllerOutputChunk(
+                index=0,
+                type="controller_output",
+                payload=ControllerOutputPayload(
+                    type=event_type,
+                    data=[TextDataFrame(type="text", text="done")],
+                ),
+            )
 
     executor = Executor(dependencies, asyncio.Event())
     scheduler.task_executor_registry.add_task_executor(task_type, lambda _: executor)
@@ -452,3 +474,197 @@ async def test_executor_close_failure_preserves_task_outcome(event_type: EventTy
     assert published_event.event_type == event_type
     assert published_event.task.status == final_status
     assert (await task_manager.get_task())[0].status == final_status
+
+
+class _PausableHangingExecutor(TaskExecutor):
+    """Executor that can pause and whose execution hangs until cancelled."""
+
+    def __init__(self, dependencies, pause_gate):
+        super().__init__(dependencies)
+        self._pause_gate = pause_gate
+
+    async def execute_ability(self, task_id, session):
+        await asyncio.Event().wait()
+        yield
+
+    async def can_pause(self, task_id, session):
+        return True, ""
+
+    async def pause(self, task_id, session):
+        await self._pause_gate.wait()
+        return True
+
+    async def can_cancel(self, task_id, session):
+        return True, ""
+
+    async def cancel(self, task_id, session):
+        return True
+
+
+def _timeout_config():
+    """ControllerConfig with a short task_timeout (bypasses the >=600s floor)."""
+    config = ControllerConfig()
+    config.task_timeout = 0.2
+    return config
+
+
+@pytest.mark.asyncio
+async def test_pause_task_rejected_after_timeout_failure():
+    """Issue #2916: pause must not overwrite FAILED while failure handling is in flight.
+
+    The task hit task_timeout: the status is already FAILED and the failure
+    event is still being published (the wrapper has not finished, so the task
+    is still in _running_tasks). pause_task must fail without changing the
+    status or publishing any event.
+    """
+    task_manager = TaskManager(config={})
+    event_queue = MagicMock()
+    event_queue.publish_event = AsyncMock()
+    scheduler = TaskScheduler(
+        config=_timeout_config(),
+        task_manager=task_manager,
+        context_engine=MagicMock(),
+        ability_manager=MagicMock(),
+        event_queue=event_queue,
+        card=MagicMock(),
+    )
+    executor = _PausableHangingExecutor(
+        TaskExecutorDependencies(
+            config=scheduler.config,
+            ability_manager=MagicMock(),
+            context_engine=MagicMock(),
+            task_manager=task_manager,
+            event_queue=event_queue,
+        ),
+        asyncio.Event(),
+    )
+    scheduler.task_executor_registry.add_task_executor("test", lambda _: executor)
+
+    session = MagicMock()
+    session.get_session_id.return_value = "session-1"
+    session.write_stream = AsyncMock()
+    scheduler._sessions["session-1"] = session
+
+    publish_started = asyncio.Event()
+    release_publish = asyncio.Event()
+
+    async def slow_publish(task_id, session_, chunk):
+        # Hold the failure event "in the event queue" like the issue describes.
+        publish_started.set()
+        await release_publish.wait()
+
+    scheduler._publish_task_event = slow_publish
+    scheduler._prune_session_finished = AsyncMock()
+
+    task = Task(
+        session_id="session-1",
+        task_id="task-1",
+        task_type="test",
+        status=TaskStatus.SUBMITTED,
+    )
+    await task_manager.add_task(task)
+    exec_task = asyncio.create_task(scheduler._execute_task_wrapper("task-1", session))
+    scheduler._running_tasks["task-1"] = (executor, exec_task)
+
+    await asyncio.wait_for(publish_started.wait(), timeout=5)
+    await asyncio.sleep(0.05)
+    stored = (await task_manager.get_task())[0]
+    assert stored.status is TaskStatus.FAILED
+    assert "task-1" in scheduler._running_tasks
+
+    assert await scheduler.pause_task("task-1") is False
+
+    stored = (await task_manager.get_task())[0]
+    assert stored.status is TaskStatus.FAILED
+    assert stored.error_message == "Task timeout after 0.2 seconds"
+    # No event may be published by the rejected pause.
+    event_queue.publish_event.assert_not_awaited()
+
+    release_publish.set()
+    await asyncio.wait_for(exec_task, timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_pause_task_rejected_when_task_fails_during_pause():
+    """Issue #2916: a task that fails while executor.pause() runs must stay FAILED.
+
+    The fast-fail snapshot check cannot catch this ordering (the status is
+    still WORKING when pause_task starts), so the atomic try_pause_task
+    write must reject the terminal overwrite.
+    """
+    task_manager = TaskManager(config={})
+    pause_gate = asyncio.Event()
+    executor = _PausableHangingExecutor(
+        TaskExecutorDependencies(
+            config=ControllerConfig(),
+            ability_manager=MagicMock(),
+            context_engine=MagicMock(),
+            task_manager=task_manager,
+            event_queue=MagicMock(),
+        ),
+        pause_gate,
+    )
+    scheduler, session = await _start_running_task(task_manager, executor)
+
+    pause_call = asyncio.create_task(scheduler.pause_task("task-1"))
+    await asyncio.sleep(0.05)  # Let pause_task block inside executor.pause().
+    # The timeout failure handling lands FAILED while the pause is in flight.
+    await task_manager.update_task_status("task-1", TaskStatus.FAILED, error_message="Task timeout after 0.2 seconds")
+    pause_gate.set()
+
+    assert await asyncio.wait_for(pause_call, timeout=2) is False
+    stored = (await task_manager.get_task())[0]
+    assert stored.status is TaskStatus.FAILED
+    assert stored.error_message == "Task timeout after 0.2 seconds"
+
+
+@pytest.mark.asyncio
+async def test_pause_running_task_still_succeeds():
+    """The existing success path must not regress: a WORKING task can be paused."""
+    task_manager = TaskManager(config={})
+    event_queue = MagicMock()
+    event_queue.publish_event = AsyncMock()
+    pause_gate = asyncio.Event()
+    pause_gate.set()  # executor.pause completes immediately.
+    executor = _PausableHangingExecutor(
+        TaskExecutorDependencies(
+            config=ControllerConfig(),
+            ability_manager=MagicMock(),
+            context_engine=MagicMock(),
+            task_manager=task_manager,
+            event_queue=event_queue,
+        ),
+        pause_gate,
+    )
+    scheduler = TaskScheduler(
+        config=ControllerConfig(),
+        task_manager=task_manager,
+        context_engine=MagicMock(),
+        ability_manager=MagicMock(),
+        event_queue=event_queue,
+        card=MagicMock(),
+    )
+    scheduler.task_executor_registry.add_task_executor("test", lambda _: executor)
+
+    session = MagicMock()
+    session.get_session_id.return_value = "session-1"
+    session.write_stream = AsyncMock()
+    scheduler._sessions["session-1"] = session
+
+    task = Task(
+        session_id="session-1",
+        task_id="task-1",
+        task_type="test",
+        status=TaskStatus.SUBMITTED,
+    )
+    await task_manager.add_task(task)
+    exec_task = asyncio.create_task(scheduler._execute_task_wrapper("task-1", session))
+    scheduler._running_tasks["task-1"] = (executor, exec_task)
+    await asyncio.sleep(0.05)
+
+    assert await scheduler.pause_task("task-1") is True
+
+    stored = (await task_manager.get_task())[0]
+    assert stored.status is TaskStatus.PAUSED
+    # Pausing must not publish any event of its own.
+    event_queue.publish_event.assert_not_awaited()

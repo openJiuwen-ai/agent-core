@@ -1,7 +1,5 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
-from __future__ import annotations
-
 """Task Scheduler Module
 
 This module implements the core functionality for task scheduling and execution, including:
@@ -17,24 +15,33 @@ Workflow:
 - Update task status according to the output type (completion/interaction/failed)
 """
 
+from __future__ import annotations
+
 import asyncio
-from abc import abstractmethod, ABC
+from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
-from typing import AsyncIterator, Callable, Dict, Optional, Set, Tuple, TYPE_CHECKING
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Dict, Optional, Set, Tuple
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine import ContextEngine
 from openjiuwen.core.controller.config import ControllerConfig
 from openjiuwen.core.controller.modules.event_queue import EventQueue
-from openjiuwen.core.controller.modules.task_manager import TaskManager, TaskFilter
+from openjiuwen.core.controller.modules.task_manager import TaskFilter, TaskManager
+from openjiuwen.core.controller.schema import (
+    ControllerOutputChunk,
+    ControllerOutputPayload,
+    EventType,
+    TaskCompletionEvent,
+    TaskFailedEvent,
+    TaskInteractionEvent,
+    TaskStatus,
+    TextDataFrame,
+)
 from openjiuwen.core.session.agent import Session
-from openjiuwen.core.controller.schema import (EventType, TaskCompletionEvent, TaskInteractionEvent, TaskFailedEvent,
-                                               TaskStatus, ControllerOutputChunk, ControllerOutputPayload,
-                                               TextDataFrame, Task)
-from openjiuwen.core.common.logging import logger
-from openjiuwen.core.common.exception.errors import build_error
-from openjiuwen.core.common.exception.codes import StatusCode
 
 if TYPE_CHECKING:
     from openjiuwen.core.single_agent.base import AbilityManager
@@ -55,8 +62,9 @@ class TaskExecutorDependencies:
         task_manager: Task manager for updating task status
         event_queue: Event queue for publishing task-related events
     """
+
     config: ControllerConfig
-    ability_manager: 'AbilityManager'
+    ability_manager: "AbilityManager"
     context_engine: ContextEngine
     task_manager: TaskManager
     event_queue: EventQueue
@@ -162,15 +170,10 @@ class TaskExecutorRegistry:
 
     def __init__(self):
         """Initialize task executor registry"""
-        self.task_executor_builders: Dict[
-            str,
-            Callable[[TaskExecutorDependencies], TaskExecutor]
-        ] = {}
+        self.task_executor_builders: Dict[str, Callable[[TaskExecutorDependencies], TaskExecutor]] = {}
 
     def add_task_executor(
-            self,
-            task_type: str,
-            task_executor_builder: Callable[[TaskExecutorDependencies], TaskExecutor]
+        self, task_type: str, task_executor_builder: Callable[[TaskExecutorDependencies], TaskExecutor]
     ):
         """Register task executor
 
@@ -190,11 +193,7 @@ class TaskExecutorRegistry:
         if task_type in self.task_executor_builders:
             del self.task_executor_builders[task_type]
 
-    def get_task_executor(
-            self,
-            task_type: str,
-            dependencies: TaskExecutorDependencies
-    ) -> TaskExecutor:
+    def get_task_executor(self, task_type: str, dependencies: TaskExecutorDependencies) -> TaskExecutor:
         """Get task executor instance
 
         Args:
@@ -235,13 +234,13 @@ class TaskScheduler:
     """
 
     def __init__(
-            self,
-            config: ControllerConfig,
-            task_manager: TaskManager,
-            context_engine: ContextEngine,
-            ability_manager: 'AbilityManager',
-            event_queue: EventQueue,
-            card: AgentCard
+        self,
+        config: ControllerConfig,
+        task_manager: TaskManager,
+        context_engine: ContextEngine,
+        ability_manager: "AbilityManager",
+        event_queue: EventQueue,
+        card: AgentCard,
     ):
         """Initialize task scheduler
 
@@ -312,7 +311,7 @@ class TaskScheduler:
 
     @property
     def card(self):
-        """Get card """
+        """Get card"""
         return self._card
 
     def notify_task_submitted(self) -> None:
@@ -346,9 +345,8 @@ class TaskScheduler:
             index=0,
             type="controller_output",
             payload=ControllerOutputPayload(
-                type=EventType.TASK_FAILED,
-                data=[TextDataFrame(type="text", text=error_message)]
-            )
+                type=EventType.TASK_FAILED, data=[TextDataFrame(type="text", text=error_message)]
+            ),
         )
         try:
             await self._publish_task_event(task_id, session, failed_chunk)
@@ -426,16 +424,11 @@ class TaskScheduler:
         )
         if not tasks:
             logger.error(f"Task {task_id} not found")
-            raise build_error(
-                StatusCode.AGENT_CONTROLLER_TASK_EXECUTION_ERROR,
-                error_msg=f"task {task_id} not found"
-            )
+            raise build_error(StatusCode.AGENT_CONTROLLER_TASK_EXECUTION_ERROR, error_msg=f"task {task_id} not found")
         task = tasks[0]
 
         if not await self._task_manager.claim_task(task_id):
-            logger.info(
-                f"Skipping task {task_id}: status changed before execution"
-            )
+            logger.info(f"Skipping task {task_id}: status changed before execution")
             return
 
         logger.info(f"Executing task {task_id} (type: {task.task_type})")
@@ -446,12 +439,9 @@ class TaskScheduler:
             ability_manager=self._ability_manager,
             context_engine=self._context_engine,
             task_manager=self._task_manager,
-            event_queue=self._event_queue
+            event_queue=self._event_queue,
         )
-        executor = self._task_executor_registry.get_task_executor(
-            task_type=task.task_type,
-            dependencies=dependencies
-        )
+        executor = self._task_executor_registry.get_task_executor(task_type=task.task_type, dependencies=dependencies)
 
         # Update running task records (add executor)
         async with self._lock:
@@ -610,7 +600,7 @@ class TaskScheduler:
                     type="all_tasks_processed",
                     data=[TextDataFrame(type="text", text="All tasks have been successfully processed")],
                 ),
-                last_chunk=True
+                last_chunk=True,
             )
 
             await session.write_stream(completion_chunk)
@@ -622,9 +612,7 @@ class TaskScheduler:
     async def _prune_session_finished(self, session: Session) -> None:
         """Prune terminal tasks for a session after events are published."""
         try:
-            await self._task_manager.prune_finished(
-                session_id=session.get_session_id()
-            )
+            await self._task_manager.prune_finished(session_id=session.get_session_id())
         except Exception as e:
             logger.warning(
                 "Failed to prune finished tasks for session %s: %s",
@@ -633,12 +621,7 @@ class TaskScheduler:
                 exc_info=True,
             )
 
-    async def _publish_task_event(
-            self,
-            task_id: str,
-            session: Session,
-            chunk: ControllerOutputChunk
-    ):
+    async def _publish_task_event(self, task_id: str, session: Session, chunk: ControllerOutputChunk):
         """Publish task event (auto-recognize type from chunk)
 
         Automatically determines event type based on chunk.payload.type, extracts data and
@@ -699,9 +682,7 @@ class TaskScheduler:
 
         event.metadata.setdefault("task_id", task_id)
         event.metadata.setdefault("task_type", task.task_type)
-        await self._event_queue.publish_event(
-            self._card.id, session, event
-        )
+        await self._event_queue.publish_event(self._card.id, session, event)
         self._delivered_task_events.add(task_id)
         logger.info(f"Published {payload_type} for task {task_id}")
 
@@ -715,7 +696,8 @@ class TaskScheduler:
             2. Get the executor of the current task and call can_pause; if it cannot be paused,
                 return the reason; otherwise continue
             3. After calling executor.pause, cancel the corresponding asyncio.Task of the current task
-            4. Update the task status to PAUSED in task_manager
+            4. Atomically update the task status to PAUSED unless the task already
+                reached a terminal state (a terminal status is never overwritten)
 
         Args:
             task_id: Task ID
@@ -723,13 +705,18 @@ class TaskScheduler:
         Returns:
             bool: Whether it was successfully paused
         """
-        views = await self._task_manager.list_task_views(
-            task_filter=TaskFilter(task_id=task_id)
-        )
+        views = await self._task_manager.list_task_views(task_filter=TaskFilter(task_id=task_id))
         if not views:
             logger.error(f"Task {task_id} not found in TaskManager")
             return False
         task = views[0]
+
+        # Reject tasks that already reached a terminal state (e.g. failed on
+        # task_timeout while the failure event is still being processed):
+        # pausing must not overwrite a terminal status.
+        if task.status in (TaskStatus.CANCELED, TaskStatus.COMPLETED, TaskStatus.FAILED):
+            logger.warning(f"Task {task_id} is in terminal state {task.status}, cannot pause")
+            return False
 
         session = self._sessions.get(task.session_id)
         if not session:
@@ -769,8 +756,12 @@ class TaskScheduler:
             if exec_task and not exec_task.done():
                 exec_task.cancel()
 
-        # Update task status
-        await self._task_manager.update_task_status(task_id, TaskStatus.PAUSED)
+        # Atomically flip to PAUSED unless the task reached a terminal state
+        # while executor.pause() was running (e.g. task_timeout failure
+        # handling). A terminal status must never be overwritten by pause.
+        if not await self._task_manager.try_pause_task(task_id):
+            logger.warning(f"Task {task_id} reached a terminal state during pause, keeping its status")
+            return False
 
         if exec_task:
             try:
@@ -807,9 +798,7 @@ class TaskScheduler:
         Returns:
             bool: Whether it was successfully canceled
         """
-        views = await self._task_manager.list_task_views(
-            task_filter=TaskFilter(task_id=task_id)
-        )
+        views = await self._task_manager.list_task_views(task_filter=TaskFilter(task_id=task_id))
         if not views:
             logger.error(f"Task {task_id} not found in TaskManager")
             return False
@@ -913,15 +902,15 @@ class TaskScheduler:
                     # Check whether session exists
                     session = self._sessions.get(task.session_id)
                     if not session:
-                        logger.warning(
-                            f"Task {task.task_id} session {task.session_id} not found, skipping"
-                        )
+                        logger.warning(f"Task {task.task_id} session {task.session_id} not found, skipping")
                         continue
 
                     async with self._lock:
                         if len(self._running_tasks) >= self._config.max_concurrent_tasks:
-                            logger.warning(f"Reached max concurrent tasks limit ({self._config.max_concurrent_tasks}), "
-                                        "waiting for next schedule")
+                            logger.warning(
+                                f"Reached max concurrent tasks limit ({self._config.max_concurrent_tasks}), "
+                                "waiting for next schedule"
+                            )
                             break
 
                         # Check whether it is already running
@@ -929,27 +918,20 @@ class TaskScheduler:
                             continue
 
                         # Start non-blockingly using create_task
-                        exec_task = asyncio.create_task(
-                            self._execute_task_wrapper(task.task_id, session)
-                        )
+                        exec_task = asyncio.create_task(self._execute_task_wrapper(task.task_id, session))
 
                         # Record in running tasks
                         self._running_tasks[task.task_id] = (None, exec_task)
 
                     running_ids = list(self._running_tasks.keys())
-                    logger.info(
-                        f"Task {task.task_id} ({task.task_type}) started, "
-                        f"running_tasks={running_ids}"
-                    )
+                    logger.info(f"Task {task.task_id} ({task.task_type}) started, running_tasks={running_ids}")
 
                 # 3. Wait for new SUBMITTED task or timeout
                 self._submit_event.clear()
                 try:
                     await asyncio.wait_for(
                         self._submit_event.wait(),
-                        timeout=(
-                            self._config.schedule_interval
-                        ),
+                        timeout=(self._config.schedule_interval),
                     )
                 except asyncio.TimeoutError:
                     pass
@@ -979,11 +961,7 @@ class TaskScheduler:
             logger.info(f"Waiting for {len(self._running_tasks)} running tasks to complete...")
 
             # Collect all asyncio.Task objects
-            tasks = [
-                exec_task
-                for _, exec_task in self._running_tasks.values()
-                if exec_task is not None
-            ]
+            tasks = [exec_task for _, exec_task in self._running_tasks.values() if exec_task is not None]
 
         if tasks:
             # Use gather to wait for all tasks to complete
@@ -993,9 +971,7 @@ class TaskScheduler:
             success_count = sum(1 for r in results if not isinstance(r, Exception))
             error_count = len(results) - success_count
 
-            logger.info(
-                f"All tasks completed: {success_count} succeeded, {error_count} failed"
-            )
+            logger.info(f"All tasks completed: {success_count} succeeded, {error_count} failed")
 
         # Cleanup
         async with self._lock:
@@ -1007,11 +983,11 @@ class TaskScheduler:
         Starts the background scheduling task and begins periodic scanning and execution of pending tasks.
         """
         if self._running:
-            logger.warning(f"TaskScheduler is already running")
+            logger.warning("TaskScheduler is already running")
             return
         self._running = True
         self._scheduler_task = asyncio.create_task(self.schedule())
-        logger.info(f"TaskScheduler started")
+        logger.info("TaskScheduler started")
 
     async def stop(self):
         """Stop task scheduler
@@ -1020,7 +996,7 @@ class TaskScheduler:
         Cancels all running tasks to ensure clean shutdown.
         """
         if not self._running:
-            logger.warning(f"TaskScheduler is not running")
+            logger.warning("TaskScheduler is not running")
             return
 
         self._running = False
@@ -1041,7 +1017,7 @@ class TaskScheduler:
             except asyncio.CancelledError:
                 pass
 
-        logger.info(f"TaskScheduler stopped")
+        logger.info("TaskScheduler stopped")
 
     async def stop_and_wait_for_tasks(self) -> None:
         """Stop scheduling and wait for executions even if the scheduler loop failed."""
