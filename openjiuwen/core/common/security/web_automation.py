@@ -243,12 +243,12 @@ _SHELL_PLAYWRIGHT_PACKAGE_RE = re.compile(
     r"@puppeteer/browsers|puppeteer(?:\.cmd|\.exe|\.js)?(?:\s|$)|selenium-(?:webdriver|standalone)|"
     r"from\s+(?:playwright|pyppeteer|browser_use|browser-use|puppeteer|selenium|cdp|chrome_devtools|pychrome)|"
     r"import\s+(?:playwright|pyppeteer|browser_use|browser-use|puppeteer|selenium|cdp|chrome_devtools|pychrome)|"
-    r"require\(['\"]playwright|require\(['\"]pyppeteer|require\(['\"]browser_use|require\(['\"]browser-use|require\(['\"]puppeteer|require\(['\"]selenium|"
+    r"require\s*\(\s*['\"]playwright|require\s*\(\s*['\"]pyppeteer|require\s*\(\s*['\"]browser_use|require\s*\(\s*['\"]browser-use|require\s*\(\s*['\"]puppeteer|require\s*\(\s*['\"]selenium|"
     r"chrome-remote-interface|chrome-devtools-mcp|@modelcontextprotocol/server-puppeteer)",
     re.IGNORECASE,
 )
 _SHELL_DYNAMIC_AUTOMATION_IMPORT_RE = re.compile(
-    r"(?:importlib\.import_module|__import__|\bimport)\(\s*['\"]"
+    r"(?:importlib\.import_module|__import__|\bimport)\s*\(\s*['\"]"
     r"(?:playwright|pyppeteer|browser_use|browser-use|puppeteer|selenium|cdp|chrome_devtools|pychrome)(?:[.'\"]|$)",
     re.IGNORECASE,
 )
