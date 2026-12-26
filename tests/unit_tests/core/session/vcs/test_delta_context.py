@@ -50,3 +50,31 @@ def test_no_change_emits_nothing():
     new = {"c1": _ctx([{"i": 1}])}
     assert diff_context(old, new) == []
     assert apply_context(old, diff_context(old, new)) == old
+
+
+def test_removed_context_emits_delete():
+    old = {
+        "job": _ctx([{"role": "user", "content": "draft"}]),
+        "public": _ctx([{"role": "user", "content": "keep"}]),
+    }
+    new = {"public": _ctx([{"role": "user", "content": "keep"}])}
+    deltas = diff_context(old, new)
+    assert len(deltas) == 1
+    assert deltas[0].context_id == "job"
+    assert deltas[0].kind == "delete"
+    assert apply_context(old, deltas) == new
+    # Deleting an already-absent context is a safe no-op.
+    assert apply_context(new, deltas) == new
+
+
+def test_removed_context_delete_delta_roundtrips_json():
+    from openjiuwen.core.session.vcs.models import MessageDelta
+
+    old = {
+        "job": _ctx([{"role": "user", "content": "draft"}]),
+        "public": _ctx([{"role": "user", "content": "keep"}]),
+    }
+    new = {"public": _ctx([{"role": "user", "content": "keep"}, {"role": "assistant", "content": "new"}])}
+    deltas = diff_context(old, new)
+    restored_deltas = [MessageDelta.model_validate_json(d.model_dump_json()) for d in deltas]
+    assert apply_context(old, restored_deltas) == new
