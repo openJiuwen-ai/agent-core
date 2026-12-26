@@ -223,7 +223,9 @@ def _cmdline_has_token(cmdline: str, token: str) -> bool:
         if index < 0:
             return False
         end = index + len(token)
-        if (index == 0 or cmdline[index - 1].isspace()) and (end == len(cmdline) or cmdline[end].isspace()):
+        start_ok = index == 0 or cmdline[index - 1].isspace()
+        end_ok = end == len(cmdline) or cmdline[end].isspace()
+        if start_ok and end_ok:
             return True
         start = index + 1
 

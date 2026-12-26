@@ -630,7 +630,8 @@ class BrowserService:
             return False
         return False
 
-    def _is_endpoint_owned(self, profile: BrowserProfile, endpoint: Optional[str] = None) -> bool:
+    @staticmethod
+    def _is_endpoint_owned(profile: BrowserProfile, endpoint: Optional[str] = None) -> bool:
         """Report whether a ready CDP endpoint belongs to this managed profile."""
         return is_managed_endpoint_owned(profile, endpoint=endpoint)
 
