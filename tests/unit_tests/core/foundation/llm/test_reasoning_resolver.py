@@ -555,6 +555,28 @@ def test_deepseek_profile_disabled_sends_thinking_disabled_not_effort_off() -> N
     assert params["extra_body"] == {"thinking": {"type": "disabled"}}
 
 
+@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-pro", "deepseek-v4.1-flash"])
+def test_deepseek_official_aliases_use_deepseek_thinking_wire(model: str) -> None:
+    config = ModelClientConfig(
+        client_provider="OpenAI",
+        api_key="sk-test",
+        api_base="https://api.deepseek.com/v1",
+    )
+    enabled = resolve_reasoning_plan(
+        config,
+        ModelRequestConfig(model=model, reasoning=ReasoningConfig(mode="enabled", effort="max")),
+    )
+    disabled = resolve_reasoning_plan(
+        config,
+        ModelRequestConfig(model=model, reasoning=ReasoningConfig(mode="disabled")),
+    )
+
+    assert enabled.sdk_params == {"reasoning_effort": "max"}
+    assert enabled.extra_body == {"thinking": {"type": "enabled"}}
+    assert disabled.sdk_params == {}
+    assert disabled.extra_body == {"thinking": {"type": "disabled"}}
+
+
 def test_normalized_deepseek_provider_uses_chat_thinking_toggle() -> None:
     normalized = normalize_model_client_config(
         ModelClientConfig(
