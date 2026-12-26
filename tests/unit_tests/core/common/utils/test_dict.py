@@ -163,3 +163,13 @@ def test_rebuild_nested_list_keeps_values():
     rebuilt = rebuild_dict(extract_leaf_nodes(nested))
 
     assert rebuilt == nested
+
+
+@pytest.mark.parametrize("data", [
+    [1, 2, 3],
+    [{"name": "Alice"}, {"name": "Bob"}],
+    [[1, 2], [3, 4]],
+    [0, False, ""],
+])
+def test_rebuild_top_level_list(data):
+    assert rebuild_dict(iter(extract_leaf_nodes(data))) == data
