@@ -140,6 +140,18 @@ class LSPServerInstance:
                 self._config.workspace_folder,
             )
 
+        except asyncio.CancelledError:
+            # Startup cancelled (e.g. by the manager's startup timeout): without
+            # this branch CancelledError bypasses the cleanup below, and the
+            # already-spawned subprocess is never terminated — one leaked OS
+            # process per timeout.
+            self._state = LspServerState.ERROR
+            self._last_error = RuntimeError(f"Server '{self._config.server_id}' startup was cancelled")
+            if self._client:
+                await self._client.stop()
+                self._client = None
+            raise
+
         except Exception as error:
             self._state = LspServerState.ERROR
             self._last_error = error
