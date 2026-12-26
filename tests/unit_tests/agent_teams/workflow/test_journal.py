@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from pathlib import Path
 
 from openjiuwen.agent_teams.workflow.engine.journal import Journal, call_signature, key_str
@@ -221,6 +222,82 @@ def test_load_tolerates_torn_wal_line(tmp_path):
     assert set(j.prior.keys()) == {key_str([["call", 0]])}  # good line kept, torn line skipped
     # The WAL is left byte-identical: load never rewrites the log (no compaction).
     assert wal.read_text(encoding="utf-8") == good + "\n" + '{"key": "[[\\"call\\", 1]]", "sig": "s", "resu'
+
+
+def test_load_tolerates_truncated_utf8_wal_tail(tmp_path, caplog):
+    """A torn trailing WAL line cut mid UTF-8 sequence does not block recovery."""
+    wal = tmp_path / "run.wal"
+    partial_utf8 = b'{"key":"unfinished","result":"' + "中".encode("utf-8")[:2]
+
+    async def _seed():
+        j = Journal(wal_path=str(wal))
+        await j.write_run_record("r1", "args", {"args": "ok"})
+
+    asyncio.run(_seed())
+    with wal.open("ab") as stream:
+        stream.write(partial_utf8)
+    raw_before = wal.read_bytes()
+
+    with caplog.at_level(logging.WARNING, logger="openjiuwen.agent_teams.workflow.engine.journal"):
+        loaded = asyncio.run(Journal.load(None, wal_path=str(wal)))
+
+    assert loaded.find_run_record("r1", "args")["args"] == "ok"
+    assert wal.read_bytes() == raw_before  # load still never rewrites the WAL
+    assert any("torn trailing" in rec.message for rec in caplog.records)
+
+
+def test_append_after_torn_ascii_tail_preserves_subsequent_record(tmp_path):
+    """Appending after a torn ASCII tail separates the new JSON record onto a fresh line."""
+    wal = tmp_path / "ascii.wal"
+    partial = b'{"key":"unfinished","result":"'
+
+    async def _run():
+        j = Journal(wal_path=str(wal))
+        await j.write_run_record("r1", "args", {"args": "ok"})
+        with wal.open("ab") as stream:
+            stream.write(partial)
+        reloaded = await Journal.load(None, wal_path=str(wal))
+        assert reloaded.find_run_record("r1", "args")["args"] == "ok"
+        await reloaded.write_run_record("r1", "pause", {"pause": True})
+        return await Journal.load(None, wal_path=str(wal))
+
+    final = asyncio.run(_run())
+    assert final.find_run_record("r1", "args")["args"] == "ok"
+    assert final.find_run_record("r1", "pause") is not None
+
+
+def test_append_after_truncated_utf8_tail_preserves_subsequent_record(tmp_path):
+    """Appending after a torn multi-byte UTF-8 tail preserves subsequent records across reload."""
+    wal = tmp_path / "utf8.wal"
+    partial_utf8 = b'{"key":"unfinished","result":"' + "中".encode("utf-8")[:2]
+
+    async def _run():
+        j = Journal(wal_path=str(wal))
+        await j.write_run_record("r1", "args", {"args": "ok"})
+        with wal.open("ab") as stream:
+            stream.write(partial_utf8)
+        reloaded = await Journal.load(None, wal_path=str(wal))
+        assert reloaded.find_run_record("r1", "args")["args"] == "ok"
+        await reloaded.write_run_record("r1", "pause", {"pause": True})
+        return await Journal.load(None, wal_path=str(wal))
+
+    final = asyncio.run(_run())
+    assert final.find_run_record("r1", "args")["args"] == "ok"
+    assert final.find_run_record("r1", "pause") is not None
+
+
+def test_load_warns_distinctly_for_interior_corrupt_line(tmp_path, caplog):
+    """An interior corrupt line emits a distinct warning instead of silent loss."""
+    wal = tmp_path / "corrupt_mid.wal"
+    first = json.dumps({"key": key_str([["call", 0]]), "sig": "s", "result": {"v": 0}})
+    second = json.dumps({"key": key_str([["call", 1]]), "sig": "s", "result": {"v": 1}})
+    wal.write_bytes(first.encode("utf-8") + b"\n{corrupt_middle\n" + second.encode("utf-8") + b"\n")
+
+    with caplog.at_level(logging.WARNING, logger="openjiuwen.agent_teams.workflow.engine.journal"):
+        loaded = asyncio.run(Journal.load(None, wal_path=str(wal)))
+
+    assert set(loaded.prior.keys()) == {key_str([["call", 0]]), key_str([["call", 1]])}
+    assert any("corrupt" in rec.message and "line 2" in rec.message for rec in caplog.records)
 
 
 def test_load_leaves_wal_untouched_with_sealed_runs(tmp_path):
