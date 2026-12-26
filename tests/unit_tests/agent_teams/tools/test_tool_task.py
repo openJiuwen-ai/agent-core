@@ -271,7 +271,7 @@ async def test_update_task_rejected_reassignment_leaves_the_edit_unapplied(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.level1
+@pytest.mark.level0
 async def test_update_task_can_cancel_a_task_whose_owner_shut_down(db):
     """Cancelling hands nothing to anyone, so naming the retired owner does not block it."""
     from openjiuwen.agent_teams.schema.task import TaskGraphSpec
@@ -287,6 +287,102 @@ async def test_update_task_can_cancel_a_task_whose_owner_shut_down(db):
 
     assert result.success is True
     assert (await backend.task_manager.get("t1")).status == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_update_task_edit_with_repeated_assignee_keeps_pending_reservation(db):
+    """B_2928 (autonomous): editing a pre-assigned pending task and repeating its
+    assignee must land the edit and skip assignment — the reservation stays
+    pending for the normal self-claim start flow."""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+    from openjiuwen.agent_teams.tools.tool_task import UpdateTaskTool
+
+    backend = _leader_backend(db, AsyncMock(), dispatch_mode="autonomous")
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T1", content="C1", task_id="t1", assignee=DEV_1)]
+    )
+    assert graph.ok
+    tool = UpdateTaskTool(backend, make_translator("cn"), dispatch_mode="autonomous")
+
+    result = await tool.invoke({"task_id": "t1", "title": "T1 edited", "content": "C1 edited", "assignee": DEV_1})
+
+    assert result.success is True
+    assert result.data["assignee_unchanged"] is True
+    assert result.data["assignee"] == DEV_1
+    assert result.data["revision"] > 0
+    task = await backend.task_manager.get("t1")
+    assert (task.title, task.content, task.assignee, task.status) == ("T1 edited", "C1 edited", DEV_1, "pending")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_update_task_repeated_assignee_only_succeeds_unchanged(db):
+    """B_2928 (autonomous): repeating only the assignee of a pre-assigned pending
+    task succeeds without moving it — no assign, no gate transition."""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+    from openjiuwen.agent_teams.tools.tool_task import UpdateTaskTool
+
+    backend = _leader_backend(db, AsyncMock(), dispatch_mode="autonomous")
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T1", content="C1", task_id="t1", assignee=DEV_1)]
+    )
+    assert graph.ok
+    tool = UpdateTaskTool(backend, make_translator("cn"), dispatch_mode="autonomous")
+
+    result = await tool.invoke({"task_id": "t1", "assignee": DEV_1})
+
+    assert result.success is True
+    assert result.data["assignee_unchanged"] is True
+    assert "no reassignment happened" in tool.render_for_llm(result)
+    task = await backend.task_manager.get("t1")
+    assert (task.assignee, task.status) == (DEV_1, "pending")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_scheduled_update_task_edit_with_repeated_assignee_keeps_pending(db):
+    """B_2928 (scheduled): the same edit + repeated assignee lands and the task
+    rests at PENDING(assignee) until the scheduler starts it."""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+    from openjiuwen.agent_teams.tools.tool_task import UpdateTaskTool
+
+    backend = _leader_backend(db, AsyncMock(), dispatch_mode="scheduled")
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T1", content="C1", task_id="t1", assignee=DEV_1)]
+    )
+    assert graph.ok
+    tool = UpdateTaskTool(backend, make_translator("cn"), dispatch_mode="scheduled")
+
+    result = await tool.invoke({"task_id": "t1", "title": "T1 edited", "content": "C1 edited", "assignee": DEV_1})
+
+    assert result.success is True
+    assert result.data["assignee_unchanged"] is True
+    task = await backend.task_manager.get("t1")
+    assert (task.title, task.content, task.assignee, task.status) == ("T1 edited", "C1 edited", DEV_1, "pending")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_scheduled_update_task_repeated_assignee_only_succeeds_unchanged(db):
+    """B_2928 (scheduled): repeating only the assignee of a pending task reserved
+    for the scheduler's start handoff succeeds and leaves it pending."""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+    from openjiuwen.agent_teams.tools.tool_task import UpdateTaskTool
+
+    backend = _leader_backend(db, AsyncMock(), dispatch_mode="scheduled")
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T1", content="C1", task_id="t1", assignee=DEV_1)]
+    )
+    assert graph.ok
+    tool = UpdateTaskTool(backend, make_translator("cn"), dispatch_mode="scheduled")
+
+    result = await tool.invoke({"task_id": "t1", "assignee": DEV_1})
+
+    assert result.success is True
+    assert result.data["assignee_unchanged"] is True
+    task = await backend.task_manager.get("t1")
+    assert (task.assignee, task.status) == (DEV_1, "pending")
 
 
 def test_submit_plan_renders_pending_dispatch_message():
