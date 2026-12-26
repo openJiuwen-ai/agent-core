@@ -306,15 +306,14 @@ class HTTPRequestExecutable(ComponentExecutable):
                                         ({self.request_params.max_response_byte_size} bytes)"
                                 )
 
-                        # Determine if content should be treated as text or binary based on content-type header
+                        # Explicit binary responses must bypass text decoding, even for text media types.
                         content_type = response.headers.get('content-type', '').lower()
-                        
-                        if any(text_type in content_type for text_type in self.TEXT_CONTENT_TYPES):
-                            # Decode as text for text-based content types
-                            content_result = bytes(content).decode('utf-8')
-                        else:
-                            # Keep as bytes for binary content types
-                            content_result = bytes(content)
+                        content_result = bytes(content)
+                        if (
+                            self.request_params.response_handling.response_format != HttpResponseFormat.BINARY
+                            and any(text_type in content_type for text_type in self.TEXT_CONTENT_TYPES)
+                        ):
+                            content_result = content_result.decode('utf-8')
 
                         result = {
                             'status_code': response.status,
