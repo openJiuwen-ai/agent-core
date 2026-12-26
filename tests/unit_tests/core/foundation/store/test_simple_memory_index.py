@@ -1146,3 +1146,109 @@ async def test_missing_id_delete_ignores_unrelated_corrupt_type_and_deletes_heal
     assert _OLD_RECORDS[0][0] not in [doc["id"] for doc in vec._docs[collection]]
     await idx.delete_memories(_UID, _SID, [missing])
     assert await kv.get(unrelated_key) == b"\xffunrelated"
+
+
+class TestSimpleMemoryIndexVariableLengthIds:
+    """Ensure non-24-char IDs round-trip cleanly alongside legacy 24-char IDs."""
+
+    @pytest.mark.asyncio
+    async def test_single_long_and_short_ids_are_listed(
+        self, kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding
+    ) -> None:
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        long_id = "note-" + "m" * 29
+        short_id = "qa-1"
+        await idx.add_memories(
+            "user-long", _SID, [MemoryDoc(id=long_id, text="long note", type="episodic_memory")]
+        )
+        await idx.add_memories(
+            "user-short", _SID, [MemoryDoc(id=short_id, text="short note", type="episodic_memory")]
+        )
+
+        listed_long = await idx.list_memories("user-long", _SID)
+        listed_short = await idx.list_memories("user-short", _SID)
+        assert [doc.id for doc in listed_long] == [long_id]
+        assert [doc.id for doc in listed_short] == [short_id]
+
+        await idx.delete_memories("user-long", _SID, [long_id])
+        assert await idx.list_memories("user-long", _SID) == []
+        assert await kv.get(idx._kv_ids_key("user-long", _SID)) is None
+
+    @pytest.mark.asyncio
+    async def test_mixed_legacy_and_variable_length_ids_roundtrip_and_delete(
+        self, kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding
+    ) -> None:
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        legacy_a = _make_id(1)
+        legacy_b = _make_id(2)
+        long_id = "note-" + "x" * 29
+        short_id = "s1"
+
+        # Two legacy 24-char IDs stay byte-compatible with the old fixed-width layout.
+        await idx.add_memories(
+            _UID, _SID,
+            [
+                MemoryDoc(id=legacy_a, text="a", type="episodic_memory"),
+                MemoryDoc(id=legacy_b, text="b", type="episodic_memory"),
+            ],
+        )
+        assert await kv.get(idx._kv_ids_key(_UID, _SID)) == (legacy_a + legacy_b).encode("utf-8")
+
+        # Appending non-24-char IDs upgrades the tracking key seamlessly.
+        await idx.add_memories(
+            _UID, _SID,
+            [
+                MemoryDoc(id=long_id, text="long", type="episodic_memory"),
+                MemoryDoc(id=short_id, text="short", type="episodic_memory"),
+            ],
+        )
+        assert {doc.id for doc in await idx.list_memories(_UID, _SID)} == {
+            legacy_a, legacy_b, long_id, short_id,
+        }
+
+        # Deleting legacy and long entries keeps the remaining short ID readable.
+        await idx.delete_memories(_UID, _SID, [legacy_a, legacy_b, long_id])
+        assert [doc.id for doc in await idx.list_memories(_UID, _SID)] == [short_id]
+
+        # Updating a non-24-char ID to a new type migrates both tracking indexes.
+        await idx.update_memories(
+            _UID, _SID, [MemoryDoc(id=short_id, text="short-v2", type="semantic")]
+        )
+        assert [doc.id for doc in await idx.list_memories(_UID, _SID, mem_types=["semantic"])] == [short_id]
+        assert await idx.list_memories(_UID, _SID, mem_types=["episodic_memory"]) == []
+        assert (await idx.get_by_id(_UID, _SID, short_id)).text == "short-v2"
+
+    @pytest.mark.asyncio
+    async def test_rejects_id_containing_delimiter_without_partial_write(
+        self, kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding
+    ) -> None:
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        bad_id = f"bad{SimpleMemoryIndex._ID_DELIMITER}id"
+        with pytest.raises(BaseError):
+            await idx.add_memories(
+                _UID, _SID, [MemoryDoc(id=bad_id, text="bad", type="episodic_memory")]
+            )
+        assert await idx.get_by_id(_UID, _SID, bad_id) is None
+        assert await kv.get(idx._kv_ids_key(_UID, _SID)) is None
+
+    @pytest.mark.asyncio
+    async def test_update_rejects_mixed_batch_with_delimiter_without_deleting_valid(
+        self, kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding
+    ) -> None:
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        valid_id = "valid-note-1"
+        bad_id = f"bad{SimpleMemoryIndex._ID_DELIMITER}id"
+        await idx.add_memories(
+            _UID, _SID, [MemoryDoc(id=valid_id, text="original", type="episodic_memory")]
+        )
+        with pytest.raises(BaseError):
+            await idx.update_memories(
+                _UID, _SID,
+                [
+                    MemoryDoc(id=valid_id, text="updated", type="episodic_memory"),
+                    MemoryDoc(id=bad_id, text="bad", type="episodic_memory"),
+                ],
+            )
+        kept = await idx.get_by_id(_UID, _SID, valid_id)
+        assert kept is not None and kept.text == "original"
+        assert [doc.id for doc in await idx.list_memories(_UID, _SID)] == [valid_id]
