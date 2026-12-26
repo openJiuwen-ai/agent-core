@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Exercise progressive F paths without introducing relationship policy."""
+"""Exercise F paths, authorship and preservation of original records."""
 import hashlib
 import importlib
 import json
@@ -29,6 +29,23 @@ def fields(identifier="F_20261221_1200_checkpoint", **extra):
                 modules=[], files=[], designs=[], design_note="No independent design", **extra)
 
 
+def checkpoint_fields(root, **overrides):
+    """Give path tests a valid design context in their temporary directory."""
+    data = fields()
+    data.update(designs=["SDD-0001"], modules=["harness"], design_note=None)
+    data.update(overrides)
+    write(root, "designs/proposals/SDD-0001-checkpoint/design.md",
+          dict(id="SDD-0001", type="D", slug="checkpoint", author="Original", modules=[]),
+          "# Checkpoint\n\n[F](../../../feature-impl/F_20261221_1200_checkpoint.md)\n")
+    return data
+
+
+def paired_record(root, **overrides):
+    data = checkpoint_fields(root, **overrides)
+    return write(root, "feature-impl/F_20261221_1200_checkpoint.md", data,
+                 "# Record\n\n[D](../designs/proposals/SDD-0001-checkpoint/design.md)\n")
+
+
 def snapshot(root):
     return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
@@ -40,7 +57,7 @@ def test_layout_indexes_keep_each_live_record_and_original_bytes(sync_module, tm
     if layout != "final":
         originals.append(write(root, "features/harness/F_01_legacy.md", fields("F_01_legacy")))
     if layout != "legacy":
-        originals.append(write(root, "feature-impl/F_20261221_1200_checkpoint.md", fields()))
+        originals.append(paired_record(root))
     before = {p: p.read_bytes() for p in originals}
     sync_module.synchronize(root, None)
     for path in originals:
@@ -74,39 +91,27 @@ def test_pending_legacy_template_is_rejected_atomically_in_mixed_layout(sync_mod
     assert snapshot(tmp_path) == before
 
 
-def test_new_template_in_final_layout_uses_creator_and_no_owning_d(sync_module, tmp_path):
-    data = fields(author_pending=True)
-    data.update(author=None, author_email=None)
-    record = write(tmp_path, "feature-impl/F_20261221_1200_checkpoint.md", data)
+def test_new_template_in_final_layout_uses_creator(sync_module, tmp_path):
+    record = paired_record(tmp_path, author_pending=True, author=None, author_email=None)
     sync_module.synchronize(tmp_path, sync_module.GitIdentity("Creator", "creator@example.invalid"), record)
     data = yaml.safe_load(record.read_text(encoding="utf-8").split("---", 2)[1])
     assert data["author"] == "Creator" and data["author_email"] == "creator@example.invalid"
     assert "author_pending" not in data
-    assert data["designs"] == [] and data["modules"] == []
     assert not (tmp_path / "features/INDEX.md").exists()
 
 
 @pytest.mark.parametrize("declaration", [None, [], ["SDD-0001", "SDD-0002"], ["peer/SDD-0001"]])
-def test_p1_preserves_existing_relation_semantics(sync_module, tmp_path, declaration):
-    data = fields()
-    data["designs"] = declaration
-    record = write(tmp_path, "feature-impl/F_20261221_1200_checkpoint.md", data)
+def test_verified_history_preserves_existing_relation_semantics(sync_module, tmp_path, declaration):
+    root = tmp_path / "repo/.agents/agent-docs"
+    record, _ = historical_record(root, designs=declaration)
     before = record.read_bytes()
-    # Index-only maintenance preserves historical declarations; no D ownership or body-link rule.
-    sync_module.synchronize(tmp_path, None)
+    sync_module.synchronize(root, None)
     assert record.read_bytes() == before
-    doc = sync_module.read_document(record, tmp_path)
-    assert sync_module.feature_records.findings(tmp_path, [doc]) == []
-    if declaration is None:
-        with pytest.raises(ValueError, match="declare designs explicitly"):
-            sync_module.synchronize(tmp_path, None, record)
-    else:
-        sync_module.synchronize(tmp_path, None, record)
 
 
 @pytest.mark.parametrize("change", ["nested", "bad-name", "missing-id", "wrong-type", "historic-override"])
 def test_invalid_new_path_fails_without_partial_writes(sync_module, tmp_path, change):
-    data = fields()
+    data = checkpoint_fields(tmp_path)
     relative = "feature-impl/F_20261221_1200_checkpoint.md"
     if change == "nested":
         relative = "feature-impl/harness/F_20261221_1200_checkpoint.md"
@@ -118,7 +123,7 @@ def test_invalid_new_path_fails_without_partial_writes(sync_module, tmp_path, ch
         data["type"] = "reference"
     else:
         data.update(path_date="2026-09-28", path_date_note="Not verified")
-    record = write(tmp_path, relative, data)
+    record = write(tmp_path, relative, data, "# Record\n\n[D](../designs/proposals/SDD-0001-checkpoint/design.md)\n")
     before = snapshot(tmp_path)
     with pytest.raises(ValueError):
         sync_module.synchronize(tmp_path, None, record)
@@ -126,7 +131,7 @@ def test_invalid_new_path_fails_without_partial_writes(sync_module, tmp_path, ch
 
 
 def test_assets_are_opaque_and_reference_navigation_is_not_f(sync_module, tmp_path):
-    record = write(tmp_path, "feature-impl/F_20261221_1200_checkpoint.md", fields())
+    record = paired_record(tmp_path)
     evidence = tmp_path / "feature-impl/assets/F_original.md"
     evidence.parent.mkdir()
     evidence.write_text("not YAML and [old](missing.md)\n", encoding="utf-8")
@@ -213,13 +218,12 @@ def test_history_requires_original_identity_precision_and_direct_mapping(sync_mo
 
 def test_cli_reads_mixed_layout_without_rewriting_sources(sync_module, tmp_path):
     write(tmp_path, "features/F_01_legacy.md", fields("F_01_legacy"))
-    write(tmp_path, "feature-impl/F_20261221_1200_checkpoint.md", fields())
+    paired_record(tmp_path)
     before = snapshot(tmp_path)
     run = subprocess.run([os.sys.executable, "-B", str(Path(sync_module.__file__)), "--root", str(tmp_path), "--check"],
                          capture_output=True, text=True, encoding="utf-8", check=False)
     assert run.returncode == 1  # Missing generated indexes, rather than missing/invalid F.
     assert "F records must" not in run.stdout + run.stderr
-    assert "exactly one" not in run.stdout + run.stderr
     assert snapshot(tmp_path) == before
 
 
@@ -258,7 +262,7 @@ def test_legacy_only_duplicate_declarations_remain_baseline_behavior(sync_module
 
 def test_cli_mixed_layout_check_succeeds_after_scoped_sync(sync_module, tmp_path):
     write(tmp_path, "features/F_01_legacy.md", fields("F_01_legacy"))
-    write(tmp_path, "feature-impl/F_20261221_1200_checkpoint.md", fields())
+    paired_record(tmp_path)
     sync_module.synchronize(tmp_path, None, paths=["."])
     before = snapshot(tmp_path)
     run = subprocess.run([os.sys.executable, "-B", str(Path(sync_module.__file__)), "--root", str(tmp_path), "--check"],

@@ -39,7 +39,7 @@ migration_sha256: d633f7fe10b333465790bbe7fd61ed5c1aa7af470457cdebd9f1c03935932d
 
 ## 关联依据
 
-- 设计：D-20261110-1839-leader-external-harness（D-02 曾决定外部 Leader 不带 fork）。
+- 设计：[D-20261110-1839-leader-external-harness](../designs/active/D_20261110_1839_leader-external-harness/design.md)（D-02 曾决定外部 Leader 不带 fork）。
 - spec：S_27 不变量 17 修订。
 - 日期：2026-12-03。
 - 实际实施范围：`leader.cli_agent` 非空的团队可开 `enable_fork`；fork 来源限定为进程内原生队友。

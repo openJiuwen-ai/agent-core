@@ -41,7 +41,7 @@ migration_sha256: 6b9885328f43d1ed5643dc3c7c47afa46dd6f1d1f3075fcf1b565e252583f5
 |---|---|
 | 范围 | 工具开放与归因：workflow/swarmflow_infra.py、workflow/tool_swarmflow.py、agent/infra.py、agent/agent_configurator.py、agent/team_agent.py、agent/coordination/handlers/workflow.py；运行与生命周期：spawn/inprocess_spawn.py、harness/team_harness.py、runtime/background_task_controller.py、schema/events.py、schema/blueprint.py、tools/tool_factory.py、tools/tool_permissions.py；workflow 引擎：workflow/backends/avatar_session_backend.py、workflow/engine/primitives.py、workflow/engine/progress.py、workflow/engine/runner.py、workflow/runner.py（共 17 文件；frontmatter files 只登记工具开放核心） |
 | 测试基线 | `tests/unit_tests/agent_teams/` 13 件 153 passed：test_swarmflow_infra、test_teammate_controller_attach、test_swarmflow_owner、test_swarmflow_leader、test_swarmflow_locales、test_tool_factory、test_reply_buffer、test_engine_retryable、test_pause_resume、test_runner、test_swarmflow_invoke_control、test_background_task_controller、test_shutdown_stops_owned_runs |
-| 关联设计 | SDD-0031 |
+| 关联设计 | [SDD-0031](../designs/proposals/D_20261027_teammate-swarmflow-orchestration/design.md) |
 
 ## 实施要点
 

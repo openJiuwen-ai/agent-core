@@ -313,4 +313,4 @@ uv run pytest tests/unit_tests/agent_teams/harness tests/unit_tests/agent_teams/
 - 临时旁路来源：`31171fb02eb0a03c717b6f558291df274becd1dd`，涉及 `ReActAgent`、`PromptAttachmentManager`、`NativeHarness` 和 `TeamHarness`。
 - 相关事件契约：`openjiuwen/core/events/docs/features/F_16_prompt-attachment-event.md`、`F_18_prompt-compose-event.md`、`F_17_prompt-section-event.md`。
 - 开发交接：设计确认后进入 `jw-dev`；先修改 V-01 至 V-02、V-03 的失败测试，再实现 I-03 至 I-06，最后同步文档并记录 feature 归档。
-- 关联实施归档：尚无。
+- 关联实施归档：[F_20261125_1828_team-prompt-event-identity](../../../feature-impl/F_20261125_1828_team-prompt-event-identity.md)。
