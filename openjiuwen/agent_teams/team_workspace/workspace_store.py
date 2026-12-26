@@ -34,8 +34,14 @@ from openjiuwen.agent_teams.team_workspace.frontmatter import (
     write_frontmatter,
 )
 from openjiuwen.agent_teams.team_workspace.layout import WorkspaceLayout
-from openjiuwen.agent_teams.tools.database.engine import get_current_time
 from openjiuwen.core.common.logging import team_logger
+
+
+def _now_ms() -> int:
+    """Return current epoch milliseconds (engine import deferred to avoid an import cycle)."""
+    from openjiuwen.agent_teams.tools.database.engine import get_current_time
+
+    return get_current_time()
 
 
 class WorkspaceStore:
@@ -82,7 +88,7 @@ class WorkspaceStore:
         """
         if not text:
             return None
-        ts = now if now is not None else get_current_time()
+        ts = now if now is not None else _now_ms()
         member_dir = team_member_workspace_dir(team_name, member_name)
         target = WorkspaceLayout.member_prompt_file(member_dir)
         evolved = self._evolved_content(target)
@@ -123,7 +129,7 @@ class WorkspaceStore:
         """
         if not desc:
             return None
-        ts = now if now is not None else get_current_time()
+        ts = now if now is not None else _now_ms()
         member_dir = team_member_workspace_dir(team_name, member_name)
         target = WorkspaceLayout.member_card_file(member_dir)
         evolved = self._evolved_content(target)
@@ -156,7 +162,7 @@ class WorkspaceStore:
         """
         if not text:
             return None
-        ts = now if now is not None else get_current_time()
+        ts = now if now is not None else _now_ms()
         target = WorkspaceLayout.team_prompt_file(self.team_workspace_root(team_name))
         evolved = self._evolved_content(target)
         if evolved is not None:
@@ -194,7 +200,7 @@ class WorkspaceStore:
         """
         if not desc:
             return None
-        ts = now if now is not None else get_current_time()
+        ts = now if now is not None else _now_ms()
         target = WorkspaceLayout.team_card_file(self.team_workspace_root(team_name))
         evolved = self._evolved_content(target)
         if evolved is not None:
