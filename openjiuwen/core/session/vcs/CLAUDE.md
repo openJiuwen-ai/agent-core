@@ -36,8 +36,19 @@ the **LLM context (conversation messages)**; agent kv-state rides along.
 - **No existing code is modified.** vcs reaches the session via the existing
   `state().get_state()/set_state()` contract, `ContextEngine` public methods,
   and `create_agent_session`.
-- LogEntry carries a crc32; a torn/corrupt log tail stops reading without
-  raising (crash recovery).
+- LogEntry carries a crc32. In the jsonl backend a torn/corrupt log line
+  (bad CRC or undecodable bytes) is isolated and skipped without raising,
+  later valid events stay readable (crash recovery). Replay refuses on a
+  WAL hole instead of applying deltas past missing predecessors: startup
+  degrades to a hole warning with mutating entries refused, duplicate ids
+  from a crash-window append reuse replay first-wins, and rewind doubles
+  as the repair path by truncating at the last continuous event before the
+  hole. A persisted head that is ahead of the real log tail (crash between
+  the HEAD fsync and the log write) is rolled back to the log tail at
+  startup, so a torn tail never escalates into a real hole; refs beyond
+  the log tail (stale commits) are refused by restore and rewind. The kv
+  backend stops reading at the first corrupt entry (events after it are
+  lost with no hole signal).
 - A single writer per (session) is assumed.
 - StateDelta paths without `path_encoding` retain legacy dot-splitting semantics;
   new deltas carry `path_encoding=2` and escape dots/tildes. Default version 1
