@@ -18,6 +18,10 @@ MCP（Model Context Protocol）是一种用于在AI智能体与外部工具/服�
 
 ## 2. 环境准备与核心依赖
 
+SSE 和 Streamable HTTP 默认校验远端服务的 HTTPS 证书。若某个 MCP Server 需要例外，
+可在它的 `McpServerConfig` 上设置 `params={"server_tls_verify": False}`。
+此时客户端无法验证该服务的身份。删除该参数或设为 `True` 后，新建连接恢复校验。
+
 ### 安装依赖
 
 ```bash
