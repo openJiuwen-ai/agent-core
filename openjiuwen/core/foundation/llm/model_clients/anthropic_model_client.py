@@ -1240,6 +1240,11 @@ class AnthropicModelClient(BaseModelClient):
             # Served model seen on message_start; message_delta's usage does
             # not carry the model field, so the aggregate keeps this value.
             served_model_acc: list[str] = []
+            # Full usage carried by message_start. message_delta's usage only
+            # carries cumulative output_tokens on older protocols / compatible
+            # gateways, so the input/cache counts must be restored from here
+            # instead of being overwritten by the partial delta usage.
+            start_usage: Optional[UsageMetadata] = None
             last_usage: Optional[UsageMetadata] = None
             final_stop_reason: Optional[str] = None
             accumulated_for_parser = ""
@@ -1257,6 +1262,20 @@ class AnthropicModelClient(BaseModelClient):
                     if chunk is None:
                         continue
                     if chunk.usage_metadata is not None:
+                        if start_usage is None:
+                            start_usage = chunk.usage_metadata
+                        elif (
+                                chunk.usage_metadata.input_tokens == 0
+                                and start_usage.input_tokens
+                        ):
+                            # message_delta arrived without input_tokens:
+                            # restore the input/cache counts from message_start
+                            # instead of letting the partial usage overwrite
+                            # them (the aggregate would otherwise lose input
+                            # token counts entirely).
+                            chunk.usage_metadata = self._merge_stream_usage(
+                                start_usage, chunk.usage_metadata
+                            )
                         last_usage = chunk.usage_metadata
                     if chunk.finish_reason and chunk.finish_reason != "null":
                         final_stop_reason = chunk.finish_reason
@@ -1491,6 +1510,25 @@ class AnthropicModelClient(BaseModelClient):
             output_cost=output_cost,
             total_cost=total_cost,
         )
+
+    @staticmethod
+    def _merge_stream_usage(
+            start_usage: UsageMetadata, delta_usage: UsageMetadata
+    ) -> UsageMetadata:
+        """Combine message_start usage with a message_delta usage that carries
+        no input counts (only cumulative output_tokens).
+
+        Input-side fields (input/cache/cost) are taken from ``message_start``,
+        while the output count and the output-derived costs come from the
+        delta, whose values are cumulative and authoritative.
+        """
+        output = delta_usage.output_tokens
+        return start_usage.model_copy(update={
+            "output_tokens": output,
+            "total_tokens": start_usage.input_tokens + output,
+            "output_cost": delta_usage.output_cost or start_usage.output_cost,
+            "total_cost": delta_usage.total_cost or start_usage.total_cost,
+        })
 
     # ------------------------------------------------------------------
     # stream event -> chunk
