@@ -888,6 +888,7 @@ def merge_model_selection(current: ModelSelection | None, update: ModelSelection
     return ModelSelection(
         model=update.model if update.model is not None else current.model,
         effort=update.effort if update.effort is not None else current.effort,
+        endpoint=update.endpoint if update.endpoint is not None else current.endpoint,
     )
 
 

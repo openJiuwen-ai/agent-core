@@ -436,6 +436,8 @@ def _inline_cli_agent(member: dict, template: "ExpertTemplate | None") -> str | 
 async def _resolve_inline_experts(
     tasks: list[dict],
     resolver: "ExpertTemplateResolver | None",
+    *,
+    restrict_to_bound_group: bool = False,
 ) -> tuple[dict[str, "ExpertTemplate"], str | None]:
     """Resolve every inline member's expert template before anything is written.
 
@@ -444,12 +446,23 @@ async def _resolve_inline_experts(
     """
     from openjiuwen.agent_teams.tools.tool_expert import ExpertUnavailable
 
+    restricted = restrict_to_bound_group or bool(getattr(resolver, "restrict_to_bound_group", False))
     templates: dict[str, ExpertTemplate] = {}
     for spec in tasks:
         member = spec.get("member")
         expert = (member.get("expert") or "").strip() if member is not None else ""
+        if member is not None and not expert and restricted:
+            return (
+                {},
+                "This team requires member.expert from the bound AgentGroup; ad hoc members are unavailable",
+            )
         if not expert:
             continue
+        if resolver is None:
+            return (
+                {},
+                f"Task {_spec_label(spec)!r}: member.expert cannot be resolved without an expert catalog",
+            )
         group = (member.get("group") or "").strip() or None
         try:
             template = await resolver.resolve(expert, group)
@@ -898,6 +911,7 @@ class ScheduledTaskCreateTool(TeamTool):
         inline_member_enabled: bool = True,
         model_config_allocator: "Callable[[str | None], Allocation | None] | None" = None,
         expert_resolver: "ExpertTemplateResolver | None" = None,
+        restrict_to_bound_group: bool = False,
     ):
         # The verify gate follows the team's task-verification flag: with it
         # off, reviewers are dropped on write, so neither the properties nor
@@ -921,6 +935,9 @@ class ScheduledTaskCreateTool(TeamTool):
         # Same gate as spawn_expert: inline members may name an expert only
         # when the host injected an expert catalog.
         self._expert_resolver = expert_resolver if inline_member_enabled else None
+        self._restrict_to_bound_group = restrict_to_bound_group or bool(
+            getattr(self._expert_resolver, "restrict_to_bound_group", False)
+        )
         # Same gate as spawn_teammate's cli_agent: inline members may run on an
         # external CLI only when the team declares CLI kinds — the parameter's
         # enum lists the declared kinds so the leader sees the legal values.
@@ -1032,7 +1049,11 @@ class ScheduledTaskCreateTool(TeamTool):
         if error:
             return ToolOutput(success=False, error=error)
 
-        templates, error = await _resolve_inline_experts(tasks, self._expert_resolver)
+        templates, error = await _resolve_inline_experts(
+            tasks,
+            self._expert_resolver,
+            restrict_to_bound_group=self._restrict_to_bound_group,
+        )
         if error:
             return ToolOutput(success=False, error=error)
         created, error = await _materialize_inline_members(

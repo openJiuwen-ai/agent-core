@@ -76,19 +76,19 @@ from openjiuwen.harness_protocol.interactions import (
     validate_interaction_response,
 )
 from openjiuwen.harness_protocol.models import (
+    AUTH_FALLBACK_EVENT_TYPE,
+    AUTH_FALLBACK_REQUEST_TYPE,
     PROTOCOL_VERSION,
     AbortMode,
     DeliveryMode,
+    HarnessCapability,
     HarnessCard,
     HarnessContext,
     HarnessInput,
-    HarnessCapability,
     HarnessTelemetry,
     HostCapability,
     JsonObject,
     JsonValue,
-    AUTH_FALLBACK_EVENT_TYPE,
-    AUTH_FALLBACK_REQUEST_TYPE,
     ModelChoice,
     ModelEndpoint,
     ModelOption,
@@ -100,10 +100,11 @@ from openjiuwen.harness_protocol.models import (
     json_value_to_builtin,
 )
 from openjiuwen.harness_protocol.protocol import (
+    HarnessMcpControl,
     HarnessModelControl,
-    ModelConfigProvider,
     HarnessProtocol,
     HarnessProvider,
+    ModelConfigProvider,
 )
 from openjiuwen.harness_protocol.results import (
     ContentBlock,
@@ -125,11 +126,11 @@ from openjiuwen.harness_protocol.serialization import (
 from openjiuwen.harness_protocol.state import HarnessState
 from openjiuwen.harness_protocol.stream import HarnessEventCursor
 from openjiuwen.harness_protocol.tools import (
-    ToolGateway,
     McpServerConfig,
     McpTransport,
     ToolDefinition,
     ToolExecutionResult,
+    ToolGateway,
     ToolInvocation,
 )
 
@@ -156,6 +157,7 @@ __all__ = [
     "HarnessContext",
     "HarnessError",
     "HarnessInput",
+    "HarnessMcpControl",
     "HarnessModelControl",
     "ModelConfigProvider",
     "HarnessProtocol",

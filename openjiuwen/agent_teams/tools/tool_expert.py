@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from openjiuwen.agent_teams.experts.agent_group import (
@@ -55,8 +54,8 @@ from openjiuwen.harness.tools.base_tool import ToolOutput
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.models.allocator import Allocation
-    from openjiuwen.agent_teams.tools.member_options import MemberAgentTemplate
     from openjiuwen.agent_teams.schema.team import ExternalCliAgentSpec
+    from openjiuwen.agent_teams.tools.member_options import MemberAgentTemplate
     from openjiuwen.harness.schema.extension_spec import AgentTemplateSpec
 
 _MANIFEST = "manifest.json"
@@ -746,6 +745,7 @@ class ExpertTemplateResolver:
         catalog: ExpertCatalog,
         language: str,
         bound_group: BoundAgentGroup | None = None,
+        restrict_to_bound_group: bool = False,
         persona_workspace: str | None = None,
         persona_language: str | None = None,
         list_on_miss: bool = True,
@@ -753,12 +753,18 @@ class ExpertTemplateResolver:
         self._catalog = catalog
         self._language = language
         self._bound_group = bound_group
+        self.restrict_to_bound_group = restrict_to_bound_group
         self._persona_workspace = persona_workspace
         self._persona_language = persona_language
         self._list_on_miss = list_on_miss
 
     async def resolve(self, expert: str, group: str | None) -> ExpertTemplate:
         """Resolve one expert template; ``ExpertUnavailable`` (model-facing message) when it cannot be."""
+        if self.restrict_to_bound_group:
+            bound_name = self._bound_group.name if self._bound_group is not None else None
+            if bound_name is None or (group is not None and group != bound_name):
+                raise ExpertUnavailable("Select an expert from the bound AgentGroup")
+            group = bound_name
         if group is not None and expert == LEADER_MEMBER:
             raise ExpertUnavailable(f"The leader of expert group '{group}' cannot be spawned as a teammate")
         bound = self._bound_group

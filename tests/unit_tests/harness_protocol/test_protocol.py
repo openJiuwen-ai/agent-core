@@ -30,32 +30,32 @@ from openjiuwen.harness_protocol import (
     EventBufferConfig,
     EventOverflowPolicy,
     EventRetention,
-    HarnessCard,
-    HarnessContext,
-    HarnessInput,
-    HarnessProtocol,
-    HarnessProtocolError,
-    HarnessProvider,
-    HarnessState,
     HarnessCapability,
+    HarnessCard,
     HarnessCheckpoint,
     HarnessCheckpointSink,
+    HarnessContext,
     HarnessEvent,
     HarnessEventCursor,
+    HarnessInput,
     HarnessInteractionHandler,
     HarnessInteractionRequest,
     HarnessInteractionResponse,
     HarnessModelControl,
+    HarnessProtocol,
+    HarnessProtocolError,
+    HarnessProvider,
+    HarnessState,
     HostCapability,
-    ModelOption,
-    ModelSelection,
     InteractionCancelReason,
     InteractionResponseStatus,
     McpServerConfig,
     McpTransport,
     MessageRole,
+    ModelOption,
     ModelRequestEvent,
     ModelRequestStatus,
+    ModelSelection,
     MonetaryAmount,
     OutputChannel,
     OutputEvent,
@@ -928,7 +928,7 @@ def test_public_protocol_uses_turn_and_step_terminology() -> None:
 
 def test_model_selection_and_option_values_are_validated_and_frozen() -> None:
     assert ModelSelection(effort="low").model is None
-    with pytest.raises(ValueError, match="must set a model, an effort, or both"):
+    with pytest.raises(ValueError, match="must set a model, an effort, an endpoint"):
         ModelSelection()
     with pytest.raises(ValueError):
         ModelSelection(model=" ")

@@ -407,6 +407,7 @@ def build_harness_context(
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
     extra_system_prompt: str | None = None,
+    extra_mcp_servers: tuple[McpServerConfig, ...] | list[McpServerConfig] = (),
     host_capabilities: frozenset[HostCapability] = frozenset(),
     resume_policy: ResumePolicy = ResumePolicy.NEW,
     checkpoint: HarnessCheckpoint | None = None,
@@ -431,6 +432,11 @@ def build_harness_context(
         if rendered:
             prompt_parts.append(rendered)
         mcp_servers = manifest_mcp_servers(template)
+    if extra_mcp_servers:
+        merged: dict[str, McpServerConfig] = {srv.name: srv for srv in mcp_servers}
+        for srv in extra_mcp_servers:
+            merged[srv.name] = srv
+        mcp_servers = tuple(merged.values())
     if extra_system_prompt:
         prompt_parts.append(extra_system_prompt)
     capabilities = set(host_capabilities)

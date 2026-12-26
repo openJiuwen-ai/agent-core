@@ -37,6 +37,7 @@ from openjiuwen.harness_protocol import (
     TurnError,
     TurnEventKind,
     TurnResult,
+    UnsupportedHarnessCapabilityError,
     UserInputRequest,
     json_value_to_builtin,
 )
@@ -542,6 +543,10 @@ class ClaudeCodeHarness(SerializedTurnHarness):
                 logger.debug("[claude-code] disconnect after model probe failed: %s", exc)
 
     async def _apply_model_selection(self, selection: ModelSelection) -> None:
+        if selection.endpoint is not None:
+            raise UnsupportedHarnessCapabilityError(
+                f"harness {self.card.name!r} does not support runtime endpoint switching"
+            )
         updated = _with_selection(self._active_model, selection)
         client = self._client
         if client is not None:

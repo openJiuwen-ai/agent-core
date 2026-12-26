@@ -153,12 +153,14 @@ def _create_task_kwargs(
     team_mode: str,
     model_config_allocator: Any,
     expert_resolver: Any = None,
+    restrict_to_bound_group: bool = False,
 ) -> dict[str, Any]:
     if create_task_cls is ScheduledTaskCreateTool:
         return {
             "inline_member_enabled": constants.INLINE_TASK_MEMBER_ENABLED and team_mode != "predefined",
             "model_config_allocator": model_config_allocator,
             "expert_resolver": expert_resolver,
+            "restrict_to_bound_group": restrict_to_bound_group,
         }
     return {}
 
@@ -173,6 +175,7 @@ def _expert_resolver(catalog: "ExpertCatalog | None", binding: "ExpertBinding | 
         catalog=catalog,
         language=language,
         bound_group=binding.bound_group if binding is not None else None,
+        restrict_to_bound_group=binding.restrict_to_bound_group if binding is not None else False,
         persona_workspace=binding.persona_workspace if binding is not None else None,
         persona_language=binding.persona_language if binding is not None else None,
     )
@@ -341,6 +344,7 @@ def create_team_tools(
                 team_mode=team_mode,
                 model_config_allocator=model_config_allocator,
                 expert_resolver=expert_resolver,
+                restrict_to_bound_group=bool(expert_binding is not None and expert_binding.restrict_to_bound_group),
             ),
         ),
         "update_task": (
@@ -499,6 +503,8 @@ def create_team_tools(
         tool = GroupSendMessageTool(agent_team, t)
         all_tools[tool.card.name] = tool
         allowed = allowed | {tool.card.name}
+    if expert_binding is not None and expert_binding.restrict_to_bound_group:
+        allowed = allowed - {"spawn_teammate", "spawn_bridge_agent", "swarmflow"}
     if exclude_tools:
         allowed = allowed - exclude_tools
     tools = [tool for name, tool in all_tools.items() if name in allowed]

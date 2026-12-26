@@ -36,6 +36,7 @@ from openjiuwen.harness_protocol import (
     TurnError,
     TurnEventKind,
     TurnResult,
+    UnsupportedHarnessCapabilityError,
     UserInputRequest,
     json_value_to_builtin,
 )
@@ -634,6 +635,10 @@ class CodexHarness(SerializedTurnHarness):
                 await client.close()
 
     async def _apply_model_selection(self, selection: ModelSelection) -> None:
+        if selection.endpoint is not None:
+            raise UnsupportedHarnessCapabilityError(
+                f"harness {self.card.name!r} does not support runtime endpoint switching"
+            )
         updated = _with_selection(self._active_model, selection)
         overrides = {name: value for name, value in (("model", selection.model), ("effort", selection.effort)) if value}
         self._turn_overrides = {**self._turn_overrides, **overrides}
