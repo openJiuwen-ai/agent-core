@@ -6,10 +6,12 @@ import pytest
 
 from openjiuwen.agent_teams.messager.base import MessagerTransportConfig
 from openjiuwen.agent_teams.messager.inprocess import InProcessMessager
+from openjiuwen.agent_teams.organization.db import PostgresOrgDbContext
 from openjiuwen.agent_teams.organization.events import OrgTopic
 from openjiuwen.agent_teams.organization.pool import (
     clear_process_org_managers,
     get_process_org_manager,
+    set_process_org_db_context_resolver,
 )
 from openjiuwen.agent_teams.organization.schema import OrgTaskCreator
 from openjiuwen.agent_teams.tools.database import DatabaseConfig, DatabaseType, TeamDatabase
@@ -20,6 +22,32 @@ def _reset_org_manager_registry():
     clear_process_org_managers()
     yield
     clear_process_org_managers()
+
+
+@pytest.mark.asyncio
+async def test_shared_manager_lifetime_is_independent_of_team_databases():
+    pytest.importorskip("asyncpg")
+    db_a = TeamDatabase(DatabaseConfig(connection_string=":memory:org-shared-a"))
+    db_b = TeamDatabase(DatabaseConfig(connection_string=":memory:org-shared-b"))
+    url = "postgresql+asyncpg://localhost/organization"
+    storage = PostgresOrgDbContext(url, name="shared")
+    replacement = PostgresOrgDbContext(url, name="shared")
+    set_process_org_db_context_resolver(lambda sid: storage if sid == "distributed" else None)
+    try:
+        shared = get_process_org_manager(organization_id="org", db=db_a, session_id="distributed")
+        local = get_process_org_manager(organization_id="org", db=db_b, session_id="old")
+        await db_a.close()
+        assert shared is get_process_org_manager(organization_id="org", db=db_b, session_id="distributed")
+        assert shared.db_context is storage
+        assert local.db_context.db is db_b
+        await storage.close()
+        set_process_org_db_context_resolver(lambda sid: replacement if sid == "distributed" else None)
+        assert get_process_org_manager(organization_id="org", db=db_b, session_id="distributed") is not shared
+    finally:
+        set_process_org_db_context_resolver(None)
+        await storage.close()
+        await replacement.close()
+        await db_b.close()
 
 
 @pytest.mark.asyncio

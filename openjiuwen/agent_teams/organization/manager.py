@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable
 
 from openjiuwen.agent_teams.messager import Messager
-from openjiuwen.agent_teams.organization.db import OrgDbContext
+from openjiuwen.agent_teams.organization.db import OrgStorage, organization_cleanup_session, resolve_org_storage
 from openjiuwen.agent_teams.organization.events import BaseOrgEvent, OrgTopic
 from openjiuwen.agent_teams.organization.message_service import OrgMessageService
 from openjiuwen.agent_teams.organization.schema import OrganizationSpec, OrgLeaderHandle, OrgUnclaimedTaskPolicy
@@ -23,14 +23,15 @@ class TeamOrganizationManager:
         self,
         *,
         organization_id: str,
-        db: TeamDatabase,
+        db: TeamDatabase | None = None,
         messager: Messager | None = None,
         session_id: str | None = None,
+        db_context: OrgStorage | None = None,
     ) -> None:
         self.organization_id = organization_id
         self.messager = messager
         self.session_id = session_id
-        self.db_context = OrgDbContext(db)
+        self.db_context = resolve_org_storage(db, db_context)
         self.task_pool = OrgTaskManager(
             db=db,
             organization_id=organization_id,
@@ -82,12 +83,15 @@ class TeamOrganizationManager:
         return await self.task_pool.get_organization()
 
     async def dissolve_organization(self) -> dict[str, int]:
-        """Purge inbox rows then erase task-pool / membership state."""
+        """Atomically erase inbox, task-pool and membership state."""
 
-        deleted: dict[str, int] = {
-            "leader_messages": await self.message_service.purge_organization(),
-        }
-        deleted.update(await self.task_pool.dissolve_organization())
+        await self.db_context.initialize()
+        async with organization_cleanup_session(self.db_context, self.organization_id, self.session_id) as session:
+            if session is None:
+                return {"leader_messages": 0, **self.task_pool.empty_deletion_counts()}
+            deleted = {"leader_messages": await self.message_service.purge_organization(db_session=session)}
+            deleted.update(await self.task_pool.dissolve_organization(db_session=session))
+            await session.commit()
         return deleted
 
     async def publish_event(self, event: BaseOrgEvent, *, team_inbox_id: str | None = None) -> None:

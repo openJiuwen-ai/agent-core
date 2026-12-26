@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 from openjiuwen.agent_teams.messager.base import MessagerTransportConfig
 from openjiuwen.agent_teams.messager.inprocess import InProcessMessager
+from openjiuwen.agent_teams.organization.db import OrgSessionConflictError
 from openjiuwen.agent_teams.organization.events import (
     OrgEvent,
     OrgEventMessage,
@@ -33,7 +34,11 @@ from openjiuwen.agent_teams.organization.events import (
 from openjiuwen.agent_teams.organization.expert_adapters import (
     ExpertTeamLauncher,
 )
-from openjiuwen.agent_teams.organization.pool import get_process_org_manager, remove_process_org_manager
+from openjiuwen.agent_teams.organization.pool import (
+    get_process_org_manager,
+    remove_process_org_manager,
+    resolve_process_org_db_context,
+)
 from openjiuwen.agent_teams.organization.schema import (
     ORG_TASK_REPAIRS_TASK_ID_KEY,
     OrganizationSpec,
@@ -627,31 +632,36 @@ class OrganizationRuntimeManager:
         ``org_invite_team`` instead of creating a duplicate organization).
         """
 
-        async def recorded_owner(candidate_id: str) -> str | None:
+        async def recorded_owner(candidate_id: str) -> tuple[bool, str | None]:
             candidate_manager = get_process_org_manager(
                 organization_id=candidate_id,
                 db=db,
                 messager=messager,
                 session_id=session_id,
             )
-            existing_org = await candidate_manager.get_organization()
+            try:
+                existing_org = await candidate_manager.get_organization()
+            except OrgSessionConflictError:
+                return False, None
             if existing_org is None:
-                return None
-            return str(existing_org.owner_team_id or "") or None
+                return True, None
+            return True, str(existing_org.owner_team_id or "") or None
 
-        current_owner = await recorded_owner(requested_organization_id)
-        if current_owner is None or current_owner == owner_team_id:
+        same_session, current_owner = await recorded_owner(requested_organization_id)
+        if same_session and current_owner in (None, owner_team_id):
             return requested_organization_id
 
-        entry = await self._team_runtime_manager.pool.get(current_owner)
-        if entry is not None and entry.current_session_id == session_id:
-            raise ValueError(f"organization already belongs to team: {current_owner}")
+        if current_owner is not None:
+            entry = await self._team_runtime_manager.pool.get(current_owner)
+            if entry is not None and entry.current_session_id == session_id:
+                raise ValueError(f"organization already belongs to team: {current_owner}")
 
         for attempt in range(2, 102):
             suffix = f"-{attempt}"
             # Keep the 96-char contract of validate_organization_id (workspace.py).
             candidate = f"{requested_organization_id[:96 - len(suffix)]}{suffix}"
-            if await recorded_owner(candidate) in (None, owner_team_id):
+            same_session, candidate_owner = await recorded_owner(candidate)
+            if same_session and candidate_owner in (None, owner_team_id):
                 logger.warning(
                     "organization id requested=%s owned by inactive team=%s; "
                     "reassigned effective=%s owner=%s session=%s",
@@ -1402,7 +1412,9 @@ class OrganizationRuntimeManager:
             # organization tables remain durable.  Rebuild the binding from
             # the leader membership record instead of silently falling back to
             # ordinary team-only tools.
-            organization_ids = await OrgTaskManager.find_organization_ids_for_team(backend.db, team_id)
+            organization_ids = await OrgTaskManager.find_organization_ids_for_team(
+                backend.db, team_id, db_context=resolve_process_org_db_context(session_id), session_id=session_id,
+            )
             if len(organization_ids) != 1:
                 logger.warning(
                     "ensure_team_binding failed: team %s maps to %s org(s) %s",
