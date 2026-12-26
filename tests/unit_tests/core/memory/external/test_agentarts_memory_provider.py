@@ -786,3 +786,22 @@ async def test_shutdown_resets_state():
 
     assert provider.is_initialized is False
     assert provider._client is None
+
+
+@pytest.mark.asyncio
+async def test_sync_turn_disabled_is_noop():
+    """sync_turn_enabled=False：不上报、不建会话（会话日志流承担对话上传）。"""
+    provider = AgentArtsMemoryProvider(
+        api_key="k", space_id="space", actor_id="u1", assistant_id="a1", sync_turn_enabled=False
+    )
+    fake = FakeAgentArtsClient()
+    provider._client = fake
+    await provider.initialize(session_id="sync-session")
+    session_call_after_init = dict(fake.session_call)
+    assert fake.message_call is None
+
+    await provider.sync_turn("u-msg", "a-msg")
+
+    # initialize 的建会话调用不被回滚；sync_turn 不产生任何新调用
+    assert fake.session_call == session_call_after_init
+    assert fake.message_call is None

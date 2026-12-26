@@ -1,0 +1,464 @@
+{
+ "_source": "agentarts-e2e real-cloud rows (2026-12-25, space 2ec58f49), offline re-encoded to the standard layout (openjiuwen/v1) — legacy raw/projected readers removed pre-release",
+ "sessions": {
+  "legacy_all_raw_5rows": {
+   "remote_session_id": "jws-e2e-08e2d074ec52",
+   "rows": [
+    {
+     "id": "hmsg-0",
+     "role": "system",
+     "parts": [
+      {
+       "type": "text",
+       "role": "user",
+       "text": "e2e nonce: 4b271cdb9a9c2911a2e8225bab01383e"
+      },
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "calling tool"
+      },
+      {
+       "type": "tool_call",
+       "tool_call": {
+        "id": "call-e2e",
+        "name": "search",
+        "arguments": "{\"nonce\": \"4b271cdb9a9c2911a2e8225bab01383e\"}"
+       },
+       "role": "assistant"
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":0,\"ts\":1798186807.5921614,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":0,\"query\":\"e2e nonce: 4b271cdb9a9c2911a2e8225bab01383e\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"MessageDelta\",\"fields\":{\"context_id\":\"cid\",\"kind\":\"reset\",\"messages\":[{\"role\":\"user\",\"content\":\"e2e nonce: 4b271cdb9a9c2911a2e8225bab01383e\",\"name\":null,\"metadata\":{}},{\"role\":\"assistant\",\"content\":\"calling tool\",\"tool_calls\":[{\"id\":\"call-e2e\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"nonce\\\": \\\"4b271cdb9a9c2911a2e8225bab01383e\\\"}\"}}],\"finish_reason\":\"null\"}],\"offload_messages\":{}}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{\"agent_state\":{},\"global_state\":{},\"__step_context_window__\":{\"cid\":null}},\"removed\":[]}},\"state_full\":null},\"crc\":1786681991}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "dialogue"
+      }
+     },
+     "skip_extract": true,
+     "seq": 1
+    },
+    {
+     "id": "hmsg-1",
+     "role": "system",
+     "parts": [
+      {
+       "type": "tool_result",
+       "role": "tool",
+       "tool_result": {
+        "tool_call_id": "call-e2e",
+        "content": "tool result for 4b271cdb9a9c2911a2e8225bab01383e"
+       }
+      },
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "acknowledged 4b271cdb9a9c2911a2e8225bab01383e"
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":1,\"ts\":1798186807.8173735,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":1,\"query\":\"e2e nonce: 4b271cdb9a9c2911a2e8225bab01383e\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"MessageDelta\",\"fields\":{\"context_id\":\"cid\",\"kind\":\"append\",\"messages\":[{\"role\":\"tool\",\"content\":\"tool result for 4b271cdb9a9c2911a2e8225bab01383e\",\"name\":null,\"metadata\":{},\"tool_call_id\":\"call-e2e\"},{\"role\":\"assistant\",\"content\":\"acknowledged 4b271cdb9a9c2911a2e8225bab01383e\",\"finish_reason\":\"null\"}],\"offload_messages\":null}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":2074569380}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "dialogue"
+      }
+     },
+     "skip_extract": true,
+     "seq": 2
+    },
+    {
+     "id": "hmsg-2",
+     "role": "system",
+     "parts": [
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":2,\"ts\":1798186808.0024402,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"final\",\"payload\":{\"iteration\":1,\"query\":\"e2e nonce: 4b271cdb9a9c2911a2e8225bab01383e\",\"context\":[],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":821867919}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "final",
+       "encoding": "standard",
+       "visibility": "runtime"
+      }
+     },
+     "skip_extract": true,
+     "seq": 3
+    },
+    {
+     "id": "hmsg-3",
+     "role": "system",
+     "parts": [
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "calling tool"
+      },
+      {
+       "type": "tool_call",
+       "tool_call": {
+        "id": "call-e2e",
+        "name": "search",
+        "arguments": "{\"nonce\": \"4b271cdb9a9c2911a2e8225bab01383e\"}"
+       },
+       "role": "assistant"
+      },
+      {
+       "type": "text",
+       "role": "user",
+       "text": "continue"
+      },
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "continued 4b271cdb9a9c2911a2e8225bab01383e"
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":3,\"ts\":1798186826.287791,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":2,\"query\":\"continue\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"RangeDelta\",\"fields\":{\"context_id\":\"cid\",\"start\":1,\"end\":2,\"messages\":[{\"role\":\"assistant\",\"content\":\"calling tool\",\"tool_calls\":[{\"id\":\"call-e2e\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"nonce\\\": \\\"4b271cdb9a9c2911a2e8225bab01383e\\\"}\"}}],\"finish_reason\":\"null\"}],\"offload_messages\":null,\"kind\":\"replace_range\"}},{\"__jws_serde__\":\"step_dataclass\",\"type\":\"RangeDelta\",\"fields\":{\"context_id\":\"cid\",\"start\":4,\"end\":4,\"messages\":[{\"role\":\"user\",\"content\":\"continue\",\"name\":null,\"metadata\":{}},{\"role\":\"assistant\",\"content\":\"continued 4b271cdb9a9c2911a2e8225bab01383e\",\"finish_reason\":\"null\"}],\"offload_messages\":null,\"kind\":\"replace_range\"}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":419739767}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "dialogue"
+      }
+     },
+     "skip_extract": true,
+     "seq": 4
+    },
+    {
+     "id": "hmsg-4",
+     "role": "system",
+     "parts": [
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":4,\"ts\":1798186826.387275,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"final\",\"payload\":{\"iteration\":2,\"query\":\"continue\",\"context\":[],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":2456801631}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "final",
+       "encoding": "standard",
+       "visibility": "runtime"
+      }
+     },
+     "skip_extract": true,
+     "seq": 5
+    }
+   ]
+  },
+  "tool_dialog_6rows": {
+   "remote_session_id": "jws-e2e-0b428bc595c0",
+   "rows": [
+    {
+     "id": "hmsg-0",
+     "role": "system",
+     "parts": [
+      {
+       "type": "text",
+       "role": "user",
+       "text": "e2e nonce: c7958acaa3854fb5687b43d3729fb263"
+      },
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "calling tool"
+      },
+      {
+       "type": "tool_call",
+       "tool_call": {
+        "id": "call-e2e",
+        "name": "search",
+        "arguments": "{\"nonce\": \"c7958acaa3854fb5687b43d3729fb263\"}"
+       },
+       "role": "assistant"
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":0,\"ts\":1798188642.016631,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":0,\"query\":\"e2e nonce: c7958acaa3854fb5687b43d3729fb263\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"MessageDelta\",\"fields\":{\"context_id\":\"cid\",\"kind\":\"reset\",\"messages\":[{\"role\":\"user\",\"content\":\"e2e nonce: c7958acaa3854fb5687b43d3729fb263\",\"name\":null,\"metadata\":{}},{\"role\":\"assistant\",\"content\":\"calling tool\",\"tool_calls\":[{\"id\":\"call-e2e\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"nonce\\\": \\\"c7958acaa3854fb5687b43d3729fb263\\\"}\"}}],\"finish_reason\":\"null\"}],\"offload_messages\":{}}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{\"agent_state\":{},\"global_state\":{},\"__step_context_window__\":{\"cid\":null}},\"removed\":[]}},\"state_full\":null},\"crc\":919962356}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "dialogue"
+      }
+     },
+     "skip_extract": true,
+     "seq": 1
+    },
+    {
+     "id": "hmsg-1",
+     "role": "tool",
+     "parts": [
+      {
+       "type": "tool_result",
+       "role": "tool",
+       "tool_result": {
+        "tool_call_id": "call-e2e",
+        "content": "tool result for c7958acaa3854fb5687b43d3729fb263"
+       }
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":1,\"ts\":1798188642.1964486,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":1,\"query\":\"e2e nonce: c7958acaa3854fb5687b43d3729fb263\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"MessageDelta\",\"fields\":{\"context_id\":\"cid\",\"kind\":\"append\",\"messages\":[{\"role\":\"tool\",\"name\":null,\"metadata\":{},\"tool_call_id\":\"call-e2e\",\"content\":\"tool result for c7958acaa3854fb5687b43d3729fb263\"}],\"offload_messages\":null}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":1618672305}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "runtime"
+      }
+     },
+     "skip_extract": false,
+     "seq": 2
+    },
+    {
+     "id": "hmsg-2",
+     "role": "assistant",
+     "parts": [
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "acknowledged c7958acaa3854fb5687b43d3729fb263"
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":2,\"ts\":1798188642.415141,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":2,\"query\":\"e2e nonce: c7958acaa3854fb5687b43d3729fb263\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"MessageDelta\",\"fields\":{\"context_id\":\"cid\",\"kind\":\"append\",\"messages\":[{\"role\":\"assistant\",\"finish_reason\":\"null\",\"content\":\"acknowledged c7958acaa3854fb5687b43d3729fb263\"}],\"offload_messages\":null}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":682646380}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "dialogue"
+      }
+     },
+     "skip_extract": false,
+     "seq": 3
+    },
+    {
+     "id": "hmsg-3",
+     "role": "system",
+     "parts": [
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":3,\"ts\":1798188642.5120318,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"final\",\"payload\":{\"iteration\":2,\"query\":\"e2e nonce: c7958acaa3854fb5687b43d3729fb263\",\"context\":[],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":542103112}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "final",
+       "encoding": "standard",
+       "visibility": "runtime"
+      }
+     },
+     "skip_extract": true,
+     "seq": 4
+    },
+    {
+     "id": "hmsg-4",
+     "role": "system",
+     "parts": [
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "calling tool"
+      },
+      {
+       "type": "tool_call",
+       "tool_call": {
+        "id": "call-e2e",
+        "name": "search",
+        "arguments": "{\"nonce\": \"c7958acaa3854fb5687b43d3729fb263\"}"
+       },
+       "role": "assistant"
+      },
+      {
+       "type": "text",
+       "role": "user",
+       "text": "continue"
+      },
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "continued c7958acaa3854fb5687b43d3729fb263"
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":4,\"ts\":1798188661.1324058,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":2,\"query\":\"continue\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"RangeDelta\",\"fields\":{\"context_id\":\"cid\",\"start\":1,\"end\":2,\"messages\":[{\"role\":\"assistant\",\"content\":\"calling tool\",\"tool_calls\":[{\"id\":\"call-e2e\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"nonce\\\": \\\"c7958acaa3854fb5687b43d3729fb263\\\"}\"}}],\"finish_reason\":\"null\"}],\"offload_messages\":null,\"kind\":\"replace_range\"}},{\"__jws_serde__\":\"step_dataclass\",\"type\":\"RangeDelta\",\"fields\":{\"context_id\":\"cid\",\"start\":4,\"end\":4,\"messages\":[{\"role\":\"user\",\"content\":\"continue\",\"name\":null,\"metadata\":{}},{\"role\":\"assistant\",\"content\":\"continued c7958acaa3854fb5687b43d3729fb263\",\"finish_reason\":\"null\"}],\"offload_messages\":null,\"kind\":\"replace_range\"}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":3615746508}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "dialogue"
+      }
+     },
+     "skip_extract": true,
+     "seq": 5
+    },
+    {
+     "id": "hmsg-5",
+     "role": "system",
+     "parts": [
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":5,\"ts\":1798188661.2391768,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"final\",\"payload\":{\"iteration\":2,\"query\":\"continue\",\"context\":[],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":4049944390}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "final",
+       "encoding": "standard",
+       "visibility": "runtime"
+      }
+     },
+     "skip_extract": true,
+     "seq": 6
+    }
+   ]
+  },
+  "extraction_3rows": {
+   "remote_session_id": "jws-e2e-mem-2a90311f0cac",
+   "rows": [
+    {
+     "id": "hmsg-0",
+     "role": "user",
+     "parts": [
+      {
+       "type": "text",
+       "role": "user",
+       "text": "我在做端到端测试，我的测试代号是 1148ce871086b562，我住在杭州，平时用 openjiuwen 框架写智能体。"
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":0,\"ts\":1798188828.6226637,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":0,\"query\":\"我在做端到端测试，我的测试代号是 1148ce871086b562，我住在杭州，平时用 openjiuwen 框架写智能体。\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"MessageDelta\",\"fields\":{\"context_id\":\"cid\",\"kind\":\"reset\",\"messages\":[{\"role\":\"user\",\"content\":\"我在做端到端测试，我的测试代号是 1148ce871086b562，我住在杭州，平时用 openjiuwen 框架写智能体。\",\"name\":null,\"metadata\":{}}],\"offload_messages\":{}}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{\"agent_state\":{},\"global_state\":{},\"__step_context_window__\":{\"cid\":null}},\"removed\":[]}},\"state_full\":null},\"crc\":565883115}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "dialogue"
+      }
+     },
+     "skip_extract": true,
+     "seq": 1
+    },
+    {
+     "id": "hmsg-1",
+     "role": "assistant",
+     "parts": [
+      {
+       "type": "text",
+       "role": "assistant",
+       "text": "好的，已记录你的测试代号 1148ce871086b562，你在杭州使用 openjiuwen。"
+      },
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":1,\"ts\":1798188828.8063188,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"step\",\"payload\":{\"iteration\":1,\"query\":\"我在做端到端测试，我的测试代号是 1148ce871086b562，我住在杭州，平时用 openjiuwen 框架写智能体。\",\"context\":[{\"__jws_serde__\":\"step_dataclass\",\"type\":\"MessageDelta\",\"fields\":{\"context_id\":\"cid\",\"kind\":\"append\",\"messages\":[{\"role\":\"assistant\",\"finish_reason\":\"null\",\"content\":\"好的，已记录你的测试代号 1148ce871086b562，你在杭州使用 openjiuwen。\"}],\"offload_messages\":null}}],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":3265370743}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "step",
+       "encoding": "standard",
+       "visibility": "dialogue"
+      }
+     },
+     "skip_extract": false,
+     "seq": 2
+    },
+    {
+     "id": "hmsg-2",
+     "role": "system",
+     "parts": [
+      {
+       "type": "data",
+       "data": {
+        "kind": "custom",
+        "content": "{\"v\":1,\"seq\":2,\"ts\":1798188828.9287403,\"ns\":\"agent\",\"entity_id\":\"agent-e2e\",\"op\":\"final\",\"payload\":{\"iteration\":1,\"query\":\"我在做端到端测试，我的测试代号是 1148ce871086b562，我住在杭州，平时用 openjiuwen 框架写智能体。\",\"context\":[],\"state\":{\"__jws_serde__\":\"step_dataclass\",\"type\":\"StateDelta\",\"fields\":{\"set\":{},\"removed\":[]}},\"state_full\":null},\"crc\":4051636823}"
+       }
+      }
+     ],
+     "meta": {
+      "harness": {
+       "codec": "openjiuwen/v1",
+       "type": "final",
+       "encoding": "standard",
+       "visibility": "runtime"
+      }
+     },
+     "skip_extract": true,
+     "seq": 3
+    }
+   ]
+  }
+ }
+}
