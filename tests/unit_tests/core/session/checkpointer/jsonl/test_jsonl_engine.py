@@ -738,7 +738,7 @@ class TestOffloadEncode:
         monkeypatch.setattr(engine_module, "build_envelope", spy_build)
         monkeypatch.setattr(engine_module, "encode_line", spy_encode)
 
-        async with SingleSessionJsonlEngine._for_checkpointer(tmp_path, "s1", fsync=False) as eng:
+        async with SingleSessionJsonlEngine.for_checkpointer(tmp_path, "s1", fsync=False) as eng:
             await eng.read_and_recover()
             await eng.append("agent", "c", "step", {"k": "v"})
 
@@ -765,7 +765,7 @@ class TestOffloadEncode:
             active1 = e1.paths.active.read_bytes()
             archive1 = arch1.read_bytes()
 
-        async with SingleSessionJsonlEngine._for_checkpointer(
+        async with SingleSessionJsonlEngine.for_checkpointer(
             dir_offload, "s1", fsync=False, clock=FakeClock(1733000000.0, 1.0)
         ) as e2:
             await e2.append("agent", "c", "step", nested_payload)
@@ -789,7 +789,7 @@ class TestOffloadEncode:
         monkeypatch.setattr(loop, "run_in_executor", counted)
 
         # Cold open + append = 2 dispatches (1 recover + 1 combined encode/append).
-        eng = SingleSessionJsonlEngine._for_checkpointer(tmp_path, "s1", fsync=False)
+        eng = SingleSessionJsonlEngine.for_checkpointer(tmp_path, "s1", fsync=False)
         await eng.append("agent", "c", "step", {"i": 0})
         assert dispatches["n"] == 2
 
@@ -814,7 +814,7 @@ class TestOffloadEncode:
             now["v"] += 1.0
             return now["v"]
 
-        async with SingleSessionJsonlEngine._for_checkpointer(
+        async with SingleSessionJsonlEngine.for_checkpointer(
             tmp_path, "s1", fsync=False, clock=spy_clock
         ) as eng:
             await eng.read_and_recover()
@@ -832,7 +832,7 @@ class TestOffloadEncode:
         # Archive fallback with missing active calls clock once (on loop) for snapshot ts only.
         active_path.unlink()
         clock_tids.clear()
-        async with SingleSessionJsonlEngine._for_checkpointer(
+        async with SingleSessionJsonlEngine.for_checkpointer(
             tmp_path, "s1", fsync=False, clock=spy_clock
         ) as eng2:
             rec = await eng2.read_and_recover()
@@ -865,7 +865,7 @@ class TestOffloadEncode:
         monkeypatch.setattr(SingleSessionJsonlEngine, "_rotate_sync", spy_rotate)
         monkeypatch.setattr(SingleSessionJsonlEngine, "_restore_after_failed_write_sync", spy_restore)
 
-        async with SingleSessionJsonlEngine._for_checkpointer(tmp_path, "s1", fsync=False) as eng:
+        async with SingleSessionJsonlEngine.for_checkpointer(tmp_path, "s1", fsync=False) as eng:
             await eng.append("agent", "c", "step", {"ok": 1})
             size_before = eng.paths.active.stat().st_size
             seq_before = eng.next_seq

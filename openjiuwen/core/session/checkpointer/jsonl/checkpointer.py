@@ -478,7 +478,7 @@ class JsonlCheckpointer(Checkpointer):
 
     def _new_engine(self, session_id: str) -> SingleSessionJsonlEngine:
         opts = self._options
-        return SingleSessionJsonlEngine._for_checkpointer(
+        return SingleSessionJsonlEngine.for_checkpointer(
             opts.root,
             session_id,
             max_segment_bytes=opts.max_segment_bytes,

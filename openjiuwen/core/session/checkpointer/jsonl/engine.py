@@ -160,7 +160,7 @@ class SingleSessionJsonlEngine:
         self._events_since_snapshot = 0
 
     @classmethod
-    def _for_checkpointer(
+    def for_checkpointer(
         cls,
         root: Path,
         session_id: str,
