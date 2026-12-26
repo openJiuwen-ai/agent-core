@@ -13,6 +13,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 from urllib.request import urlopen
 
 from ..playwright_runtime.profiles import BrowserProfile
@@ -166,6 +167,69 @@ def _is_chrome_identifier(value: str) -> bool:
     return "chrome" in Path(lowered).name
 
 
+def _probe_cdp_payload(endpoint: str) -> Optional[dict]:
+    base = str(endpoint or "").strip().rstrip("/")
+    if not base:
+        return None
+    try:
+        with urlopen(f"{base}/json/version", timeout=1.5) as response:  # nosec B310
+            payload = json.loads(response.read().decode("utf-8", errors="ignore"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _endpoint_ready(payload: Optional[dict]) -> bool:
+    return bool(payload and (payload.get("webSocketDebuggerUrl") or payload.get("Browser")))
+
+
+def _browser_guid_from_url(url: str) -> str:
+    """Return the DevTools browser GUID encoded in a webSocketDebuggerUrl."""
+    path = urlparse(str(url or "")).path or ""
+    prefix = "/devtools/browser/"
+    if not path.startswith(prefix):
+        return ""
+    return path[len(prefix):].strip("/")
+
+
+def _probe_browser_guid(endpoint: str) -> str:
+    payload = _probe_cdp_payload(endpoint)
+    if not _endpoint_ready(payload):
+        return ""
+    return _browser_guid_from_url(str(payload.get("webSocketDebuggerUrl") or ""))
+
+
+def _read_devtools_listening_url(log_path: Path) -> str:
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    marker = "DevTools listening on "
+    for line in text.splitlines():
+        index = line.find(marker)
+        if index < 0:
+            continue
+        value = line[index + len(marker):].strip()
+        if value:
+            return value.split()[0]
+    return ""
+
+
+def is_managed_endpoint_owned(profile: BrowserProfile, endpoint: Optional[str] = None) -> bool:
+    """Return True only when the endpoint matches this profile's recorded browser GUID."""
+    owner = str(getattr(profile, "cdp_owner_id", "") or "").strip()
+    if not owner:
+        return False
+    base = str(endpoint or profile.cdp_url or "").strip()
+    if not base:
+        host = (profile.host or "127.0.0.1").strip() or "127.0.0.1"
+        port = int(profile.debug_port or 0)
+        if port <= 0:
+            return False
+        base = f"http://{host}:{port}"
+    return _probe_browser_guid(base) == owner
+
+
 class ManagedBrowserDriver:
     """Launch and manage a dedicated local Chrome process."""
 
@@ -185,6 +249,11 @@ class ManagedBrowserDriver:
 
     def is_endpoint_ready(self) -> bool:
         return self._is_endpoint_ready()
+
+    def is_endpoint_owned(self) -> bool:
+        if int(self.profile.debug_port or 0) <= 0:
+            return False
+        return is_managed_endpoint_owned(self.profile, endpoint=self.cdp_endpoint)
 
     def _resolve_binary(self) -> str:
         explicit = (self.profile.browser_binary or "").strip()
@@ -215,7 +284,7 @@ class ManagedBrowserDriver:
 
         host = (self.profile.host or "127.0.0.1").strip() or "127.0.0.1"
         port = int(self.profile.debug_port)
-        if port <= 0:
+        if port < 0:
             raise RuntimeError(f"Invalid debug port for managed browser profile: {port}")
 
         args = [
@@ -234,25 +303,22 @@ class ManagedBrowserDriver:
         return args
 
     def _is_endpoint_ready(self) -> bool:
-        endpoint = f"{self.cdp_endpoint}/json/version"
-        try:
-            with urlopen(endpoint, timeout=1.5) as response:  # nosec B310
-                payload = json.loads(response.read().decode("utf-8", errors="ignore"))
-                if isinstance(payload, dict):
-                    return bool(payload.get("webSocketDebuggerUrl") or payload.get("Browser"))
-        except (OSError, ValueError):
-            return False
-        return False
+        return _endpoint_ready(_probe_cdp_payload(self.cdp_endpoint))
 
     def start(self, timeout_s: float = 30.0, kill_existing: bool = False) -> str:
         if self._process is not None and self._process.poll() is None:
-            if self._is_endpoint_ready():
+            if self.is_endpoint_owned():
                 return self.cdp_endpoint
+            self.stop(wait_timeout_s=2.0)
 
-        if self._is_endpoint_ready():
-            self._process = None
-            self._owns_process = False
-            return self.cdp_endpoint
+        if int(self.profile.debug_port or 0) > 0 and self._is_endpoint_ready():
+            if self.is_endpoint_owned():
+                self._process = None
+                self._owns_process = False
+                return self.cdp_endpoint
+            raise RuntimeError(
+                f"Managed browser port {int(self.profile.debug_port)} is occupied by another CDP endpoint"
+            )
 
         if kill_existing:
             user_data_dir = str(Path(self.profile.user_data_dir).expanduser())
@@ -262,28 +328,55 @@ class ManagedBrowserDriver:
 
         binary = self._resolve_binary()
         args = self._build_args(binary)
-        self._process = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
-        )
+        log_path = Path(self.profile.user_data_dir).expanduser() / ".devtools-listen.log"
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        with open(log_path, "wb") as log_file:
+            self._process = subprocess.Popen(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=log_file,
+                stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+            )
         self._owns_process = True
 
+        requested_port = int(self.profile.debug_port or 0)
+        host = (self.profile.host or "127.0.0.1").strip() or "127.0.0.1"
         deadline = time.time() + max(1.0, float(timeout_s))
+        last_error = ""
         while time.time() < deadline:
             if self._process.poll() is not None:
-                self._owns_process = False
-                raise RuntimeError(
-                    f"Managed browser process exited early with code {self._process.returncode}"
-                )
-            if self._is_endpoint_ready():
-                return self.cdp_endpoint
+                last_error = f"Managed browser process exited early with code {self._process.returncode}"
+                break
+            ws_url = _read_devtools_listening_url(log_path)
+            if ws_url:
+                parsed = urlparse(ws_url)
+                try:
+                    listening_port = int(parsed.port or 0)
+                except ValueError:
+                    listening_port = 0
+                guid = _browser_guid_from_url(ws_url)
+                if listening_port > 0 and guid:
+                    if requested_port > 0 and listening_port != requested_port:
+                        last_error = (
+                            f"Managed browser bound port {listening_port}, expected {requested_port}"
+                        )
+                        break
+                    endpoint = f"http://{host}:{listening_port}"
+                    if _probe_browser_guid(endpoint) == guid:
+                        self.profile.debug_port = listening_port
+                        self.profile.cdp_url = endpoint
+                        self.profile.cdp_owner_id = guid
+                        return endpoint
             time.sleep(0.25)
+        else:
+            last_error = f"Managed browser CDP endpoint not ready after {timeout_s:.1f}s: {self.cdp_endpoint}"
 
-        self._owns_process = False
-        raise RuntimeError(f"Managed browser CDP endpoint not ready after {timeout_s:.1f}s: {self.cdp_endpoint}")
+        self.stop(wait_timeout_s=2.0)
+        raise RuntimeError(last_error)
 
     def stop(self, wait_timeout_s: float = 5.0) -> None:
         process = self._process
