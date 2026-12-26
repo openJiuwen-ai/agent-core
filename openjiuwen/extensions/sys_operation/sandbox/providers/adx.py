@@ -373,6 +373,10 @@ class _TerminalFailure:
         )
 
 
+class _AdxInvokeRestoreRejected(AdxHttpError):
+    """ADX rejected the wake before forwarding the tool request."""
+
+
 def _local_rootfs(extra: dict[str, Any]) -> dict[str, str] | None:
     rootfs = extra.get("rootfs")
     if isinstance(rootfs, str) and rootfs.lstrip().startswith("{"):
@@ -685,17 +689,18 @@ def _error_detail(body: Any) -> dict[str, Any]:
     return {}
 
 
-def _definitive_restore_rejection(status: int, body: Any) -> bool:
-    """Return whether ADX definitively rejected resuming the restore point.
-
-    Expired checkpoints, incompatible release/recovery profiles and local
-    restore points that cannot move to another node are reported as 400 or 409
-    with ``retry=never`` and ``outcome=not_started``.
-    """
+def _definitive_restore_rejection(status: int, body: Any, *, from_invoke: bool = False) -> bool:
+    """Match a rejected restore, not an ambiguous failure or a forwarded invoke."""
     if status not in (400, 409):
         return False
     detail = _error_detail(body)
-    return detail.get("retry") == "never" and detail.get("outcome") == "not_started"
+    if detail.get("retry") != "never" or detail.get("outcome") != "not_started":
+        return False
+    return not from_invoke or (
+        status == 409
+        and detail.get("code") == "ENV_UNAVAILABLE"
+        and detail.get("requestForwarded") is False
+    )
 
 
 def _is_terminal_create_error(status: int, body: Any) -> bool:
@@ -1284,14 +1289,39 @@ class _AdxProviderMixin:
             logger.info("[adx] resumed paused environment %s", environment_id)
             return environment_id
         if _definitive_restore_rejection(status, body):
-            if self._wait_for_stable_instance_state(environment_id) == "paused":
-                logger.warning(
-                    "[adx] discarding environment %s after an unusable restore point: %s",
-                    environment_id,
-                    _http_error_message(body),
-                )
-                _delete_environment(self._base_url(), environment_id, self._auth_headers)
+            self._discard_paused_instance(environment_id, trigger="create_conflict")
         raise AdxHttpError(status, _http_error_message(body))
+
+    def _discard_paused_instance(
+        self, environment_id: str, *, trigger: str,
+        expected_cache: Optional[Tuple[str, str, Dict[str, str]]] = None,
+    ) -> bool:
+        """Return whether ADX confirmed retirement or absence of the paused instance."""
+        key = self._shared_scope_key()
+        with self._lifecycle_lock_for(key):
+            with self._shared_lock:
+                cached = self._shared_instances.get(key)
+            if expected_cache is not None and cached is not expected_cache:
+                return False
+            if cached is not None and cached[0] != environment_id:
+                return False
+            try:
+                if self._wait_for_stable_instance_state(environment_id) != "paused":
+                    return False
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[adx] could not confirm paused environment %s: %s", environment_id, exc)
+                return False
+            # A concurrent wake can still occur between this state check and ADX's DELETE.
+            headers = cached[2] if cached is not None else self._auth_headers
+            logger.warning("[adx] attempting to retire paused environment %s trigger=%s", environment_id, trigger)
+            if not _delete_environment(self._base_url(), environment_id, headers):
+                return False
+            with self._shared_lock:
+                if cached is not None and self._shared_instances.get(key) is cached:
+                    self._shared_instances.pop(key)
+                if self._instance == environment_id:
+                    self._instance = None
+            return True
 
     def _bind_instance(self, environment_id: str, executor: str) -> Tuple[str, str]:
         self._instance = environment_id
@@ -1330,6 +1360,8 @@ class _AdxProviderMixin:
                     )
                     time.sleep(ADX_RESUME_RETRY_SLEEP_SECONDS)
                     continue
+                if _definitive_restore_rejection(status, body, from_invoke=True):
+                    raise _AdxInvokeRestoreRejected(status, _http_error_message(body))
                 raise AdxHttpError(status, _http_error_message(body))
             return body
         raise AdxHttpError(503, "ADX environment is still resuming; retry the request")
@@ -1413,9 +1445,20 @@ class _AdxProviderMixin:
         shared_key = self._shared_scope_key()
         last_exc: Optional[BaseException] = None
         for attempt in range(ADX_RECREATE_RETRIES):
-            environment_id, _ = self._ensure_shared_instance(sleep_before_create=attempt > 0)
+            with self._lifecycle_lock_for(shared_key):
+                environment_id, _ = self._ensure_shared_instance(sleep_before_create=attempt > 0)
+                with self._shared_lock:
+                    expected_cache = self._shared_instances.get(shared_key)
             try:
                 return fn(environment_id)
+            except _AdxInvokeRestoreRejected as exc:
+                if expected_cache is not None and self._discard_paused_instance(
+                    environment_id, trigger="invoke_restore_rejected", expected_cache=expected_cache,
+                ):
+                    raise _AdxInvokeRestoreRejected(
+                        exc.status, f"{exc}。本次工具未执行，旧沙箱已退役。下次调用将重新获取沙箱。",
+                    ) from exc
+                raise
             except AdxHttpError as exc:
                 last_exc = exc
                 if exc.status != 404:
@@ -1617,7 +1660,7 @@ class _AdxProviderMixin:
             _end_client_span(span)
 
 
-def _delete_environment(base_url: str, environment_id: str, headers: Dict[str, str]) -> None:
+def _delete_environment(base_url: str, environment_id: str, headers: Dict[str, str]) -> bool:
     try:
         status, body = _adx_request(
             "DELETE",
@@ -1629,14 +1672,15 @@ def _delete_environment(base_url: str, environment_id: str, headers: Dict[str, s
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("[adx] delete environment failed: %s", exc)
-        return
+        return False
     if status in (200, 204, 404):
-        return
+        return True
     logger.warning(
         "[adx] delete environment status=%s message=%s",
         status,
         _http_error_message(body),
     )
+    return False
 
 
 async def delete_adx_sandbox(
