@@ -16,6 +16,7 @@ generated: true
 | 模块 |
 |---|
 | [agent-evolving](#module-agent-evolving) |
+| [agent-teams](#module-agent-teams) |
 | [agent_evolving/trajectory](#module-agent_evolving-trajectory) |
 | [agent_evolving/ttse](#module-agent_evolving-ttse) |
 | [agent_teams](#module-agent_teams) |
@@ -61,6 +62,7 @@ generated: true
 | [jiuwenswarm/extensions_v2/management](#module-jiuwenswarm-extensions_v2-management) |
 | [jiuwenswarm/server/runtime/agent_adapter](#module-jiuwenswarm-server-runtime-agent_adapter) |
 | [rsi/harness_rsi/evaluator](#module-rsi-harness_rsi-evaluator) |
+| [swarmflow](#module-swarmflow) |
 | [symphony](#module-symphony) |
 
 <a id="module-agent-evolving"></a>
@@ -70,6 +72,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261222_1454_trainer-update-admission](F_20261222_1454_trainer-update-admission.md) | F | Trainer 更新准入与保留版本 | yangchunwanwusheng | 无独立 D：单模块、默认关闭的小范围扩展，未单独出设计文档；取舍记录在本文。 |
+
+<a id="module-agent-teams"></a>
+
+## agent-teams
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | [D-20261218-1029-swarmflow-standalone-experts](../designs/active/D-20261218-1029-swarmflow-standalone-experts/design.md) |
 
 <a id="module-agent_evolving-trajectory"></a>
 
@@ -686,6 +696,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_0218_permission-rail-shield-cutover](F_20261204_0218_permission-rail-shield-cutover.md) | F | core 权限判定面切换 agent_shield manager（P2 第二批） | GYHHelloworld | 无独立 D：无独立 D：方案与裁决以外部文档《shield整合-任务规划.md》第 6/8 章硬约束与《P1-shield整合设计.md》§0/§4.2（P1-4 小设计，2026-12-03 评审通过）为依据，属 P2 阶段既定方案实施。 |
+
+<a id="module-swarmflow"></a>
+
+## swarmflow
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md) | F | Swarmflow 外部运行时专家执行 | wangcan103 | 无独立 D：移植用户已在当前会话确认的本地外部专家补丁；本仓未新建独立 D，未将外部文档标识冒充已登记设计。 |
+| [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | [D-20261218-1029-swarmflow-standalone-experts](../designs/active/D-20261218-1029-swarmflow-standalone-experts/design.md) |
 
 <a id="module-symphony"></a>
 

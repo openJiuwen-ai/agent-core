@@ -18,6 +18,10 @@ files:
   - tests/unit_tests/agent_teams/workflow/test_worker_backend.py
 designs:
   - D-20261218-1029-swarmflow-standalone-experts
+migration_source: .agents/agent-docs/features/F_20261222_1722_swarmflow-expert-catalog-targets.md
+migration_revision: 66d288902fbe1ab8efa252830ea83a732feedf1f
+migration_blob: efa23c139d48e482bbb692bba682f8f1760b1091
+migration_sha256: 033b2f2aad276fbad4cbfa69c1c330f297ce8f1d3075198cab5858ebebe89c84
 ---
 
 # SwarmFlow 运行时专家目录与来源身份

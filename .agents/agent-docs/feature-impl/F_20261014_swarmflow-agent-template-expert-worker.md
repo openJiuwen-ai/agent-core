@@ -60,7 +60,7 @@ swarmflow worker 一直是 teammate 基 spec 的复印件：系统提示词写�
    清掉即不可运行）+ 观测 rails；能力来自模板快照热挂（既有 `NativeHarness._prepare`）。否决继承 teammate 全部工具（最小权限）。
 4. **persona 拼接不替代**：`persona + "\n\n" + swarmflow_worker.{free|schema}` 原文。否决完全替代——会丢
    `structured_output` 交付协议（backend 事后硬检查 `did not submit a structured result`）。user prompt 不动。
-5. **外部运行时成员收录并报错（历史阶段决策，2026-12-14 由 [F_20261214_1055_swarmflow-external-expert-workers](../F_20261214_1055_swarmflow-external-expert-workers.md) 局部替代，当前已支持执行）**：进表、`spec=None`、`run()` 明确报"暂未支持"。否决静默当 native 跑；否决不收录
+5. **外部运行时成员收录并报错（历史阶段决策，2026-12-14 由 [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md) 局部替代，当前已支持执行）**：进表、`spec=None`、`run()` 明确报"暂未支持"。否决静默当 native 跑；否决不收录
    （后续"专家支持三方 Agent"要重做表）。
 6. **签名 / 事件 / 会话首锁逐一复刻 `agent_type`**：非空并入 `call_signature`；`AGENT_STARTED` 增
    `agent_template` + `display_name`（新钩子 `describe_agent_template`）；`AgentSession._opened_template` 首锁，
@@ -75,7 +75,7 @@ swarmflow worker 一直是 teammate 基 spec 的复印件：系统提示词写�
 
 ## 已知遗留
 
-- 外部运行时成员执行：2026-12-14 已由 [F_20261214_1055_swarmflow-external-expert-workers](../F_20261214_1055_swarmflow-external-expert-workers.md) 实现；原阶段不支持结论失效，原生专家决策和历史测试记录保留。
+- 外部运行时成员执行：2026-12-14 已由 [F_20261214_1055_swarmflow-external-expert-workers](F_20261214_1055_swarmflow-external-expert-workers.md) 实现；原阶段不支持结论失效，原生专家决策和历史测试记录保留。
 - `skills` 可见性声明沿用 `agents[m].skills`（平台组装时已含模板技能名）；未做"只保留模板技能"的二次裁剪。
 - rail 自注册的工具（如 Skill 工具集 rail）随 rail 保留，"最小权限"只覆盖 `DeepAgentSpec.tools`。
 - 平台侧 pin 未升级时，旧引擎的 `KNOWN_OPTIONS` 会**硬拒** `agent_template`（`EngineError`），与 `agent_type` 的静默忽略不同。
