@@ -47,6 +47,8 @@ class NodeSpec(BaseModel):
     stream_io_configs: Optional[CompIOConfig] = None  # Configuration for streaming I/O
     abilities: List[ComponentAbility] = Field(default_factory=list)  # List of component abilities supported
     max_retries: int = Field(default=0, ge=0)
+    retry_delay: float = Field(default=0.0, ge=0.0)  # Base delay in seconds before retrying; 0.0 means immediate retry
+    retry_backoff: float = Field(default=1.0, ge=1.0)  # Multiplier per retry attempt (1.0=fixed, 2.0=exponential)
     timeout: float = Field(default=-1.0)  # Per-node execution timeout in seconds; <=0 means no timeout
     exception_config: Optional[ExceptionConfig] = None  # Exception handling configuration for error recovery
     name: Optional[str] = None  # Human-readable component name; None falls back to comp_id at trace time
