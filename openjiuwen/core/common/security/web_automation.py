@@ -241,10 +241,15 @@ _URL_QUERY_BEFORE_AMPERSAND_RE = re.compile(r"(?:https?|wss?)://[^\s\"']*\?[^\s\
 _SHELL_PLAYWRIGHT_PACKAGE_RE = re.compile(
     r"(?:@playwright/(?:test|mcp|runner)|playwright(?:-mcp)?(?:@[\w.-]+)?(?:\.cmd|\.exe|\.js)?(?:\s|$)|"
     r"@puppeteer/browsers|puppeteer(?:\.cmd|\.exe|\.js)?(?:\s|$)|selenium-(?:webdriver|standalone)|"
-    r"from\s+(?:playwright|puppeteer|selenium|cdp|chrome_devtools|pychrome)|"
-    r"import\s+(?:playwright|puppeteer|selenium|cdp|chrome_devtools|pychrome)|"
-    r"require\(['\"]playwright|require\(['\"]puppeteer|require\(['\"]selenium|"
+    r"from\s+(?:playwright|pyppeteer|browser_use|browser-use|puppeteer|selenium|cdp|chrome_devtools|pychrome)|"
+    r"import\s+(?:playwright|pyppeteer|browser_use|browser-use|puppeteer|selenium|cdp|chrome_devtools|pychrome)|"
+    r"require\(['\"]playwright|require\(['\"]pyppeteer|require\(['\"]browser_use|require\(['\"]browser-use|require\(['\"]puppeteer|require\(['\"]selenium|"
     r"chrome-remote-interface|chrome-devtools-mcp|@modelcontextprotocol/server-puppeteer)",
+    re.IGNORECASE,
+)
+_SHELL_DYNAMIC_AUTOMATION_IMPORT_RE = re.compile(
+    r"(?:importlib\.import_module|__import__|\bimport)\(\s*['\"]"
+    r"(?:playwright|pyppeteer|browser_use|browser-use|puppeteer|selenium|cdp|chrome_devtools|pychrome)(?:[.'\"]|$)",
     re.IGNORECASE,
 )
 _SHELL_BROWSER_EXECUTABLE_RE = re.compile(
@@ -297,7 +302,7 @@ def is_browser_automation_shell_command(command: Any) -> bool:
         _SHELL_QUERY_OR_HTTP_PREFIX_RE.match(text) or _SHELL_HELP_OR_VERSION_RE.search(text)
     ):
         return False
-    if _SHELL_PLAYWRIGHT_PACKAGE_RE.search(text):
+    if _SHELL_PLAYWRIGHT_PACKAGE_RE.search(text) or _SHELL_DYNAMIC_AUTOMATION_IMPORT_RE.search(text):
         return True
     return bool(
         _SHELL_BROWSER_EXECUTABLE_RE.search(text)
