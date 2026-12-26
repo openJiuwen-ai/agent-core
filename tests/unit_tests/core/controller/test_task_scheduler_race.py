@@ -15,8 +15,14 @@ from openjiuwen.core.controller.modules.task_scheduler import (
     TaskExecutorDependencies,
     TaskScheduler,
 )
-from openjiuwen.core.controller.schema import Task, TaskStatus, EventType, ControllerOutputChunk, \
-    ControllerOutputPayload, TextDataFrame
+from openjiuwen.core.controller.schema import (
+    ControllerOutputChunk,
+    ControllerOutputPayload,
+    EventType,
+    Task,
+    TaskStatus,
+    TextDataFrame,
+)
 from openjiuwen.core.session.agent import Session
 
 
@@ -114,8 +120,7 @@ def _completion_chunks(session):
     return [
         call.args[0]
         for call in session.write_stream.call_args_list
-        if call.args
-        and getattr(getattr(call.args[0], "payload", None), "type", None) == "all_tasks_processed"
+        if call.args and getattr(getattr(call.args[0], "payload", None), "type", None) == "all_tasks_processed"
     ]
 
 
@@ -237,8 +242,7 @@ def _failed_chunks(session):
     return [
         call.args[0]
         for call in session.write_stream.call_args_list
-        if call.args
-        and getattr(getattr(call.args[0], "payload", None), "type", None) == EventType.TASK_FAILED
+        if call.args and getattr(getattr(call.args[0], "payload", None), "type", None) == EventType.TASK_FAILED
     ]
 
 
@@ -298,15 +302,19 @@ async def test_publish_failure_after_completion_keeps_terminal_status(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("event_type", "failure_kind"), [
-    (EventType.TASK_COMPLETION, "handler"),
-    (EventType.TASK_INTERACTION, "handler"),
-    (EventType.TASK_INTERACTION, "construction"),
-    (EventType.TASK_COMPLETION, "spawn"),
-    (EventType.TASK_COMPLETION, "cleanup"),
-])
+@pytest.mark.parametrize(
+    ("event_type", "failure_kind"),
+    [
+        (EventType.TASK_COMPLETION, "handler"),
+        (EventType.TASK_INTERACTION, "handler"),
+        (EventType.TASK_INTERACTION, "construction"),
+        (EventType.TASK_COMPLETION, "spawn"),
+        (EventType.TASK_COMPLETION, "cleanup"),
+    ],
+)
 async def test_terminal_handler_failure_resolves_real_harness_future(
-    event_type: EventType, failure_kind: str,
+    event_type: EventType,
+    failure_kind: str,
 ) -> None:
     """A failed terminal callback must deliver an error without changing task outcome."""
     from openjiuwen.core.controller.modules.event_queue import EventQueue
@@ -349,22 +357,36 @@ async def test_terminal_handler_failure_resolves_real_harness_future(
         card=MagicMock(id="agent-1"),
     )
     from openjiuwen.harness.tools import SESSION_SPAWN_TASK_TYPE
+
     task_type = SESSION_SPAWN_TASK_TYPE if failure_kind == "spawn" else "test"
     if failure_kind == "cleanup":
         scheduler._prune_session_finished = AsyncMock(side_effect=RuntimeError("cleanup failed"))
-    task = Task(session_id=session.get_session_id(), task_id="terminal-task", task_type=task_type,
-                status=TaskStatus.SUBMITTED,
-                input_required_fields=None if failure_kind == "construction" else {"answer": "string"})
+    task = Task(
+        session_id=session.get_session_id(),
+        task_id="terminal-task",
+        task_type=task_type,
+        status=TaskStatus.SUBMITTED,
+        input_required_fields=None if failure_kind == "construction" else {"answer": "string"},
+    )
     await manager.add_task(task)
     dependencies = TaskExecutorDependencies(
-        config=config, ability_manager=MagicMock(), context_engine=MagicMock(), task_manager=manager, event_queue=queue,
+        config=config,
+        ability_manager=MagicMock(),
+        context_engine=MagicMock(),
+        task_manager=manager,
+        event_queue=queue,
     )
 
     class Executor(_GatedCompletingExecutor):
         async def execute_ability(self, task_id: str, session: object):
-            yield ControllerOutputChunk(index=0, type="controller_output", payload=ControllerOutputPayload(
-                type=event_type, data=[TextDataFrame(type="text", text="done")],
-            ))
+            yield ControllerOutputChunk(
+                index=0,
+                type="controller_output",
+                payload=ControllerOutputPayload(
+                    type=event_type,
+                    data=[TextDataFrame(type="text", text="done")],
+                ),
+            )
 
     executor = Executor(dependencies, asyncio.Event())
     scheduler.task_executor_registry.add_task_executor(task_type, lambda _: executor)
@@ -452,3 +474,168 @@ async def test_executor_close_failure_preserves_task_outcome(event_type: EventTy
     assert published_event.event_type == event_type
     assert published_event.task.status == final_status
     assert (await task_manager.get_task())[0].status == final_status
+
+
+# --- Issue #2917: cancel must not rewrite a FAILED outcome -------------------
+
+
+class _FailingExecutor(TaskExecutor):
+    """Fails right after starting; its cancel only returns once the failure
+    event was published, mirroring real executors behind a slow cancel."""
+
+    def __init__(self, dependencies, failing, failed_published):
+        super().__init__(dependencies)
+        self._failing = failing
+        self._failed_published = failed_published
+
+    async def execute_ability(self, task_id, session):
+        self._failing.set()
+        raise RuntimeError("boom")
+        yield  # pragma: no cover
+
+    async def can_pause(self, task_id, session):
+        return True, ""
+
+    async def pause(self, task_id, session):
+        return True
+
+    async def can_cancel(self, task_id, session):
+        return True, ""
+
+    async def cancel(self, task_id, session):
+        await self._failed_published.wait()
+        return True
+
+
+class _SlowHandlerEventQueue:
+    """event_queue stub whose publish blocks as if the TASK_FAILED handler
+    (handle_task_failed) were still processing the event."""
+
+    def __init__(self, failed_published, release_publish):
+        self.published = []
+        self._failed_published = failed_published
+        self._release_publish = release_publish
+
+    async def publish_event(self, agent_id, session, event):
+        self.published.append(getattr(event, "event_type", None))
+        self._failed_published.set()
+        await self._release_publish.wait()
+
+    def __getattr__(self, name):
+        return MagicMock()
+
+
+class _GatedFailureTaskManager(TaskManager):
+    """Holds the FAILED status write until ``gate`` is set."""
+
+    def __init__(self):
+        super().__init__(config={})
+        self.gate = asyncio.Event()
+
+    async def update_task_status(self, task_id, new_status, **kwargs):
+        if new_status == TaskStatus.FAILED:
+            await self.gate.wait()
+        await super().update_task_status(task_id, new_status, **kwargs)
+
+
+async def _start_failing_task(task_manager, queue, failing):
+    """Register task-1 and start a wrapper that fails immediately.
+
+    Returns (scheduler, exec_task)."""
+    task = Task(
+        session_id="session-1",
+        task_id="task-1",
+        task_type="test",
+        status=TaskStatus.SUBMITTED,
+    )
+    await task_manager.add_task(task)
+
+    scheduler = TaskScheduler(
+        config=ControllerConfig(),
+        task_manager=task_manager,
+        context_engine=MagicMock(),
+        ability_manager=MagicMock(),
+        event_queue=queue,
+        card=MagicMock(),
+    )
+    executor = _FailingExecutor(
+        TaskExecutorDependencies(
+            config=ControllerConfig(),
+            ability_manager=MagicMock(),
+            context_engine=MagicMock(),
+            task_manager=task_manager,
+            event_queue=queue,
+        ),
+        failing,
+        queue._failed_published,
+    )
+    scheduler.task_executor_registry.add_task_executor("test", lambda _: executor)
+
+    session = MagicMock()
+    session.get_session_id.return_value = "session-1"
+    session.write_stream = AsyncMock()
+    scheduler._sessions["session-1"] = session
+
+    exec_task = asyncio.create_task(scheduler._execute_task_wrapper("task-1", session))
+    scheduler._running_tasks["task-1"] = (executor, exec_task)
+    return scheduler, exec_task
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_failure_handling_keeps_failed_status():
+    """Issue #2917: a cancel racing the failure write must not relabel it.
+
+    The cancel snapshot is taken while the task is still WORKING; by the time
+    executor.cancel() returns, the failure path has stored FAILED and
+    published TASK_FAILED whose handler is still processing. The cancel must
+    fail without rewriting the terminal status.
+    """
+    task_manager = _GatedFailureTaskManager()
+    failed_published = asyncio.Event()
+    release_publish = asyncio.Event()
+    queue = _SlowHandlerEventQueue(failed_published, release_publish)
+    failing = asyncio.Event()
+    scheduler, exec_task = await _start_failing_task(task_manager, queue, failing)
+
+    await failing.wait()
+    cancel_result = asyncio.create_task(scheduler.cancel_task("task-1"))
+    await asyncio.sleep(0.05)  # snapshot read (WORKING); parked in executor.cancel
+    task_manager.gate.set()  # failure path stores FAILED ...
+    await failed_published.wait()  # ... and publishes TASK_FAILED; handler running
+    release_publish.set()
+
+    assert await asyncio.wait_for(cancel_result, timeout=5) is False
+    try:
+        await asyncio.wait_for(exec_task, timeout=5)
+    except asyncio.CancelledError:
+        pass
+    stored = (await task_manager.get_task())[0]
+    assert stored.status is TaskStatus.FAILED
+    assert queue.published == [EventType.TASK_FAILED]
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_failure_stored_returns_false_without_rewriting():
+    """Issue #2917: a FAILED task with the handler still running is not cancellable.
+
+    The status already reads FAILED while the wrapper is still registered;
+    cancel must report failure, keep FAILED and add no canceled side effects.
+    """
+    task_manager = _GatedFailureTaskManager()
+    task_manager.gate.set()  # failure write not held
+    failed_published = asyncio.Event()
+    release_publish = asyncio.Event()
+    queue = _SlowHandlerEventQueue(failed_published, release_publish)
+    failing = asyncio.Event()
+    scheduler, exec_task = await _start_failing_task(task_manager, queue, failing)
+
+    await failing.wait()
+    await failed_published.wait()  # FAILED stored; handler still processing
+
+    assert await scheduler.cancel_task("task-1") is False
+    assert queue.published == [EventType.TASK_FAILED]
+
+    release_publish.set()
+    await asyncio.wait_for(exec_task, timeout=5)
+    stored = (await task_manager.get_task())[0]
+    assert stored.status is TaskStatus.FAILED
