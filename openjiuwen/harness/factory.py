@@ -243,6 +243,7 @@ class DeepAgentParts:
     tool_cards: List[ToolCard]
     tool_instances: List[Tool]
     agent_ras_setting: Any = None
+    event_tools: tuple[Tool, ...] = ()
 
 
 def resolve_deep_agent_parts(
@@ -252,6 +253,7 @@ def resolve_deep_agent_parts(
     tool_owner_id: Optional[str] = None,
     system_prompt: Optional[str] = None,
     tools: Optional[List[Tool | ToolCard]] = None,
+    event_tools: tuple[Tool, ...] = (),
     mcps: Optional[List[McpServerConfig]] = None,
     subagents: Optional[List[SubAgentConfig | DeepAgent]] = None,
     rails: Optional[List[AgentRail]] = None,
@@ -294,6 +296,7 @@ def resolve_deep_agent_parts(
     that :func:`apply_deep_agent_parts` materializes onto a target agent.
 
     Args:
+        event_tools: Spec-built tools eligible for deferred tool.register handling.
         enable_sys_operation: Whether to resolve a sys_operation for the agent.
             Set False for an agent that owns no filesystem / shell / code tools;
             its ``config.sys_operation`` is then None and no tool resources are
@@ -498,6 +501,7 @@ def resolve_deep_agent_parts(
         rails=all_rails,
         tool_cards=normalized_tools,
         tool_instances=tool_instances,
+        event_tools=event_tools,
         agent_ras_setting=agent_ras,
     )
 
@@ -512,6 +516,10 @@ def apply_deep_agent_parts(agent: DeepAgent, parts: DeepAgentParts) -> None:
     :func:`create_deep_agent` path) or a ``NativeHarness`` configuring itself
     (forward construction, no throwaway template).
     """
+    deferred = set()
+    bus = Runner.get_extension_bus()
+    if parts.event_tools and bus is not None and bus.has_event_handlers("tool.register"):
+        deferred = {id(tool) for tool in parts.event_tools if isinstance(tool, Tool)}
     agent.configure(parts.config)
     agent.set_agent_ras_setting(parts.agent_ras_setting)
 
@@ -523,7 +531,12 @@ def apply_deep_agent_parts(agent: DeepAgent, parts: DeepAgentParts) -> None:
     instance_card_ids: set[int] = set()
     if parts.tool_instances:
         for tool in parts.tool_instances:
-            agent.ability_manager.add_ability(tool.card, tool)
+            if id(tool) in deferred:
+                if tool.card in (agent.deep_config.tools or []):
+                    agent.deep_config.tools = [card for card in agent.deep_config.tools if card is not tool.card]
+                    agent.queue_tool_registration(tool)
+            else:
+                agent.ability_manager.add_ability(tool.card, tool)
             if tool.card is not None:
                 instance_card_ids.add(id(tool.card))
 

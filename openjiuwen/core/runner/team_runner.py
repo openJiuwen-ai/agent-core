@@ -132,13 +132,7 @@ class _TeamRunnerMixin:
         return self._team_runtime_manager
 
     def set_team_extension_bus(self, bus: object) -> None:
-        """Store the host extension bus for forward-compatible team event wiring.
-
-        The current migration does not include the team monitor event bridge or
-        a ``TeamRuntimeManager.set_extension_bus`` consumer, so this setter only
-        records the bus and does not enable team events. Hosts must not rely on
-        team event delivery until that bridge is migrated.
-        """
+        """Publish the process-local bus to current and future Team runtime managers."""
         self._team_extension_bus = bus
         manager = self._team_runtime_manager
         if manager is not None:

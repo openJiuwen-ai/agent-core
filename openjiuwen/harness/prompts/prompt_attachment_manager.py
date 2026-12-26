@@ -245,7 +245,7 @@ class PromptAttachmentManager:
         self._event_lock = asyncio.Lock()
         self._event_cache: dict[
             tuple[str, str],
-            tuple[tuple[str | None, str], weakref.ReferenceType[Any], PromptAttachment | None],
+            tuple[tuple[str | None, str, int], weakref.ReferenceType[Any], PromptAttachment | None],
         ] = {}
         self.language = language
         self.event_bus = event_bus
@@ -299,6 +299,7 @@ class PromptAttachmentManager:
             bucket = self._items.get(session_id)
             if not bucket or section_id not in bucket:
                 return 0
+            self._event_cache.pop((session_id, bucket[section_id].id), None)
             del bucket[section_id]
             if not bucket:
                 self._items.pop(session_id, None)
@@ -342,6 +343,7 @@ class PromptAttachmentManager:
             found_session_id, section = location
             if session_id is not None and found_session_id != session_id:
                 return False
+            self._event_cache.pop((found_session_id, prompt_attachment_id), None)
             del self._items[found_session_id][section]
             if not self._items[found_session_id]:
                 self._items.pop(found_session_id, None)
@@ -395,6 +397,9 @@ class PromptAttachmentManager:
 
     async def clear_session(self, session_id: str) -> int:
         async with self._lock:
+            for key in list(self._event_cache):
+                if key[0] == session_id:
+                    self._event_cache.pop(key, None)
             bucket = self._items.pop(session_id, {})
             return len(bucket)
 
@@ -402,6 +407,7 @@ class PromptAttachmentManager:
         async with self._lock:
             count = sum(len(bucket) for bucket in self._items.values())
             self._items.clear()
+            self._event_cache.clear()
             return count
 
     async def update_content_by_id(
@@ -494,7 +500,9 @@ class PromptAttachmentManager:
             for expired_session_id, expired_section in expired:
                 bucket = self._items.get(expired_session_id)
                 if bucket is not None:
-                    bucket.pop(expired_section, None)
+                    removed = bucket.pop(expired_section, None)
+                    if removed is not None:
+                        self._event_cache.pop((expired_session_id, removed.id), None)
                     if not bucket:
                         self._items.pop(expired_session_id, None)
         return self._stable_sort(result)
@@ -579,6 +587,9 @@ class PromptAttachmentManager:
 
         event_bus = self.event_bus or Runner.get_extension_bus()
         if event_bus is None or not prompt_attachments:
+            for key in list(self._event_cache):
+                if key[0] == session_id:
+                    self._event_cache.pop(key, None)
             return prompt_attachments
 
         async with self._event_lock:
@@ -592,7 +603,9 @@ class PromptAttachmentManager:
             for item in prompt_attachments:
                 cache_key = (session_id, item.id)
                 current_keys.add(cache_key)
-                signature = (agent_id, hash_prompt_attachment(item))
+                revision = getattr(event_bus, "handler_revision", None)
+                version = revision("prompt.attachment") if callable(revision) else 0
+                signature = (agent_id, hash_prompt_attachment(item), version)
                 cached = self._event_cache.get(cache_key)
                 if cached is not None and bus_ref is not None:
                     if cached[0] == signature and cached[1]() is event_bus:

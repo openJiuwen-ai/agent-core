@@ -145,7 +145,7 @@ class Extension:
 class _OpeningResourceMgr:
     def __init__(self) -> None:
         self.configs: dict[str, object] = {}
-        self.added: list[tuple[object, object, float | None]] = []
+        self.added: list[tuple[object, object]] = []
 
     def get_mcp_server_config(self, server_id: str):
         return self.configs.get(server_id)
@@ -156,8 +156,8 @@ class _OpeningResourceMgr:
     async def get_tool_infos(self, tool_id=None, **kwargs):
         return []
 
-    async def add_mcp_server(self, config, *, tag=None, timeout=None, **kwargs):  # noqa: ASYNC109
-        self.added.append((config, tag, timeout))
+    async def add_mcp_server(self, config, *, tag=None, expiry_time=None):
+        self.added.append((config, tag))
         self.configs[config.server_id] = config
         return Ok(config.server_id)
 
@@ -181,7 +181,6 @@ async def test_plugin_connect_opens_its_own_declaration(tmp_path: Path) -> None:
     assert result.server_id == "mcp_demo_2a9751_audit"
     assert result.connected is True
     assert manager.added[0][1] == "demo"
-    assert manager.added[0][2] == 60.0
 
 
 class _FailingResourceMgr:

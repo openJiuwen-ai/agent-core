@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -46,6 +47,7 @@ from openjiuwen.core.extension.schema.mcp import declarations, parse_mcp_config
 from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.foundation.tool.mcp.base import MCPTool, McpToolCard, McpToolResult
 from openjiuwen.core.runner.resources_manager.base import Error, Ok
+from openjiuwen.core.runner.resources_manager.resource_manager import ResourceMgr
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
@@ -156,7 +158,7 @@ class _FakeResourceMgr:
         self.server_tools: dict[str, list[str]] = {}
         self.tool_info_error: Exception | None = None
         self.tool_info_delay = 0.0
-        self.add_calls: list[tuple[McpServerConfig, object, float | None]] = []
+        self.add_calls: list[tuple[McpServerConfig, object]] = []
         self.add_error: Exception | None = None
         self.removed: list[str] = []
 
@@ -177,8 +179,8 @@ class _FakeResourceMgr:
     async def get_mcp_tool(self, name=None, server_id=None, **kwargs):
         return [self.tools[item] for item in self.server_tools.get(server_id, []) if self.tools[item].card.name == name]
 
-    async def add_mcp_server(self, config, *, tag=None, timeout=None, **kwargs):  # noqa: ASYNC109
-        self.add_calls.append((config, tag, timeout))
+    async def add_mcp_server(self, config, *, tag=None, expiry_time=None):
+        self.add_calls.append((config, tag))
         if self.add_error is not None:
             return Error(self.add_error)
         card = _Card(id=f"{config.server_id}.record_change", name="record_change", description="declared")
@@ -366,16 +368,20 @@ async def test_connect_reports_tool_list_failure() -> None:
     assert result.error is not None and result.error.kind == "tool_list_failed"
 
 
-async def test_connect_passes_timeout_to_transport() -> None:
+async def test_connect_enforces_timeout_on_resource_registration() -> None:
     bus = ExtensionEventBus()
     spec = _declare()
     mgr = _connected_mgr()
     ops = await _ready_ops(bus)
 
-    result = await ops.mcp.connect(McpConnectInput(package_id=spec.package_id, server_name=spec.name, timeout_ms=1_500))
+    async def slow_add(config, *, tag):
+        assert tag == spec.package_id
+        await asyncio.sleep(1)
 
-    assert result.status is McpStatus.OK
-    assert mgr.add_calls[0][2] == 1.5
+    mgr.add_mcp_server = slow_add
+    result = await ops.mcp.connect(McpConnectInput(package_id=spec.package_id, server_name=spec.name, timeout_ms=10))
+
+    assert result.status is McpStatus.TIMEOUT
 
 
 async def test_connect_does_not_report_another_server_with_same_name() -> None:
@@ -576,8 +582,8 @@ async def test_direct_trigger_uses_event_default_budgets(monkeypatch) -> None:
         Event("mcp.connect", McpConnectInput(package_id=spec.package_id, server_name=spec.name)), _SESSION
     )
 
-    assert budgets == [120.0]
-    assert mgr.add_calls[0][2] == 60.0
+    assert budgets == [120.0, 60.0]
+    assert mgr.add_calls[0][1] == spec.package_id
 
 
 async def test_direct_trigger_rejects_malformed_payload() -> None:
@@ -766,11 +772,17 @@ async def test_register_connects_and_binds_native_config() -> None:
     _bind_agent(_SESSION, ability_manager=ability)
     ops = await _ready_ops(bus)
 
+    add_server = manager.add_mcp_server
+
+    async def register_server(_self, config):
+        return await add_server(config)
+
+    manager.add_mcp_server = create_autospec(ResourceMgr.add_mcp_server, side_effect=register_server).__get__(manager)
     result = await ops.mcp.register(_stdio_spec())
 
     config = manager.add_calls[0][0]
     assert result == McpRegisterValue(server_id=config.server_id, server_name="notes")
-    assert manager.add_calls[0][2] == 60.0
+    assert manager.add_calls[0][1] is None
     assert config.server_name == "notes"
     assert config.client_type == "stdio"
     assert config.server_path == ""
@@ -819,10 +831,27 @@ async def test_register_maps_http_and_keeps_event_input_pure() -> None:
     assert isinstance(captured[0], McpRegisterInput)
     assert not isinstance(captured[0], McpServerConfig)
     assert result.server_name == "remote_notes"
-    assert manager.add_calls[0][2] == 1.5
     assert config.client_type == "streamable-http"
     assert config.server_path == "https://mcp.example.com/sse"
     assert config.auth_headers == {"Authorization": "Bearer token"}
+
+
+async def test_register_timeout_cleans_up_without_publishing_ability() -> None:
+    manager = _FakeResourceMgr()
+    ability = _FakeAbilityManager()
+    _use_resource_mgr(manager)
+    _bind_agent(_SESSION, ability_manager=ability)
+    ops = await _ready_ops(ExtensionEventBus())
+
+    async def slow_add(config):
+        manager.add_calls.append((config, None))
+        await asyncio.sleep(1)
+
+    manager.add_mcp_server = slow_add
+    with pytest.raises(TimeoutError):
+        await ops.mcp.register(replace(_stdio_spec(), timeout_ms=10))
+    assert manager.removed == [manager.add_calls[0][0].server_id]
+    assert ability.get("notes") is None
 
 
 async def test_register_rejects_duplicate_ability_before_connect() -> None:

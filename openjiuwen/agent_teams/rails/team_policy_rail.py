@@ -92,6 +92,7 @@ class TeamPolicyRail(DeepAgentRail):
         self,
         *,
         role: TeamRole,
+        team_name: str = "",
         member_prompt: str = "",
         member_name: str | None = None,
         display_name: str = "",
@@ -134,6 +135,14 @@ class TeamPolicyRail(DeepAgentRail):
             hitt_enabled=hitt_enabled,
         )
 
+        self._team_name = team_name
+        self._policy_defaults = self._static_sections
+        self._policy_binding = None
+        self._policy_config = dict(
+            language=language, lifecycle=lifecycle, teammate_mode=teammate_mode,
+            team_mode=team_mode, dispatch_mode=dispatch_mode, base_prompt=base_prompt,
+            hitt_enabled=hitt_enabled, expose_human_agents_to_teammates=expose_human_agents_to_teammates,
+        )
         self._tracker = TeamContextTracker(
             team_backend=team_backend,
             member_name=member_name,
@@ -233,10 +242,38 @@ class TeamPolicyRail(DeepAgentRail):
         if self.system_prompt_builder is None:
             return
 
+        if self._team_name:
+            await self._refresh_policy(ctx)
         for section in self._static_sections:
             self.system_prompt_builder.add_section(section)
 
         await self._announce_unattached_state(ctx)
+
+    async def _refresh_policy(self, ctx: AgentCallbackContext) -> None:
+        from openjiuwen.agent_teams.extensions.events import TEAM_BUILD_POLICY, build_team_policy_sections
+        from openjiuwen.agent_teams.extensions.models import TeamPolicyBuildInput, TeamPolicyContext
+        from openjiuwen.agent_teams.prompts.loader import load_template
+        from openjiuwen.core.runner import Runner
+
+        bus = Runner.get_team_extension_bus()
+        session = getattr(ctx, "session", None)
+        session_id = session.get_session_id() if session is not None else None
+        revision = bus.handler_revision(TEAM_BUILD_POLICY) if bus is not None else 0
+        binding = (id(bus), revision, session_id)
+        if self._policy_binding == binding:
+            return
+        sections = self._policy_defaults
+        if bus is not None and bus.has_event_handlers(TEAM_BUILD_POLICY):
+            result = await build_team_policy_sections(
+                TeamPolicyBuildInput(self._team_name, self._role, self._member_name),
+                TeamPolicyContext(**self._policy_config),
+                loader=load_template, bus=bus, session_id=session_id,
+            )
+            sections = list(result.sections)
+        for previous in self._static_sections:
+            self.system_prompt_builder.remove_section(previous.name)
+        self._static_sections = sections
+        self._policy_binding = binding
 
     async def _announce_unattached_state(self, ctx: AgentCallbackContext) -> None:
         """Append team state that appeared with no input to ride along with.

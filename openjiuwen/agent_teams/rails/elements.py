@@ -142,6 +142,8 @@ def build_team_tool_rail(params: dict[str, Any], context: Any) -> Any:
 class TeamPolicyInput(ConstructionInput):
     """Construction inputs for the team policy / prompt rail."""
 
+    team_name: str = param_field(default="", description="Owning team.")
+
     role: str = context_field(attr="role", default="leader", description="Team role value.")
     member_name: str = context_field(attr="member_name", default="", description="Member name.")
     language: str = context_field(attr="language", default="cn", description="Resolved language code.")
@@ -177,6 +179,7 @@ def build_team_policy_rail(params: dict[str, Any], context: Any) -> Any:
 
     inp = TeamPolicyInput.resolve(params, context)
     return TeamPolicyRail(
+        team_name=inp.team_name,
         role=TeamRole(inp.role),
         member_prompt=inp.prompt,
         member_name=inp.member_name or None,

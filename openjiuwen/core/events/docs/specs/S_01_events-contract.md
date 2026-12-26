@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_01 / events-contract` |
 | 关联模块 | `openjiuwen/core/events/`；消费方包括 Core 业务模块、扩展运行时和 JiuwenSwarm 宿主 |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联 feature | [F_01 公共契约](../features/F_01_ev01-public-contract.md)、[F_06 包信息能力](../features/F_06_ops-package.md)、[F_11 tool.register](../features/F_11_ev11-tool-register-ops.md)、[F_14 store 持久化](../features/F_14_ops-store.md)、[F_16 prompt.attachment Agent Loop 事件](../features/F_16_prompt-attachment-event.md)、[F_17 prompt.section](../features/F_17_prompt-section-event.md)、[F_18 prompt.compose](../features/F_18_prompt-compose-event.md)；已撤回的限定派发提案见 [F_09](../features/F_09_handler-selection.md)，进度见[开发计划](../designs/events-development-plan.md) |
 | 设计依据 | [设计概览](../designs/events-overview.md)、[详细架构](../designs/events-architecture.md) |
 
@@ -481,3 +481,7 @@ Events 实现与专项测试已建立，以下按开发计划当前工作项编�
   不新增 session 级已检查注册表。tool.call 完全短路时没有执行尝试，也不补发自然检查。
 - 显式 ops.tool.check 保留独立查询行为、无真实调用 ID、原权限引擎 CORE 与重入保护；
   同一自然调用的 Handler 可以主动发起独立查询，这不计入自然事件的一次触发限制。
+
+## 订阅与实时投影
+
+has_event_handlers 检查指定类型是否有 USER 或 BUILTIN 订阅。handler_revision 返回当前总线、当前类型的本地订阅版本。注册成功、移除和注销事件类型时使缓存失效。消费者同时核对总线实例，禁止把版本值跨进程或跨实例解释为插件代次。
