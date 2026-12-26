@@ -266,3 +266,35 @@ def test_cli_mixed_layout_check_succeeds_after_scoped_sync(sync_module, tmp_path
     assert run.returncode == 0, run.stdout + run.stderr
     assert "0 findings" in run.stdout
     assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("relative", ["features/F_01_old.md", "features/module/F_01_old.md", "features/INDEX.md"])
+def test_retired_managed_features_block_checks_and_writes(sync_module, tmp_path, relative):
+    root = tmp_path / "repo/.agents/agent-docs"
+    legacy = write(root, relative, fields("F_01_old"))
+    current = write(root, "specs/S_01_example.md", dict(type="S", modules=[]))
+    before = snapshot(root)
+    for options in ({}, {"paths": ["specs"]}, {"current_document": current}, {"paths": ["."]}):
+        with pytest.raises(ValueError, match="retired features layout"):
+            sync_module.synchronize(root, None, **options)
+    if legacy.name != "INDEX.md":
+        with pytest.raises(ValueError, match="retired features layout"):
+            sync_module.synchronize(root, None, legacy)
+    with pytest.raises(ValueError, match="retired features layout"):
+        sync_module.check_documents(root, None)
+    assert snapshot(root) == before
+
+
+def test_managed_sync_does_not_recreate_old_index_or_change_module_records(sync_module, tmp_path):
+    root = tmp_path / "repo/.agents/agent-docs"
+    root.mkdir(parents=True)
+    record = write(tmp_path / "repo/module/docs", "features/F_01_old.md", fields("F_01_old"))
+    original = record.read_bytes()
+    sync_module.synchronize(root, None)
+    assert not (root / "features").exists()
+    assert record.read_bytes() == original
+
+
+def test_repository_has_no_retired_managed_feature_documents():
+    legacy = Path(__file__).resolve().parents[4] / ".agents/agent-docs/features"
+    assert not [p for p in legacy.rglob("*") if p.is_file() and p.suffix.lower() == ".md"]

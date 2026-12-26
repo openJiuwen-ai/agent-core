@@ -2,7 +2,7 @@
 
 新 F 直接平铺于仓库根 `.agents/agent-docs/feature-impl/`，使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）；存量 F 在对应迁移批次前保留原位置、编号和入口。现行建档遵循根 `AGENTS.md`，原有关系声明保持。
 
-现有 `features/` 及业务目录中的 F 在对应迁移批次前保留原稿、旧路径和阅读入口，维护旧稿不强制迁移或重编号。迁移时保持稳定 ID、署名／邮箱、原时间精度和原 designs／modules／files，固定原 Git 路径、revision／blob／SHA256 并建立直接迁移映射。本文现有历史 F 链接仍指向实际旧位置；新目录不推断 D 所属、双链或模块关系。
+受管 F 由 `.agents/agent-docs/feature-impl/INDEX.md` 导航，原稿通过迁移映射和固定 Git 版本追溯。业务目录中的 F 保留原路径、编号和阅读入口。
 
 
 多智能体团队协作子系统。一个 Leader + 若干 Teammate，通过消息总线与任务数据库协同完成复杂任务。
@@ -415,7 +415,7 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
 
 本模块文档已集中到仓库根 `.agents/agent-docs/{designs,specs,features,bugfix}/agent_teams/`。设计阶段使用 `.agents/skills/jw-design/SKILL.md`，开发记忆规则使用 `.agents/skills/jw-dev/SKILL.md`。新 feature / bugfix 使用 `YYYYMMDD_HHMM` 分钟时间命名，历史文件名保持不变。
 
-把 **`openjiuwen/agent_teams/` 下的代码 + 仓库根 `.agents/agent-docs/specs/agent_teams/` + `.agents/agent-docs/features/agent_teams/` + `.agents/agent-docs/bugfix/agent_teams/`
+把 **`openjiuwen/agent_teams/` 下的代码 + 仓库根 `.agents/agent-docs/specs/agent_teams/` + `.agents/agent-docs/feature-impl/` + `.agents/agent-docs/bugfix/agent_teams/`
 + 各级 `<subdir>/AGENTS.md`** 当作**一个一致性单元**来维护——`agent_teams` 子系统
 对契约一致性的要求高于仓库其它模块（多角色 + 多进程 + 持久化状态 + 公共 SDK 表面），
 所以本节的强制约束**只限于** `openjiuwen/agent_teams/` 子树，不上推到仓库其它模块。
@@ -444,7 +444,7 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
    公共 API 形态发生变化时，同步修订对应 `.agents/agent-docs/specs/agent_teams/S_NN_<slug>.md`；新规约 = 新 spec 文件。
    规约变了但 specs 没改，下次读 spec 的人就被误导——这是设计债，不是文档懒。
 3. **双向同步：读到与代码不一致的描述必须当场修文档**。在本模块任何一份
-   `AGENTS.md` / `.agents/agent-docs/specs/agent_teams/S_*` / `.agents/agent-docs/features/agent_teams/F_*` 里读到的接口名、枚举值、
+   `AGENTS.md` / `.agents/agent-docs/specs/agent_teams/S_*` / `.agents/agent-docs/feature-impl/F_*` 里读到的接口名、枚举值、
    truth table 行数、文件路径、不变量等只要与当前代码不符，**不要**把过时表述当作新约束去执行、
    也不要原样转述给用户；先 `grep` 代码、以代码为准刷新文档，在同一次改动里落地。
    `AGENTS.md` 里每条点名了"X 个分支 / Y 路 dispatch / Z 方法"的句子都是契约的一部分。
@@ -469,6 +469,6 @@ stdout 叙述经 `outputs()` surface 为 `TeamOutputSchema` chunk、与进程内
 
 footer 用 `Refs: #<issue>` 格式关联 issue。issue 号若无法从当前上下文明确，必须先询问用户，不要臆造或留空。
 
-**只有 `feat` 改动拆提交**：涉及 `.agents/agent-docs/features/agent_teams/F_*` / `.agents/agent-docs/specs/agent_teams/S_*` 文档更新的 `feat` 改动，特性代码、测试代码、文档拆成三个连续提交（提交 1 特性代码 `feat(swarm)`，提交 2 单测 `test(swarm)`，提交 3 文档 `docs(swarm)`），细则见上文「设计文档归档与双向同步」约束 #1。`fix` / `refactor` 等其它类型一律不拆，代码、测试、文档合并为一个对应 type 的提交。
+**只有 `feat` 改动拆提交**：涉及 `.agents/agent-docs/feature-impl/F_*` / `.agents/agent-docs/specs/agent_teams/S_*` 文档更新的 `feat` 改动，特性代码、测试代码、文档拆成三个连续提交（提交 1 特性代码 `feat(swarm)`，提交 2 单测 `test(swarm)`，提交 3 文档 `docs(swarm)`），细则见上文「设计文档归档与双向同步」约束 #1。`fix` / `refactor` 等其它类型一律不拆，代码、测试、文档合并为一个对应 type 的提交。
 
-新 F 文档直接放 `.agents/agent-docs/feature-impl/`，模块以 frontmatter modules 标注；历史记录继续通过原索引定位，迁移完成后使用 feature-impl/INDEX.md。作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 自动同步索引。
+受管 F 直接放 `.agents/agent-docs/feature-impl/`，通过该目录的 `INDEX.md` 定位。模块以 frontmatter modules 标注，作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 同步索引。

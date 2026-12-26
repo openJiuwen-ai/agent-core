@@ -35,7 +35,7 @@ related: [SDD-0030, SDD-0021]
 
 本文定义 SwarmFlow 工作流节点如何发现并调用独立专家、专家团成员，以及如何由专家模板选择原生、Codex 或 Claude Code Harness。
 
-本文最初针对 agent-core 82ff036c6 的限制：SwarmFlow 可运行原生专家和显式 agent_type worker，但拒绝通过 agent_template 运行第三方 Harness 专家。当前实现事实和验证见 [F_20261222_1722_swarmflow-expert-catalog-targets](../../../features/F_20261222_1722_swarmflow-expert-catalog-targets.md)，当前契约见 [S_18](../../../specs/agent_teams/S_18_swarmflow-engine-and-worker.md)。
+本文最初针对 agent-core 82ff036c6 的限制：SwarmFlow 可运行原生专家和显式 agent_type worker，但拒绝通过 agent_template 运行第三方 Harness 专家。当前实现事实和验证见 [F_20261222_1722_swarmflow-expert-catalog-targets](../../../feature-impl/F_20261222_1722_swarmflow-expert-catalog-targets.md)，当前契约见 [S_18](../../../specs/agent_teams/S_18_swarmflow-engine-and-worker.md)。
 
 ## 1. 专家引用与绑定规则
 

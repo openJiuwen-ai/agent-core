@@ -108,7 +108,7 @@ Pass `COMMITS=N` to check recent commits instead.
 适用范围包括 `openjiuwen/symphony/`、`tests/unit_tests/symphony/`、`scripts/export_symphony_config.py`，
 以及目录外调用方中影响 Symphony 行为的改动。
 
-实际资产位于 `.agents/agent-docs/` 的 `designs/`、`specs/`、`feature-impl/`、`bugfix/`（历史 F 仍可位于 `features/`）。
+实际资产位于 `.agents/agent-docs/` 的 `designs/`、`specs/`、`feature-impl/`、`bugfix/`。
 新 design 使用 `D-YYYYMMDD-HHMM-<slug>`；feature / bugfix 使用 `F_` / `B_` 加 `YYYYMMDD_HHMM` 和主题。时间均采用 Asia/Singapore，
 精确到分钟；历史编号不调整，spec 沿用原命名规则。具体位置与交接规则见对应 skill。
 不运行格式化工具或静态检查，不运行 ruff、pylint、mypy、make check 或 make format。
@@ -156,4 +156,4 @@ architecture/INDEX.md 仅导航实际存在的模块概览与架构文档，不�
 生成与只读校验复用 `sync_documents.py`，保留 develop 的作者与邮箱规则。
 未迁移类型继续通过现有路径查阅，跨仓 imports 仅在实际引用外仓模块时读取。
 
-F 路径渐进迁移：新记录平铺于 `feature-impl/`；`features/` 与业务目录中的存量 F 在对应迁移批次前保留原位置与入口。维护旧 F 不要求提前迁移，原 designs／modules／files 语义不因新目录而改变。
+受管 F 只写入 `.agents/agent-docs/feature-impl/`。旧目录及分类索引已退役，历史来源按迁移映射和固定 Git 版本追溯。业务模块已有的 `docs/features/` 原稿及入口保留。
