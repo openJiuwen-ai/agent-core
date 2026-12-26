@@ -4458,7 +4458,7 @@ class ReActAgent(BaseAgent):
         *,
         final: bool = False,
     ) -> None:
-        """Append this iteration's increment without ever failing the run.
+        """Append the increment. Authoritative backends may require durable writes.
 
         A failed write leaves the storage baseline where it was, so the next
         round's increment covers both rounds.
@@ -4470,7 +4470,9 @@ class ReActAgent(BaseAgent):
             result = save(iteration, query, final=final)
             if inspect.isawaitable(result):
                 await result
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, "fatal_checkpoint_error", False) is True:
+                raise
             logger.warning(
                 "[ReActAgent] failed to persist agent step session_id=%s iteration=%s final=%s",
                 session.get_session_id() if hasattr(session, "get_session_id") else "",
