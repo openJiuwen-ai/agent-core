@@ -191,12 +191,38 @@ class A2ATransformer:
         )
 
     @staticmethod
+    def _a2a_data_to_part_data(value: Any) -> Any:
+        """Decode a protobuf ``Value`` payload back into plain Python data.
+
+        ``to_a2a_part`` stores dicts as ``struct_value`` and other payloads as
+        ``string_value``; reading them back must mirror that instead of
+        stringifying the protobuf message.
+        """
+        which = getattr(value, "WhichOneof", None)
+        if not callable(which):
+            return None
+        kind = which("kind")
+        if kind == "struct_value":
+            return A2ATransformer._from_struct(value.struct_value)
+        if kind == "string_value":
+            return value.string_value
+        if kind == "number_value":
+            return value.number_value
+        if kind == "bool_value":
+            return value.bool_value
+        if kind == "list_value":
+            # Peers on other A2A stacks send native JSON arrays, not just the
+            # struct/string forms our own to_a2a_part produces.
+            return [A2ATransformer._a2a_data_to_part_data(element) for element in value.list_value.values]
+        return None
+
+    @staticmethod
     def _a2a_part_to_part(part: A2APart) -> Part:
         return Part(
             text=part.text or None,
             raw=part.raw or None,
             url=part.url or None,
-            data=str(part.data) if A2ATransformer._has_field(part, "data") else None,
+            data=A2ATransformer._a2a_data_to_part_data(part.data) if A2ATransformer._has_field(part, "data") else None,
             filename=part.filename or None,
             media_type=part.media_type or None,
             metadata=A2ATransformer._from_struct(getattr(part, "metadata", None)),

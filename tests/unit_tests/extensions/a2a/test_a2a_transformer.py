@@ -190,7 +190,41 @@ class TestA2ATransformer:
         assert result.artifacts[0].parts[0].filename == "report.pdf"
         assert result.artifacts[0].parts[0].media_type == "application/pdf"
         assert result.artifacts[0].parts[0].metadata == {"source": "upload"}
-        assert result.artifacts[0].parts[1].data == 'struct_value {\n  fields {\n    key: "title"\n    value {\n      string_value: "Quarterly Report"\n    }\n  }\n}\n'
+        assert result.artifacts[0].parts[1].data == {"title": "Quarterly Report"}
+
+    def test_part_data_roundtrip_should_preserve_dict_and_string_payloads(self):
+        from openjiuwen.core.single_agent.schema.agent_result import Part as OjwPart
+
+        dict_part = A2ATransformer.to_a2a_part(OjwPart(data={"a": 1, "nested": {"b": "x"}}))
+        dict_back = A2ATransformer._a2a_part_to_part(dict_part)
+        assert dict_back.data == {"a": 1, "nested": {"b": "x"}}
+
+        str_part = A2ATransformer.to_a2a_part(OjwPart(data="raw payload"))
+        str_back = A2ATransformer._a2a_part_to_part(str_part)
+        assert str_back.data == "raw payload"
+
+    def test_part_data_decodes_native_value_kinds_from_peers(self):
+        from a2a.types.a2a_pb2 import Part as A2APart
+
+        # Peers on other A2A stacks may send native JSON scalars/arrays directly.
+        number_part = A2APart(data={})
+        number_part.data.number_value = 5
+        assert A2ATransformer._a2a_part_to_part(number_part).data == 5.0
+
+        bool_part = A2APart(data={})
+        bool_part.data.bool_value = True
+        assert A2ATransformer._a2a_part_to_part(bool_part).data is True
+
+        list_part = A2APart(data={})
+        list_part.data.list_value.values.add().number_value = 1.5
+        list_part.data.list_value.values.add().string_value = "two"
+        nested = list_part.data.list_value.values.add().struct_value
+        nested.update({"three": 3})
+        assert A2ATransformer._a2a_part_to_part(list_part).data == [1.5, "two", {"three": 3}]
+
+        null_part = A2APart(data={})
+        null_part.data.null_value = 0
+        assert A2ATransformer._a2a_part_to_part(null_part).data is None
 
     def test_from_a2a_task_should_return_agent_result(self):
         task = Task(
