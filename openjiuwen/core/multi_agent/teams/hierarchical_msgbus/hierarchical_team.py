@@ -45,6 +45,10 @@ class HierarchicalTeam(BaseTeam):
         super().__init__(card=card, config=config)
         self._supervisor_id: Optional[str] = self.config.supervisor_agent.id
         self._supervisor_instance: Optional[Any] = None
+        # Direct parent of each sub-agent registered through add_agent.
+        # Unparented sub-agents default to the configured top supervisor for
+        # flat-team compatibility; nested supervisors pass parent_agent_id.
+        self._agent_parents: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Agent registration
@@ -54,6 +58,7 @@ class HierarchicalTeam(BaseTeam):
         self,
         card: AgentCard,
         provider: "AgentProvider",
+        parent_agent_id: Optional[str] = None,
     ) -> "HierarchicalTeam":
         """Register an agent (supervisor or sub-agent) into the team runtime.
 
@@ -65,8 +70,14 @@ class HierarchicalTeam(BaseTeam):
         next invoke), not on an already-running instance.
 
         Args:
-            card:     AgentCard for the agent.
-            provider: Callable that returns a BaseAgent instance.
+            card:            AgentCard for the agent.
+            provider:        Callable that returns a BaseAgent instance.
+            parent_agent_id: Direct supervisor of this sub-agent.  When omitted,
+                             a non-supervisor agent defaults to the configured
+                             top supervisor (preserving flat-team calls).  For
+                             multi-level teams, pass the owning supervisor id
+                             explicitly so grandchildren are not exposed to the
+                             top supervisor.
 
         Returns:
             self (supports method chaining)
@@ -77,34 +88,43 @@ class HierarchicalTeam(BaseTeam):
             provider = self._wrap_supervisor_provider(provider)
         super().add_agent(card, provider)
         if card.id == self._supervisor_id:
+            self._agent_parents.pop(card.id, None)
             logger.info(
                 f"[{self.__class__.__name__}] Registered supervisor '{card.id}' "
                 f"in team '{self.team_id}'"
             )
             if self.config.timeout is not None:
                 self.runtime.set_p2p_timeout(self.config.timeout)
+        elif parent_agent_id is not None:
+            self._agent_parents[card.id] = parent_agent_id
+        elif self._supervisor_id is not None:
+            # Flat-team default: unparented sub-agents belong to the top
+            # supervisor.  Multi-level callers should pass parent_agent_id.
+            self._agent_parents.setdefault(card.id, self._supervisor_id)
+        return self
+
+    def remove_agent(self, agent: Any) -> "HierarchicalTeam":
+        """Remove an agent and clear its recorded parent link."""
+        agent_id = getattr(agent, "id", agent)
+        super().remove_agent(agent)
+        self._agent_parents.pop(agent_id, None)
         return self
 
     def _sync_supervisor_abilities(self, agent: Any) -> Any:
-        """Differentially sync one supervisor instance's sub-agent ability surface.
+        """Reconcile one supervisor instance's direct sub-agent surface.
 
-        Shared by the sync and async provider wrappers so the sync logic lives
-        in exactly one place.  ``Runner.resource_mgr`` creates a fresh agent on
-        every ``get_agent()`` call, so the original provider's closure-captured
-        initial sub-agents go stale after dynamic ``add_agent`` / ``remove_agent``.
-        This helper reconciles the instance against the runtime's *current*
-        member list:
+        Shared by the sync and async provider wrappers.  ``Runner.resource_mgr``
+        creates a fresh agent on every ``get_agent()`` call.  The provider's
+        declared initial AgentCards are the starting point; each declared card
+        is kept only if that same member id is still registered in the runtime
+        (using the runtime's latest card content), and only members explicitly
+        attached to this supervisor are added.  Unrelated runtime members --
+        including grandchildren owned by a nested supervisor -- are never
+        adopted, even when they live in the same flat runtime registry.
 
-        - Target = runtime member cards (supervisor id excluded; the real
-          ``SupervisorAgent.create`` never registers the supervisor's own card,
-          so it is neither present nor restored).
-        - Only abilities whose name is NOT in the target are removed, and only
-          target cards missing from the instance are added.  A mid-sync failure
-          therefore never leaves a half-wiped surface: non-target abilities
-          (tools / workflows / MCP servers) are untouched, and existing target
-          cards are left in place.
-        - ``remove`` / ``add`` use the public AbilityManager API keyed by
-          ``card.name``; repeated instantiation stays idempotent.
+        Sync operations touch AgentCards only: :meth:`AbilityManager.remove_agent_card`
+        removes a stale/replaced AgentCard without disturbing a same-named
+        ToolCard, WorkflowCard or MCP server.
 
         On failure the exception is logged and re-raised rather than falling
         back to a stale or partial surface: a wrong ability surface would
@@ -125,41 +145,61 @@ class HierarchicalTeam(BaseTeam):
         runtime = self.runtime
         supervisor_id = self._supervisor_id
         try:
-            # AbilityManager exposes no "list agent-type abilities" query,
-            # so filter list() by AgentCard type.  This is the minimal
-            # public-API reach-in required; no private _agents dict is
-            # touched.  Keys are card.name (AbilityManager.add keys by name).
-            current_names = {
-                ability.name
+            current_cards = {
+                ability.name: ability
                 for ability in ability_manager.list()
                 if isinstance(ability, AgentCard)
             }
 
-            # Target: current runtime member cards, supervisor excluded.
-            target_cards: dict[str, AgentCard] = {}
+            # Start from the provider's declared initial AgentCards.  Keep only
+            # members still registered in the runtime, refreshing content from
+            # the runtime card so same-id description updates take effect.
+            desired_cards: dict[str, AgentCard] = {}
+            for card in current_cards.values():
+                if card.id == supervisor_id:
+                    continue
+                # Provider declarations are historical too: if add_agent
+                # explicitly attached this member to another supervisor, do
+                # not also expose it here (prevents top-level leaking a
+                # grandchild that an older provider declared).
+                if self._agent_parents.get(card.id, supervisor_id) != supervisor_id:
+                    continue
+                runtime_card = runtime.get_agent_card(card.id)
+                if runtime_card is not None:
+                    desired_cards[runtime_card.name] = runtime_card
+
+            # Add only members explicitly attached to this supervisor.  Members
+            # attached to another supervisor (nested teams) are excluded.
             for member_id in runtime.list_agents():
                 if member_id == supervisor_id:
                     continue
+                parent_id = self._agent_parents.get(member_id, supervisor_id)
+                if parent_id != supervisor_id:
+                    continue
                 member_card = runtime.get_agent_card(member_id)
-                if member_card is None:
-                    continue
-                target_cards[member_card.name] = member_card
+                if member_card is not None:
+                    desired_cards[member_card.name] = member_card
 
-            # Differential sync: remove only non-targets, add only missing.
-            for name in current_names - set(target_cards):
-                ability_manager.remove(name)
-                logger.debug(
-                    f"[{self.__class__.__name__}] supervisor '{supervisor_id}' "
-                    f"removed stale sub-agent ability '{name}'"
-                )
-            for name, member_card in target_cards.items():
-                if name in current_names:
+            # Remove stale or replaced AgentCards only (never same-named tools).
+            for name, existing in current_cards.items():
+                target = desired_cards.get(name)
+                if target is None or existing != target:
+                    ability_manager.remove_agent_card(name)
+                    logger.debug(
+                        f"[{self.__class__.__name__}] supervisor '{supervisor_id}' "
+                        f"removed stale/replaced sub-agent ability '{name}'"
+                    )
+
+            # Add missing or replaced direct sub-agents.
+            for name, target in desired_cards.items():
+                existing = current_cards.get(name)
+                if existing is not None and existing == target:
                     continue
-                agent.register_sub_agent_card(member_card)
+                agent.register_sub_agent_card(target)
                 logger.debug(
                     f"[{self.__class__.__name__}] supervisor '{supervisor_id}' "
-                    f"added sub-agent ability '{member_card.name}' "
-                    f"(id={member_card.id}) from runtime state"
+                    f"added sub-agent ability '{target.name}' "
+                    f"(id={target.id}) from runtime state"
                 )
         except Exception as exc:
             logger.error(
