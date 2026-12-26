@@ -93,8 +93,8 @@ class EvolutionPromptBuilder:
                 step += 1
             lines.append(
                 f"{step}. If no user-facing question is needed (either only silent dispatch occurred "
-                f"or no evolution is needed), your final reply must be strictly `{NO_USER_OUTPUT_SENTINEL}` "
-                "with no extra characters."
+                f"or no evolution is needed), your final reply must be strictly bare `{NO_USER_OUTPUT_SENTINEL}` "
+                "with no extra characters, explanations, markdown fences, XML wrappers, or thought process."
             )
             body = "\n".join(lines)
         else:
@@ -116,7 +116,7 @@ class EvolutionPromptBuilder:
                 step += 1
             lines.append(
                 f"{step}. 若本轮无需向用户追问（包括“仅完成了静默派发”或“完全无需演进”两种情况），"
-                f"最终回复必须只输出 `{NO_USER_OUTPUT_SENTINEL}`，不要输出任何其他字符。"
+                f"最终回复必须只输出裸 `{NO_USER_OUTPUT_SENTINEL}`，不要输出任何解释文字、思考过程、代码块或额外标签。"
             )
             body = "\n".join(lines)
         return f"<{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>\n{body}\n</{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>"

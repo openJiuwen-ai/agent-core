@@ -1471,6 +1471,135 @@ async def test_unregister_timeout_retains_module_subagent_rebind_and_enqueue_gua
     await manager.aclose()
 
 
+@pytest.mark.asyncio
+async def test_unified_rail_interrupt_resume_runs_trigger_gate_and_enqueues_fallback():
+    """An ask_user interrupt followed by InteractiveInput resume must still evaluate trigger_gate."""
+    from openjiuwen.core.session import InteractiveInput
+    from openjiuwen.harness.task_loop.loop_queues import FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+
+    processor = TrajectorySpanProcessor()
+    agent = _FakeAgent(language="cn")
+
+    class _SourceCapturingController:
+        def __init__(self) -> None:
+            self.entries: list[tuple[str, str | None]] = []
+
+        def enqueue_follow_up(self, msg: str, *, source: str | None = None) -> None:
+            self.entries.append((msg, source))
+
+    controller = _SourceCapturingController()
+    agent._loop_controller = controller
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    mod = _FakeAskModule("ask_resume_mod", should_signal=True)
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+    session = SimpleNamespace(get_session_id=lambda: "sess-ask-resume", get_agent_id=lambda: "agent-1")
+
+    # First half: normal invoke pauses on ask_user interrupt.
+    ctx_first = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(conversation_id="sess-ask-resume", query="处理 6 个文件"),
+    )
+    await unified_rail.before_invoke(ctx_first)
+    await unified_rail._on_after_task_iteration(
+        AgentCallbackContext(
+            agent=agent,
+            session=session,
+            inputs=SimpleNamespace(result={"result_type": "interrupt", "output": ""}),
+        ),
+        trajectory=None,
+    )
+    ctx_first.inputs.result = {"result_type": "interrupt", "output": ""}
+    await unified_rail.after_invoke(ctx_first)
+    assert controller.entries == []
+    assert manager.trajectory_hub._session_turn_counts.get("sess-ask-resume", 0) == 0
+
+    # Second half: InteractiveInput resume bypasses task_loop (no AFTER_TASK_ITERATION) and finishes.
+    ctx_resume = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(
+            conversation_id="sess-ask-resume",
+            query=InteractiveInput(raw_inputs="确认继续"),
+        ),
+    )
+    await unified_rail.before_invoke(ctx_resume)
+    ctx_resume.inputs.result = {"result_type": "answer", "output": "已完成全部文件处理。"}
+    await unified_rail.after_invoke(ctx_resume)
+
+    assert manager.trajectory_hub._session_turn_counts.get("sess-ask-resume") == 1
+    assert len(controller.entries) == 1
+    prompt_text, source_tag = controller.entries[0]
+    assert UNIFIED_EVOLUTION_FOLLOW_UP_TAG in prompt_text
+    assert source_tag == FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+    await manager.aclose()
+
+
+def test_deep_agent_resume_follow_up_work_consumes_enqueued_self_check():
+    """DeepAgent._build_resume_follow_up_work schedules follow-ups enqueued during AFTER_INVOKE."""
+    from openjiuwen.core.session import InteractiveInput
+    from openjiuwen.harness.deep_agent import DeepAgent
+    from openjiuwen.harness.task_loop.event_manager import RoundWorkItem
+    from openjiuwen.harness.task_loop.loop_queues import (
+        FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+        LoopQueues,
+    )
+
+    queues = LoopQueues()
+    followup_prompt = f"<{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>\ncheck\n</{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>"
+    queues.push_follow_up(followup_prompt, source=FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK)
+
+    class _FakeState:
+        def __init__(self) -> None:
+            self.stop_condition_state = None
+            self.pending_follow_ups: list[str] = []
+
+    state = _FakeState()
+    coordinator = SimpleNamespace(
+        iterations=0,
+        last_result=None,
+        is_aborted=False,
+        increment_iteration=lambda: None,
+        set_last_result=lambda _r: None,
+        get_state=lambda: {"iterations": 1},
+        should_continue=lambda: True,
+    )
+    agent = DeepAgent.__new__(DeepAgent)
+    agent._moa_scope_owner = None
+    agent.load_state = lambda _s: state
+    agent.save_state = lambda _s, _st: None
+
+    work = RoundWorkItem.user(
+        request_id="req-resume-1",
+        inputs={"query": InteractiveInput(raw_inputs="yes"), "conversation_id": "sess-1"},
+        reset_loop=False,
+    )
+    next_work = agent._build_resume_follow_up_work(
+        work=work,
+        result={"result_type": "answer", "output": "Done."},
+        session=SimpleNamespace(),
+        coordinator=coordinator,
+        controller=SimpleNamespace(drain_follow_up=queues.drain_follow_up),
+    )
+    assert next_work is not None
+    assert next_work.is_follow_up is True
+    assert next_work.request_id == "req-resume-1"
+    assert next_work.query == followup_prompt
+
+    # Empty queue produces None (no spurious task continuation on resume).
+    assert (
+        agent._build_resume_follow_up_work(
+            work=work,
+            result={"result_type": "answer", "output": "Done."},
+            session=SimpleNamespace(),
+            coordinator=coordinator,
+            controller=SimpleNamespace(drain_follow_up=queues.drain_follow_up),
+        )
+        is None
+    )
+
+
 
 
 
