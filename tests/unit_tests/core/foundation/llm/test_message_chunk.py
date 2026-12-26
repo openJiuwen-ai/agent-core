@@ -507,6 +507,27 @@ def test_assistant_add_merges_legacy_fragments_without_id_or_index():
     assert result.tool_calls[0].arguments == '{"x":1}'
 
 
+def test_assistant_add_appends_parallel_calls_without_id_but_with_index():
+    """Id-less fragments with different provider indexes are different calls."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="f", arguments='{"a"', index=0)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="g", arguments="1}", index=1)],
+    )
+
+    result = chunk1 + chunk2
+
+    assert len(result.tool_calls) == 2
+    assert [tool_call.name for tool_call in result.tool_calls] == ["f", "g"]
+    assert result.tool_calls[0].arguments == '{"a"'
+    assert result.tool_calls[1].arguments == "1}"
+
+
 def test_assistant_add_copies_tool_call_with_index():
     """Test that __add__ copies tool calls preserving index field."""
     tc = ToolCall(id="call_1", type="function", name="func", arguments="{}", index=5)
