@@ -36,6 +36,9 @@ from openjiuwen.core.sys_operation.local._rw_lock_manager import ReadWriteLockMa
 from openjiuwen.core.sys_operation.local._text_encoding import detect_text_encoding
 
 _AUTO_ENCODING = "auto"
+_MAX_LINE_READ_CHARS = 256 * 1024
+# str.splitlines() also recognizes separators beyond universal newlines.
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 
 
 def _uses_auto_encoding(encoding: str) -> bool:
@@ -1430,19 +1433,8 @@ class FsOperation(BaseFsOperation):
         Yields:
             Lines from the start of the file (with original line endings)
         """
-        if head <= 0:
-            return
-
-        count = 0
-
-        async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
-            content = await f.read()
-            lines = content.splitlines(True)
-            for line in lines:
-                if count >= head:
-                    break
-                yield line
-                count += 1
+        async for line in FsOperation._read_line_range(file_path, 1, head, encoding):
+            yield line
 
     @staticmethod
     async def _read_line_range(file_path: pathlib.Path, start: int, end: int, encoding: str):
@@ -1462,15 +1454,37 @@ class FsOperation(BaseFsOperation):
             return
 
         current_line = 1
-
+        selected = []
+        pending = []
+        # Start small for short files and amortize executor calls on larger files.
+        read_size = DEFAULT_READ_STREAM_CHUNK_SIZE
         async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
-            content = await f.read()
-            for line in content.splitlines(True):
-                if current_line >= start and current_line <= end:
-                    yield line
-                elif current_line > end:
+            while True:
+                block = await f.read(read_size)
+                if not block:
                     break
-                current_line += 1
+
+                read_size = min(read_size * 2, _MAX_LINE_READ_CHARS)
+                # Preserve decode errors anywhere in the file before yielding any results.
+                if current_line > end:
+                    continue
+                lines = block.splitlines(keepends=True)
+                fragment = lines.pop() if block[-1] not in _LINE_BREAKS else ""
+                if pending and lines:
+                    pending.append(lines[0])
+                    lines[0] = "".join(pending)
+                    pending.clear()
+
+                selected.extend(lines[max(0, start - current_line):end - current_line + 1])
+                current_line += len(lines)
+                # Retain an unfinished line only when it belongs to the requested range.
+                if fragment and start <= current_line <= end:
+                    pending.append(fragment)
+
+        for line in selected:
+            yield line
+        if pending:
+            yield "".join(pending)
 
     @staticmethod
     async def _read_tail(
