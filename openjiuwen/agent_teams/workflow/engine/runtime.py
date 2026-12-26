@@ -61,6 +61,12 @@ class Runtime:
     """Structured per-phase / per-agent progress (``WorkflowProgressEvent``).
     Drives the leader spectator broadcast and the 4-layer ``WorkflowRun``."""
     retries: int = 2  # extra attempts after the first on backend/validation error
+    retry_backoff_s: float = 2.0
+    """Base delay before retrying a failed backend attempt (seconds)."""
+    retry_max_backoff_s: float = 30.0
+    """Upper bound on the exponential backoff delay (seconds)."""
+    retry_jitter: float = 0.25
+    """Fractional jitter applied to each retry delay (0.25 = +/-25%)."""
     strict: bool = False
     spawn_limit: int = 1000
     budget: BudgetLedger = field(default_factory=BudgetLedger)
