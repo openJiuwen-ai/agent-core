@@ -20,6 +20,8 @@ Initialize tokenizer-based chunker.
 * **splitter_config**(dict, optional): Other arguments to SentenceSplitter. Default: None.
 * **kwargs**: Variable arguments for passing additional configuration parameters.
 
+Long sentences are tokenized without truncating the source at the tokenizer's model limit, then split into token windows. The model limit constrains the effective window size, not the amount of source text retained. Encoding a complete sentence may require more memory than retaining only its prefix; this is not a streaming tokenizer.
+
 ### chunk_text
 
 ```python
