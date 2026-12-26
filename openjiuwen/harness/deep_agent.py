@@ -32,6 +32,10 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.security.user_config import UserConfig
+from openjiuwen.core.common.security.web_automation import (
+    WEB_AUTOMATION_DISABLED_REASON,
+    is_browser_subagent_capability,
+)
 from openjiuwen.core.context_engine import ContextEngine
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
 from openjiuwen.core.controller.config import ControllerConfig
@@ -1226,7 +1230,6 @@ class DeepAgent(BaseAgent):
             self,
             subagent_type: str,
             subsession_id: str,
-            browser_capabilities: Optional[List[str]] = None,
             *,
             isolated: bool = False,
     ) -> "DeepAgent":
@@ -1235,15 +1238,19 @@ class DeepAgent(BaseAgent):
         Args:
             subagent_type: Type of subagent to create (e.g., "general-purpose").
             subsession_id: The session id for the subagent.
-            browser_capabilities: Task-scoped browser capability categories.
-            isolated: Allocate task-owned tools and browser resources; reject shared agent instances.
+            isolated: Allocate task-owned tool resources; reject shared agent instances.
 
         Returns:
             Configured DeepAgent instance.
 
         Raises:
-            BaseError: If subagent spec not found.
+            BaseError: If browser automation is requested or the subagent spec is not found.
         """
+        if is_browser_subagent_capability(subagent_type):
+            raise build_error(
+                StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+                error_msg=WEB_AUTOMATION_DISABLED_REASON,
+            )
         resolved_type = self.resolve_subagent_type(subagent_type)
         if resolved_type is None:
             available = ", ".join(self.available_subagent_types()) or "(none)"
@@ -1264,6 +1271,16 @@ class DeepAgent(BaseAgent):
                     f"Subagent spec not found: {subagent_type}. "
                     f"Available: {available}"
                 ),
+            )
+        if is_browser_subagent_capability(
+            subagent_type,
+            getattr(spec, "factory_name", None),
+            getattr(getattr(spec, "card", None), "name", None),
+            getattr(getattr(spec, "agent_card", None), "name", None),
+        ):
+            raise build_error(
+                StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+                error_msg=WEB_AUTOMATION_DISABLED_REASON,
             )
 
         if isinstance(spec, DeepAgent):
@@ -1365,41 +1382,6 @@ class DeepAgent(BaseAgent):
 
         if spec.factory_name:
             normalized_factory = (spec.factory_name or "").strip().lower()
-            if normalized_factory in {"browser_agent", "browser_runtime"}:
-                from openjiuwen.harness.subagents.browser_agent import (
-                    create_browser_agent,
-                )
-
-                if isolated:
-                    factory_kwargs["browser_key"] = subsession_id
-                    factory_kwargs["task_scoped"] = True
-                browser_model = create_kwargs["model"]
-                browser_parent_model = getattr(
-                    browser_model,
-                    "_browser_agent_parent_model",
-                    None,
-                )
-                if (
-                        browser_model is self._deep_config.model
-                        or browser_parent_model is self._deep_config.model
-                ):
-                    parent_image_support = getattr(
-                        self._deep_config,
-                        "enable_read_image_multimodal",
-                        None,
-                    )
-                    factory_kwargs.setdefault(
-                        "enable_read_image_multimodal",
-                        parent_image_support is True,
-                    )
-                if browser_capabilities is not None:
-                    factory_kwargs["browser_capabilities"] = list(browser_capabilities)
-                return bind_subagent(
-                    create_browser_agent(
-                        **create_kwargs,
-                        **factory_kwargs,
-                    )
-                )
             if normalized_factory == "code_agent":
                 from openjiuwen.harness.subagents.code_agent import (
                     create_code_agent,

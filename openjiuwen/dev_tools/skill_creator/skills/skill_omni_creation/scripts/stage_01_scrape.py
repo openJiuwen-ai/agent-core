@@ -1,25 +1,18 @@
 #!/usr/bin/env python3
 import argparse
-import asyncio
 import json
 import logging
 import re
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
-logger = logging.getLogger(__name__)
-
+import requests  # type: ignore[import-untyped]
 from bs4 import BeautifulSoup
 from openai import OpenAI
 
 import common as common
 
-try:
-    from playwright_stealth import Stealth as _Stealth
-    _has_stealth = True
-except ImportError:
-    _Stealth = None
-    _has_stealth = False
+logger = logging.getLogger(__name__)
 
 UTILITY_PATHS = {
     "/login", "/signin", "/signup", "/register", "/logout",
@@ -50,20 +43,6 @@ PLATFORM_PATTERNS = [
     r"youtube\.com/watch", r"youtu\.be/",
     r"bilibili\.com/video", r"vimeo\.com/\d+",
     r"twitter\.com/.+/status", r"x\.com/.+/status",
-]
-
-COOKIE_SELECTORS = [
-    "button#onetrust-accept-btn-handler",
-    "button[id*='accept-all']",
-    "button[id*='accept_all']",
-    "button[class*='accept-all']",
-    "button[aria-label*='Accept all']",
-    "button[aria-label*='accept all']",
-    "button:has-text('Accept all')",
-    "button:has-text('Accept All')",
-    "button:has-text('Accept cookies')",
-    "button:has-text('I agree')",
-    "button:has-text('Agree')",
 ]
 
 NOISE_IDS = (
@@ -282,136 +261,81 @@ def detect_video_urls_from_html(html: str) -> list[str]:
     return list(dict.fromkeys(video_urls))
 
 
-# ── Playwright scraping ───────────────────────────────────────────────────────
+# ── Plain HTTP scraping ───────────────────────────────────────────────────────
 
-async def scrape_one_page(page, page_url: str, dismiss_cookie: bool = False) -> tuple[str, list[str], list[str]]:
-    """Return (html, video_urls, subpage_links)."""
-    html = ""
-    subpage_links: list[str] = []
+def _extract_subpage_links(html: str, page_url: str) -> list[str]:
+    """Extract same-site content links from static HTML."""
+    soup = BeautifulSoup(html, "html.parser")
+    root = (
+        soup.find("main")
+        or soup.find("article")
+        or soup.find(attrs={"role": "main"})
+        or soup.find(class_="content")
+        or soup.body
+        or soup
+    )
     base_domain = urlparse(page_url).netloc
+    links: list[str] = []
+    for anchor in root.find_all("a", href=True):
+        link = urljoin(page_url, str(anchor["href"]))
+        parsed = urlparse(link)
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.netloc == base_domain
+            and link != page_url
+            and not is_utility_url(link)
+            and not is_ad_url(link)
+        ):
+            links.append(link)
+    return list(dict.fromkeys(links))
 
+
+def scrape_one_page(page_url: str) -> tuple[str, list[str], list[str], str]:
+    """Fetch one static page and return HTML, videos, subpage links, and title."""
     try:
-        resp = await page.goto(page_url, wait_until="networkidle", timeout=30_000)
-        if resp and resp.status >= 400:
-            logger.warning("[scrape] HTTP %s for %s", resp.status, page_url)
-            return html, [], subpage_links
-        await page.wait_for_timeout(1500)
-
-        if dismiss_cookie:
-            for selector in COOKIE_SELECTORS:
-                try:
-                    button = page.locator(selector).first
-                    if await button.is_visible(timeout=1000):
-                        await button.click()
-                        logger.debug("[scrape] Dismissed cookie banner (%s)", selector)
-                        await page.wait_for_load_state("networkidle", timeout=10_000)
-                        break
-                except Exception as exc:
-                    logger.debug("[scrape] Cookie selector %s failed: %s", selector, exc)
-                    continue
-
-        await page.evaluate("() => window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })")
-        await page.wait_for_timeout(1500)
-        html = await page.content()
-
-        try:
-            links = await page.eval_on_selector_all(
-                "main a[href], article a[href], [role='main'] a[href], .content a[href]",
-                "els => els.map(e => e.href).filter(Boolean)",
-            )
-            if not links:
-                links = await page.eval_on_selector_all("a[href]", "els => els.map(e => e.href).filter(Boolean)")
-            for link in dict.fromkeys(links):
-                parsed = urlparse(link)
-                is_same_domain_new = parsed.netloc == base_domain and link != page_url
-                if (
-                    is_same_domain_new
-                    and not is_utility_url(link)
-                    and not is_ad_url(link)
-                ):
-                    subpage_links.append(link)
-        except Exception as exc:
-            logger.debug("[scrape] Link extraction failed: %s", exc)
-
-        return html, detect_video_urls_from_html(html), subpage_links
-
-    except Exception as exc:
-        logger.warning("[scrape] Playwright error for %s: %s", page_url, exc)
-        return html, [], subpage_links
-
-
-async def scrape_subpage(context, page_url: str) -> tuple[str, list[str]]:
-    page = await context.new_page()
-    if _has_stealth and _Stealth:
-        await _Stealth().apply_stealth_async(page)
-    try:
-        html, video_urls, _ = await scrape_one_page(page, page_url, dismiss_cookie=False)
-    finally:
-        await page.close()
-    return html, video_urls
-
-
-async def scrape_pages_playwright(page_url: str, max_subpages: int = 5) -> tuple[list[dict], list[str], str]:
-    from playwright.async_api import async_playwright
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(
-            headless=True,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-            ],
+        response = requests.get(
+            page_url,
+            headers={
+                "User-Agent": common.HTTP_USER_AGENT,
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=30,
         )
-        context = await browser.new_context(
-            user_agent=common.STEALTH_UA,
-            viewport={"width": 1280, "height": 800},
-            locale="en-US",
-            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+        response.raise_for_status()
+        html = response.text
+        soup = BeautifulSoup(html, "html.parser")
+        title = soup.title.get_text(" ", strip=True) if soup.title else ""
+        return html, detect_video_urls_from_html(html), _extract_subpage_links(html, page_url), title
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("[scrape] HTTP error for %s: %s", page_url, exc)
+        return "", [], [], ""
+
+
+def scrape_pages_http(page_url: str, max_subpages: int = 5) -> tuple[list[dict], list[str], str]:
+    main_html, main_videos, subpage_links, page_title = scrape_one_page(page_url)
+
+    def _is_noise_subpage(url: str) -> bool:
+        path = urlparse(url).path.lower().rstrip("/")
+        return any(
+            path == kw or path.endswith(kw) or ("/" + kw.lstrip("/")) in path
+            for kw in NOISE_SUBPAGE_PATHS
         )
 
-        main_page = await context.new_page()
-        if _has_stealth and _Stealth:
-            await _Stealth().apply_stealth_async(main_page)
-        try:
-            main_html, main_videos, subpage_links = await scrape_one_page(
-                main_page, page_url, dismiss_cookie=True
-            )
-            page_title = await main_page.title()
-        finally:
-            await main_page.close()
-
-        def _is_noise_subpage(url: str) -> bool:
-            path = urlparse(url).path.lower().rstrip("/")
-            return any(
-                path == kw or path.endswith(kw) or ("/" + kw.lstrip("/")) in path
-                for kw in NOISE_SUBPAGE_PATHS
-            )
-
-        filtered_links = [u for u in subpage_links if not _is_noise_subpage(u)]
-        subpage_urls = filtered_links[:max_subpages]
-        logger.info("[subpages] Found %d candidate subpages (%d noise filtered)",
-                    len(subpage_links), len(subpage_links) - len(filtered_links))
-
-        sub_results = await asyncio.gather(
-            *[scrape_subpage(context, url) for url in subpage_urls],
-            return_exceptions=True,
-        )
-        await context.close()
-        await browser.close()
+    filtered_links = [u for u in subpage_links if not _is_noise_subpage(u)]
+    subpage_urls = filtered_links[:max_subpages]
+    logger.info(
+        "[subpages] Found %d candidate subpages (%d noise filtered)",
+        len(subpage_links),
+        len(subpage_links) - len(filtered_links),
+    )
 
     all_blocks: list[dict] = []
     video_urls: list[str] = list(main_videos)
-
     if main_html:
         all_blocks.extend(parse_page_html(main_html, page_url, "main"))
 
-    for sub_url, result in zip(subpage_urls, sub_results):
-        if isinstance(result, Exception):
-            logger.warning("[skip-error] %s: %s", sub_url, result)
-            continue
-        sub_html, sub_videos = result
+    for sub_url in subpage_urls:
+        sub_html, sub_videos, _, _ = scrape_one_page(sub_url)
         if not sub_html:
             continue
         sub_blocks = parse_page_html(sub_html, sub_url, "subpage")
@@ -420,7 +344,7 @@ async def scrape_pages_playwright(page_url: str, max_subpages: int = 5) -> tuple
         all_blocks.extend(sub_blocks)
         video_urls.extend(sub_videos)
 
-    # Deduplicate image blocks by URL, preserving first occurrence and surrounding context
+    # Deduplicate image blocks by URL, preserving first occurrence and surrounding context.
     seen_img_urls: set[str] = set()
     deduped: list[dict] = []
     for block in all_blocks:
@@ -433,12 +357,11 @@ async def scrape_pages_playwright(page_url: str, max_subpages: int = 5) -> tuple
     video_urls = list(dict.fromkeys(video_urls))
     if is_platform_url(page_url) and page_url not in video_urls:
         video_urls.insert(0, page_url)
-
     return deduped, video_urls, page_title
 
 
 def scrape_page(url: str, max_subpages: int = 5) -> tuple[list[dict], list[str], str]:
-    return asyncio.run(scrape_pages_playwright(url, max_subpages=max_subpages))
+    return scrape_pages_http(url, max_subpages=max_subpages)
 
 
 def scrape_page_via_llm(client: OpenAI, url: str) -> tuple[list[dict], list[str], str]:

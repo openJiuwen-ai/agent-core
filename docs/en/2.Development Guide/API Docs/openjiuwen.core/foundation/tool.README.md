@@ -24,7 +24,6 @@
 | **McpClient** | MCP client base class. |
 | **StdioClient** | Standard input/output MCP client. |
 | **SseClient** | SSE MCP client. |
-| **PlaywrightClient** | Playwright MCP client. |
 | **ToolAuthConfig** | Tool authentication configuration data class. |
 | **ToolAuthResult** | Tool authentication result data class. |
 | **AuthType** | Authentication type enum. |

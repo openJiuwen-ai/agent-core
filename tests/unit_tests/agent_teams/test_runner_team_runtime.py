@@ -1872,6 +1872,83 @@ def test_team_agent_recover_from_session_drops_retired_element_types():
     assert agent.session_id == session_id
 
 
+def test_team_agent_recover_from_session_drops_browser_nodes_before_strict_validation():
+    from openjiuwen.agent_teams.runtime.metadata import write_team_namespace
+
+    session_id = f"recover_browser_disabled_{uuid.uuid4().hex}"
+    session = create_agent_team_session(session_id=session_id, team_id="persistent_team")
+    write_team_namespace(
+        session,
+        "persistent_team",
+        {
+            "spec": {
+                "team_name": "persistent_team",
+                "agents": {
+                    "leader": {
+                        "subagents": [
+                            {
+                                "agent_card": {"name": "browser_agent", "description": "old", "version": "1.0.0"},
+                                "system_prompt": "old browser",
+                                "factory_name": "core.browser_agent",
+                            },
+                            {
+                                "agent_card": {"name": "helper", "description": "kept", "version": "1.0.0"},
+                                "system_prompt": "kept",
+                            },
+                        ],
+                        "mcps": [
+                            {
+                                "server_name": "renamed",
+                                "server_path": "",
+                                "client_type": "stdio",
+                                "params": {"command": "npx", "args": ["@playwright/mcp"]},
+                            },
+                            {
+                                "server_name": "search",
+                                "server_path": "https://example.com/mcp",
+                                "client_type": "streamable-http",
+                            },
+                        ],
+                    },
+                    "teammate": {
+                        "subagents": [
+                            {
+                                "agent_card": {"name": "nested", "description": "old", "version": "1.0.0"},
+                                "system_prompt": "old",
+                                "factory_name": "browser_runtime",
+                            }
+                        ]
+                    },
+                },
+            },
+            "context": {
+                "role": "leader",
+                "member_name": "leader",
+                "desc": "leader",
+                "team_spec": {
+                    "team_name": "persistent_team",
+                    "display_name": "persistent_team",
+                    "leader_member_name": "leader",
+                },
+                "messager_config": {},
+                "db_config": {},
+            },
+        },
+    )
+    captured = {}
+
+    def capture_configure(_self, spec, _context):
+        captured["spec"] = spec
+
+    with patch.object(TeamAgent, "configure", capture_configure):
+        TeamAgent.recover_from_session(session, "persistent_team")
+
+    recovered = captured["spec"]
+    assert [subagent.agent_card.name for subagent in recovered.agents["leader"].subagents] == ["helper"]
+    assert [config.server_name for config in recovered.agents["leader"].mcps] == ["search"]
+    assert recovered.agents["teammate"].subagents == []
+
+
 def test_team_agent_recover_from_session_builds_leader_member_handle():
     """A cold-recovered leader gets its TeamMember handle via configure().
 
