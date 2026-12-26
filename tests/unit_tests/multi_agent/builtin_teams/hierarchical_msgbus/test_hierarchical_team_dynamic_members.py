@@ -678,3 +678,235 @@ class TestAsyncSupervisorProvider:
         # Teardown cleanup.
         for agent_id in list(team.runtime.list_agents()):
             Runner.resource_mgr.remove_agent(agent_id)
+
+# ---------------------------------------------------------------------------
+# SECTION 7 -- follow-up of !4805: direct hierarchy, same-name safety, replace
+# ---------------------------------------------------------------------------
+
+def _provider_with_card(card: AgentCard):
+    """Provider returning a CommunicableAgent carrying the given card."""
+    def _provider() -> CommunicableAgent:
+        class _Worker(CommunicableAgent):
+            def __init__(self):
+                super().__init__(card=card)
+
+            async def invoke(self, inputs=None, **kwargs):
+                return {"worker": card.id}
+
+        return _Worker()
+
+    return _provider
+
+
+class TestFollowupHierarchyAndReplacement:
+    @pytest.mark.asyncio
+    async def test_three_level_top_does_not_see_grandchild(self, fake_resource_mgr):
+        """Provider-declared cards and explicit parent links keep grandchildren
+        out of the top supervisor's surface."""
+        tid = _uid("followup_team")
+        top_id, mid_id, peer_id, leaf_id = (_uid("top"), _uid("mid"),
+                                            _uid("peer"), _uid("leaf"))
+        top_card = _sv_card(top_id)
+        mid_card = AgentCard(id=mid_id, name=mid_id, description="mid supervisor")
+        peer_card = AgentCard(id=peer_id, name=peer_id, description="peer worker")
+        leaf_card = AgentCard(id=leaf_id, name=leaf_id, description="mid worker")
+
+        def top_provider():
+            inst = SupervisorAgent(card=top_card)
+            inst.register_sub_agent_card(mid_card)
+            inst.register_sub_agent_card(peer_card)
+            return inst
+
+        def mid_provider():
+            inst = SupervisorAgent(card=mid_card)
+            inst.register_sub_agent_card(leaf_card)
+            return inst
+
+        team = HierarchicalTeam(
+            card=_team_card(tid),
+            config=HierarchicalTeamConfig(supervisor_agent=top_card),
+        )
+        try:
+            team.add_agent(top_card, top_provider)
+            team.add_agent(mid_card, mid_provider, parent_agent_id=top_id)
+            team.add_agent(peer_card, _provider_with_card(peer_card),
+                           parent_agent_id=top_id)
+            team.add_agent(leaf_card, _provider_with_card(leaf_card),
+                           parent_agent_id=mid_id)
+
+            top_inst = await Runner.resource_mgr.get_agent(agent_id=top_id)
+            assert _agent_ability_names(top_inst) == {mid_id, peer_id}, (
+                "top supervisor must keep its declared direct children only"
+            )
+            mid_inst = await Runner.resource_mgr.get_agent(agent_id=mid_id)
+            assert _agent_ability_names(mid_inst) == {leaf_id}
+        finally:
+            for aid in list(team.runtime.list_agents()):
+                fake_resource_mgr.remove_agent(aid)
+
+    @pytest.mark.asyncio
+    async def test_same_named_tool_survives_member_removal_and_new_id(self, fake_resource_mgr):
+        """Removing/replacing a member must not delete a same-named ToolCard;
+        a same-name sub-agent with a new id must replace the old card."""
+        from openjiuwen.core.foundation.tool import ToolCard
+        from openjiuwen.core.workflow import WorkflowCard
+
+        tid = _uid("followup_team")
+        sid = _uid("followup_sup")
+        sv_card = _sv_card(sid)
+        shared_name = "shared_name_" + uuid.uuid4().hex[:8]
+        old_id = _uid("old_worker")
+        new_id = _uid("new_worker")
+        tool_id = _uid("tool")
+        workflow_id = _uid("workflow")
+
+        def supervisor_provider():
+            inst = SupervisorAgent(card=sv_card)
+            inst._ability_manager.add(
+                ToolCard(id=tool_id, name=shared_name, description="same-name tool")
+            )
+            inst._ability_manager.add(
+                WorkflowCard(id=workflow_id, name=shared_name, description="same-name workflow")
+            )
+            inst.register_sub_agent_card(
+                AgentCard(id=old_id, name=shared_name, description="old worker")
+            )
+            return inst
+
+        team = HierarchicalTeam(
+            card=_team_card(tid),
+            config=HierarchicalTeamConfig(supervisor_agent=sv_card),
+        )
+        try:
+            team.add_agent(sv_card, supervisor_provider)
+            new_card = AgentCard(id=new_id, name=shared_name, description="new worker")
+            team.add_agent(new_card, _provider_with_card(new_card),
+                           parent_agent_id=sid)
+
+            inst = await Runner.resource_mgr.get_agent(agent_id=sid)
+            abilities = inst._ability_manager.list()
+            agents = [a for a in abilities
+                      if isinstance(a, AgentCard) and a.name == shared_name]
+            tools = [a for a in abilities
+                     if isinstance(a, ToolCard) and a.name == shared_name]
+            workflows = [a for a in abilities
+                         if isinstance(a, WorkflowCard) and a.name == shared_name]
+            assert [a.id for a in agents] == [new_id], (
+                "same-name sub-agent with a new id must replace the old AgentCard"
+            )
+            assert [a.id for a in tools] == [tool_id], (
+                "same-named ToolCard must survive AgentCard remove/add"
+            )
+            assert [a.id for a in workflows] == [workflow_id], (
+                "same-named WorkflowCard must survive AgentCard remove/add"
+            )
+        finally:
+            for aid in list(team.runtime.list_agents()):
+                fake_resource_mgr.remove_agent(aid)
+
+    @pytest.mark.asyncio
+    async def test_same_id_updated_description_replaces_card(self, fake_resource_mgr):
+        """A runtime card with the same id but updated description must be
+        reflected in the next supervisor instance."""
+        tid = _uid("followup_team")
+        sid = _uid("followup_sup")
+        wid = _uid("worker")
+        sv_card = _sv_card(sid)
+        old_card = AgentCard(id=wid, name=wid, description="old description")
+        new_card = AgentCard(id=wid, name=wid, description="new description")
+
+        def supervisor_provider():
+            inst = SupervisorAgent(card=sv_card)
+            inst.register_sub_agent_card(old_card)
+            return inst
+
+        team = HierarchicalTeam(
+            card=_team_card(tid),
+            config=HierarchicalTeamConfig(supervisor_agent=sv_card),
+        )
+        try:
+            team.add_agent(sv_card, supervisor_provider)
+            team.add_agent(new_card, _provider_with_card(new_card),
+                           parent_agent_id=sid)
+
+            inst = await Runner.resource_mgr.get_agent(agent_id=sid)
+            cards = [a for a in inst._ability_manager.list()
+                     if isinstance(a, AgentCard) and a.name == wid]
+            assert len(cards) == 1
+            assert cards[0].description == "new description"
+        finally:
+            for aid in list(team.runtime.list_agents()):
+                fake_resource_mgr.remove_agent(aid)
+
+    @pytest.mark.asyncio
+    async def test_runtime_registered_member_without_parent_is_adopted_by_top(self, fake_resource_mgr):
+        """A member registered directly in the runtime (no add_agent parent record)
+        keeps !4805's top-supervisor behaviour and is not silently dropped."""
+        tid = _uid("followup_team")
+        sid = _uid("followup_sup")
+        sv_card = _sv_card(sid)
+        worker_id = _uid("direct_worker")
+        worker_card = _sub_card(worker_id)
+
+        def supervisor_provider():
+            return SupervisorAgent(card=sv_card)
+
+        team = HierarchicalTeam(
+            card=_team_card(tid),
+            config=HierarchicalTeamConfig(supervisor_agent=sv_card),
+        )
+        try:
+            team.add_agent(sv_card, supervisor_provider)
+            # Bypass HierarchicalTeam.add_agent: directly register in runtime.
+            team.runtime.register_agent(worker_card, _provider_with_card(worker_card))
+
+            inst = await Runner.resource_mgr.get_agent(agent_id=sid)
+            assert _agent_ability_names(inst) == {worker_id}, (
+                "unrecorded runtime member must still default to top supervisor"
+            )
+        finally:
+            for aid in list(team.runtime.list_agents()):
+                fake_resource_mgr.remove_agent(aid)
+
+    @pytest.mark.asyncio
+    async def test_provider_declared_grandchild_reassigned_to_mid_excluded_from_top(self, fake_resource_mgr):
+        """Even if a top provider historically declared all cards (including a
+        grandchild), an explicit parent_agent_id assignment to a nested
+        supervisor must keep that grandchild out of the top surface."""
+        tid = _uid("followup_team")
+        top_id, mid_id, leaf_id = _uid("top"), _uid("mid"), _uid("leaf")
+        top_card = _sv_card(top_id)
+        mid_card = AgentCard(id=mid_id, name=mid_id, description="mid supervisor")
+        leaf_card = AgentCard(id=leaf_id, name=leaf_id, description="leaf worker")
+
+        def top_provider():
+            inst = SupervisorAgent(card=top_card)
+            # Historical style: root provider declares every member.
+            inst.register_sub_agent_card(mid_card)
+            inst.register_sub_agent_card(leaf_card)
+            return inst
+
+        def mid_provider():
+            inst = SupervisorAgent(card=mid_card)
+            inst.register_sub_agent_card(leaf_card)
+            return inst
+
+        team = HierarchicalTeam(
+            card=_team_card(tid),
+            config=HierarchicalTeamConfig(supervisor_agent=top_card),
+        )
+        try:
+            team.add_agent(top_card, top_provider)
+            team.add_agent(mid_card, mid_provider, parent_agent_id=top_id)
+            team.add_agent(leaf_card, _provider_with_card(leaf_card),
+                           parent_agent_id=mid_id)
+
+            top_inst = await Runner.resource_mgr.get_agent(agent_id=top_id)
+            assert _agent_ability_names(top_inst) == {mid_id}, (
+                "explicit parent_agent_id must override a legacy top declaration"
+            )
+            mid_inst = await Runner.resource_mgr.get_agent(agent_id=mid_id)
+            assert _agent_ability_names(mid_inst) == {leaf_id}
+        finally:
+            for aid in list(team.runtime.list_agents()):
+                fake_resource_mgr.remove_agent(aid)

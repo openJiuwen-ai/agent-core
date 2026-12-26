@@ -194,9 +194,12 @@ async def main():
         return literature_researcher
 
     team.add_agent(research_director_card, research_director_provider)
-    team.add_agent(literature_researcher_card, literature_researcher_provider)
-    team.add_agent(data_analyst_card, _create_data_analyst_provider())
-    team.add_agent(statistics_expert_card, statistics_expert_provider)
+    team.add_agent(literature_researcher_card, literature_researcher_provider,
+                   parent_agent_id=research_director_card.id)
+    team.add_agent(data_analyst_card, _create_data_analyst_provider(),
+                   parent_agent_id=research_director_card.id)
+    team.add_agent(statistics_expert_card, statistics_expert_provider,
+                   parent_agent_id=data_analyst_card.id)
 
     print("\n任务：研究人工智能在医疗诊断中的应用\n")
     result = await team.invoke(
