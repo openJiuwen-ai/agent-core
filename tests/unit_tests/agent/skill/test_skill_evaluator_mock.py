@@ -21,15 +21,49 @@ Environment (Only needed for real LLM tests):
 import os
 from pathlib import Path
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from dotenv import load_dotenv
 import pytest
 
 from openjiuwen.core.single_agent import ReActAgent
 from openjiuwen.core.single_agent import AgentCard
+from openjiuwen.dev_tools.skill_evaluator import skill_evaluator
 from openjiuwen.dev_tools.skill_evaluator.skill_evaluator import SkillEvaluator
 
 load_dotenv()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured, explicit, expected",
+    [
+        ("reports", None, "reports"),
+        ("reports", Path("custom"), "custom"),
+        (None, None, "."),
+    ],
+)
+async def test_evaluate_report_directory(monkeypatch, tmp_path, configured, explicit, expected):
+    monkeypatch.setenv("SKILLS_DIR", str(tmp_path))
+    if configured is None:
+        monkeypatch.delenv("OUTPUT_DIR", raising=False)
+    else:
+        monkeypatch.setenv("OUTPUT_DIR", configured)
+
+    with (
+        patch.object(skill_evaluator, "load_dotenv"),
+        patch.object(skill_evaluator, "ReActAgent", autospec=True),
+        patch.object(skill_evaluator, "Runner") as runner,
+    ):
+        runner.run_agent = AsyncMock(return_value={"output": "done"})
+        evaluator = SkillEvaluator()
+        await evaluator.create_agent()
+        monkeypatch.setenv("OUTPUT_DIR", "changed-after-init")
+        await evaluator.evaluate("sample-skill", output_path=explicit)
+
+    runner.run_agent.assert_awaited_once()
+    query = runner.run_agent.await_args.kwargs["inputs"]["query"]
+    assert f"'{expected}'" in query
 
 
 class MockReActAgent(ReActAgent):
