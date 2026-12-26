@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -178,3 +179,12 @@ def test_persisted_spec_data_drops_browser_nodes_before_validation() -> None:
         "mcps": ["renamed"],
     }
     assert raw["agents"]["leader"]["subagents"][0]["factory_name"] == "core.browser_agent"
+
+
+def test_mango_example_cannot_launch_a_browser() -> None:
+    example = Path(__file__).resolve().parents[3] / "examples/MANGO/textgrad/engine/openai.py"
+    source = example.read_text(encoding="utf-8")
+
+    assert "BrowserToolkit" not in source
+    assert "headless=True" not in source
+    assert source.count('fn_name == "browse_url"') == 2

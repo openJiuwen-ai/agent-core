@@ -61,6 +61,10 @@ def _operation() -> ShellOperation:
         ("echo >(npx playwright test)", ShellType.BASH),
         ("echo <(npx playwright test)", ShellType.POWERSHELL),
         ("echo >(npx playwright test)", ShellType.POWERSHELL),
+        ("curl https://example.com/?a=1& npx playwright test", ShellType.BASH),
+        ("curl https://example.com/?a=1&npx playwright test", ShellType.BASH),
+        ("curl https://example.com/?a=1& npx playwright test", ShellType.POWERSHELL),
+        ("curl https://example.com/?a=1&npx playwright test", ShellType.POWERSHELL),
     ],
 )
 async def test_shell_rejects_browser_automation_before_resolving_or_launching(

@@ -203,7 +203,7 @@ def _split_shell_segments(command: str) -> list[str]:
             current = []
             index += 2
             continue
-        if quote is None and char in {"|", ";", "\n", "\r"}:
+        if quote is None and char in {"|", "&", ";", "\n", "\r"}:
             segment = "".join(current).strip()
             if segment:
                 segments.append(segment)
