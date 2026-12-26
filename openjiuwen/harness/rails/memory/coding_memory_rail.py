@@ -37,6 +37,10 @@ from openjiuwen.core.memory.lite.coding_memory_tools import (
 from openjiuwen.core.memory.lite.frontmatter import parse_frontmatter, _extract_body
 from openjiuwen.core.memory.lite.manager import MemoryIndexManager
 from openjiuwen.harness.tools.coding_memory import create_coding_memory_tools
+from openjiuwen.harness.workspace.host_visible_read import (
+    read_host_text,
+    sandbox_host_file_is_readable,
+)
 
 
 class CodingMemoryRail(DeepAgentRail):
@@ -483,11 +487,15 @@ class CodingMemoryRail(DeepAgentRail):
             return ""
         try:
             index_path = os.path.join(self._coding_memory_dir, "MEMORY.md")
-            result = await self.sys_operation.fs().read_file(index_path)
-            if result and hasattr(result, 'data') and result.data:
-                lines = result.data.content.split("\n")[:200]
-                return "\n".join(lines).strip()
-            return ""
+            if sandbox_host_file_is_readable(self.sys_operation, index_path):
+                content = await read_host_text(index_path)
+            else:
+                result = await self.sys_operation.fs().read_file(index_path)
+                if not (result and hasattr(result, "data") and result.data):
+                    return ""
+                content = result.data.content
+            lines = content.split("\n")[:200]
+            return "\n".join(lines).strip()
         except Exception:
             return ""
     
@@ -532,8 +540,10 @@ class CodingMemoryRail(DeepAgentRail):
         if not self.sys_operation:
             return ""
         try:
+            if sandbox_host_file_is_readable(self.sys_operation, filepath):
+                return await read_host_text(filepath)
             result = await self.sys_operation.fs().read_file(filepath)
-            if result and hasattr(result, 'data') and result.data:
+            if result and hasattr(result, "data") and result.data:
                 return result.data.content
             return ""
         except Exception:
