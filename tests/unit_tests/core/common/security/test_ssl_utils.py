@@ -88,3 +88,17 @@ def test_secure_load_cert_empty_read_no_double_close(tmp_path, monkeypatch):
         SslUtils._secure_load_cert(ssl.SSLContext(), cert_path)
 
     assert "failed to read certificate file" in str(exc_info.value)
+
+
+@pytest.mark.level0
+def test_create_strict_ssl_context_missing_cert_file(tmp_path, monkeypatch):
+    """Regression #4356: an explicitly configured missing cert must fail."""
+    from openjiuwen.core.common.exception.errors import FrameworkError
+
+    monkeypatch.setenv("SAFE_CERT_DIR", str(tmp_path))
+    missing_cert = str(tmp_path / "nonexistent.pem")
+
+    with pytest.raises(FrameworkError) as exc_info:
+        SslUtils.create_strict_ssl_context(missing_cert)
+
+    assert "certificate file does not exist" in str(exc_info.value)
