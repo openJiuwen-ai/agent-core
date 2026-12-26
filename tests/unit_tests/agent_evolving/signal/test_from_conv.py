@@ -246,6 +246,48 @@ class TestConversationSignalDetector:
             "tool_name": "bash",
         }
 
+    @pytest.mark.parametrize(
+        ("arguments", "expected_skill"),
+        [
+            ({"skill_name": "receipt-check"}, "receipt-check"),
+            ('{"skill_name":"receipt-check"}', "receipt-check"),
+            ({"skill_name": ["receipt-check"]}, "inventory"),
+            ({"skill_name": "unlisted"}, "inventory"),
+            ("{", "inventory"),
+        ],
+    )
+    def test_execution_failure_tracks_latest_valid_skill(self, arguments: object, expected_skill: str) -> None:
+        messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "a", "name": "skill_tool", "arguments": '{"skill_name":"inventory"}'}],
+            },
+            {"role": "tool", "tool_call_id": "a", "name": "skill_tool", "content": "OK"},
+            {"role": "assistant", "tool_calls": [{"id": "b", "name": "skill_tool", "arguments": arguments}]},
+            {"role": "tool", "tool_call_id": "b", "name": "skill_tool", "content": "OK"},
+            {"role": "assistant", "tool_calls": [{"id": "c", "name": "verify_receipts", "arguments": "{}"}]},
+            {"role": "tool", "tool_call_id": "c", "name": "verify_receipts", "content": "Error: file not found"},
+        ]
+        detector = ConversationSignalDetector(existing_skills={"inventory", "receipt-check"})
+
+        signals = detector.detect(messages)
+
+        assert [(s.signal_type, s.skill_name) for s in signals] == [("execution_failure", expected_skill)]
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_user_intent_tracks_skill_from_nested_dict_arguments() -> None:
+        function = {"name": "skill_tool", "arguments": {"skill_name": "receipt-check"}}
+        messages = [
+            {"role": "assistant", "tool_calls": [{"function": function}]},
+            {"role": "user", "content": "不对，你应该先检查文件是否存在"},
+        ]
+        detector = ConversationSignalDetector(existing_skills={"receipt-check"})
+
+        signals = await detector.detect_user_intent(messages)
+
+        assert [(s.signal_type, s.skill_name) for s in signals] == [("user_intent", "receipt-check")]
+
     def test_rule_detection_ignores_user_feedback_messages(self) -> None:
         """Rule detector should not directly convert user messages into feedback signals."""
         messages = [
