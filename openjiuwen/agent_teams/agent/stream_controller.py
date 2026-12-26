@@ -136,8 +136,14 @@ class StreamController:
         model_group_label_getter: Optional[Callable[[], Optional[str]]] = None,
         served_model_recorder: Optional[Callable[[str], Awaitable[bool]]] = None,
         team_quiet_callback: Optional[Callable[[], None]] = None,
+        failure_report_sink: Optional[Callable[[int, str], Awaitable[None]]] = None,
     ):
         self._get_blueprint = blueprint_getter
+        # Fatal round-failure reporting sink: hands one round-crash death
+        # (round id + error text) to the host wiring, which forwards it to the
+        # leader mailbox. None disables reporting (tests, leader-less wiring);
+        # delivery is best-effort and never breaks the stream.
+        self._failure_report_sink = failure_report_sink
         # Fired once the roster has held still for the debounce window,
         # whatever the task board says: goal mode uses it to give the
         # leader's open goal a turn. None when goal mode is off.
@@ -520,9 +526,8 @@ class StreamController:
             await self._update_status(MemberStatus.READY)
             await self._on_idle_settled()
 
-    async def _map_round(self, kind: str, result: Optional[dict] = None) -> None:
+    async def _map_round(self, kind: str, round_id: int = 0, result: Optional[dict] = None) -> None:
         """Map a runtime round event onto ExecutionStatus, walking legal edges."""
-        _ = result
         if kind == "started":
             self._swallow_failed_round = False
             await self._update_execution(ExecutionStatus.STARTING)
@@ -539,6 +544,35 @@ class StreamController:
         elif kind == "failed":
             await self._update_execution(ExecutionStatus.FAILED)
             await self._update_execution(ExecutionStatus.IDLE)
+            await self._report_round_failure(round_id, result)
+
+    async def _report_round_failure(self, round_id: int, result: Optional[dict]) -> None:
+        """Report one retry-exhausted crash death to the leader mailbox.
+
+        Only rounds marked ``failure_kind == "round_died"`` report: those are
+        crash deaths whose retry is exhausted (the harness give-up exit),
+        while structured ``task_failed`` frames (model errors) already have
+        their own transient-retry and forwarding path. The harness settles
+        each round once and round ids are monotonically increasing, so one
+        failed event reaches this method once per round; no de-duplication
+        is needed here. Delivery is best-effort so a broken mailbox never
+        breaks the stream — the report is an operational notification, not
+        a gate.
+        """
+        sink = self._failure_report_sink
+        if sink is None or not isinstance(result, dict):
+            return
+        if result.get("failure_kind") != "round_died":
+            return
+        error = str(result.get("error") or "")
+        try:
+            await sink(round_id, error)
+        except Exception:  # noqa: BLE001 - reporting must not break the stream
+            team_logger.exception(
+                "[{}] failed to report round {} death to the leader mailbox",
+                self._member_name() or "?",
+                round_id,
+            )
 
     async def _on_idle_settled(self) -> None:
         """Round chain ended (runtime IDLE): close on teardown, else poll/wake."""

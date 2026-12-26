@@ -238,6 +238,14 @@ STRINGS: dict[str, dict[str, str]] = {
             "但我已连续空闲 {minutes} 分钟未推进（多次自我催促无效）。"
             "请评估是否需要问询、改派或更换成员。"
         ),
+        # agent/team_agent.py — retry-exhausted round death report to the leader
+        "dispatcher.round_death_escalate": (
+            "[失败上报] 成员 {member_name} 执行失败且重试已耗尽，"
+            "当前状态 FAILED。原因：{error}。"
+            "请评估是否改派该成员名下任务、更换成员，或处理后重新派发；"
+            "若判定无法继续，可取消该成员名下任务（update_task 传 status=cancelled）"
+            "让看板进入终态。"
+        ),
         # agent/dispatcher.py — task assignment notification
         "dispatcher.task_assigned_to_self": (
             "[任务指派] 任务 [{task_id}]「{title}」已指派给你，完整内容如下，"
@@ -795,6 +803,14 @@ STRINGS: dict[str, dict[str, str]] = {
             "[Stall report] Task [{task_id}] {title} is mine (currently {status}) but I have been "
             "idle for {minutes} minute(s) without progressing it (repeated self-nudges did not "
             "help). Please consider checking in, reassigning, or replacing the assignee."
+        ),
+        # agent/team_agent.py — retry-exhausted round death report to the leader
+        "dispatcher.round_death_escalate": (
+            "[Failure report] Member {member_name} failed and its retries are "
+            "exhausted; current status FAILED. Reason: {error}. Please consider reassigning the "
+            "member's tasks, replacing the member, or re-dispatching after the issue is fixed; "
+            "if the work cannot continue, cancel the member's tasks (update_task with "
+            "status=cancelled) so the task board reaches a terminal state."
         ),
         # agent/dispatcher.py — task assignment notification
         "dispatcher.task_assigned_to_self": (
