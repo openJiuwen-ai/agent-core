@@ -269,3 +269,5 @@ def test_generate_preview_respects_byte_budget():
 
     text = "a" * 10 + "\n" + "b" * 10
     assert _generate_preview(text, 18) == ("a" * 10, True)
+    assert _generate_preview("é" * 2, 4) == ("é" * 2, False)
+    assert _generate_preview("\udc80" + "a" * 10, 6) == ("?aaaaa", True)

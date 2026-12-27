@@ -163,9 +163,12 @@ def _format_file_size(size_in_bytes: float) -> str:
 
 def _generate_preview(content: str, max_bytes: int) -> tuple[str, bool]:
     """Return (preview, has_more), cutting on a line boundary when possible."""
-    encoded = content.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return content, False
+    if len(content) <= max_bytes:
+        encoded = content.encode("utf-8", errors="replace")
+        if len(encoded) <= max_bytes:
+            return content, False
+    else:
+        encoded = content[:max_bytes].encode("utf-8", errors="replace")
     truncated = encoded[:max_bytes]
     last_newline = truncated.rfind(b"\n")
     cut = last_newline if last_newline > max_bytes * 0.5 else max_bytes

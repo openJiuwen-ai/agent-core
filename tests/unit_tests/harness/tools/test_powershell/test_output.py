@@ -14,6 +14,7 @@ import pytest
 
 from openjiuwen.harness.tools.shell.powershell import _output
 from openjiuwen.harness.tools.shell.powershell._output import (
+    _generate_preview,
     _output_dir,
     _output_dir_name,
     persist_large_output,
@@ -231,3 +232,13 @@ class TestPersistLargeOutput:
         (first / "kept.txt").write_text("kept", encoding="utf-8")
         assert _output_dir() == first
         assert (first / "kept.txt").exists()
+
+
+def test_generate_preview_respects_byte_budget():
+    preview, has_more = _generate_preview("é" * 10, 6)
+    assert len(preview.encode("utf-8")) <= 6
+    assert has_more is True
+    assert _generate_preview("é" * 10, 5) == ("éé", True)
+    assert _generate_preview("é" * 2, 4) == ("é" * 2, False)
+    text = "a" * 10 + "\n" + "b" * 10
+    assert _generate_preview(text, 18) == ("a" * 10, True)
