@@ -35,20 +35,25 @@ def get_prompt_dir() -> Path:
     return _BUILTIN_PROMPT_DIR
 
 
-@lru_cache(maxsize=8)
 def load_prompt_yaml(filename: str) -> Dict:
     """Load and cache a YAML file, with per-file fallback.
 
     If ``SYMPHONY_PROMPT_DIR`` is set and the file exists there, it is used.
-    Otherwise the built-in prompt directory is tried.
+    Otherwise the built-in prompt directory is tried. Cache entries are
+    scoped to the current override directory, including relative paths.
     """
     if not filename or Path(filename).name != filename:
         raise ValueError(f"invalid prompt filename: {filename!r}")
 
-    searched: list[str] = []
     env_dir = _prompt_override_dir()
-    if env_dir:
-        path = Path(env_dir) / filename
+    return _load_prompt_yaml(filename, Path(env_dir).absolute() if env_dir else None)
+
+
+@lru_cache(maxsize=8)
+def _load_prompt_yaml(filename: str, override_dir: Path | None) -> Dict:
+    searched: list[str] = []
+    if override_dir is not None:
+        path = override_dir / filename
         searched.append(str(path))
         logger.info("loading prompt file from %s", path)
         if path.is_file():
@@ -130,4 +135,4 @@ def get_prompt(filename: str, *keys: str) -> str:
 
 def clear_cache() -> None:
     """Clear the YAML loading cache (useful for testing or hot-reload)."""
-    load_prompt_yaml.cache_clear()
+    _load_prompt_yaml.cache_clear()
