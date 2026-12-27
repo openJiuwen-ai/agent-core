@@ -1324,12 +1324,10 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
 
         def build() -> "openai.AsyncOpenAI":
             client = self._build_async_openai_client()
-            llm_logger.info(
-                "Created shared long-lived AsyncOpenAI client.",
-                event_type=LogEventType.LLM_CALL_START,
-                timeout=self.model_client_config.timeout,
-                max_retries=0,
-                metadata=_async_client_log_context(client),
+            llm_logger.debug(
+                "Created shared long-lived AsyncOpenAI client. timeout=%s max_retries=0 context=%s",
+                self.model_client_config.timeout,
+                _async_client_log_context(client),
             )
             return client
 
@@ -1365,11 +1363,9 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
 
         # Use method-level timeout if provided, otherwise use config timeout
         final_timeout = timeout if timeout is not None else self.model_client_config.timeout
-        llm_logger.info(
-            "Before create openai client, model client config params ready.",
-            event_type=LogEventType.LLM_CALL_START,
-            timeout=final_timeout,
-            max_retries=0,
+        llm_logger.debug(
+            "Before create openai client, model client config params ready. timeout=%s max_retries=0",
+            final_timeout,
         )
 
         return create_encoding_aware_openai_client(

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from openjiuwen.core.common.logging import LogEventType, llm_logger
 from openjiuwen.core.foundation.llm import (
     Model,
     ModelClientConfig,
@@ -96,6 +97,28 @@ def test_sdk_client_is_created_with_max_retries_zero_even_when_config_sets_it():
 
 
 class TestSharedClientPooling:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_shared", [True, False])
+    async def test_one_call_start_per_invoke_regardless_of_client_creation(self, use_shared):
+        model = _make_model(use_shared=use_shared)
+        sdk = _mock_async_client()
+        with (
+            patch(
+                "openjiuwen.core.foundation.llm.model_clients.openai_model_client.create_encoding_aware_openai_client",
+                return_value=sdk,
+            ) as create_client,
+            patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.httpx.AsyncClient"),
+            patch.object(llm_logger, "info") as info,
+        ):
+            for _ in range(2):
+                info.reset_mock()
+                await model.invoke(messages=[UserMessage(content="hi")])
+                assert sum(
+                    call.kwargs.get("event_type") == LogEventType.LLM_CALL_START for call in info.call_args_list
+                ) == 1
+        assert create_client.call_count == (1 if use_shared else 2)
+        assert sdk.chat.completions.create.await_count == 2
+
     @pytest.mark.asyncio
     async def test_shared_client_is_built_once_and_reused_without_hot_path_close(self):
         model = _make_model(use_shared=True)
