@@ -3,6 +3,7 @@
 """OpenJiuwen Memory Provider — based on LongTermMemory."""
 
 import json
+from pathlib import Path
 from typing import Any
 
 from openjiuwen.core.common.logging import memory_logger as logger
@@ -49,6 +50,19 @@ LTM_SEARCH_SUMMARY_SCHEMA = {
         "required": ["query"],
     },
 }
+
+
+def _create_sqlite_engine(path: str | Path):
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    url = make_url(f"sqlite+aiosqlite:///{path}")
+    database = url.database
+    if database and database != ":memory:" and not database.startswith("file:"):
+        parent = Path(database).parent
+        if parent != Path("."):
+            parent.mkdir(parents=True, exist_ok=True)
+    return create_async_engine(url)
 
 
 class OpenJiuwenMemoryProvider(MemoryProvider):
@@ -246,9 +260,8 @@ class OpenJiuwenMemoryProvider(MemoryProvider):
                 return InMemoryKVStore()
             elif backend == "sqlite":
                 from openjiuwen.core.foundation.store.kv.db_based_kv_store import DbBasedKVStore
-                from sqlalchemy.ext.asyncio import create_async_engine
                 path = kv_cfg.get("path", "memory_kv.db")
-                engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+                engine = _create_sqlite_engine(path)
                 return DbBasedKVStore(engine)
             elif backend == "shelve":
                 from openjiuwen.core.foundation.store.kv.shelve_store import ShelveStore
@@ -275,9 +288,8 @@ class OpenJiuwenMemoryProvider(MemoryProvider):
         try:
             if backend == "sqlite":
                 from openjiuwen.core.foundation.store.db.default_db_store import DefaultDbStore
-                from sqlalchemy.ext.asyncio import create_async_engine
                 path = db_cfg.get("path", "memory.db")
-                engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+                engine = _create_sqlite_engine(path)
                 return DefaultDbStore(engine)
         except Exception as e:
             logger.error(f"[OpenJiuwenMemoryProvider] DB store creation failed ({backend}): {e}")

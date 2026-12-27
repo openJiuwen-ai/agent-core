@@ -73,6 +73,49 @@ def provider_with_stores(mock_kv, mock_vector_store, mock_db_store, mock_embeddi
     )
 
 
+@pytest.mark.asyncio
+async def test_sqlite_kv_creates_missing_parent(tmp_path):
+    path = tmp_path / "nested" / "kv" / "memory.db"
+    provider = OpenJiuwenMemoryProvider(config={"kv": {"backend": "sqlite", "path": str(path)}})
+    store = provider._create_kv_store()
+    assert store is not None
+    try:
+        await store.set("key", "value")
+        assert await store.get("key") == "value"
+        assert path.is_file()
+    finally:
+        await store.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_db_creates_missing_parent(tmp_path):
+    path = tmp_path / "nested" / "db" / "memory.db"
+    provider = OpenJiuwenMemoryProvider(config={"db": {"path": str(path)}})
+    store = await provider._create_db_store()
+    assert store is not None
+    engine = store.get_async_engine()
+    try:
+        async with engine.connect() as connection:
+            result = await connection.exec_driver_sql("SELECT 1")
+            assert result.scalar_one() == 1
+        assert path.is_file()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["local.db", ":memory:", "file:cache/shared?mode=memory&uri=true"])
+async def test_sqlite_paths_without_local_parent_skip_directory_creation(path):
+    provider = OpenJiuwenMemoryProvider(config={"db": {"path": path}})
+    with patch("pathlib.Path.mkdir") as mkdir:
+        store = await provider._create_db_store()
+    assert store is not None
+    try:
+        mkdir.assert_not_called()
+    finally:
+        await store.get_async_engine().dispose()
+
+
 class TestNameAndAvailability:
     def test_name_returns_openjiuwen(self, provider_with_stores):
         assert provider_with_stores.name == "openjiuwen"
