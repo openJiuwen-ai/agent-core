@@ -487,9 +487,17 @@ class CodingMemoryRail(DeepAgentRail):
             return ""
         try:
             index_path = os.path.join(self._coding_memory_dir, "MEMORY.md")
+            content = None
             if sandbox_host_file_is_readable(self.sys_operation, index_path):
-                content = await read_host_text(index_path)
-            else:
+                try:
+                    content = await read_host_text(index_path)
+                except (OSError, UnicodeDecodeError) as exc:
+                    logger.debug(
+                        "host coding memory index read failed, falling back to sys_operation: %s",
+                        exc,
+                    )
+                    content = None
+            if content is None:
                 result = await self.sys_operation.fs().read_file(index_path)
                 if not (result and hasattr(result, "data") and result.data):
                     return ""
@@ -541,7 +549,14 @@ class CodingMemoryRail(DeepAgentRail):
             return ""
         try:
             if sandbox_host_file_is_readable(self.sys_operation, filepath):
-                return await read_host_text(filepath)
+                try:
+                    return await read_host_text(filepath)
+                except (OSError, UnicodeDecodeError) as exc:
+                    logger.debug(
+                        "host coding memory read failed, falling back to sys_operation %s: %s",
+                        filepath,
+                        exc,
+                    )
             result = await self.sys_operation.fs().read_file(filepath)
             if result and hasattr(result, "data") and result.data:
                 return result.data.content

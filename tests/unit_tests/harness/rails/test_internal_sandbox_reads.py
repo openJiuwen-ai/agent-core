@@ -92,6 +92,34 @@ async def test_memory_rail_keeps_local_sys_operation(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_memory_rail_falls_back_when_host_read_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    today = datetime.now(tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    daily_dir = tmp_path / "memory" / "daily_memory"
+    daily_dir.mkdir(parents=True)
+    (daily_dir / f"{today}.md").write_text("host daily fact\n", encoding="utf-8")
+
+    async def _boom(*_args, **_kwargs):
+        raise OSError("host read failed")
+
+    monkeypatch.setattr(
+        "openjiuwen.harness.rails.memory.memory_rail.read_host_text",
+        _boom,
+    )
+    rail = MemoryRail(embedding_config=Mock())
+    rail.workspace = Workspace(root_path=str(tmp_path))
+    sys_op = _SandboxSysOp()
+    rail.sys_operation = sys_op
+
+    content = await rail._load_recent_daily_memory()
+
+    assert content is not None
+    assert "from-sandbox" in content
+    assert sys_op.fs().reads
+
+
+@pytest.mark.asyncio
 async def test_coding_memory_reads_host_file_under_sandbox(tmp_path: Path) -> None:
     memory_dir = tmp_path / "coding_memory"
     memory_dir.mkdir()
@@ -108,6 +136,34 @@ async def test_coding_memory_reads_host_file_under_sandbox(tmp_path: Path) -> No
     assert index == "index from host"
     assert body == "index from host\n"
     assert sys_op.fs().reads == []
+
+
+@pytest.mark.asyncio
+async def test_coding_memory_falls_back_when_host_read_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory_dir = tmp_path / "coding_memory"
+    memory_dir.mkdir()
+    memory_file = memory_dir / "MEMORY.md"
+    memory_file.write_text("index from host\n", encoding="utf-8")
+
+    async def _boom(*_args, **_kwargs):
+        raise OSError("host read failed")
+
+    monkeypatch.setattr(
+        "openjiuwen.harness.rails.memory.coding_memory_rail.read_host_text",
+        _boom,
+    )
+    rail = CodingMemoryRail(str(memory_dir), embedding_config=Mock())
+    sys_op = _SandboxSysOp()
+    rail.sys_operation = sys_op
+
+    index = await rail._read_memory_index()
+    body = await rail._read_file_safe(str(memory_file))
+
+    assert index == "from-sandbox"
+    assert body == "from-sandbox"
+    assert sys_op.fs().reads
 
 
 @pytest.mark.asyncio

@@ -39,11 +39,14 @@ _ALL_SPLIT_CONTEXT_SECTIONS = (
     | _ATTACHMENT_CONTEXT_SECTIONS
 )
 
+_INJECTED_CONTEXT_SECTIONS = (
+    _SYSTEM_CONTEXT_SECTIONS | _ATTACHMENT_CONTEXT_SECTIONS
+)
+
 _ACTIVE_CONTEXT_FILES = tuple(
     file_key
     for file_key, section_name in CONTEXT_SECTION_BY_FILE.items()
-    if section_name in _SYSTEM_CONTEXT_SECTIONS
-    or section_name in _ATTACHMENT_CONTEXT_SECTIONS
+    if section_name in _INJECTED_CONTEXT_SECTIONS
 )
 
 

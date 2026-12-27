@@ -138,6 +138,25 @@ async def test_sandbox_host_file_edit_is_re_read(agent_md: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_sandbox_host_read_failure_falls_back_and_is_not_cached(
+    agent_md: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed host read must use sys_operation and must not cache that fallback."""
+    sys_op = _FakeSysOperation(mode=OperationMode.SANDBOX)
+    workspace = _FakeWorkspace(agent_md)
+
+    async def _boom(*_args, **_kwargs):
+        raise OSError("host read failed")
+
+    monkeypatch.setattr(context_module, "read_host_text", _boom)
+    result = await _read_context_file(sys_op, workspace, "AGENT.md")
+
+    assert "real content" in result
+    assert len(sys_op.fs().reads) == 1
+    assert context_module._CONTEXT_FILE_CACHE == {}
+
+
+@pytest.mark.asyncio
 async def test_sandbox_missing_host_file_stays_on_sys_operation(tmp_path: Path) -> None:
     """A sandbox path with no host copy must still go through sys_operation."""
     missing = tmp_path / "remote" / "AGENT.md"
