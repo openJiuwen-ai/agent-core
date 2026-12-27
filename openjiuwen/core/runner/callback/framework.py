@@ -1183,6 +1183,9 @@ class AsyncCallbackFramework:
             callback = callback_info.callback
 
             try:
+                # Initialize before filters: a filter raising AbortError or any
+                # Exception is handled below and needs a defined start_time.
+                start_time = time.time()
                 # Apply filters
                 filter_result = await self._apply_filters(
                     event, callback, args, kwargs
@@ -1694,6 +1697,9 @@ class AsyncCallbackFramework:
                 callback = callback_info.callback
 
                 try:
+                    # Initialize before filters so the except handler never
+                    # raises UnboundLocalError on start_time.
+                    start_time = time.time()
                     # Apply filters
                     filter_result = await self._apply_filters(
                         event, callback, args, kwargs
