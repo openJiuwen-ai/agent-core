@@ -257,3 +257,16 @@ class TestJsonOutputParser:
 
         assert (len(parsed_objects) == 1)
         assert (parsed_objects[0] == expected_result)
+
+    async def test_stream_parse_preserves_json_fence_whitespace_across_chunks(self):
+        results = []
+        chunks = ["```json\n{}\n```\n```json\n", "{}\n```"]
+        async for item in self.parser.stream_parse(self._async_iter(chunks)):
+            results.append(item)
+        assert results == [{}, {}]
+
+        single_chunk_results = []
+        single_chunk = "```json\n{}\n```\n```json\n{}\n```"
+        async for item in self.parser.stream_parse(self._async_iter([single_chunk])):
+            single_chunk_results.append(item)
+        assert single_chunk_results == [{}, {}]
