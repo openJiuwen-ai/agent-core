@@ -5,6 +5,7 @@
 import asyncio
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -264,7 +265,7 @@ def test_remote_shell_wrappers_remove_variables(provider: str, monkeypatch: pyte
     script = "test -z \"${JW_REMOVE_ME+x}\" && test \"$JW_VALUE\" = \"hello world\""
     environment = {"JW_REMOVE_ME": None, "JW_VALUE": "hello world"}
     if provider == "aio":
-        command = AIOShellProvider._build_wrapped_command(script, environment=environment)
+        command, _ = AIOShellProvider._build_wrapped_command(script, environment=environment)
     else:
         # The ADX server runs ``cmd`` through ``/bin/sh -c`` itself.
         command = _exec_args(script, environment=environment)["cmd"]
@@ -282,3 +283,64 @@ def test_jiuwenbox_hybrid_wrapper_preserves_removal_marker(monkeypatch: pytest.M
     )
     assert "-- env -u JW_REMOVE_ME bash" in wrapped
     assert "JW_REMOVE_ME=None" not in wrapped
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("timeout") is None,
+                    reason="Remote POSIX shell wrapper contract with GNU timeout")
+def test_aio_shell_wrapper_distinguishes_timeout_from_exit_124():
+    """GitCode #3000: user exit 124 must not be misreported as a timeout."""
+    from openjiuwen.extensions.sys_operation.sandbox.providers.aio import (
+        AIOShellProvider, _split_marked_shell_output,
+    )
+
+    wrapped, sentinels = AIOShellProvider._build_wrapped_command(
+        "echo before; exit 124", cwd=".", timeout=60
+    )
+    proc = subprocess.run(wrapped, shell=True, capture_output=True, text=True, check=False)
+    assert proc.returncode == 124
+    # On rc=124 the outer wrapper always prints the timeout sentinel; the
+    # inner done sentinel proves the user command finished (so timed_out=False).
+    assert sentinels[0] in proc.stdout.splitlines()
+    assert sentinels[1] in proc.stdout.splitlines()
+    stdout, stderr = _split_marked_shell_output(proc.stdout, sentinels)
+    assert stdout == "before\n"
+    assert stderr == ""
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("timeout") is None,
+                    reason="Remote POSIX shell wrapper contract with GNU timeout")
+def test_aio_shell_wrapper_detects_real_timeout():
+    """GitCode #3000: a real outer timeout has no done sentinel."""
+    from openjiuwen.extensions.sys_operation.sandbox.providers.aio import (
+        AIOShellProvider, _split_marked_shell_output,
+    )
+
+    wrapped, sentinels = AIOShellProvider._build_wrapped_command(
+        "sleep 5", cwd=".", timeout=1
+    )
+    proc = subprocess.run(wrapped, shell=True, capture_output=True, text=True, check=False)
+    assert proc.returncode == 124
+    lines = proc.stdout.splitlines()
+    assert sentinels[0] in lines
+    assert sentinels[1] not in lines
+    timed_out = bool(sentinels) and sentinels[0] in lines and sentinels[1] not in lines
+    assert timed_out is True
+    assert _split_marked_shell_output(proc.stdout, sentinels) == ("", "")
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("timeout") is None,
+                    reason="Remote POSIX shell wrapper contract with GNU timeout")
+def test_aio_shell_wrapper_preserves_stdout_marker_lines():
+    """GitCode #3000: stdout lines starting with __OJW_STDERR__: stay in stdout."""
+    from openjiuwen.extensions.sys_operation.sandbox.providers.aio import (
+        AIOShellProvider, _split_marked_shell_output,
+    )
+
+    wrapped, sentinels = AIOShellProvider._build_wrapped_command(
+        "echo __OJW_STDERR__:this-was-stdout", cwd=".", timeout=60
+    )
+    proc = subprocess.run(wrapped, shell=True, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0
+    stdout, stderr = _split_marked_shell_output(proc.stdout, sentinels)
+    assert stdout == "__OJW_STDERR__:this-was-stdout\n"
+    assert stderr == ""
