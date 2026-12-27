@@ -43,6 +43,32 @@ class _RecordingSession:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_anomaly", [False, True])
+async def test_detection_awaits_future_before_recording(has_anomaly: bool) -> None:
+    """A detector may return an awaitable resolving to an anomaly or None."""
+    anomaly = Anomaly(
+        detector="repeat_tool_call",
+        kind=AnomalyKind.TOOL_CALL_LOOP,
+        severity=Severity.CRITICAL,
+        member_name="agent",
+        summary="repeated tool call",
+    )
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[Anomaly | None] = loop.create_future()
+    loop.call_soon(result.set_result, anomaly if has_anomaly else None)
+    monitor = AgentRASMonitor(
+        detectors=[SimpleNamespace(observe=lambda signal: result)],
+        reporter=None,
+        policy=RecoveryPolicy(),
+    )
+    signal = Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="agent")
+
+    expected = [anomaly] if has_anomaly else []
+    assert await monitor.detection(signal) == expected
+    assert [event.anomaly for event in await monitor.get_recent_events(1)] == expected
+
+
+@pytest.mark.asyncio
 async def test_critical_tool_call_loop_force_finishes_current_round() -> None:
     """A confirmed no-progress loop must not continue after its breaker fires."""
     policy = RecoveryPolicy.from_config(RecoveryPolicyConfig())
