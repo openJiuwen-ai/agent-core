@@ -11,6 +11,29 @@ from typing import Optional
 
 from openjiuwen.core.sys_operation.base import OperationMode
 
+# jiuwenbox providers share host files by bind mount. Other sandbox types keep
+# using sys_operation unless extra_params explicitly say preserve_file_sharing_mode=mount.
+_HOST_MOUNT_SANDBOX_PREFIX = "jiuwenbox"
+
+
+def _sandbox_bind_mounts_host(sys_operation) -> bool:
+    """Return True when this sandbox is known to bind-mount host workspace files.
+
+    Test doubles that only expose ``mode`` keep the host-visible heuristic.
+    A real sandbox sysop is trusted only for jiuwenbox-family providers or an
+    explicit ``preserve_file_sharing_mode=mount``.
+    """
+    gateway = getattr(sys_operation, "sandbox_gateway_config", None)
+    if gateway is None:
+        return True
+    launcher = getattr(gateway, "launcher_config", None)
+    extra = getattr(launcher, "extra_params", None) or {}
+    sharing = str(extra.get("preserve_file_sharing_mode") or "").strip().lower()
+    if sharing:
+        return sharing == "mount"
+    sandbox_type = str(getattr(launcher, "sandbox_type", "") or "").strip().lower()
+    return sandbox_type.startswith(_HOST_MOUNT_SANDBOX_PREFIX)
+
 
 def sandbox_host_file_is_readable(sys_operation, path: str | Path) -> bool:
     """Return True when a sandbox sysop can read *path* from this host.
@@ -18,9 +41,12 @@ def sandbox_host_file_is_readable(sys_operation, path: str | Path) -> bool:
     JiuwenSwarm bind-mounts workspace files into the sandbox, so a regular file
     that already exists on the AgentServer host is the same bytes a sandbox
     download would return. LOCAL mode must keep using ``sys_operation`` so file
-    locks and ``restrict_to_sandbox`` stay in force.
+    locks and ``restrict_to_sandbox`` stay in force. Non-mount sandbox providers
+    stay on ``sys_operation`` even if a same-named host file exists.
     """
     if getattr(sys_operation, "mode", None) != OperationMode.SANDBOX:
+        return False
+    if not _sandbox_bind_mounts_host(sys_operation):
         return False
     try:
         return Path(path).is_file()

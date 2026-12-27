@@ -220,11 +220,21 @@ class MemoryRail(DeepAgentRail):
             if not os.path.isfile(filepath):
                 continue
             try:
+                content = ""
+                host_read_ok = False
                 if sandbox_host_file_is_readable(self.sys_operation, filepath):
-                    content = (await read_host_text(filepath)).strip()
-                else:
+                    try:
+                        content = (await read_host_text(filepath)).strip()
+                        host_read_ok = True
+                    except (OSError, UnicodeDecodeError) as exc:
+                        logger.warning(
+                            "[MemoryRail] host daily memory read failed, "
+                            "falling back to sys_operation %s: %s",
+                            filename,
+                            exc,
+                        )
+                if not host_read_ok:
                     result = await self.sys_operation.fs().read_file(filepath)
-                    content = ""
                     if result.data is not None:
                         content = (result.data.content or "").strip()
                 if content:
