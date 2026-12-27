@@ -16,6 +16,7 @@ Promp caching layout:
   3. messages
 """
 
+import asyncio
 import copy
 import importlib
 import json
@@ -24,7 +25,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     AsyncIterator,
-    Dict,
     Iterable,
     List,
     Mapping,
@@ -35,7 +35,7 @@ from typing import (
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
-from openjiuwen.core.common.logging import llm_logger, logger, LogEventType
+from openjiuwen.core.common.logging import LogEventType, llm_logger, logger
 from openjiuwen.core.common.security.ssl_utils import SslUtils
 from openjiuwen.core.common.security.url_utils import UrlUtils
 from openjiuwen.core.foundation.llm.headers_helper import (
@@ -43,6 +43,8 @@ from openjiuwen.core.foundation.llm.headers_helper import (
     build_base_headers,
     merge_request_headers,
 )
+from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
+from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.reasoning import (
     UNSET_REASONING,
     apply_reasoning_plan,
@@ -50,9 +52,6 @@ from openjiuwen.core.foundation.llm.reasoning import (
     reasoning_request_controls,
     resolve_reasoning_plan,
 )
-from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
-from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
-from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.schema import (
     AudioGenerationResponse,
     ImageGenerationResponse,
@@ -72,19 +71,23 @@ from openjiuwen.core.foundation.llm.schema.message import (
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.reference_stream import (
-    IncompleteReferenceStreamError, ReferenceStreamContract, ReferenceStreamTimeoutError,
+    IncompleteReferenceStreamError,
+    ReferenceStreamContract,
+    ReferenceStreamTimeoutError,
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
-from openjiuwen.core.foundation.tool import ToolInfo
-from openjiuwen.core.runner.callback import trigger
-from openjiuwen.core.runner.callback.events import LLMCallEvents
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
+from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import (
     EMPTY_MESSAGE_TEXT,
     EMPTY_MODEL_RESULT_TEXT,
     EMPTY_TOOL_RESULT_TEXT,
     sanitize_message_content,
 )
+from openjiuwen.core.foundation.llm.utils.shared_loop_clients import SharedLoopClients
+from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.runner.callback import trigger
+from openjiuwen.core.runner.callback.events import LLMCallEvents
 
 if TYPE_CHECKING:
     import anthropic
@@ -627,18 +630,28 @@ def _anthropic_sdk_httpx_module():
     return importlib.import_module(root)
 
 
+async def _close_async_anthropic_client(client: "anthropic.AsyncAnthropic") -> bool:
+    """Close an SDK client on the loop that owns its connections."""
+    try:
+        await client.close()
+    except Exception as exc:
+        logger.warning("Error closing cached AsyncAnthropic client: %s", exc)
+        return False
+    return True
+
+
 class AnthropicModelClient(BaseModelClient):
     """Anthropic Messages API client."""
 
     __client_name__ = [ProviderType.Anthropic.value]
     _PROTECTED_HEADERS = PROTECTED_HEADERS
 
-    # Process-wide cache of long-lived ``AsyncAnthropic`` clients, bucketed by
-    # tenant/connection config (mirrors OpenAIModelClient). Each cached client
-    # keeps its own httpx keep-alive connection pool alive so cache hits reuse
-    # connections. This cache is independent from OpenAIModelClient's (different
-    # SDK client type).
-    _client_cache: Dict[Tuple, "anthropic.AsyncAnthropic"] = {}
+    # Async HTTP connections belong to their owner loop. Share across model
+    # instances only within the same connection identity and loop.
+    _client_cache: SharedLoopClients["anthropic.AsyncAnthropic"] = SharedLoopClients(
+        _close_async_anthropic_client,
+        lambda client: client.is_closed(),
+    )
 
     def __init__(self, model_config: ModelRequestConfig, model_client_config: ModelClientConfig):
         super().__init__(model_config, model_client_config)
@@ -731,14 +744,8 @@ class AnthropicModelClient(BaseModelClient):
         if not self._use_shared_client():
             return self._build_async_anthropic_client(timeout=timeout)
 
-        # Shared path: build once per tenant/connection identity and reuse.
-        # Building is fully synchronous (no ``await``), so under a single-threaded
-        # asyncio event loop the get/build/set below is atomic and needs no lock.
-        key = self._client_cache_key()
-        client = self._client_cache.get(key)
-        if client is None:
+        def build() -> "anthropic.AsyncAnthropic":
             client = self._build_async_anthropic_client()
-            self._client_cache[key] = client
             llm_logger.info(
                 "Created shared long-lived AsyncAnthropic client.",
                 event_type=LogEventType.LLM_CALL_START,
@@ -746,7 +753,9 @@ class AnthropicModelClient(BaseModelClient):
                 max_retries=0,
                 metadata={"base_url": self._normalize_base_url(self.model_client_config.api_base)},
             )
-        return client
+            return client
+
+        return self._client_cache.get_or_create(self._client_cache_key(), build)
 
     def _build_async_anthropic_client(self, timeout: Optional[float] = None) -> "anthropic.AsyncAnthropic":
         """Build a fresh ``AsyncAnthropic`` client with its own httpx connection pool."""
@@ -797,14 +806,17 @@ class AnthropicModelClient(BaseModelClient):
         Intended for agent/process teardown only. NEVER call this on the request
         hot path: it tears down the shared client other in-flight calls rely on.
         """
-        clients = list(cls._client_cache.values())
-        cls._client_cache.clear()
+        await cls._client_cache.aclose()
 
-        for client in clients:
-            try:
-                await client.close()
-            except Exception as e:  # pragma: no cover - defensive cleanup
-                logger.warning(f"Error closing cached AsyncAnthropic client: {e}")
+    @classmethod
+    async def aclose_current_loop(cls) -> None:
+        """Close only the clients owned by this event loop."""
+        await cls._client_cache.aclose_current_loop()
+
+    @classmethod
+    def close_tasks_for_loop(cls, loop: asyncio.AbstractEventLoop) -> set[asyncio.Task]:
+        """Return model-client close tasks to preserve while the host cancels its loop tasks."""
+        return cls._client_cache.close_tasks_for_loop(loop)
 
     @classmethod
     async def aclose_connections(cls, configs: Iterable[ModelClientConfig]) -> None:
@@ -816,22 +828,13 @@ class AnthropicModelClient(BaseModelClient):
         removed/changed), so unrelated cached clients (used by other components
         sharing this process-wide cache) are never disturbed.
 
-        Closing is immediate even if a call is in flight: a model the user
-        removed should stop consuming tokens at once. An in-flight request on a
-        closed client surfaces as a normal model-call failure. ModelAnomalyDetectionRail
-        may retry it when no user-visible output has been written.
+        Closing runs on each client's owner loop even if a call is in flight.
+        An in-flight request on a closed client surfaces as a normal model-call
+        failure. ModelAnomalyDetectionRail may retry it when no user-visible
+        output has been written.
         """
         keys = {cls.connection_key(cfg) for cfg in configs}
-        closed = 0
-        for key in keys:
-            client = cls._client_cache.pop(key, None)
-            if client is None:
-                continue
-            try:
-                await client.close()
-                closed += 1
-            except Exception as e:
-                logger.warning(f"Error closing AsyncAnthropic client: {e}")
+        closed = await cls._client_cache.aclose(keys)
         if closed:
             logger.info(f"Closed {closed} AsyncAnthropic client(s) for removed/updated model config")
 
