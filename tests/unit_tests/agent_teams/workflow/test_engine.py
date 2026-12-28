@@ -597,6 +597,10 @@ async def run(args):
     return await agent("say ok", label="x")
 '''
 
+_ONE_AGENT_NO_BACKOFF_SCRIPT = _ONE_AGENT_SCRIPT.replace(
+    'label="x"', 'label="x", options={"retry_backoff_s": 0}'
+)
+
 
 def test_agent_completed_carries_reported_model(tmp_path):
     """A backend reporting a model puts it on the AGENT_COMPLETED event."""
@@ -621,7 +625,7 @@ def test_agent_failed_carries_reported_model(tmp_path):
         async def run(self, prompt, opts, schema_json, *, call_key=None):
             raise BackendError("model call failed", model="gpt-5.5")
 
-    script = _write(tmp_path, "model_fail.py", _ONE_AGENT_SCRIPT)
+    script = _write(tmp_path, "model_fail.py", _ONE_AGENT_NO_BACKOFF_SCRIPT)
     events: list[WorkflowProgressEvent] = []
     asyncio.run(run_workflow(script, backend=_FailingModelBackend(), progress_sink=events.append))
 

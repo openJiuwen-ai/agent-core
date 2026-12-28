@@ -171,7 +171,7 @@ from swarmflow import agent
 META = {"name": "slow", "description": "timeout message", "phases": []}
 
 async def run(args):
-    v = await agent("slow", options={"timeout": 0.05})
+    v = await agent("slow", options={"timeout": 0.05, "retry_backoff_s": 0})
     return ["continued", v]
 """
 
