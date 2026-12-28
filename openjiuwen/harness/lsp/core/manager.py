@@ -288,6 +288,7 @@ class LSPServerManager:
             await asyncio.wait_for(task, timeout=active_config.startup_timeout / 1000)
         except asyncio.TimeoutError:
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             self._log_server_error(
                 active_config.server_id,
                 RuntimeError(f"Server start timeout after {active_config.startup_timeout}ms"),
