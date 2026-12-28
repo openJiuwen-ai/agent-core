@@ -94,7 +94,7 @@ class ContextEngine:
         self._config = config or ContextEngineConfig()
         self._workspace = workspace
         self._sys_operation = sys_operation
-        self._context_pool: Dict[str, ModelContext] = dict()
+        self._context_pool: Dict[Tuple[str, str], ModelContext] = dict()
         from openjiuwen.core.context_engine.compaction import CompactionCoordinator
 
         self._compaction = CompactionCoordinator(self)
@@ -291,7 +291,7 @@ class ContextEngine:
         """
         context_id = self._process_context_id(context_id)
         session_id = session.get_session_id() if session else "default_session_id"
-        full_context_id = f"{session_id}_{context_id}"
+        full_context_id = (session_id, context_id)
         if full_context_id in self._context_pool:
             context = self._context_pool.get(full_context_id)
             if processors and isinstance(context, SessionModelContext) and not context.has_processors():
@@ -413,7 +413,7 @@ class ContextEngine:
             ModelContext instance if found, otherwise None.
         """
         context_id = self._process_context_id(context_id)
-        full_context_id = f"{session_id}_{context_id}"
+        full_context_id = (session_id, context_id)
         return self._context_pool.get(full_context_id, None)
 
     async def compress_context(
@@ -703,7 +703,7 @@ class ContextEngine:
                 return
 
             for context_id in delete_context_list:
-                full_context_id = f"{session_id}_{context_id}"
+                full_context_id = (session_id, context_id)
                 del self._context_pool[full_context_id]
             await callback_trigger(
                 ContextEvents.CONTEXT_CLEARED,
@@ -714,7 +714,7 @@ class ContextEngine:
             return
 
         context_id = self._process_context_id(context_id)
-        full_context_id = f"{session_id}_{context_id}"
+        full_context_id = (session_id, context_id)
         if full_context_id not in self._context_pool:
             context_engine_logger.warning(
                 "Delete context failed, context does not exist",
@@ -771,7 +771,7 @@ class ContextEngine:
 
         for context_id in context_ids:
             context_id = self._process_context_id(context_id)
-            full_context_id = f"{session_id}_{context_id}"
+            full_context_id = (session_id, context_id)
             context = self._context_pool.get(full_context_id)
             if context is None or not hasattr(context, "save_state"):
                 continue

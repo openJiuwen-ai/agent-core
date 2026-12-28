@@ -163,6 +163,19 @@ class TestContextEngine:
         assert [message.content for message in context.get_messages()] == ["hi"]
 
     @pytest.mark.asyncio
+    async def test_pool_key_keeps_sessions_apart(self, engine):
+        """Underscore-joined keys made ("a_b", "c") and ("a", "b_c") one context."""
+        left = create_agent_session("a_b", card=AgentCard(id="test_agent"))
+        right = create_agent_session("a", card=AgentCard(id="test_agent"))
+
+        ctx_left = await engine.create_context(context_id="c", session=left)
+        ctx_right = await engine.create_context(context_id="b_c", session=right)
+
+        assert ctx_left is not ctx_right
+        assert ctx_right.session_id() == "a"
+        assert ctx_right.context_id() == "b_c"
+
+    @pytest.mark.asyncio
     async def test_save_contexts_partial_save_keeps_other_contexts(self, engine, session):
         await engine.create_context(
             context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
