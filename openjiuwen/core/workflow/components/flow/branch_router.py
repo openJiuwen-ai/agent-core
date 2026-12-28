@@ -54,7 +54,8 @@ class BranchRouter:
             raise build_error(
                 StatusCode.COMPONENT_BRANCH_PARAM_INVALID, reason="condition is None or target is None"
             )
-        target = [target] if isinstance(target, str) else target
+        # Keep the registered route independent of a caller's reusable list.
+        target = [target] if isinstance(target, str) else list(target)
         if self._drawable_branch_router:
             branch_data = branch_id if branch_id else ""
             if isinstance(condition, str):
@@ -105,7 +106,7 @@ class BranchRouter:
                 if self.report_trace:
                     await TracerWorkflowUtils.trace_component_outputs(session, {"branch_id": branch.branch_id})
                     await TracerWorkflowUtils.trace_component_done(session)
-                return branch.target
+                return branch.target.copy()
         raise build_error(
             StatusCode.COMPONENT_BRANCH_EXECUTION_ERROR,
             reason="branch meeting the condition was not found"
