@@ -29,7 +29,32 @@ class BaseResponseParser(ABC):
         encoding = self._extract_charset_from_content_type(content_type)
         if not encoding:
             encoding = 'utf-8'
-        return data.decode(encoding)
+        try:
+            return data.decode(encoding)
+        except LookupError:
+            # Some servers advertise unknown charsets (e.g. charset=utf8mb4).
+            # Fall back to UTF-8 only for genuinely unknown codec names; a
+            # known codec that fails to decode must still raise so callers do
+            # not silently receive replacement characters.
+            logger.warning(f"Unsupported charset {encoding!r}, falling back to utf-8")
+            return data.decode('utf-8')
+
+    @staticmethod
+    def _get_header(headers: Dict[str, Optional[str]], name: str, default: str = "") -> str:
+        """Look up an HTTP header case-insensitively, ignoring None values.
+
+        An exact match takes precedence over case variants; otherwise the first
+        matching entry in iteration order is returned.
+        """
+        if not headers:
+            return default
+        if name in headers and headers[name] is not None:
+            return headers[name]
+        lower_name = name.lower()
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == lower_name and value is not None:
+                return value
+        return default
 
     @staticmethod
     def _extract_charset_from_content_type(content_type: str) -> Optional[str]:
@@ -77,7 +102,7 @@ class JsonResponseParser(BaseResponseParser):
         if not content_type:
             # No Content-Type header, check Accept header as fallback
             if status_code == 200:
-                accept = kwargs.get('Accept', '').lower()
+                accept = self._get_header(kwargs, 'Accept').lower()
                 if 'application/json' in accept or 'json' in accept:
                     return True
             return False
@@ -119,7 +144,7 @@ class JsonResponseParser(BaseResponseParser):
         Raises:
             ValueError: If JSON parsing fails
         """
-        content_type = kwargs.get('Content-Type', '')
+        content_type = self._get_header(kwargs, 'Content-Type')
 
         if not response_data:
             return {}
@@ -142,7 +167,7 @@ class TextResponseParser(BaseResponseParser):
         # If no Content-Type but status is OK, check Accept header
         if not content_type:
             if status_code == 200:
-                accept = kwargs.get('Accept', '').lower()
+                accept = self._get_header(kwargs, 'Accept').lower()
                 if 'text/' in accept or 'html' in accept or 'xml' in accept:
                     return True
             return False
@@ -180,7 +205,7 @@ class TextResponseParser(BaseResponseParser):
 
     def parse(self, response_data: bytes, encoding: Optional[str] = None, **kwargs) -> Union[str, Dict[str, Any]]:
         """Parse text response data"""
-        content_type = kwargs.get('Content-Type', '')
+        content_type = self._get_header(kwargs, 'Content-Type')
 
         # Handle empty response
         if not response_data:
