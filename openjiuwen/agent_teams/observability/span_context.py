@@ -311,7 +311,8 @@ def finalize_trace(
     if team_span is None:
         team_span = get_bound_root_span()
     if team_span is not None:
-        root_team = team_span.attributes.get(AT_TEAM_ID)
+        attributes = getattr(team_span, "attributes", None) or {}
+        root_team = attributes.get(AT_TEAM_ID)
         if root_team and root_team != team_name:
             team_logger.warning(
                 "finalize_trace ignored: session={} root belongs to team={}, not {}",
