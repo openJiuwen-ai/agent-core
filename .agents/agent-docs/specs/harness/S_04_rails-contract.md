@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/rails/` |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-28 |
 | 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md` |
 
 ## 范围 / 边界
@@ -190,6 +190,11 @@ author_email: yangzequ1@huawei.com
     `TeamMemberSkillEvolutionRail` 按 trace ID 和成员名订阅，同一匹配条件限制 span 和转换错误。
     处理器优先读取 `agentteam.member.name`，缺失时读取 `gen_ai.agent.name`。
     独立 Agent 订阅和 Team 全轨迹订阅仍按各自的原有路由工作。
+19. **ContextAssembleRail 只读启用 section 并按需刷新**：`build_context_file_sections`
+    支持 `section_names` 过滤，rail 只读取 `_SYSTEM_CONTEXT_SECTIONS | _ATTACHMENT_CONTEXT_SECTIONS`
+    对应的文件；`before_invoke` 重新读取并缓存，`before_model_call` 在同一 turn 内复用缓存；
+    写文件类或命令类工具参数涉及 `HEARTBEAT.md` 时由 `after_tool_call` 使该会话缓存失效，
+    下一次 model call 重新读取；新 turn 或 `after_invoke` 清理后重新读取。
 
 ## 接口契约
 

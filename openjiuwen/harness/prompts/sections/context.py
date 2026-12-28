@@ -3,6 +3,7 @@
 """Context prompt section for DeepAgent - reads stable workspace config files."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 import re
@@ -299,22 +300,29 @@ async def build_context_file_sections(
         sys_operation,
         workspace,
         language: str = "cn",
+        *,
+        section_names: Iterable[str] | None = None,
 ) -> dict[str, "PromptSection"]:
     """Build one PromptSection per configured context file.
 
     Each section is named by ``CONTEXT_SECTION_BY_FILE`` so stable files can
     live in the system prompt while dynamic files can remain attachments.
+    ``section_names`` limits the files read to those sections; omitting it
+    keeps every configured file.
     """
     from openjiuwen.harness.prompts.builder import PromptSection
 
     if workspace is None:
         return {}
 
+    allowed_sections = set(section_names) if section_names is not None else None
     titles = CONTEXT_FILE_TITLES.get(language, CONTEXT_FILE_TITLES["cn"])
     sections: dict[str, PromptSection] = {}
     for file_key in CONTEXT_FILES:
         section_name = CONTEXT_SECTION_BY_FILE.get(file_key)
         if not section_name:
+            continue
+        if allowed_sections is not None and section_name not in allowed_sections:
             continue
         content = await _read_context_file(sys_operation, workspace, file_key)
         if content is None:
