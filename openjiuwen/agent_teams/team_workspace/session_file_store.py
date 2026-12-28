@@ -78,10 +78,16 @@ class SessionFileStore:
         target.parent.mkdir(parents=True, exist_ok=True)
         if address.kind in (KIND_DIRECT, KIND_BROADCAST):
             return self._put_message(text, target)
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(target)
-        return CONTENT_IN_FILE
+        staged = NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                    prefix=".task-", suffix=".tmp", delete=False)
+        tmp = Path(staged.name)
+        try:
+            with staged:
+                staged.write(text)
+            os.replace(tmp, target)
+            return CONTENT_IN_FILE
+        finally:
+            tmp.unlink(missing_ok=True)
 
     @staticmethod
     def _put_message(text: str, target: Path) -> str:
