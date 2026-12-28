@@ -26,7 +26,7 @@ dependencies = [
     # security_gateway). The aggregate is mutually exclusive with the
     # individual subpackage distributions. Upper bound <0.1.0 so core does
     # not silently pick up breaking agent-security API changes.
-    "openjiuwen-security>=0.0.2,<0.1.0",
+    "openjiuwen-security>=0.0.3b5,<0.1.0",
     # RSI engine dependency
     "agentdescent>=0.4.6",
     # HTTP clients
