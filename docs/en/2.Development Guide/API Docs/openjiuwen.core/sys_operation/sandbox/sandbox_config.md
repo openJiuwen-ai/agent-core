@@ -45,7 +45,7 @@ Base class for sandbox Launcher configuration.
   * `"delete"`: Destroy sandbox
   * `"pause"`: Pause sandbox, can be resumed on next start
   * `"keep"`: Keep sandbox running
-* **idle_ttl_seconds**(int, optional): Idle timeout in seconds, auto-evict sandbox after timeout. Default: `None`.
+* **idle_ttl_seconds**(int, optional): Idle timeout in seconds. Default: `None`. For `jiuwenbox` / `jiuwenbox-conch`, this value is written to the Box root policy and idle sandboxes are reclaimed by the Box reaper; the gateway does not delete those sandboxes by this TTL. For other sandbox types, the gateway evicts and deletes idle sandboxes after the timeout.
 * **extra_params**(Dict[str, Any], optional): Arbitrary parameters passed to Launcher. Default: `{}`.
 
 ## class PreDeployLauncherConfig
