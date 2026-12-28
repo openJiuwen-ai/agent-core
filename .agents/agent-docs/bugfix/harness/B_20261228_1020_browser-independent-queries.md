@@ -9,6 +9,7 @@ modules:
   - openjiuwen/harness/tools/browser_move/playwright_runtime
 files:
   - openjiuwen/harness/tools/subagent/task_tool.py
+  - openjiuwen/harness/rails/subagent/subagent_rail.py
   - openjiuwen/harness/browser_task_deadline.py
   - openjiuwen/harness/tools/browser_move/playwright_runtime/execution_journal.py
   - openjiuwen/harness/tools/browser_move/playwright_runtime/runtime.py
@@ -85,3 +86,14 @@ design_note: 按现有工具说明和 S_05 的重复调用、定向纠正规则�
 - 以同一批 Odysseys 历史回执复验，59 个后续请求中有 50 个独立派发、2 个显式续跑、1 个显式续跑过期。
   其余 6 个涉及未获确认的脚本、滚轮或选项操作，仍保护可能的写入。相对上一版新增 13 个独立派发，
   涉及 8 题。这里只验证调度决定。回执未携带可证明任意脚本只读的依据。
+
+## 无调用 ID 和检查点恢复
+
+- 缺少调用 ID 时，旧版从描述生成的任务 ID 同时参与了轮次判断。换描述就会漏查同轮业务写入。
+  现在父轮次有独立标识；直接调用 SDK 且没有父轮次时，仍能通过原散列查重，并检查同一父会话
+  下的其他无轮次记录。只读任务继续独立派发。重复提交相同用户文本的新轮次不会复用上一轮的写入保护。
+- 将执行中的父会话保存到临时 SQLite 检查点，随后用新会话和新工具恢复。旧版把仍有 300 秒预算
+  的历史记录当作活跃任务，拒绝新一轮委派。现在通过进程内按父会话登记的执行状态判断占用，
+  取消、异常和正常返回均释放登记。任务确实仍在执行时，重建的工具仍拒绝并发请求。
+- 原测试复用了子任务的返回字典作为预期值。将未决回执中的影响类型原地改写后，旧断言仍通过。
+  独立复制预期值、历史记录和模拟子任务返回值后，同一改写会让测试失败。回归同时核对返回值和保存的回执。
