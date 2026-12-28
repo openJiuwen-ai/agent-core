@@ -17,7 +17,7 @@ from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.runner.runner import Runner
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.prompts.builder import PromptSection
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs, RunKind
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs, RunKind, ToolCallInputs
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperationCard
 from openjiuwen.harness import Workspace, DeepAgentConfig, DeepAgent
@@ -803,3 +803,113 @@ async def test_before_model_call_with_english_language(tmp_path: Path):
     assert builder.get_section("workspace") is None
     assert not builder.has_section("workspace")
     assert (tmp_path / "README.md").is_file()
+
+
+@pytest.mark.asyncio
+async def test_context_rail_reads_only_enabled_sections_once_per_turn(tmp_path: Path, monkeypatch):
+    """Only configured sections are read, and a turn reuses the invoke-time read."""
+    sys_operation = _make_sys_operation(tmp_path)
+    workspace = Workspace(root_path=str(tmp_path))
+    agent = _make_agent(sys_operation, workspace)
+    await agent.ensure_initialized()
+
+    reads: list[str] = []
+
+    async def fake_read(sys_op, ws, file_key):
+        reads.append(file_key)
+        return f"content for {file_key}"
+
+    monkeypatch.setattr(
+        "openjiuwen.harness.prompts.sections.context._read_context_file",
+        fake_read,
+    )
+
+    rail = ContextAssembleRail()
+    await agent.register_rail(rail)
+
+    outer_ctx = _make_model_call_context(agent)
+    await rail.before_invoke(outer_ctx)
+    assert reads == ["HEARTBEAT.md"]
+
+    inner_ctx = _make_model_call_context(agent)
+    inner_ctx.extra["_turn_state"] = SimpleNamespace(turn_id="turn-1")
+    await rail.before_model_call(inner_ctx)
+    await rail.before_model_call(inner_ctx)
+    assert reads == ["HEARTBEAT.md"]
+
+    next_turn_ctx = _make_model_call_context(agent)
+    await rail.before_invoke(next_turn_ctx)
+    assert reads == ["HEARTBEAT.md", "HEARTBEAT.md"]
+
+
+@pytest.mark.asyncio
+async def test_before_model_call_refreshes_when_turn_changes_without_before_invoke(tmp_path: Path, monkeypatch):
+    """A new turn identity refreshes a cache populated only by before_model_call."""
+    sys_operation = _make_sys_operation(tmp_path)
+    workspace = Workspace(root_path=str(tmp_path))
+    agent = _make_agent(sys_operation, workspace)
+    await agent.ensure_initialized()
+
+    reads: list[str] = []
+
+    async def fake_read(sys_op, ws, file_key):
+        reads.append(file_key)
+        return f"content for {file_key}"
+
+    monkeypatch.setattr(
+        "openjiuwen.harness.prompts.sections.context._read_context_file",
+        fake_read,
+    )
+
+    rail = ContextAssembleRail()
+    await agent.register_rail(rail)
+
+    first_ctx = _make_model_call_context(agent)
+    first_ctx.extra["_turn_state"] = SimpleNamespace(turn_id="turn-1")
+    await rail.before_model_call(first_ctx)
+    await rail.before_model_call(first_ctx)
+    assert reads == ["HEARTBEAT.md"]
+
+    second_ctx = _make_model_call_context(agent)
+    second_ctx.extra["_turn_state"] = SimpleNamespace(turn_id="turn-2")
+    await rail.before_model_call(second_ctx)
+    assert reads == ["HEARTBEAT.md", "HEARTBEAT.md"]
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_write_invalidates_turn_context_cache(tmp_path: Path, monkeypatch):
+    """A tool writing HEARTBEAT.md refreshes the next model call; unrelated writes keep the cache."""
+    sys_operation = _make_sys_operation(tmp_path)
+    workspace = Workspace(root_path=str(tmp_path))
+    agent = _make_agent(sys_operation, workspace)
+    await agent.ensure_initialized()
+
+    reads: list[str] = []
+
+    async def fake_read(sys_op, ws, file_key):
+        reads.append(file_key)
+        return f"content for {file_key}"
+
+    monkeypatch.setattr(
+        "openjiuwen.harness.prompts.sections.context._read_context_file",
+        fake_read,
+    )
+    rail = ContextAssembleRail()
+    await agent.register_rail(rail)
+
+    outer_ctx = _make_model_call_context(agent)
+    await rail.before_invoke(outer_ctx)
+    inner_ctx = _make_model_call_context(agent)
+    inner_ctx.extra["_turn_state"] = SimpleNamespace(turn_id="turn-write")
+    await rail.before_model_call(inner_ctx)
+    assert reads == ["HEARTBEAT.md"]
+
+    inner_ctx.inputs = ToolCallInputs(tool_name="write_file", tool_args={"path": "/workspace/HEARTBEAT.md"})
+    await rail.after_tool_call(inner_ctx)
+    await rail.before_model_call(inner_ctx)
+    assert reads == ["HEARTBEAT.md", "HEARTBEAT.md"]
+
+    inner_ctx.inputs = ToolCallInputs(tool_name="write_file", tool_args={"path": "/workspace/OTHER.md"})
+    await rail.after_tool_call(inner_ctx)
+    await rail.before_model_call(inner_ctx)
+    assert reads == ["HEARTBEAT.md", "HEARTBEAT.md"]

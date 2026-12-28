@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-26 |
+| 最近一次修订日期 | 2026-12-28 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -898,6 +898,8 @@ See F_27 for replay boundaries and validation results.
 2. 输入 todos 为完整有序列表，每项必填 id、content、status。沿用已有 ID；遗漏已有 ID 表示删除，[] 表示清空；同时最多一个 in_progress。已有条目的可选字段省略时保留原值。
 3. 首次建表可省略 revision；更新必须匹配最新版本。冲突时返回 conflict=true 和最新快照，调用方合并后用返回版本重试，不覆盖并发更新。
 4. TaskPlanningRail 通过运行时附件 todo_snapshot 提供当前列表和 revision，替代模型侧的独立读取工具。
+   快照按会话缓存：无待办证据的新会话不探测存储；存在待办文件或已恢复会话时首次读取一次（读空也缓存），
+   `todo_write` 结果、任务状态同步和持久化的会话状态更新缓存，避免每个 model call 都读取 `todo.json`。
 5. TaskPlanningRail 将运行时 SysOperation 传入 TodoWriteTool；全部持久化通过同一 FS 后端，沙箱路径不在宿主 resolve。直接构造时省略 operation 才采用本地默认。
 6. 后端支持并声明 supports_conditional_write 时，首次写入使用 create_if_absent，更新使用 expected_content_sha256。对于没有该能力的沙箱，宿主可以显式提供按待办文件共享的异步互斥锁。同一把锁在读取、版本校验、写回、状态同步和断点恢复期间保护该文件，沙箱仍使用原有文件系统。宿主需确保所有写入进程共用此锁。缺少后端能力及宿主锁时拒绝注册。宿主锁的普通写入路径不保证沙箱进程在写入中断时保留上一版本。
 7. 本地条件写在既有写锁内暂存完整内容后原子发布，失败保留原版本。状态同步和取消按最新列表合并并有限重试，保留并发新增条目；超过重试限额明确报错。

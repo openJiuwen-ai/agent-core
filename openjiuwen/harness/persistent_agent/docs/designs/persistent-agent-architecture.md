@@ -325,7 +325,7 @@ abort_persistent_request(context, *, reason: "cancel" | "stop") -> None
 
 #### 4.4.1 工作方式与前缀缓存原则
 
-**为什么不复用现有的上下文 rail。** harness 现有的 `ContextAssembleRail`、`PersonalContextRail` 和 `ContextProcessorRail` 的默认压缩链，都是为"每次模型调用都刷新一遍、按阈值自动压缩"设计的：
+**为什么不复用现有的上下文 rail。** harness 现有的 `ContextAssembleRail`、`PersonalContextRail` 和 `ContextProcessorRail` 的默认压缩链，都是为"每次模型调用按需刷新、按阈值自动压缩"设计的：
 
 - 往系统提示词里写动态片段（例如 `tools` 片段），内容一变，整个前缀缓存失效；
 - 默认压缩链会自动改写历史，和 Persistent Agent 自己决定的换窗时机冲突；
