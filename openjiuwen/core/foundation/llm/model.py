@@ -76,13 +76,13 @@ class Model:
     Responsibilities:
     1. Get/create ModelClient instance based on client_id or configuration
     2. Delegate to ModelClient to execute actual LLM calls
-    3. Provide unified interface (ainvoke, astream)
+    3. Provide unified interface (invoke, stream)
 
     Usage:
 
     Method 1: Dynamic creation (pass configuration)
-        model = Model(model_config, client_config)
-        response = await model.ainvoke("Hello")
+        model = Model(model_client_config, model_config)
+        response = await model.invoke("Hello")
     """
 
     def __init__(
@@ -93,8 +93,8 @@ class Model:
         """Initialize Model instance
 
         Args:
-            model_config: Model parameter configuration
             model_client_config: Client configuration
+            model_config: Model parameter configuration
         """
         self.model_config = model_config
         self.model_client_config = model_client_config
