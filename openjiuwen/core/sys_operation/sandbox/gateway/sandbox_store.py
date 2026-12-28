@@ -44,6 +44,11 @@ class AbstractSandboxStore(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def list_expired(self, idle_ttl_seconds: int, now: float) -> List[tuple]:
+        """Return expired (key, record) pairs without removing them."""
+        pass
+
+    @abc.abstractmethod
     async def evict_expired(self, idle_ttl_seconds: int, now: float) -> List[SandboxRecord]:
         pass
 
@@ -66,6 +71,13 @@ class InMemorySandboxStore(AbstractSandboxStore):
         self._records.clear()
         return records
 
+    async def list_expired(self, idle_ttl_seconds: int, now: float) -> List[tuple]:
+        return [
+            (key, record)
+            for key, record in self._records.items()
+            if (now - record.last_used_ts) > idle_ttl_seconds
+        ]
+
     async def evict_expired(self, idle_ttl_seconds: int, now: float) -> List[SandboxRecord]:
-        expired = [k for k, r in self._records.items() if (now - r.last_used_ts) > idle_ttl_seconds]
-        return [self._records.pop(k) for k in expired]
+        expired = await self.list_expired(idle_ttl_seconds, now)
+        return [self._records.pop(key) for key, _record in expired]

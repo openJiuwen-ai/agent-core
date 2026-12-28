@@ -74,6 +74,7 @@ generated: true
 | [harness/tools/worktree](#module-harness-tools-worktree) |
 | [harness_providers](#module-harness_providers) |
 | [observability](#module-observability) |
+| [sandbox](#module-sandbox) |
 | [session](#module-session) |
 | [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
@@ -679,6 +680,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261212_1248_optional-otlp-exporter](observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
+
+<a id="module-sandbox"></a>
+
+## sandbox
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_1730_jiuwenbox-gateway-idle-evict](sandbox/B_20261228_1730_jiuwenbox-gateway-idle-evict.md) | B | 网关 idle 驱逐误删仍在使用的 jiuwenbox 共享沙箱 | hanjiahui | 无独立 D：无独立设计文档。修复方案已在 issue |
 
 <a id="module-session"></a>
 

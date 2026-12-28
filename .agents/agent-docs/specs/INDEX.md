@@ -25,6 +25,7 @@ generated: true
 | [extensions/a2a](#module-extensions-a2a) |
 | [harness](#module-harness) |
 | [harness/rails](#module-harness-rails) |
+| [sandbox](#module-sandbox) |
 | [symphony](#module-symphony) |
 
 <a id="module-agent_evolving-ttse"></a>
@@ -164,6 +165,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_02_session-step-checkpoints](core_runtime/S_02_session-step-checkpoints.md) | S | S_02 单 Agent 按 Step 断点续跑 | n993577028 | — |
+
+<a id="module-sandbox"></a>
+
+## sandbox
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_gateway-idle-eviction](sandbox/S_01_gateway-idle-eviction.md) | S | 沙箱网关空闲驱逐规约 | hanjiahui | — |
 
 <a id="module-symphony"></a>
 
