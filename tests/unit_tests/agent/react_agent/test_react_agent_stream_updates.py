@@ -472,6 +472,27 @@ class _ScriptedChunks:
 
 
 @pytest.mark.asyncio
+async def test_an_update_only_chunk_that_writes_no_frames_does_not_trigger_a_restart():
+    class EmptyUpdate(AssistantMessageChunk):
+        def carries_only_stream_events(self) -> bool:
+            return True
+
+    class InterruptedModel:
+        async def stream(self, **kwargs):
+            yield EmptyUpdate()
+            raise RuntimeError("connection dropped")
+
+    backup = _ScriptedChunks(AssistantMessageChunk(content="Recovered.", usage_metadata=_USAGE))
+    agent = _agent(InterruptedModel(), stream_model_events=True)
+    await agent.register_rail(ModelBackupRail([backup]))
+    frames = await _frames(agent, _inputs("weather?"))
+
+    assert not _updates(frames)
+    assert "llm_stream_restart" not in [frame.type for frame in frames]
+    assert _texts(frames) == ["Recovered."]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "shown",
     [

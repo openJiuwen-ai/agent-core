@@ -43,6 +43,9 @@ async def test_a_cancelled_stream_switches_nothing(cause_only):
     error = _failure(cancelled)
     if cause_only:
         error.__cause__ = None
+        assert error.cause is cancelled
+        assert error.__context__ is None
+        assert error.__suppress_context__
     ctx = _ctx(error)
 
     await rail.on_model_exception(ctx)
