@@ -6,6 +6,9 @@ from typing import Literal
 
 from openjiuwen.core.foundation.tool.timeout import resolve_subagent_timeout
 
+# The browser rail disables tools in this final window. A summary cannot verify an action.
+BROWSER_SUMMARY_ONLY_S = 15.0
+
 _COMPLEX_TOKENS = (
     "form", "filter", "sort", "compare", "book", "checkout", "register", "login",
     "purchase", "choose", "select", "fill", "submit", "switch", "cart", "basket",

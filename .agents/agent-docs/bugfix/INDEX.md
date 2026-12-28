@@ -569,6 +569,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261130_2336_probe-cards-outside-viewport](harness/B_20261130_2336_probe-cards-outside-viewport.md) | B | browser_probe_cards hides result cards outside the viewport | Kanwal Mehreen | 无独立 D：Local correction to the coverage fields of an existing tool reply; one additive field, no new architecture. |
+| [B_20261228_1020_browser-independent-queries](harness/B_20261228_1020_browser-independent-queries.md) | B | 同一轮内第二个独立浏览器查询被首个已完成任务阻断 | xhyyxl | 无独立 D：按现有工具说明和 S_05 的重复调用、定向纠正规则修复任务查找，保留原输入和返回格式。 |
 
 <a id="module-harness-tools-shell"></a>
 
@@ -585,6 +586,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261102_1733_browser-pr-contract-review](harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
+| [B_20261228_1020_browser-independent-queries](harness/B_20261228_1020_browser-independent-queries.md) | B | 同一轮内第二个独立浏览器查询被首个已完成任务阻断 | xhyyxl | 无独立 D：按现有工具说明和 S_05 的重复调用、定向纠正规则修复任务查找，保留原输入和返回格式。 |
 
 <a id="module-harness-tools-worktree"></a>
 

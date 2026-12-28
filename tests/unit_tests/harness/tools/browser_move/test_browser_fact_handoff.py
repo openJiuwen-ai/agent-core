@@ -250,7 +250,7 @@ def test_outer_failure_keeps_previous_facts_and_explains_query_denial():
     query = tool._prepare_browser_query(parent, "parent", "Check cart", "")
     original = Rail.interrupted_task_result(child, "model_transport_interrupted")["authoritative_browser_result"]
     tool._save_browser_result(parent, query, original)
-    tool._set_browser_query_failure(parent, query.records, query.record, "browser_subagent_execution_failed")
+    tool._set_browser_query_failure(parent, query.record, "browser_subagent_execution_failed")
     saved = query.record["browser_result"]
     assert saved["observations"] == original["observations"]
     assert saved["execution"] == original["execution"]

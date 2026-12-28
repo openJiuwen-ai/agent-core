@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-18 |
+| 最近一次修订日期 | 2026-12-28 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -592,7 +592,25 @@ LLM/Jev 共享 local_context，复杂目标复用可选 objective/绑定；普�
 已保存的 inferred 状态在加载/续跑时退出该路径，保留原始观察、journal、局部目标与期限。
 外部明确提供 requirements_source=explicit 的输出契约继续按既有字段形态检查，不能扩张为业务认证。
 当前搜索 URL、未映射字段和推断缺失不自动改写完成状态，也不自动创建修复调用。
-父层可显式用原 resume_task_id 纠正遗漏，受原期限和一次续跑限制；不带续跑请求的重复调用返回已有结果。
+浏览器任务的查找、派发与恢复遵守以下规则。
+
+- 同一父会话内，显式 `resume_task_id` 精确指定原任务。未传 ID 时，同一轮内仅复用首尾去空白后描述相同的记录。
+  已完成任务重复调用返回已有结果，可重试的未完成任务可按原规则续跑。改写修复指令时须传原 ID。
+- 工具调用缺少 `invocation_id` 时，使用 `SubagentRail.before_invoke` 设置的父轮次标识。
+  直接调用 SDK 且两者均缺失时，同一父会话内的无轮次调用共用写入保护范围，仍按描述分别查找任务。
+- 不同描述的新任务独立计算预算和恢复次数。旧任务超时、不可重试或用尽次数不影响新任务。超时预估和实际派发
+  必须选中同一任务，所有任务均受父层截止时间限制。原任务续跑仍共享最初的期限，最多一次。
+- 同轮存在业务写入、未决副作用或待验证的派发时，拒绝新任务并报告 `browser_write_requires_reconciliation`，
+  不自动续跑旧任务。仅有 `impact=unknown` 不证明写入。操作类型未分类与派发结果不确定需分开判断。
+- 原生 `browser_tabs` 的开关标签操作记作 `local_ui`。即使派发后未收到确认，仍保留原始派发状态，
+  不将单纯标签操作计入未决写入。旧回执需同时匹配原生工具和单个标签步骤。业务效果和待核查标志优先。
+  任意 `browser_evaluate` 脚本可能写入，不能靠工具名或调用方自报只读解除未决写入保护。
+- 仅在原任务允许显式恢复时提示使用原 ID 只读核查。最后 15 秒只允许生成摘要，不能执行写入核查。
+  此时或原期限、父期限、恢复次数、终态已不允许核查时，报告实际限制和不确定的执行结果，停止提示重试。
+  父层的恢复次数约束子层的重试建议。返回给模型的建议不得改写原始执行事实。
+- 同一进程内，父会话同时最多执行一个浏览器委派。重建工具、换轮或没有调用 ID 时也遵守该限制。
+  旧检查点中的 `running` 记录本身不占用浏览器。原委派已中断时保留已有事实并拒绝重放，
+  其他独立任务仍需通过写入风险检查。保存结果时仅更新当前任务，避免覆盖其他任务的新状态。
 
 统一终态携带 worker 判断、执行回执、来源观察和 summary；字段诊断不替代原文。阻断列表不是完备枚举，
 为空不能证明没有页面障碍。父层与 resume 保留同一结果；模型渲染只展示一次结果，避免三份重复投影。
