@@ -9,7 +9,7 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import Index, Table
+from sqlalchemy import BigInteger, Index, Table
 from sqlmodel import Field as SQLField
 from sqlmodel import SQLModel
 
@@ -279,12 +279,13 @@ class OrgInfoRecord(SQLModel, table=True):
     __tablename__ = "org_info"
 
     organization_id: str = SQLField(primary_key=True)
+    session_id: str | None = None
     display_name: str | None = None
     description: str | None = None
     metadata_json: str | None = None
     unclaimed_task_policy_json: str | None = None
-    created_at: int
-    updated_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
+    updated_at: int = SQLField(sa_type=BigInteger)
 
 
 class OrgLeaderRecord(SQLModel, table=True):
@@ -295,8 +296,8 @@ class OrgLeaderRecord(SQLModel, table=True):
     leader_id: str = SQLField(primary_key=True)
     leader_member_name: str | None = None
     capabilities_json: str | None = None
-    created_at: int
-    updated_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
+    updated_at: int = SQLField(sa_type=BigInteger)
 
 
 class OrgTaskRecord(SQLModel, table=True):
@@ -314,8 +315,8 @@ class OrgTaskRecord(SQLModel, table=True):
     creator_id: str
     creator_team_id: str | None = None
     status: str = SQLField(index=True)
-    created_at: int
-    updated_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
+    updated_at: int = SQLField(sa_type=BigInteger)
     title: str
     description: str
     task_type: str | None = SQLField(default=None, index=True)
@@ -323,17 +324,17 @@ class OrgTaskRecord(SQLModel, table=True):
     assignment_type: str = SQLField(default=OrgAssignmentType.UNASSIGNED.value, index=True)
     assigned_team_id: str | None = SQLField(default=None, index=True)
     assigned_by_team_id: str | None = None
-    assigned_at: int | None = None
+    assigned_at: int | None = SQLField(default=None, sa_type=BigInteger)
     aggregation_json: str | None = None
     output_spec_json: str | None = None
     output_context_json: str | None = None
     output_abstract: str | None = None
     failure_code: str | None = None
     failure_reason: str | None = None
-    failed_at: int | None = None
+    failed_at: int | None = SQLField(default=None, sa_type=BigInteger)
     metadata_json: str | None = None
     unclaimed_phase: str | None = None
-    unclaimed_deadline_at: int | None = None
+    unclaimed_deadline_at: int | None = SQLField(default=None, sa_type=BigInteger)
     unclaimed_json: str | None = None
     recreated_from_task_id: str | None = None
     recreation_request_id: str | None = None
@@ -349,7 +350,7 @@ class OrgLeaderMessageRecord(SQLModel, table=True):
     to_team_id: str | None = SQLField(default=None, index=True)
     to_leader_id: str | None = None
     content: str
-    created_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
     metadata_json: str | None = None
 
 
@@ -360,9 +361,9 @@ class OrgLeaderMessageReceiptRecord(SQLModel, table=True):
     recipient_team_id: str = SQLField(primary_key=True)
     organization_id: str = SQLField(index=True)
     recipient_leader_id: str | None = None
-    handled_at: int | None = SQLField(default=None, index=True)
+    handled_at: int | None = SQLField(default=None, index=True, sa_type=BigInteger)
     handling_result_json: str | None = None
-    created_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
 
 
 class OrgTaskEventRecord(SQLModel, table=True):
@@ -375,7 +376,7 @@ class OrgTaskEventRecord(SQLModel, table=True):
     team_id: str | None = SQLField(default=None, index=True)
     leader_id: str | None = None
     payload_json: str | None = None
-    created_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
 
 
 class OrgTaskReviewRecord(SQLModel, table=True):
@@ -387,8 +388,8 @@ class OrgTaskReviewRecord(SQLModel, table=True):
     review_status: str = SQLField(index=True)
     verdict: str | None = None
     required_changes_json: str | None = None
-    created_at: int
-    updated_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
+    updated_at: int = SQLField(sa_type=BigInteger)
 
 
 class OrgTaskSourceRecord(SQLModel, table=True):
@@ -398,7 +399,7 @@ class OrgTaskSourceRecord(SQLModel, table=True):
     source_task_id: str = SQLField(primary_key=True)
     source_role: str | None = None
     required: bool = True
-    created_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
 
 
 class OrgSummaryTeamRecord(SQLModel, table=True):
@@ -409,8 +410,8 @@ class OrgSummaryTeamRecord(SQLModel, table=True):
     summary_team_id: str | None = SQLField(default=None, index=True)
     leader_id: str | None = None
     status: str
-    created_at: int
-    updated_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
+    updated_at: int = SQLField(sa_type=BigInteger)
 
 
 class OrgSummaryExecutionRecord(SQLModel, table=True):
@@ -423,8 +424,8 @@ class OrgSummaryExecutionRecord(SQLModel, table=True):
     summary_task_id: str = SQLField(index=True, unique=True)
     summary_team_id: str | None = SQLField(default=None, index=True)
     status: str
-    created_at: int
-    updated_at: int
+    created_at: int = SQLField(sa_type=BigInteger)
+    updated_at: int = SQLField(sa_type=BigInteger)
 
 
 def default_root_aggregation(task_id: str) -> OrgTaskAggregationConfig:

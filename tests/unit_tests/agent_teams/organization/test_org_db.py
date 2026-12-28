@@ -6,9 +6,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import event, inspect
+from sqlalchemy.dialects import mysql
 from sqlalchemy.engine import Connection, Engine, ExecutionContext
 from sqlalchemy.exc import OperationalError
 
@@ -49,6 +51,21 @@ async def test_org_db_context_creates_static_tables():
         "failed_at",
     }.issubset(org_task_columns)
     await db.close()
+
+
+def test_org_schema_adds_session_id_using_mysql_column_type(monkeypatch):
+    from openjiuwen.agent_teams.organization import db as org_db
+
+    connection = Mock(spec=Connection)
+    connection.dialect = mysql.dialect()
+    inspector = Mock()
+    inspector.get_columns.return_value = [{"name": "unclaimed_task_policy_json"}]
+    inspector.get_table_names.return_value = ["org_info"]
+    monkeypatch.setattr(org_db, "inspect", lambda _: inspector)
+
+    org_db.ensure_org_static_tables(connection)
+
+    connection.exec_driver_sql.assert_called_once_with("ALTER TABLE org_info ADD COLUMN session_id VARCHAR(255)")
 
 
 def test_json_helpers_roundtrip_and_defaults():

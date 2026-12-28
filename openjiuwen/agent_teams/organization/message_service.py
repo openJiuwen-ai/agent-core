@@ -9,12 +9,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
 from openjiuwen.agent_teams.organization.db import (
-    OrgDbContext,
+    OrgStorage,
     json_dumps,
     json_loads,
+    organization_cleanup_session,
+    organization_session,
+    resolve_org_storage,
 )
 from openjiuwen.agent_teams.organization.schema import (
     OrgLeaderMessageReceiptRecord,
@@ -49,26 +53,26 @@ class OrgMessageService:
     def __init__(
         self,
         *,
-        db: TeamDatabase,
+        db: TeamDatabase | None = None,
         organization_id: str,
         session_id: str | None = None,
         messager: Any | None = None,
-        db_context: OrgDbContext | None = None,
+        db_context: OrgStorage | None = None,
     ) -> None:
         self.db = db
         self.organization_id = organization_id
         self.session_id = session_id
         self.messager = messager
-        self.db_context = db_context or OrgDbContext(db)
+        self.db_context = resolve_org_storage(db, db_context)
 
     async def initialize(self) -> None:
         await self.db_context.initialize()
 
     def _read(self):
-        return self.db_context.sessions.read()
+        return organization_session(self.db_context, self.organization_id, self.session_id)
 
     def _write(self):
-        return self.db_context.sessions.write()
+        return organization_session(self.db_context, self.organization_id, self.session_id, write=True)
 
     async def send_leader_message(
         self,
@@ -83,31 +87,32 @@ class OrgMessageService:
         await self.initialize()
         message_id = create_message_id()
         now = get_current_time()
-        recipient_leaders = await self._resolve_recipients(
-            from_team_id=from_team_id,
-            to_team_id=to_team_id,
-            to_leader_id=to_leader_id,
-        )
-        if not recipient_leaders:
-            target = str(to_team_id or "").strip()
-            if target:
-                return OrgMessageOpResult(
-                    ok=False,
-                    reason=(
-                        f"org_send_leader_message target is not an organization member team: {target}. "
-                        "Use this Team's send_message for in-team teammates; "
-                        "org_send_leader_message only targets other organization teams "
-                        "(org team_id), never member names."
-                    ),
-                )
-            logger.warning(
-                "leader message has no delivery targets: org=%s from=%s to=%s",
-                self.organization_id,
-                from_team_id,
-                to_team_id,
-            )
-            return OrgMessageOpResult(ok=False, reason="no delivery targets for leader message")
         async with self._write() as session:
+            recipient_leaders = await self._resolve_recipients(
+                session,
+                from_team_id=from_team_id,
+                to_team_id=to_team_id,
+                to_leader_id=to_leader_id,
+            )
+            if not recipient_leaders:
+                target = str(to_team_id or "").strip()
+                if target:
+                    return OrgMessageOpResult(
+                        ok=False,
+                        reason=(
+                            f"org_send_leader_message target is not an organization member team: {target}. "
+                            "Use this Team's send_message for in-team teammates; "
+                            "org_send_leader_message only targets other organization teams "
+                            "(org team_id), never member names."
+                        ),
+                    )
+                logger.warning(
+                    "leader message has no delivery targets: org=%s from=%s to=%s",
+                    self.organization_id,
+                    from_team_id,
+                    to_team_id,
+                )
+                return OrgMessageOpResult(ok=False, reason="no delivery targets for leader message")
             row = OrgLeaderMessageRecord(
                 message_id=message_id,
                 organization_id=self.organization_id,
@@ -333,11 +338,16 @@ class OrgMessageService:
             and task.unclaimed_deadline_at > now
         )
 
-    async def purge_organization(self) -> int:
+    async def purge_organization(self, *, db_session: AsyncSession | None = None) -> int:
         """Delete every leader message owned by this organization."""
 
-        await self.initialize()
-        async with self._write() as session:
+        if db_session is None:
+            await self.initialize()
+        async with organization_cleanup_session(
+            self.db_context, self.organization_id, self.session_id, db_session=db_session
+        ) as session:
+            if session is None:
+                return 0
             await session.execute(
                 delete(OrgLeaderMessageReceiptRecord).where(
                     col(OrgLeaderMessageReceiptRecord.organization_id) == self.organization_id
@@ -348,11 +358,13 @@ class OrgMessageService:
                     col(OrgLeaderMessageRecord.organization_id) == self.organization_id
                 )
             )
-            await session.commit()
+            if db_session is None:
+                await session.commit()
             return max(result.rowcount or 0, 0)
 
     async def _resolve_recipients(
         self,
+        session: AsyncSession,
         *,
         from_team_id: str,
         to_team_id: str | None,
@@ -363,8 +375,7 @@ class OrgMessageService:
             stmt = stmt.where(col(OrgLeaderRecord.team_id) == to_team_id)
         else:
             stmt = stmt.where(col(OrgLeaderRecord.team_id) != from_team_id)
-        async with self._read() as session:
-            leaders = (await session.execute(stmt)).scalars().all()
+        leaders = (await session.execute(stmt)).scalars().all()
         if to_leader_id:
             leaders = [leader for leader in leaders if leader.leader_id == to_leader_id]
         recipients = {leader.team_id: leader.leader_id for leader in leaders}

@@ -1,8 +1,9 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Organization-level coordination primitives for multiple in-process teams."""
+"""Organization-level coordination primitives for multiple teams."""
 
+from openjiuwen.agent_teams.organization.db import PostgresOrgDbContext
 from openjiuwen.agent_teams.organization.expert_adapters import (
     LaunchedExpertTeam,
 )
@@ -11,6 +12,7 @@ from openjiuwen.agent_teams.organization.message_service import (
     OrgMessageOpResult,
     OrgMessageService,
 )
+from openjiuwen.agent_teams.organization.pool import set_process_org_db_context_resolver
 from openjiuwen.agent_teams.organization.runtime import OrganizationRuntimeManager
 from openjiuwen.agent_teams.organization.schema import (
     OrganizationSpec,
@@ -60,6 +62,7 @@ __all__ = [
     "OrganizationWorkspaceManager",
     "OrgMessageOpResult",
     "OrgMessageService",
+    "PostgresOrgDbContext",
     "OrgTask",
     "OrgTaskAggregationConfig",
     "OrgTaskAggregationMode",
@@ -75,4 +78,5 @@ __all__ = [
     "SummaryTeamLauncher",
     "TransportAPI",
     "TransportResult",
+    "set_process_org_db_context_resolver",
 ]

@@ -10,14 +10,19 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import case, delete, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
 from openjiuwen.agent_teams.context import get_session_id
 from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.organization.db import (
-    OrgDbContext,
+    OrgStorage,
+    PostgresOrgDbContext,
     json_dumps,
     json_loads,
+    organization_cleanup_session,
+    organization_session,
+    resolve_org_storage,
 )
 from openjiuwen.agent_teams.organization.events import (
     BaseOrgEvent,
@@ -183,31 +188,31 @@ def _repairs_target_id(metadata_json: str | None) -> str | None:
 
 
 class OrgTaskManager:
-    """Process-local manager for org tasks persisted in the team DB."""
+    """Process-local manager for tasks persisted in the organization store."""
 
     def __init__(
         self,
         *,
-        db: TeamDatabase,
+        db: TeamDatabase | None = None,
         organization_id: str,
         messager: Messager | None = None,
         session_id: str | None = None,
-        db_context: OrgDbContext | None = None,
+        db_context: OrgStorage | None = None,
     ) -> None:
         self.db = db
         self.organization_id = organization_id
         self.messager = messager
         self.session_id = session_id
-        self.db_context = db_context or OrgDbContext(db)
+        self.db_context = resolve_org_storage(db, db_context)
 
     async def initialize(self) -> None:
         await self.db_context.initialize()
 
     def _read(self):
-        return self.db_context.sessions.read()
+        return organization_session(self.db_context, self.organization_id, self.session_id)
 
-    def _write(self):
-        return self.db_context.sessions.write()
+    def _write(self, *, create: bool = False):
+        return organization_session(self.db_context, self.organization_id, self.session_id, write=True, create=create)
 
     async def ensure_organization(
         self,
@@ -219,11 +224,12 @@ class OrgTaskManager:
     ) -> OrganizationSpec:
         await self.initialize()
         now = get_current_time()
-        async with self._write() as session:
+        async with self._write(create=True) as session:
             row = await session.get(OrgInfoRecord, self.organization_id)
             if row is None:
                 row = OrgInfoRecord(
                     organization_id=self.organization_id,
+                    session_id=self.session_id if isinstance(self.db_context, PostgresOrgDbContext) else None,
                     display_name=display_name,
                     description=description,
                     metadata_json=_json_dumps(metadata or {}),
@@ -232,6 +238,15 @@ class OrgTaskManager:
                 )
                 session.add(row)
             else:
+                if metadata is not None and isinstance(self.db_context, PostgresOrgDbContext):
+                    # A different node may have claimed the organization since the runtime's preflight read.
+                    existing = _json_loads(row.metadata_json, {})
+                    owner = existing.get("owner_team_id")
+                    if owner:
+                        if metadata.get("owner_team_id", owner) != owner:
+                            raise ValueError(f"organization already belongs to team: {owner}")
+                        identity = {k: existing[k] for k in ("owner_team_id", "owner_leader_id") if k in existing}
+                        metadata = {**identity, **metadata}
                 row.display_name = display_name if display_name is not None else row.display_name
                 row.description = description if description is not None else row.description
                 if metadata is not None:
@@ -286,7 +301,14 @@ class OrgTaskManager:
             )
 
     @classmethod
-    async def find_organization_ids_for_team(cls, db: "TeamDatabase", team_id: str) -> list[str]:
+    async def find_organization_ids_for_team(
+        cls,
+        db: TeamDatabase | None,
+        team_id: str,
+        *,
+        db_context: OrgStorage | None = None,
+        session_id: str | None = None,
+    ) -> list[str]:
         """Return persisted organizations that contain ``team_id``.
 
         The process-local organization runtime is intentionally ephemeral.  A
@@ -294,17 +316,38 @@ class OrgTaskManager:
         organization binding before its leader tool set is assembled.
         """
 
-        context = OrgDbContext(db)
+        context = resolve_org_storage(db, db_context)
         sessions = await context.initialize()
         async with sessions.read() as session:
             stmt = select(col(OrgLeaderRecord.organization_id)).where(col(OrgLeaderRecord.team_id) == team_id)
+            if isinstance(context, PostgresOrgDbContext):
+                if not session_id:
+                    raise ValueError("shared organization storage requires a session_id")
+                stmt = stmt.join(
+                    OrgInfoRecord, col(OrgInfoRecord.organization_id) == col(OrgLeaderRecord.organization_id)
+                ).where(col(OrgInfoRecord.session_id) == session_id)
             return list((await session.execute(stmt)).scalars().all())
 
-    async def dissolve_organization(self) -> dict[str, int]:
+    @staticmethod
+    def empty_deletion_counts() -> dict[str, int]:
+        """Return the same counters for an already dissolved organization."""
+        keys = (
+            "task_sources", "task_reviews", "task_events", "summary_executions",
+            "summary_teams", "tasks", "leaders", "organization",
+        )
+        return dict.fromkeys(keys, 0)
+
+    async def dissolve_organization(self, *, db_session: AsyncSession | None = None) -> dict[str, int]:
         """Delete every persisted row owned by this organization."""
 
-        await self.initialize()
-        async with self._write() as session:
+        if db_session is None:
+            await self.initialize()
+        async with organization_cleanup_session(
+            self.db_context, self.organization_id, self.session_id, db_session=db_session
+        ) as session:
+            counts = self.empty_deletion_counts()
+            if session is None:
+                return counts
             task_ids = list(
                 (
                     await session.execute(
@@ -316,8 +359,6 @@ class OrgTaskManager:
                 .scalars()
                 .all()
             )
-
-            counts: dict[str, int] = {}
 
             async def _delete(statement: Any, name: str) -> None:
                 result = await session.execute(statement)
@@ -337,10 +378,6 @@ class OrgTaskManager:
                     delete(OrgTaskReviewRecord).where(col(OrgTaskReviewRecord.task_id).in_(task_ids)),
                     "task_reviews",
                 )
-            else:
-                counts["task_sources"] = 0
-                counts["task_reviews"] = 0
-
             await _delete(
                 delete(OrgTaskEventRecord).where(col(OrgTaskEventRecord.organization_id) == self.organization_id),
                 "task_events",
@@ -367,7 +404,8 @@ class OrgTaskManager:
                 delete(OrgInfoRecord).where(col(OrgInfoRecord.organization_id) == self.organization_id),
                 "organization",
             )
-            await session.commit()
+            if db_session is None:
+                await session.commit()
             return counts
 
     async def release_membership(self) -> None:
@@ -379,7 +417,9 @@ class OrgTaskManager:
 
         await self.initialize()
         now = get_current_time()
-        async with self._write() as session:
+        async with organization_cleanup_session(self.db_context, self.organization_id, self.session_id) as session:
+            if session is None:
+                return
             await session.execute(
                 delete(OrgLeaderRecord).where(col(OrgLeaderRecord.organization_id) == self.organization_id)
             )
@@ -401,7 +441,9 @@ class OrgTaskManager:
         capabilities: list[str] | None = None,
     ) -> OrgLeaderHandle:
         await self.initialize()
-        await self.ensure_organization()
+        # A late registration from another node must not recreate a dissolved organization.
+        if not isinstance(self.db_context, PostgresOrgDbContext):
+            await self.ensure_organization()
         now = get_current_time()
         key = (self.organization_id, team_id, leader_id)
         async with self._write() as session:
@@ -502,15 +544,17 @@ class OrgTaskManager:
             }:
                 return OrgTaskOpResult(ok=False, reason=f"invalid aggregation_mode: {aggregation_mode!r}")
         delegated_to_team_id = str(delegated_to_team_id or "").strip() or None
-        if delegated_to_team_id is not None and not await self._is_org_member_team(delegated_to_team_id):
-            return OrgTaskOpResult(
-                ok=False,
-                reason=self._non_member_team_reason(delegated_to_team_id, action="org_create_task"),
-            )
         assignment_type = OrgAssignmentType.DELEGATED if delegated_to_team_id else OrgAssignmentType.UNASSIGNED
         status = OrgTaskStatus.DELEGATED if delegated_to_team_id else OrgTaskStatus.OPEN
-        spec_model = self._coerce_output_spec(output_spec)
         async with self._write() as session:
+            if delegated_to_team_id is not None and not await self._is_org_member_team(
+                delegated_to_team_id, session=session,
+            ):
+                return OrgTaskOpResult(
+                    ok=False,
+                    reason=self._non_member_team_reason(delegated_to_team_id, action="org_create_task"),
+                )
+            spec_model = self._coerce_output_spec(output_spec)
             now = get_current_time()
             recreated_from = None
             if recreation_request_id is not None:
