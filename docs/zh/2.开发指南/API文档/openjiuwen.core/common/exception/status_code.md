@@ -247,7 +247,7 @@
 | MEMORY_REGISTER_OPERATION_VALIDATION_INVALID | 158009 | 内存迁移操作注册失败。             | 检查实体键和版本号配置。 |
 | MEMORY_MIGRATE_MEMORY_EXECUTION_ERROR | 158010 | 内存迁移执行错误。                 | 检查迁移配置和数据。 |
 | | **Foundation Tool相关错误 (160000 - 169999)** | | |
-| (预留) | | | |
+| (预留) | | 本区间暂未分配错误码；工具定义/执行类错误见 182000–182999，其中 MCP 工具类错误见 182300–182399；185000–185999 同样仍预留未分配。 | |
 | | **Optimization Toolchain相关错误 (170000 - 179999)** | | |
 | | **Prompt Self-optimization (170000 - 170999)** | | |
 | TOOLCHAIN_AGENT_PARAM_ERROR | 170000 | 工具链Agent参数错误。 | 检查参数类型和取值范围。 |

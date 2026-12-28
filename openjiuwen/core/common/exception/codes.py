@@ -653,6 +653,10 @@ class StatusCode(Enum):
 
     # =========================
     # Foundation Tool 160000–169999
+    # 预留段：当前未在此区间分配任何错误码。
+    # 工具定义/执行类错误码见 182000–182999（Foundation - Tool Definition and Execution），
+    # 其中 MCP 工具类错误码见 182300–182399（mcp tool）；
+    # 185000–185999（Foundation - Support Mcp Tool）同样仍预留、暂未定义枚举。
     # =========================
 
     # =========================
@@ -940,7 +944,7 @@ class StatusCode(Enum):
     #Task Manager 184000 - 184099
     COMMON_TASK_CONFIG_ERROR = (184000, "common coroutine task config error, reason: {error_msg}")
     COMMON_TASK_NOT_FOUND = (184001, "common coroutine task not found, reason: {error_msg}")
-    # Foundation - Support Mcp Tool 185000 - 185999
+    # Foundation - Support Mcp Tool 185000 - 185999（预留段，暂未定义枚举；MCP 工具错误码见 182300–182399）
 
     # Foundation - Store supporting 186000 - 186100
     STORE_VECTOR_SCHEMA_INVALID = (186000, "store vector_schema is invalid, reason: {error_msg}")
