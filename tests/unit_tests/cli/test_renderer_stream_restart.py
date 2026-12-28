@@ -20,6 +20,8 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.harness.cli.ui.renderer import render_stream
 from openjiuwen.harness.cli.ui.runner import _output_json
 from tests.unit_tests.agent.react_agent.test_react_agent_stream_updates import (
+    _CALL_STARTED,
+    _CREATED,
     _USAGE,
     _RetryOnceRail,
     _agent,
@@ -109,11 +111,13 @@ async def test_json_output_drops_the_partial_answer(capsys):
 
 
 @pytest.mark.asyncio
-async def test_a_restart_keeps_the_answers_before_it():
+@pytest.mark.parametrize("partial", [_message("Sunny", " in Paris."), [_CREATED] + _CALL_STARTED],
+                         ids=["text", "tool_only"])
+async def test_a_restart_keeps_the_answers_before_it(partial):
     model, _ = _scripted_model(
         [
             (_says_it_checks_then_calls_the_tool(), None),
-            (_message("Sunny", " in Paris."), StreamFault.cut(after=3)),
+            (partial, StreamFault.cut(after=3)),
             (_message("Sunny", " in Paris."), None),
         ]
     )
@@ -140,5 +144,6 @@ async def test_a_restart_keeps_the_answers_before_it():
 
     result = await render_stream(_replay(frames), Console(file=io.StringIO(), width=120))
 
+    assert [frame.type for frame in frames].count("llm_stream_restart") == 1
     assert asked_for == ["Paris"]
     assert result.text == "Let me check. Sunny in Paris."

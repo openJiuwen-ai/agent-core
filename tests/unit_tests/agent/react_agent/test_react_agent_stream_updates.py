@@ -184,6 +184,11 @@ async def test_update_frames_reach_callers_only_when_asked(stream_model_events):
     assert kinds.index("llm_stream_event") < kinds.index("llm_output")
 
 
+def test_empty_chunks_do_not_enter_the_update_only_branch():
+    assert not AssistantMessageChunk().carries_only_stream_events()
+    assert not AssistantMessageChunk(stream_events=[]).carries_only_stream_events()
+
+
 @pytest.mark.asyncio
 async def test_update_only_chunks_neither_count_nor_start_the_first_token_clock():
     seen = []
