@@ -35,10 +35,11 @@ design_note: 无独立设计文档。修复方案已在 issue #8740 分析中确
 
 ## 回归证据与适用范围
 
-候选为本地未提交改动，环境为 Windows + Python 3.13。
+候选包含 `release_1228` 与 `develop_1228` 移植，环境为 Windows + Python 3.13。
 
 - `python -m pytest tests/unit_tests/core/sys_operation/sandbox/test_gateway_idle_evict.py -q -o addopts=`：4 passed。覆盖另一隔离键新建时不删除过期 jiuwenbox / jiuwenbox-conch 记录，以及 aio 仍被驱逐。
 - `python -m pytest tests/unit_tests/core/sys_operation/sandbox/test_sandbox_registry.py tests/unit_tests/core/sys_operation/sandbox/test_templateid_conflict.py -q -o addopts=`：10 passed。
+- 在 `develop_1228` 上重跑上述 3 个文件：14 passed。
 
 未在本次执行企业版 soak 复测，也未跑真实 jiuwenbox 服务上的 404 重建。重验条件：部署包含本改动的 AgentServer 后，用 #8740 同类并发场景确认使用中的共享沙箱不再被网关删除。
 
