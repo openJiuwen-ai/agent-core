@@ -134,12 +134,54 @@ class SchemaUtils:
                     # If jsonschema fails, try pydantic validation
                     model = SchemaUtils.get_schema_class(schema)
                     model.model_validate(data)
+                    # Pydantic coercion must not drop positional array
+                    # constraints expressed through prefixItems.
+                    SchemaUtils._validate_prefix_items(data, schema)
             else:
                 # Use pydantic validation directly
                 schema.model_validate(data)
         except Exception as e:
             # Wrap the exception in a custom business exception
             raise build_error(StatusCode.SCHEMA_VALIDATE_INVALID, cause=e, reason=str(e), data=data)
+
+    @staticmethod
+    def _contains_prefix_items(schema: Any) -> bool:
+        if isinstance(schema, dict):
+            if "prefixItems" in schema:
+                return True
+            return any(SchemaUtils._contains_prefix_items(value) for value in schema.values())
+        if isinstance(schema, list):
+            return any(SchemaUtils._contains_prefix_items(item) for item in schema)
+        return False
+
+    @staticmethod
+    def _validate_prefix_items(data: Any, schema: Any, root_schema: Any = None) -> None:
+        """Re-check tuple positions after Pydantic fallback accepted the data."""
+        if not isinstance(schema, dict):
+            return
+        if schema.get("nullable") is True and data is None:
+            return
+        if "prefixItems" in schema:
+            jsonschema_validate(data, schema)
+            return
+        properties = schema.get("properties")
+        if not isinstance(data, dict) or not isinstance(properties, dict):
+            return
+        root = root_schema if isinstance(root_schema, dict) else schema
+        for name, prop_schema in properties.items():
+            if name not in data or not SchemaUtils._contains_prefix_items(prop_schema):
+                continue
+            value = data[name]
+            if prop_schema.get("nullable") is True and value is None:
+                continue
+            if "prefixItems" in prop_schema or "properties" not in prop_schema:
+                validation_schema = dict(prop_schema)
+                for key in ("$defs", "definitions"):
+                    if key in root and key not in validation_schema:
+                        validation_schema[key] = root[key]
+                jsonschema_validate(value, validation_schema)
+            else:
+                SchemaUtils._validate_prefix_items(value, prop_schema, root)
 
     @staticmethod
     def get_schema_dict(schema: Type[BaseModel]) -> Optional[Dict[str, Any]]:
