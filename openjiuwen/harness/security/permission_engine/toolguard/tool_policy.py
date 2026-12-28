@@ -8,6 +8,7 @@ import logging
 import re
 import sys
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -174,50 +175,33 @@ def _command_text(tool_args: dict[str, Any]) -> str:
 # command substitutions. Single-quoted script arguments stay opaque.
 _SHELL_QUOTED_SPAN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 _SHELL_ANCHOR_RE = r"(?:^|(?<=[;&|()]))\s*"
-_SHELL_WRAPPER_RE = (
+_REMOTE_COMMAND = r"(?:ssh(?:\.exe)?|docker(?:\.exe)?\s+(?:exec|run))"
+# A wrapper already accepts arbitrary whitespace-delimited arguments, including
+# more wrappers. Only the first qualifying header is needed for each scan.
+_WRAPPER_HEAD_RE = re.compile(
+    _SHELL_ANCHOR_RE
+    + r"(?:sudo|doas|pkexec|timeout|su|env|command|nice|nohup|xargs|time|"
+    + _REMOTE_COMMAND + r")\s+",
+    re.IGNORECASE,
+)
+_REMOTE_HEAD_RE = re.compile(rf"{_SHELL_ANCHOR_RE}{_REMOTE_COMMAND}\s+\S", re.IGNORECASE)
+_SU_HEAD_RE = re.compile(_SHELL_ANCHOR_RE + r"su\s+", re.IGNORECASE)
+_BEFORE_QUOTE = r"""\s*(?=["'])"""
+_SU_COMMAND_RE = re.compile(r"(?<!\S)(?:-c|--command)" + _BEFORE_QUOTE, re.IGNORECASE)
+_OPTIONS = r"(?:\s+-{1,2}[a-z][a-z-]*)*\s+"
+_EVAL_COMMAND = (
+    r"(?:[^\s;&|()]*[\\/])?"
     r"(?:"
-    r"(?:sudo|doas|pkexec|timeout|su|env|command|nice|nohup|xargs|time)(?:\s+\S+)*\s+"
-    r"|ssh(?:\.exe)?(?:\s+\S+)*\s+"
-    r"|docker(?:\.exe)?\s+(?:exec|run)(?:\s+\S+)*\s+"
-    r")*"
-)
-_SHELL_EVAL_PREFIX_RE = re.compile(
-    r"(?ix)"
-    + _SHELL_ANCHOR_RE
-    + _SHELL_WRAPPER_RE
-    + r"(?:[^\s;&|()]*[\\/])?"
     r"(?:bash|sh|zsh|dash|ash|fish|pwsh|powershell|cmd)(?:\.exe)?"
-    r"(?:\s+-{1,2}[A-Za-z][A-Za-z-]*)*"
-    r"\s+(?:-[A-Za-z]*c[A-Za-z]*|--?command|/c|/k)"
-    r"\s*$"
+    + _OPTIONS + r"(?:-[a-bd-z]*c[a-z]*|--?command|/c|/k)"
+    r"|(?:python(?:3|w)?|py|ruby|perl)(?:\.exe)?"
+    + _OPTIONS + r"-c"
+    r"|(?:node|nodejs)(?:\.exe)?"
+    + _OPTIONS + r"(?:-e|--eval)"
+    r")" + _BEFORE_QUOTE
 )
-_CODE_EVAL_PREFIX_RE = re.compile(
-    r"(?ix)"
-    + _SHELL_ANCHOR_RE
-    + _SHELL_WRAPPER_RE
-    + r"(?:[^\s;&|()]*[\\/])?"
-    r"(?:python(?:3|w)?|py|ruby|perl)(?:\.exe)?"
-    r"(?:\s+-{1,2}[A-Za-z][A-Za-z-]*)*"
-    r"\s+-c"
-    r"\s*$"
-    r"|"
-    + _SHELL_ANCHOR_RE
-    + _SHELL_WRAPPER_RE
-    + r"(?:[^\s;&|()]*[\\/])?"
-    r"(?:node|nodejs)(?:\.exe)?"
-    r"(?:\s+-{1,2}[A-Za-z][A-Za-z-]*)*"
-    r"\s+(?:-e|--eval)"
-    r"\s*$"
-)
-_REMOTE_PAYLOAD_PREFIX_RE = re.compile(
-    r"(?ix)"
-    r"(?:^|(?<=[;&|()]))"
-    r"\s*"
-    r"(?:ssh(?:\.exe)?(?:\s+\S+)+"
-    r"|docker(?:\.exe)?\s+(?:exec|run)(?:\s+\S+)+"
-    r"|su(?:\s+\S+)*\s+(?:-c|--command))"
-    r"\s*$"
-)
+_DIRECT_EVAL_RE = re.compile(_SHELL_ANCHOR_RE + _EVAL_COMMAND, re.IGNORECASE)
+_WRAPPED_EVAL_RE = re.compile(r"(?<!\S)" + _EVAL_COMMAND, re.IGNORECASE)
 _MAX_SHELL_REGEX_DEPTH = 4
 
 
@@ -244,15 +228,6 @@ def _compiled_shell_regexes(expr: str, flags: int) -> list[re.Pattern[str]]:
         return compiled
 
 
-def _quote_span_is_eval_payload(command: str, quote_start: int) -> bool:
-    prefix = command[:quote_start]
-    return bool(
-        _SHELL_EVAL_PREFIX_RE.search(prefix)
-        or _CODE_EVAL_PREFIX_RE.search(prefix)
-        or _REMOTE_PAYLOAD_PREFIX_RE.search(prefix)
-    )
-
-
 _SUBST_DOLLAR_RE = re.compile(r"\$\((.*)\)", re.DOTALL)
 _SUBST_BACKTICK_RE = re.compile(r"`([^`]*)`")
 
@@ -271,6 +246,55 @@ def _command_substitution_bodies(text: str) -> list[str]:
     return [body for body in bodies if body.strip()]
 
 
+@dataclass(frozen=True)
+class _ShellQuotes:
+    spans: tuple[tuple[int, int], ...]
+    payloads: tuple[str, ...]
+
+
+# Keep command text local to a single policy evaluation, including its
+# subcommands, normalized variants and recursive payload checks.
+_quote_cache: ContextVar[dict[str, _ShellQuotes] | None] = ContextVar("_quote_cache", default=None)
+
+
+def _analyze_shell_quotes(text: str) -> _ShellQuotes:
+    spans = tuple(match.span() for match in _SHELL_QUOTED_SPAN_RE.finditer(text))
+    if not spans:
+        return _ShellQuotes((), ())
+
+    # Match the opening quote by lookahead instead of slicing and searching
+    # every prefix. The remote form requires at least one argument character.
+    starts = {match.end() for match in _DIRECT_EVAL_RE.finditer(text)}
+    wrapper = _WRAPPER_HEAD_RE.search(text)
+    if wrapper:
+        starts.update(match.end() for match in _WRAPPED_EVAL_RE.finditer(text, wrapper.end()))
+    su = _SU_HEAD_RE.search(text)
+    if su:
+        starts.update(match.end() for match in _SU_COMMAND_RE.finditer(text, su.end()))
+    remote = _REMOTE_HEAD_RE.search(text)
+    remote_payload_start = remote.end() if remote else len(text)
+    payloads = []
+    for start, end in spans:
+        quoted = text[start:end]
+        substitution = _double_quote_has_command_substitution(quoted)
+        if start in starts or start >= remote_payload_start or substitution:
+            inner = quoted[1:-1]
+            if inner:
+                payloads.append(inner)
+            if substitution:
+                payloads.extend(_command_substitution_bodies(inner))
+    return _ShellQuotes(spans, tuple(payloads))
+
+
+def _shell_quotes(text: str) -> _ShellQuotes:
+    cache = _quote_cache.get()
+    if cache is None:
+        return _analyze_shell_quotes(text)
+    if text not in cache:
+        cache[text] = _analyze_shell_quotes(text)
+    return cache[text]
+
+
 def _regex_matches_shell_text(
     compiled: re.Pattern[str],
     command: str,
@@ -285,24 +309,17 @@ def _regex_matches_shell_text(
     if normalized != command:
         candidates.append(normalized)
     for text in candidates:
-        spans = tuple(match.span() for match in _SHELL_QUOTED_SPAN_RE.finditer(text))
+        quotes = _shell_quotes(text)
+        # Both iterators are ordered. Advance past each span at most once.
+        index = 0
         for match in compiled.finditer(text):
-            if not any(start < match.start() < end for start, end in spans):
+            while index < len(quotes.spans) and quotes.spans[index][1] <= match.start():
+                index += 1
+            if index == len(quotes.spans) or match.start() <= quotes.spans[index][0]:
                 return True
-        for quoted in _SHELL_QUOTED_SPAN_RE.finditer(text):
-            span_text = quoted.group(0)
-            if not (
-                _quote_span_is_eval_payload(text, quoted.start())
-                or _double_quote_has_command_substitution(span_text)
-            ):
-                continue
-            inner = span_text[1:-1]
-            if inner and _regex_matches_shell_text(compiled, inner, depth=depth + 1):
+        for payload in quotes.payloads:
+            if _regex_matches_shell_text(compiled, payload, depth=depth + 1):
                 return True
-            if _double_quote_has_command_substitution(span_text):
-                for body in _command_substitution_bodies(inner):
-                    if _regex_matches_shell_text(compiled, body, depth=depth + 1):
-                        return True
     return False
 
 
@@ -859,6 +876,18 @@ def evaluate_tiered_policy(
     - 无参数级命中时：仅有整工具则用整工具；否则仅用默认（整工具存在则忽略默认）。
     - 内置规则必须已内联进 ``rules``（``layer: builtin``）；判定路径不再 load YAML。
     """
+    token = _quote_cache.set({})
+    try:
+        return _evaluate_tiered_policy(permission_config, tool_name, tool_args)
+    finally:
+        _quote_cache.reset(token)
+
+
+def _evaluate_tiered_policy(
+        permission_config: Mapping[str, Any],
+        tool_name: str,
+        tool_args: dict[str, Any],
+) -> tuple[PermissionLevel, str]:
     literal_result = _literal_policy_result(permission_config, tool_name, tool_args)
     if literal_result is not None:
         return literal_result
