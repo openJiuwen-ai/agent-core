@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-18 |
+| 最近一次修订日期 | 2026-12-28 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -592,7 +592,10 @@ LLM/Jev 共享 local_context，复杂目标复用可选 objective/绑定；普�
 已保存的 inferred 状态在加载/续跑时退出该路径，保留原始观察、journal、局部目标与期限。
 外部明确提供 requirements_source=explicit 的输出契约继续按既有字段形态检查，不能扩张为业务认证。
 当前搜索 URL、未映射字段和推断缺失不自动改写完成状态，也不自动创建修复调用。
-父层可显式用原 resume_task_id 纠正遗漏，受原期限和一次续跑限制；不带续跑请求的重复调用返回已有结果。
+父层可显式用原 resume_task_id 纠正遗漏，按父会话内对应的子任务查找，受原期限和一次续跑限制。
+同轮省略该 ID 时，去除首尾空白后描述相同的已完成任务返回已有结果。若本轮此前的浏览器任务均直接完成、
+未续跑、无业务写入或未决效果，且近期操作限于读取和本地界面操作，不同描述可独立派发。
+超时预估与实际派发必须选中同一任务。独立任务仍受父层截止时间限制，进行中和未完成任务保留原有互斥及恢复规则。
 
 统一终态携带 worker 判断、执行回执、来源观察和 summary；字段诊断不替代原文。阻断列表不是完备枚举，
 为空不能证明没有页面障碍。父层与 resume 保留同一结果；模型渲染只展示一次结果，避免三份重复投影。

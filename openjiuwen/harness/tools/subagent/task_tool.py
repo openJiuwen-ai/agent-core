@@ -383,8 +383,9 @@ class TaskTool(Tool):
         resume_id = str(inputs.get("resume_task_id") or "").strip()
         session = get_current_session()
         if isinstance(session, Session):
-            query_id = self._browser_query_id(session.get_session_id(), task)
-            _, record = self._find_browser_query_record(self._load_browser_query_records(session), query_id, resume_id)
+            _, record = self._find_browser_query_record(
+                self._load_browser_query_records(session), session.get_session_id(), task, resume_id,
+            )
             now = time.time()
             if record and record.get("deadline_at"):
                 remaining = float(record["deadline_at"]) - now
@@ -415,18 +416,57 @@ class TaskTool(Tool):
         parent_session.update_state({_BROWSER_QUERY_STATE_KEY: records})
 
     @staticmethod
+    def _allows_next_browser_task(record: dict[str, Any]) -> bool:
+        """Only split after a clean completion. Keep recovery and write replay guards intact."""
+        if record.get("status") != "completed" or record.get("resume_count"):
+            return False
+        result = record.get("browser_result")
+        if not isinstance(result, dict) or result.get("status") != "completed":
+            return False
+        execution = result.get("execution", {})
+        if not isinstance(execution, dict) or execution.get("business_effects") or execution.get("unresolved"):
+            return False
+        recent = execution.get("recent", [])
+        return isinstance(recent, list) and all(
+            isinstance(entry, dict) and entry.get("impact") in ("read", "local_ui") for entry in recent
+        )
+
     def _find_browser_query_record(
+        self,
         records: dict[str, dict[str, Any]],
-        query_id: str,
+        parent_session_id: str,
+        task_description: Any,
         resume_task_id: str,
     ) -> tuple[str, dict[str, Any] | None]:
-        record = records.get(query_id)
-        if record is not None or not resume_task_id:
-            return query_id, record
-        for stored_query_id, candidate in records.items():
-            if str(candidate.get("sub_session_id") or "") == resume_task_id:
-                return stored_query_id, candidate
-        return query_id, None
+        """Resolve the same task for timeout estimation and actual dispatch."""
+        turn_id = self._browser_query_id(parent_session_id, task_description)
+        # Preserve the first query's ID. Scope additional keys to the turn without
+        # embedding the task text or exceeding the runtime's 128-character limit.
+        prefix = f"browser-{hashlib.sha256(turn_id.encode()).hexdigest()[:20]}-"
+        for session_id, active_id in self._active_browser_queries:
+            if session_id == parent_session_id and (active_id == turn_id or active_id.startswith(prefix)):
+                return active_id, records.get(active_id)
+
+        if resume_task_id:
+            # A correction can target any earlier task, not just the first one in this turn.
+            for key, record in records.items():
+                if record.get("sub_session_id") == resume_task_id:
+                    return key, record
+            return turn_id, None
+
+        first = records.get(turn_id)
+        task = str(task_description or "").strip()
+        if first is None or not first.get("original_task") or str(first["original_task"]).strip() == task:
+            return turn_id, first
+
+        task_id = prefix + hashlib.sha256(task.encode("utf-8", errors="surrogatepass")).hexdigest()[:20]
+        if task_id in records:
+            return task_id, records[task_id]
+        # A reworded repair must not buy a fresh deadline or replay a write.
+        for key, record in records.items():
+            if (key == turn_id or key.startswith(prefix)) and not self._allows_next_browser_task(record):
+                return key, record
+        return task_id, None
 
     @staticmethod
     def _focused_browser_resume_task(record: dict[str, Any], repair_instruction: str = "") -> str:
@@ -609,12 +649,9 @@ class TaskTool(Tool):
         task_description: Any,
         requested_resume_id: str,
     ) -> _BrowserQueryContext:
-        query_id = self._browser_query_id(parent_session_id, task_description)
         records = self._load_browser_query_records(parent_session)
         query_id, existing_query = self._find_browser_query_record(
-            records,
-            query_id,
-            requested_resume_id,
+            records, parent_session_id, task_description, requested_resume_id,
         )
         key = (parent_session_id, query_id)
         if key in self._active_browser_queries:
