@@ -75,6 +75,7 @@ generated: true
 | [harness_providers](#module-harness_providers) |
 | [observability](#module-observability) |
 | [session](#module-session) |
+| [sandbox](#module-sandbox) |
 | [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
 | [system-operations](#module-system-operations) |
@@ -687,6 +688,13 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_2040_active-step-state-commit](session/B_20261215_2040_active-step-state-commit.md) | B | 活跃步骤期间目标用量的持久化 | alan_cheng | 无独立 D：恢复 Session.commit 的既有状态持久化承诺，复用现有 step 格式，无新增公开 API。 |
+<a id="module-sandbox"></a>
+
+## sandbox
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_1730_jiuwenbox-gateway-idle-evict](sandbox/B_20261228_1730_jiuwenbox-gateway-idle-evict.md) | B | 网关 idle 驱逐误删仍在使用的 jiuwenbox 共享沙箱 | hanjiahui | 无独立 D：无独立设计文档。修复方案已在 issue |
 
 <a id="module-symphony"></a>
 
