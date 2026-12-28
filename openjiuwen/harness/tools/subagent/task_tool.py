@@ -34,7 +34,7 @@ from openjiuwen.core.single_agent.rail.base import (
     current_usage_invocation_id,
     reset_usage_delegation,
 )
-from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
+from openjiuwen.harness.browser_task_deadline import BROWSER_SUMMARY_ONLY_S, browser_task_budget_s, browser_task_type
 from openjiuwen.extensions.observability.semconv import DEFAULT_EXECUTION_SUBJECT_ID
 from openjiuwen.harness.execution_subject import (
     ExecutionSubject,
@@ -183,7 +183,6 @@ async def _run_subagent_with_observable_stream(
 class _BrowserQueryContext:
     """State shared by one initial browser delegation and its focused resume."""
 
-    records: dict[str, dict[str, Any]]
     record: dict[str, Any]
     key: tuple[str, str]
     task_description: Any
@@ -383,8 +382,9 @@ class TaskTool(Tool):
         resume_id = str(inputs.get("resume_task_id") or "").strip()
         session = get_current_session()
         if isinstance(session, Session):
+            turn_id = self._browser_query_id(session.get_session_id(), task)
             _, record = self._find_browser_query_record(
-                self._load_browser_query_records(session), session.get_session_id(), task, resume_id,
+                self._load_browser_query_records(session), turn_id, task, resume_id,
             )
             now = time.time()
             if record and record.get("deadline_at"):
@@ -408,47 +408,74 @@ class TaskTool(Tool):
             return {}
         return {str(key): dict(value) for key, value in records.items() if isinstance(value, dict)}
 
-    @staticmethod
-    def _save_browser_query_records(
-        parent_session: Session,
-        records: dict[str, dict[str, Any]],
-    ) -> None:
+    @classmethod
+    def _save_browser_query_record(cls, parent_session: Session, record: dict[str, Any]) -> None:
+        # An invocation can await the browser for minutes. Never write its old
+        # snapshot of another query back over a newer result.
+        records = cls._load_browser_query_records(parent_session)
+        records[str(record["query_id"])] = record
         parent_session.update_state({_BROWSER_QUERY_STATE_KEY: records})
 
     @staticmethod
-    def _allows_next_browser_task(record: dict[str, Any]) -> bool:
-        """Only split after a clean completion. Keep recovery and write replay guards intact."""
-        if record.get("status") != "completed" or record.get("resume_count"):
+    def _browser_task_prefix(turn_id: str) -> str:
+        return f"browser-{hashlib.sha256(turn_id.encode()).hexdigest()[:20]}-"
+
+    @staticmethod
+    def _legacy_tab_receipt(entry: Any) -> bool:
+        # Pre-fix journals put the same interrupted tab in both recent and
+        # unresolved. Only accept a native tab receipt with a single tab step.
+        if not isinstance(entry, dict) or entry.get("requires_verification"):
             return False
-        result = record.get("browser_result")
-        if not isinstance(result, dict) or result.get("status") != "completed":
-            return False
-        execution = result.get("execution", {})
-        if not isinstance(execution, dict) or execution.get("business_effects") or execution.get("unresolved"):
-            return False
-        recent = execution.get("recent", [])
-        return isinstance(recent, list) and all(
-            isinstance(entry, dict) and entry.get("impact") in ("read", "local_ui") for entry in recent
+        tool = str(entry.get("tool") or "")
+        steps = entry.get("steps")
+        return (
+            (tool == "browser_tabs" or (tool.startswith("mcp_") and tool.endswith("_browser_tabs")))
+            and entry.get("impact") == "unknown"
+            and isinstance(steps, list) and len(steps) == 1 and isinstance(steps[0], dict)
+            and steps[0].get("op") == "tabs" and steps[0].get("impact") == "unknown"
+            and not steps[0].get("effect_domain")
         )
 
+    @classmethod
+    def _has_browser_write_risk(cls, record: dict[str, Any]) -> bool:
+        result = record.get("browser_result") or {}
+        if not isinstance(result, dict):
+            return True
+        execution = result.get("execution", {})
+        if not isinstance(execution, dict) or execution.get("business_effects"):
+            return True
+        unresolved = execution.get("unresolved", [])
+        if not isinstance(unresolved, list) or any(not cls._legacy_tab_receipt(e) for e in unresolved):
+            return True
+        # Unclassified operations and uncertain delivery are separate facts.
+        recent = execution.get("recent", [])
+        if not isinstance(recent, list):
+            return True
+        for entry in recent:
+            if not isinstance(entry, dict):
+                return True
+            if entry.get("execution_state") == "rejected_before_dispatch":
+                continue
+            if entry.get("impact") == "business" or entry.get("requires_verification"):
+                return True
+            if (
+                entry.get("execution_state") in ("prepared", "dispatched", "dispatched_unknown")
+                and entry.get("impact") not in ("read", "local_ui")
+                and not cls._legacy_tab_receipt(entry)
+            ):
+                return True
+        return False
+
+    @classmethod
     def _find_browser_query_record(
-        self,
+        cls,
         records: dict[str, dict[str, Any]],
-        parent_session_id: str,
+        turn_id: str,
         task_description: Any,
         resume_task_id: str,
     ) -> tuple[str, dict[str, Any] | None]:
-        """Resolve the same task for timeout estimation and actual dispatch."""
-        turn_id = self._browser_query_id(parent_session_id, task_description)
-        # Preserve the first query's ID. Scope additional keys to the turn without
-        # embedding the task text or exceeding the runtime's 128-character limit.
-        prefix = f"browser-{hashlib.sha256(turn_id.encode()).hexdigest()[:20]}-"
-        for session_id, active_id in self._active_browser_queries:
-            if session_id == parent_session_id and (active_id == turn_id or active_id.startswith(prefix)):
-                return active_id, records.get(active_id)
-
+        """Resolve identity only. A sibling's recovery limits never define this task's budget."""
         if resume_task_id:
-            # A correction can target any earlier task, not just the first one in this turn.
             for key, record in records.items():
                 if record.get("sub_session_id") == resume_task_id:
                     return key, record
@@ -456,17 +483,28 @@ class TaskTool(Tool):
 
         first = records.get(turn_id)
         task = str(task_description or "").strip()
-        if first is None or not first.get("original_task") or str(first["original_task"]).strip() == task:
+        if first is None or str(first.get("original_task") or "").strip() == task:
             return turn_id, first
 
-        task_id = prefix + hashlib.sha256(task.encode("utf-8", errors="surrogatepass")).hexdigest()[:20]
-        if task_id in records:
-            return task_id, records[task_id]
-        # A reworded repair must not buy a fresh deadline or replay a write.
+        # Keep the legacy ID for the first task and stable IDs for later tasks.
+        digest = hashlib.sha256(task.encode("utf-8", errors="surrogatepass")).hexdigest()[:20]
+        task_id = cls._browser_task_prefix(turn_id) + digest
+        return task_id, records.get(task_id)
+
+    def _active_browser_query_id(
+        self, parent_session_id: str, records: dict[str, dict[str, Any]],
+    ) -> str | None:
+        # The shared browser is busy even when there is no usage invocation
+        # and the fallback IDs for two descriptions are different.
+        for session_id, active_id in self._active_browser_queries:
+            if session_id == parent_session_id:
+                return active_id
+        # A rebuilt TaskTool may share the session but not the in-memory set.
+        now = time.time()
         for key, record in records.items():
-            if (key == turn_id or key.startswith(prefix)) and not self._allows_next_browser_task(record):
-                return key, record
-        return task_id, None
+            if record.get("status") == "running" and float(record.get("deadline_at") or 0) > now:
+                return key
+        return None
 
     @staticmethod
     def _focused_browser_resume_task(record: dict[str, Any], repair_instruction: str = "") -> str:
@@ -541,16 +579,45 @@ class TaskTool(Tool):
         return "\n".join(lines)
 
     @classmethod
+    def _browser_resume_denial(cls, record: dict[str, Any], *, explicit: bool) -> str:
+        """Use the dispatch decision for both actual resumes and suggested recovery."""
+        remaining = float(record.get("deadline_at") or 0) - time.time()
+        if remaining <= 0:
+            return "task_deadline_exhausted"
+        if int(record.get("resume_count") or 0) >= _BROWSER_QUERY_RESUME_LIMIT:
+            return "resume_limit_exhausted"
+        if remaining <= BROWSER_SUMMARY_ONLY_S and cls._has_browser_write_risk(record):
+            return "task_deadline_insufficient_for_action"
+        result = record.get("browser_result")
+        result = result if isinstance(result, dict) else {}
+        status = result.get("status") or record.get("status")
+        if status == "completed" and explicit:
+            return ""
+        if status in ("partial", "blocked") and result.get("retryable"):
+            return ""
+        return "result_not_retryable"
+
+    @staticmethod
+    def _without_browser_retry(result: dict[str, Any]) -> dict[str, Any]:
+        """Retire recovery instructions without mutating saved execution facts."""
+        result = {**result, "retryable": False}
+        if "recommended_recovery" in result:
+            result["recommended_recovery"] = "report_retained_facts_without_retry"
+        execution = result.get("execution")
+        if isinstance(execution, dict) and "recovery" in execution:
+            result["execution"] = {**execution, "recovery": "report_retained_facts_without_retry"}
+        return result
+
+    @classmethod
     def _existing_browser_query_output(
         cls,
         record: dict[str, Any],
         *,
         code: str,
+        blocked_by_write: bool = False,
     ) -> ToolOutput:
         browser_result = record.get("browser_result")
         browser_result = dict(browser_result) if isinstance(browser_result, dict) else {}
-        if code == "browser_query_resume_not_allowed":
-            browser_result["retryable"] = False
         payload = {
             "status": str(browser_result.get("status") or "in_progress"),
             "code": code,
@@ -559,17 +626,29 @@ class TaskTool(Tool):
             "retryable": bool(browser_result.get("retryable")),
             "browser_result": browser_result,
         }
-        if code == "browser_query_resume_not_allowed":
-            deadline_at = float(record.get("deadline_at") or 0.0)
-            payload["resume_denial_reason"] = (
-                "task_deadline_exhausted" if deadline_at and deadline_at <= time.time() else
-                "resume_limit_exhausted" if int(record.get("resume_count") or 0) >= _BROWSER_QUERY_RESUME_LIMIT else
-                "result_not_retryable"
-            )
-            payload["reporting_guidance"] = (
-                "This query cannot resume under its deadline/recovery limits; this does not diagnose backend "
-                "availability or undo recorded actions. Report retained facts and the local denial reason."
-            )
+        if code in ("browser_query_resume_not_allowed", "browser_query_deadline_expired"):
+            payload["retryable"] = False
+            reason = cls._browser_resume_denial(record, explicit=blocked_by_write)
+            if code == "browser_query_resume_not_allowed":
+                payload["resume_denial_reason"] = (
+                    "browser_write_requires_reconciliation" if blocked_by_write else reason
+                )
+            if blocked_by_write and not reason and record.get("sub_session_id"):
+                payload["reporting_guidance"] = (
+                    "New work is blocked by a possible business effect. Use the prior resume_task_id only to "
+                    "inspect the current state with fixed reads. Do not replay the action."
+                )
+            else:
+                payload["browser_result"] = cls._without_browser_retry(browser_result)
+                guidance = (
+                    f"This request cannot resume the prior query ({reason or 'result_not_retryable'}). "
+                    "Report retained facts and any uncertain effects. Do not repeat the action. "
+                )
+                if blocked_by_write:
+                    guidance += "New work is blocked by a possible business effect. Do not retry in this turn."
+                else:
+                    guidance += "This local limit does not diagnose backend availability."
+                payload["reporting_guidance"] = guidance
         return ToolOutput(
             success=True,
             data={
@@ -650,20 +729,16 @@ class TaskTool(Tool):
         requested_resume_id: str,
     ) -> _BrowserQueryContext:
         records = self._load_browser_query_records(parent_session)
-        query_id, existing_query = self._find_browser_query_record(
-            records, parent_session_id, task_description, requested_resume_id,
-        )
-        key = (parent_session_id, query_id)
-        if key in self._active_browser_queries:
-            active_query = existing_query or {
-                "query_id": query_id,
+        active_id = self._active_browser_query_id(parent_session_id, records)
+        if active_id:
+            active_query = records.get(active_id) or {
+                "query_id": active_id,
                 "status": "running",
                 "retryable": False,
             }
             return _BrowserQueryContext(
-                records,
                 active_query,
-                key,
+                (parent_session_id, active_id),
                 task_description,
                 requested_resume_id,
                 self._existing_browser_query_output(
@@ -672,15 +747,34 @@ class TaskTool(Tool):
                 ),
             )
 
+        turn_id = self._browser_query_id(parent_session_id, task_description)
+        query_id, existing_query = self._find_browser_query_record(
+            records, turn_id, task_description, requested_resume_id,
+        )
+        key = (parent_session_id, query_id)
+        outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
         if existing_query is None:
             if requested_resume_id:
                 raise build_error(
                     StatusCode.TOOL_TASK_TOOL_INVOKED,
                     reason="resume_task_id has no browser query state in this parent session",
                 )
+            # A new description must never implicitly resume a different task,
+            # even if that task has writes requiring reconciliation.
+            prefix = self._browser_task_prefix(turn_id)
+            for old_id, prior in records.items():
+                if (old_id == turn_id or old_id.startswith(prefix)) and self._has_browser_write_risk(prior):
+                    if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
+                        prior["deadline_at"] = min(float(prior.get("deadline_at") or 0), outer_deadline)
+                    return _BrowserQueryContext(
+                        prior, (parent_session_id, old_id), task_description, "",
+                        self._existing_browser_query_output(
+                            prior, code="browser_query_resume_not_allowed",
+                            blocked_by_write=True,
+                        ),
+                    )
             started_at = time.time()
             budget_s = self._browser_budget(browser_task_type(task_description), self._browser_transport_ceiling())
-            outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
             deadline_at = started_at + budget_s
             if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
                 deadline_at = min(deadline_at, outer_deadline)
@@ -696,16 +790,14 @@ class TaskTool(Tool):
                 "original_user_goal": str(parent_session.get_state(BROWSER_PARENT_QUERY_STATE_KEY) or task_description),
                 "updated_at": started_at,
             }
-            return _BrowserQueryContext(records, record, key, task_description, "")
+            return _BrowserQueryContext(record, key, task_description, "")
 
         query = _BrowserQueryContext(
-            records=records,
             record=existing_query,
             key=key,
             task_description=task_description,
             resume_task_id=requested_resume_id,
         )
-        outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
         if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
             query.record["deadline_at"] = min(query.record["deadline_at"], outer_deadline)
         invocation_ceiling = self._browser_work_ceiling(self._browser_transport_ceiling())
@@ -719,7 +811,6 @@ class TaskTool(Tool):
     ) -> _BrowserQueryContext:
         """Validate and focus the only permitted continuation for a browser query."""
 
-        records = query.records
         existing_query = query.record
         requested_resume_id = query.resume_task_id
         stored_resume_id = str(existing_query.get("sub_session_id") or "").strip()
@@ -735,13 +826,11 @@ class TaskTool(Tool):
             if float(existing_query.get("deadline_at") or 0.0) <= time.time():
                 self._set_browser_query_failure(
                     parent_session,
-                    records,
                     existing_query,
                     "browser_query_deadline_expired",
                 )
                 code = "browser_query_resume_not_allowed"
             return _BrowserQueryContext(
-                records,
                 existing_query,
                 query.key,
                 query.task_description,
@@ -749,14 +838,8 @@ class TaskTool(Tool):
                 self._existing_browser_query_output(existing_query, code=code),
             )
 
-        terminal_status = str(browser_result.get("status") or existing_query.get("status") or "")
-        can_resume = bool(browser_result.get("retryable")) and terminal_status in {"partial", "blocked"}
-        can_resume = can_resume or bool(terminal_status == "completed" and requested_resume_id)
-        can_resume = can_resume and float(existing_query.get("deadline_at") or 0) > time.time()
-        resume_count = int(existing_query.get("resume_count") or 0)
-        if not can_resume or resume_count >= _BROWSER_QUERY_RESUME_LIMIT:
+        if self._browser_resume_denial(existing_query, explicit=bool(requested_resume_id)):
             return _BrowserQueryContext(
-                records,
                 existing_query,
                 query.key,
                 query.task_description,
@@ -768,13 +851,12 @@ class TaskTool(Tool):
             )
         existing_query.update(
             {
-                "resume_count": resume_count + 1,
+                "resume_count": int(existing_query.get("resume_count") or 0) + 1,
                 "status": "running",
                 "updated_at": time.time(),
             }
         )
         return _BrowserQueryContext(
-            records,
             existing_query,
             query.key,
             self._focused_browser_resume_task(existing_query, str(query.task_description)),
@@ -785,7 +867,6 @@ class TaskTool(Tool):
     def _set_browser_query_failure(
         cls,
         parent_session: Session,
-        records: dict[str, dict[str, Any]],
         record: dict[str, Any],
         reason: str,
     ) -> None:
@@ -804,8 +885,7 @@ class TaskTool(Tool):
                 "updated_at": time.time(),
             }
         )
-        records[str(record["query_id"])] = record
-        cls._save_browser_query_records(parent_session, records)
+        cls._save_browser_query_record(parent_session, record)
 
     @classmethod
     def _save_browser_result(
@@ -822,8 +902,7 @@ class TaskTool(Tool):
                 "updated_at": time.time(),
             }
         )
-        query.records[str(query.record["query_id"])] = query.record
-        cls._save_browser_query_records(parent_session, query.records)
+        cls._save_browser_query_record(parent_session, query.record)
 
     @staticmethod
     def _browser_run_context(query: _BrowserQueryContext) -> dict[str, Any]:
@@ -860,7 +939,6 @@ class TaskTool(Tool):
             if browser_query is not None:
                 self._set_browser_query_failure(
                     parent_session,
-                    browser_query.records,
                     browser_query.record,
                     "browser_subagent_creation_failed",
                 )
@@ -979,6 +1057,17 @@ class TaskTool(Tool):
             ):
                 browser_result["status"] = "partial"
             result = {**result, "output": json.dumps({"browser_result": browser_result}, ensure_ascii=False)}
+        # A restored child can report a stale resume count. The parent owns
+        # the actual allowance, including the remaining tool-enabled window.
+        if browser_query is not None and isinstance(browser_result, dict):
+            execution = browser_result.get("execution")
+            if isinstance(execution, dict) and execution.get("unresolved") and self._browser_resume_denial(
+                {**browser_query.record, "browser_result": browser_result}, explicit=True,
+            ):
+                browser_result = self._without_browser_retry(browser_result)
+                result = {**result, "authoritative_browser_result": browser_result}
+                if self._extract_browser_result({}, result.get("output")):
+                    result["output"] = json.dumps({"browser_result": browser_result}, ensure_ascii=False)
         output = result.get("output", "")
         data = self._build_result_data(
             result,
@@ -1019,7 +1108,6 @@ class TaskTool(Tool):
             return
         self._set_browser_query_failure(
             parent_session,
-            browser_query.records,
             browser_query.record,
             reason,
         )
@@ -1351,8 +1439,7 @@ class TaskTool(Tool):
             )
         if browser_query is not None:
             browser_query.record["sub_session_id"] = sub_session_id
-            browser_query.records[str(browser_query.record["query_id"])] = browser_query.record
-            self._save_browser_query_records(parent_session, browser_query.records)
+            self._save_browser_query_record(parent_session, browser_query.record)
             self._active_browser_queries.add(browser_query.key)
         logger.info(
             f"[TaskTool] Creating subagent: {normalized_type}, "

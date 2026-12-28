@@ -40,7 +40,7 @@ from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentRail,
 )
-from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
+from openjiuwen.harness.browser_task_deadline import BROWSER_SUMMARY_ONLY_S, browser_task_budget_s, browser_task_type
 from openjiuwen.harness.rails._multimodal import (
     should_enable_read_image_multimodal,
 )
@@ -2956,7 +2956,7 @@ class BrowserRuntimeRail(AgentRail):
         # still bounds synthesis in both llm and hybrid modes.
         remaining = min(float(state.get("deadline_at") or time.time() + 60) - time.time(),
                         float(state.get("invocation_remaining_s", 60)))
-        if remaining <= 15 and str(state.get("status")) not in _BROWSER_TERMINAL_STATUSES:
+        if remaining <= BROWSER_SUMMARY_ONLY_S and str(state.get("status")) not in _BROWSER_TERMINAL_STATUSES:
             state["status"] = "partial" if self._has_task_evidence(state) else "blocked"
             state["terminal_reason"] = "task_deadline_insufficient_for_action"
             state["next_action_class"] = "finish"
@@ -3346,6 +3346,12 @@ class BrowserRuntimeRail(AgentRail):
         now = time.time()
         observations = cls._task_observations(state)
         excerpt = observations
+        retryable = cls._terminal_result_retryable({**state, "status": status}, missing)
+        execution = execution_journal.project(state)
+        recovery = cls._recommended_recovery(state, missing)
+        if execution["unresolved"] and not retryable:
+            # Keep uncertain effects visible without asking for an impossible retry.
+            recovery = execution["recovery"] = "report_retained_facts_without_retry"
         return {
             "status": status,
             "task_id": state.get("task_id"),
@@ -3367,7 +3373,7 @@ class BrowserRuntimeRail(AgentRail):
                 "text_completeness_unknown_count": sum(item.get("raw_text_truncated") is None for item in excerpt),
                 "order": "historical_observation_order",
             },
-            "execution": execution_journal.project(state),
+            "execution": execution,
             "verification_scope": "execution_and_observations",
             "completion_basis": "worker_judgment",
             "blockers": blockers[:10],
@@ -3390,8 +3396,8 @@ class BrowserRuntimeRail(AgentRail):
             "current_page": dict(state.get("last_page") or {}),
             "terminal_reason": "runtime_completion_requirements_missing"
             if state.get("status") == "completed" and missing else state.get("terminal_reason"),
-            "retryable": cls._terminal_result_retryable({**state, "status": status}, missing),
-            "recommended_recovery": cls._recommended_recovery(state, missing),
+            "retryable": retryable,
+            "recommended_recovery": recovery,
             "resume_count": int(state.get("resume_count") or 0),
             "deadline": {
                 "budget_s": float(state.get("deadline_budget_s") or 0.0),
@@ -3417,6 +3423,8 @@ class BrowserRuntimeRail(AgentRail):
             return False
         deadline_at = float(state.get("deadline_at") or 0.0)
         if deadline_at and deadline_at <= time.time():
+            return False
+        if deadline_at and deadline_at - time.time() <= BROWSER_SUMMARY_ONLY_S and unresolved_writes(state):
             return False
         failure = state.get("model_failure") or {}
         if failure and not failure.get("retryable"):
