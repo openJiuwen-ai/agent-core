@@ -4,6 +4,7 @@
 import asyncio
 import json
 import time
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ from openjiuwen.core.session import with_session
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent import AgentCard
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
+from openjiuwen.harness.rails.subagent import SubagentRail
 from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.tools.browser_move.playwright_runtime import execution_journal as journal
 from openjiuwen.harness.tools.browser_move.playwright_runtime.runtime import BrowserRuntimeRail
@@ -367,10 +369,11 @@ async def test_resumed_child_cannot_offer_another_check_after_parent_limit(brows
         "execution": {"unresolved": [{"impact": "unknown"}], "recovery": "read_and_reconcile_before_business_retry"},
         "recommended_recovery": "read_and_reconcile_before_business_retry",
     }
-    tool._save_browser_result(session, old, result)
+    expected_unresolved = deepcopy(result["execution"]["unresolved"])
+    tool._save_browser_result(session, old, deepcopy(result))
 
     async def invoke(inputs):
-        return {"authoritative_browser_result": result, "result_type": "error"}
+        return {"authoritative_browser_result": deepcopy(result), "result_type": "error"}
 
     tool.parent_agent.create_subagent = lambda *a, **kw: SimpleNamespace(
         card=AgentCard(name="browser_agent"), invoke=invoke,
@@ -378,7 +381,9 @@ async def test_resumed_child_cannot_offer_another_check_after_parent_limit(brows
     resumed = await tool.invoke(_inputs("Inspect once", child_id), session=session)
     assert not resumed.data["retryable"] and not resumed.data["browser_result"]["retryable"]
     assert "read_and_reconcile_before_business_retry" not in tool.render_for_llm(resumed)
-    assert resumed.data["browser_result"]["execution"]["unresolved"] == result["execution"]["unresolved"]
+    assert resumed.data["browser_result"]["execution"]["unresolved"] == expected_unresolved
+    saved = tool._load_browser_query_records(session)[old.record["query_id"]]
+    assert saved["browser_result"]["execution"]["unresolved"] == expected_unresolved
     blocked = await tool.invoke(_inputs("Read B"), session=session)
     assert "resume_limit_exhausted" in blocked.data["reporting_guidance"]
 
@@ -398,6 +403,115 @@ def test_unresolved_write_does_not_silently_resume_on_new_work(browser):
     assert blocked.record["resume_count"] == 0
     repair = tool._prepare_browser_query(session, "parent", "Check the cart", "cart")
     assert repair.early_output is None and repair.resume_task_id == "cart"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution", [
+    {"business_effects": [{"impact": "business", "executed": True}]},
+    {"unresolved": [{"impact": "unknown", "tool": "browser_evaluate"}]},
+    {"recent": [{"impact": "unknown", "execution_state": "dispatched_unknown"}]},
+])
+async def test_fallback_uses_one_write_boundary_across_descriptions(browser, monkeypatch, execution):
+    tool, session, calls = browser
+    monkeypatch.setattr(task_tool, "current_usage_invocation_id", lambda: None)
+    old = tool._prepare_browser_query(session, "parent", "First", "")
+    child = "parent_sub_browser_agent_first"
+    old.record["sub_session_id"] = child
+    tool._save_browser_result(session, old, {"status": "partial", "retryable": True, "execution": execution})
+
+    rebuilt = task_tool.TaskTool(tool.card, tool.parent_agent)
+    blocked = await rebuilt.invoke(_inputs("Second"), session=session)
+    assert blocked.data["resume_denial_reason"] == "browser_write_requires_reconciliation"
+    assert blocked.data["resume_task_id"] == child and not calls
+    await rebuilt.invoke(_inputs("Verify the first action", child), session=session)
+    assert len(calls) == 1 and calls[0]["conversation_id"] == child
+    assert calls[0]["run"]["context"]["extra"]["browser_resume"] is True
+
+
+@pytest.mark.asyncio
+async def test_parent_turn_without_usage_id_does_not_inherit_previous_writes(browser, monkeypatch):
+    tool, session, calls = browser
+    monkeypatch.setattr(task_tool, "current_usage_invocation_id", lambda: None)
+    rail = SubagentRail()
+    ctx = SimpleNamespace(session=session, inputs=SimpleNamespace(query="Same user text"))
+    await rail.before_invoke(ctx)
+    first = tool._prepare_browser_query(session, "parent", "Read A", "")
+    first.record["sub_session_id"] = "parent_sub_browser_agent_first"
+    tool._save_browser_result(session, first, {
+        "status": "partial", "retryable": False, "execution": {"unresolved": [{"impact": "unknown"}]},
+    })
+    blocked = await tool.invoke(_inputs("Read B"), session=session)
+    assert blocked.data["resume_denial_reason"] == "browser_write_requires_reconciliation"
+    await rail.before_invoke(ctx)
+    again = await tool.invoke(_inputs("Read A"), session=session)
+    assert again.data["query_id"] != first.record["query_id"] and len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_restored_running_snapshot_does_not_own_browser_or_replay_interrupted_task(browser, monkeypatch):
+    tool, session, calls = browser
+    first = tool._prepare_browser_query(session, "parent", "Read A", "")
+    child = "parent_sub_browser_agent_old"
+    first.record["sub_session_id"] = child
+    tool._save_browser_query_record(session, first.record)
+    assert first.record["deadline_at"] > time.time()
+    restored = Session(session_id="parent")
+    restored.update_state(session.get_state())
+    rebuilt = task_tool.TaskTool(tool.card, tool.parent_agent)
+    monkeypatch.setattr(task_tool, "current_usage_invocation_id", lambda: "turn-2")
+    fresh = await rebuilt.invoke(_inputs("Read B"), session=restored)
+    assert fresh.data["query_id"] == "turn-2"
+    assert fresh.data["browser_result"]["status"] == "completed"
+    denied = await rebuilt.invoke(_inputs("Repeat A", child), session=restored)
+    assert denied.data["code"] == "browser_query_resume_not_allowed"
+    assert not denied.data["retryable"] and len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupted_resume_preserves_pending_effects_and_does_not_replay(browser):
+    tool, session, calls = browser
+    old = tool._prepare_browser_query(session, "parent", "Check cart", "")
+    effects = [{"impact": "business", "execution_state": "dispatched_unknown"}]
+    old.record.update(sub_session_id="parent_sub_browser_agent_cart", resume_count=1,
+                      browser_result={"status": "partial", "retryable": True,
+                                      "execution": {"unresolved": deepcopy(effects)}})
+    tool._save_browser_query_record(session, old.record)
+    denied = await tool.invoke(_inputs("Check cart"), session=session)
+    assert denied.data["code"] == "browser_query_resume_not_allowed"
+    assert denied.data["browser_result"]["execution"]["unresolved"] == effects
+    blocked = await tool.invoke(_inputs("Another task"), session=session)
+    assert blocked.data["resume_denial_reason"] == "browser_write_requires_reconciliation"
+    assert not calls
+
+
+@pytest.mark.asyncio
+async def test_live_browser_blocks_rebuilt_tool_in_another_turn_until_cancelled(browser, monkeypatch):
+    tool, session, calls = browser
+    started = asyncio.Event()
+    create = tool.parent_agent.create_subagent
+
+    async def hold(inputs):
+        started.set()
+        await asyncio.Event().wait()
+
+    tool.parent_agent.create_subagent = lambda *args, **kwargs: SimpleNamespace(
+        card=AgentCard(name="browser_agent"), invoke=hold,
+    )
+    running = asyncio.create_task(tool.invoke(_inputs("Read A"), session=session))
+    other = task_tool.TaskTool(tool.card, tool.parent_agent)
+    same_id = Session(session_id="parent")
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        tool.parent_agent.create_subagent = create
+        monkeypatch.setattr(task_tool, "current_usage_invocation_id", lambda: "turn-2")
+        busy = await other.invoke(_inputs("Read B"), session=same_id)
+        assert busy.data.get("code") == "browser_query_already_running" and not calls
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    fresh = await other.invoke(_inputs("Read B"), session=same_id)
+    assert fresh.data["query_id"] == "turn-2" and len(calls) == 1
 
 
 @pytest.mark.asyncio
