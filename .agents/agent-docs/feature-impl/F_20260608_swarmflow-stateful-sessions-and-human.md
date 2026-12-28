@@ -31,6 +31,8 @@ migration_sha256: 86a9a9c0c8349d8b8e7065c49ace91c5ba203393ec8fdca70fe25715d7b6bc
 
 # Swarmflow 有状态会话（agent_session / human_session）与 human 参与点
 
+后续归档的 [SDD-0002](../designs/archive/D_20260608_swarmflow-stateful-sessions-and-human/design.md) 将本文列为原始特性记录。
+
 ## 元信息
 
 | 项 | 值 |

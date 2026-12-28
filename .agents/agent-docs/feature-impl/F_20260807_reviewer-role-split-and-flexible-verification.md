@@ -31,6 +31,8 @@ migration_sha256: 37c07c72ae140515425ccf7dfd953e2fa2047693ad6d4317f722f806a2d43e
 
 # 判断者角色拆分与弹性验证
 
+[SDD-0015](../designs/proposals/D_20260820_agent-team-scheduled-dispatch/design.md) 在调度模式演进表中追溯了本次变更（提交 `9229d8762`）。
+
 ## 元信息
 
 | 项 | 值 |

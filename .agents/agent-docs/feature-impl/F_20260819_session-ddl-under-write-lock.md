@@ -31,6 +31,8 @@ migration_sha256: 1970ff0fc7afb788dd97c5aeaf3a7aa8397145d59fca130eaeb2dee9aa7496
 
 # Session 动态表 DDL 收编进 DbSessions 写锁
 
+[SDD-0011](../designs/archive/D_20260812_evolvable-team-workspace/design.md) 将绑定会话时的 DDL 写锁列在工作区相关改动中。
+
 bind-time 的 per-session 动态表 DDL 从 `engine.begin()` 直连改为经 `DbSessions.write()` 执行——修复并发 bind 时写池耗尽导致的 `QueuePool limit of size 2` 崩溃。本文记录决策与拒绝的方案。
 
 ## 元信息

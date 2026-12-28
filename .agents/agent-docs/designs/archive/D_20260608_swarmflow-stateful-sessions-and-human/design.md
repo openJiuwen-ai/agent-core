@@ -420,7 +420,7 @@ lock`（同会话串行）+ 本轮收口三件套（`turn_future / last_finished
   schema 工具分开处理、关联号在 backend 被直接调用时有 `{member}:{turn}` 兜底。
 
 ### 链接
-- 原始特性记录：`agent-core` 仓 `docs/features/F_37_swarmflow-stateful-sessions-and-human.md`、规约
+- 原始特性记录：`agent-core` 仓 [`docs/features/F_37_swarmflow-stateful-sessions-and-human.md`](../../../feature-impl/F_20260608_swarmflow-stateful-sessions-and-human.md)、规约
   `docs/specs/S_18_swarmflow-engine-and-worker.md`「有状态会话契约」段。
 - 关键代码：`workflow/engine/primitives.py`（四原语、`AgentSession`、`call_signature`）、
   `workflow/backends/avatar_session_backend.py`（会话管理器）、`runtime/manager.py`（人机回复薄路由）。

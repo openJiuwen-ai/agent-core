@@ -44,7 +44,7 @@ migration_sha256: 085fc5d5dd57edb41a1d40270c9dcfbd8c71077a6765f8a5ae5ff0840db13c
 
 issue 的 worktree 命中一半，根因在 worker 成员名的**计数器后缀**：resume 会新建 `TeamWorkerBackend`，计数器从 0 起算，而缓存命中的 `agent()` 不进 backend、不消耗计数器槽位。推演一遍：run 内三个串行 agent，agent-1 完成（成员名 `{run}-a-0`），agent-2 被打断（`{run}-b-1`）。pause 后 resume，脚本重放，agent-1 命中缓存直接返回，agent-2 miss 进 backend，计数器还是 0，铸出 `{run}-b-0`。成员名漂移 → worktree slug 跟着变 → `GitBackend.create` 的 fast-recovery（已存在的 worktree 直接 `existed=True` 返回）找不到原 slug → 被打断 worker 的脏 worktree 留在盘上无人认领，续跑 worker 在全新 worktree 里从零开始。同 run 复用根本接不上。
 
-SDD-0005（swarm-design-docs 归档）§4.3 同时指出 `call_signature` 不含 `isolation` 的正确性缺口：脚本把某个 `agent()` 从无隔离改成 `isolation='worktree'` 后，同 run_id relaunch 时签名不变会命中旧缓存，用户的编辑被静默忽略、worktree 不创建。
+[SDD-0005](../designs/archive/D_20260622_swarmflow-script-enhancement-and-cc-alignment/design.md)（swarm-design-docs 归档）§4.3 同时指出 `call_signature` 不含 `isolation` 的正确性缺口：脚本把某个 `agent()` 从无隔离改成 `isolation='worktree'` 后，同 run_id relaunch 时签名不变会命中旧缓存，用户的编辑被静默忽略、worktree 不创建。
 
 ## 决策
 

@@ -31,6 +31,8 @@ migration_sha256: 951308573d33c17da6b254cdcd0a7e67bed90497e54a53974de4d47c8b4bcd
 
 # 异步工具框架路线一：统一 ID + 管控工具 + 磁盘溢写（DAB）
 
+后续归档的 [SDD-0006](../designs/archive/D_20260622_native-harness-async-tool-control-and-spill/design.md) 将本文列为原始特性记录。
+
 ## 元信息
 
 | 项 | 值 |

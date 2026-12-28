@@ -31,9 +31,11 @@ generated: true
 | [core/events](#module-core-events) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/foundation/prompt](#module-core-foundation-prompt) |
 | [core/foundation/store/kv](#module-core-foundation-store-kv) |
 | [core/foundation/tool](#module-core-foundation-tool) |
 | [core/graph](#module-core-graph) |
+| [core/graph/store](#module-core-graph-store) |
 | [core/runner](#module-core-runner) |
 | [core/runner/callback](#module-core-runner-callback) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
@@ -212,6 +214,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_0012_windows-test-env-platform-gating](core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
+| [B_20261224_1659_url-ssrf-reserved-ranges](core_runtime/B_20261224_1659_url-ssrf-reserved-ranges.md) | B | UrlUtils SSRF 内网判定漏掉 169.254.0.0/16 等保留网段，云元数据地址被放行 | fww111 | 无独立 D：常规安全判定补全，沿用既有 _ip_to_long 范围比较实现，无契约变化，无需独立设计。 |
 
 <a id="module-core-context_engine"></a>
 
@@ -265,6 +268,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
 
+<a id="module-core-foundation-prompt"></a>
+
+## core/foundation/prompt
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261224_1710_prompt-dotted-placeholder](core_runtime/B_20261224_1710_prompt-dotted-placeholder.md) | B | 点号占位符经 PromptAssembler/PromptTemplate.format 渲染抛 FrameworkError 修复 | fww111 | 无独立 D：对既有 PromptAssembler 渲染数据流的小范围实现缺陷修复，对齐 TextableVariable 既有语义，未形成独立设计文档。 |
+
 <a id="module-core-foundation-store-kv"></a>
 
 ## core/foundation/store/kv
@@ -290,6 +301,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_1459_vertex-zero-timeout-contract](core_runtime/B_20261215_1459_vertex-zero-timeout-contract.md) | B | 节点 timeout=0 被判为立即超时，与零值及负值表示不限制超时的契约不一致 | huangyuzhe | 无独立 D：实现向已文档化契约对齐的局部修复，不改变公开契约，无需独立设计。 |
+
+<a id="module-core-graph-store"></a>
+
+## core/graph/store
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261224_1844_restricted-unpickle-event-type](graph-store/B_20261224_1844_restricted-unpickle-event-type.md) | B | 受限反序列化白名单纳入 EventType 修复多工作流中断恢复失败 | fww111 | 无独立 D：明确的白名单缺失修复，无独立设计文档。 |
 
 <a id="module-core-runner"></a>
 
@@ -460,6 +479,7 @@ generated: true
 | [B_20261215_0954_powershell-grep-rg](harness/B_20261215_0954_powershell-grep-rg.md) | B | Windows PowerShell 下 GrepTool 调用 ripgrep 失败 | yangzequ | 无独立 D：明确的 Windows PowerShell 兼容性修复，属于现有 GrepTool 工具契约内的失败语义修正，未建立独立 D 文档。 |
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 | [B_20261220_1349_skill-frontmatter-fences](harness/B_20261220_1349_skill-frontmatter-fences.md) | B | 已安装的Skill在Harness校验或目录展示中丢失元数据 | yangchunwanwusheng | 无独立 D：修正Harness读取现有SKILL.md格式时的边界判断，沿用安装、校验和目录读取契约。 |
+| [B_20261222_2213_fetch-provider-config-rebuild](harness/personal_context/B_20261222_2213_fetch-provider-config-rebuild.md) | B | Fetch 服务 time_range 热更新不生效 | g_mi | 无独立 D：无独立 D：修复 provider 配置快照不随 time_range 与 max_items_per_run 变化重建的问题，沿用既有 _create_fetch_provider 重建机制，不改 provider 接口契约。 |
 
 <a id="module-harness-moa"></a>
 

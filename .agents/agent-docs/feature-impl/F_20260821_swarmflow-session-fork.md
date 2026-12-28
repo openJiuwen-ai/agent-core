@@ -48,7 +48,7 @@ swarmflow 只有一种有状态执行单元：`agent_session` 的常驻 avatar�
 
 ### 关键前置缺口：avatar 上下文当前不可跨 resume 恢复
 
-代码调研确认（对应 SDD-0014 §1.1）：F_37 决策 3 的"avatar `Session` checkpoint 恢复"机制**已在代码里但从未生效**——avatar 每次随机 uuid session（`_start_avatar` 调 `harness.start()` 无参 → `_make_child_session` 随机 `create_agent_session(card=card)`），`pre_run` 恢复时按随机 id 查不到上次记录。让该机制生效（**固定 session_id**）是部分-hit 续跑与 fork 捕获完整上下文（含 ToolMessage）的共同底座。
+代码调研确认（对应 [SDD-0014](../designs/active/D_20260817_swarmflow-session-fork/design.md) §1.1）：F_37 决策 3 的"avatar `Session` checkpoint 恢复"机制**已在代码里但从未生效**——avatar 每次随机 uuid session（`_start_avatar` 调 `harness.start()` 无参 → `_make_child_session` 随机 `create_agent_session(card=card)`），`pre_run` 恢复时按随机 id 查不到上次记录。让该机制生效（**固定 session_id**）是部分-hit 续跑与 fork 捕获完整上下文（含 ToolMessage）的共同底座。
 
 ## 决策
 

@@ -31,6 +31,8 @@ migration_sha256: 7de6cec71150896eea90efeea5d883b9d9fcfcdee89fbbf24e834d5aa05929
 
 # Swarmflow worker 渐进式工具暴露（team 级 opt-in）
 
+[SDD-0021](../designs/proposals/D_20260918_swarmflow-toolsearch-and-thirdparty-agent/design.md) 在实现记录中引用了本文，涉及渐进式工具暴露。
+
 ## 元信息
 
 | 项 | 值 |

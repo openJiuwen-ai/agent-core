@@ -294,7 +294,7 @@ _MAX_FANOUT = 4096
 - options bag 收口作为独立 `refactor(swarm)`（`c5fa41c2`）落地。
 
 ### 链接
-- 原始特性记录：`agent-core` 仓 `F_42_swarmflow-tool-claude-code-alignment.md`，规约 `S_18`（CC 对齐
+- 原始特性记录：`agent-core` 仓 [`F_42_swarmflow-tool-claude-code-alignment.md`](../../../feature-impl/F_20260622_swarmflow-tool-claude-code-alignment.md)，规约 `S_18`（CC 对齐
   参数、单次扇出上限段）。本特性 footer 用 `Refs: #1047`。
 - 关键代码：`workflow/tool_swarmflow.py`（参数 + invoke）、`workflow/engine/primitives.py`
   （`_ENGINE_OPTIONS`/`_MAX_FANOUT`）、`workflow/backends/team_worker_backend.py` + `worktree.py`
@@ -310,6 +310,7 @@ _MAX_FANOUT = 4096
 
 ## 13. 参考与关联设计
 
+- [F_96_swarmflow-worker-name-stability-and-isolation-sig](../../../feature-impl/F_20260911_swarmflow-worker-name-stability-and-isolation-sig.md)
 - SDD-0002（有状态会话）：会话 options 白名单同源。
 - SDD-0003（中断恢复）：`resume_id` 续跑、`META["name"]` 必填的底层能力在彼处；`resume_id` 工具
   入口未接通即指向它。
