@@ -95,7 +95,7 @@ def _ensure_single_allow_override(
                 match_type,
                 pattern,
             )
-            return True
+            return False
 
     overrides.append(
         {
@@ -371,13 +371,19 @@ def merge_permission_allow_rule_into_permissions(
         if not isinstance(overrides, list):
             overrides = []
             perms["approval_overrides"] = overrides
-        _ensure_single_allow_override(
+        added = _ensure_single_allow_override(
             overrides,
             tool_name=tool_name,
             match_type="command",
             pattern=command,
             action="allow",
         )
+        if not added:
+            logger.info(
+                "[PermissionEngine] permission.merge.skip tool=%s reason=approval_override_exists",
+                tool_name,
+            )
+            return cast(PermissionsSection, perms), False
         logger.info(
             "[PermissionEngine] permission.merge.ok tool=%s target=approval_overrides",
             tool_name,
