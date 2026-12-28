@@ -13,6 +13,12 @@ from openjiuwen.core.foundation.llm.schema.message import ToolMessage
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 from openjiuwen.harness.prompts import PromptSection
 from openjiuwen.harness.rails.base import DeepAgentRail
+from openjiuwen.harness.tools.filesystem import (
+    FILE_TOOL_WORKSPACE,
+    WorkspaceFileAccess,
+    _coerce_file_tool_inputs,
+    _resolve_tool_file_path,
+)
 
 
 class OrganizationWorkspaceRail(DeepAgentRail):
@@ -36,8 +42,16 @@ class OrganizationWorkspaceRail(DeepAgentRail):
         self._member_name = member_name
         self._summary_team = summary_team
         self._prompt_builder = None
+        self._reads = {}
 
     def init(self, agent) -> None:
+        if self._manager.shared:
+            backend = self.sys_operation.fs() if self.sys_operation is not None else None
+            if getattr(backend, "supports_conditional_write", False) is not True:
+                raise ValueError(
+                    f"Shared organization workspace for {self._team_id}/{self._member_name} "
+                    "requires a filesystem backend with supports_conditional_write=True."
+                )
         self._prompt_builder = getattr(agent, "system_prompt_builder", None)
         if self._prompt_builder is None:
             return
@@ -61,6 +75,7 @@ class OrganizationWorkspaceRail(DeepAgentRail):
 
     def uninit(self, agent) -> None:
         _ = agent
+        self._reads.clear()
         if self._prompt_builder is not None:
             self._prompt_builder.remove_section("organization_workspace")
         self._prompt_builder = None
@@ -68,15 +83,26 @@ class OrganizationWorkspaceRail(DeepAgentRail):
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         inputs = cast(ToolCallInputs, ctx.inputs)
         tool_name = inputs.tool_name
-        args = inputs.tool_args if isinstance(inputs.tool_args, dict) else {}
-        path = args.get("file_path", "")
-        if not isinstance(path, str) or not self._manager.references_workspace(path):
-            return
+        shared_file = self._manager.shared and (tool_name in self.WRITE_TOOLS or tool_name == "read_file")
         try:
+            args = inputs.tool_args if isinstance(inputs.tool_args, dict) else {}
+            if shared_file:
+                args = _coerce_file_tool_inputs(inputs.tool_args)
+            path = args.get("file_path", "")
+            if not isinstance(path, str) or not path:
+                return
+            if not self._manager.references_workspace(path):
+                if not shared_file:
+                    return
+                path = _resolve_tool_file_path(self.sys_operation, path)
+                if not self._manager.references_workspace(path):
+                    return
             relative = self._manager.relative_path(path)
         except ValueError as exc:
             self._reject(ctx, str(exc))
             return
+        if shared_file:
+            ctx.extra[FILE_TOOL_WORKSPACE] = WorkspaceFileAccess(tool_name, args["file_path"], self._reads)
         if tool_name not in self.WRITE_TOOLS:
             return
         if not self._manager.can_write(
@@ -98,6 +124,7 @@ class OrganizationWorkspaceRail(DeepAgentRail):
             ctx.extra[self._LOCK_KEY] = (relative, holder)
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        ctx.extra.pop(FILE_TOOL_WORKSPACE, None)
         inputs = cast(ToolCallInputs, ctx.inputs)
         lock_info = ctx.extra.pop(self._LOCK_KEY, None)
         try:
@@ -118,6 +145,7 @@ class OrganizationWorkspaceRail(DeepAgentRail):
     async def on_tool_exception(self, ctx: AgentCallbackContext) -> None:
         """Release a file lock when the underlying write tool fails."""
 
+        ctx.extra.pop(FILE_TOOL_WORKSPACE, None)
         lock_info = ctx.extra.pop(self._LOCK_KEY, None)
         if lock_info is not None:
             relative, holder = lock_info
