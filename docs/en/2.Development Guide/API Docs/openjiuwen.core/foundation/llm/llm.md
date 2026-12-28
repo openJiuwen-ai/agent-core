@@ -281,6 +281,8 @@ With `Model.stream(..., stream_events=True)` the chunks also carry typed updates
 
 Each reply keeps the model's output items in `metadata["responses_items"]` (on the message from `invoke`, and on the closing chunk of `stream`). Chat Completions requests and model logs leave the value out.
 
+Later requests send each earlier reply's reasoning back, just before the tool call or text it led to. A sealed copy (`encrypted_content`) goes only to the model that wrote it; elsewhere the readable text goes, in a form the endpoint accepts, and servers not known to take reasoning get nothing. A reasoning request to OpenAI, the ChatGPT login or OpenRouter also asks for a readable summary and the sealed copy, keeping any `reasoning.summary` the caller sets. If the provider refuses a summary the client added, or a sealed copy (one saved under another account, say), the request is sent once more without it (the copy as readable text), and the client remembers that for the model. Token counters count the reasoning sent back. `extensions.responses.reasoning_replay: "off"` stops sending reasoning back and asking for it.
+
 Settings written for Chat Completions are translated:
 
 * **Thinking switches** (`thinking`, `enable_thinking`, `reasoning_effort`, ...) become `reasoning`. The call beats the model config; within each, a `reasoning` dict beats a switch, which beats a `ReasoningConfig`.
