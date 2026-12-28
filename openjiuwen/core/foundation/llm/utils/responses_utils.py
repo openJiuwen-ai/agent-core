@@ -38,7 +38,7 @@ from openjiuwen.core.foundation.llm.utils.responses_items import (
     saved_reply_items,
     sealed_copy_key,
 )
-from openjiuwen.core.foundation.llm.utils.responses_tool_images import tool_image_content
+from openjiuwen.core.foundation.llm.utils.responses_tool_images import agent_image_part, tool_image_content
 from openjiuwen.core.foundation.tool import ToolInfo
 
 if TYPE_CHECKING:
@@ -1652,26 +1652,8 @@ def _input_media_part(part: Any) -> Optional[dict[str, Any]]:
     if part_type in {"input_image", "input_file"}:
         return dict(part)
     if part_type == "image":
-        return _agent_image_part(part)
+        return agent_image_part(part)
     return _input_image_part(part)
-
-
-def _agent_image_part(part: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Convert agent-core's ``{"type": "image", ...}`` part to a Responses ``input_image`` part.
-
-    The image is ``data_url``, or a ``source`` dict of type ``base64`` (``media_type`` and ``data``)
-    or ``url``. Without a usable image the part is dropped.
-    """
-    image_url = part.get("data_url")
-    source = part.get("source")
-    if not image_url and isinstance(source, dict):
-        if source.get("type") == "base64" and source.get("media_type") and source.get("data"):
-            image_url = f"data:{source['media_type']};base64,{source['data']}"
-        elif source.get("type") == "url":
-            image_url = source.get("url")
-    if not isinstance(image_url, str) or not image_url:
-        return None
-    return {"type": "input_image", "image_url": image_url}
 
 
 def _input_image_part(part: Any) -> Optional[dict[str, Any]]:

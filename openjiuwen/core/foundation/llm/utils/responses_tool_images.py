@@ -52,9 +52,16 @@ def tool_image_content(
         if call_id is None:
             kept.append((index, part))
             continue
+        if isinstance(part, dict) and part.get("type") == "image":
+            image = agent_image_part(part)
+            if image is None:
+                kept.append((index, part))
+                continue
+            part = {"type": "image_url", "image_url": image["image_url"]}
         part = _fitted(part, plan.rules.image_limits)
         output = outputs.get(call_id)
-        if output is None:
+        is_note = isinstance(part, dict) and part.get("type") == "text"
+        if output is None or not (is_note or _image_url(part)):
             kept.append((index, part))
             continue
         has_label = kept and kept[-1][0] == index - 1 and _starts_with(kept[-1][1], IMAGE_LABEL_PREFIX)
@@ -86,6 +93,24 @@ def _call_outputs(inputs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         for item in inputs
         if isinstance(item, dict) and item.get("type") == "function_call_output" and item.get("call_id")
     }
+
+
+def agent_image_part(part: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Convert agent-core's ``{"type": "image", ...}`` part to a Responses ``input_image`` part.
+
+    The image is ``data_url``, or a ``source`` dict of type ``base64`` (``media_type`` and ``data``)
+    or ``url``. Without a usable image the part is dropped.
+    """
+    image_url = part.get("data_url")
+    source = part.get("source")
+    if not image_url and isinstance(source, dict):
+        if source.get("type") == "base64" and source.get("media_type") and source.get("data"):
+            image_url = f"data:{source['media_type']};base64,{source['data']}"
+        elif source.get("type") == "url":
+            image_url = source.get("url")
+    if not isinstance(image_url, str) or not image_url:
+        return None
+    return {"type": "input_image", "image_url": image_url}
 
 
 def _fitted(part: Any, limits: Optional[ImageLimits]) -> Any:

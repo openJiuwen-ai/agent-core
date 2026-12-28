@@ -27,6 +27,7 @@ from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.utils import image_fit
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_plan
+from openjiuwen.core.foundation.tool.attachments import make_tool_image
 from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body
 from tests.unit_tests.fixtures.fake_llm_servers import fake_model_server  # noqa: F401  (a fixture)
 
@@ -98,12 +99,29 @@ def test_tool_images_go_inside_their_call_output_where_the_rules_allow_it(row, p
     assert _input(row, messages, placement)[1:] == expected
 
 
+@pytest.mark.parametrize(
+    "part",
+    [
+        pytest.param(make_tool_image(_PNG), id="tool-helper"),
+        pytest.param(
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _PNG.partition(",")[2]}},
+            id="base64-source",
+        ),
+        pytest.param({"type": "image", "source": {"type": "url", "url": _PNG}}, id="url-source"),
+    ],
+)
+def test_native_tool_image_reaches_its_call_output(part):
+    pictures = _PICTURES.model_copy(update={"content": [_PICTURES.content[0], part]})
+    assert _input("openai", [*_HISTORY[:-1], pictures])[1:] == _INSIDE
+
+
 @pytest.mark.parametrize("row", ["openai", "chatgpt"])
-def test_openai_rows_shrink_a_tool_image_to_a_1750_side(row):
+@pytest.mark.parametrize("native", [False, True])
+def test_openai_rows_shrink_a_tool_image_to_a_1750_side(row, native):
     buffer = io.BytesIO()
     Image.new("RGB", (3000, 1000), (10, 120, 200)).save(buffer, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
-    wide = {"type": "image_url", "image_url": {"url": url}}
+    wide = make_tool_image(url) if native else {"type": "image_url", "image_url": {"url": url}}
     messages = [
         UserMessage(content="Take a picture."),
         AssistantMessage(content="", tool_calls=[_CALL]),
