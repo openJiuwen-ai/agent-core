@@ -3,6 +3,7 @@
 
 """Task management tools: create, view, update, submit, claim, and complete."""
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from openjiuwen.agent_teams.message_template import task_links, unblocked_lines, upstream_lines
@@ -2263,7 +2264,14 @@ class MemberCompleteTaskTool(TeamTool):
     caller picks the ``desc_key`` instead of the class.
     """
 
-    def __init__(self, task_manager: TeamTaskManager, t: Translator, *, desc_key: str = "member_complete_task"):
+    def __init__(
+        self,
+        task_manager: TeamTaskManager,
+        t: Translator,
+        *,
+        desc_key: str = "member_complete_task",
+        team_outputs_dir: str | None = None,
+    ):
         super().__init__(
             ToolCard(
                 id="team.member_complete_task",
@@ -2272,6 +2280,11 @@ class MemberCompleteTaskTool(TeamTool):
             )
         )
         self.task_manager = task_manager
+        self.team_outputs_dir = (
+            team_outputs_dir.strip()
+            if isinstance(team_outputs_dir, str) and team_outputs_dir.strip()
+            else None
+        )
         self.card.input_params = {
             "type": "object",
             "properties": {
@@ -2286,6 +2299,11 @@ class MemberCompleteTaskTool(TeamTool):
                 "note": {
                     "type": "string",
                     "description": t("member_complete_task", "note"),
+                },
+                "artifacts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": t("member_complete_task", "artifacts"),
                 },
             },
             "required": ["task_id"],
@@ -2321,6 +2339,9 @@ class MemberCompleteTaskTool(TeamTool):
 
         summary = (inputs.get("summary") or "").strip() or None
         note = (inputs.get("note") or "").strip() or None
+        artifact_error = self._validate_artifacts(inputs.get("artifacts"))
+        if artifact_error:
+            return ToolOutput(success=False, error=artifact_error)
         try:
             result = await self.task_manager.complete(task_id=task_id, summary=summary, note=note)
         except Exception as e:
@@ -2345,6 +2366,41 @@ class MemberCompleteTaskTool(TeamTool):
                 "status": outcome,
             },
         )
+
+    def _validate_artifacts(self, artifacts: Any) -> str | None:
+        """Validate declared deliverables before the task can complete."""
+        if artifacts is None:
+            return None
+        if not isinstance(artifacts, list) or not artifacts:
+            return "Artifact validation failed: 'artifacts' must be a non-empty list of paths"
+        if not self.team_outputs_dir:
+            return (
+                "Artifact validation failed: team outputs directory is not configured; "
+                "cannot verify deliverables"
+            )
+        root = Path(self.team_outputs_dir).expanduser().resolve(strict=False)
+        errors: list[str] = []
+        for raw in artifacts:
+            if not isinstance(raw, str) or not raw.strip():
+                errors.append("empty artifact path")
+                continue
+            value = raw.strip()
+            candidate = Path(value).expanduser()
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                errors.append(f"{value}: file does not exist or is unreadable")
+                continue
+            if not resolved.is_relative_to(root):
+                errors.append(f"{value}: outside team outputs directory ({root})")
+                continue
+            if not resolved.is_file():
+                errors.append(f"{value}: not a regular file")
+        if errors:
+            return "Artifact validation failed: " + "; ".join(errors)
+        return None
 
     def render_for_llm(self, output: ToolOutput) -> str:
         if not output.success:

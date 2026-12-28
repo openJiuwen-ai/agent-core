@@ -283,3 +283,67 @@ async def test_view_task_get_shows_summary_and_note(caller_task_manager):
 
     assert "Summary: short" in text
     assert "Note: long" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_artifacts_must_exist_inside_team_outputs(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    report = outputs / "report.md"
+    report.write_text("verified", encoding="utf-8")
+    task = await caller_task_manager.add(title="With artifact", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": ["report.md"]})
+
+    assert result.success, result.error
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.COMPLETED.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_missing_artifact_rejects_completion(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    task = await caller_task_manager.add(title="Missing artifact", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": ["report.md"]})
+
+    assert not result.success
+    assert "Artifact validation failed" in (result.error or "")
+    assert "report.md" in (result.error or "")
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.IN_PROGRESS.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_artifact_outside_team_outputs_rejects_completion(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret", encoding="utf-8")
+    task = await caller_task_manager.add(title="Outside artifact", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": [str(outside)]})
+
+    assert not result.success
+    assert "outside team outputs directory" in (result.error or "")
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.IN_PROGRESS.value

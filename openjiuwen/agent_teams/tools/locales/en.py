@@ -629,6 +629,10 @@ STRINGS: dict[str, str] = {
         "Full completion detail: artifact paths, key decisions or follow-ups the team should know about; "
         "reviewers and view_task(action='note') read it in full"
     ),
+    "member_complete_task.artifacts": (
+        "Deliverable paths that must already exist inside the team outputs directory; "
+        "completion is rejected when any path is missing or outside that directory"
+    ),
     # ===== verify_task ========================================================
     # verify_task._desc lives in descs/en/task/verify_task.md
     "verify_task.task_id": "ID of the task to verify (must be a task assigned to you to review, currently in_review)",

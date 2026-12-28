@@ -457,6 +457,7 @@ STRINGS: dict[str, str] = {
         "一句话完成摘要：交付了什么、主产物在哪；用于 leader 摘要与下游上游列表；交付物本身很短（一句话、一个数字、一个结论）时直接写进摘要，别只写文件路径"
     ),
     "member_complete_task.note": "完整的完成详情：产物路径、关键决策或后续注意事项；校验者与 view_task(action='note') 读取全文",
+    "member_complete_task.artifacts": "本次交付的产物路径列表（必须已存在于团队共享产物目录内）；任一文件缺失或越界时拒绝完成",
     # ===== verify_task ========================================================
     # verify_task._desc lives in descs/cn/task/verify_task.md
     "verify_task.task_id": "要验证的任务 ID（必须是指派给你验证、当前处于 in_review 的任务）",
