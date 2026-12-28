@@ -102,6 +102,8 @@ class TeamWorkspaceManager:
         # Local lock state (LOCAL mode, or leader's authority in DISTRIBUTED)
         self._locks: dict[str, WorkspaceFileLock] = {}
         self._lock_mutex = asyncio.Lock()
+        # Git has a single working-tree index shared by every member.
+        self._git_mutex = asyncio.Lock()
 
         # Distributed coordination (Phase 3)
         self._messager = messager
@@ -534,28 +536,32 @@ class TeamWorkspaceManager:
         if not self.config.version_control:
             return None
 
-        await _run_git(["add", relative_path], cwd=self.workspace_path)
+        # Serialize add/check/commit (and the distributed push that follows) so
+        # concurrent writers on different files cannot commit each other's
+        # staged content through the shared Git index.
+        async with self._git_mutex:
+            await _run_git(["add", relative_path], cwd=self.workspace_path)
 
-        status = await _run_git(["diff", "--cached", "--quiet"], cwd=self.workspace_path)
-        if status.ok:
-            return None  # Nothing staged
+            status = await _run_git(["diff", "--cached", "--quiet"], cwd=self.workspace_path)
+            if status.ok:
+                return None  # Nothing staged
 
-        msg = f"[{member_name}] Update {relative_path}"
-        result = await _run_git(["commit", "-m", msg], cwd=self.workspace_path)
-        if not result.ok:
-            return None
+            msg = f"[{member_name}] Update {relative_path}"
+            result = await _run_git(["commit", "-m", msg], cwd=self.workspace_path)
+            if not result.ok:
+                return None
 
-        sha = await rev_parse("HEAD", self.workspace_path)
+            sha = await rev_parse("HEAD", self.workspace_path)
 
-        if self.mode == WorkspaceMode.DISTRIBUTED:
-            pushed = await self.push()
-            if not pushed:
-                await self.pull()
-                retry = await self.push()
-                if not retry:
-                    team_logger.error("Workspace push failed after retry for %s", relative_path)
+            if self.mode == WorkspaceMode.DISTRIBUTED:
+                pushed = await self.push()
+                if not pushed:
+                    await self.pull()
+                    retry = await self.push()
+                    if not retry:
+                        team_logger.error("Workspace push failed after retry for %s", relative_path)
 
-        return sha
+            return sha
 
     async def get_history(self, relative_path: str, limit: int = 10) -> list[dict]:
         """Get version history for a file.

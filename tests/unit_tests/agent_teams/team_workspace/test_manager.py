@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import os
 from types import SimpleNamespace
@@ -326,6 +327,53 @@ async def test_auto_commit_noop_when_version_control_disabled(monkeypatch, tmp_p
 
     assert sha is None
     assert recorder.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_concurrent_auto_commit_serializes_shared_git_index(monkeypatch, tmp_path):
+    staged: set[str] = set()
+    commits: list[tuple[str, list[str]]] = []
+    active = 0
+    max_active = 0
+
+    async def fake_run_git(args, *, cwd=None, check=False):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            if args[0] == "add":
+                await asyncio.sleep(0.01)
+                staged.add(args[1])
+            elif args[0] == "diff":
+                await asyncio.sleep(0)
+                return SimpleNamespace(ok=not staged, stdout="", stderr="", returncode=0)
+            elif args[0] == "commit":
+                commits.append((args[2], sorted(staged)))
+                staged.clear()
+            return SimpleNamespace(ok=True, stdout="", stderr="", returncode=0)
+        finally:
+            active -= 1
+
+    async def fake_rev_parse(*_args, **_kwargs):
+        return f"sha-{len(commits)}"
+
+    monkeypatch.setattr("openjiuwen.agent_teams.team_workspace.manager._run_git", fake_run_git)
+    monkeypatch.setattr("openjiuwen.agent_teams.team_workspace.manager.rev_parse", fake_rev_parse)
+    manager = _make_manager(tmp_path)
+
+    first, second = await asyncio.gather(
+        manager.auto_commit("artifacts/code/a.py", "alice"),
+        manager.auto_commit("artifacts/code/b.py", "bob"),
+    )
+
+    assert first and second and first != second
+    assert max_active == 1
+    assert sorted(files[0] for _, files in commits) == [
+        "artifacts/code/a.py",
+        "artifacts/code/b.py",
+    ]
+    assert all(len(files) == 1 for _, files in commits)
 
 
 @pytest.mark.asyncio
