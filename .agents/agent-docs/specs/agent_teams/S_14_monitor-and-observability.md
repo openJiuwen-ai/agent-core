@@ -18,8 +18,8 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/monitor/`、`openjiuwen/agent_teams/observability/`（agent 层 span 在 `openjiuwen/harness/observability/`） |
-| 最近一次修订日期 | 2026-12-25 |
-| 关联 feature | F_09_team-stream-logging.md、F_37_observability-otel-trace.md、F_83_agent-tier-rail-split.md、F_110_genai-semconv-canonicalization.md、B_01_team-root-adopts-foreign-session-root.md、F_112_harness-protocol-trajectory-observation.md、F_124_monitor-message-template-meta.md、F_20261103_0928_model-group-routed-model.md、B_20261105_0911_swarmflow-thirdparty-trajectory.md |
+| 最近一次修订日期 | 2026-12-28 |
+| 关联 feature | F_09_team-stream-logging.md、F_37_observability-otel-trace.md、F_83_agent-tier-rail-split.md、F_110_genai-semconv-canonicalization.md、B_01_team-root-adopts-foreign-session-root.md、F_112_harness-protocol-trajectory-observation.md、F_124_monitor-message-template-meta.md、F_20261103_0928_model-group-routed-model.md、B_20261105_0911_swarmflow-thirdparty-trajectory.md、B_20261225_1355_team-turn-root-request-id-adx-identity.md |
 
 ## 范围 / 边界
 
@@ -316,6 +316,15 @@ flush / close**，**不走 `team_logger`**。
   root、agent、tool、LLM 与 trajectory context span 复制）；LLM span 的
   `openjiuwen.request.id` 保留 call id 兼容语义并另写 `openjiuwen.llm.request.id`；
   host route 的 `user_id` 透传为 `enduser.id`。
+
+#### 宿主请求身份输入契约
+
+宿主在 `RunContext.extra["jiuwenswarm.session_messaging_route.v1"]` 中提供当前用户轮次的
+session messaging route（`span_context.SESSION_MESSAGING_ROUTE_EXTRA_KEY`），字段为
+`session_id`、`request_id`、`user_id`。该键名是跨仓库宿主输入契约，不是可省略的内部实现细节；
+宿主必须使用该键传入请求身份。缺失或格式不合法时按无身份处理，不回退、不继承上一轮身份。
+解析后的身份仅用于写入 Team root 及其成员 agent / tool / LLM / event / trajectory context span
+的输出属性。
 
 #### 三方 Harness 的 Swarmflow 轨迹归属
 

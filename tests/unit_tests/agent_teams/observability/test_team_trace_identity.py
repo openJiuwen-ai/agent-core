@@ -145,6 +145,19 @@ def test_finalize_does_not_close_another_teams_session_root(
     assert not root.is_recording()
 
 
+def test_finalize_trace_accepts_non_recording_expected_span(
+    exporter: InMemorySpanExporter,
+) -> None:
+    from opentelemetry.trace import INVALID_SPAN_CONTEXT, NonRecordingSpan
+
+    span = NonRecordingSpan(INVALID_SPAN_CONTEXT)
+    assert (
+        finalize_trace("alpha", session_id="session-non-recording", expected_span=span)
+        is span
+    )
+    assert get_session_root_span("session-non-recording") is None
+
+
 def test_team_root_without_route_does_not_inherit_a_previous_turn(
     exporter: InMemorySpanExporter,
 ) -> None:
