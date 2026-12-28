@@ -31,6 +31,8 @@ migration_sha256: 645fc205235240ee0b12edf1e3ca7290e76affb99726bfa60da4a08c0f5a07
 
 # 调度模式 runtime + 评审投票
 
+[SDD-0015](../designs/proposals/D_20260820_agent-team-scheduled-dispatch/design.md) 在调度模式演进表中追溯了本次变更（提交 `fd5c5c33e`）。
+
 ## 元信息
 
 | 项 | 值 |

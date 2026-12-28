@@ -31,6 +31,8 @@ migration_sha256: ec6a65614e3565e6605e1f67c9dc3fe18d0661554edc20f857a94c9ae6c211
 
 # Session 文件数据存储（message/task 正文外置）
 
+[SDD-0011](../designs/archive/D_20260812_evolvable-team-workspace/design.md) 的块 B 说明了本文所用的 `SessionFileStore`、文件占位符与 DAO 透明解引用。
+
 ## 元信息
 
 | 项 | 值 |

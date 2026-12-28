@@ -31,6 +31,8 @@ migration_sha256: d8f4524e3aa3527fdf53a3b8520efb1546e9269252434e871846419fbd105f
 
 # IntelliRouter Allocation Strategy
 
+[SDD-0019](../designs/proposals/D_20260914_team-model-group/design.md) 在模型组适配中沿用了本文记录的分配器（提交 `a6d987578`）。
+
 ## 元信息
 
 | 项 | 值 |

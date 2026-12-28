@@ -31,6 +31,8 @@ migration_sha256: 509a495c05b2f01c307884920c85c874a58ef3d6d1c45614f0936116175454
 
 # GenAI 工具 Span 标准化
 
+提交 `e305880af` 同时更新了工具 span 命名和观测链路。变更背景见 [SDD-0022](../designs/proposals/D_20260915_trajectory-observability-framework/design.md)，对下游投影的影响见 [SDD-0024](../designs/proposals/D_20260915_trajectory-projection-evolution-rl/design.md)。
+
 ## 元信息
 
 | 项 | 值 |

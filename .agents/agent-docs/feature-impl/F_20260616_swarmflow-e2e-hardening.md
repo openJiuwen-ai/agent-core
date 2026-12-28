@@ -31,6 +31,8 @@ migration_sha256: 601d7895b70bef1ee6311f1f22493ad2ec32ec644d52ccb27507cc9395124c
 
 # Swarmflow 端到端验证与四项健壮性修复
 
+后续归档的 [SDD-0004](../designs/archive/D_20260616_swarmflow-nested-workflow-and-hardening/design.md) 将本文列为原始特性记录。
+
 ## 元信息
 
 | 项 | 值 |

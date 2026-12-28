@@ -31,6 +31,8 @@ migration_sha256: 7b1a492fca2ce1ea9796392cc787815a1f25ec2ea7b26be297ec089a81074f
 
 # F_37: Observability OTel Trace
 
+后续的轨迹观测框架设计 [SDD-0022](../designs/proposals/D_20260915_trajectory-observability-framework/design.md) 引用了本文。
+
 > 当前 GenAI 属性契约已由
 > [F_110_genai-semconv-canonicalization.md](F_20260903_genai-semconv-canonicalization.md)
 > 取代。本文件保留最初落地时的历史设计背景，其中旧 `gen_ai.*` 名称不再是当前写入契约。
