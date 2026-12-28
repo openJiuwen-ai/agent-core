@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from openjiuwen.core.foundation.llm.utils.responses_plan import ResponsesRequestPlan
 
 # The texts ReActAgent writes around tool images.
-_IMAGE_LABEL_PREFIX = "Image loaded from "
+IMAGE_LABEL_PREFIX = "Image loaded from "
 _IMAGES_SUMMARY_PREFIX = "Images loaded by tool results:"
 
 
@@ -57,7 +57,7 @@ def tool_image_content(
         if output is None:
             kept.append((index, part))
             continue
-        has_label = kept and kept[-1][0] == index - 1 and _starts_with(kept[-1][1], _IMAGE_LABEL_PREFIX)
+        has_label = kept and kept[-1][0] == index - 1 and _starts_with(kept[-1][1], IMAGE_LABEL_PREFIX)
         _add_to_output(output, kept.pop()[1] if has_label else None, part)
         moved = True
     parts = [part for _, part in kept if not (moved and _starts_with(part, _IMAGES_SUMMARY_PREFIX))]

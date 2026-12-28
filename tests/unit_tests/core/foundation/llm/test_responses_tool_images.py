@@ -25,6 +25,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client im
 from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.utils import image_fit
+from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_plan
 from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body
 from tests.unit_tests.fixtures.fake_llm_servers import fake_model_server  # noqa: F401  (a fixture)
@@ -177,6 +178,19 @@ def _model(client: str) -> Model:
 def _layout(body: dict[str, Any]) -> str:
     outputs = [item for item in body["input"] if item.get("type") == "function_call_output"]
     return "inside" if any(isinstance(item["output"], list) for item in outputs) else "separate"
+
+
+def test_retry_keeps_tool_text_when_the_image_has_no_label():
+    image = {"type": "input_image", "image_url": _PNG}
+    output = [{"type": "input_text", "text": "Picture taken."}, image]
+    item = {"type": "function_call_output", "call_id": "call_1", "output": output}
+
+    retry = RequestParameterFallback._with_tool_images_separate({"input": [item]})
+
+    assert retry["input"] == [
+        {"type": "function_call_output", "call_id": "call_1", "output": "Picture taken."},
+        {"role": "user", "content": [image]},
+    ]
 
 
 @pytest.mark.asyncio

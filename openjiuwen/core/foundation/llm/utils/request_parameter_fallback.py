@@ -14,6 +14,7 @@ from typing import Any, Optional
 from openjiuwen.core.common.logging import LogEventType, llm_logger
 from openjiuwen.core.foundation.llm.reasoning import reasoning_request_controls
 from openjiuwen.core.foundation.llm.request_context import is_disabled_thinking_fallback_allowed
+from openjiuwen.core.foundation.llm.utils.responses_tool_images import IMAGE_LABEL_PREFIX
 
 
 _DISABLED_THINKING_TYPES = {"disabled"}
@@ -530,8 +531,11 @@ class RequestParameterFallback:
                     (index for index, part in enumerate(parts) if part.get("type") in _TOOL_OUTPUT_MEDIA_TYPES),
                     len(parts),
                 )
-                if 0 < first_media < len(parts) and parts[first_media - 1].get("type") == "input_text":
-                    first_media -= 1  # the label of the first image goes with it
+                if 0 < first_media < len(parts):
+                    previous = parts[first_media - 1]
+                    label = str(previous.get("text") or "")
+                    if previous.get("type") == "input_text" and label.startswith(IMAGE_LABEL_PREFIX):
+                        first_media -= 1
                 text = "\n".join(str(part.get("text") or "") for part in parts[:first_media])
                 converted.append({**item, "output": text})
                 moved.extend(dict(part) for part in parts[first_media:])
