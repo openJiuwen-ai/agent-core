@@ -10,6 +10,7 @@ import inspect
 import json
 import math
 import os
+import threading
 import time
 import uuid
 from contextlib import aclosing, nullcontext
@@ -62,6 +63,7 @@ except Exception:  # pragma: no cover - browser runtime is optional here
 DEFAULT_SUBAGENT_TASK_TIMEOUT_S = 720.0
 EXECUTION_DEADLINE_STATE_KEY = "__subagent_execution_deadline_at__"
 BROWSER_PARENT_QUERY_STATE_KEY = "__browser_parent_user_query__"
+BROWSER_PARENT_TURN_STATE_KEY = "__browser_parent_turn_id__"
 # Operators raise the budget for long desktop/browser work without a code
 # change; a value that does not parse as a positive number keeps the default.
 SUBAGENT_TASK_TIMEOUT_ENV = "OPENJIUWEN_SUBAGENT_TASK_TIMEOUT_S"
@@ -184,7 +186,6 @@ class _BrowserQueryContext:
     """State shared by one initial browser delegation and its focused resume."""
 
     record: dict[str, Any]
-    key: tuple[str, str]
     task_description: Any
     resume_task_id: str
     early_output: ToolOutput | None = None
@@ -210,6 +211,11 @@ class TaskTool(Tool):
     final output after task completion.
     """
 
+    # A checkpoint describes past dispatch, not ownership of a live browser.
+    # Share only live query IDs across rebuilt tools in this process.
+    _active_browser_queries: dict[str, str] = {}
+    _browser_dispatch_lock = threading.Lock()
+
     def __init__(
         self,
         card: ToolCard,
@@ -228,7 +234,6 @@ class TaskTool(Tool):
         super().__init__(card)
         self.parent_agent = parent_agent
         self.language = language
-        self._active_browser_queries: set[tuple[str, str]] = set()
         self.set_allowed_subagent_types(allowed_subagent_types)
 
     @property
@@ -334,10 +339,13 @@ class TaskTool(Tool):
         return data
 
     @staticmethod
-    def _browser_query_id(parent_session_id: str, task_description: Any) -> str:
+    def _browser_turn_id(session: Session) -> str:
         invocation_id = str(current_usage_invocation_id() or "").strip()
-        if invocation_id:
-            return invocation_id[:128]
+        return (invocation_id or str(session.get_state(BROWSER_PARENT_TURN_STATE_KEY) or "").strip())[:128]
+
+    @staticmethod
+    def _fallback_browser_query_id(parent_session_id: str, task_description: Any) -> str:
+        # Preserve the IDs of direct SDK calls made without a parent rail.
         fallback = f"{parent_session_id}\x1f{str(task_description or '').strip()}"
         return f"fallback-{hashlib.sha256(fallback.encode('utf-8')).hexdigest()[:20]}"
 
@@ -382,9 +390,9 @@ class TaskTool(Tool):
         resume_id = str(inputs.get("resume_task_id") or "").strip()
         session = get_current_session()
         if isinstance(session, Session):
-            turn_id = self._browser_query_id(session.get_session_id(), task)
             _, record = self._find_browser_query_record(
-                self._load_browser_query_records(session), turn_id, task, resume_id,
+                self._load_browser_query_records(session), self._browser_turn_id(session), task, resume_id,
+                parent_session_id=session.get_session_id(),
             )
             now = time.time()
             if record and record.get("deadline_at"):
@@ -473,6 +481,8 @@ class TaskTool(Tool):
         turn_id: str,
         task_description: Any,
         resume_task_id: str,
+        *,
+        parent_session_id: str,
     ) -> tuple[str, dict[str, Any] | None]:
         """Resolve identity only. A sibling's recovery limits never define this task's budget."""
         if resume_task_id:
@@ -480,6 +490,10 @@ class TaskTool(Tool):
                 if record.get("sub_session_id") == resume_task_id:
                     return key, record
             return turn_id, None
+
+        if not turn_id:
+            query_id = cls._fallback_browser_query_id(parent_session_id, task_description)
+            return query_id, records.get(query_id)
 
         first = records.get(turn_id)
         task = str(task_description or "").strip()
@@ -490,21 +504,6 @@ class TaskTool(Tool):
         digest = hashlib.sha256(task.encode("utf-8", errors="surrogatepass")).hexdigest()[:20]
         task_id = cls._browser_task_prefix(turn_id) + digest
         return task_id, records.get(task_id)
-
-    def _active_browser_query_id(
-        self, parent_session_id: str, records: dict[str, dict[str, Any]],
-    ) -> str | None:
-        # The shared browser is busy even when there is no usage invocation
-        # and the fallback IDs for two descriptions are different.
-        for session_id, active_id in self._active_browser_queries:
-            if session_id == parent_session_id:
-                return active_id
-        # A rebuilt TaskTool may share the session but not the in-memory set.
-        now = time.time()
-        for key, record in records.items():
-            if record.get("status") == "running" and float(record.get("deadline_at") or 0) > now:
-                return key
-        return None
 
     @staticmethod
     def _focused_browser_resume_task(record: dict[str, Any], repair_instruction: str = "") -> str:
@@ -729,7 +728,7 @@ class TaskTool(Tool):
         requested_resume_id: str,
     ) -> _BrowserQueryContext:
         records = self._load_browser_query_records(parent_session)
-        active_id = self._active_browser_query_id(parent_session_id, records)
+        active_id = self._active_browser_queries.get(parent_session_id)
         if active_id:
             active_query = records.get(active_id) or {
                 "query_id": active_id,
@@ -738,7 +737,6 @@ class TaskTool(Tool):
             }
             return _BrowserQueryContext(
                 active_query,
-                (parent_session_id, active_id),
                 task_description,
                 requested_resume_id,
                 self._existing_browser_query_output(
@@ -747,11 +745,11 @@ class TaskTool(Tool):
                 ),
             )
 
-        turn_id = self._browser_query_id(parent_session_id, task_description)
+        turn_id = self._browser_turn_id(parent_session)
         query_id, existing_query = self._find_browser_query_record(
             records, turn_id, task_description, requested_resume_id,
+            parent_session_id=parent_session_id,
         )
-        key = (parent_session_id, query_id)
         outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
         if existing_query is None:
             if requested_resume_id:
@@ -759,15 +757,19 @@ class TaskTool(Tool):
                     StatusCode.TOOL_TASK_TOOL_INVOKED,
                     reason="resume_task_id has no browser query state in this parent session",
                 )
-            # A new description must never implicitly resume a different task,
-            # even if that task has writes requiring reconciliation.
-            prefix = self._browser_task_prefix(turn_id)
+            # Without any turn signal, only this parent's direct SDK calls
+            # share the fallback write boundary. Their task IDs remain distinct.
+            prefix = self._browser_task_prefix(turn_id) if turn_id else ""
             for old_id, prior in records.items():
-                if (old_id == turn_id or old_id.startswith(prefix)) and self._has_browser_write_risk(prior):
+                if turn_id:
+                    same_turn = old_id == turn_id or old_id.startswith(prefix)
+                else:
+                    same_turn = old_id == self._fallback_browser_query_id(parent_session_id, prior.get("original_task"))
+                if same_turn and self._has_browser_write_risk(prior):
                     if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
                         prior["deadline_at"] = min(float(prior.get("deadline_at") or 0), outer_deadline)
                     return _BrowserQueryContext(
-                        prior, (parent_session_id, old_id), task_description, "",
+                        prior, task_description, "",
                         self._existing_browser_query_output(
                             prior, code="browser_query_resume_not_allowed",
                             blocked_by_write=True,
@@ -790,11 +792,10 @@ class TaskTool(Tool):
                 "original_user_goal": str(parent_session.get_state(BROWSER_PARENT_QUERY_STATE_KEY) or task_description),
                 "updated_at": started_at,
             }
-            return _BrowserQueryContext(record, key, task_description, "")
+            return _BrowserQueryContext(record, task_description, "")
 
         query = _BrowserQueryContext(
             record=existing_query,
-            key=key,
             task_description=task_description,
             resume_task_id=requested_resume_id,
         )
@@ -819,29 +820,18 @@ class TaskTool(Tool):
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
                 reason="resume_task_id does not match the active browser query",
             )
-        browser_result = existing_query.get("browser_result")
-        browser_result = browser_result if isinstance(browser_result, dict) else {}
-        if not browser_result and str(existing_query.get("status") or "") == "running":
-            code = "browser_query_already_running"
-            if float(existing_query.get("deadline_at") or 0.0) <= time.time():
-                self._set_browser_query_failure(
-                    parent_session,
-                    existing_query,
-                    "browser_query_deadline_expired",
-                )
-                code = "browser_query_resume_not_allowed"
-            return _BrowserQueryContext(
-                existing_query,
-                query.key,
-                query.task_description,
-                stored_resume_id,
-                self._existing_browser_query_output(existing_query, code=code),
+        if existing_query.get("status") == "running":
+            # No live owner was found. Keep any prior evidence, but never
+            # automatically replay an interrupted query from a checkpoint.
+            expired = float(existing_query.get("deadline_at") or 0) <= time.time()
+            self._set_browser_query_failure(
+                parent_session, existing_query,
+                "browser_query_deadline_expired" if expired else "browser_subagent_cancelled",
             )
 
         if self._browser_resume_denial(existing_query, explicit=bool(requested_resume_id)):
             return _BrowserQueryContext(
                 existing_query,
-                query.key,
                 query.task_description,
                 stored_resume_id,
                 self._existing_browser_query_output(
@@ -858,7 +848,6 @@ class TaskTool(Tool):
         )
         return _BrowserQueryContext(
             existing_query,
-            query.key,
             self._focused_browser_resume_task(existing_query, str(query.task_description)),
             stored_resume_id,
         )
@@ -942,7 +931,6 @@ class TaskTool(Tool):
                     browser_query.record,
                     "browser_subagent_creation_failed",
                 )
-                self._active_browser_queries.discard(browser_query.key)
             logger.error(f"[TaskTool] Subagent creation failed: type={normalized_type}, error={exc}")
             raise build_error(
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
@@ -1353,8 +1341,6 @@ class TaskTool(Tool):
                     try:
                         await cleanup_subagent_task_resources(subagent)
                     finally:
-                        if browser_query is not None:
-                            self._active_browser_queries.discard(browser_query.key)
                         try:
                             if child_session is not None and affinity_enabled:
                                 await kv_cache_subagent_lifecycle.finish_subagent(
@@ -1401,25 +1387,45 @@ class TaskTool(Tool):
 
         normalized_type, task_description, resume_task_id, browser_capabilities = self._parse_invocation_inputs(inputs)
         runtime_parent_session_id = parent_session.get_session_id()
-        affinity_enabled = kv_cache_subagent_lifecycle.affinity_enabled(self.parent_agent)
-        parent_cache_id = runtime_parent_session_id
-        if affinity_enabled:
-            parent_cache_id = kv_cache_subagent_lifecycle.resolve_subagent_parent_cache_id(parent_session)
         browser_query: _BrowserQueryContext | None = None
         if normalized_type == "browser_agent":
-            browser_query = self._prepare_browser_query(
-                parent_session,
-                runtime_parent_session_id,
-                task_description,
-                resume_task_id,
-            )
-            if browser_query.early_output is not None:
-                return browser_query.early_output
+            # Reserve synchronously, before creating the child. Never hold
+            # the registry lock across an await or during browser execution.
+            with self._browser_dispatch_lock:
+                browser_query = self._prepare_browser_query(
+                    parent_session, runtime_parent_session_id, task_description, resume_task_id,
+                )
+                if browser_query.early_output is not None:
+                    return browser_query.early_output
+                self._active_browser_queries[runtime_parent_session_id] = browser_query.record["query_id"]
             task_description = browser_query.task_description
             resume_task_id = browser_query.resume_task_id
         elif normalized_type == "cua_agent" and resume_task_id:
             task_description = self._focused_cua_resume_task(parent_session, resume_task_id, task_description)
 
+        try:
+            return await self._dispatch_task(
+                parent_session, normalized_type, task_description, resume_task_id, browser_capabilities, browser_query,
+            )
+        finally:
+            if browser_query is not None:
+                with self._browser_dispatch_lock:
+                    self._active_browser_queries.pop(runtime_parent_session_id, None)
+
+    async def _dispatch_task(
+        self,
+        parent_session: Session,
+        normalized_type: str,
+        task_description: Any,
+        resume_task_id: str,
+        browser_capabilities: Optional[List[str]],
+        browser_query: _BrowserQueryContext | None,
+    ) -> ToolOutput:
+        runtime_parent_session_id = parent_session.get_session_id()
+        affinity_enabled = kv_cache_subagent_lifecycle.affinity_enabled(self.parent_agent)
+        parent_cache_id = runtime_parent_session_id
+        if affinity_enabled:
+            parent_cache_id = kv_cache_subagent_lifecycle.resolve_subagent_parent_cache_id(parent_session)
         try:
             sub_session_id = self._build_sub_session_id(
                 runtime_parent_session_id,
@@ -1440,7 +1446,6 @@ class TaskTool(Tool):
         if browser_query is not None:
             browser_query.record["sub_session_id"] = sub_session_id
             self._save_browser_query_record(parent_session, browser_query.record)
-            self._active_browser_queries.add(browser_query.key)
         logger.info(
             f"[TaskTool] Creating subagent: {normalized_type}, "
             f"runtime_parent_session={runtime_parent_session_id}, "
