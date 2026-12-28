@@ -232,3 +232,31 @@ async def test_after_react_iteration_snapshots_when_config_is_unresolved(env):
     await rail.after_react_iteration(ctx)
 
     assert session.get_state(STEP_TODO_SNAPSHOT_KEY) == {"exists": True, "content": '{"todos": [3]}'}
+
+
+@pytest.mark.asyncio
+async def test_rollback_invalidates_cached_todo_snapshot(env):
+    """Rolling todo.json back to the last step must not publish an ahead cached snapshot."""
+    import json
+    from unittest.mock import AsyncMock
+
+    rail, session, ctx, todo_path = env
+    stale = {"revision": "r-ahead", "todos": [{"id": "a", "content": "Ahead", "status": "pending"}]}
+    rolled = {"revision": "r-old", "todos": [{"id": "a", "content": "Old", "status": "pending"}]}
+    session.update_state({
+        STEP_TODO_SNAPSHOT_KEY: {"exists": True, "content": json.dumps(rolled)},
+        "task_planning_todo_snapshot": {"cached": True, "snapshot": stale},
+    })
+    _todo_file(todo_path).write_text(json.dumps(stale), encoding="utf-8")
+    session.peek_agent_step_resume = lambda: StepResume(iteration=2, query="q")
+    tool = rail.tools[0]
+    tool.load_snapshot = AsyncMock(return_value=rolled)
+    manager = SimpleNamespace(add_section=AsyncMock(), clear_section=AsyncMock())
+    ctx.agent = SimpleNamespace(prompt_attachment_manager=manager)
+
+    await rail.before_invoke(ctx)
+    await rail.before_model_call(ctx)
+
+    assert tool.load_snapshot.await_count == 1
+    manager.add_section.assert_awaited_once()
+    assert json.loads(manager.add_section.await_args.kwargs["content"]) == rolled

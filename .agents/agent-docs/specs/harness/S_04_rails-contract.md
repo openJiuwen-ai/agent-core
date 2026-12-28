@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/rails/` |
-| 最近一次修订日期 | 2026-12-21 |
+| 最近一次修订日期 | 2026-12-28 |
 | 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md`、`F_20261124_1707_checkpoint-step-resume-develop.md` |
 
 ## 范围 / 边界
@@ -207,6 +207,11 @@ author_email: yangzequ1@huawei.com
     构造依赖，必须覆盖 `fork_for_agent` 并返回同类型实例；`TeamSkillUseRail` 必须保留
     `visibility_provider`。来源见
     [B_20261221_1642](../../bugfix/harness/B_20261221_1642_skill-refresh-shared-subagent-rail.md)。
+21. **ContextAssembleRail 只读启用 section 并按需刷新**：`build_context_file_sections`
+    通过 `file_keys` 限制读取范围，rail 只读取 `_SYSTEM_CONTEXT_SECTIONS | _ATTACHMENT_CONTEXT_SECTIONS`
+    对应的文件；`before_invoke` 重新读取并缓存，`before_model_call` 在同一 turn 内复用缓存；
+    写文件类或命令类工具参数涉及 `HEARTBEAT.md` 时由 `after_tool_call` 使该会话缓存失效，
+    下一次 model call 重新读取；新 turn 或 `after_invoke` 清理后重新读取。
 
 ## 接口契约
 
