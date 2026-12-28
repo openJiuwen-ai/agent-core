@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from typing import Any
 
@@ -174,8 +175,13 @@ class AgentArtsMemoryProvider(MemoryProvider):
             "query": query,
             "top_k": min(int(top_k), _MAX_TOP_K),
             "min_score": _DEFAULT_MIN_SCORE if args.get("min_score") is None else args["min_score"],
-            "rerank": False,
         }
+        # rerank / only_actived 仅在装机的 SDK 版本支持时才传（0.1.6 无 rerank 字段）
+        supported = {f.name for f in dataclasses.fields(MemorySearchFilter)}
+        if "rerank" in supported:
+            filter_kwargs["rerank"] = False
+        if args.get("only_actived") is not None and "only_actived" in supported:
+            filter_kwargs["only_actived"] = args["only_actived"]
         if actor_id:
             filter_kwargs["actor_id"] = actor_id
         if args.get("strategy_type") is not None:
@@ -184,8 +190,6 @@ class AgentArtsMemoryProvider(MemoryProvider):
             filter_kwargs["start_time"] = args["start_time"]
         if args.get("end_time") is not None:
             filter_kwargs["end_time"] = args["end_time"]
-        if args.get("only_actived") is not None:
-            filter_kwargs["only_actived"] = args["only_actived"]
         return MemorySearchFilter(**filter_kwargs)
 
     async def _search(self, query: str, args: dict[str, Any]) -> list[dict[str, Any]]:
