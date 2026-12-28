@@ -14,6 +14,8 @@ import pytest
 from openjiuwen.core.runner.callback import (
     ChainAction,
     ChainResult,
+    EventFilter,
+    HookType,
     ParamModifyFilter,
     RateLimitFilter,
 )
@@ -1029,3 +1031,23 @@ async def test_modify_filter_only_kwargs(framework):
     # Args should be original, kwargs should be modified
     assert received[0]["args"] == (1, 2, 3)
     assert received[0]["kwargs"] == {"new_key": "new_value", 'session': None}
+
+
+@pytest.mark.asyncio
+async def test_filter_error_does_not_break_trigger(framework):
+    """A filter that raises must not turn the error path into an UnboundLocalError."""
+
+    class BrokenFilter(EventFilter):
+
+        async def filter(self, event, callback, *args, **kwargs):
+            raise RuntimeError("filter boom")
+
+    errors = []
+    framework.add_hook("event", HookType.ERROR, errors.append)
+
+    @framework.on("event", filters=[BrokenFilter()])
+    async def callback():
+        return "unreachable"
+
+    assert await framework.trigger("event") == []
+    assert isinstance(errors[0], RuntimeError)
