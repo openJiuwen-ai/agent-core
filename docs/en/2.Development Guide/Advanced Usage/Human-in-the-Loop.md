@@ -347,6 +347,17 @@ Sub-agent interruptions are transparent to users, who only need to confirm at th
 
 For a complete example, see [5.3 Sub-Agent Nested Interruption](#53-sub-agent-nested-interruption).
 
+Synchronous DeepAgent delegations through `task_tool` can also pause for
+a child tool's approval. Read the interaction from the parent stream and
+use `InteractiveInput.answer(request.interrupt_id, decision)` to resume the
+same parent conversation. The child processes its own decision and the
+parent receives its result when it finishes. Use `InteractiveInput.update`
+or a dictionary keyed by tool call ID when that ID identifies a single
+pending request. When different children share a tool call ID, answer by
+`interrupt_id`. A plain-text or unkeyed dictionary reply can be forwarded
+when exactly one request is pending. Browser and desktop sub-agents use
+their dedicated continuation protocols.
+
 ***
 
 ## 4. Custom Interrupt Rail

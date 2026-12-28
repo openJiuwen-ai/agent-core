@@ -149,7 +149,7 @@ class _TurnState:
         self.final_output: str | None = None
         self.result_type: str | None = None
         self.error: TurnError | None = None
-        self.pending_interrupts: dict[str, Any] = {}
+        self.pending_interrupts: dict[tuple[str, str], Any] = {}
         self.tool_blocks: list[ContentBlock] = []
         self.tool_messages: list[TurnMessage] = []
         self.emitted_output = False
@@ -447,9 +447,10 @@ class DeepAgentHarness(SerializedTurnHarness):
             state.result_type = str(payload.get("result_type") or "answer")
             return
         if chunk_type == INTERACTION:
-            interrupt_id, value = _interaction_payload(payload)
-            if interrupt_id:
-                state.pending_interrupts[interrupt_id] = value
+            call_id, value = _interaction_payload(payload)
+            if call_id:
+                identity = value.interrupt_id if isinstance(value, ToolCallInterruptRequest) else ""
+                state.pending_interrupts[call_id, identity] = value
             return
         if chunk_type == "execution.error" and isinstance(payload, Mapping):
             state.error = TurnError(
@@ -480,7 +481,7 @@ class DeepAgentHarness(SerializedTurnHarness):
             return None
         interactive_input = InteractiveInput()
         pending = sorted(state.pending_interrupts.items(), key=lambda item: _is_client_call(item[1]))
-        for call_id, value in pending:
+        for (call_id, _), value in pending:
             if isinstance(value, ToolCallInterruptRequest):
                 answer = await self._answer_interrupt(turn, call_id, value)
                 if answer is None:
@@ -636,10 +637,10 @@ class DeepAgentHarness(SerializedTurnHarness):
         if state.pending_interrupts:
             stop_reason = "interrupt"
             # Tool call ids (kept under this historical key) and, per call, its interrupt.
-            provider_data["pending_interrupt_ids"] = list(state.pending_interrupts)
+            provider_data["pending_interrupt_ids"] = [call_id for call_id, _ in state.pending_interrupts]
             provider_data["pending_interrupts"] = [
                 {"tool_call_id": call_id, **_interrupt_identity(value)}
-                for call_id, value in state.pending_interrupts.items()
+                for (call_id, _), value in state.pending_interrupts.items()
             ]
         return TurnEventKind.FINISHED, TurnResult(
             status=TurnStatus.COMPLETED,
