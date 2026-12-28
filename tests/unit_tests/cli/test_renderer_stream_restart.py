@@ -111,9 +111,14 @@ async def test_json_output_drops_the_partial_answer(capsys):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("partial", [_message("Sunny", " in Paris."), [_CREATED] + _CALL_STARTED],
-                         ids=["text", "tool_only"])
-async def test_a_restart_keeps_the_answers_before_it(partial):
+@pytest.mark.parametrize(
+    "partial, tool_only",
+    [
+        pytest.param(_message("Sunny", " in Paris."), False, id="text"),
+        pytest.param([_CREATED] + _CALL_STARTED, True, id="tool_only"),
+    ],
+)
+async def test_a_restart_keeps_the_answers_before_it(partial, tool_only):
     model, _ = _scripted_model(
         [
             (_says_it_checks_then_calls_the_tool(), None),
@@ -144,6 +149,15 @@ async def test_a_restart_keeps_the_answers_before_it(partial):
 
     result = await render_stream(_replay(frames), Console(file=io.StringIO(), width=120))
 
-    assert [frame.type for frame in frames].count("llm_stream_restart") == 1
+    kinds = [frame.type for frame in frames]
+    assert kinds.count("llm_stream_restart") == 1
+    if tool_only:
+        # Exclude the completed call's own tool deltas before checking the interrupted attempt.
+        start = kinds.index("context.usage") + 1
+        restart = kinds.index("llm_stream_restart")
+        outputs = [frame.payload for frame in frames[start:restart] if frame.type == "llm_output"]
+        assert outputs
+        assert all(payload.get("tool_calls") and not payload.get("content") for payload in outputs)
+
     assert asked_for == ["Paris"]
     assert result.text == "Let me check. Sunny in Paris."
