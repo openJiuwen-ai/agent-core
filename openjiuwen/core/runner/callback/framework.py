@@ -348,14 +348,14 @@ class AsyncCallbackFramework:
         return self._callback_filters
 
     def has_subscribers(self, event: str) -> bool:
-        """Return True if anything would observe *event* when triggered."""
+        """Return True if anything would observe *event* when triggered.
+
+        Filters are not observers: they only run inside the per-callback loop,
+        so an event without callbacks never reaches a filter.
+        """
         if self._enable_history:
             return True
-        if self._global_filters:
-            return True
         if event in self._callbacks and self._callbacks[event]:
-            return True
-        if event in self._filters and self._filters[event]:
             return True
         if event in self._hooks and self._hooks[event]:
             return True
