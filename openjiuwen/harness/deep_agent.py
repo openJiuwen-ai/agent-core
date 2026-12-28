@@ -159,7 +159,76 @@ _RATE_LIMIT_SUBSTR_SIGNALS = (
     "ratelimit",
     "rate limit",
     "too many requests",
+    "resource_exhausted",
+    "resource exhausted",
+    "请求过于频繁",
+    "限流",
 )
+
+# Signals that indicate auth/quota/billing failures which must take precedence
+# over generic rate-limit classification.  These failures are still wrapped in
+# ``round_execution_error`` so that downstream consumers (e.g. jiuwenswarm's
+# ``annotate_chat_model_error``) can classify them as ``login_required``,
+# ``quota_exhausted`` or ``free_model_endpoint_error``.
+_PRIORITY_NON_RATE_LIMIT_SIGNALS = (
+    "APIG.0301",
+    "APIG.0302",
+    "APIG.0303",
+    "APIG.0304",
+    "APIG.0305",
+    "APIG.0306",
+    "APIG.0307",
+    "APIG.0308",
+    "insufficient_quota",
+    "free_model_endpoint_error",
+)
+
+
+def _has_priority_non_rate_limit_signal(exc: BaseException) -> bool:
+    """Check whether the exception describes an auth/quota/billing failure.
+
+    Such signals outrank generic 429/rate-limit heuristics, because they need
+    to be preserved for downstream classifiers rather than collapsed into a
+    catch-all ``rate_limit`` code.
+    """
+    exc_str = str(exc).lower()
+    for signal in _PRIORITY_NON_RATE_LIMIT_SIGNALS:
+        if signal.lower() in exc_str:
+            return True
+    # Chinese quota/billing indicators.
+    if any(text in exc_str for text in ("额度耗尽", "余额不足", "额度不足")):
+        return True
+    return False
+
+
+def _exception_status_code(exc: BaseException) -> Optional[int]:
+    """Return the first HTTP status code found on the exception or its response.
+
+    Mirrors the behaviour of ``OpenAIModelClient._exception_status_code``:
+    inspect the exception itself, then any attached ``response`` object, then
+    a ``details`` mapping, looking for ``status_code`` or ``status`` attributes.
+    """
+    for source in (exc, getattr(exc, "response", None)):
+        if source is None:
+            continue
+        for attr in ("status_code", "status"):
+            try:
+                value = getattr(source, attr, None)
+                if value is not None:
+                    return int(value)
+            except (TypeError, ValueError):
+                pass
+        # Some wrapped exceptions carry the status code inside a details dict.
+        details = getattr(source, "details", None)
+        if isinstance(details, dict):
+            for attr in ("status_code", "status"):
+                value = details.get(attr)
+                if value is not None:
+                    try:
+                        return int(value)
+                    except (TypeError, ValueError):
+                        pass
+    return None
 
 
 def _has_rate_limit_signal(exc: BaseException) -> bool:
@@ -176,6 +245,12 @@ def _has_rate_limit_signal(exc: BaseException) -> bool:
     combined = f"{exc_type_name} {exc_str}"
     if any(signal in combined for signal in _RATE_LIMIT_SUBSTR_SIGNALS):
         return True
+
+    # Structured status code on the exception / response / details.
+    status_code = _exception_status_code(exc)
+    if status_code == 429:
+        return True
+
     # Only treat "429" as a rate-limit signal when it is surrounded by
     # digit-boundaries and appears in an HTTP-related context, e.g.
     # "status 429", "http 429", "error code 429" or "429 too many requests".
@@ -192,16 +267,20 @@ def _has_rate_limit_signal(exc: BaseException) -> bool:
         # Then require an HTTP/limiting context near the number.
         prefix_context = combined[max(0, start - 30):start]
         if re.search(
-            r"\b(?:status|http|code|response|request|api|error)\s*[:=]?\s*$",
+            r"\b(?:status_code|httpstatuscode|status|http|code|response|request|api|error)\s*[:=]?\s*$",
             prefix_context,
         ):
             return True
         suffix_context = combined[end:min(len(combined), end + 30)]
         if re.search(
-            r"^\s*(?:too many requests|rate|error)\b",
+            r"^\s*(?:status\s*code|resource_exhausted|resource exhausted|too many requests|rate|error)\b",
             suffix_context,
         ):
             return True
+    # "Response status code was unacceptable: 429" and similar long-form phrases
+    # where the context does not sit right next to the number.
+    if re.search(r"\bstatus\s+code\b[^.\n]{0,100}\b429\b", combined):
+        return True
     return False
 
 
@@ -211,6 +290,10 @@ def _classify_round_error(exc: BaseException) -> str:
     The primary use case is to recover the original ``rate_limit`` cause from
     round-level ``except Exception`` wrappers, preventing downstream consumers
     from falling back to ``service_unavailable``.
+
+    Auth/quota/billing signals (e.g. ``APIG.0305``) take priority over generic
+    429/rate-limit heuristics so that downstream classifiers can still reason
+    about the concrete failure reason.
     """
     visited: set[int] = set()
     pending: list[BaseException] = [exc]
@@ -219,6 +302,8 @@ def _classify_round_error(exc: BaseException) -> str:
         if id(exc_to_check) in visited:
             continue
         visited.add(id(exc_to_check))
+        if _has_priority_non_rate_limit_signal(exc_to_check):
+            return "round_execution_error"
         if _has_rate_limit_signal(exc_to_check):
             return "rate_limit"
         cause = getattr(exc_to_check, "__cause__", None)

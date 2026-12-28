@@ -2299,3 +2299,95 @@ def test_classify_round_error_falls_back_to_round_execution_error() -> None:
     """Unrelated exceptions should still fold to round_execution_error."""
     assert _classify_round_error(RuntimeError("something unrelated")) == "round_execution_error"
 
+
+def test_classify_round_error_priority_auth_quota_signals_over_rate_limit() -> None:
+    """Auth/quota/billing signals take precedence over generic 429/rate-limit.
+
+    When a wrapped response contains both 429 and an a concrete APIG auth/quota
+    code, the round should remain ``round_execution_error`` so downstream
+    consumers (e.g. jiuwenswarm) can still classify it as ``login_required``,
+    ``quota_exhausted`` or ``free_model_endpoint_error``.
+    """
+    # APIG.0305 login/auth failure wrapped in 429.
+    assert (
+        _classify_round_error(
+            RuntimeError(
+                "[181001] model call failed, reason: Error code: 429 - "
+                "{'error_code': 'APIG.0305'}"
+            )
+        )
+        == "round_execution_error"
+    )
+    # APIG.0308 daily quota exhausted should not become rate_limit.
+    assert (
+        _classify_round_error(
+            RuntimeError("upstream error code 429, error_code: APIG.0308")
+        )
+        == "round_execution_error"
+    )
+    # insufficient_quota should not become rate_limit even with 429 context.
+    assert (
+        _classify_round_error(
+            RuntimeError("error code: 429, insufficient_quota")
+        )
+        == "round_execution_error"
+    )
+    # free_model_endpoint_error should not become rate_limit.
+    assert (
+        _classify_round_error(RuntimeError("error 429, free_model_endpoint_error"))
+        == "round_execution_error"
+    )
+    # Chinese quota indicators should not become rate_limit.
+    assert (
+        _classify_round_error(RuntimeError("请求失败 429，余额不足"))
+        == "round_execution_error"
+    )
+
+
+def test_classify_round_error_detects_structured_429_status_code() -> None:
+    """Structured status_code/status attributes should be recognised."""
+
+    class StatusCodeException(RuntimeError):
+        def __init__(self, status_code: int) -> None:
+            super().__init__("upstream error")
+            self.status_code = status_code
+
+    class Response:
+        def __init__(self, status_code: int):
+            self.status_code = status_code
+
+    class WithResponse(RuntimeError):
+        def __init__(self) -> None:
+            super().__init__("upstream error")
+            self.response = Response(429)
+
+    class WithDetails(RuntimeError):
+        def __init__(self) -> None:
+            super().__init__("upstream error")
+            self.details = {"status_code": 429}
+
+    assert _classify_round_error(StatusCodeException(429)) == "rate_limit"
+    assert _classify_round_error(WithResponse()) == "rate_limit"
+    assert _classify_round_error(WithDetails()) == "rate_limit"
+    # Non-429 status codes should not be treated as rate-limit.
+    assert _classify_round_error(StatusCodeException(500)) == "round_execution_error"
+
+
+def test_classify_round_error_detects_common_429_text_formats() -> None:
+    """Common textual 429 representations should be recognised as rate-limit."""
+    assert _classify_round_error(RuntimeError("status_code=429")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("HTTPStatusCode: 429")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("429 Status Code")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("429 RESOURCE_EXHAUSTED")) == "rate_limit"
+    assert (
+        _classify_round_error(
+            RuntimeError("Response status code was unacceptable: 429")
+        )
+        == "rate_limit"
+    )
+    assert (
+        _classify_round_error(RuntimeError("请求过于频繁，请稍后再试"))
+        == "rate_limit"
+    )
+    assert _classify_round_error(RuntimeError("接口被限流，429")) == "rate_limit"
+
