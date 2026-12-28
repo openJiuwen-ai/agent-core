@@ -398,3 +398,31 @@ class TestPromptAssemble:
         # Plain placeholder through PromptAssembler with an explicit variable
         assembler = PromptAssembler(prompt_template_content="Hi {{name}}", name=TextableVariable(text="Bob"))
         self.assert_equal("Hi Bob", assembler.prompt_assemble())
+
+class TestMissingPlaceholderWarning:
+    def test_missing_placeholder_is_reported_and_left_unreplaced(self, monkeypatch):
+        warnings = []
+        monkeypatch.setattr(
+            "openjiuwen.core.foundation.prompt.assemble.assembler.prompt_logger",
+            type("_Logger", (), {"warning": staticmethod(lambda *a, **k: warnings.append((a, k)))})(),
+        )
+
+        template = PromptTemplate(name="demo", content="Hello {{name}}, answer {{query}}")
+        result = template.format({"name": "Alice"})
+
+        assert result.content == "Hello Alice, answer {{query}}"
+        assert len(warnings) == 1
+        assert warnings[0][0][1] == ["query"]
+
+    def test_all_placeholders_provided_logs_nothing(self, monkeypatch):
+        warnings = []
+        monkeypatch.setattr(
+            "openjiuwen.core.foundation.prompt.assemble.assembler.prompt_logger",
+            type("_Logger", (), {"warning": staticmethod(lambda *a, **k: warnings.append((a, k)))})(),
+        )
+
+        template = PromptTemplate(name="demo", content="Hello {{name}}")
+        result = template.format({"name": "Alice"})
+
+        assert result.content == "Hello Alice"
+        assert warnings == []
