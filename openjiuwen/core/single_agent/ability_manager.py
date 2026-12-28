@@ -843,6 +843,10 @@ class AbilityManager:
         """Parse tool-call arguments and return any repaired JSON string."""
         if not isinstance(arguments, str):
             return arguments, None
+        # Zero-argument tool calls from OpenAI-compatible providers commonly
+        # arrive as empty/whitespace arguments (or omitted and normalized to "").
+        if not arguments.strip():
+            return {}, None
         try:
             return json.loads(arguments), None
         except (json.JSONDecodeError, AttributeError, TypeError) as exc:
