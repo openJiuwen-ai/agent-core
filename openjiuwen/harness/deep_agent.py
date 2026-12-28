@@ -20,6 +20,7 @@ from typing import (
     Awaitable,
     Callable,
     Dict,
+    Iterator,
     List,
     Optional,
     Tuple,
@@ -179,9 +180,62 @@ _PRIORITY_NON_RATE_LIMIT_SIGNALS = (
     "APIG.0306",
     "APIG.0307",
     "APIG.0308",
+    # Auth/login codes mapped by downstream jiuwenswarm.
+    "APIG.0316",
+    "APIG.0319",
+    # Generic quota/billing signals.
     "insufficient_quota",
+    "insufficient_balance",
+    "budget_exceeded",
+    "quota_exhausted",
     "free_model_endpoint_error",
 )
+
+# Chinese indicators for auth/quota/billing failures.
+_PRIORITY_NON_RATE_LIMIT_CHINESE_SIGNALS = (
+    "额度耗尽",
+    "余额不足",
+    "额度不足",
+    "欠费",
+    "额度已用完",
+)
+
+
+def _collect_exception_text(exc: BaseException) -> str:
+    """Collect searchable text from an exception and its attached metadata.
+
+    This mirrors the way wrapped HTTP/Provider errors surface structured info:
+    the exception message, a ``code``/``error_code`` attribute, a ``details``
+    mapping, and any attached ``response`` object.  Downstream classifiers can
+    then match against this combined text without requiring every wrapper to
+    stringify its metadata in the same way.
+    """
+    parts = [str(exc)]
+
+    code = getattr(exc, "code", None)
+    if code is not None:
+        parts.append(str(code))
+
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        for key in ("error_code", "code", "status_code", "message", "detail"):
+            value = details.get(key)
+            if value is not None:
+                parts.append(str(value))
+    elif details is not None:
+        parts.append(str(details))
+
+    response = getattr(exc, "response", None)
+    if response is not None:
+        for attr in ("text", "body", "reason", "content"):
+            value = getattr(response, attr, None)
+            if value is not None:
+                parts.append(str(value))
+        status_code = getattr(response, "status_code", None)
+        if status_code is not None:
+            parts.append(str(status_code))
+
+    return " ".join(parts)
 
 
 def _has_priority_non_rate_limit_signal(exc: BaseException) -> bool:
@@ -191,12 +245,11 @@ def _has_priority_non_rate_limit_signal(exc: BaseException) -> bool:
     to be preserved for downstream classifiers rather than collapsed into a
     catch-all ``rate_limit`` code.
     """
-    exc_str = str(exc).lower()
+    exc_text = _collect_exception_text(exc).lower()
     for signal in _PRIORITY_NON_RATE_LIMIT_SIGNALS:
-        if signal.lower() in exc_str:
+        if signal.lower() in exc_text:
             return True
-    # Chinese quota/billing indicators.
-    if any(text in exc_str for text in ("额度耗尽", "余额不足", "额度不足")):
+    if any(text in exc_text for text in _PRIORITY_NON_RATE_LIMIT_CHINESE_SIGNALS):
         return True
     return False
 
@@ -229,6 +282,39 @@ def _exception_status_code(exc: BaseException) -> Optional[int]:
                     except (TypeError, ValueError):
                         pass
     return None
+
+
+def _format_exception_summary(exc: BaseException) -> str:
+    """Return a short, sanitized summary of an exception.
+
+    The summary is meant for ``RoundOutcome.error_message`` and the
+    ``execution_error`` event, so that downstream consumers can reason about the
+    concrete failure reason even when the error code is the generic
+    ``round_execution_error``.  It intentionally avoids full tracebacks or
+    unbounded response bodies; only the exception identity, message, and a few
+    well-known structured fields are included.
+    """
+    parts = [f"{type(exc).__name__}: {exc}"]
+
+    status_code = _exception_status_code(exc)
+    if status_code is not None:
+        parts.append(f"status_code={status_code}")
+
+    code = getattr(exc, "code", None)
+    if code is not None:
+        parts.append(f"code={code}")
+
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        for key in ("error_code", "code"):
+            value = details.get(key)
+            if value is not None:
+                parts.append(f"{key}={value}")
+
+    summary = " ".join(parts)
+    if len(summary) > 1000:
+        summary = summary[:997] + "..."
+    return summary
 
 
 def _has_rate_limit_signal(exc: BaseException) -> bool:
@@ -284,6 +370,29 @@ def _has_rate_limit_signal(exc: BaseException) -> bool:
     return False
 
 
+def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Yield every exception in the ``__cause__`` / ``__context__`` chain.
+
+    The chain is walked with a LIFO stack; ``visited`` is used to guard against
+    circular references.  The original exception is yielded first, followed by
+    every reachable chained exception.
+    """
+    visited: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending:
+        exc_to_check = pending.pop()
+        if id(exc_to_check) in visited:
+            continue
+        visited.add(id(exc_to_check))
+        yield exc_to_check
+        cause = getattr(exc_to_check, "__cause__", None)
+        if cause is not None:
+            pending.append(cause)
+        context = getattr(exc_to_check, "__context__", None)
+        if context is not None and context is not cause:
+            pending.append(context)
+
+
 def _classify_round_error(exc: BaseException) -> str:
     """Classify an interaction round failure into a structured error code.
 
@@ -293,25 +402,18 @@ def _classify_round_error(exc: BaseException) -> str:
 
     Auth/quota/billing signals (e.g. ``APIG.0305``) take priority over generic
     429/rate-limit heuristics so that downstream classifiers can still reason
-    about the concrete failure reason.
+    about the concrete failure reason.  The two-phase scan below guarantees
+    that priority signals anywhere in the exception chain always outrank
+    rate-limit signals, regardless of whether they appear in ``__cause__`` or
+    ``__context__``.
     """
-    visited: set[int] = set()
-    pending: list[BaseException] = [exc]
-    while pending:
-        exc_to_check = pending.pop()
-        if id(exc_to_check) in visited:
-            continue
-        visited.add(id(exc_to_check))
+    chain = list(_iter_exception_chain(exc))
+    for exc_to_check in chain:
         if _has_priority_non_rate_limit_signal(exc_to_check):
             return "round_execution_error"
+    for exc_to_check in chain:
         if _has_rate_limit_signal(exc_to_check):
             return "rate_limit"
-        cause = getattr(exc_to_check, "__cause__", None)
-        if cause is not None:
-            pending.append(cause)
-        context = getattr(exc_to_check, "__context__", None)
-        if context is not None and context is not cause:
-            pending.append(context)
     return "round_execution_error"
 
 
@@ -3353,7 +3455,7 @@ class DeepAgent(BaseAgent):
             logger.exception("[DeepAgent] interaction round execution failed")
             return RoundOutcome(
                 error_code=_classify_round_error(exc),
-                error_message="interaction round execution failed",
+                error_message=_format_exception_summary(exc),
             )
         finally:
             self._invoke_active = False
@@ -4243,7 +4345,7 @@ class DeepAgent(BaseAgent):
             self._emit_interaction_event(
                 InteractionEvent.execution_error(
                     code=_classify_round_error(exc),
-                    message="round execution failed",
+                    message=_format_exception_summary(exc),
                 )
             )
         finally:
