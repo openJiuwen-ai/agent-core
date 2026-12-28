@@ -47,7 +47,7 @@ class JsonOutputParser(BaseOutputParser):
         if not text:
             return None
 
-        match = re.search(r"```json\n(.*?)```", text, re.DOTALL)
+        match = re.search(r"```json\r?\n(.*?)```", text, re.DOTALL)
         if match:
             json_str = match.group(1).strip()
         else:
@@ -97,7 +97,7 @@ class JsonOutputParser(BaseOutputParser):
         """
         parsed: list = []
         while True:
-            match = re.search(r"```json\n(.*?)```", buffer, re.DOTALL)
+            match = re.search(r"```json\r?\n(.*?)```", buffer, re.DOTALL)
             if not match:
                 break
             json_str = match.group(1).strip()
@@ -218,7 +218,7 @@ class JsonOutputParser(BaseOutputParser):
             rest = buffer.strip()
             if not rest:
                 return
-            match = re.search(r"```json\n(.*?)```", rest, re.DOTALL)
+            match = re.search(r"```json\r?\n(.*?)```", rest, re.DOTALL)
             if match:
                 json_str = match.group(1).strip()
             elif rest[:1] in '{["-0123456789tfn':
