@@ -55,3 +55,44 @@ async def test_payload_without_origin_class_stays_clean():
     await _StubAgent().write_invoke_result_to_stream(result, session)
     assert len(session.schemas) == 1
     assert "error_origin_class" not in session.schemas[0].payload
+
+
+@pytest.mark.asyncio
+async def test_error_result_code_is_forwarded():
+    session = _FakeSession()
+    result = {
+        "output": "model failed",
+        "result_type": "error",
+        "code": "model_auth_failed",
+    }
+    await _StubAgent().write_invoke_result_to_stream(result, session)
+    assert session.schemas[0].payload["code"] == "model_auth_failed"
+
+
+@pytest.mark.asyncio
+async def test_error_result_error_code_is_copied_as_code():
+    session = _FakeSession()
+    result = {
+        "output": "skill unavailable",
+        "result_type": "error",
+        "error_code": "brief_upgrade_skill_unavailable",
+    }
+    await _StubAgent().write_invoke_result_to_stream(result, session)
+    payload = session.schemas[0].payload
+    assert payload["error_code"] == "brief_upgrade_skill_unavailable"
+    assert payload["code"] == "brief_upgrade_skill_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_error_result_explicit_code_wins_over_error_code():
+    session = _FakeSession()
+    result = {
+        "output": "failed",
+        "result_type": "error",
+        "code": "model_rate_limited",
+        "error_code": "provider_raw",
+    }
+    await _StubAgent().write_invoke_result_to_stream(result, session)
+    payload = session.schemas[0].payload
+    assert payload["code"] == "model_rate_limited"
+    assert payload["error_code"] == "provider_raw"

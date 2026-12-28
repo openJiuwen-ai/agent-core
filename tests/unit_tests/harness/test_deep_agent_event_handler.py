@@ -336,6 +336,34 @@ async def test_handle_task_failed_signals() -> None:
 
 
 @pytest.mark.asyncio
+async def test_handle_task_failed_forwards_code() -> None:
+    agent = _make_agent()
+    handler = TaskLoopEventHandler(agent)
+
+    round_id = handler.prepare_round()
+
+    event = TaskFailedEvent(
+        error_message="[181001] model call failed",
+        metadata={
+            "task_id": "t3",
+            "_handler_round_id": round_id,
+            "code": "model_auth_failed",
+        },
+    )
+    inputs = EventHandlerInput.model_construct(
+        event=event, session=FakeSession()
+    )
+
+    result = await handler.handle_task_failed(inputs)
+    assert result is not None
+    assert result["code"] == "model_auth_failed"
+
+    fut_result = await handler.wait_completion(timeout=1.0)
+    assert fut_result["error"] == "[181001] model call failed"
+    assert fut_result["code"] == "model_auth_failed"
+
+
+@pytest.mark.asyncio
 async def test_handle_input_waits_for_completion() \
         -> None:
     """handle_input submits task; wait_completion blocks until Future is resolved."""

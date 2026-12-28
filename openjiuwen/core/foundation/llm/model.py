@@ -9,6 +9,7 @@ from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import LogEventType, llm_logger
 from openjiuwen.core.foundation.llm.call_scope import LlmCallScope
 from openjiuwen.core.foundation.llm.model_clients import create_model_client
+from openjiuwen.core.foundation.llm.model_error_normalizer import annotate_model_error
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
@@ -176,7 +177,10 @@ class Model:
                 )
                 if error is not None and error is not exc:
                     raise error from exc
-                raise
+                annotated = annotate_model_error(exc)
+                if annotated is exc:
+                    raise exc
+                raise annotated from exc
 
     async def stream(
             self,
@@ -220,19 +224,25 @@ class Model:
         # Bind one call id for the entire stream, including callbacks and
         # timeout/error reporting, and restore the caller's context on exit.
         with LlmCallScope(unified_completion=True) as scope:
-            stream_iterable = self._client.stream(
-                messages=messages,
-                stop=stop,
-                model=model,
-                tools=tools,
-                temperature=temperature,
-                top_p=top_p,
-                max_tokens=max_tokens,
-                output_parser=output_parser,
-                timeout=timeout,
-                **kwargs
-            )
-            stream_iterator = stream_iterable.__aiter__()
+            try:
+                stream_iterable = self._client.stream(
+                    messages=messages,
+                    stop=stop,
+                    model=model,
+                    tools=tools,
+                    temperature=temperature,
+                    top_p=top_p,
+                    max_tokens=max_tokens,
+                    output_parser=output_parser,
+                    timeout=timeout,
+                    **kwargs
+                )
+                stream_iterator = stream_iterable.__aiter__()
+            except Exception as exc:
+                annotated = annotate_model_error(exc)
+                if annotated is exc:
+                    raise exc
+                raise annotated from exc
             started_at = time.monotonic()
             last_chunk_at = started_at
             chunk_count = 0
@@ -262,7 +272,10 @@ class Model:
                         )
                         if error is not None and error is not exc:
                             raise error from exc
-                        raise
+                        annotated = annotate_model_error(exc)
+                        if annotated is exc:
+                            raise exc
+                        raise annotated from exc
                     close = getattr(stream_iterator, "aclose", None) or getattr(stream_iterable, "aclose", None)
                     if callable(close):
                         try:

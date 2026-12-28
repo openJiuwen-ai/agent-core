@@ -69,6 +69,7 @@ from openjiuwen.core.foundation.llm import (
     ToolMessage,
     UserMessage,
 )
+from openjiuwen.core.foundation.llm.model_error_normalizer import model_error_code_from_exception
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.utils.control_tokens import (
     contains_model_control_token,
@@ -4205,6 +4206,9 @@ class ReActAgent(BaseAgent):
             }
             if result.get("code"):
                 payload["code"] = result["code"]
+            if result.get("error_code"):
+                payload["error_code"] = result["error_code"]
+                payload.setdefault("code", result["error_code"])
             if result.get("soft_stop_recovery_exhausted"):
                 payload["soft_stop_recovery_exhausted"] = True
             if result.get("error_origin_class"):
@@ -4303,6 +4307,9 @@ class ReActAgent(BaseAgent):
                     "result_type": "error",
                     "error_origin_class": f"{type(e).__module__}.{type(e).__qualname__}",
                 }
+                error_code = model_error_code_from_exception(e)
+                if error_code:
+                    error_result["code"] = error_code
                 await self._write_invoke_result_to_stream(
                     error_result, session
                 )

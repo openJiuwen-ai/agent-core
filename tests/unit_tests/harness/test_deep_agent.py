@@ -616,6 +616,74 @@ async def test_invoke_task_loop_delegates_to_event_queue() -> None:
 
 
 @pytest.mark.asyncio
+async def test_invoke_task_loop_failure_preserves_model_error_code() -> None:
+    from openjiuwen.core.common.exception.codes import StatusCode
+    from openjiuwen.core.common.exception.errors import build_error
+
+    class _ModelErrorReactAgent(FakeReactAgent):
+        async def invoke(
+            self,
+            inputs: Dict[str, Any],
+            session: Optional[Any] = None,
+            **kwargs: Any,
+        ) -> Dict[str, Any]:
+            raise build_error(
+                StatusCode.MODEL_CALL_FAILED,
+                error_msg="model auth failed",
+                details={"code": "model_auth_failed"},
+            )
+
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    agent.set_react_agent(_ModelErrorReactAgent(), initialized=True)
+    session = Session(session_id="s1")
+
+    result = await agent.invoke("loop_input", session=session)
+
+    assert "model auth failed" in result["error"]
+    assert result["code"] == "model_auth_failed"
+
+
+@pytest.mark.asyncio
+async def test_stream_task_loop_failure_preserves_model_error_code() -> None:
+    from openjiuwen.core.common.exception.codes import StatusCode
+    from openjiuwen.core.common.exception.errors import build_error
+    from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
+
+    class _ModelErrorStreamingReactAgent(FakeReactAgent):
+        write_invoke_result_to_stream = ReActAgent.write_invoke_result_to_stream
+        _write_invoke_result_to_stream = ReActAgent._write_invoke_result_to_stream
+
+        async def invoke(
+            self,
+            inputs: Dict[str, Any],
+            session: Optional[Any] = None,
+            **kwargs: Any,
+        ) -> Dict[str, Any]:
+            raise build_error(
+                StatusCode.MODEL_CALL_FAILED,
+                error_msg="model auth failed",
+                details={"code": "model_auth_failed"},
+            )
+
+    await Runner.start()
+    try:
+        agent = DeepAgent(AgentCard(name="deep", description="test")).configure(
+            DeepAgentConfig(enable_task_loop=True)
+        )
+        agent.set_react_agent(_ModelErrorStreamingReactAgent(), initialized=True)
+
+        chunks = []
+        async for chunk in Runner.run_agent_streaming(agent, {"query": "loop_input"}):
+            chunks.append(chunk)
+
+        answer_chunks = [chunk for chunk in chunks if getattr(chunk, "type", None) == "answer"]
+        assert answer_chunks
+        assert answer_chunks[-1].payload["code"] == "model_auth_failed"
+    finally:
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
 async def test_stream_single_round_branch() -> None:
     agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=False))
     fake_react = FakeReactAgent()
