@@ -1462,6 +1462,24 @@ wheels = [
 ]
 
 [[package]]
+name = "fakeredis"
+version = "2.34.1"
+source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
+dependencies = [
+    { name = "redis" },
+    { name = "sortedcontainers" },
+]
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/11/40/fd09efa66205eb32253d2b2ebc63537281384d2040f0a88bcd2289e120e4/fakeredis-2.34.1.tar.gz", hash = "sha256:4ff55606982972eecce3ab410e03d746c11fe5deda6381d913641fbd8865ea9b" }
+wheels = [
+    { url = "https://mirrors.aliyun.com/pypi/packages/49/b5/82f89307d0d769cd9bf46a54fb9136be08e4e57c5570ae421db4c9a2ba62/fakeredis-2.34.1-py3-none-any.whl", hash = "sha256:0107ec99d48913e7eec2a5e3e2403d1bd5f8aa6489d1a634571b975289c48f12" },
+]
+
+[package.optional-dependencies]
+lua = [
+    { name = "lupa" },
+]
+
+[[package]]
 name = "fastapi"
 version = "0.135.3"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
@@ -2584,6 +2602,58 @@ wheels = [
 ]
 
 [[package]]
+name = "lupa"
+version = "2.9"
+source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/05/35/93b5f5a0475c7512c35f580bc8476c1098f41348cf5e5606a67a797e960c/lupa-2.9.tar.gz", hash = "sha256:885a3c95ff7fad998bced6c576c69fa69ce6e245239a209be4693e9c8110fd6f" }
+wheels = [
+    { url = "https://mirrors.aliyun.com/pypi/packages/9f/9d/d33bc4b87cf520d3b2c770b0d9e3a6092b75d5b51c078120e4fc7a6487eb/lupa-2.9-cp310-abi3-win32.whl", hash = "sha256:324f60d26873f05a48b9efdc64776500adb51e0f5e5e5ba13a8fce328e77c968" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/20/a1/bd12af87bc92027815d9b2d81ff525b6227dec674b38ce50f94f43c406e4/lupa-2.9-cp310-abi3-win_arm64.whl", hash = "sha256:ea46115e74ef30ac85127e39bef1731034794b2002f5e5ac592efef0bdb3bc54" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/7c/1e/c1facbe4463ebe989e2b548b7bf4ff4add69c4d09100d7ad789a67696af8/lupa-2.9-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:fff016b7b3776adda710192921a7e90e323288d38cb180073c723e43d4f81ae4" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/51/41/78d8e0850f73160a25222e6fe9fdcb25764e9f80f58d8f4e53e9d4fea39e/lupa-2.9-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a806a327bfed70d127d79ce110a536ebbbb362c05f50cc5faf7cd3b560c01272" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/14/d8/f30a0fe29386071208c1f4a9e0172cde45748fc7473b6ba609390517557a/lupa-2.9-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bffeb8e5117b5e98de0a9de4fa3a9e57cfdb57bd2c24779bbd7bcda6089cd128" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/78/20/2bc24487847b6e66cf0cdef8855fef327f6b725fb4ad4ddc522d7b28caa8/lupa-2.9-cp311-cp311-win_amd64.whl", hash = "sha256:a0725460617a97c90f1d1556e1da1e5c7d51afd8db3246b5a915b912cfe7926b" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/d4/b1/5f61eebf5e3454c4391c40fe9070c039f709245d1fa80936a779a109445f/lupa-2.9-cp312-abi3-macosx_10_13_x86_64.whl", hash = "sha256:7a61a605f25955277bfdc7055e0656574f4298d90e3312d2374fd1991e53e63b" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/39/68/54c4eccd98cd2f0dd402e5fc678e196428967e65e6d0ba59613276cb8102/lupa-2.9-cp312-abi3-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:649921eac5cd5c1cac2ac5c38c9c28025e518c11530d46c88715d0eeadd1070e" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/f3/a4/576aae697d695bfb818c65370d569f287081722273db3c048da1f83d3d8e/lupa-2.9-cp312-abi3-manylinux2014_armv7l.manylinux_2_17_armv7l.manylinux_2_31_armv7l.whl", hash = "sha256:9275cf8c200978b5882b1686e323576cb2dbac8a028555659e2d4e19eb957301" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/3b/6a/1b3e7647f04908d54d37972190167206d0143a68c515d47a9705a5d63690/lupa-2.9-cp312-abi3-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:42fe6fe70b8f8fc7824383d02859a4e21edebb73ce5ffb42ed4a3240755e389d" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/a2/0a/32f048ea95e01474fdc0456740707d78bc6592306fc4066c34731a2f6b0a/lupa-2.9-cp312-abi3-manylinux_2_34_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:99f7e4c4fc29e5ceaffe88bba7e96b88006b26d7857a986b7da8bbc220f95c96" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/a3/76/09c3784f0a0b805cac2a9709e6e38a0271d3c11c5ce26cd1916d7cb1f500/lupa-2.9-cp312-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:b04fa3cc0f483199d704f55fb02fd60eff50feced9ab9221209aef51cff6c1a2" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/2c/6f/da4a5786487429743a4b712ad3143c1ae3210f59fc76dcba0cc706e28254/lupa-2.9-cp312-abi3-musllinux_1_2_armv7l.whl", hash = "sha256:8ef1ea5fcc9aa629c1b05265d01fd8071c004c12f784398afc4f6dd53e0eaa08" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/72/02/f2b6f151c3492a25de0ae4bfd142b83a7391036b5c7eba4131fd230d8d48/lupa-2.9-cp312-abi3-musllinux_1_2_i686.whl", hash = "sha256:592ce235f84dfd0cc63373cfb0f075de3ca430589ff972e861068f0c8efcfa4a" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/9c/64/1da41d6bca08a57bb07d2acbd8839894e8c808b56c600fa410552f86acbd/lupa-2.9-cp312-abi3-musllinux_1_2_ppc64le.whl", hash = "sha256:6308f77c6e68c4dfa1e2d4c2cc7c3d0422a41a9994bec4334f6d3c079a7a802c" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/18/8d/35adb835e99703f701ededdd8c4c785946714973b8375e65944a751150fb/lupa-2.9-cp312-abi3-musllinux_1_2_riscv64.whl", hash = "sha256:e1578d23b2dc5ca3012e69ea76af209226a005acac4adf7fc33d0f18fe50c0e1" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/86/c2/bbe0de57475789e7945d3ab2d3f4ec826e3e66b57972d98bcf2e7c601302/lupa-2.9-cp312-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:5b2edd872d65aeb70678827dd5acda361627365add46317e18bbba97b217f8a1" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/6b/52/9aa41ca650bfa86ebffc54a78500ccafe58acb6001c48f041be7a3dde909/lupa-2.9-cp312-abi3-win32.whl", hash = "sha256:073bc9489bdd9d7b37f34acf40cc3022c1014b97167f1df319e13eedef27cc11" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/90/c7/1389dd7a79faf50fb4539ecdcda40547168b7ea13797f2aec73021cdd793/lupa-2.9-cp312-abi3-win_arm64.whl", hash = "sha256:d37713f1fa79641a22a9382824f5e6698935cace0d6bd6642ca59d5176dc88ad" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/c2/38/0738f0568dc4d459b3406442dc38d06b4fc1119afcd1f22797e8428eaf87/lupa-2.9-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:431f40df2fc9ea7715eb1a50048042db3ee3ea312c91b0169af27e53bbd5bb9f" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/84/a1/441d905cb38231652628abbecb4facb2237f0e9faefad26954c14261ac9f/lupa-2.9-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c38c6d5ee4484365d23b6a14017552e8f1cd0e0be69fe39b0d3c69a9dc07e3e3" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/ba/ae/f27adaae16a49decd90ddb1f36914d4757af01ad2197e904eea9d34da82d/lupa-2.9-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0c3881d11fb341a5f7ef3c5d3a353e0528bb879f2cca857f6e2b7674d9c27785" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/3e/bb/3e3feb7b6e165ae03e5e4b374dd55410e13e2ce63f961d422376224bbeb5/lupa-2.9-cp312-cp312-win_amd64.whl", hash = "sha256:5ee6bb99a6b5c358ea316146cfb72535c62181c9e58f82686dffe1bd21e1eda4" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/04/ba/82afcb486c068448c9f8dc0b4e8121e6c2d41fbc6701fe4142fc0509264b/lupa-2.9-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:7836a6286c09a571afae694ce77e38b4c1287476c0c10b827a3cb1a0d6ab4cbe" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/15/5b/f4fd3772551520b3b86165361867c98e76658d39584a44db4eb35e6d77bf/lupa-2.9-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5810bd2cee95851eec3f0f65f557dcc2b491af41c3d54317910ead79f16719bf" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/34/f2/47fa0921e637fb24ee94e9725ca7bfbed5d07f0256e69f8b857289a5915c/lupa-2.9-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:06db09fdb38e63cba17813d236a0810aa930230b2b4266349338366790c4e593" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/65/64/68ca13fea727fcea77f94ae058deaeffe27a8b6a15149938f7d676775a65/lupa-2.9-cp313-cp313-win_amd64.whl", hash = "sha256:181cc078be6620f38c53019bfd0b9fcf5155cd77fca4a0a148657eae622d76fe" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/9e/05/1751c0c79f1e26bad8c38741c47243ce49d9b0b32c40d4c114ee69dc3440/lupa-2.9-cp39-abi3-macosx_10_9_x86_64.whl", hash = "sha256:4bd43f3e40991f39bfa5c11749ca17ee07115fe832524be0498f3f18cf667884" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/a3/bf/a9f1f57df69157f9848094bcd6193f68e0df4f7a6f051678d943e5f48fd6/lupa-2.9-cp39-abi3-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:bfaeabfa7cb876d3bb2004bab2f23b9e3a52333106364d161b8900cad45332cd" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/89/1c/23014c7a2539015b6ad54f7deb83443b257d17fc9e0649adde32ea34bb9b/lupa-2.9-cp39-abi3-manylinux2014_armv7l.manylinux_2_17_armv7l.manylinux_2_31_armv7l.whl", hash = "sha256:c4ee7cac129947313bf006b4731c09ba5de325331819da75b2e60cffe00c971d" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/96/89/c8f6c6afe62e70af336559874622c155c1f50edec5336e280e19aed6c49a/lupa-2.9-cp39-abi3-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:b4f2037c1971e2a32412eed77f3c5c765b9b7e405218a0bdf8e147ae54d70cba" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/25/34/c0cf5817da67d236f72840f8adc5c64a46d44cc65c1d26d404d793dec22b/lupa-2.9-cp39-abi3-manylinux_2_34_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:879545e4974cc851bbaa58eb1104327dd005ff1555c629d38d267a9328277c3c" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/df/9b/8dd7967b8d964c45245410f9ca784373472ec036b9a7c56002481592fa8a/lupa-2.9-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:0e807d0fb87fc26e88c8a5e99111d057d0596271446a8a267d610517b894b123" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/59/71/261c1fa03c9f4be17a637ceafa6a514d879ece6ad4b17172011d5726a82e/lupa-2.9-cp39-abi3-musllinux_1_2_armv7l.whl", hash = "sha256:d1b50e6c1773cb30b7f8c51e68eab4188f406595185c6ff78b8c9c76774fa2dd" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/61/3f/311553166643cfe709c7c62b0dbcaa53a16352ff6f6095e8467eadf58101/lupa-2.9-cp39-abi3-musllinux_1_2_i686.whl", hash = "sha256:814d9f8ee456c035fdc01bc2f8199ec435b0f3d060097f788889fbb6a8cbaf14" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/45/f3/d007e637b82bd6d5417d262d1aa66e9bcdd4c0455a72b9ceb682b6bb63cf/lupa-2.9-cp39-abi3-musllinux_1_2_ppc64le.whl", hash = "sha256:d20976dbdeb9cb8c6f6cacbf152d2e9e3f43022d735197607741492da595cbfd" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/d5/ac/ec5eb957fb92639f73db7c68a483adc41972f7f0a2fe1187f5ad0a2971ad/lupa-2.9-cp39-abi3-musllinux_1_2_riscv64.whl", hash = "sha256:1b96eb517b72337ab53ec35b77a26989d9b0aac40f2b2037389b275eaa5c2631" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/46/d8/8e4e49ff49d5cb1250e2035add23481ddd38fa74ba59c783476752f613d7/lupa-2.9-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:a1bf981e1bc5c8461fe6c62c7d52d2e3006bf6f33a6c239184e6a50742209f9e" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/d4/fd/0d78950c3c226799620325944f415ed5b06096fe8afcca561a1407dc36b7/lupa-2.9-pp311-pypy311_pp80-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3e332418b4fc62b94485ad99392d523f8cf1df2fffc3d5225b02e496ddf03102" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/9c/8e/1f25538a043d742584f129d13cec9305a66f5708ffb2468cfdb6d011c388/lupa-2.9-pp311-pypy311_pp80-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:cf0befdea3adb4be9ccb1d87ca7481700aff2aeac41b72101ade0bd6ac6b3bdd" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/b3/07/dc738eda1c527f5a8987931c62c46e110fdb600c626866cdfed069b3fb19/lupa-2.9-pp311-pypy311_pp80-win_amd64.whl", hash = "sha256:06b4a69c3d6cd5fe0125fb78642ba37279c46b99ae0bcbb0ee0360ccfe7bc1cc" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/af/bd/eecb2fdd1d8e03c4f932a42d86724935eb0b51426e1b15e32c45d4725a8e/lupa-2.9-pp312-pypy312_pp80-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:eac743bf56aaf3a999d175cd2d2ca9ead03acedab1277340252b1d838852c23a" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/41/fe/55e3863ca02718e284364e8d049facc83824f9a3498b98235968548f7233/lupa-2.9-pp312-pypy312_pp80-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b97304a5e3d4b65d8b3ff0867746adb9cbf0d7e817707fb54e29fbb6a8592ec0" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/92/fe/33132765c599c2fc15ed5795ac4c9bdc6b1773bf6028bb6b227c00082b58/lupa-2.9-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:fb4718cfe3e36f6d61a440bea969618886c83b249544ce5bb36556cdca8db7d3" },
+]
+
+[[package]]
 name = "lxml"
 version = "6.2.1"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
@@ -3452,6 +3522,7 @@ dev = [
     { name = "autodoc-pydantic" },
     { name = "codespell" },
     { name = "coverage" },
+    { name = "fakeredis", extra = ["lua"] },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "mypy" },
@@ -3483,6 +3554,7 @@ test = [
     { name = "a2a-sdk", extra = ["http-server"] },
     { name = "aiosqlite" },
     { name = "coverage" },
+    { name = "fakeredis", extra = ["lua"] },
     { name = "fastapi" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -3609,6 +3681,7 @@ dev = [
     { name = "autodoc-pydantic", specifier = ">=2.2.0" },
     { name = "codespell", specifier = ">=2.2.4" },
     { name = "coverage", specifier = ">=7.7.1" },
+    { name = "fakeredis", extras = ["lua"], specifier = "==2.34.1" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mypy", specifier = ">=1.12.0" },
@@ -3638,6 +3711,7 @@ test = [
     { name = "a2a-sdk", extras = ["http-server"], specifier = "==1.0.0" },
     { name = "aiosqlite", specifier = ">=0.22.1" },
     { name = "coverage", specifier = ">=7.7.1" },
+    { name = "fakeredis", extras = ["lua"], specifier = "==2.34.1" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest-asyncio", specifier = ">=1.0.0" },
@@ -5782,6 +5856,15 @@ source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
 sdist = { url = "https://mirrors.aliyun.com/pypi/packages/f8/5c/48a7d9495be3d1c651198fd99dbb6ce190e2274d0f28b9051307bdec6b85/socksio-1.0.0.tar.gz", hash = "sha256:f88beb3da5b5c38b9890469de67d0cb0f9d494b78b106ca1845f96c10b91c4ac" }
 wheels = [
     { url = "https://mirrors.aliyun.com/pypi/packages/37/c3/6eeb6034408dac0fa653d126c9204ade96b819c936e136c5e8a6897eee9c/socksio-1.0.0-py3-none-any.whl", hash = "sha256:95dc1f15f9b34e8d7b16f06d74b8ccf48f609af32ab33c608d08761c5dcbb1f3" },
+]
+
+[[package]]
+name = "sortedcontainers"
+version = "2.4.0"
+source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/e8/c4/ba2f8066cceb6f23394729afe52f3bf7adec04bf9ed2c820b39e19299111/sortedcontainers-2.4.0.tar.gz", hash = "sha256:25caa5a06cc30b6b83d11423433f65d1f9d76c4c6a0c90e3379eaa43b9bfdb88" }
+wheels = [
+    { url = "https://mirrors.aliyun.com/pypi/packages/32/46/9cb0e58b2deb7f82b84065f37f3bffeb12413f947f9388e4cac22c4621ce/sortedcontainers-2.4.0-py2.py3-none-any.whl", hash = "sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0" },
 ]
 
 [[package]]
