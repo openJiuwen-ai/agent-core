@@ -8,6 +8,7 @@ from a2a.server.agent_execution.context import RequestContext
 from a2a.types.a2a_pb2 import Message, Part as A2APart, Role, SendMessageRequest, Task
 from a2a.types.a2a_pb2 import TaskArtifactUpdateEvent, TaskState as A2ATaskStatus, TaskStatusUpdateEvent
 from a2a.types import StreamResponse
+from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct
 from openjiuwen.core.controller.schema.task import TaskStatus
 from openjiuwen.core.single_agent.schema.agent_result import AgentResult, Artifact, Part
@@ -196,11 +197,25 @@ class A2ATransformer:
             text=part.text or None,
             raw=part.raw or None,
             url=part.url or None,
-            data=str(part.data) if A2ATransformer._has_field(part, "data") else None,
+            data=(
+                A2ATransformer._a2a_value_to_python(part.data)
+                if A2ATransformer._has_field(part, "data")
+                else None
+            ),
             filename=part.filename or None,
             media_type=part.media_type or None,
             metadata=A2ATransformer._from_struct(getattr(part, "metadata", None)),
         )
+
+    @staticmethod
+    def _a2a_value_to_python(value: Any) -> Any:
+        """Decode a protobuf Value into its Python payload instead of its text dump."""
+        if value is None:
+            return None
+        which_oneof = getattr(value, "WhichOneof", None)
+        if callable(which_oneof) and which_oneof("kind") is None:
+            return None
+        return MessageToDict(value)
 
     @classmethod
     def _dict_request_to_payload(cls, request: Dict[str, Any]) -> Dict[str, Any]:
