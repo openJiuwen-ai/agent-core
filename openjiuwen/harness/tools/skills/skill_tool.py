@@ -180,7 +180,8 @@ def _build_skill_directory_ascii_tree(
         return [], False, "skill directory does not exist"
     if not resolved.is_dir():
         return [], False, "skill path is not a directory"
-    root_name = resolved.name or "."
+    logical_name = skill_root.name
+    root_name = logical_name if logical_name not in ("", ".", "..") else (resolved.name or ".")
     out: List[str] = [f"{root_name}/"]
     cap = max(2, max_lines)
     truncated = _append_skill_ascii_tree_lines(
