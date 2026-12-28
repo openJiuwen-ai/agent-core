@@ -2326,6 +2326,7 @@ class ReActAgent(BaseAgent):
                     # Typed updates alone are no model output: passed on, never counted or timed.
                     if _model_stream.carries_only_stream_events(chunk):
                         chunk_index = await self._write_stream_updates(session, update_trail, chunk, chunk_index)
+                        # AssistantMessageChunk requires at least one event here, so enabled updates write a frame.
                         shown = shown or update_trail is not None
                         if self._should_stop_stream(ctx, steers_left):
                             stop_reason = ctx.consume_model_stream_stop()

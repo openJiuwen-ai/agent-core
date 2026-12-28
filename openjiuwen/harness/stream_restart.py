@@ -44,6 +44,7 @@ class AnswerStart:
                 del texts[start:]
             self._in_answer = False
         elif chunk_type in _MODEL_ANSWER_CHUNKS:
+            # Tool-call deltas also arrive as llm_output, so a tool-only attempt gets its own start.
             if not self._in_answer:
                 self._starts = tuple(len(texts) for texts in parts)
             self._in_answer = True
