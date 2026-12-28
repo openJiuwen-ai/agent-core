@@ -62,8 +62,9 @@ META = {
 }
 
 async def run(args):
+    topic = (args or "").strip()
     phase("Search")
-    hits = await agent(f"检索：{args}", schema=HITS)
+    hits = await agent(f"检索：{topic}", schema=HITS)
     return {"answer": ...}  # 结构化结果即返回值，自动回灌
 ```
 
