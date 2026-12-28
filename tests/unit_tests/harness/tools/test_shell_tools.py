@@ -144,7 +144,10 @@ _PERMISSION_CONFIG = {
     ("bash", {"command": "reg delete HKLM\\Software\\Test"}, PermissionLevel.DENY),
     (
         "powershell",
-        {"command": "Remove-Item C:\\foo -Recurse -Force", "shell_type": "powershell"},
+        {
+            "command": f"Remove-Item {os.path.join(tempfile.gettempdir(), 'foo')} -Recurse -Force",
+            "shell_type": "powershell",
+        },
         PermissionLevel.ASK,
     ),
 ], ids=["rm -rf", "shutdown", "reboot", "diskpart", "mkfs", "reg delete", "Remove-Item -Recurse -Force"])
