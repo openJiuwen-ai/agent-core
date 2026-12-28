@@ -10,6 +10,7 @@ import pytest
 from pymilvus import MilvusClient
 
 from openjiuwen.core.foundation.store.query import MatchExpr, eq, gte, in_list
+from openjiuwen.core.retrieval import GraphKnowledgeBase, KnowledgeBaseConfig, RetrievalConfig, SearchResult
 from openjiuwen.core.retrieval.common.retrieval_result import RetrievalResult
 from openjiuwen.core.retrieval.retriever.base import Retriever
 from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
@@ -371,3 +372,117 @@ class TestRetrieverFilterPropagation:
         )
         assert bad_chunks == []
         assert len(recorded_filters) == prev_calls
+
+
+@pytest.mark.asyncio
+async def test_graph_knowledge_base_agentic_keeps_chunk_filters_off_triple_lookup():
+    """agentic=True + use_graph=True with chunk-only metadata still expands across chunks."""
+    chunk_rows = [
+        {
+            "id": "c_seed",
+            "document": "Seed chunk for acme",
+            "metadata": {"chunk_id": "c_seed", "doc_id": "d1", "tenant": "acme"},
+        },
+        {
+            "id": "c_expanded_match",
+            "document": "Expanded chunk for acme",
+            "metadata": {"chunk_id": "c_expanded_match", "doc_id": "d2", "tenant": "acme"},
+        },
+        {
+            "id": "c_expanded_foreign",
+            "document": "Expanded chunk for other tenant",
+            "metadata": {"chunk_id": "c_expanded_foreign", "doc_id": "d3", "tenant": "other"},
+        },
+    ]
+    graph_retriever, _ = _make_chroma_graph_retriever(chunk_rows)
+
+    seed_chunk = RetrievalResult(
+        text="Seed chunk for acme",
+        score=0.9,
+        chunk_id="c_seed",
+        doc_id="d1",
+        metadata={"chunk_id": "c_seed", "doc_id": "d1", "tenant": "acme"},
+    )
+    chunk_retriever = graph_retriever.chunk_retriever
+    chunk_retriever.retrieve = AsyncMock(return_value=[seed_chunk])
+
+    expanded_match_triple = RetrievalResult(
+        text="Acme builds Rockets",
+        score=0.85,
+        chunk_id="c_expanded_match",
+        doc_id="d2",
+        metadata={"chunk_id": "c_expanded_match", "doc_id": "d2", "triple": '["Acme", "builds", "Rockets"]'},
+    )
+    expanded_foreign_triple = RetrievalResult(
+        text="Acme partnered_with OtherCorp",
+        score=0.95,
+        chunk_id="c_expanded_foreign",
+        doc_id="d3",
+        metadata={
+            "chunk_id": "c_expanded_foreign",
+            "doc_id": "d3",
+            "triple": '["Acme", "partnered_with", "OtherCorp"]',
+        },
+    )
+
+    async def _link_query(query, top_k=1, mode="hybrid", **kwargs):
+        if kwargs.get("filters"):
+            return []
+        return [
+            SearchResult(
+                id="t_seed",
+                text="Alice works_at Acme",
+                score=0.9,
+                metadata={"chunk_id": "c_seed", "doc_id": "d1", "triple": '["Alice", "works_at", "Acme"]'},
+            )
+        ]
+
+    async def _triple_retrieve(query, top_k=10, mode="hybrid", **kwargs):
+        if kwargs.get("filters"):
+            return []
+        return [expanded_match_triple, expanded_foreign_triple]
+
+    embedder = AsyncMock()
+    embedder.embed_documents = AsyncMock(side_effect=lambda texts, **_kw: [[1.0, 0.0] for _ in texts])
+    triple_retriever = graph_retriever.triple_retriever
+    triple_retriever.embed_model = embedder
+    triple_retriever.retrieve = AsyncMock(side_effect=_triple_retrieve)
+    triple_retriever.retrieve_search_results = AsyncMock(side_effect=_link_query)
+
+    llm_client = AsyncMock()
+    llm_client.invoke = AsyncMock(
+        side_effect=[
+            MagicMock(content='[["Alice", "works_at", "Acme"]]'),
+            MagicMock(content='[["Acme", "builds", "Rockets"]]'),
+            MagicMock(content='{"sufficient": true, "next_question": null}'),
+        ]
+    )
+    kb = GraphKnowledgeBase(
+        config=KnowledgeBaseConfig(kb_id="kb_agentic", index_type="hybrid", use_graph=True),
+        llm_client=llm_client,
+    )
+    kb.graph_retriever = graph_retriever
+
+    results = await kb.retrieve(
+        "What does Acme build?",
+        config=RetrievalConfig(
+            use_graph=True,
+            agentic=True,
+            graph_expansion=True,
+            top_k=5,
+            filters={"tenant": "acme"},
+        ),
+    )
+
+    # Chunk retrieval and backfill keep the chunk metadata filter.
+    assert chunk_retriever.retrieve.await_args.kwargs["filters"] == {"tenant": "acme"}
+    assert triple_retriever.retrieve_search_results.await_count >= 1
+    for call in triple_retriever.retrieve_search_results.await_args_list:
+        assert "filters" not in call.kwargs
+    for call in triple_retriever.retrieve.await_args_list:
+        assert "filters" not in call.kwargs
+
+    returned_chunk_ids = {c.chunk_id for c in results}
+    assert "c_seed" in returned_chunk_ids
+    assert "c_expanded_match" in returned_chunk_ids
+    assert "c_expanded_foreign" not in returned_chunk_ids

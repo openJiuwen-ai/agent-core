@@ -231,6 +231,22 @@ class TestMilvusVectorStore:
 
     @pytest.mark.asyncio
     @patch("openjiuwen.core.retrieval.vector_store.milvus_store.MilvusClient")
+    async def test_search_with_sequence_and_none_filters(self, mock_client_class, vector_store_config):
+        """Dict filters with sequence/None values render as Milvus membership/null checks."""
+        mock_client = MagicMock()
+        mock_client.search = MagicMock(return_value=[[]])
+        mock_client_class.return_value = mock_client
+
+        store = MilvusVectorStore(
+            config=vector_store_config,
+            milvus_uri="http://localhost:19530",
+        )
+
+        _ = await store.search([0.1] * 384, top_k=5, filters={"tenant": ["a", "b"], "lang": None})
+        assert mock_client.search.call_args[1]["filter"] == 'tenant in ["a", "b"] && lang is null'
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.retrieval.vector_store.milvus_store.MilvusClient")
     async def test_search_empty_results(self, mock_client_class, vector_store_config):
         """Test search returning empty results"""
         mock_client = MagicMock()
@@ -294,6 +310,22 @@ class TestMilvusVectorStore:
 
     @pytest.mark.asyncio
     @patch("openjiuwen.core.retrieval.vector_store.milvus_store.MilvusClient")
+    async def test_sparse_search_with_sequence_filter_renders_in(self, mock_client_class, vector_store_config):
+        """Sparse search uses the shared sequence-safe filter translation."""
+        mock_client = MagicMock()
+        mock_client.search = MagicMock(return_value=[[]])
+        mock_client_class.return_value = mock_client
+
+        store = MilvusVectorStore(
+            config=vector_store_config,
+            milvus_uri="http://localhost:19530",
+        )
+
+        _ = await store.sparse_search("test query", top_k=5, filters={"tenant": ["a", "b"]})
+        assert mock_client.search.call_args[1]["filter"] == 'tenant in ["a", "b"]'
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.retrieval.vector_store.milvus_store.MilvusClient")
     async def test_sparse_search_failure(self, mock_client_class, vector_store_config):
         """Test sparse search failure"""
         mock_client = MagicMock()
@@ -349,6 +381,37 @@ class TestMilvusVectorStore:
         )
         assert len(results) == 1
         mock_client.hybrid_search.assert_called_once()
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.retrieval.vector_store.milvus_store.MilvusClient")
+    @patch("openjiuwen.core.retrieval.vector_store.milvus_store.AnnSearchRequest")
+    @patch("openjiuwen.core.retrieval.vector_store.milvus_store.RRFRanker")
+    async def test_hybrid_search_with_sequence_filter_renders_in(
+        self,
+        mock_ranker_class,
+        mock_ann_request_class,
+        mock_client_class,
+        vector_store_config,
+    ):
+        """Both hybrid search requests receive the normalized membership expression."""
+        mock_client = MagicMock()
+        mock_client.hybrid_search = MagicMock(return_value=[[]])
+        mock_client_class.return_value = mock_client
+        mock_ranker_class.return_value = MagicMock()
+
+        store = MilvusVectorStore(
+            config=vector_store_config,
+            milvus_uri="http://localhost:19530",
+        )
+
+        await store.hybrid_search(
+            query_text="test",
+            query_vector=[0.1] * 384,
+            top_k=5,
+            filters={"tenant": ["a", "b"]},
+        )
+        exprs = [call.kwargs["expr"] for call in mock_ann_request_class.call_args_list]
+        assert exprs == ['tenant in ["a", "b"]', 'tenant in ["a", "b"]']
 
     @pytest.mark.asyncio
     @patch("openjiuwen.core.retrieval.vector_store.milvus_store.MilvusClient")

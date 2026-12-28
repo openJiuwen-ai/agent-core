@@ -423,7 +423,10 @@ class AgenticRetriever(Retriever):
         Args:
             triples: List of triples.
             mode: Retrieval mode (vector, sparse, hybrid).
-            **kwargs: Additional parameters
+            **kwargs: Additional parameters. Chunk-level ``filters`` are intentionally
+                dropped here: triple records only carry doc_id / chunk_id / triple /
+                chunk_index, so applying chunk metadata filters to the triple
+                collection returns no candidates and silently disables expansion.
 
         Returns:
             List of unique linked triples.
@@ -431,6 +434,7 @@ class AgenticRetriever(Retriever):
         self._assert_graph_retriever()
         tasks = []
         triple_retriever = self.retriever.get_retriever_for_mode(mode, is_chunk=False)
+        triple_kwargs = {key: value for key, value in kwargs.items() if key != "filters"}
         for triple in triples:
             triple_str = " ".join(map(str, triple))
             # Fetch SearchResult instead of RetrievalResult since we need ids for deduplication
@@ -438,7 +442,7 @@ class AgenticRetriever(Retriever):
                 query=triple_str,
                 top_k=1,
                 mode=mode,
-                **kwargs,
+                **triple_kwargs,
             )
             tasks.append(task)
         search_results = await asyncio.gather(*tasks, return_exceptions=True)
