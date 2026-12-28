@@ -1,6 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Independent browser reads and targeted repairs within one parent invocation."""
 
+import asyncio
+import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +15,8 @@ from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent import AgentCard
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.harness.schema.config import DeepAgentConfig
+from openjiuwen.harness.tools.browser_move.playwright_runtime import execution_journal as journal
+from openjiuwen.harness.tools.browser_move.playwright_runtime.runtime import BrowserRuntimeRail
 from openjiuwen.harness.tools.subagent import task_tool
 
 
@@ -70,6 +75,10 @@ async def test_two_sites_then_repeated_calls_and_explicit_corrections(browser):
         denied = await tool.invoke(correction, session=session)
         assert denied.data["resume_denial_reason"] == "resume_limit_exhausted"
     assert len(calls) == 4
+    fresh = await tool.invoke(_inputs("Read a third site"), session=session)
+    assert len(calls) == 5
+    assert fresh.data["query_id"] not in {first.data["query_id"], second.data["query_id"]}
+    assert not calls[-1]["run"]["context"]["extra"]["browser_resume"]
 
 
 def test_timeout_lookup_and_dispatch_agree_for_new_and_explicit_tasks(browser, monkeypatch):
@@ -104,7 +113,9 @@ def test_timeout_lookup_and_dispatch_agree_for_new_and_explicit_tasks(browser, m
 @pytest.mark.parametrize("execution", [
     {"business_effects": [{"executed": True}]},
     {"unresolved": ["write"]},
-    {"recent": [{"impact": "unknown", "executed": True}]},
+    {"recent": [{"impact": "business", "executed": True}]},
+    {"recent": [{"impact": "unknown", "requires_verification": True}]},
+    {"recent": [{"impact": "unknown", "execution_state": "dispatched_unknown"}]},
 ])
 def test_changed_description_does_not_reopen_recorded_writes(browser, execution):
     tool, session, _ = browser
@@ -113,6 +124,7 @@ def test_changed_description_does_not_reopen_recorded_writes(browser, execution)
     tool._save_browser_result(session, first, {"status": "completed", "execution": execution})
     repeat = tool._prepare_browser_query(session, "parent", "Add item again", "")
     assert repeat.early_output.data["code"] == "browser_query_resume_not_allowed"
+    assert repeat.early_output.data["resume_denial_reason"] == "browser_write_requires_reconciliation"
     assert repeat.record["query_id"] == first.record["query_id"]
 
 
@@ -152,7 +164,10 @@ def test_partial_sibling_keeps_implicit_repair_and_deadline(browser, status):
     second = tool._prepare_browser_query(session, "parent", "Read B", "")
     second.record["sub_session_id"] = "child-b"
     tool._save_browser_result(session, second, {"status": status, "retryable": True})
-    repair = tool._prepare_browser_query(session, "parent", "Find the missing title", "")
+    new_task = tool._prepare_browser_query(session, "parent", "Read C", "")
+    assert not new_task.resume_task_id and new_task.early_output is None
+    assert new_task.record["query_id"] not in (first.record["query_id"], second.record["query_id"])
+    repair = tool._prepare_browser_query(session, "parent", "  Read B  ", "")
     assert repair.resume_task_id == "child-b"
     assert repair.record["deadline_at"] == second.record["deadline_at"]
     assert repair.record["resume_count"] == 1
@@ -178,3 +193,258 @@ async def test_resume_requires_a_known_child_in_this_parent_session(browser, mon
     assert resumed.data["query_id"] == second.data["query_id"]
     assert calls[-1]["conversation_id"] == second.data["resume_task_id"]
     assert calls[-1]["run"]["context"]["extra"]["browser_resume"]
+
+
+@pytest.mark.parametrize("operation", ["click", "tabs", "evaluate", "press_key", "batch_interact"])
+def test_ordinary_unknown_impact_does_not_block_next_task(browser, operation):
+    tool, session, _ = browser
+    first = tool._prepare_browser_query(session, "parent", "Open the first site", "")
+    first.record["sub_session_id"] = "child-a"
+    execution = {
+        "business_effects": [], "unresolved": [],
+        "recent": [
+            {"tool": f"browser_{operation}", "impact": "unknown", "execution_state": "acknowledged"},
+            {"tool": "browser_click", "impact": "unknown", "execution_state": "rejected_before_dispatch"},
+        ],
+    }
+    tool._save_browser_result(session, first, {"status": "completed", "execution": execution})
+    second = tool._prepare_browser_query(session, "parent", "Open the second site", "")
+    assert second.early_output is None and not second.resume_task_id
+    assert first.record["query_id"] != second.record["query_id"]
+
+
+@pytest.mark.parametrize("status", ["completed", "partial", "blocked", "failed"])
+def test_exhausted_task_cannot_claim_a_new_description(browser, status):
+    tool, session, _ = browser
+    old = tool._prepare_browser_query(session, "parent", "Read A", "")
+    old.record.update(sub_session_id="child-a", resume_count=1)
+    tool._save_browser_result(session, old, {"status": status, "retryable": False})
+    new = tool._prepare_browser_query(session, "parent", "Read B", "")
+    assert new.early_output is None and new.resume_task_id == ""
+    assert new.record["resume_count"] == 0 and new.record["query_id"] != old.record["query_id"]
+    for description, resume_id in (("Read A", ""), ("Correct A", "child-a")):
+        denied = tool._prepare_browser_query(session, "parent", description, resume_id)
+        assert denied.early_output.data["resume_denial_reason"] == "resume_limit_exhausted"
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_partial_without_recovery_keeps_its_own_timeout(browser, expired):
+    tool, session, _ = browser
+    old = tool._prepare_browser_query(session, "parent", "Read A", "")
+    old.record["sub_session_id"] = "child-a"
+    if expired:
+        old.record["deadline_at"] = 1
+    tool._save_browser_result(session, old, {"status": "partial", "retryable": expired})
+
+    @with_session()
+    def timeout(session):
+        return AbilityManager().get_tool_call_timeout(tool, _inputs("Compare suppliers"))
+
+    assert timeout(session) == 185
+    new = tool._prepare_browser_query(session, "parent", "Compare suppliers", "")
+    assert new.early_output is None and new.record["budget_s"] == 180
+    known = tool._prepare_browser_query(session, "parent", "Read A", "")
+    expected = "task_deadline_exhausted" if expired else "result_not_retryable"
+    assert known.early_output.data["resume_denial_reason"] == expected
+
+
+@pytest.mark.parametrize("action", ["new", "close"])
+@pytest.mark.parametrize("receipt", ["dispatched", "dispatched_unknown"])
+def test_interrupted_tab_keeps_dispatch_facts_without_locking_new_work(browser, action, receipt):
+    tool, session, _ = browser
+    child = Session(session_id="tabs")
+    state = BrowserRuntimeRail._build_phase_state("Manage browser tabs")
+    state["deadline_at"] = 1
+    journal.save(child, state)
+    args = {"action": action, "url": "https://example.com/"} if action == "new" else {"action": action, "index": 0}
+    call = SimpleNamespace(tool_name="mcp_pw123_browser_tabs", tool_args=args, tool_call=SimpleNamespace(id="tab"))
+    journal.prepare(child, call)
+    with journal.execution_scope(child, call):
+        journal.mark_dispatched()
+    if receipt == "dispatched_unknown":
+        journal.record_result(child, call, {"success": False}, {"error": "cancelled"})
+    result = BrowserRuntimeRail.interrupted_task_result(child, "task_deadline_exhausted")["authoritative_browser_result"]
+    entry = result["execution"]["recent"][0]
+    assert entry["execution_state"] == receipt and entry.get("executed") is not True
+    assert entry["impact"] == entry["steps"][0]["impact"] == "local_ui"
+    assert not result["execution"]["unresolved"] and "unknown_browser_write" not in result["missing_fields"]
+
+    old = tool._prepare_browser_query(session, "parent", "Manage browser tabs", "")
+    old.record.update(sub_session_id="tabs", deadline_at=1)
+    tool._save_browser_result(session, old, result)
+    assert tool._prepare_browser_query(session, "parent", "Read another site", "").early_output is None
+    timeout = tool._existing_browser_query_output(old.record, code="browser_query_deadline_expired")
+    message = json.loads(tool.render_for_llm(timeout))["browser_orchestration"]
+    assert message["browser_result"]["recommended_recovery"] == "report_retained_facts_without_retry"
+    assert "task_deadline_exhausted" in message["reporting_guidance"]
+    denied = tool._prepare_browser_query(session, "parent", "Retry tabs", "tabs")
+    assert denied.early_output.data["resume_denial_reason"] == "task_deadline_exhausted"
+
+
+def test_legacy_tab_receipt_has_no_write_risk_but_cannot_mask_a_write(browser):
+    tool, session, _ = browser
+    tab = {
+        "tool": "mcp_pw123_browser_tabs", "impact": "unknown", "execution_state": "dispatched_unknown",
+        "steps": [{"op": "tabs", "impact": "unknown", "execution_state": "dispatched_unknown"}],
+    }
+    old = tool._prepare_browser_query(session, "parent", "Manage tabs", "")
+    old.record.update(sub_session_id="tabs", deadline_at=1)
+    execution = {"recent": [tab], "unresolved": [tab], "business_effects": []}
+    tool._save_browser_result(session, old, {"status": "partial", "execution": execution})
+    assert tool._prepare_browser_query(session, "parent", "Read B", "").early_output is None
+    assert tool._load_browser_query_records(session)["turn-1"]["browser_result"]["execution"] == execution
+    for other in (
+        {**tab, "tool": "browser_evaluate"},
+        {**tab, "steps": [{"op": "click", "impact": "business"}]},
+        {**tab, "requires_verification": True},
+        {**tab, "impact": "business"},
+    ):
+        for key in ("recent", "unresolved", "business_effects"):
+            mixed = {**execution, key: [tab, other]}
+            assert tool._has_browser_write_risk({"browser_result": {"execution": mixed}})
+
+
+@pytest.mark.parametrize("limit", [
+    "task_deadline_exhausted", "task_deadline_insufficient_for_action", "parent_deadline",
+    "resume_limit_exhausted", "result_not_retryable",
+])
+@pytest.mark.asyncio
+async def test_uncertain_script_with_no_recovery_does_not_prompt_an_impossible_resume(browser, limit):
+    tool, session, calls = browser
+    old = tool._prepare_browser_query(session, "parent", "Check the page", "")
+    child_id = "parent_sub_browser_agent_page"
+    old.record.update(sub_session_id=child_id, resume_count=int(limit == "resume_limit_exhausted"))
+    if limit == "task_deadline_exhausted":
+        old.record["deadline_at"] = 1
+    if limit == "task_deadline_insufficient_for_action":
+        old.record["deadline_at"] = time.time() + 3
+    if limit == "parent_deadline":
+        session.update_state({task_tool.EXECUTION_DEADLINE_STATE_KEY: 1})
+    child = Session(session_id=child_id)
+    state = BrowserRuntimeRail._build_phase_state("Check the page")
+    state.update(deadline_at=old.record["deadline_at"], resume_count=old.record["resume_count"])
+    journal.save(child, state)
+    call = SimpleNamespace(tool_name="browser_evaluate", tool_call=SimpleNamespace(id="js"),
+                           tool_args={"function": "() => document.querySelector('button').click()", "read_only": True})
+    journal.prepare(child, call)
+    with journal.execution_scope(child, call):
+        journal.mark_dispatched()
+    journal.record_result(child, call, {"success": False}, {"error": "cancelled"})
+    execution = journal.project(journal.task_state(child))
+    assert execution["unresolved"][0]["steps"][0]["op"] == "evaluate"
+    interrupted = BrowserRuntimeRail.interrupted_task_result(child, "worker_reported_incomplete")
+    can_resume_child = limit in ("parent_deadline", "result_not_retryable")
+    assert interrupted["authoritative_browser_result"]["retryable"] is can_resume_child
+    assert ("read_and_reconcile_before_business_retry" in interrupted["output"]) is can_resume_child
+    # Rebuild a historical result whose child did recommend a read, but whose
+    # parent can no longer grant one.
+    tool._save_browser_result(session, old, {
+        "status": "partial", "retryable": limit != "result_not_retryable", "execution": execution,
+        "recommended_recovery": execution["recovery"],
+    })
+    expected = "task_deadline_exhausted" if limit == "parent_deadline" else limit
+    blocked = await tool.invoke(_inputs("Read B"), session=session)
+    assert blocked.data["resume_denial_reason"] == "browser_write_requires_reconciliation"
+    retry = await tool.invoke(_inputs("Check prior action", child_id), session=session)
+    assert retry.data["resume_denial_reason"] == expected
+    for output in (blocked, retry):
+        message = json.loads(tool.render_for_llm(output))["browser_orchestration"]
+        assert expected in message["reporting_guidance"] and "cannot resume" in message["reporting_guidance"]
+        assert "read_and_reconcile_before_business_retry" not in tool.render_for_llm(output)
+        assert message["browser_result"]["execution"]["unresolved"] == execution["unresolved"]
+    assert not calls
+    assert tool._load_browser_query_records(session)["turn-1"]["browser_result"]["execution"] == execution
+
+
+@pytest.mark.asyncio
+async def test_resumed_child_cannot_offer_another_check_after_parent_limit(browser):
+    tool, session, _ = browser
+    old = tool._prepare_browser_query(session, "parent", "Check page", "")
+    child_id = "parent_sub_browser_agent_page"
+    old.record["sub_session_id"] = child_id
+    result = {
+        "status": "partial", "retryable": True, "resume_count": 0,
+        "execution": {"unresolved": [{"impact": "unknown"}], "recovery": "read_and_reconcile_before_business_retry"},
+        "recommended_recovery": "read_and_reconcile_before_business_retry",
+    }
+    tool._save_browser_result(session, old, result)
+
+    async def invoke(inputs):
+        return {"authoritative_browser_result": result, "result_type": "error"}
+
+    tool.parent_agent.create_subagent = lambda *a, **kw: SimpleNamespace(
+        card=AgentCard(name="browser_agent"), invoke=invoke,
+    )
+    resumed = await tool.invoke(_inputs("Inspect once", child_id), session=session)
+    assert not resumed.data["retryable"] and not resumed.data["browser_result"]["retryable"]
+    assert "read_and_reconcile_before_business_retry" not in tool.render_for_llm(resumed)
+    assert resumed.data["browser_result"]["execution"]["unresolved"] == result["execution"]["unresolved"]
+    blocked = await tool.invoke(_inputs("Read B"), session=session)
+    assert "resume_limit_exhausted" in blocked.data["reporting_guidance"]
+
+
+def test_unresolved_write_does_not_silently_resume_on_new_work(browser):
+    tool, session, _ = browser
+    old = tool._prepare_browser_query(session, "parent", "Add to cart", "")
+    old.record["sub_session_id"] = "cart"
+    tool._save_browser_result(session, old, {
+        "status": "partial", "retryable": True, "execution": {"unresolved": [{"impact": "unknown"}]},
+    })
+    blocked = tool._prepare_browser_query(session, "parent", "Start another task", "")
+    assert blocked.early_output.data["resume_denial_reason"] == "browser_write_requires_reconciliation"
+    message = json.loads(tool.render_for_llm(blocked.early_output))["browser_orchestration"]
+    assert "resume_task_id" in message["reporting_guidance"]
+    assert message["resume_task_id"] == "cart"
+    assert blocked.record["resume_count"] == 0
+    repair = tool._prepare_browser_query(session, "parent", "Check the cart", "cart")
+    assert repair.early_output is None and repair.resume_task_id == "cart"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rebuild", [False, True])
+async def test_fallback_serializes_by_parent_and_releases_after_completion(browser, monkeypatch, rebuild):
+    tool, session, _ = browser
+    monkeypatch.setattr(task_tool, "current_usage_invocation_id", lambda: None)
+    other = task_tool.TaskTool(ToolCard(name="task_tool"), tool.parent_agent) if rebuild else tool
+    started, release = asyncio.Event(), asyncio.Event()
+    create = tool.parent_agent.create_subagent
+
+    async def hold_first(inputs):
+        started.set()
+        await release.wait()
+        return {"output": "title", "authoritative_browser_result": {"status": "completed"}}
+
+    tool.parent_agent.create_subagent = lambda *a, **kw: SimpleNamespace(
+        card=AgentCard(name="browser_agent"), invoke=hold_first,
+    )
+    running = asyncio.create_task(tool.invoke(_inputs("Read A"), session=session))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        tool.parent_agent.create_subagent = create
+        busy = await other.invoke(_inputs("Read B"), session=session)
+        separate = await tool.invoke(_inputs("Read B"), session=Session(session_id="other"))
+    finally:
+        release.set()
+        first = await running
+    assert busy.data["code"] == "browser_query_already_running"
+    assert separate.data["browser_result"]["status"] == "completed"
+    second = await other.invoke(_inputs("Read B"), session=session)
+    records = tool._load_browser_query_records(session)
+    assert set(records) == {first.data["query_id"], second.data["query_id"]}
+    assert all(record["status"] == "completed" for record in records.values())
+    assert not tool._active_browser_queries
+
+
+def test_late_result_cannot_restore_an_older_sibling_snapshot(browser, monkeypatch):
+    tool, session, _ = browser
+    one = tool._prepare_browser_query(session, "parent", "Read A", "")
+    one.record["sub_session_id"] = "child-a"
+    tool._save_browser_result(session, one, {"status": "partial", "retryable": True})
+    monkeypatch.setattr(task_tool, "current_usage_invocation_id", lambda: "turn-2")
+    two = tool._prepare_browser_query(session, "parent", "Read B", "")
+    two.record["sub_session_id"] = "child-b"
+    tool._save_browser_result(session, one, {"status": "completed"})
+    tool._save_browser_result(session, two, {"status": "completed"})
+    saved = tool._load_browser_query_records(session)
+    assert set(saved) == {"turn-1", "turn-2"}
+    assert all(item["status"] == "completed" for item in saved.values())
