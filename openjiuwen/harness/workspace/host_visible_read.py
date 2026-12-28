@@ -35,6 +35,122 @@ def _sandbox_bind_mounts_host(sys_operation) -> bool:
     return sandbox_type.startswith(_HOST_MOUNT_SANDBOX_PREFIX)
 
 
+def _as_mapping(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    return {}
+
+
+def _append_host_root(roots: list[Path], raw) -> None:
+    text = str(raw or "").strip()
+    if not text:
+        return
+    try:
+        roots.append(Path(text).expanduser().resolve())
+    except OSError:
+        return
+
+
+def _collect_bind_mount_roots(extra: dict) -> list[Path]:
+    """Collect resolved host roots from jiuwenbox policy and ADX-style mounts."""
+    roots: list[Path] = []
+    policy = _as_mapping(extra.get("policy"))
+    fs_policy = _as_mapping(policy.get("filesystem_policy"))
+    if not fs_policy:
+        fs_policy = _as_mapping(extra.get("filesystem_policy"))
+    for item in fs_policy.get("bind_mounts") or []:
+        mapping = _as_mapping(item)
+        _append_host_root(roots, mapping.get("host_path"))
+    for item in extra.get("mounts") or []:
+        mapping = _as_mapping(item)
+        host = mapping.get("host_path") or mapping.get("source")
+        _append_host_root(roots, host)
+    conch = _as_mapping(extra.get("conch"))
+    conch_policy = _as_mapping(conch.get("filesystem_policy"))
+    for item in conch_policy.get("bind_mounts") or []:
+        mapping = _as_mapping(item)
+        _append_host_root(roots, mapping.get("host_path"))
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(root)
+    return unique
+
+
+def _bind_mount_host_roots(sys_operation) -> list[Path] | None:
+    """Return confirmed bind-mount host roots.
+
+    ``None`` means a test double without gateway config. An empty list means a
+    real sandbox sysop whose mount roots cannot be confirmed.
+    """
+    gateway = getattr(sys_operation, "sandbox_gateway_config", None)
+    if gateway is None:
+        return None
+    launcher = getattr(gateway, "launcher_config", None)
+    extra = getattr(launcher, "extra_params", None) or {}
+    if not isinstance(extra, dict):
+        return []
+    return _collect_bind_mount_roots(extra)
+
+
+def _path_is_within_root(path: Path, root: Path) -> bool:
+    if path == root:
+        return True
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _path_stays_within_roots(path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if _path_is_within_root(path, root):
+            return True
+    return False
+
+
+def _resolved_host_file(path: str | Path) -> tuple[Path, Path] | None:
+    raw = Path(path)
+    try:
+        lexical = raw if raw.is_absolute() else raw.absolute()
+        resolved = raw.resolve()
+    except OSError:
+        return None
+    return lexical, resolved
+
+
+def _host_path_is_safe_to_read(sys_operation, path: str | Path) -> bool:
+    parsed = _resolved_host_file(path)
+    if parsed is None:
+        return False
+    lexical, resolved = parsed
+    roots = _bind_mount_host_roots(sys_operation)
+    if roots is None:
+        # Test doubles have no mount list. Refuse any followed symlink so a
+        # workspace file cannot pull in a host path the sandbox cannot see.
+        if resolved != lexical:
+            return False
+        try:
+            return resolved.is_file()
+        except OSError:
+            return False
+    if not roots:
+        return False
+    lexical_inside = _path_stays_within_roots(lexical, roots)
+    resolved_inside = _path_stays_within_roots(resolved, roots)
+    if not lexical_inside or not resolved_inside:
+        return False
+    try:
+        return resolved.is_file()
+    except OSError:
+        return False
+
+
 def sandbox_host_file_is_readable(sys_operation, path: str | Path) -> bool:
     """Return True when a sandbox sysop can read *path* from this host.
 
@@ -43,15 +159,16 @@ def sandbox_host_file_is_readable(sys_operation, path: str | Path) -> bool:
     download would return. LOCAL mode must keep using ``sys_operation`` so file
     locks and ``restrict_to_sandbox`` stay in force. Non-mount sandbox providers
     stay on ``sys_operation`` even if a same-named host file exists.
+
+    Host reads stay inside confirmed bind-mount roots. A symlink is allowed
+    only when the resolved target is still inside those roots; otherwise the
+    caller must fall back to ``sys_operation``.
     """
     if getattr(sys_operation, "mode", None) != OperationMode.SANDBOX:
         return False
     if not _sandbox_bind_mounts_host(sys_operation):
         return False
-    try:
-        return Path(path).is_file()
-    except OSError:
-        return False
+    return _host_path_is_safe_to_read(sys_operation, path)
 
 
 async def read_host_text(path: str | Path, *, head: Optional[int] = None) -> str:

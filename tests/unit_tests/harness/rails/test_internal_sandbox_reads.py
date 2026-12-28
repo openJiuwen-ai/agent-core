@@ -180,6 +180,31 @@ async def test_skill_rail_reads_host_skill_under_sandbox(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_skill_rail_falls_back_when_skill_symlink_escapes_host(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.md"
+    outside.write_text("HOST_SECRET\n", encoding="utf-8")
+    skill_dir = tmp_path / "demo-skill"
+    skill_dir.mkdir()
+    skill_md = skill_dir / "SKILL.md"
+    try:
+        skill_md.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlink creation not supported on this platform/user")
+
+    rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=False)
+    sys_op = _SandboxSysOp()
+    rail.sys_operation = sys_op
+
+    text = await rail._read_skill_text(skill_md)
+
+    assert text == "from-sandbox"
+    assert "HOST_SECRET" not in text
+    assert sys_op.fs().reads == [str(skill_md)]
+
+
+@pytest.mark.asyncio
 async def test_skill_rail_falls_back_when_sandbox_host_file_missing(tmp_path: Path) -> None:
     missing = tmp_path / "ghost" / "SKILL.md"
     rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=False)
