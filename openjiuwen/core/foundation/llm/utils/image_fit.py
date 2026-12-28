@@ -12,7 +12,6 @@ decoded, and an image with too many pixels is never decoded, so neither fills me
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import io
 import threading
@@ -155,7 +154,7 @@ def _decoded(data_url: str) -> Optional[bytes]:
         return None
     try:
         return base64.b64decode(payload, validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:
         return None
 
 

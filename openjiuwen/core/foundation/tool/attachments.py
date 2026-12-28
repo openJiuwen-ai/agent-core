@@ -11,7 +11,6 @@ item and :func:`tool_output_with_attachments` the whole result.
 from __future__ import annotations
 
 import base64
-import binascii
 from typing import Any, Iterable, Mapping, Optional, Union
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -152,7 +151,7 @@ def _base64_prefix(text: str) -> bytes:
     """The first bytes of base64 ``text``, enough to recognise the image type."""
     try:
         return base64.b64decode(text[:16], validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:
         return raise_error(StatusCode.TOOL_ATTACHMENT_INVALID, reason="the image is not valid base64 text")
 
 
