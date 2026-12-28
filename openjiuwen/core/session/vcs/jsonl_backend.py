@@ -61,8 +61,30 @@ class JsonlBackend:
 
     def _append_line(self, line: str) -> None:
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._log_path, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        with open(self._log_path, "a+b") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    # A prior crash left a torn line without its terminating
+                    # newline. Discard it back to the last complete record so
+                    # new entries never concatenate onto it and become unreadable.
+                    # Scan backwards in chunks to avoid loading the whole WAL.
+                    size = handle.tell()
+                    cut = 0
+                    pos = size
+                    while pos > 0:
+                        step = min(8192, pos)
+                        pos -= step
+                        handle.seek(pos)
+                        chunk = handle.read(step)
+                        idx = chunk.rfind(b"\n")
+                        if idx != -1:
+                            cut = pos + idx + 1
+                            break
+                    handle.truncate(cut)
+            handle.seek(0, os.SEEK_END)
+            handle.write((line + "\n").encode("utf-8"))
             if self._fsync_policy == const.FSYNC_EACH:
                 handle.flush()
                 os.fsync(handle.fileno())
