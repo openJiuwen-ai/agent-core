@@ -11,6 +11,7 @@ import pytest
 from pydantic import (
     BaseModel,
     Field,
+    ValidationError as ModelValidationError,
 )
 
 from openjiuwen.core.common.exception.errors import ValidationError
@@ -25,6 +26,23 @@ class UserModel(BaseModel):
     is_active: bool = Field(default=True)
     tags: List[str] = Field(default_factory=lambda: ["new_user"])
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+@pytest.mark.filterwarnings("error:Using extra keyword arguments on .*Field.*:pydantic.PydanticDeprecatedSince20")
+def test_array_item_type_and_length_constraints_survive_conversion():
+    schema = {
+        "type": "object",
+        "properties": {
+            "counts": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 2},
+        },
+        "required": ["counts"],
+    }
+    model = SchemaUtils.get_schema_class(schema)
+    assert model.model_validate({"counts": [0, 2]}).counts == [0, 2]
+    assert model.model_json_schema()["properties"]["counts"]["items"]["type"] == "integer"
+    for invalid in ([], [1, 2, 3], ["invalid"]):
+        with pytest.raises(ModelValidationError):
+            model.model_validate({"counts": invalid})
 
 
 def test_skip_none_preserves_empty_containers_and_list_positions():
