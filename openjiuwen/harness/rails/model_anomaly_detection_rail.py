@@ -28,6 +28,7 @@ from openjiuwen.core.single_agent.rail.base import (
     MODEL_VISIBLE_OUTPUT_EMITTED_KEY,
     AgentCallbackContext,
 )
+from openjiuwen.core.single_agent.rail.model_backup import _exception_chain
 from openjiuwen.harness.rails.base import DeepAgentRail
 
 _STREAM_CHUNK_INSPECTORS_KEY = "_stream_chunk_inspectors"
@@ -61,23 +62,6 @@ class _TransientDecision:
     retryable: bool
     status_code: Optional[int] = None
     retry_after_seconds: Optional[float] = None
-
-
-def _exception_chain(exc: Optional[BaseException]) -> List[BaseException]:
-    chain: List[BaseException] = []
-    seen: set[int] = set()
-    current: Optional[BaseException] = exc
-    while isinstance(current, BaseException) and id(current) not in seen:
-        seen.add(id(current))
-        chain.append(current)
-        cause = getattr(current, "__cause__", None)
-        if not isinstance(cause, BaseException):
-            cause = getattr(current, "cause", None)
-        if not isinstance(cause, BaseException) and not getattr(current, "__suppress_context__", False):
-            context = getattr(current, "__context__", None)
-            cause = context if isinstance(context, BaseException) else None
-        current = cause if isinstance(cause, BaseException) else None
-    return chain
 
 
 def _coerce_status_code(value: Any) -> Optional[int]:

@@ -12,10 +12,18 @@ from openjiuwen.core.single_agent.rail.base import AgentRail, AgentCallbackConte
 
 def _exception_chain(exc: Optional[BaseException]) -> List[BaseException]:
     chain: List[BaseException] = []
-    current = exc
-    while current is not None and all(current is not item for item in chain):
+    seen: set[int] = set()
+    current: Optional[BaseException] = exc
+    while isinstance(current, BaseException) and id(current) not in seen:
+        seen.add(id(current))
         chain.append(current)
-        current = current.__cause__ or current.__context__
+        cause = getattr(current, "__cause__", None)
+        if not isinstance(cause, BaseException):
+            cause = getattr(current, "cause", None)
+        if not isinstance(cause, BaseException) and not getattr(current, "__suppress_context__", False):
+            context = getattr(current, "__context__", None)
+            cause = context if isinstance(context, BaseException) else None
+        current = cause if isinstance(cause, BaseException) else None
     return chain
 
 

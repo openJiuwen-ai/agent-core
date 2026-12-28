@@ -35,17 +35,36 @@ def _ctx(exception: Exception) -> AgentCallbackContext:
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_stream_switches_nothing():
+@pytest.mark.parametrize("cause_only", [False, True])
+async def test_a_cancelled_stream_switches_nothing(cause_only):
     backup = MagicMock()
     rail = ModelBackupRail([backup])
     cancelled = OpenAIAccountResponsesError("Responses stream was cancelled.", details={"should_retry": False})
-    ctx = _ctx(_failure(cancelled))
+    error = _failure(cancelled)
+    if cause_only:
+        error.__cause__ = None
+    ctx = _ctx(error)
 
     await rail.on_model_exception(ctx)
 
     ctx.agent.set_llm.assert_not_called()
     assert not ctx.has_retry_request
     assert rail.index == 0
+
+
+@pytest.mark.asyncio
+async def test_a_suppressed_cancellation_does_not_hide_a_new_failure():
+    backup = MagicMock()
+    rail = ModelBackupRail([backup])
+    error = RuntimeError("upstream 500")
+    error.__context__ = OpenAIAccountResponsesError("Cancelled", details={"should_retry": False})
+    error.__suppress_context__ = True
+    ctx = _ctx(error)
+
+    await rail.on_model_exception(ctx)
+
+    ctx.agent.set_llm.assert_called_once_with(backup)
+    assert ctx.has_retry_request
 
 
 @pytest.mark.asyncio
