@@ -48,6 +48,16 @@ def test_format_template_missing_key_safe():
     assert "<missing:" in rendered
 
 
+def test_component_end_param_invalid_code_is_in_end_component_section():
+    """End 组件错误码必须落在 End 组件段 101010-101019，不能占用 workflow 校验段"""
+
+    status = StatusCode.COMPONENT_END_PARAM_INVALID
+    assert status.code == 101010
+
+    workflow_codes = {s.code for s in StatusCode if s.name.startswith("WORKFLOW_")}
+    assert status.code not in workflow_codes
+
+
 def _demo_card() -> BaseCard:
     return BaseCard(name="demo_tool", description="demo card for ToolError tests")
 

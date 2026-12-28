@@ -28,7 +28,7 @@
 | WORKFLOW_COMPONENT_EXECUTION_ERROR | 100054 | 组件执行错误。 | 根据错误信息排查指定组件的执行逻辑和输入参数。 |
 | |**内置工作流组件相关错误 (101000 - 101999)**| | |
 | | **End组件 (101010 - 101019)** | | |
-| COMPONENT_END_PARAM_INVALID | 100010 | End组件参数无效。 | 检查End组件的responseTemplate配置是否为有效字符串。 |
+| COMPONENT_END_PARAM_INVALID | 101010 | End组件参数无效。 | 检查End组件的responseTemplate配置是否为有效字符串。 |
 | |**Branch组件 (101020 - 101029)**| | |
 | COMPONENT_BRANCH_PARAM_INVALID | 101020 | Branch组件参数无效。 | 检查Branch组件的分支条件配置是否完整。 |
 | COMPONENT_BRANCH_EXECUTION_ERROR | 101021 | Branch组件执行错误。 | 检查分支条件表达式是否正确,确保至少有一个分支可以匹配。 |
