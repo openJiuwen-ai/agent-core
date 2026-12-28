@@ -34,7 +34,7 @@
 - `script_path`（**当前可用**）：磁盘上的脚本文件路径。适合已落盘的脚本（`swarmskill-creator` 产出、或需反复迭代 / resume 的脚本）。
 - `name`（接口就位、执行推进中）：已保存 / 具名工作流，解析为一个自包含脚本。
 - `resume_id`：上次运行的 run_id；单独传=断点续跑，配合 `action`=运行态控制（暂停/恢复/停止）。
-- `args`：传给脚本 `run(args)` 的**字符串**参数（如研究问题、目标路径）。脚本内若要结构化入参，自行 `json.loads(args)`。
+- `args`：传给脚本 `run(args)` 的**可选字符串**（如研究问题、目标路径）。首次运行未传时，`args` 为 `None`，直接调用 `args.strip()` 会抛出 `AttributeError`。若已定义默认主题 `TOPIC`，请写 `topic = (args or "").strip() or TOPIC`。结构化入参先判空，再用 `json.loads(args)` 解析。
 
 > **按复杂度选来源**：编排结构一眼看清的简单任务，**优先内联 `script`** 直接跑，或自己手写一个极简脚本文件走 `script_path`——不必惊动 `swarmskill-creator`。任务复杂（多阶段 / 多角色 / 需重试·降级·预算等可执行约束 / 要沉淀成可复用技能）才用 `swarmskill-creator` skill 走完整开发 + 验证流程产出脚本——**它产出的是磁盘脚本文件，随后用 `swarmflow(script_path=...)` 运行**（不要把整段源码再内联进 `script`）。
 >
