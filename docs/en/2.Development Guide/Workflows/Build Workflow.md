@@ -170,6 +170,25 @@ workflow.add_connection("a", "end")
 workflow.add_connection("b", "end")
 ```
 
+**Distinguish an explicit upstream decision from a missing value**
+
+In a router, `get_state` reads local state. To read an upstream output, use `get_global_state` with a path starting with the component ID. If `check` returns `{"payload": {"blocked": False}}`, the path `check.payload.blocked` yields `False`. A missing path yields `None`.
+
+Assume the workflow has three downstream components named `allow`, `deny`, and `review`. Only an explicit boolean `False` should grant access. A check such as `if not blocked` would also grant access when the value is missing. This router sends missing, null, and non-boolean values for review.
+
+```python
+def choose_route(session):
+    blocked = session.get_global_state("check.payload.blocked")
+    if blocked is True:
+        return "deny"
+    if blocked is False:
+        return "allow"
+    return "review"
+
+
+workflow.add_conditional_connection("check", router=choose_route)
+```
+
 Conditional connections are typically used in the following scenarios:
 
 * Static Branching: In most scenarios, the range of selectable next components after a specific component is clear, and the executable conditions for each branch are defined.
