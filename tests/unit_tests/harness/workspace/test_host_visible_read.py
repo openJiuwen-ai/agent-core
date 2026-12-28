@@ -23,10 +23,27 @@ def test_local_mode_is_not_host_readable(tmp_path: Path) -> None:
     assert sandbox_host_file_is_readable(sys_op, path) is False
 
 
-def _sandbox_sys_op(*, sandbox_type: str, sharing: str | None = None) -> SimpleNamespace:
+def _sandbox_sys_op(
+    *,
+    sandbox_type: str,
+    sharing: str | None = None,
+    mount_root: Path | None = None,
+) -> SimpleNamespace:
     extra = {}
     if sharing is not None:
         extra["preserve_file_sharing_mode"] = sharing
+    if mount_root is not None:
+        extra["policy"] = {
+            "filesystem_policy": {
+                "bind_mounts": [
+                    {
+                        "host_path": str(mount_root),
+                        "sandbox_path": str(mount_root),
+                        "mode": "rw",
+                    }
+                ]
+            }
+        }
     return SimpleNamespace(
         mode=OperationMode.SANDBOX,
         sandbox_gateway_config=SimpleNamespace(
@@ -51,10 +68,45 @@ def test_non_mount_sandbox_stays_off_host_read(tmp_path: Path) -> None:
     present.write_text("hello\n", encoding="utf-8")
     aio = _sandbox_sys_op(sandbox_type="aio")
     assert sandbox_host_file_is_readable(aio, present) is False
-    mounted = _sandbox_sys_op(sandbox_type="jiuwenbox", sharing="mount")
+    mounted = _sandbox_sys_op(
+        sandbox_type="jiuwenbox",
+        sharing="mount",
+        mount_root=tmp_path,
+    )
     assert sandbox_host_file_is_readable(mounted, present) is True
-    boxed = _sandbox_sys_op(sandbox_type="jiuwenbox")
+    boxed = _sandbox_sys_op(sandbox_type="jiuwenbox", mount_root=tmp_path)
     assert sandbox_host_file_is_readable(boxed, present) is True
+    unconfirmed = _sandbox_sys_op(sandbox_type="jiuwenbox", sharing="mount")
+    assert sandbox_host_file_is_readable(unconfirmed, present) is False
+
+
+def test_symlink_outside_bind_mount_is_not_host_readable(tmp_path: Path) -> None:
+    mount = tmp_path / "workspace"
+    mount.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.md"
+    secret.write_text("HOST_SECRET\n", encoding="utf-8")
+    link = mount / "HEARTBEAT.md"
+    try:
+        link.symlink_to(secret)
+    except OSError:
+        pytest.skip("symlink creation not supported on this platform/user")
+
+    sys_op = _sandbox_sys_op(
+        sandbox_type="jiuwenbox",
+        sharing="mount",
+        mount_root=mount,
+    )
+    present = mount / "ok.md"
+    present.write_text("ok\n", encoding="utf-8")
+    inside_link = mount / "alias.md"
+    inside_link.symlink_to(present)
+
+    assert sandbox_host_file_is_readable(sys_op, present) is True
+    assert sandbox_host_file_is_readable(sys_op, inside_link) is True
+    assert sandbox_host_file_is_readable(sys_op, link) is False
+    assert sandbox_host_file_is_readable(sys_op, secret) is False
 
 
 @pytest.mark.asyncio
