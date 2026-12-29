@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import importlib
-import os
 import sys
 import types
 from io import StringIO
@@ -135,13 +134,7 @@ class TestAutoHarnessRepl:
                     encoding="utf-8",
                 )
                 (repo / "openjiuwen").mkdir()
-                console = Console(
-                    file=open(
-                        os.devnull,
-                        "w",
-                        encoding="utf-8",
-                    )
-                )
+                console = Console(file=StringIO())
                 data_dir = tmp_path / "auto_harness"
                 data_dir.mkdir(parents=True)
 
@@ -239,7 +232,7 @@ class TestAutoHarnessRepl:
             "openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.create_auto_harness_orchestrator",
             side_effect=_capture_create,
         ):
-            console = Console(file=open(os.devnull, "w", encoding="utf-8"))
+            console = Console(file=StringIO())
             data_dir = tmp_path / "auto_harness"
             data_dir.mkdir(parents=True)
 
@@ -289,7 +282,7 @@ class TestAutoHarnessRepl:
             "openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.create_auto_harness_orchestrator",
             side_effect=_capture_create,
         ):
-            console = Console(file=open(os.devnull, "w", encoding="utf-8"))
+            console = Console(file=StringIO())
             data_dir = tmp_path / "auto_harness"
             data_dir.mkdir(parents=True)
 
