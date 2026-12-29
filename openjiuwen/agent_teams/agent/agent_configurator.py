@@ -671,6 +671,7 @@ class AgentConfigurator:
             RailSpec(
                 type=TEAM_POLICY,
                 params={
+                    "team_name": resolved_team_name,
                     "prompt": ctx.prompt or "",
                     "display_name": ctx.display_name or "",
                     "member_workspace_path": workspace_root_path,

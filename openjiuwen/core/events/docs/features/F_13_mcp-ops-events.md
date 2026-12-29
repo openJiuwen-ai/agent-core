@@ -76,7 +76,7 @@ Agent 由 `get_agent_runtime().get(session_id, agent_id=agent_id)` 优先按调�
 
 `McpOpsFacade` 负责 `OpsCallGuard` 重入与深度保护、结果类型校验；`mcp.call` / `mcp.connect` 同名重入返回 `status=denied`，`mcp.register` 同名重入抛出 `RuntimeError`。事件入口统一执行输入与输出校验。
 
-`mcp.call` 的预算由 CORE Handler 包裹并透传给 `MCPTool.invoke`，传输层按同一上限取消；`mcp.connect` 将预算透传给 `ResourceMgr.add_mcp_server()` 的连接与列工具。超时返回 `status=timeout`（`error.kind=timeout`）。
+`mcp.call` 的预算由 CORE Handler 包裹并透传给 `MCPTool.invoke`，传输层按同一上限取消；`mcp.register` 与 `mcp.connect` 在服务层用 `anyio.fail_after` 限制等待 `ResourceMgr.add_mcp_server()` 的时间。注册超时会触发清理并抛出超时异常，连接与工具调用超时返回 `status=timeout`（`error.kind=timeout`）。
 
 ```python
 async def call_audit_tool(ops: EventHandlerOps, path: str) -> object | None:

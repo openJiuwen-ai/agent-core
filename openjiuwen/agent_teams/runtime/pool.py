@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 from openjiuwen.agent_teams.runtime.gate import InteractGate
 
 if TYPE_CHECKING:
+    from openjiuwen.agent_teams.extensions.monitor_event_bridge import TeamMonitorEventBridge
     from openjiuwen.agent_teams.agent.team_agent import TeamAgent
 
 
@@ -52,6 +53,7 @@ class ActiveTeam:
     state: RuntimeState = RuntimeState.RUNNING
     interact_gate: InteractGate = field(default_factory=InteractGate)
     stop_task: asyncio.Task | None = field(default=None, repr=False)
+    monitor_event_bridge: "TeamMonitorEventBridge | None" = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

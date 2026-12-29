@@ -174,7 +174,7 @@ checkpointer = await CheckpointerFactory.create(config)
 **特点**：
 
 - **Session 级独立物理文件隔离**：与默认 SQLite（同一域内所有会话共用单一 `checkpoint.db`，依赖 key 前缀逻辑区分）以及共享 Redis（多会话/多租户共享同一物理实例与 keyspace，依赖 key 前缀逻辑分区）不同，`JsonlCheckpointer` 为每个会话维护独立物理文件 `<root>/<session_id>.jsonl` 与独立锁文件 `<root>/<session_id>.lock`，天然消除云盘 / NFS / K8s PVC 场景下的跨会话字节锁争用与 `sqlite3.OperationalError: disk I/O error`；多租户场景可通过部署侧为各租户配置不同 `root` 目录实现物理级隔离
-- **双阈值自动分段与段首 `op="snapshot"` 基线**：当本段自 `op="snapshot"` 之后的净增量字节数达到 `max_segment_bytes`（默认 `1048576` = 1 MiB）或事件条数达到 `max_segment_events`（默认 `1000` 条）时，自动将旧段归档为 `<session_id>.YYYYMMDD_HHMMSS.jsonl`（同秒冲突顺延 `_1`/`_2`），并在新活跃段首行写入全实体基线快照事件（`op="snapshot"`），恢复只需读取最新有效分段即可还原完整状态
+- **双阈值自动分段与段首 `op="snapshot"` 基线**：当本段自 `op="snapshot"` 之后的净增量字节数达到 `max_segment_bytes`（默认 `8388608` = 8 MiB）或事件条数达到 `max_segment_events`（默认 `1000` 条）时，自动将旧段归档为 `<session_id>.YYYYMMDD_HHMMSS.jsonl`（同秒冲突顺延 `_1`/`_2`），并在新活跃段首行写入全实体基线快照事件（`op="snapshot"`），恢复只需读取最新有效分段即可还原完整状态
 - **JSON-first 与坏尾自动截断修复**：常规上下文与状态以明文 JSON 落盘，不可直接 JSON 化的叶子对象（如 `InteractiveInput`、`ToolInterruptionState`、`GraphState` 异常等）自动类型化安全回退编解码；崩溃重启时按 `\n` 行边界与 CRC32 校验自动 `os.truncate` 至上一合法帧末尾
 - **跨平台单写者保护与空闲句柄池**：通过 `<root>/<session_id>.lock` 实现跨平台非阻塞排他锁（POSIX `fcntl.flock` / Windows `msvcrt.locking`），同一 `session_id` 在已打开持锁期间再次打开会被直接拒绝；内置 LRU / 空闲超时句柄回收（仅释放文件描述符与锁，不删除磁盘数据）
 - **内置自动注册**：通过 `CheckpointerFactory.create()` 或 `Runner.start()` 自动加载注册 `type="jsonl"`，无需手工导入 Provider
@@ -187,7 +187,7 @@ from openjiuwen.core.session.checkpointer import (
     CheckpointerConfig,
 )
 
-# 基础配置（使用默认 1 MiB / 1000 条双阈值与 fsync=True）
+# 基础配置（使用默认 8 MiB / 1000 条双阈值与 fsync=True）
 config = CheckpointerConfig(
     type="jsonl",
     conf={
@@ -201,7 +201,7 @@ config = CheckpointerConfig(
     type="jsonl",
     conf={
         "root": ".checkpoint",
-        "max_segment_bytes": 1048576,    # 1 MiB（按本段 snapshot 后净增量计）
+        "max_segment_bytes": 8388608,    # 8 MiB（按本段 snapshot 后净增量计）
         "max_segment_events": 1000,      # 1000 条（与字节阈值取 OR 触发）
         "fsync": True,                   # 同步刷盘
         "max_open_handles": 128,         # 句柄池容量上限
@@ -218,7 +218,7 @@ checkpointer:
   type: jsonl
   conf:
     root: ".checkpoint/"          # 也可通过环境变量 CHECKPOINT_JSONL_ROOT 覆盖
-    max_segment_bytes: 1048576    # 1 MiB（按本段 snapshot 后净增量计）
+    max_segment_bytes: 8388608    # 8 MiB（按本段 snapshot 后净增量计）
     max_segment_events: 1000      # 1000 条（与字节阈值取 OR 触发）
     fsync: true
     max_open_handles: 128
@@ -230,7 +230,7 @@ checkpointer:
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `root` | `str \| Path` | 必填 | JSONL 检查点存储根目录（不得指向已有普通文件） |
-| `max_segment_bytes` | `int` | `1048576`（1 MiB） | 单段滚动净增量字节阈值（正整数，按本段 `op="snapshot"` 后净增量计） |
+| `max_segment_bytes` | `int` | `8388608`（8 MiB） | 单段滚动净增量字节阈值（正整数，按本段 `op="snapshot"` 后净增量计） |
 | `max_segment_events` | `int` | `1000` | 单段滚动事件条数阈值（正整数，与 `max_segment_bytes` 取 OR 触发） |
 | `fsync` | `bool` | `True` | 是否在每次落盘后执行 `flush + os.fsync` |
 | `max_open_handles` | `int` | `128` | 进程内同时保持打开的会话句柄池上限（正整数，超限按 LRU 淘汰空闲句柄） |
@@ -454,7 +454,7 @@ runner_config.checkpointer_config = CheckpointerConfig(
     type="jsonl",
     conf={
         "root": ".checkpoint",
-        "max_segment_bytes": 1048576,  # 默认 1 MiB（按本段 snapshot 后净增量计）
+        "max_segment_bytes": 8388608,  # 默认 8 MiB（按本段 snapshot 后净增量计）
         "max_segment_events": 1000,    # 默认 1000 条
         "fsync": True,
         "max_open_handles": 128,

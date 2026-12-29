@@ -9,8 +9,9 @@ import dataclasses
 import os
 import sys
 import uuid
-from contextlib import AbstractAsyncContextManager, suppress
 import warnings
+from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager, suppress
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -20,6 +21,7 @@ from typing import (
     Callable,
     Dict,
     List,
+    Literal,
     Optional,
     Tuple,
     cast,
@@ -31,7 +33,20 @@ from openjiuwen.core.single_agent.schema.steering import SteeringInbox
 from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
 
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import build_error, raise_error
+from openjiuwen.core.events.builtins.event_types.prompt_compose import (
+    PromptComposeInput,
+    PromptComposeOutput,
+    PromptSectionSpec,
+)
+from openjiuwen.core.events.builtins.event_types.prompt_section import (
+    PROMPT_SECTION,
+    PromptSectionInput,
+    PromptSectionOutput,
+)
+from openjiuwen.core.events.types import Event, SessionContext
+from openjiuwen.core.events.protocol import ExtensionEventBusProtocol
+from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.common.security.user_config import UserConfig
@@ -49,7 +64,17 @@ from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
-from openjiuwen.core.session.stream.base import StreamMode
+from openjiuwen.core.session.stream.base import OutputSchema, StreamMode
+from openjiuwen.core.session import with_session
+from openjiuwen.core.foundation.kv_cache import KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV
+from openjiuwen.core.events.builtins.event_types.turn import (
+    TURN_COMPLETE,
+    TURN_START,
+    TurnCompleteInput,
+    TurnCompleteOutput,
+    TurnStartInput,
+    TurnStartOutput,
+)
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.rail.base import (
@@ -79,6 +104,7 @@ from openjiuwen.harness.schema.state import (
     _SESSION_RUNTIME_ATTR,
     _SESSION_STATE_KEY,
     DeepAgentState,
+    TurnState,
 )
 from openjiuwen.harness.security.factory import build_permission_interrupt_rail
 from openjiuwen.harness.task_loop.loop_coordinator import (
@@ -244,6 +270,10 @@ class DeepAgent(BaseAgent):
         self._initialized = False
         self.system_prompt_builder: Optional[SystemPromptBuilder] = None
         self._invoke_active: bool = False
+        self._runtime_bindings: dict[str, int] = {}
+        self._pending_tool_registrations: list[Tool] = []
+        self._pending_subagent_registrations: list[SubAgentConfig] = []
+        self._registration_lock = asyncio.Lock()
         self._stream_process_task: Optional[asyncio.Task] = None
         self._auto_invoke_scheduled: bool = False
         self._bound_session_id: Optional[str] = None
@@ -339,6 +369,22 @@ class DeepAgent(BaseAgent):
         # None outside a spawn frame clears a binding left by an earlier configure.
         self._subagent_tool_binding = current_tool_binding()
         if self._deep_config is None:
+            bus = Runner.get_extension_bus()
+            subagents = getattr(config, "subagents", None)
+            if subagents and bus is not None and bus.has_event_handlers("agent.register"):
+                from openjiuwen.harness.schema.config import SubAgentConfig
+
+                # Keep application-provided agents and non-migrated types on their native path.
+                config = copy.copy(config)
+                static = []
+                for item in subagents:
+                    if isinstance(item, SubAgentConfig) and item.agent_card.name in {
+                        "general-purpose", "statusline-setup", "browser_agent",
+                    }:
+                        self._queue_subagent_registration(item)
+                    else:
+                        static.append(item)
+                config.subagents = static
             self._initial_configure(config)
         else:
             self._hot_reconfigure(config)
@@ -612,6 +658,87 @@ class DeepAgent(BaseAgent):
                 rail.system_prompt_builder = builder
             if hasattr(rail, "_system_prompt_builder"):
                 setattr(rail, "_system_prompt_builder", builder)
+
+    async def compose_prompt_sections(
+        self,
+        compose_input: PromptComposeInput,
+        bus: ExtensionEventBusProtocol,
+        session_context: SessionContext,
+    ) -> PromptComposeOutput:
+        """Build an immutable, event-processed view of the effective prompt sections.
+
+        The shared builder remains the source of native filtering and ordering. The
+        returned section view is request-local and can therefore be rendered without
+        re-reading mutable builder state after compose handlers have run.
+        """
+        builder = self.system_prompt_builder
+        if builder is None:
+            raise_error(
+                StatusCode.EVENTS_STATE_INVALID,
+                reason="prompt.compose requires an initialized system prompt builder",
+            )
+        if not isinstance(compose_input, PromptComposeInput):
+            raise_error(StatusCode.EVENTS_PAYLOAD_INVALID, reason="prompt.compose input is invalid")
+        if not isinstance(session_context, SessionContext) or not session_context.session_id:
+            raise_error(StatusCode.EVENTS_STATE_INVALID, reason="prompt.compose requires a session context")
+
+        output_style = compose_input.output_style
+        compose_detail = {
+            "model": compose_input.model,
+            "prompt_model": compose_input.prompt_model,
+            "surfaces": compose_input.surfaces,
+            "tools": compose_input.tools,
+            "traits": compose_input.traits,
+            "output_style": (
+                {
+                    "name": output_style.name,
+                    "is_keeping_coding_instructions": output_style.is_keeping_coding_instructions,
+                }
+                if output_style is not None
+                else None
+            ),
+            "detail": dict(compose_input.detail),
+        }
+        sections: list[PromptSectionSpec] = []
+        for section in builder.get_effective_sections():
+            rendered = section.render(builder.language)
+            section_input = PromptSectionInput(
+                name=str(section.name),
+                text=rendered if rendered.strip() else None,
+                detail={
+                    "priority": int(section.priority),
+                    "declared_priority": int(section.priority),
+                    "category": getattr(section.category, "value", section.category),
+                    "carrier": str(getattr(section, "carrier", "system_message")),
+                    "language": builder.language,
+                    "prompt_mode": getattr(getattr(builder, "mode", None), "value", getattr(builder, "mode", None)),
+                    "compose": compose_detail,
+                },
+            )
+            section_output = await bus.trigger(
+                Event(PROMPT_SECTION, section_input),
+                session_context,
+            )
+            if not isinstance(section_output, PromptSectionOutput):
+                raise_error(StatusCode.EVENTS_PAYLOAD_INVALID, reason="prompt.section returned an invalid output")
+            if section_output.text is None or not section_output.text.strip():
+                continue
+
+            category = getattr(section.category, "value", section.category)
+            if category is not None and not isinstance(category, str):
+                category = str(category)
+            carrier = str(getattr(section, "carrier", "system_message"))
+            sections.append(
+                PromptSectionSpec(
+                    id=str(section.name),
+                    text=section_output.text,
+                    priority=int(section.priority),
+                    category=category,
+                    carrier=carrier,
+                    detail=section_input.detail,
+                )
+            )
+        return PromptComposeOutput(sections=tuple(sections))
 
     def apply_prompt_builder_to_react_agent(self) -> None:
         """Re-render the current system_prompt_builder into the inner ReActAgent.
@@ -1162,6 +1289,82 @@ class DeepAgent(BaseAgent):
             workspace=init_root,
         )
 
+    def queue_tool_registration(self, tool: Tool) -> None:
+        """Queue one concrete startup tool for FIFO event registration."""
+        if not isinstance(tool, Tool):
+            raise TypeError("startup tool registration requires a concrete Tool")
+        self._pending_tool_registrations.append(tool)
+
+    async def _flush_tool_registrations(self) -> None:
+        """Register queued startup tools through ``tool.register`` in FIFO order."""
+        if not self._pending_tool_registrations:
+            return
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            raise RuntimeError("event tool registration requires an extension bus")
+
+        from openjiuwen.core.events.builtins.event_types.tool_register import (
+            TOOL_REGISTER,
+            ToolRegisterInput,
+            ToolRegisterTriggerContext,
+        )
+
+        while self._pending_tool_registrations:
+            tool = self._pending_tool_registrations[0]
+            await bus.trigger(
+                Event(TOOL_REGISTER, ToolRegisterInput(source=tool)),
+                trigger_context=ToolRegisterTriggerContext(agent=self),
+            )
+            # Remove only after the event has completed successfully. If CORE,
+            # a built-in handler, or a user handler fails, retrying initialization
+            # must start with this uncompleted item.
+            del self._pending_tool_registrations[0]
+
+    def _queue_subagent_registration(self, config: "SubAgentConfig") -> None:
+        """Queue one startup sub-agent config for FIFO event registration."""
+        from openjiuwen.harness.schema.config import SubAgentConfig
+
+        if not isinstance(config, SubAgentConfig):
+            raise TypeError("startup subagent registration requires a SubAgentConfig")
+        self._pending_subagent_registrations.append(config)
+
+    async def _flush_subagent_registrations(self) -> None:
+        """Register queued startup sub-agents through ``agent.register``."""
+        if not self._pending_subagent_registrations:
+            return
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            raise RuntimeError("event subagent registration requires an extension bus")
+
+        from openjiuwen.core.events.builtins.event_types.agent_register import (
+            AGENT_REGISTER,
+            AgentRegisterInput,
+            AgentRegisterTriggerContext,
+            prepare_agent_register_input,
+        )
+
+        while self._pending_subagent_registrations:
+            config = self._pending_subagent_registrations[0]
+            prepared = prepare_agent_register_input(
+                AgentRegisterInput.from_subagent_config(config),
+            )
+            await bus.trigger(
+                Event(
+                    AGENT_REGISTER,
+                    prepared,
+                ),
+                trigger_context=AgentRegisterTriggerContext(agent=self),
+            )
+            # Remove only after the event has completed successfully. A USER,
+            # BUILTIN, or CORE failure leaves the item available for a retry.
+            del self._pending_subagent_registrations[0]
+
+    async def _flush_startup_registrations(self) -> None:
+        if self._pending_tool_registrations or self._pending_subagent_registrations:
+            async with self._registration_lock:
+                await self._flush_tool_registrations()
+                await self._flush_subagent_registrations()
+
     async def _ensure_initialized(self) -> None:
         """Perform lazy async initialization."""
         if self._initialized:
@@ -1231,6 +1434,7 @@ class DeepAgent(BaseAgent):
         log_rail_init_breakdown(rail_init_timings)
         self._pending_rails.clear()
         self._sync_prompt_builder_references()
+        await self._flush_startup_registrations()
         self._initialized = True
 
     def _needs_workspace_init(self) -> bool:
@@ -2001,6 +2205,25 @@ class DeepAgent(BaseAgent):
                 error_msg=str(exc),
                 cause=exc,
             ) from exc
+
+    async def load_subagent_config(self, config: "SubAgentConfig") -> LoadRecord:
+        """Bind one in-memory sub-agent config through the extension binder.
+
+        This is the production entry used by event-driven registration. It
+        records the same ``LoadRecord`` as file-backed extension loading and
+        delegates duplicate checks, ability binding, and rail preparation to
+        ``apply_extension_hot``.
+        """
+        from openjiuwen.harness.schema.config import SubAgentConfig
+
+        if not isinstance(config, SubAgentConfig):
+            raise TypeError("config must be SubAgentConfig")
+        if self.deep_config is None:
+            raise ValueError("DeepAgentConfig is required. Call configure() first.")
+        return await self._apply_extension_parts(
+            ExtensionParts(subagents=[config]),
+            source_uri=None,
+        )
 
     async def unload_extension(self, record: LoadRecord) -> list[str]:
         """Unload resources produced by a successful Plugin / AgentTemplate load.
@@ -2783,6 +3006,178 @@ class DeepAgent(BaseAgent):
         ):
             yield chunk
 
+    @staticmethod
+    def _finalized_answer_chunk(chunk: Any, result: dict[str, Any]) -> Any:
+        """Keep transport metadata while replacing the pre-rail result."""
+        if isinstance(chunk, dict):
+            return {**chunk, "payload": result}
+        if isinstance(chunk, OutputSchema):
+            return chunk.model_copy(update={"payload": result})
+        return OutputSchema(type="answer", index=0, payload=result)
+
+    async def _prepare_single_round_session(
+        self, inputs: InvokeInputs, session: Session | None,
+    ) -> Session | None:
+        if session is not None or not inputs.conversation_id:
+            return session
+        if self._deep_config is not None and self._deep_config.enable_task_loop:
+            if not self._is_resume_input(inputs):
+                return None  # Task-loop sessions remain caller-owned.
+        envs = {}
+        if inputs.parent_session_id:
+            envs[KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV] = inputs.parent_session_id
+        from openjiuwen.core.session.agent import create_agent_session
+
+        session = create_agent_session(
+            session_id=inputs.conversation_id,
+            card=self.card,
+            envs=envs,
+        )
+        # Outer rails and the inner ReAct must see the same restored state.
+        await session.pre_run(inputs=self._to_effective_inputs(inputs))
+        return session
+
+    def current_turn(self, session: Session) -> TurnState | None:
+        """Return only the active in-memory turn shared with this agent's ReAct loop."""
+        state = self._read_runtime_state(session)
+        return state.turn_state if state else None
+
+    def _start_turn(self, session: Session) -> TurnState:
+        """Start a new logical turn on the session runtime state.
+
+        Turn identity is written to the session checkpoint when the
+        outer invoke/stream/run_one_round path exits (``save_state``).
+        """
+        state = self.load_state(session)
+        turn = TurnState(turn_id=uuid.uuid4().hex)
+        state.turn_state = turn
+        return turn
+
+    @with_session()
+    async def _bind_turn_state(
+        self,
+        ctx: AgentCallbackContext,
+        session: Session | None,
+        is_resume: bool,
+    ) -> None:
+        """Bind the session turn to the current callback context."""
+        if session is None or Runner.get_extension_bus() is None:
+            return
+        turn_state = (
+            self.load_state(session).turn_state
+            if is_resume
+            else self._start_turn(session)
+        )
+        if turn_state is None:
+            return
+        ctx.extra["_turn_state"] = turn_state
+        if is_resume:
+            return
+
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            return
+        output = cast(
+            TurnStartOutput,
+            await bus.trigger(
+                Event(
+                    TURN_START,
+                    TurnStartInput(
+                        turn_id=turn_state.turn_id,
+                        text=str(ctx.inputs.query),
+                    ),
+                ),
+                session,
+            ),
+        )
+        if output.turn_id != turn_state.turn_id:
+            raise_error(
+                StatusCode.EVENTS_PAYLOAD_INVALID,
+                reason="turn.start cannot rewrite turn_id",
+            )
+
+    @staticmethod
+    def _is_terminal_turn_result(result: object) -> bool:
+        """Return whether a structured result terminates the current turn."""
+        if not isinstance(result, dict):
+            return False
+        result_type = result.get("result_type")
+        return (
+            result_type in ("answer", "error", "aborted")
+            or result.get("error") == "aborted"
+        )
+
+    @staticmethod
+    def _apply_turn_complete_output(
+        result: Dict[str, Any],
+        output: TurnCompleteOutput,
+    ) -> Dict[str, Any]:
+        """Copy a terminal result and apply only public completion fields."""
+        updated = dict(result)
+        updated["output"] = output.text
+        if output.usage is not None:
+            updated["usage"] = output.usage
+        return updated
+
+    @with_session()
+    async def _trigger_turn_complete(
+        self,
+        ctx: AgentCallbackContext,
+        session: Session | None,
+        result: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Trigger ``turn.complete`` for a structured terminal result."""
+        if session is None or not self._is_terminal_turn_result(result):
+            return result
+        turn_state = ctx.extra.get("_turn_state")
+        if not isinstance(turn_state, TurnState):
+            return result
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            return result
+
+        result_type = result.get("result_type")
+        reason: Literal["completed", "aborted", "error"]
+        if result_type == "aborted" or result.get("error") == "aborted":
+            reason = "aborted"
+        elif result_type == "error":
+            reason = "error"
+        else:
+            reason = "completed"
+        answer = result.get("output")
+        if answer is None:
+            answer = result.get("error", "")
+        usage = result.get("usage")
+        output = cast(
+            TurnCompleteOutput,
+            await bus.trigger(
+                Event(
+                    TURN_COMPLETE,
+                    TurnCompleteInput(
+                        turn_id=turn_state.turn_id,
+                        reason=reason,
+                        answer=str(answer),
+                        usage=usage if isinstance(usage, Mapping) else None,
+                    ),
+                ),
+                session,
+            ),
+        )
+        return self._apply_turn_complete_output(result, output)
+
+    def _acquire_runtime(self, session_id: str | None) -> None:
+        if session_id:
+            get_agent_runtime().bind(session_id, self)
+            self._runtime_bindings[session_id] = self._runtime_bindings.get(session_id, 0) + 1
+
+    def _release_runtime(self, session_id: str | None) -> None:
+        if not session_id or session_id not in self._runtime_bindings:
+            return
+        self._runtime_bindings[session_id] -= 1
+        if not self._runtime_bindings[session_id]:
+            del self._runtime_bindings[session_id]
+            get_agent_runtime().unbind(session_id, self)
+
     async def invoke(
         self,
         inputs: Any,
@@ -2798,8 +3193,13 @@ class DeepAgent(BaseAgent):
             )
 
         invoke_inputs = self._normalize_inputs(inputs)
+        owns_session = session is None and Runner.get_extension_bus() is not None
+        if owns_session:
+            session = await self._prepare_single_round_session(invoke_inputs, session)
         ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
+        runtime_id = session.get_session_id() if session is not None else invoke_inputs.conversation_id
 
+        self._acquire_runtime(runtime_id)
         self._invoke_active = True
         try:
             result: Dict[str, Any]
@@ -2812,6 +3212,7 @@ class DeepAgent(BaseAgent):
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                await self._bind_turn_state(ctx, session, self._is_resume_input(invoke_inputs))
                 emit_timing(
                     "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
                     conversation_id=invoke_inputs.conversation_id,
@@ -2824,6 +3225,7 @@ class DeepAgent(BaseAgent):
                     result = await self._run_task_loop_invoke(ctx, session)
                 else:
                     result = await self._run_single_round_invoke(ctx, session)
+                result = await self._trigger_turn_complete(ctx, session, result)
                 invoke_inputs.result = result
                 emit_timing(
                     "deepagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
@@ -2839,7 +3241,10 @@ class DeepAgent(BaseAgent):
                 self.clear_state(session)
             return result
         finally:
+            self._release_runtime(runtime_id)
             self._invoke_active = False
+            if owns_session and session is not None:
+                await session.post_run()
 
     async def stream(
         self,
@@ -2858,12 +3263,18 @@ class DeepAgent(BaseAgent):
             )
 
         invoke_inputs = self._normalize_inputs(inputs)
+        owns_session = session is None and Runner.get_extension_bus() is not None
+        if owns_session:
+            session = await self._prepare_single_round_session(invoke_inputs, session)
         ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
+        runtime_id = session.get_session_id() if session is not None else invoke_inputs.conversation_id
 
+        self._acquire_runtime(runtime_id)
         self._invoke_active = True
         try:
             stream_result: Optional[Dict[str, Any]] = None
             stream_output_parts: List[str] = []
+            terminal_chunk = None
             emit_timing(
                 "deepagent_invoke_start", ctx=ctx,
                 agent_id=self.card.id, agent_name=self.card.name,
@@ -2873,6 +3284,7 @@ class DeepAgent(BaseAgent):
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                await self._bind_turn_state(ctx, session, self._is_resume_input(invoke_inputs))
                 emit_timing(
                     "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
                     conversation_id=invoke_inputs.conversation_id,
@@ -2891,7 +3303,10 @@ class DeepAgent(BaseAgent):
                         stream_result = self._merge_stream_result(
                             stream_result, chunk_result
                         )
-                        yield chunk
+                        if ctx.extra.get("_turn_state") and self._is_terminal_turn_result(chunk_result):
+                            terminal_chunk = chunk
+                        else:
+                            yield chunk
                 else:
                     async for chunk in self._run_single_round_stream(
                         ctx, session, stream_modes
@@ -2902,7 +3317,10 @@ class DeepAgent(BaseAgent):
                         stream_result = self._merge_stream_result(
                             stream_result, chunk_result
                         )
-                        yield chunk
+                        if ctx.extra.get("_turn_state") and self._is_terminal_turn_result(chunk_result):
+                            terminal_chunk = chunk
+                        else:
+                            yield chunk
 
                 if stream_result is None:
                     existing_result = invoke_inputs.result
@@ -2914,7 +3332,10 @@ class DeepAgent(BaseAgent):
                             "result_type": "answer",
                         }
                 if stream_result is not None:
+                    stream_result = await self._trigger_turn_complete(ctx, session, stream_result)
                     invoke_inputs.result = stream_result
+                    if terminal_chunk is not None and self._is_terminal_turn_result(stream_result):
+                        yield self._finalized_answer_chunk(terminal_chunk, stream_result)
                 emit_timing(
                     "deepagent_body_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
                     conversation_id=invoke_inputs.conversation_id,
@@ -2928,7 +3349,10 @@ class DeepAgent(BaseAgent):
                 self.save_state(session)
                 self.clear_state(session)
         finally:
+            self._release_runtime(runtime_id)
             self._invoke_active = False
+            if owns_session and session is not None:
+                await session.post_run()
 
     async def follow_up(
         self,
@@ -3103,6 +3527,8 @@ class DeepAgent(BaseAgent):
         session: Session,
     ) -> RoundOutcome:
         """Execute one interaction work item and optionally propose follow-up work."""
+        runtime_id = session.get_session_id()
+        self._acquire_runtime(runtime_id)
         self._invoke_active = True
         try:
             coordinator, controller = await self.prepare_interaction_task_loop(session)
@@ -3132,6 +3558,7 @@ class DeepAgent(BaseAgent):
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
+                await self._bind_turn_state(ctx, session, self._is_resume_input(invoke_inputs))
                 emit_timing(
                     "deepagent_before_invoke_done", ctx=ctx, agent_id=self.card.id, agent_name=self.card.name,
                     conversation_id=invoke_inputs.conversation_id,
@@ -3157,6 +3584,7 @@ class DeepAgent(BaseAgent):
                         else 600.0
                     )
                     result = await controller.wait_round_completion(timeout=timeout)
+                result = await self._trigger_turn_complete(ctx, session, result)
                 await self._write_round_result_to_stream(result, session)
                 invoke_inputs.result = result
                 next_work = (
@@ -3189,6 +3617,7 @@ class DeepAgent(BaseAgent):
                 error_message="interaction round execution failed",
             )
         finally:
+            self._release_runtime(runtime_id)
             self._invoke_active = False
 
     def _build_interaction_next_work(
@@ -3293,6 +3722,7 @@ class DeepAgent(BaseAgent):
             init_session_state()
 
             self._interaction_session = session
+            await self._flush_startup_registrations()
             await self.prepare_interaction_task_loop(session)
             if self._task_completion_rail is None:
                 await self.register_rail(TaskCompletionRail())
@@ -3308,6 +3738,7 @@ class DeepAgent(BaseAgent):
                 emit_event=self._emit_interaction_event,
                 notify_work=self._notify_work,
             )
+            self._acquire_runtime(sid)
             self._interaction_started = True
             self._interaction_forwarder_task = asyncio.create_task(
                 self._forward_session_stream(), name=f"interaction_forwarder[{sid}]"
@@ -3450,6 +3881,8 @@ class DeepAgent(BaseAgent):
             with suppress(Exception):
                 await controller.stop()
 
+        if self._interaction_session is not None:
+            self._release_runtime(self._interaction_session.get_session_id())
         self._interaction_started = False
         self._event_manager.discard_all_work()
         self._try_transition_interaction_phase(InteractionPhase.TERMINATED)

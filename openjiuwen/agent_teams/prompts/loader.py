@@ -9,10 +9,13 @@ forcing the package ``__init__`` to be ready first.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 
 from openjiuwen.core.foundation.prompt import PromptTemplate
+
+TemplateLoader = Callable[[str, str], PromptTemplate]
 
 _PROMPTS_DIR = Path(__file__).parent
 _DEFAULT_LANGUAGE = "cn"
@@ -30,4 +33,4 @@ def load_template(name: str, language: str = _DEFAULT_LANGUAGE) -> PromptTemplat
     return _load(name, language)
 
 
-__all__ = ["load_template"]
+__all__ = ["TemplateLoader", "load_template"]

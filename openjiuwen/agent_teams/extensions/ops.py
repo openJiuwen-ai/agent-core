@@ -1,11 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Read-side resources and call-scope bindings for the team Ops namespace.
-
-This local 0.1.16 backport intentionally contains only the read-only query
-surface.  Team event/build scopes are outside the selected migration scope.
-"""
+"""Team queries and scoped policy and reliability build contexts."""
 
 from __future__ import annotations
 
@@ -14,9 +10,19 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Iterator, Protocol
 
+from openjiuwen.agent_teams.extensions.models import TeamPolicyContext, TeamReliabilityContext
 from openjiuwen.agent_teams.monitor.models import MemberInfo, MessageInfo, TaskInfo, TeamInfo
+from openjiuwen.agent_teams.prompts.loader import TemplateLoader
 
 _CURRENT_TEAM: ContextVar[str | None] = ContextVar("team_ops_current_team", default=None)
+_POLICY_CONTEXT: ContextVar[TeamPolicyContext | None] = ContextVar(
+    "team_ops_policy_context",
+    default=None,
+)
+_POLICY_LOADER: ContextVar[TemplateLoader | None] = ContextVar(
+    "team_ops_policy_loader",
+    default=None,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,12 +122,106 @@ def current_team_name() -> str | None:
     return _CURRENT_TEAM.get()
 
 
+@contextmanager
+def bind_policy_context_scope(context: TeamPolicyContext) -> Iterator[TeamPolicyContext]:
+    """Bind the policy build context for one build scope.
+
+    The build entry binds the target's effective-config snapshot before
+    triggering ``team.build_policy``; the CORE and every handler read the
+    same value through :func:`current_policy_context`. Concurrent builds
+    stay isolated; a nested build restores the outer binding on exit.
+
+    Args:
+        context: The snapshot to bind for the duration of the block.
+
+    Yields:
+        The bound context.
+    """
+    token = _POLICY_CONTEXT.set(context)
+    try:
+        yield context
+    finally:
+        _POLICY_CONTEXT.reset(token)
+
+
+def current_policy_context() -> TeamPolicyContext | None:
+    """Return the policy context bound to the current build, if any."""
+    return _POLICY_CONTEXT.get()
+
+
+@contextmanager
+def bind_policy_loader_scope(loader: TemplateLoader) -> Iterator[TemplateLoader]:
+    """Bind the policy build's template loader for one build scope.
+
+    Registration-time loaders cannot follow per-team workspace caches (the
+    bus is wired before any team exists), so the build entry binds the
+    caller's loader — rail and tool hand in their cache-bound one — and the
+    CORE reads it through :func:`current_policy_loader` instead of the
+    registration fallback.
+
+    Args:
+        loader: The template loader to bind for the duration of the block.
+
+    Yields:
+        The bound loader.
+    """
+    token = _POLICY_LOADER.set(loader)
+    try:
+        yield loader
+    finally:
+        _POLICY_LOADER.reset(token)
+
+
+def current_policy_loader() -> TemplateLoader | None:
+    """Return the template loader bound to the current build, if any."""
+    return _POLICY_LOADER.get()
+
+
+_RELIABILITY_CONTEXT: ContextVar[TeamReliabilityContext | None] = ContextVar(
+    "team_ops_reliability_context",
+    default=None,
+)
+
+
+@contextmanager
+def bind_reliability_context_scope(context: TeamReliabilityContext) -> Iterator[TeamReliabilityContext]:
+    """Bind the reliability build context for one build scope.
+
+    The build entry binds the effective-config snapshot before triggering
+    ``team.build_reliability``; the CORE and every handler read the same
+    value through :func:`current_reliability_context`. Concurrent builds
+    stay isolated; a nested build restores the outer binding on exit.
+
+    Args:
+        context: The snapshot to bind for the duration of the block.
+
+    Yields:
+        The bound context.
+    """
+    token = _RELIABILITY_CONTEXT.set(context)
+    try:
+        yield context
+    finally:
+        _RELIABILITY_CONTEXT.reset(token)
+
+
+def current_reliability_context() -> TeamReliabilityContext | None:
+    """Return the reliability context bound to the current build, if any."""
+    return _RELIABILITY_CONTEXT.get()
+
+
 __all__ = [
     "MessagePage",
     "TaskDependencyInfo",
     "TeamReadView",
     "TeamResourceResolver",
     "TeamSummary",
+    "bind_policy_context_scope",
+    "bind_policy_loader_scope",
+    "bind_reliability_context_scope",
     "bind_team_scope",
+    "current_policy_context",
+    "current_policy_loader",
+    "current_reliability_context",
     "current_team_name",
 ]

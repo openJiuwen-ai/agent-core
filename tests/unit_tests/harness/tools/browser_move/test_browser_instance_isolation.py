@@ -8,7 +8,7 @@ Covers the BrowserInstanceConfig identity key flowing through BrowserService
 carries that identity across the spawn-wire boundary as serializable kwargs.
 
 These tests never launch Chrome: they exercise only config resolution and
-profile assembly, with the free-port allocator mocked for determinism.
+profile assembly. Unpinned managed profiles leave port selection to Chrome.
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ import os
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 from openjiuwen.harness.tools.browser_move.playwright_runtime.config import (
     BrowserInstanceConfig,
@@ -34,7 +36,9 @@ def _seed_live_profile(svc: BrowserService, *, port: int = 63668) -> None:
             name=svc._profile_name,
             driver_type="managed",
             cdp_url=f"http://127.0.0.1:{port}",
+            user_data_dir=f"/tmp/browser-profiles/{svc._profile_name}",
             debug_port=port,
+            cdp_owner_id=f"guid-{svc._profile_name}",
         ),
         select=True,
     )
@@ -61,8 +65,8 @@ def _isolated_env():
     )
 
 
-def test_distinct_keys_get_distinct_profiles_and_ports() -> None:
-    with _isolated_env(), patch.object(BrowserService, "_allocate_free_port", side_effect=[40001, 40002]):
+def test_distinct_keys_get_distinct_profiles_and_user_data_dirs() -> None:
+    with _isolated_env():
         a = _make_service(BrowserInstanceConfig(key="A", driver_mode="managed"))
         b = _make_service(BrowserInstanceConfig(key="B", driver_mode="managed"))
 
@@ -73,25 +77,24 @@ def test_distinct_keys_get_distinct_profiles_and_ports() -> None:
         pa = a._build_managed_profile()
         pb = b._build_managed_profile()
 
-    assert pa.debug_port == 40001
-    assert pb.debug_port == 40002
-    assert pa.debug_port != pb.debug_port
+    assert pa.debug_port == 0
+    assert pb.debug_port == 0
+    assert pa.cdp_url == ""
+    assert pb.cdp_url == ""
     assert pa.user_data_dir != pb.user_data_dir
 
 
-def test_explicit_port_is_honored_without_allocation() -> None:
-    with (
-        _isolated_env(),
-        patch.object(BrowserService, "_allocate_free_port", side_effect=AssertionError("must not allocate")),
-    ):
+def test_explicit_port_is_honored() -> None:
+    with _isolated_env():
         svc = _make_service(BrowserInstanceConfig(key="pinned", driver_mode="managed", managed_port=9501))
         profile = svc._build_managed_profile()
 
     assert profile.debug_port == 9501
+    assert profile.cdp_url == "http://127.0.0.1:9501"
 
 
 def test_instance_profile_name_overrides_key() -> None:
-    with _isolated_env(), patch.object(BrowserService, "_allocate_free_port", return_value=40010):
+    with _isolated_env():
         svc = _make_service(BrowserInstanceConfig(key="raw", driver_mode="managed", profile_name="custom-profile"))
         assert svc._profile_name == "custom-profile"
 
@@ -106,42 +109,55 @@ def test_instance_driver_mode_overrides_env() -> None:
         assert svc._driver_mode == "managed"
 
 
-def test_legacy_no_instance_preserves_env_defaults() -> None:
+def test_legacy_unkeyed_managed_profile_lets_chrome_pick_port() -> None:
     with _isolated_env():
         svc = _make_service(None)
         assert svc._profile_name == "jiuwenclaw"
         profile = svc._build_managed_profile()
 
-    assert profile.debug_port == 9333
+    assert profile.debug_port == 0
+    assert profile.cdp_url == ""
 
 
-def test_keyed_auto_allocation_ignores_global_env_port() -> None:
+def test_legacy_unkeyed_honors_explicit_env_port() -> None:
+    with patch.dict(
+        os.environ,
+        {"BROWSER_MANAGED_PORT": "9444", "BROWSER_PROFILE_STORE_PATH": tempfile.mktemp(suffix=".json")},
+        clear=True,
+    ):
+        profile = _make_service(None)._build_managed_profile()
+
+    assert profile.debug_port == 9444
+
+
+def test_keyed_auto_port_ignores_global_env_port() -> None:
     """A keyed instance must not inherit a shared env port (would re-collide)."""
-    with (
-        patch.dict(
-            os.environ,
-            {"BROWSER_MANAGED_PORT": "9333", "BROWSER_PROFILE_STORE_PATH": tempfile.mktemp(suffix=".json")},
-            clear=True,
-        ),
-        patch.object(BrowserService, "_allocate_free_port", return_value=45000),
+    with patch.dict(
+        os.environ,
+        {"BROWSER_MANAGED_PORT": "9333", "BROWSER_PROFILE_STORE_PATH": tempfile.mktemp(suffix=".json")},
+        clear=True,
     ):
         svc = _make_service(BrowserInstanceConfig(key="keyed", driver_mode="managed"))
         profile = svc._build_managed_profile()
 
-    assert profile.debug_port == 45000
+    assert profile.debug_port == 0
 
 
-def test_allocated_port_persists_for_reuse() -> None:
-    """The managed profile (with its port) is persisted so a restart reattaches."""
-    with _isolated_env(), patch.object(BrowserService, "_allocate_free_port", return_value=46000):
+def test_launched_port_and_owner_persist_for_reuse() -> None:
+    """The launched port and browser GUID persist so a restart can reattach safely."""
+    with _isolated_env():
         svc = _make_service(BrowserInstanceConfig(key="persist", driver_mode="managed"))
         profile = svc._build_managed_profile()
+        profile.debug_port = 46000
+        profile.cdp_url = "http://127.0.0.1:46000"
+        profile.cdp_owner_id = "guid-persist"
         svc._profile_store.upsert_profile(profile, select=True)
 
         reloaded = svc._profile_store.get_profile("persist")
 
     assert reloaded is not None
     assert reloaded.debug_port == 46000
+    assert reloaded.cdp_owner_id == "guid-persist"
     assert reloaded.driver_type == "managed"
 
 
@@ -163,7 +179,7 @@ def test_keyed_instance_does_not_adopt_another_keys_selected_profile() -> None:
         _seed_live_profile(first, port=63668)
 
         second = _make_service(BrowserInstanceConfig(key="sgd-jpy", driver_mode="managed"))
-        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True):
+        with patch.object(BrowserService, "_is_endpoint_owned", return_value=True):
             resolved = second._resolve_existing_cdp_profile()
 
     assert resolved is None
@@ -174,7 +190,7 @@ def test_keyed_instance_reuses_its_own_live_profile() -> None:
     with _isolated_env():
         svc = _make_service(BrowserInstanceConfig(key="usd-sgd", driver_mode="managed"))
         _seed_live_profile(svc, port=63668)
-        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True):
+        with patch.object(BrowserService, "_is_endpoint_owned", return_value=True):
             resolved = svc._resolve_existing_cdp_profile()
 
     assert resolved is not None
@@ -188,11 +204,44 @@ def test_legacy_instance_still_adopts_selected_profile() -> None:
         _seed_live_profile(seed, port=63668)
 
         legacy = _make_service(None)
-        with patch.object(BrowserService, "_is_cdp_endpoint_ready", return_value=True):
+        with patch.object(BrowserService, "_is_endpoint_owned", return_value=True):
             resolved = legacy._resolve_existing_cdp_profile()
 
     assert resolved is not None
     assert resolved.name == "usd-sgd"
+
+
+def test_resolve_existing_cdp_profile_rejects_foreign_endpoint() -> None:
+    with _isolated_env():
+        seed = _make_service(BrowserInstanceConfig(key="usd-sgd", driver_mode="managed"))
+        _seed_live_profile(seed, port=9333)
+
+        legacy = _make_service(None)
+        with patch.object(BrowserService, "_is_endpoint_owned", return_value=False):
+            resolved = legacy._resolve_existing_cdp_profile()
+
+    assert resolved is None
+
+
+def test_resolve_existing_cdp_profile_respects_explicit_pin() -> None:
+    with _isolated_env():
+        svc = _make_service(BrowserInstanceConfig(key="pinned", driver_mode="managed", managed_port=9501))
+        _seed_live_profile(svc, port=47000)
+        with patch.object(BrowserService, "_is_endpoint_owned", return_value=True):
+            resolved = svc._resolve_existing_cdp_profile()
+
+    assert resolved is None
+
+
+def test_resolve_existing_cdp_profile_rejects_invalid_pinned_port() -> None:
+    with patch.dict(
+        os.environ,
+        {"BROWSER_MANAGED_PORT": "not-a-port", "BROWSER_PROFILE_STORE_PATH": tempfile.mktemp(suffix=".json")},
+        clear=True,
+    ):
+        svc = _make_service(None)
+        with pytest.raises(ValueError, match="Invalid BROWSER_MANAGED_PORT"):
+            svc._resolve_existing_cdp_profile()
 
 
 # ---------------------------------------------------------------------------

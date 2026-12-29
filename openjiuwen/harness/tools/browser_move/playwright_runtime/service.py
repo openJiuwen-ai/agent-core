@@ -10,16 +10,13 @@ import base64
 import contextvars
 import copy
 import hashlib
-import json
 import mimetypes
 import os
 import shutil
-import socket
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
-from urllib.request import urlopen
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.runtime_resource import (
@@ -36,7 +33,11 @@ from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 
-from ..drivers.managed_browser import ManagedBrowserDriver, _default_chrome_user_data_dir
+from ..drivers.managed_browser import (
+    ManagedBrowserDriver,
+    _default_chrome_user_data_dir,
+    is_managed_endpoint_owned,
+)
 from ..utils.parsing import extract_json_object
 from .agents import build_browser_worker_agent
 from .config import (
@@ -574,19 +575,6 @@ class BrowserService:
         await provider.finish_use(lease.slot_key, lease.use_id, reason=reason)
 
     @staticmethod
-    def _allocate_free_port() -> int:
-        """Reserve an OS-assigned free TCP port for a managed Chrome launch.
-
-        Uses bind-to-0 so concurrent BrowserService instances never pick the
-        same port. The socket is closed immediately and the port handed to the
-        managed driver, which launches Chrome on it right away; the driver's
-        endpoint-ready check absorbs the small TOCTOU window.
-        """
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            return int(sock.getsockname()[1])
-
-    @staticmethod
     def _cancel_key(session_id: str, request_id: Optional[str] = None) -> str:
         rid = (request_id or "").strip() or "*"
         return f"playwright_runtime:cancel:{session_id}:{rid}"
@@ -619,20 +607,13 @@ class BrowserService:
         return Path(resolve_playwright_mcp_cwd()).expanduser()
 
     @staticmethod
-    def _is_cdp_endpoint_ready(endpoint: str) -> bool:
-        base = str(endpoint or "").strip().rstrip("/")
-        if not base:
-            return False
-        try:
-            with urlopen(f"{base}/json/version", timeout=1.5) as response:  # nosec B310
-                payload = json.loads(response.read().decode("utf-8", errors="ignore"))
-                if isinstance(payload, dict):
-                    return bool(payload.get("webSocketDebuggerUrl") or payload.get("Browser"))
-        except (OSError, ValueError):
-            return False
-        return False
+    def _is_endpoint_owned(profile: BrowserProfile, endpoint: Optional[str] = None) -> bool:
+        """Report whether a ready CDP endpoint belongs to this managed profile."""
+        return is_managed_endpoint_owned(profile, endpoint=endpoint)
 
-    def _resolve_existing_cdp_profile(self) -> Optional[BrowserProfile]:
+    def _resolve_existing_cdp_profile(self, explicit_port: Optional[int] = None) -> Optional[BrowserProfile]:
+        if explicit_port is None:
+            explicit_port = self._explicit_managed_port()
         # A keyed instance must only ever reuse a browser whose profile name
         # matches its own key. The shared store tracks a single global
         # selected_profile; adopting it would let whoever starts second attach
@@ -653,7 +634,9 @@ class BrowserService:
         expected_binary = self.normalize_browser_binary(self._configured_browser_binary())
         for profile in candidates:
             endpoint = str(profile.cdp_url or "").strip()
-            if not endpoint or not self._is_cdp_endpoint_ready(endpoint):
+            if explicit_port is not None and int(profile.debug_port or 0) != explicit_port:
+                continue
+            if not endpoint:
                 continue
             # Don't reuse a live Chrome whose launch args differ from the current
             # BROWSER_MANAGED_ARGS — e.g. a headed Chrome when headless is now on.
@@ -661,23 +644,16 @@ class BrowserService:
                 continue
             if self.normalize_browser_binary(profile.browser_binary) != expected_binary:
                 continue
+            # A ready port is not proof of ownership: the endpoint must carry the
+            # browser GUID recorded when this profile launched its Chrome.
+            if not self._is_endpoint_owned(profile, endpoint):
+                continue
             try:
                 self._profile_store.upsert_profile(profile, select=True)
             except Exception:
                 pass
             return profile
         return None
-
-    def _should_replace_managed_driver(self, profile: BrowserProfile) -> bool:
-        if self._managed_driver is None:
-            return False
-        if profile.driver_type != "managed":
-            return True
-        if self._active_profile is None:
-            return True
-        current_endpoint = str(self._active_profile.cdp_url or "").strip()
-        target_endpoint = str(profile.cdp_url or "").strip()
-        return current_endpoint != target_endpoint
 
     def _configured_cdp_endpoint(self) -> str:
         params = getattr(self.mcp_cfg, "params", {}) or {}
@@ -695,20 +671,16 @@ class BrowserService:
             return ""
         return os.path.normcase(os.path.normpath(str(Path(raw).expanduser())))
 
-    def _resolve_managed_port(self) -> int:
-        """Resolve the managed Chrome debug port.
-
-        Precedence: explicit per-instance port > (keyed: auto-allocate a free
-        port; legacy/unkeyed: env BROWSER_MANAGED_PORT, else 9333). A global env
-        port cannot serve multiple keys, so keyed instances ignore it in favor of
-        auto-allocation to avoid silently colliding on one browser.
-        """
+    def _explicit_managed_port(self) -> Optional[int]:
+        """Return the configured pin for the managed port, or None when auto-allocated."""
         instance = self._instance
         if instance and instance.managed_port > 0:
             return instance.managed_port
         if instance and instance.key:
-            return self._allocate_free_port()
-        port_raw = (os.getenv("BROWSER_MANAGED_PORT") or "9333").strip()
+            return None
+        port_raw = (os.getenv("BROWSER_MANAGED_PORT") or "").strip()
+        if not port_raw:
+            return None
         try:
             port = int(port_raw)
             if port <= 0:
@@ -720,7 +692,8 @@ class BrowserService:
     def _build_managed_profile(self) -> BrowserProfile:
         instance = self._instance
         host = (os.getenv("BROWSER_MANAGED_HOST") or "127.0.0.1").strip() or "127.0.0.1"
-        port = self._resolve_managed_port()
+        # An unset pin means Chrome picks a free port at launch.
+        port = self._explicit_managed_port() or 0
 
         kill_existing_raw = (os.getenv("BROWSER_MANAGED_KILL_EXISTING") or "").strip().lower()
         kill_existing = kill_existing_raw in {"1", "true", "yes", "on"}
@@ -735,7 +708,7 @@ class BrowserService:
             user_data_dir = str(self._mcp_cwd / ".browser-profiles" / self._profile_name)
         browser_binary = self._configured_browser_binary()
         extra_args = parse_command_args(os.getenv("BROWSER_MANAGED_ARGS") or "")
-        cdp_url = f"http://{host}:{port}"
+        cdp_url = f"http://{host}:{port}" if port > 0 else ""
         return BrowserProfile(
             name=self._profile_name,
             driver_type="managed",
@@ -756,25 +729,38 @@ class BrowserService:
         params["env"] = env_map
         self.mcp_cfg.params = params
 
+    async def _existing_managed_driver_usable(self, explicit_port: Optional[int]) -> bool:
+        driver = self._managed_driver
+        if driver is None:
+            return False
+        active = self._active_profile
+        if explicit_port is not None and int(getattr(active, "debug_port", 0) or 0) != explicit_port:
+            return False
+        return await asyncio.to_thread(driver.is_endpoint_owned)
+
     async def _ensure_managed_driver_started(self) -> bool:
         if self._driver_mode != "managed":
             return False
         previous_endpoint = self._configured_cdp_endpoint()
-        reusable_profile = self._resolve_existing_cdp_profile()
+        explicit_port = self._explicit_managed_port()
+        existing_driver_usable = await self._existing_managed_driver_usable(explicit_port)
+        if existing_driver_usable:
+            return False
+
+        reusable_profile = await asyncio.to_thread(self._resolve_existing_cdp_profile, explicit_port)
         if reusable_profile is not None:
             replaced_driver = False
-            if self._should_replace_managed_driver(reusable_profile):
+            if self._managed_driver is not None:
                 await self._stop_managed_driver()
                 replaced_driver = True
             self._active_profile = reusable_profile
             endpoint = str(reusable_profile.cdp_url or "").strip()
             self._inject_cdp_endpoint(endpoint)
+            if self._managed_driver is None:
+                self._managed_driver = ManagedBrowserDriver(profile=reusable_profile)
             return replaced_driver or endpoint != previous_endpoint
 
         if self._managed_driver is not None:
-            ready = await asyncio.to_thread(self._managed_driver.is_endpoint_ready)
-            if ready:
-                return False
             await self._stop_managed_driver()
 
         profile = self._profile_store.get_profile(self._profile_name)
@@ -782,11 +768,20 @@ class BrowserService:
         if (
             profile is None
             or profile.driver_type != "managed"
-            or profile.debug_port <= 0
             or not str(profile.user_data_dir).strip()
             or profile.extra_args != _expected_extra_args
         ):
             profile = self._build_managed_profile()
+        else:
+            host = (profile.host or "127.0.0.1").strip() or "127.0.0.1"
+            if explicit_port is not None:
+                profile.host = host
+                profile.debug_port = explicit_port
+                profile.cdp_url = f"http://{host}:{explicit_port}"
+            else:
+                profile.debug_port = 0
+                profile.cdp_url = ""
+            profile.cdp_owner_id = ""
         configured_binary = self._configured_browser_binary()
         profile.browser_binary = configured_binary
         self._profile_store.upsert_profile(profile, select=True)
@@ -1093,8 +1088,13 @@ class BrowserService:
             ready = await asyncio.to_thread(endpoint_ready_fn)
             if not ready:
                 if self._managed_driver:
-                    self._managed_driver.clear()
+                    await asyncio.to_thread(self._managed_driver.stop)
                 raise RuntimeError("Chrome CDP endpoint not responding")
+            owned_fn = getattr(self._managed_driver, "is_endpoint_owned", None)
+            if owned_fn is not None and not await asyncio.to_thread(owned_fn):
+                if self._managed_driver:
+                    await asyncio.to_thread(self._managed_driver.stop)
+                raise RuntimeError("Chrome CDP endpoint is no longer owned")
         server_id = (self.mcp_cfg.server_id or "").strip() or self.mcp_cfg.server_name
         client = get_registered_client(server_id)
         if client is None:

@@ -119,6 +119,7 @@ def build_reliability_components(
     local_reporter = LocalAnomalyReporter() if is_leader else None
     reporter = local_reporter or EventAnomalyReporter(messager=messager, team_name=team_name, sender_id=sender_id)
     monitor = ReliabilityMonitor(detectors, reporter, policy)
+    monitor.configure_extensions(config, team_name, member_name, is_leader)
     auto = LocalAutoRemediator(
         policy,
         intensity=config.restart_intensity.intensity,

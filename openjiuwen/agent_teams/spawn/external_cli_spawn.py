@@ -38,6 +38,7 @@ async def _build_member_system_prompt(
     member_name: str | None,
     *,
     hitt_enabled: bool,
+    session_id: str | None = None,
 ) -> str | None:
     """Build the external CLI member's system prompt from team-rail sections.
 
@@ -58,7 +59,38 @@ async def _build_member_system_prompt(
     """
     from openjiuwen.agent_teams.agent.agent_configurator import _resolve_team_mode
 
+    from openjiuwen.agent_teams.extensions.events import TEAM_BUILD_POLICY, build_team_policy_sections
+    from openjiuwen.core.runner import Runner
+
     language = (ctx.team_spec.language if ctx.team_spec else None) or "cn"
+    bus = Runner.get_team_extension_bus()
+    if bus is not None and bus.has_event_handlers(TEAM_BUILD_POLICY):
+        from openjiuwen.agent_teams.extensions.models import TeamPolicyBuildInput, TeamPolicyContext
+        from openjiuwen.agent_teams.prompts.loader import load_template
+        from openjiuwen.agent_teams.prompts.sections import build_team_identity_section
+        from openjiuwen.core.single_agent.prompts.builder import SystemPromptBuilder
+
+        team_name = (ctx.team_spec.team_name if ctx.team_spec else None) or spec.team_name
+        result = await build_team_policy_sections(
+            TeamPolicyBuildInput(team_name, ctx.role, member_name, workspace_prompt_variant="external"),
+            TeamPolicyContext(
+                language=language, lifecycle=spec.lifecycle, teammate_mode=spec.teammate_mode,
+                team_mode=_resolve_team_mode(spec), dispatch_mode=spec.dispatch_mode, hitt_enabled=hitt_enabled,
+                expose_human_agents_to_teammates=spec.expose_human_agents_to_teammates,
+            ),
+            loader=load_template, bus=bus, session_id=session_id,
+        )
+        builder = SystemPromptBuilder(language=language)
+        for section in result.sections:
+            builder.add_section(section)
+        # Keep the private working agreement out of the public build event.
+        identity = build_team_identity_section(
+            member_name=member_name, display_name=ctx.display_name or "", member_prompt=ctx.prompt or "",
+            language=language,
+        )
+        if identity is not None:
+            builder.add_section(identity)
+        return builder.build() or None
     prompt = build_team_member_system_prompt(
         role=ctx.role,
         member_prompt=ctx.prompt,
@@ -218,6 +250,7 @@ async def external_cli_spawn(
         ctx,
         member_name,
         hitt_enabled=hitt_enabled,
+        session_id=session_id,
     )
 
     # Resolve the static launch config declared on the spec for this CLI kind.
@@ -230,7 +263,28 @@ async def external_cli_spawn(
             cli_cfg = entry
             break
 
-    if cli_cfg is not None:
+    if backend is None:
+        from openjiuwen.agent_teams.agent.member_runtime import MemberRuntime
+        from openjiuwen.agent_teams.extensions.events import build_team_harness
+        from openjiuwen.agent_teams.extensions.models import TeamHarnessCreateInput
+        from openjiuwen.core.common.exception.codes import StatusCode
+        from openjiuwen.core.common.exception.errors import raise_error
+
+        if cli_cfg is None or not ctx.cli_agent:
+            raise_error(StatusCode.AGENT_TEAM_CONFIG_INVALID, reason="plugin member must be declared on the team")
+        cwd, _ = _resolve_external_paths(spec, ctx, configured_cwd=cli_cfg.cwd, team_name=team_name)
+        # Only explicit launch settings cross the event boundary. Keep the
+        # parent environment and transport configuration in the host.
+        settings = cli_cfg.model_dump(include={"env", "skills", "skill_conflict"})
+        settings.update(cwd=cwd, inherit_process_env=False)
+        output = await build_team_harness(
+            TeamHarnessCreateInput(team_name, member_name, ctx.cli_agent, settings),
+            bus=Runner.get_team_extension_bus(), session_id=session_id,
+        )
+        runtime = output.harness
+        if not isinstance(runtime, MemberRuntime):
+            raise_error(StatusCode.AGENT_TEAM_STATE_INVALID, reason="plugin harness must implement MemberRuntime")
+    elif cli_cfg is not None:
         cwd, add_dirs = _resolve_external_paths(
             spec,
             ctx,
@@ -276,15 +330,9 @@ async def external_cli_spawn(
     teammate = _TeamAgent(card)
     teammate.configure(spec, ctx, member_runtime=runtime)
     teammate_backend = teammate.team_backend
-    runtime.bind_team_context_tracker(
-        _build_team_context_tracker(
-            teammate_backend,
-            spec,
-            ctx,
-            member_name,
-            team_name,
-        ),
-    )
+    bind_tracker = getattr(runtime, "bind_team_context_tracker", None)
+    if callable(bind_tracker):
+        bind_tracker(_build_team_context_tracker(teammate_backend, spec, ctx, member_name, team_name))
     from openjiuwen.agent_teams.external.cli_agent.claude import ClaudeSdkRuntime
 
     if isinstance(runtime, ClaudeSdkRuntime) and teammate_backend is not None:
@@ -305,7 +353,7 @@ async def external_cli_spawn(
     # Backends that accept the system prompt as a launch arg already carry it;
     # others get it prepended to their first user message.
     has_launch_prompt = bool(base_query and system_prompt)
-    needs_prompt_prepend = backend is not None and not backend.injects_system_prompt_via_arg
+    needs_prompt_prepend = backend is None or not backend.injects_system_prompt_via_arg
     if has_launch_prompt and needs_prompt_prepend:
         query = f"{system_prompt}\n\n---\n\n{base_query}"
     else:

@@ -118,3 +118,23 @@ async def test_non_external_member_returns_none(make_backend):
     backend = make_backend(["claude"])
     assert backend.get_external_cli_agent("nobody") is None
     assert not backend.is_external_cli_agent("nobody")
+
+
+@pytest.mark.asyncio
+async def test_plugin_provider_still_requires_a_declared_member(make_backend, monkeypatch):
+    from openjiuwen.agent_teams.extensions.events import TEAM_CREATE_HARNESS, register_team_event_types
+    from openjiuwen.core.events import ExtensionEventBus
+    from openjiuwen.core.runner import Runner
+
+    bus = ExtensionEventBus()
+    register_team_event_types(bus)
+
+    async def supply(event, ops, next_handler):
+        raise AssertionError("registration must not instantiate a member")
+
+    bus.register_event_handler(TEAM_CREATE_HARNESS, supply, {})
+    monkeypatch.setattr(Runner, "get_team_extension_bus", lambda: bus)
+    backend = make_backend(["acme.agent"])
+    args = dict(member_name="cli-1", display_name="Reviewer", prompt="review")
+    assert not (await backend.spawn_external_cli_agent(cli_agent="unlisted", **args)).ok
+    assert (await backend.spawn_external_cli_agent(cli_agent="acme.agent", **args)).ok

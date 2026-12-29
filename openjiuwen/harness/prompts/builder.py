@@ -53,6 +53,13 @@ class SystemPromptBuilder(BaseSystemPromptBuilder):
             return identity.render(self.language) if identity else ""
         return super().build()
 
+    def get_effective_sections(self) -> List[PromptSection]:
+        """Snapshot the native section order and mode without changing the builder."""
+        if self.mode == PromptMode.NONE:
+            identity = self.get_section(SectionName.IDENTITY)
+            return [identity] if identity else []
+        return sorted(self._get_sections_for_build(), key=lambda section: section.priority)
+
     def build_report(self) -> "PromptReport":  # type: ignore[name-defined]
         """Return a diagnostic report for the current builder state."""
         from openjiuwen.harness.prompts.report import PromptReport

@@ -506,12 +506,21 @@ class DeepAgentSpec(BaseModel):
     JSON-serializable — typically a dict matching ``ContextEngineConfig``
     or the model itself when used in-process.
     """
+    agent_ras: dict[str, Any] | bool | None = None
+    """Agent RAS configuration forwarded to ``resolve_deep_agent_parts()``.
+
+    ``None`` keeps the factory default (enabled). ``False`` disables RAS.
+    A dict is validated as ``AgentRASConfig``. The value is JSON-serializable
+    so a containing ``TeamAgentSpec`` can carry it across member spawn and
+    recovery boundaries.
+    """
 
     def _resolve_tools(
         self,
         language: str,
         tool_id_prefix: str | None = None,
         context: "BuildContext | None" = None,
+        event_tools: list | None = None,
     ) -> list | None:
         """Resolve tools list: BuiltinToolSpec → Tool instance, ToolCard passes through."""
         if not self.tools:
@@ -520,7 +529,12 @@ class DeepAgentSpec(BaseModel):
         for item in self.tools:
             if isinstance(item, BuiltinToolSpec):
                 tid = f"{tool_id_prefix}.{item.type}" if tool_id_prefix else None
-                resolved.extend(_as_built_list(item.build(language=language, tool_id=tid, context=context)))
+                built = _as_built_list(item.build(language=language, tool_id=tid, context=context))
+                resolved.extend(built)
+                if event_tools is not None and item.type in {
+                    "core.web_search", "core.web_fetch", "core.web_paid_search", "core.vision", "core.audio",
+                }:
+                    event_tools.extend(built)
             else:
                 resolved.append(item)
         return resolved or None
@@ -596,11 +610,16 @@ class DeepAgentSpec(BaseModel):
 
         sys_operation = self.sys_operation.resolve() if self.sys_operation else None
 
+        event_tools = []
+        tools = self._resolve_tools(
+            language, self.card.id if self.card else None, context=build_ctx, event_tools=event_tools,
+        )
         return resolve_deep_agent_parts(
             llm_model,
             card=self.card,
             system_prompt=self.system_prompt,
-            tools=self._resolve_tools(language, self.card.id if self.card else None, context=build_ctx),
+            tools=tools,
+            event_tools=tuple(event_tools),
             mcps=self.mcps,
             subagents=subagents,
             rails=rails,
@@ -631,6 +650,7 @@ class DeepAgentSpec(BaseModel):
             completion_timeout=self.completion_timeout,
             context_engine_config=context_engine_config,
             kv_cache_affinity_config=self.kv_cache_affinity_config,
+            agent_ras=self.agent_ras,
             trajectory_span_processor=getattr(build_ctx, "trajectory_span_processor", None),
             **self._progressive_tool_kwargs(),
         )

@@ -478,7 +478,7 @@ class JsonlCheckpointer(Checkpointer):
 
     def _new_engine(self, session_id: str) -> SingleSessionJsonlEngine:
         opts = self._options
-        return SingleSessionJsonlEngine(
+        return SingleSessionJsonlEngine.for_checkpointer(
             opts.root,
             session_id,
             max_segment_bytes=opts.max_segment_bytes,
@@ -661,8 +661,11 @@ class JsonlCheckpointer(Checkpointer):
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            if not task.done():
-                await asyncio.wait([task])
+            while not task.done():
+                try:
+                    await asyncio.wait([task])
+                except asyncio.CancelledError:
+                    continue  # A second cancel must not release handle.lock while commit is in flight.
             if not task.cancelled():
                 task.exception()  # mark retrieved
             raise
@@ -1253,7 +1256,7 @@ class JsonlCheckpointer(Checkpointer):
 class JsonlCheckpointerProvider(CheckpointerProvider):
     """Provider for ``CheckpointerConfig(type="jsonl", conf=...)``.
 
-    ``conf``: ``root`` (required), ``max_segment_bytes`` (1 MiB), ``max_segment_events`` (1000),
+    ``conf``: ``root`` (required), ``max_segment_bytes`` (8 MiB), ``max_segment_events`` (1000),
     ``fsync`` (True), ``max_open_handles`` (128), ``idle_timeout_seconds`` (300.0; ``None``/``<=0`` disables).
     """
 

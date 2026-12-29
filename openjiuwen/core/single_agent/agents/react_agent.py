@@ -24,7 +24,14 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional,
 from pydantic import BaseModel, Field
 
 from openjiuwen.core.common.constants.constant import RESUME_SIGNAL
-from openjiuwen.core.common.exception.errors import BaseError, Termination
+from openjiuwen.core.common.exception.errors import BaseError, Termination, raise_error
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.events.builtins.event_types.prompt_compose import (
+    PROMPT_COMPOSE,
+    PromptComposeInput,
+    PromptComposeOutput,
+    PromptSectionSpec,
+)
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.timing_log import emit_timing
 from openjiuwen.core.runner.callback.errors import AbortError
@@ -1315,7 +1322,101 @@ class ReActAgent(BaseAgent):
             preview_messages.insert(0, SystemMessage(content=preview_system_prompt))
         return preview_messages
 
+    @staticmethod
+    def _next_turn_step(ctx: AgentCallbackContext) -> tuple[str, int] | None:
+        from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
+
+        session = ctx.session
+        if not isinstance(session, Session):
+            return None
+        owner = get_agent_runtime().get(session.get_session_id(), agent_id=session.get_agent_id() or None)
+        if getattr(owner, "react_agent", None) is not ctx.agent or not callable(getattr(owner, "current_turn", None)):
+            return None
+        turn_state = owner.current_turn(session)
+        if turn_state is None:
+            return None
+        turn_id = getattr(turn_state, "turn_id", None)
+        if not isinstance(turn_id, str) or not turn_id:
+            return None
+        step_index = getattr(turn_state, "step_index", None)
+        if not isinstance(step_index, int) or isinstance(step_index, bool):
+            return None
+        if step_index < 0:
+            return None
+        turn_state.step_index = step_index + 1
+        return turn_id, step_index
+
     async def _call_model(
+        self,
+        ctx: AgentCallbackContext,
+        context: ModelContext,
+        tools: Optional[List[ToolInfo]],
+    ) -> object:
+        """Run one model step directly or through the active turn event bus."""
+        from openjiuwen.core.events import Event
+        from openjiuwen.core.events.builtins.event_types.turn import (
+            TURN_STEP,
+            TurnStepInput,
+            TurnStepTriggerContext,
+            apply_turn_step_output,
+            build_turn_step_message,
+            turn_step_core_executed,
+            validate_turn_step_identity,
+        )
+        from openjiuwen.core.runner import Runner
+
+        bus = Runner.get_extension_bus()
+        step = self._next_turn_step(ctx) if bus is not None else None
+        if step is None or bus is None:
+            return await self._execute_model_step(ctx, context, tools)
+
+        turn_id, index = step
+        step_input = TurnStepInput(
+            turn_id=turn_id,
+            index=index,
+            model=str(self._config.model_name or ""),
+            agent_id=getattr(self.card, "id", None),
+        )
+
+        async def execute_step(final_input: TurnStepInput) -> object:
+            if final_input != step_input:
+                raise_error(
+                    StatusCode.EVENTS_PAYLOAD_INVALID,
+                    reason="turn.step input cannot be modified",
+                )
+            return await self._execute_model_step(ctx, context, tools)
+
+        trigger_context = TurnStepTriggerContext(execute_step=execute_step)
+        output = await bus.trigger(
+            Event(TURN_STEP, step_input),
+            ctx.session,
+            trigger_context=trigger_context,
+        )
+        step_output = validate_turn_step_identity(output, turn_id, index)
+
+        if not turn_step_core_executed(trigger_context):
+            message = build_turn_step_message(
+                step_output,
+                turn_id=turn_id,
+                index=index,
+            )
+            ctx.inputs.response = message
+            return message
+
+        original = trigger_context.original_result
+        if not isinstance(original, AssistantMessage):
+            return original
+
+        message = apply_turn_step_output(
+            original,
+            step_output,
+            turn_id=turn_id,
+            index=index,
+        )
+        ctx.inputs.response = message
+        return message
+
+    async def _execute_model_step(
             self,
             ctx: AgentCallbackContext,
             context: ModelContext,
@@ -1394,9 +1495,69 @@ class ReActAgent(BaseAgent):
 
         return context_window_kwargs
 
-    def _context_usage_prompt_sections(self) -> list[tuple[ContextCategory, str, str]]:
+    async def _compose_prompt_sections(self, ctx: AgentCallbackContext) -> PromptComposeOutput | None:
+        """Trigger prompt composition at the final post-rail render boundary."""
+        from openjiuwen.core.events import Event, SessionContext
+        from openjiuwen.core.runner import Runner
+
+        bus = Runner.get_extension_bus()
+        session = ctx.session
+        if bus is None or not isinstance(session, Session):
+            return None
+
+        from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
+
+        session_context = SessionContext(
+            session.get_session_id(),
+            agent_id=session.get_agent_id() or None,
+        )
+        bound_agent = get_agent_runtime().get(session_context.session_id, agent_id=session_context.agent_id)
+        if bound_agent is None or not callable(getattr(bound_agent, "compose_prompt_sections", None)):
+            # Standalone ReActAgent callers can publish the Bus for unrelated
+            # events without having a DeepAgent composition owner.
+            return None
+        if getattr(bound_agent, "react_agent", None) is not self:
+            # The resolved composition owner must be this very agent: an
+            # explicit id can still alias another member (duplicate card ids),
+            # while a session-only lookup can select another owner.
+            return None
+
+        prompt_mode = getattr(self.prompt_builder, "mode", None)
+        compose_input = PromptComposeInput(
+            model=str(self._config.model_name or ""),
+            prompt_model=None,
+            surfaces=(),
+            tools=tuple(
+                str(getattr(tool, "name", ""))
+                for tool in (getattr(ctx.inputs, "tools", None) or ())
+                if str(getattr(tool, "name", ""))
+            ),
+            output_style=None,
+            traits=(),
+            detail={
+                "language": str(getattr(self.prompt_builder, "language", "")),
+                "prompt_mode": getattr(prompt_mode, "value", prompt_mode),
+            },
+        )
+        output = await bus.trigger(
+            Event(PROMPT_COMPOSE, compose_input),
+            session_context,
+        )
+        if not isinstance(output, PromptComposeOutput):
+            raise_error(StatusCode.EVENTS_PAYLOAD_INVALID, reason="prompt.compose returned an invalid output")
+        return output
+
+    def _context_usage_prompt_sections(
+        self,
+        composed: tuple[PromptSectionSpec, ...] | None = None,
+    ) -> list[tuple[ContextCategory, str, str]]:
         """Return builder sections using the four-category product taxonomy."""
         sections: list[tuple[ContextCategory, str, str]] = []
+        if composed is not None:
+            return [
+                (self._context_usage_section_category(item, item.id), item.text, item.carrier)
+                for item in composed if item.text and item.text.strip()
+            ]
         get_sections_for_build = getattr(self.prompt_builder, "_get_sections_for_build", None)
         prompt_sections = (
             get_sections_for_build()
@@ -1634,7 +1795,9 @@ class ReActAgent(BaseAgent):
                 try:
                     report = build_report(
                         context_window,
-                        system_prompt_sections=tuple(self._context_usage_prompt_sections()),
+                        system_prompt_sections=tuple(
+                            self._context_usage_prompt_sections(ctx.extra.get("_prompt_compose_sections"))
+                        ),
                         model=model_name,
                         provider=model_provider or None,
                         deployment=str(self._config.api_base or "") or None,
@@ -1735,7 +1898,9 @@ class ReActAgent(BaseAgent):
                     agent_id=attribution.get("agent_id") or getattr(self.card, "id", None),
                     sequence=sequence,
                     provider_input_tokens=request_usage.input_tokens if phase == "post_call" else None,
-                    system_prompt_sections=tuple(self._context_usage_prompt_sections()),
+                    system_prompt_sections=tuple(
+                        self._context_usage_prompt_sections(ctx.extra.get("_prompt_compose_sections"))
+                    ),
                     kv_cache=kv_cache,
                     deployment=str(self._config.api_base or "") or None,
                     attribution=attribution,
@@ -1895,7 +2060,14 @@ class ReActAgent(BaseAgent):
             retry_attempt=ctx.retry_attempt, context_usage_request_id=ctx.context_usage_request_id,
         )
         # --- Finalize system message and context window (post-rails) ---
-        final_system = [SystemMessage(content=self.prompt_builder.build())]
+        composition = await self._compose_prompt_sections(ctx)
+        if composition is None:
+            ctx.extra.pop("_prompt_compose_sections", None)
+            prompt = self.prompt_builder.build()
+        else:
+            ctx.extra["_prompt_compose_sections"] = composition.sections
+            prompt = "\n\n".join(item.text for item in composition.sections if item.text and item.text.strip())
+        final_system = [SystemMessage(content=prompt)]
         llm = self._get_llm()
         kv_runtime = self._kv_cache_model_call_hook.resolve_runtime(
             llm,
@@ -3185,7 +3357,6 @@ class ReActAgent(BaseAgent):
         if has_read_file:
             return
 
-        from openjiuwen.core.common.exception.codes import StatusCode
         from openjiuwen.core.common.exception.errors import build_error
 
         err = build_error(
