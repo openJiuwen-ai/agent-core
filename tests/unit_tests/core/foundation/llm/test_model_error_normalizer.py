@@ -246,6 +246,44 @@ def test_explicit_details_code_is_preserved():
     assert error.details["code"] == "model_repeated_output"
 
 
+@pytest.mark.parametrize(
+    ("outer_code", "expected"),
+    [("llm_request_timeout", "llm_request_timeout"), ("internal_error", MODEL_RATE_LIMITED)],
+)
+def test_model_error_chain_prefers_outer_explicit_code_and_skips_placeholders(outer_code, expected):
+    cause = build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        error_msg="rate limited",
+        details={"code": MODEL_RATE_LIMITED},
+    )
+    error = build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        error_msg="model request failed",
+        details={"code": outer_code},
+        cause=cause,
+    )
+    assert model_error_code_from_exception(error) == expected
+    assert extract_model_error_facts(error).explicit_code == expected
+
+
+def test_non_model_wrapper_does_not_shadow_model_code_or_provider_facts():
+    provider = _provider_exc("RateLimitError", "rate limited", status_code=429)
+    cause = build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        error_msg="model request failed",
+        details={"error_code": "llm_request_timeout"},
+        cause=provider,
+    )
+    wrapper = build_error(
+        StatusCode.CONTEXT_EXECUTION_ERROR,
+        error_msg="outer context",
+        details={"code": "tool_custom_error"},
+        cause=cause,
+    )
+    assert model_error_code_from_exception(wrapper) == "llm_request_timeout"
+    assert extract_model_error_facts(wrapper).status_code == 429
+
+
 def test_timeout_stage_details_derive_timeout_code():
     error = build_error(
         StatusCode.MODEL_CALL_FAILED,

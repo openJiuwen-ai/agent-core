@@ -355,20 +355,16 @@ def _collect_object_facts(obj: BaseException, facts: ModelErrorFacts) -> None:
         if isinstance(value, str) and value.strip():
             facts.texts.append(value)
 
-    details = getattr(obj, "details", None)
-    if isinstance(details, Mapping):
-        for key in ("code", "error_code"):
-            value = details.get(key)
-            if isinstance(value, str) and value.strip().lower() not in _PLACEHOLDER_CODES:
-                facts.explicit_code = value.strip()
-                break
-        if not facts.explicit_code:
-            stage = details.get("stage")
-            if isinstance(stage, str) and stage in _TIMEOUT_STAGES:
-                facts.explicit_code = f"llm_{stage}_timeout"
-
     if _is_model_call_base_error(obj):
         facts.provider_failure = True
+
+
+def _explicit_details_code(details: Mapping) -> Optional[str]:
+    for key in ("code", "error_code"):
+        value = details.get(key)
+        if isinstance(value, str) and value.strip().lower() not in _PLACEHOLDER_CODES:
+            return value.strip()
+    return None
 
 
 def _parse_text_facts(facts: ModelErrorFacts) -> None:
@@ -391,8 +387,22 @@ def _parse_text_facts(facts: ModelErrorFacts) -> None:
 
 def _extract_facts(chain: list[BaseException]) -> ModelErrorFacts:
     facts = ModelErrorFacts()
+    has_model_code = False
     for obj in chain:
         _collect_object_facts(obj, facts)
+        details = getattr(obj, "details", None)
+        if not isinstance(details, Mapping) or has_model_code:
+            continue
+        code = _explicit_details_code(details)
+        if code:
+            facts.explicit_code = code
+            # The outermost model boundary owns the code exposed to callers.
+            if _is_model_call_base_error(obj):
+                has_model_code = True
+        elif not facts.explicit_code:
+            stage = details.get("stage")
+            if isinstance(stage, str) and stage in _TIMEOUT_STAGES:
+                facts.explicit_code = f"llm_{stage}_timeout"
     _parse_text_facts(facts)
     return facts
 
