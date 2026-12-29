@@ -39,6 +39,7 @@ from openjiuwen.core.graph.pregel import (
     PregelConfig,
     START,
 )
+from openjiuwen.core.graph.pregel.constants import NS, RECURSION_LIMIT, SESSION_ID
 from openjiuwen.core.graph.pregel.constants import SESSION_ID
 from openjiuwen.core.graph.store import GraphStore
 from openjiuwen.core.graph.vertex import Vertex
@@ -319,6 +320,16 @@ def resolve_is_main(config: Any = None) -> bool:
     return bool(config.get(IS_MAIN, False))
 
 
+def normalize_config(config: Any, session_id: str, workflow_id: str) -> PregelConfig:
+    """Fill the keys Pregel needs; the caller only supplies what it wants to override."""
+    resolved = dict(config) if config is not None else {}
+    resolved.setdefault(SESSION_ID, session_id)
+    resolved.setdefault(NS, workflow_id)
+    if not resolved.get(RECURSION_LIMIT):
+        resolved[RECURSION_LIMIT] = MAX_RECURSIVE_LIMIT
+    return resolved
+
+
 class CompiledGraph(ExecutableGraph):
     def __init__(self, pregel: Pregel, checkpointer: Checkpointer):
         self._pregel = pregel
@@ -329,8 +340,7 @@ class CompiledGraph(ExecutableGraph):
         workflow_id = session.workflow_id()
 
         is_main = resolve_is_main(config)
-        if config is None:
-            config = PregelConfig(session_id=session_id, ns=workflow_id, recursion_limit=MAX_RECURSIVE_LIMIT)
+        config = normalize_config(config, session_id, workflow_id)
 
         try:
             if is_main:
