@@ -58,24 +58,21 @@ def take_option(arguments: list[str], flag: str) -> tuple[str | None, list[str]]
 
 def apply_limits(cgroup_procs: str | None, address_space: str | None) -> None:
     """Limit this process before exec, so that the command and its children inherit it."""
-    try:
-        if cgroup_procs is not None:
-            with open(cgroup_procs, "w", encoding="ascii") as procs:
-                procs.write("0")  # The writing process, independent of PID namespaces.
-        if address_space is not None:
-            import resource
+    if cgroup_procs is not None:
+        with open(cgroup_procs, "w", encoding="ascii") as procs:
+            procs.write("0")  # The writing process, independent of PID namespaces.
+    if address_space is not None:
+        import resource
 
-            limit = int(address_space)
-            _, hard = resource.getrlimit(resource.RLIMIT_AS)
-            if hard != resource.RLIM_INFINITY:
-                limit = min(limit, hard)
-            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    except (OSError, ValueError) as exc:
-        sys.stderr.write(f"Cannot apply shell resource limits, command was not started: {exc}\n")
-        sys.exit(126)
+        limit = int(address_space)
+        _, hard = resource.getrlimit(resource.RLIMIT_AS)
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
 
-def main() -> None:
+def main() -> int:
+    """Exec the command; return an exit code only when its limits cannot be applied."""
     arguments = take_join_process_group(sys.argv[1:])
     keep_terminal = arguments[:1] == [KEEP_TERMINAL_FLAG]
     if keep_terminal:
@@ -89,9 +86,17 @@ def main() -> None:
         number = getattr(signal, name, None)
         if number is not None:
             signal.signal(number, signal.SIG_DFL)
-    apply_limits(cgroup_procs, address_space)
+    try:
+        apply_limits(cgroup_procs, address_space)
+    except (OSError, ValueError) as exc:
+        import logging  # Only on failure, to keep command startup fast.
+
+        logging.basicConfig(format="%(message)s")
+        logging.error("Cannot apply shell resource limits, command was not started: %s", exc)
+        return 126
     os.execv(arguments[0], arguments)
+    return 0  # Not reached: execv replaces this process or raises.
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

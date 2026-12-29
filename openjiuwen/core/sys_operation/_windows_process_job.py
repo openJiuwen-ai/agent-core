@@ -124,11 +124,10 @@ class WindowsProcessJob:
         self._handle = self._kernel.CreateJobObjectW(None, None)
         if not self._handle:
             raise ctypes.WinError(ctypes.get_last_error())
-        limits = _ExtendedLimits()
+        limits = _ExtendedLimits(JobMemoryLimit=memory_limit_bytes or 0)
         limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if memory_limit_bytes is not None:
             limits.BasicLimitInformation.LimitFlags |= 0x200  # JOB_OBJECT_LIMIT_JOB_MEMORY
-            limits.JobMemoryLimit = memory_limit_bytes
         if not self._kernel.SetInformationJobObject(self._handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             error = ctypes.WinError(ctypes.get_last_error())
             self.close()

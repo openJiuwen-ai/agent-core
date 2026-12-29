@@ -216,7 +216,7 @@ def helper(monkeypatch):
     def run(*arguments, **options):
         wrapped = owner_module.wrap_posix_command(list(arguments), **options)
         monkeypatch.setattr(command_module.sys, "argv", wrapped[3:])
-        command_module.main()
+        run.exit_code = command_module.main()
         return order
 
     run.order = order
@@ -240,11 +240,10 @@ def test_helper_keeps_a_stricter_inherited_limit_and_the_terminal(helper):
     order.detach.assert_not_called()
 
 
-def test_helper_does_not_run_the_command_when_a_limit_fails(helper, tmp_path, capsys):
-    with pytest.raises(SystemExit) as exit_info:
-        helper("/bin/sh", cgroup_procs=str(tmp_path / "missing" / "cgroup.procs"))
-    assert exit_info.value.code == 126
-    assert "command was not started" in capsys.readouterr().err
+def test_helper_does_not_run_the_command_when_a_limit_fails(helper, tmp_path, caplog):
+    helper("/bin/sh", cgroup_procs=str(tmp_path / "missing" / "cgroup.procs"))
+    assert helper.exit_code == 126
+    assert "command was not started" in caplog.text
     helper.order.execv.assert_not_called()
 
 
