@@ -38,20 +38,23 @@ async def _legacy_react_model(model_config: ModelConfig):
     return LegacyReActAgent._get_llm(SimpleNamespace(_llm=None, agent_config=SimpleNamespace(model=model_config)))
 
 
-_BUILDERS = [
+_SHARED_BUILDERS = [
     pytest.param(_controller_model, id="llm_controller"),
     pytest.param(IntentDetector.get_model, id="workflow_event_handler"),
     pytest.param(ReasonerUtils.get_model, id="controller_legacy_utils"),
+]
+_BUILDERS = [
+    *_SHARED_BUILDERS,
     pytest.param(_legacy_react_model, id="legacy_react_agent"),
 ]
 
 
-def _model_config(**extras) -> ModelConfig:
+def _model_config(api_key: str | None = None, **extras) -> ModelConfig:
     # A key of its own per test: three of the builders share models through Runner.resource_mgr.
     return ModelConfig(
         model_provider="OpenAI",
         model_info=BaseModelInfo(
-            api_key=f"sk-{uuid.uuid4().hex}",
+            api_key=api_key or f"sk-{uuid.uuid4().hex}",
             api_base="https://example.invalid/v1",
             model="test-model",
             **extras,
@@ -76,3 +79,32 @@ async def test_api_mode_in_model_info_chooses_the_client(build, mode_extras, exp
     request_extras = model.model_config.model_extra or {}
     assert "api_mode" not in request_extras
     assert request_extras.get("reasoning_effort") == "high"
+
+
+@pytest.mark.parametrize("build", _SHARED_BUILDERS)
+@pytest.mark.parametrize("responses_first", [False, True], ids=["chat_first", "responses_first"])
+@pytest.mark.asyncio
+async def test_shared_model_cache_separates_api_modes(build, responses_first) -> None:
+    chat = _model_config()
+    key = chat.model_info.api_key
+    responses = _model_config(api_key=key, api_mode="responses")
+    configs = [chat, responses]
+    if responses_first:
+        configs.reverse()
+
+    ids = set()
+    try:
+        for config in configs:
+            model = await build(config)
+            ids.add(model.model_client_config.client_id)
+            expected = ResponsesModelClient if config is responses else OpenAIModelClient
+            assert type(model._client) is expected
+
+        assert len(ids) == 2
+        enum_model = await build(_model_config(api_key=key, api_mode=LLMApiMode.Responses))
+        ids.add(enum_model.model_client_config.client_id)
+        assert type(enum_model._client) is ResponsesModelClient
+        assert len(ids) == 2
+    finally:
+        for model_id in ids:
+            Runner.resource_mgr.remove_model(model_id=model_id)

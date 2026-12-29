@@ -288,10 +288,12 @@ class ReasonerUtils:
     async def get_model(model_config: ModelConfig, session: Session = None):
         """Get model instance by config"""
         from openjiuwen.core.runner import Runner
+        api_mode, request_extras = split_api_mode(model_config.model_info.model_extra)
         model_id = generate_key(
             model_config.model_info.api_key,
             model_config.model_info.api_base,
-            model_config.model_provider
+            model_config.model_provider,
+            api_mode=api_mode,
         )
 
         model = await Runner.resource_mgr.get_model(
@@ -301,7 +303,6 @@ class ReasonerUtils:
         )
 
         if model is None:
-            api_mode, request_extras = split_api_mode(model_config.model_info.model_extra)
             model_client_config = ModelClientConfig(
                 client_id=model_id,
                 client_provider=model_config.model_provider,

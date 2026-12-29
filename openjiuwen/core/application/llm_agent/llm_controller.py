@@ -812,12 +812,14 @@ class LLMController(BaseController):
         verify_ssl = getattr(model_info, "verify_ssl", True)
         verify_ssl = True if verify_ssl is None else verify_ssl
         ssl_cert = getattr(model_info, "ssl_cert", None)
+        api_mode, request_extras = split_api_mode(model_info.model_extra)
         model_id = generate_key(
             model_info.api_key,
             model_info.api_base,
             self.config.model.model_provider,
             verify_ssl=verify_ssl,
             ssl_cert=ssl_cert,
+            api_mode=api_mode,
         )
 
         model = await Runner.resource_mgr.get_model(
@@ -827,7 +829,6 @@ class LLMController(BaseController):
         )
 
         if model is None:
-            api_mode, request_extras = split_api_mode(model_info.model_extra)
             model_client_config = ModelClientConfig(
                 client_id=model_id,
                 client_provider=self.config.model.model_provider,
