@@ -535,7 +535,7 @@ jiuwenswarm 侧必须与 agent-core 同步升 pin 后才能发布。
 ## 12. 实现记录与偏差
 
 ### 实际实现
-agent-core 侧已落地（分支 `feat/swarmflow_jiuwen_design`，两组三提交：专家表 / 路由 / 首锁 / 事件；`leader` 指路报错；`F_118` + `S_18` 不变量 9）。jiuwenswarm 侧已落地（同名分支，两组三提交）：事件透传、校验器（含 `leader` 静态拦截）、货架 seed、验收包、Web 展示（0b–0g 定稿：label 主文字 + ★ 插画 + 悬浮身份；名册同形 + 辅助行）、冷恢复保真（`get_phase` 摘要保留 `agent_type` / `agent_template` / `display_name`，历史恢复保留 `workflow_run_id` / `agent_template` / `display_name`）。pin 升级待 agent-core 合入上游（上游 `acc35ed32` 尚不含本特性）。
+agent-core 侧已落地（分支 `feat/swarmflow_jiuwen_design`，两组三提交：专家表 / 路由 / 首锁 / 事件；`leader` 指路报错；[`F_118`](../../../feature-impl/F_20261014_swarmflow-agent-template-expert-worker.md) + `S_18` 不变量 9）。jiuwenswarm 侧已落地（同名分支，两组三提交）：事件透传、校验器（含 `leader` 静态拦截）、货架 seed、验收包、Web 展示（0b–0g 定稿：label 主文字 + ★ 插画 + 悬浮身份；名册同形 + 辅助行）、冷恢复保真（`get_phase` 摘要保留 `agent_type` / `agent_template` / `display_name`，历史恢复保留 `workflow_run_id` / `agent_template` / `display_name`）。pin 升级待 agent-core 合入上游（上游 `acc35ed32` 尚不含本特性）。
 
 实施中顺带修复的既有缺陷（与本特性无关但同链路暴露）：
 - 会话元数据三处丢更新：`session_swarmflow_config` / `workflow_runs` / `session_budget` 原走异步整文件写，被随后 `cache_bust` 读盘的整文件回写覆盖（动态工作流开关切会话后消失；完成的 run 刷新后恢复为 running 19/19）。改为同步单字段合并写。

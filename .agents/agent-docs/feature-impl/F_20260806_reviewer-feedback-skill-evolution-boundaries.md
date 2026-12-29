@@ -31,6 +31,8 @@ migration_sha256: 2a09c21010fdc14b31dba84bd5690301f60deab37b858164a5ddf9df2be713
 
 # Reviewer Feedback 驱动的 Skill 演进边界
 
+[SDD-0015](../designs/proposals/D_20260820_agent-team-scheduled-dispatch/design.md) 在调度模式演进表中追溯了本次变更（提交 `5aad9c9c8`）。
+
 ## 元信息
 
 | 项 | 值 |

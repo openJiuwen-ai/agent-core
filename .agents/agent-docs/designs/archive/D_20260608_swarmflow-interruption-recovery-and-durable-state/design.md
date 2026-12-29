@@ -375,7 +375,7 @@ def register(handle) / deregister(task_id)   # swarmflow 启动/收尾时自注�
   时两 checkpoint 完全 no-op；解耦点是 `on_backend_ready` 回调；预演不传 abort_event。
 
 ### 链接
-- 原始特性记录：`agent-core` 仓 `F_38` / `F_40` / `F_43`，规约 `S_18`「Resume Journal 持久化」与
+- 原始特性记录：`agent-core` 仓 [`F_38`](../../../feature-impl/F_20260608_swarmflow-journal-persistence.md) / [`F_40`](../../../feature-impl/F_20260617_swarmflow-journal-wal-and-program-order.md) / [`F_43`](../../../feature-impl/F_20260623_swarmflow-pause-resume.md)，规约 `S_18`「Resume Journal 持久化」与
   「pause/resume 中断恢复」段。
 - 关键代码：`workflow/engine/journal.py`、`workflow/engine/primitives.py`（两 checkpoint）、
   `runtime/background_task_controller.py`、`workflow/tool_swarmflow.py`（`_relaunch`）、`paths.py`。

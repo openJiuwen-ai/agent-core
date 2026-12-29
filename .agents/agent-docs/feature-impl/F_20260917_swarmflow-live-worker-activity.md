@@ -31,6 +31,8 @@ migration_sha256: 3da2a8c04329c6c7988fc88f4bc477e25176432bafe227c0deab2c2daa3288
 
 # Swarmflow 单轮 worker 实时活动（agent_activity）
 
+[SDD-0021](../designs/proposals/D_20260918_swarmflow-toolsearch-and-thirdparty-agent/design.md) 在实现记录中引用了本文，涉及 v6 的活动事件修订。
+
 ## 元信息
 
 | 项 | 值 |

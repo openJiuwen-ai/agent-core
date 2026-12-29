@@ -31,6 +31,8 @@ migration_sha256: 4401c62e17dfef1aadb554119596f282ede33a7694aa9f924b818ec00d8a51
 
 # Swarmflow Journal:program-order 落盘 + 崩溃durable WAL + 原子/异步 I/O
 
+中断恢复设计 [SDD-0003](../designs/archive/D_20260608_swarmflow-interruption-recovery-and-durable-state/design.md) 将 F_38、F_40 和 F_43 一并回溯归档。按 run 拆分日志的后续修订见 [SDD-0027](../designs/archive/D_20260916_swarmflow-per-run-journal-wal-split/design.md)。
+
 ## 元信息
 
 | 项 | 值 |

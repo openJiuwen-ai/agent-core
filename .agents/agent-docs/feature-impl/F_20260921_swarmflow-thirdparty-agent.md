@@ -31,6 +31,8 @@ migration_sha256: a722def15b5b452c866ee7724c87666b11f1e1267257e98e851f3e993e76d5
 
 # Swarmflow 三方 Agent 接入（`options.agent_type` → Claude Code / Codex）
 
+[SDD-0021](../designs/proposals/D_20260918_swarmflow-toolsearch-and-thirdparty-agent/design.md) 在实现记录中引用了本文，涉及第三方 Agent 接入。
+
 ## 元信息
 
 | 项 | 值 |

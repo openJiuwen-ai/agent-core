@@ -31,6 +31,8 @@ migration_sha256: af65f2730d40525b8191fe7a802946a67bce2add8427bb0ec565a86969282c
 
 # Swarmflow 真实 pause/resume 中断恢复
 
+中断恢复设计 [SDD-0003](../designs/archive/D_20260608_swarmflow-interruption-recovery-and-durable-state/design.md) 将 F_38、F_40 和 F_43 一并回溯归档。
+
 ## 元信息
 
 | 项 | 值 |
