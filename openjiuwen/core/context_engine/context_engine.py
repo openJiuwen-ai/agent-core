@@ -864,7 +864,7 @@ class ContextEngine:
 
         if history_messages is not None:
             context_id = context.context_id()
-            states[context_id]["messages"] = history_messages
+            states.setdefault(context_id, {})["messages"] = history_messages
 
         context.load_state(states)
 

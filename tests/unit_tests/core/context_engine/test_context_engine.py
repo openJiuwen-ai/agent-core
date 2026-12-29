@@ -150,6 +150,19 @@ class TestContextEngine:
         assert ctx1 is ctx2
 
     @pytest.mark.asyncio
+    async def test_create_context_with_history_when_other_state_saved(self, engine, session):
+        """A session that already persisted another context has no entry for the new one."""
+        await engine.create_context(context_id="ctx_a", session=session)
+        await engine.save_contexts(session)
+
+        context = await engine.create_context(
+            context_id="ctx_b", session=session, history_messages=[UserMessage(content="hi")]
+        )
+
+        assert context.context_id() == "ctx_b"
+        assert [message.content for message in context.get_messages()] == ["hi"]
+
+    @pytest.mark.asyncio
     async def test_save_contexts_partial_save_keeps_other_contexts(self, engine, session):
         await engine.create_context(
             context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
