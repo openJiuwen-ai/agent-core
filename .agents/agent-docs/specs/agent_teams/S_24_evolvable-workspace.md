@@ -21,7 +21,7 @@ author_email: xiajing22@huawei.com
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/team_workspace/{assembler,workspace_store,workspace_cache,frontmatter,layout}.py`、`openjiuwen/agent_teams/prompts/loader.py`、`openjiuwen/agent_teams/tools/locales/__init__.py`、`openjiuwen/agent_teams/tools/tool_factory.py`、`openjiuwen/agent_teams/agent/agent_configurator.py`（`_assemble_member_workspace`）、`openjiuwen/agent_teams/agent/team_agent.py`（`share_workspace_cache_with` + `invalidate_workspace_cache`）、`openjiuwen/agent_teams/runtime/manager.py`（`finalize` pause 路径调 invalidate）、`openjiuwen/agent_teams/schema/blueprint.py` + `schema/team.py`（`evolution_enabled`） |
 | 最近一次修订日期 | 2026-08-24 |
-| 关联 feature | `features/F_82_evolvable-workspace.md`、`features/F_85_workspace-md-io-optimization.md` |
+| 关联 feature | [F_82_evolvable-workspace](../../feature-impl/F_20260824_evolvable-workspace.md)、`features/F_85_workspace-md-io-optimization.md` |
 
 ## 范围 / 边界
 
