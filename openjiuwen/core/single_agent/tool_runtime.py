@@ -465,14 +465,15 @@ class ToolRuntime:
         )
         if run.detached:
             self._record_state(run)
-        if status == "cancelled" and run.detached and not run.discarded:
+        if status == "cancelled" and not run.handle.stopping:
+            # Cancellation outside the task controls is not a user stop.
             self._retire(run)
         else:
             self._publish_if_ready(run)
 
     def _publish_if_ready(self, run: _Run) -> None:
         event = run.completion
-        if event is None or event.status == "cancelled" or run.delivery is not None:
+        if event is None or run.delivery is not None:
             return
         if run.detached and run.receipt_written and not run.discarded:
             run.delivery = asyncio.create_task(self._deliver(run, event))
@@ -547,7 +548,7 @@ class ToolRuntime:
             await self._stop((run,))
 
     async def cancel_task(self, task_id: str) -> CancelResult:
-        """Silently stop one detached task without cancelling its turn."""
+        """Stop one detached task and report cancellation once its receipt is written."""
         run = self._runs.get(task_id)
         if run is None or not run.detached:
             return "already_terminal" if task_id in self._terminal else "not_found"
@@ -556,7 +557,9 @@ class ToolRuntime:
             if not run.handle.task.done():
                 await asyncio.wait((run.handle.task,))
             return "already_terminal"
-        await self._stop((run,))
+        # Unlike session teardown, a user stop keeps the receipt and completion callback.
+        run.handle.cancel()
+        await wait_for_cleanup(asyncio.gather(run.handle.task, return_exceptions=True))
         return "cancelled" if run.handle.task.cancelled() else "already_terminal"
 
     async def abort_turn(self, session_id: str, origin_turn_id: str | None = None) -> None:

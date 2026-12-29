@@ -101,6 +101,31 @@ async def test_receipt_and_steer_precede_completion_in_model_request(monkeypatch
         agent.ability_manager.remove_ability(tool.card.name)
 
 
+@pytest.mark.parametrize("with_completion", [False, True])
+def test_cancel_notice_waits_for_next_request_and_can_join_completion(with_completion):
+    arbiter = BackgroundNoticeArbiter("s", ToolRuntime(ToolRegistry()))
+    turn = arbiter.begin_turn("turn-A")
+    cancelled = ToolTaskCompleted("bg_a", "s", 0, "bash", "call-a", "turn-A", "label",
+                                  "cancelled", 1, None, "partial <output>", True)
+    assert arbiter.publish(cancelled) and not arbiter.publish(cancelled)
+    assert not arbiter.has_pending()
+    assert not arbiter.continue_or_seal(turn, budget_available=True)
+    if with_completion:
+        assert arbiter.publish(ToolTaskCompleted(
+            "bg_b", "s", 0, "powershell", "call-b", "turn-A", "other", "completed", 0, None, "done", False,
+        ))
+        assert arbiter.has_pending()
+    turn = arbiter.begin_turn("turn-B", system=with_completion)
+    claim = arbiter.claim(turn)
+    content = claim.message().content
+    assert "cancelled by the user" in content and "Do not restart" in content
+    assert "partial &lt;output&gt;" in content and "[Output truncated]" in content
+    assert ("Report each completed or failed job" in content) == with_completion
+    assert ("bg_b" in content) == with_completion
+    arbiter.finish_claim(claim, written=True)
+    assert arbiter.claim(turn) is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write_then_fail", [False, True])
 @pytest.mark.parametrize("read_fails", [False, True])
@@ -235,8 +260,10 @@ async def test_background_wakeup_respects_approval_after_round_failure(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("dedicated_reader", "manual"), [(False, False), (True, False), (True, True)])
-async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_path, dedicated_reader, manual):
+@pytest.mark.parametrize(("dedicated_reader", "manual", "cancel"), [
+    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+])
+async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_path, dedicated_reader, manual, cancel):
     await Runner.start()
     react = make_step_agent("idle-background-test", enable_iteration_checkpoint=False)
     agent = DeepAgent(react.card).configure(DeepAgentConfig(enable_task_loop=True, completion_timeout=8))
@@ -258,7 +285,7 @@ async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_pa
             "run_in_background": not manual, "timeout": 10,
         })),
         create_text_response("Task launched."),
-        create_text_response("The task has finished."),
+        create_text_response("The task was cancelled." if cancel else "The task has finished."),
     ])
     monkeypatch.setattr(react, "_get_llm", lambda: llm)
     woke = asyncio.Event()
@@ -292,6 +319,25 @@ async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_pa
                 if getattr(chunk, "type", None) == "answer":
                     assert "Task launched." in str(chunk)
                     break
+            if cancel:
+                assert await anext(iterator, None) is None
+                await old_reader.close(abort_active_round=False)
+                [job] = agent.list_background_tasks().tasks
+                assert await agent.cancel_background_task(job.task_id) == "cancelled"
+                assert agent.remove_background_task(job.task_id)
+                assert not agent.has_background_work()
+                assert await agent.attach_output(background_request_id="unexpected") is None
+                assert not woke.is_set() and len(llm.call_history) == 2
+                reader = await agent.attach_output()
+                await agent.send_input(SendInputRequest(request_id="turn-B", inputs={"query": "What happened?"}))
+                chunks = [chunk async for chunk in reader]
+                await reader.close(abort_active_round=False)
+                assert len(llm.call_history) == 3 and not woke.is_set()
+                request = str(llm.call_history[-1])
+                assert job.task_id in request and request.count("cancelled by the user") == 1
+                assert "What happened?" in request and "Report each completed" not in request
+                assert any("was cancelled" in str(chunk) for chunk in chunks)
+                return
             (tmp_path / "release").touch()
             if dedicated_reader:
                 await asyncio.wait_for(woke.wait(), 3)

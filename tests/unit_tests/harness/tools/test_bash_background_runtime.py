@@ -235,7 +235,7 @@ print('y' * 75000 + 'stderr-tail', file=sys.stderr, flush=True)
 
 
 @pytest.mark.asyncio
-async def test_denial_capacity_and_silent_cancellation(background_call, tmp_path):
+async def test_denial_capacity_and_cancellation_before_receipt(background_call, tmp_path):
     runtime, call, sid, check = background_call
     completed = asyncio.Queue()
     runtime.set_task_completed_callback(completed.put_nowait)
@@ -263,7 +263,10 @@ async def test_denial_capacity_and_silent_cancellation(background_call, tmp_path
 
     assert await runtime.cancel_task(task_id) == "cancelled"
     assert await runtime.cancel_task(task_id) == "already_terminal"
+    assert completed.empty()
     runtime.mark_receipt_written(task_id)
+    event = await asyncio.wait_for(completed.get(), 2)
+    assert event.task_id == task_id and event.status == "cancelled"
     assert not runtime.list_running_tasks(sid) and completed.empty()
 
     result, _ = await call(script)
@@ -454,7 +457,7 @@ async def test_remove_finished_task_preserves_other_records_and_notices(backgrou
 
 
 @pytest.mark.asyncio
-async def test_manual_capacity_and_silent_cancel_leave_other_call_running(background_call, tmp_path):
+async def test_manual_cancel_without_receipt_leaves_other_call_running(background_call, tmp_path):
     runtime, call, sid, _ = background_call
     notices, updates = asyncio.Queue(), asyncio.Queue()
     runtime.set_task_completed_callback(notices.put_nowait)
@@ -727,6 +730,8 @@ async def test_powershell_background_stops_process_tree(background_call, tmp_pat
         assert "execution timeout" in event.error and "child-started" in event.output_excerpt
     elif stop == "cancel":
         assert await runtime.cancel_task(task_id) == "cancelled"
+        event = await asyncio.wait_for(completed.get(), 2)
+        assert event.task_id == task_id and event.status == "cancelled"
     else:
         await runtime.terminate_session(sid)
         assert runtime.get_task(task_id) is None

@@ -136,9 +136,9 @@ After `await agent.start(...)`, a host can manage local Bash and PowerShell comm
 | `set_background_task_state_callback(callback, *, allow_manual=False)` | Register a lightweight synchronous receiver for `TaskUpdate`. To enable manual handoff, provide a callback and set `allow_manual=True`. Schedule I/O separately. Pass `None` to unregister. |
 | `list_background_tasks()` | Return a `TaskSnapshot` with the background `tasks`, and foreground `candidates`. |
 | `await move_to_background(turn_id, tool_call_ids)` | Transfer the original processes for eligible calls in the current turn. Each call gets a status and a task ID when available. Manual handoff works with automatic handoff disabled. At capacity the call stays in the foreground. |
-| `await cancel_background_task(task_id)` | Stop one job and wait for cleanup. Returns `cancelled`, `already_terminal`, or `not_found`. |
+| `await cancel_background_task(task_id)` | Stop one job and wait for cleanup. Returns `cancelled`, `already_terminal`, or `not_found`. A successful cancellation is included in the next model request for this interaction without triggering a request of its own. |
 | `remove_background_task(task_id)` | Return `True` if the specified finished record was removed from this interaction, otherwise `False`. Running processes and pending model notifications are unaffected. |
-| `has_background_work()` | Check whether a detached job or pending notification still needs this interaction. |
+| `has_background_work()` | Check whether a detached job or pending notification still needs this interaction. Returns `False` if only cancellation notices remain. |
 
 Handoff preserves the original execution deadline. The runtime retains bounded terminal records and output excerpts. Verify ownership and redact commands, errors, and output before displaying them.
 
