@@ -61,17 +61,30 @@ class MemoryCgroup:
     def procs_path(self) -> str:
         return str(self._path / "cgroup.procs")
 
+    def _read(self, name: str) -> str:
+        """Read a control file; the kernel lets others remove the group only once it is empty."""
+        if not self._removed:
+            try:
+                return (self._path / name).read_text(encoding="ascii")
+            except FileNotFoundError:
+                if self._path.exists():
+                    raise
+                self._removed = True
+        return ""
+
     def members(self) -> set[int]:
         """Return live members, including those that left the shell's process group."""
-        if self._removed:
-            return set()
         # Members outside this PID namespace are reported as 0 and cannot be signalled.
-        return {int(pid) for pid in (self._path / "cgroup.procs").read_text(encoding="ascii").split()} - {0}
+        return {int(pid) for pid in self._read("cgroup.procs").split()} - {0}
 
     def oom_killed(self) -> bool:
-        """Return whether the kernel killed a member; the answer survives removal."""
-        if not self._removed and not self._oom_killed:
-            for line in (self._path / self._events_file).read_text(encoding="ascii").splitlines():
+        """Return whether the kernel killed a member; the answer survives removal.
+
+        This includes kills caused by the parent's limit or by host memory
+        exhaustion, which cgroup v1 cannot tell apart from this group's limit.
+        """
+        if not self._oom_killed:
+            for line in self._read(self._events_file).splitlines():
                 name, _, value = line.partition(" ")
                 if name == "oom_kill" and int(value) > 0:
                     self._oom_killed = True

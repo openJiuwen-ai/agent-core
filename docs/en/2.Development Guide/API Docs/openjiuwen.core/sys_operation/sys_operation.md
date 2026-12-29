@@ -29,7 +29,7 @@ Resource policy for local Shell commands. It is set by the host and is not expos
 * **cgroup_parent** (str, optional): Linux only. Absolute path of a cgroup v1 memory directory or v2 directory that the deployment has made writable. Each command gets its own group below it. Limiting this directory itself caps the total memory of concurrent commands.
 * **process_address_space_bytes** (int, optional): Linux only. Limits the virtual address space of each process through `RLIMIT_AS`; it does not limit the total of several processes. Node.js and Java reserve large amounts of virtual memory and may fail to start under a small value.
 
-When the operating system reports that `tree_memory_bytes` was exceeded, `memory_limit_exceeded` in the result is `True` and the reason and advice are appended to stderr. The exit code may still be 0.
+When the operating system stops such a command or denies it memory, because of `tree_memory_bytes`, a limit on `cgroup_parent` or host memory exhaustion, `memory_limit_exceeded` in the result is `True` and the reason and advice are appended to stderr. The exit code may still be 0.
 
 
 

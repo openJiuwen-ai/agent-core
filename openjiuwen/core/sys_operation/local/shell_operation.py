@@ -95,8 +95,8 @@ _UNIX_ABS_PATH_PATTERN = re.compile(r"(?:^|[\s\"'(=,])(/[a-zA-Z0-9_.][^\s\"'|&;(
 # Owners outlive their registry entry here so that the result can still report a limit event.
 _memory_limited: "weakref.WeakKeyDictionary[ProcessHandle, ProcessOwner]" = weakref.WeakKeyDictionary()
 _MEMORY_LIMIT_NOTICE = (
-    "\n[memory limit exceeded] The system stopped this command or denied it memory because it and its child "
-    "processes exceeded the memory limit of one tool call. Output may be incomplete even if the exit code is 0. "
+    "\n[memory limit exceeded] The system stopped this command or its child processes, or denied them memory, "
+    "because the memory available to tool calls ran out. Output may be incomplete even if the exit code is 0. "
     "Narrow the file set and read large files line by line or in chunks instead of loading them whole.\n"
 )
 

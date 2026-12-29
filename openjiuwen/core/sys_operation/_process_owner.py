@@ -36,7 +36,7 @@ class ProcessOwner(Protocol):
         ...
 
     def memory_limit_exceeded(self) -> bool:
-        """Report an OS memory-limit event, also after close; never infer it from an exit code."""
+        """Report an OS out-of-memory event, also after close; never infer it from an exit code."""
         ...
 
     def close_verified(self) -> None:
@@ -278,7 +278,7 @@ class PosixProcessOwner:
                 self._memory_cgroup.kill_and_remove(timeout=3 if verify else 1)
                 if self._memory_cgroup.oom_killed():
                     # A background command has no pending tool result to report this in.
-                    sys_operation_logger.warning("Shell execution exceeded its memory limit (group %s)",
+                    sys_operation_logger.warning("Shell execution was stopped for lack of memory (group %s)",
                                                  self._guardian.pid)
             self._guardian.wait(timeout=3)
             if self._guardian.stdin is not None:

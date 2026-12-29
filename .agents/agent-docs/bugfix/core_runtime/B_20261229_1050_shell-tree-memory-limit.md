@@ -52,6 +52,7 @@ design_note: 依据长稳问题分析中给出的修复方案实施，无独立�
 ## 遗留与后续
 
 - 部署侧需提供可写的 cgroup 目录；Swarm 需通过 `LocalWorkConfig` 下发限额，并对父目录设总上限以约束并发。
+- 团队成员未显式传入 `sys_operation` 时使用无限制的默认配置，Swarm 需为 Code Team、Work Team 成员同样下发；子 Agent 继承父级配置。
 - `CodeOperation` 有独立的启动路径，不受本次限制。
 - SDK 进程被强制终止时可能留下空的 `jw-shell-*` 目录。
 - Worker 自身的内存增长需要另行排查。

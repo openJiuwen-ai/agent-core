@@ -126,6 +126,21 @@ def test_removal_kills_every_member_and_can_be_retried(cgroupfs, monkeypatch):
     assert not procs.parent.exists()
 
 
+def test_group_removed_by_others_counts_as_empty_and_closed(cgroupfs):
+    group = cgroup_module.MemoryCgroup(str(cgroupfs(2)), MIB)
+    Path(group.procs_path).parent.rmdir()
+    assert group.members() == set()
+    assert not group.oom_killed()
+    group.kill_and_remove(timeout=0)
+
+
+def test_missing_control_file_of_an_existing_group_is_not_treated_as_empty(cgroupfs):
+    group = cgroup_module.MemoryCgroup(str(cgroupfs(2)), MIB)
+    Path(group.procs_path).unlink()
+    with pytest.raises(FileNotFoundError):
+        group.members()
+
+
 @pytest.fixture
 def owned_group(monkeypatch):
     guardian = Mock(pid=4567)
