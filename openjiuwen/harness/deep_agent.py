@@ -4548,12 +4548,30 @@ class DeepAgent(BaseAgent):
                     logger.warning("Invocation log capture unavailable: %s", type(exc).__name__)
             yield scope
 
+    @contextmanager
+    def _invocation_guard(self) -> Iterator[None]:
+        # Claim the shared task loop before initialization or session binding can yield.
+        if self._invoke_active and self._deep_config is not None and self._deep_config.enable_task_loop:
+            raise build_error(
+                StatusCode.DEEPAGENT_RUNTIME_ERROR,
+                error_msg="A DeepAgent invocation is already active. Wait for it to finish or use another instance.",
+            )
+        self._invoke_active = True
+        try:
+            yield
+        finally:
+            self._invoke_active = False
+
     async def invoke(
         self,
         inputs: Any,
         session: Optional[Session] = None,
     ) -> Dict[str, Any]:
         """Execute DeepAgent in single-round or task-loop mode."""
+        with self._invocation_guard():
+            return await self._invoke_with_context(inputs, session)
+
+    async def _invoke_with_context(self, inputs: Any, session: Session | None) -> dict[str, Any]:
         await self._ensure_initialized()
 
         if self._react_agent is None:
@@ -4587,7 +4605,6 @@ class DeepAgent(BaseAgent):
             )
             proposal_succeeded = False
 
-            self._invoke_active = True
             try:
                 result: Dict[str, Any]
                 async with ctx.lifecycle(
@@ -4623,7 +4640,6 @@ class DeepAgent(BaseAgent):
                         proposal_binding.identity, result=invoke_inputs.result, succeeded=proposal_succeeded,
                     )
                     proposal_owner.reset(proposal_tokens)
-                self._invoke_active = False
                 if owns_session and session is not None:
                     await session.post_run()
 
@@ -4634,10 +4650,11 @@ class DeepAgent(BaseAgent):
         stream_modes: Optional[List[StreamMode]] = None,
     ) -> AsyncIterator[Any]:
         """Yield subscribed channels while the turn lifecycle consumes the complete stream."""
-        async with aclosing(self._stream_with_context(inputs, session)) as chunks:
-            async for mode, chunk in chunks:
-                if stream_modes is None or mode in stream_modes:
-                    yield chunk
+        with self._invocation_guard():
+            async with aclosing(self._stream_with_context(inputs, session)) as chunks:
+                async for mode, chunk in chunks:
+                    if stream_modes is None or mode in stream_modes:
+                        yield chunk
 
     async def _stream_with_context(
         self,
@@ -4679,7 +4696,6 @@ class DeepAgent(BaseAgent):
             )
             proposal_succeeded = False
 
-            self._invoke_active = True
             try:
                 stream_result: Optional[Dict[str, Any]] = None
                 stream_output_parts: List[str] = []
@@ -4758,7 +4774,6 @@ class DeepAgent(BaseAgent):
                         proposal_binding.identity, result=proposal_result, succeeded=proposal_succeeded,
                     )
                     proposal_owner.reset(proposal_tokens)
-                self._invoke_active = False
                 if owns_session and session is not None:
                     await session.post_run()
 
