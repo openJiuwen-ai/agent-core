@@ -722,6 +722,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261221_1957_windows-managed-shell-launcher](core_runtime/B_20261221_1957_windows-managed-shell-launcher.md) | B | Windows 宿主启动器下受管 Shell 无法启动 | Asker9527 | 无独立 D：恢复现有受管 Shell 的进程树回收契约，无独立设计。 |
+| [B_20261229_1135_windows-bash-utf8-encoding](core_runtime/B_20261229_1135_windows-bash-utf8-encoding.md) | B | 中文 Windows 下 Bash 文件写成 GBK 且 UTF-8 输出乱码 | chenran0522 | 无独立 D：恢复本地 Shell 的 UTF-8 文件与输出行为，不改变公开接口，无独立设计。 |
 
 <a id="module-tests-unit_tests-agent-react_agent"></a>
 
