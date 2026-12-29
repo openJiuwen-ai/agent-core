@@ -12,11 +12,14 @@ def generate_key(
     *,
     verify_ssl: Optional[bool] = None,
     ssl_cert: Optional[str] = None,
+    api_mode: Optional[str] = None,
 ) -> str:
     parts = [api_key, api_base, model_provider]
     if verify_ssl is not None:
         parts.append(f"verify_ssl={verify_ssl}")
     if ssl_cert is not None:
         parts.append(f"ssl_cert={ssl_cert}")
+    if api_mode is not None:
+        parts.append(f"api_mode={getattr(api_mode, 'value', api_mode)}")
     combined = "".join(sorted(parts))
     return hashlib.sha256(combined.encode("utf-8")).hexdigest()

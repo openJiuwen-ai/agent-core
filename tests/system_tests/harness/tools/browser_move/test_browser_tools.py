@@ -150,6 +150,7 @@ async def _run_browser_tools_check(query: str, session_id: str) -> Dict[str, obj
             api_key=settings.api_key,
             api_base=settings.api_base,
             model_name=settings.model_name,
+            api_mode=settings.api_mode,
         )
         .configure_max_iterations(8)
         .configure_prompt_template(
