@@ -108,7 +108,8 @@ class BuildContext:
     moa: MoAConfig | None = None
     extension_bus: Any = None
 
-    def finalize_subagent_configs(self, configs: list[Any]) -> None:
+    @staticmethod
+    def finalize_subagent_configs(configs: list[Any]) -> None:
         """Allow a host to attach channel resources before runtime registration."""
 
     async def resolve_execution_environment(self) -> "ExecutionEnvironment":
