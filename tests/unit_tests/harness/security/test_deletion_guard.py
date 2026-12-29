@@ -77,6 +77,25 @@ def test_powershell_quoted_comma_list_asks(tmp_path) -> None:
     assert len(res.external_paths or []) == 2
 
 
+def test_unresolved_targets_ask() -> None:
+    # 目标放在变量里或来自管道时数量无法统计，不能按计数 0 放行。
+    guard = build_deletion_guard(_cfg(True, 1))
+    assert guard is not None
+    for command in (
+        "$d = 'C:/work'; $targets = @('59QXYG');\n"
+        "foreach($t in $targets){\n"
+        "$rd = Join-Path $d ('$R'+$t);\n"
+        "if(Test-Path $rd){ Remove-Item $rd -Recurse -Force }\n"
+        "}\n",
+        "Get-ChildItem 'C:/work' | Remove-Item -Recurse -Force",
+    ):
+        res = guard.evaluate("powershell", {"command": command})
+        assert res is not None, command
+        assert res.permission == PermissionLevel.ASK
+        assert res.matched_rule == "del_guard:batch_delete"
+        assert res.reason == "删除目标无法预先确定，无法确认删除数量是否达到阈值 1，需要确认"
+
+
 def test_non_shell_tool_returns_none(tmp_path) -> None:
     guard = build_deletion_guard(_cfg(True, 1))
     res = guard.evaluate("read_file", {"file_path": "a", "command": "rm -rf /"})

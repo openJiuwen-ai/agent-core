@@ -54,12 +54,14 @@ _FILE_ATTRIBUTE_REPARSE_POINT = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
 # 递归 / 强制标志只影响语义，不影响目标抽取；这里保留用于注释说明，不参与过滤。
 _RECURSIVE_FLAGS = frozenset({"-r", "-r", "-rf", "-fr", "-R", "--recursive", "-recurse", "/s"})
 
-# 拆分链式命令：`;`、`&&`、`||`、`|`、以及幂等断开用的换行。
+# 拆分链式命令：`;`、`&&`、`||`、`|`、代码块起始的 `{`、以及幂等断开用的换行。
 # 管道右侧同样是真实执行的命令，不切分会漏掉其中的删除目标。
-_SEGMENT_SPLIT_RE = re.compile(r"(?:\r?\n|&&|\|\||;|\|)")
+# 代码块（``if(...){ ... }``、``foreach(...){ ... }``）里的命令紧跟在 `{` 后面，
+# 在这里断开才能让它落在命令段首。``${var}`` 和文件名里的 `{` 后面不是空白，不受影响。
+_SEGMENT_SPLIT_RE = re.compile(r"(?:\r?\n|&&|\|\||;|\||\{(?=\s))")
 
-# 未展开变量外壳（例如 ``$x`` / ``${x}`` / ``%VAR%``）。
-_UNEXPANDED_VAR_RE = re.compile(r"\$(\w+|\{[^}]+\})|%\w+%")
+# 未展开变量外壳（例如 ``$x`` / ``${x}`` / ``%VAR%``）和命令替换 ``$(...)``。
+_UNEXPANDED_VAR_RE = re.compile(r"\$(\w+|\{[^}]+\}|\()|%\w+%")
 
 # ``'a','b'`` / ``"a","b"``：引号之间的逗号才是 PowerShell 列表分隔，引号内逗号不是。
 _QUOTED_LIST_GAP_RE = re.compile(r"""['"]\s*,\s*['"]""")
@@ -233,6 +235,17 @@ def _is_link_like(path: str | os.PathLike[str], info: os.stat_result | None = No
     return bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _is_unexpanded_variable(token: str) -> bool:
+    """操作数里是否有运行时才展开的内容。
+
+    单引号内两种 shell 都不做展开，``'$R59QXYG'``（回收站文件名）是字面路径。
+    """
+    text = token.strip()
+    if len(text) >= 2 and text.startswith("'") and text.endswith("'"):
+        return False
+    return bool(_UNEXPANDED_VAR_RE.search(text.strip('"').strip("'")))
+
+
 def _expand_target(raw: str, base: Path) -> list[Path]:
     """展开操作数：绝对/相对路径 + glob。返回实际存在的候选绝对路径。
 
@@ -240,8 +253,9 @@ def _expand_target(raw: str, base: Path) -> list[Path]:
     本体，把链接替换成目标会让计数对象和审批列表都变成另一个路径。带尾部分隔符
     的链接是例外，见下方分支注释。
     """
+    unexpanded = _is_unexpanded_variable(raw)
     raw = raw.strip().strip('"').strip("'")
-    if not raw or _UNEXPANDED_VAR_RE.search(raw):
+    if not raw or unexpanded:
         return []
     # 尾部分隔符会被 _absolute_path 的 normpath 抹掉，先记下语义：POSIX rm 与
     # PowerShell Remove-Item 对 ``link/`` 强制按目录解析并跟随链接，删除的是
@@ -334,7 +348,7 @@ def _extend_cwds(
     if len(operands) != 1:
         return
     raw = operands[0].strip().strip('"').strip("'")
-    if not raw or _UNEXPANDED_VAR_RE.search(raw):
+    if not raw or _is_unexpanded_variable(operands[0]):
         return
     for cwd in list(cwds):
         if len(cwds) >= _MAX_CWD_CANDIDATES:
@@ -356,8 +370,8 @@ def count_deletion_targets(
 
     Returns:
         ``(count, hit_paths)``：``count`` 为去重后的累计删除计数；``hit_paths``
-        为命中的顶层目标绝对路径（供审批展示）。无法可靠估算时返回 ``(0, [])``，
-        由调用方按 fail-open 处理。
+        为命中的顶层目标绝对路径（供审批展示）。删除目标无法静态确定时也返回
+        ``(0, [])``，调用方须用 :func:`unresolved_delete_targets` 把它与未达阈值区分开。
     """
     if not command or not isinstance(command, str):
         return 0, []
@@ -405,7 +419,35 @@ def count_deletion_targets(
     return count, hit_paths
 
 
-__all__ = ["count_deletion_targets", "_entry_cost"]
+def unresolved_delete_targets(command: str, shell_type: str) -> bool:
+    """命令中有删除语句的目标无法静态确定，实际删除数量未知。
+
+    目标是变量或命令替换，或者 PowerShell 删除命令不带路径、从管道读取目标时，
+    :func:`count_deletion_targets` 计为 0，这个 0 不代表删除数量低于阈值。
+    """
+    if not command or not isinstance(command, str):
+        return False
+    delete_cmds = _delete_cmds_for(shell_type)
+    powershell = (shell_type or "").strip().lower() in {"powershell", "pwsh", "ps"}
+    for segment in _segments(command):
+        tokens = _split_tokens(segment)
+        if not tokens:
+            continue
+        cmd0 = _basename_lower(tokens[0].strip('"').strip("'"))
+        if cmd0 not in delete_cmds:
+            continue
+        operands: list[str] = []
+        for token in tokens[1:]:
+            operands.extend(split_shell_operands(token, shell_type=shell_type, cmd0=cmd0))
+        # 操作数是变量，或 PowerShell 删除命令不带路径、从管道读取目标：数量未知。
+        if any(_is_unexpanded_variable(operand) for operand in operands) or (
+            not operands and (powershell or cmd0 in {"remove-item", "ri"})
+        ):
+            return True
+    return False
+
+
+__all__ = ["count_deletion_targets", "unresolved_delete_targets", "_entry_cost"]
 
 
 def _iter_flags_for_tests() -> Iterable[Any]:

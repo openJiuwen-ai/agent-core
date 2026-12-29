@@ -6,6 +6,7 @@
 达到阈值时，把本次调用抬升为 ASK（``del_guard:batch_delete``）。
 
 - 未达阈值 / 非删除命令 / 软删除关闭 → 返回 ``None``（不改变既有判定）。
+- 删除目标是变量或来自管道、数量无法预先统计 → 同样抬升为 ASK。
 - 解析失败 / 目标不可访问 → fail-open，返回 ``None`` 只告警，由既有规则兜底。
 """
 
@@ -17,6 +18,7 @@ from typing import Any, Callable
 
 from openjiuwen.harness.security.permission_engine.delguard.del_count import (
     count_deletion_targets,
+    unresolved_delete_targets,
 )
 from openjiuwen.harness.security.permission_engine.models import (
     PermissionLevel,
@@ -143,10 +145,19 @@ class DeletionGuard:
 
         try:
             count, hit_paths = count_deletion_targets(command, shell_type, workdir)
+            # 目标是变量或来自管道时数量未知，计数 0 不能当作未达阈值放行。
+            unresolved = count < threshold and unresolved_delete_targets(command, shell_type)
         except Exception:  # noqa: BLE001 - fail-open
             logger.warning("[DeletionGuard] count failed tool=%s", tool_name, exc_info=True)
             return None
 
+        if unresolved:
+            return PermissionResult(
+                permission=PermissionLevel.ASK,
+                matched_rule="del_guard:batch_delete",
+                reason=f"删除目标无法预先确定，无法确认删除数量是否达到阈值 {threshold}，需要确认",
+                external_paths=hit_paths or None,
+            )
         if count == 0:
             return None
         if count < threshold:
