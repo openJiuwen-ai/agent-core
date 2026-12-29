@@ -130,6 +130,69 @@ If a custom implementation raises, the agent logs it and falls back to the defau
 
 **str**, the model-facing text of the tool result.
 
+## Images in tool results
+
+A tool hands pictures to the model in `data["multimodal"]` of its `ToolOutput`. The agent shows each picture to the model with the call that made it. In Responses mode the picture is fitted to the provider's limits before it is sent (see `ResponsesModelClient` in the LLM API docs).
+
+### make_tool_image
+
+```python
+def make_tool_image(image: bytes | str, *, mime_type: str | None = None, source: str = "tool", source_path: str = "", keep_in_context: bool = True) -> dict
+```
+
+Build one image item for a tool result.
+
+**Parameters**:
+
+* **image** (bytes | str): The picture as raw bytes, base64 text, or a `data:image/...;base64,` URL. Whitespace in text, such as line breaks, is removed. An http(s) URL is refused: the tool downloads the picture itself.
+* **mime_type** (str, optional): The picture's type, such as `"image/png"`. Without it, bytes and base64 text are recognised by their first bytes (PNG, JPEG, GIF, WebP, BMP).
+* **source** (str): Who made the picture. The model reads `Image loaded from {source}: {source_path}`. Default value: `"tool"`.
+* **source_path** (str): What the picture is, such as a file path. Default value: `""`.
+* **keep_in_context** (bool): `False` shows the picture once: after the model has answered, later requests carry a short note in its place. Default value: `True`.
+
+**Returns**:
+
+**dict**, the item, with `type`, `source`, `source_path`, `mime_type`, `data_url` and, when `False`, `keep_in_context`.
+
+**Exceptions**:
+
+* **BaseError**: `TOOL_ATTACHMENT_INVALID` when the picture or its type can't be used.
+
+### tool_output_with_attachments
+
+```python
+def tool_output_with_attachments(content: str, attachments: Iterable[dict], *, success: bool = True, error: str | None = None, **data) -> ToolOutput
+```
+
+Build a tool result that carries attachments for the model.
+
+**Parameters**:
+
+* **content** (str): The text the model reads as the tool's result.
+* **attachments** (Iterable[dict]): Items from `make_tool_image`.
+* **success** (bool): Whether the call succeeded. Default value: `True`.
+* **error** (str, optional): The error text of a failed call. Default value: `None`.
+* **\*\*data**: More fields for `data`, for rails and hosts; the model doesn't read them.
+
+**Returns**:
+
+**ToolOutput**, whose `data` holds `content`, the extra fields and, when there are attachments, the `multimodal` list.
+
+**Exceptions**:
+
+* **BaseError**: `TOOL_ATTACHMENT_INVALID` when an attachment isn't an image item, or when `data` has a `multimodal` field.
+
+**Example**:
+
+```python
+from openjiuwen.core.foundation.tool import make_tool_image, tool_output_with_attachments
+
+async def invoke(self, inputs, **kwargs):
+    png = render_chart(inputs)  # bytes
+    image = make_tool_image(png, source="chart", source_path="sales.png")
+    return tool_output_with_attachments("Chart drawn.", [image])
+```
+
 ## Auth
 
 Tools are registered with SSL authentication and parameter authentication by default, and support custom registration of authentication methods. For details, please refer to [auth.md](./auth/auth.md).

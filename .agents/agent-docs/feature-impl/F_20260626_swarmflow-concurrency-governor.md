@@ -38,7 +38,7 @@ migration_sha256: 0ffcb44131c70b77f06fab259194de5b1d2ad12507c72c194e72c5dc9a91eb
 | 日期 | 2026-06-26 |
 | 范围 | `workflow/concurrency.py`、`workflow/engine/admission.py`、`workflow/engine/cap.py`、`workflow/engine/runtime.py`、`workflow/engine/primitives.py`、`workflow/engine/runner.py`、`workflow/tool_swarmflow.py`、`workflow/runner.py`、`workflow/backends/team_worker_backend.py`、`harness/async_tools.py`、`harness/native_harness.py`、`schema/blueprint.py`、`agent/agent_configurator.py`、`rails/team_context.py`、`rails/team_tool_rail.py`、`tools/tool_factory.py`、`agent/coordination/handlers/workflow.py`、`i18n.py`；jiuwenswarm `config_loader.py` |
 | 测试基线 | `tests/unit_tests/agent_teams/workflow/` 全量通过；`test_concurrency_governor.py` + `test_swarmflow_leader.py`（含 `test_invoke_release_ticket_when_launch_fails`、`test_swarmflow_tool_allows_up_to_max_workflows`）+ `test_async_tools.py` + `test_worker_backend.py` |
-| Refs | SDD-0008；延续 `F_35`（async 两段式）、`F_43`（pause/resume）、`F_44`（worker 命名演进） |
+| Refs | [SDD-0008](../designs/archive/D_20260622_swarmflow-concurrency-governor/design.md)；延续 `F_35`（async 两段式）、`F_43`（pause/resume）、`F_44`（worker 命名演进） |
 
 ## 背景
 

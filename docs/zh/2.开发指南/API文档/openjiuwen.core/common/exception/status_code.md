@@ -280,6 +280,7 @@
 | TOOL_STREAM_NOT_SUPPORTED | 182010 | 工具不支持流式。 | 使用invoke方法代替stream。 |
 | TOOL_INVOKE_NOT_SUPPORTED | 182011 | 工具不支持invoke。 | 检查工具实现。 |
 | TOOL_EXECUTION_ERROR | 182012 | 工具执行错误。 | 根据错误信息排查工具逻辑。 |
+| TOOL_ATTACHMENT_INVALID | 182013 | 工具结果附件（如图片）无效。 | 传入图片字节、base64 文本或 data URL，无法识别格式时传入 mime_type。 |
 | | **RESTful API (182100 - 182199)** | | |
 | TOOL_RESTFUL_API_CARD_CONFIG_INVALID | 182100 | RESTful API配置无效。 | 检查API配置参数。 |
 | TOOL_RESTFUL_API_EXECUTION_TIMEOUT | 182101 | RESTful API执行超时。 | 增加timeout参数。 |

@@ -31,6 +31,8 @@ migration_sha256: 07c70a00c7b5fdd4ce4a7a19007b03c0409ef9ac61fc2ef4318e77377612dc
 
 # Swarmflow run_id 隔离、缓存重建与双层 Budget
 
+[SDD-0027](../designs/archive/D_20260916_swarmflow-per-run-journal-wal-split/design.md) 记录了按 run 拆分 Journal/WAL 后对本文决策 2 的修订。
+
 让每次 swarmflow run 在 journal 缓存、token 账本两个维度上都按 `run_id` 隔离，并引入
 session 级 / workflow 级两层 budget，使撞顶后能否重试的语义落在事件层可区分。
 

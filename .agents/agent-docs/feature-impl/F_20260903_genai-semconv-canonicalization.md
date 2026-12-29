@@ -31,6 +31,8 @@ migration_sha256: 87437a66b9901266997d455bfb5e49f7963429dbdb840ce3365f071b780f74
 
 # GenAI Semantic Conventions 全链路统一
 
+后续的轨迹观测框架设计 [SDD-0022](../designs/proposals/D_20260915_trajectory-observability-framework/design.md) 引用了本文。
+
 ## 元信息
 
 | 项 | 值 |

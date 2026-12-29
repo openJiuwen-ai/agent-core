@@ -32,6 +32,8 @@ migration_sha256: 8cdac6ec188c4ec4cbbea7c1c6488f428fd58180a6c92413363127dd9b0ede
 
 # Swarmflow stop_all 与 progress script_path（team runtime binding 的 agent-core 侧）
 
+关于 `stop_all` 和 `script_path` 的跨仓调用链及快照投影限制，见 [SDD-0018](../designs/archive/D_20260905_swarmflow-team-runtime-binding/design.md) 第 12 节。
+
 ## 元信息
 
 | 项 | 值 |

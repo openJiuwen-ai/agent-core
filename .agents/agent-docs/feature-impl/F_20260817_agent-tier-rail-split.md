@@ -31,6 +31,8 @@ migration_sha256: e1f536599b6d44690257fbf41716cf458345cec8a5b57d914cbed3f5b93426
 
 # agent 层 span 与 team 增量拆成两个独立 rail
 
+后续的轨迹观测框架设计 [SDD-0022](../designs/proposals/D_20260915_trajectory-observability-framework/design.md) 引用了本文。
+
 ## 元信息
 
 | 项 | 值 |

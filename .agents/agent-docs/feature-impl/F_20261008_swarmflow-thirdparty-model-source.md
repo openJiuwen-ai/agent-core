@@ -31,6 +31,8 @@ migration_sha256: 1eaaa8f18eb775a00a763799b144476baddedf486bbd5ee57ad29601e7309c
 
 # Swarmflow 三方节点的模型来源解析（`model` / `builtin_model` / `effort`，无回退）
 
+[SDD-0021](../designs/proposals/D_20260918_swarmflow-toolsearch-and-thirdparty-agent/design.md) 在实现记录中引用了本文，涉及 v5/v6 的模型选择。
+
 ## 元信息
 
 | 项 | 值 |
