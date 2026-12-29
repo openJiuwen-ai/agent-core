@@ -34,7 +34,7 @@ Larger work can be **split into several scripts run in sequence** (start the nex
 - `script_path` (**available today**): path to a script file on disk. Best for scripts already on disk (`swarmskill-creator` output, or ones you iterate / resume repeatedly).
 - `name` (interface in place, execution coming): a saved / named workflow, resolved to a self-contained script.
 - `resume_id`: a prior run's run_id; on its own = resume, combined with `action` = runtime control (pause/resume/stop).
-- `args`: a **string** argument passed to the script's `run(args)` (e.g. a question, a target path). For structured input, `json.loads(args)` inside the script.
+- `args`: an **optional string** passed to the script's `run(args)` (e.g. a question or target path). When omitted on the first launch, it is `None`, so calling `args.strip()` raises `AttributeError`. Normalize it first with `topic = (args or "").strip()`; if you have a default `TOPIC`, use `topic = (args or "").strip() or TOPIC`. For structured input, check for missing or blank input before calling `json.loads(args)`.
 
 > **Pick a source by complexity**: for a simple task whose orchestration is obvious at a glance, **prefer inline `script`** and run it directly, or hand-write a minimal script file and use `script_path` — no need to involve `swarmskill-creator`. Only for complex work (multi-phase / multi-role / needing executable retry·degrade·budget constraints / meant to become a reusable skill) use the `swarmskill-creator` skill to author a script through its full develop-and-validate flow — **it produces a script file on disk, which you then run with `swarmflow(script_path=...)`** (don't re-inline the whole source into `script`).
 >
@@ -63,8 +63,9 @@ META = {
 }
 
 async def run(args):
+    topic = (args or "").strip()
     phase("Search")
-    hits = await agent(f"search: {args}", schema=HITS)
+    hits = await agent(f"search: {topic}", schema=HITS)
     return {"answer": ...}  # the structured result IS the return value, fed back automatically
 ```
 
