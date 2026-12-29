@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from typing import Optional
 
 from openjiuwen.core.common.logging import logger
-from openjiuwen.core.runner.drunner.dmessage_queue.dsubscription.response_collector import ResponseCollector
+from openjiuwen.core.runner.drunner.dmessage_queue.dsubscription.response_collector import (
+    DEFAULT_TTL,
+    UNLIMITED_TTL,
+    _UnlimitedTTL,
+    ResponseCollector,
+)
 from openjiuwen.core.runner.drunner.dmessage_queue.message import DmqResponseMessage
 from openjiuwen.core.runner.message_queue_base import MessageQueueBase, SubscriptionBase
 from openjiuwen.core.runner.runner_config import get_runner_config
@@ -64,8 +69,14 @@ class ReplyTopicSubscription():
         else:
             logger.info(f"[ReplyTopicSubscription] No collector for {key}, discard message")
 
-    async def register_collector(self, message_id: str, remote_id: str, request_id: Optional[str] = None,
-                                 ttl: float = None) -> ResponseCollector:
+    async def register_collector(
+            self,
+            message_id: str,
+            remote_id: str,
+            request_id: Optional[str] = None,
+            ttl: float | _UnlimitedTTL | None = DEFAULT_TTL,
+            idle_ttl: bool = False,
+    ) -> ResponseCollector:
         """注册 collector，用于等待对应返回"""
         if not self.is_active():
             raise asyncio.CancelledError("ReplyTopicSubscription was cancelled")
@@ -78,7 +89,7 @@ class ReplyTopicSubscription():
         if key in self.collectors:
             raise RuntimeError(f"[ReplyTopicSubscription] Collector already exists for {key}")
 
-        collector = ResponseCollector(message_id=message_id, receiver_id=remote_id, ttl=ttl)
+        collector = ResponseCollector(message_id=message_id, receiver_id=remote_id, ttl=ttl, idle_ttl=idle_ttl)
         await collector.start()
         self.collectors[key] = collector
         logger.info(f"[ReplyTopicSubscription] register collector for {key}")

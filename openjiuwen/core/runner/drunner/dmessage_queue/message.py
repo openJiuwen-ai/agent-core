@@ -33,6 +33,9 @@ class DmqRequestMessage(DmqMessage):
     receiver_id: str = ""
     enable_stream: bool = False
     expire_at: Optional[float] = None
+    # Total-duration deadline for non-stream requests; for stream requests the
+    # client leaves expire_at unset and provides an idle timeout instead.
+    stream_idle_timeout: Optional[float] = None
 
 
 class DmqResponseMessage(DmqMessage):

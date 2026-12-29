@@ -41,6 +41,7 @@ class MqServerAdapter:
         self.subscription: Optional[SubscriptionBase] = None
         self.active = False
         self._running_tasks: Dict[str, MessageTask] = {}
+        self._stream_idle_timers: Dict[str, tuple] = {}
         self._loop = asyncio.get_event_loop()
 
     def start(self):
@@ -82,13 +83,42 @@ class MqServerAdapter:
         self._running_tasks[msg_id] = MessageTask(message, task)
         task.add_done_callback(lambda t: self._cleanup_task(msg_id, t))
 
-        # Scheduled timeout cancellation
+        # Scheduled timeout cancellation:
+        # - non-stream requests / explicit expire_at: one-shot total deadline
+        # - stream requests: resettable idle timer, refreshed on each produced
+        #   chunk so active long streams survive while stalled/orphan tasks are
+        #   still bounded server-side even if the client cannot send STOP.
+        idle_timeout = message.stream_idle_timeout if message.enable_stream else None
         if delay is not None:
             timer = self._loop.call_later(delay, self._timeout_cancel, msg_id, task)
             task.add_done_callback(lambda _: timer.cancel())
+        elif idle_timeout is not None and idle_timeout > 0:
+            timer = self._loop.call_later(idle_timeout, self._timeout_cancel, msg_id, task)
+            task.add_done_callback(lambda _: timer.cancel())
+            self._stream_idle_timers[msg_id] = (idle_timeout, timer)
         logger.info(f"[{self.adapter_id}] Submitted task message_id={msg_id}")
 
+    def _refresh_stream_idle_timer(self, msg_id: str) -> None:
+        """Restart the idle timer for a stream task after producing a chunk."""
+        entry = self._stream_idle_timers.get(msg_id)
+        if entry is None:
+            return
+        idle_timeout, timer = entry
+        timer.cancel()
+        timer = self._loop.call_later(idle_timeout, self._timeout_cancel, msg_id,
+                                      self._running_tasks[msg_id].task)
+        self._stream_idle_timers[msg_id] = (idle_timeout, timer)
+
+    def _clear_stream_idle_timer(self, msg_id: str) -> None:
+        timers = getattr(self, "_stream_idle_timers", None)
+        if timers is None:
+            return
+        entry = timers.pop(msg_id, None)
+        if entry is not None:
+            entry[1].cancel()
+
     async def _process_message(self, message: DmqRequestMessage):
+        msg_id = message.message_id
         try:
             if message.enable_stream:
                 seq = 0
@@ -96,6 +126,7 @@ class MqServerAdapter:
                     resp = build_stream_response(message, self.adapter_id, chunk, seq, last=False)
                     await self.mq.produce_message(message.reply_topic, resp)
                     seq += 1
+                    self._refresh_stream_idle_timer(msg_id)
 
                 final_resp = build_final_response(message, self.adapter_id, seq)
                 await self.mq.produce_message(message.reply_topic, final_resp)
@@ -143,6 +174,7 @@ class MqServerAdapter:
         message, task = msg_task.message, msg_task.task
 
         logger.info(f"[{self.adapter_id}] Cancelling task {msg_id}")
+        self._clear_stream_idle_timer(msg_id)
         task.cancel()
         try:
             await task
@@ -174,6 +206,7 @@ class MqServerAdapter:
         registered = self._running_tasks.get(msg_id)
         if registered is not None and registered.task is task:
             self._running_tasks.pop(msg_id, None)
+            self._clear_stream_idle_timer(msg_id)
         if task.cancelled():
             logger.info(f"[{self.adapter_id}] Task {msg_id} cancelled (cleanup)")
             # Task.exception() raises CancelledError for a cancelled task; the
