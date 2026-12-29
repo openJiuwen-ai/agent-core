@@ -2,7 +2,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
-import codecs
 import locale
 import os
 import platform
@@ -17,6 +16,7 @@ import anyio
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.execution_environment import execution_environment_overlay
 from openjiuwen.core.sys_operation.local.utils import InvokeData, OperationUtils, StreamEvent, StreamEventType
 from openjiuwen.core.sys_operation.managed_shell import current_managed_shell, wait_for_cleanup
 from openjiuwen.core.sys_operation.local.windows_elevation import observed_launch
@@ -635,14 +635,10 @@ class ShellOperation(BaseShellOperation):
                     event_type=LogEventType.SYS_OP_ERROR,
                     metadata={"command": command[:200]},
                 )
-            if os.name == "nt":
-                system_encoding = self._detect_shell_encoding()
-                if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
-                    lang_encoding = self._get_lang_encoding(system_encoding)
-                    exec_env["LANG"] = f"C.{lang_encoding}"
+            self._use_utf8_locale(exec_env, environment)
             # Apply policy and sandbox checks to the original, unmodified command.
             launch = command
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+            encoding, fallback_encoding = self._output_encodings(options)
             if (options or {}).get("observe_windows_elevation"):
                 if os.name != "nt" or shell_type_enum not in (ShellType.AUTO, ShellType.POWERSHELL):
                     return _create_exec_cmd_err("Windows elevation requires PowerShell")
@@ -651,8 +647,10 @@ class ShellOperation(BaseShellOperation):
                     return _create_exec_cmd_err("Expected one literal Start-Process with explicit -Verb RunAs")
                 shell_type_enum = ShellType.POWERSHELL
                 # The observation script writes UTF-8 JSON, not the console code page.
-                encoding = "utf-8"
+                encoding, fallback_encoding = "utf-8", None
             managed = current_managed_shell(self)
+            if managed is not None:
+                managed.fallback_encoding = fallback_encoding
             proc = await self._create_subprocess(launch, actual_cwd, exec_env, shell_type=shell_type_enum)
             if managed is not None:
                 try:
@@ -669,7 +667,8 @@ class ShellOperation(BaseShellOperation):
             else:
                 track_sid = _track_shell_process(proc)
                 try:
-                    process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
+                    process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout,
+                                                                    fallback_encoding=fallback_encoding)
                     invoke_data = await process_handler.invoke()
                 except BaseException:
                     terminate_shell_process(proc)
@@ -810,20 +809,16 @@ class ShellOperation(BaseShellOperation):
                     event_type=LogEventType.SYS_OP_ERROR,
                     metadata={"command": command[:200]},
                 )
-            if os.name == "nt":
-                system_encoding = self._detect_shell_encoding()
-                if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
-                    lang_encoding = self._get_lang_encoding(system_encoding)
-                    exec_env["LANG"] = f"C.{lang_encoding}"
+            self._use_utf8_locale(exec_env, environment)
             process = await self._create_subprocess(
                 command, actual_cwd, exec_env, shell_type=shell_type_enum, stream=True,
             )
             track_sid = _track_shell_process(process)
 
             chunk_size = (options or {}).get("chunk_size", 1024)
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+            encoding, fallback_encoding = self._output_encodings(options)
             process_handler = OperationUtils.create_handler(process=process, chunk_size=chunk_size, encoding=encoding,
-                                                            timeout=timeout)
+                                                            timeout=timeout, fallback_encoding=fallback_encoding)
 
             def _stream_event_trans(stream_event_data: StreamEvent, data_idx: int) -> Optional[ExecuteCmdStreamResult]:
                 """Transform raw StreamEvent to structured ExecuteCmdStreamResult"""
@@ -985,13 +980,15 @@ class ShellOperation(BaseShellOperation):
                 )
 
             exec_env = OperationUtils.prepare_environment(environment)
+            self._use_utf8_locale(exec_env, environment)
             process = await self._create_subprocess(
                 command, actual_cwd, exec_env, shell_type=shell_type_enum, background=True
             )
             track_sid = _track_shell_process(process)
 
             receipt = SHELL_PROCESS_REGISTRY.background_receipt(process)
-            process_handler = OperationUtils.create_handler(process=process)
+            _, fallback_encoding = self._output_encodings(None)
+            process_handler = OperationUtils.create_handler(process=process, fallback_encoding=fallback_encoding)
             try:
                 pid, err = await process_handler.background(grace=grace)
             except BaseException:
@@ -1270,28 +1267,35 @@ class ShellOperation(BaseShellOperation):
         return wrapper(command) if wrapper else command
 
     @staticmethod
-    def _detect_shell_encoding() -> str:
-        """Detect the shell output encoding for the current system.
-        """
+    def _use_utf8_locale(exec_env: Dict[str, str], environment: dict[str, str | None] | None) -> None:
+        """Make Git Bash read arguments and write files as UTF-8 on Windows.
 
-        try:
-            encoding = locale.getpreferredencoding(False)
-            return encoding if encoding else "utf-8"
-        except Exception:
-            return "utf-8"
+        Git Bash re-encodes the command line with the locale's charset, so a code
+        page locale would store heredoc text in that code page. Locale variables
+        set by the caller are kept; inherited ones only if they are UTF-8.
+        """
+        if os.name != "nt":
+            return
+        explicit = {key.upper() for key in execution_environment_overlay(environment)}
+        for name in ("LC_ALL", "LC_CTYPE", "LANG"):
+            charset = exec_env.get(name, "").partition(".")[2].partition("@")[0]
+            if name not in explicit and charset.lower() not in ("utf-8", "utf8"):
+                exec_env.pop(name, None)
+        if "LANG" not in explicit:
+            exec_env.setdefault("LANG", "C.UTF-8")
 
     @staticmethod
-    def _get_lang_encoding(encoding: str) -> str:
-        """Convert encoding name to LANG-style encoding name using Python's codec registry.
+    def _output_encodings(options: Optional[Dict[str, Any]]) -> tuple[str, str | None]:
+        """Return the output encoding and the fallback for lines that are not valid in it.
 
-        Args:
-            encoding: Python encoding name (e.g., 'cp936', 'gbk', 'utf-8')
-
-        Returns:
-            LANG-style encoding name (e.g., 'GBK', 'UTF-8')
+        An encoding requested by the caller is used as is. Otherwise Windows output
+        is UTF-8 with the system code page as fallback, because native programs
+        ignore the UTF-8 locale.
         """
-        try:
-            info = codecs.lookup(encoding)
-            return info.name.upper()
-        except LookupError:
-            return encoding.upper()
+        requested = (options or {}).get("encoding")
+        if requested:
+            return requested, None
+        if os.name == "nt":
+            # Unlike getpreferredencoding(), this ignores Python's own UTF-8 mode.
+            return "utf-8", locale.getencoding()
+        return locale.getpreferredencoding(False) or "utf-8", None
