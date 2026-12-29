@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm import (
     AssistantMessageChunk,
@@ -1496,3 +1497,17 @@ async def test_affinity_stream_error_does_not_report_unused_sdk_client() -> None
     assert context["output_emitted"] is True
     assert context["shared_client"] is False
     assert context["client_id"] is None
+
+
+def test_empty_model_raises_model_config_error():
+    client = _make_client()
+    client.model_config = ModelRequestConfig(model="")
+
+    with pytest.raises(BaseError, match="The model cannot be None") as exc_info:
+        client._build_request_params(
+            messages="hello", tools=None, temperature=None, top_p=None,
+            model=None, stop=None, max_tokens=None, stream=False,
+        )
+
+    assert exc_info.value.status is StatusCode.MODEL_CONFIG_ERROR
+    assert exc_info.value.code == 181003
