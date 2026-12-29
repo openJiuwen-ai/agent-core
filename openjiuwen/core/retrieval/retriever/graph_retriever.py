@@ -19,19 +19,8 @@ from openjiuwen.core.foundation.store.query import QueryExpr
 from openjiuwen.core.retrieval.common.retrieval_result import RetrievalResult
 from openjiuwen.core.retrieval.common.triple_beam import TripleBeam
 from openjiuwen.core.retrieval.retriever.base import Retriever
+from openjiuwen.core.retrieval.utils.filter_expr import as_chroma_where, build_milvus_filter_expr
 from openjiuwen.core.retrieval.utils.fusion import rrf_fusion
-
-
-def _as_chroma_where(filters: dict) -> dict:
-    """Translate a dict filter into a Chroma ``where`` clause matching ChromaVectorStore."""
-    if not filters:
-        return {}
-    if any(str(key).startswith("$") for key in filters):
-        return dict(filters)
-    clauses = [{str(key): value} for key, value in filters.items()]
-    if len(clauses) == 1:
-        return clauses[0]
-    return {"$and": clauses}
 
 
 def _build_chroma_chunk_query(chunk_id: str, filters: Optional[Any] = None) -> Optional[Dict[str, Any]]:
@@ -40,7 +29,7 @@ def _build_chroma_chunk_query(chunk_id: str, filters: Optional[Any] = None) -> O
     if filters is None:
         return {"where": chunk_where}
     if isinstance(filters, dict):
-        extra_where = _as_chroma_where(filters)
+        extra_where = as_chroma_where(filters)
         where_expr = {"$and": [chunk_where, extra_where]} if extra_where else chunk_where
         return {"where": where_expr}
     if isinstance(filters, QueryExpr):
@@ -58,13 +47,9 @@ def _build_milvus_chunk_filter(chunk_id: str, filters: Optional[Any] = None) -> 
     if filters is None:
         return base_expr
     if isinstance(filters, dict):
-        filter_parts = [
-            f"{key} == {QueryExpr.sanitize_str(value)}" if isinstance(value, str) else f"{key} == {value}"
-            for key, value in filters.items()
-        ]
-        if not filter_parts:
+        extra_expr = build_milvus_filter_expr(filters)
+        if not extra_expr:
             return base_expr
-        extra_expr = " && ".join(filter_parts)
         return f"({base_expr}) && ({extra_expr})"
     if isinstance(filters, QueryExpr):
         extra_expr = filters.to_expr("milvus")

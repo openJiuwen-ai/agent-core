@@ -26,20 +26,9 @@ from openjiuwen.core.foundation.store.vector.utils import (
 from openjiuwen.core.foundation.store.vector_fields.chroma_fields import ChromaVectorField
 from openjiuwen.core.retrieval.common.config import VectorStoreConfig
 from openjiuwen.core.retrieval.common.retrieval_result import RetrievalResult, SearchResult
+from openjiuwen.core.retrieval.utils.filter_expr import as_chroma_where as _as_chroma_where
 from openjiuwen.core.retrieval.utils.fusion import rrf_fusion
 from openjiuwen.core.retrieval.vector_store.base import VectorStore
-
-
-def _as_chroma_where(filters: dict) -> dict:
-    """Chroma ``where`` allows one top-level operator. AND multiple equalities."""
-    if not filters:
-        return {}
-    if any(str(key).startswith("$") for key in filters):
-        return dict(filters)
-    clauses = [{str(key): value} for key, value in filters.items()]
-    if len(clauses) == 1:
-        return clauses[0]
-    return {"$and": clauses}
 
 
 class ChromaVectorStore(VectorStore):
