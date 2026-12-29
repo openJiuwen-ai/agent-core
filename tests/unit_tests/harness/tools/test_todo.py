@@ -537,7 +537,7 @@ async def test_todo_honors_local_sys_operation_path_restrictions(tmp_path):
 
 @pytest.mark.usefixtures("close_todo_storage_locks")
 @pytest.mark.asyncio
-async def test_sandbox_task_planning_registration_snapshot_and_status_sync(sandbox_todo_store):
+async def test_sandbox_todo_snapshot_is_independent_of_task_plan(sandbox_todo_store):
     from unittest.mock import AsyncMock
     from openjiuwen.core.single_agent.schema.agent_card import AgentCard
     from openjiuwen.harness.deep_agent import DeepAgent
@@ -570,7 +570,7 @@ async def test_sandbox_task_planning_registration_snapshot_and_status_sync(sandb
         await rail._publish_todo_snapshot(ctx)
         snapshot = json.loads(manager.add_section.await_args.kwargs["content"])
         assert snapshot == await tool.load_snapshot("session")
-        assert snapshot["todos"][0]["status"] == "completed"
+        assert snapshot["todos"][0]["status"] == "pending"
         assert gateway.files
         assert all(params["path"].startswith("/sandbox/todos/") for _method, params in gateway.calls)
     finally:

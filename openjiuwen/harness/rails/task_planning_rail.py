@@ -39,10 +39,6 @@ STEP_TODO_SNAPSHOT_KEY = "__step_todo_snapshot__"
 class TaskPlanningRail(DeepAgentRail):
     """Rail that registers todo tools on the agent.
 
-    After the first task-loop iteration, bridges the
-    LLM-created todo list into a ``TaskPlan`` so the
-    outer loop can schedule subsequent steps.
-
     Attributes:
         priority: Execution priority (90 = high).
     """
@@ -297,10 +293,6 @@ class TaskPlanningRail(DeepAgentRail):
         if session_id in self._tool_call_counts:
             del self._tool_call_counts[session_id]
 
-    async def after_task_iteration(self, ctx: AgentCallbackContext) -> None:
-        """Sync todo list from task_plan after each iteration."""
-        await self._sync_todos_from_plan(ctx)
-
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         """Align todo.json with the last persisted step before a resume."""
         if ctx.session is None:
@@ -447,35 +439,6 @@ class TaskPlanningRail(DeepAgentRail):
             if todo.status == TodoStatus.IN_PROGRESS:
                 return todo.selected_model_id
         return None
-
-    async def _sync_todos_from_plan(self, ctx: AgentCallbackContext) -> None:
-        """Sync Todo file statuses from current TaskPlan.
-
-        This keeps todo persistence and task-plan status aligned.
-        Without this sync, a task can be marked completed in
-        TaskPlan while still being ``in_progress`` in todo file,
-        which later causes todo validation conflicts.
-        """
-        if ctx.session is None:
-            return
-
-        state = ctx.agent.load_state(ctx.session)  # type: ignore[attr-defined]
-        plan = state.task_plan
-        if plan is None or len(plan.tasks) == 0:
-            return
-
-        tool = self._find_todo_tool()
-        if tool is None:
-            return
-
-        session_id = ctx.session.get_session_id()
-
-        statuses = {task.id: task.status for task in plan.tasks}
-        try:
-            await tool.sync_statuses(session_id, statuses)
-            self._todos_cache.pop(session_id, None)
-        except (OSError, ValueError) as exc:
-            logger.warning("TaskPlanningRail: failed to sync todo statuses: %s", exc)
 
     def _find_todo_tool(self) -> TodoWriteTool | None:
         """Return the registered todo writer."""

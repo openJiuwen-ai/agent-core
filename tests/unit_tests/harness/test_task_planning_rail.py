@@ -133,7 +133,7 @@ def test_priority_is_90() -> None:
 
 
 # ================================================================
-# after_task_iteration bridge tests
+# Rail helpers
 # ================================================================
 
 
@@ -168,184 +168,18 @@ def _make_todos(
 
 
 @pytest.mark.asyncio
-async def test_after_task_iteration_bridges_todos() -> None:
-    """_sync_todos_from_plan syncs TaskPlan status to todo file."""
+async def test_task_plan_does_not_overwrite_todos() -> None:
     rail = _make_rail()
-    agent = _make_agent(workspace="/tmp/ws")
-    rail.init(agent)
-
-    task_id_a = "task-id-a"
-    task_id_b = "task-id-b"
-    task_id_c = "task-id-c"
-
-    todos = [
-        TodoItem(id=task_id_a, content="task-a", activeForm="Executing task-a", description="", status=TodoStatus.PENDING),
-        TodoItem(id=task_id_b, content="task-b", activeForm="Executing task-b", description="", status=TodoStatus.PENDING),
-        TodoItem(id=task_id_c, content="task-c", activeForm="Executing task-c", description="", status=TodoStatus.PENDING),
-    ]
-
-    plan_tasks = [
-        TodoItem(id=task_id_a, content="task-a", activeForm="Executing task-a", description="", status=TodoStatus.IN_PROGRESS),
-        TodoItem(id=task_id_b, content="task-b", activeForm="Executing task-b", description="", status=TodoStatus.PENDING),
-        TodoItem(id=task_id_c, content="task-c", activeForm="Executing task-c", description="", status=TodoStatus.PENDING),
-    ]
-
-    plan = TaskPlan(goal="test", tasks=plan_tasks)
-    state = DeepAgentState(iteration=1, task_plan=plan)
-    ctx = _make_ctx(session=MagicMock())
-    ctx.session.get_session_id.return_value = "sess-1"
-    ctx.agent.load_state.return_value = state
-
+    rail.init(_make_agent(workspace="/tmp/ws"))
     tool = rail._find_todo_tool()
-    assert tool is not None
-    tool.load_todos = AsyncMock(return_value=todos)
     tool.sync_statuses = AsyncMock()
-
-    await rail.after_task_iteration(ctx)
-
-    tool.sync_statuses.assert_awaited_once_with("sess-1", {task.id: task.status for task in plan_tasks})
-
-
-@pytest.mark.asyncio
-async def test_after_task_iteration_syncs_todo_status_from_plan() -> None:
-    """Todos status is synced from TaskPlan on each iteration."""
-    rail = _make_rail()
-    agent = _make_agent(workspace="/tmp/ws")
-    rail.init(agent)
-
-    task_id_a = "task-id-a"
-    task_id_b = "task-id-b"
-
-    todos = [
-        TodoItem(id=task_id_a, content="task-a", activeForm="Executing task-a", description="", status=TodoStatus.IN_PROGRESS),
-        TodoItem(id=task_id_b, content="task-b", activeForm="Executing task-b", description="", status=TodoStatus.PENDING),
-    ]
-
-    plan_tasks = [
-        TodoItem(id=task_id_a, content="task-a", activeForm="Executing task-a", description="", status=TodoStatus.COMPLETED),
-        TodoItem(id=task_id_b, content="task-b", activeForm="Executing task-b", description="", status=TodoStatus.PENDING),
-    ]
-
-    plan = TaskPlan(goal="test", tasks=plan_tasks)
-    state = DeepAgentState(iteration=2, task_plan=plan)
     ctx = _make_ctx(session=MagicMock())
-    ctx.session.get_session_id.return_value = "sess-sync-1"
-    ctx.agent.load_state.return_value = state
-
-    tool = rail._find_todo_tool()
-    assert tool is not None
-    tool.load_todos = AsyncMock(return_value=todos)
-    tool.sync_statuses = AsyncMock()
+    plan = TaskPlan(goal="test", tasks=_make_todos([("task", TodoStatus.COMPLETED)]))
+    ctx.agent.load_state.return_value = DeepAgentState(iteration=2, task_plan=plan)
 
     await rail.after_task_iteration(ctx)
 
-    tool.sync_statuses.assert_awaited_once_with("sess-sync-1", {task.id: task.status for task in plan_tasks})
-
-
-@pytest.mark.asyncio
-async def test_bridge_skips_when_plan_exists() -> None:
-    """Existing plan with no pending tasks -> no overwrite."""
-    rail = _make_rail()
-    agent = _make_agent(workspace="/tmp/ws")
-    rail.init(agent)
-
-    existing_todos = _make_todos([
-        ("old-task", TodoStatus.COMPLETED),
-    ])
-    existing_plan = TaskPlan(goal="existing", tasks=existing_todos)
-    state = DeepAgentState(iteration=1, task_plan=existing_plan)
-
-    ctx = _make_ctx(session=MagicMock())
-    ctx.session.get_session_id.return_value = "sess-2"
-    ctx.agent.load_state.return_value = state
-
-    tool = rail._find_todo_tool()
-    assert tool is not None
-    tool.load_todos = AsyncMock(return_value=existing_todos)
-    tool.sync_statuses = AsyncMock()
-
-    await rail.after_task_iteration(ctx)
-
-    # No save_state called since no pending tasks and plan already exists
-    assert state.task_plan is existing_plan
-
-
-@pytest.mark.asyncio
-async def test_bridge_skips_when_no_todos() -> None:
-    """No todo file -> no crash, no plan."""
-    rail = _make_rail()
-    agent = _make_agent(workspace="/tmp/ws")
-    rail.init(agent)
-
-    state = DeepAgentState(iteration=1)
-    ctx = _make_ctx(session=MagicMock())
-    ctx.session.get_session_id.return_value = "sess-3"
-    ctx.agent.load_state.return_value = state
-
-    tool = rail._find_todo_tool()
-    assert tool is not None
-    tool.load_todos = AsyncMock(
-        side_effect=Exception("file not found")
-    )
-
-    await rail.after_task_iteration(ctx)
-
-    assert state.task_plan is None
-
-
-@pytest.mark.asyncio
-async def test_bridge_skips_when_no_session() -> None:
-    """ctx.session is None -> early return, no crash."""
-    rail = _make_rail()
-    agent = _make_agent(workspace="/tmp/ws")
-    rail.init(agent)
-
-    ctx = _make_ctx(session=None)
-
-    await rail.after_task_iteration(ctx)
-
-
-@pytest.mark.asyncio
-async def test_bridge_skips_when_no_pending() -> None:
-    """All COMPLETED/IN_PROGRESS with existing plan -> no overwrite."""
-    rail = _make_rail()
-    agent = _make_agent(workspace="/tmp/ws")
-    rail.init(agent)
-
-    todos = _make_todos([
-        ("done-a", TodoStatus.COMPLETED),
-        ("done-b", TodoStatus.IN_PROGRESS),
-    ])
-    # Pre-existing plan with no pending tasks
-    existing_plan = TaskPlan(goal="existing", tasks=todos)
-    state = DeepAgentState(iteration=1, task_plan=existing_plan)
-    ctx = _make_ctx(session=MagicMock())
-    ctx.session.get_session_id.return_value = "sess-5"
-    ctx.agent.load_state.return_value = state
-
-    tool = rail._find_todo_tool()
-    assert tool is not None
-    tool.load_todos = AsyncMock(return_value=todos)
-
-    await rail.after_task_iteration(ctx)
-
-    # Plan not overwritten since no pending tasks and plan already exists
-    assert state.task_plan is existing_plan
-
-
-@pytest.mark.asyncio
-async def test_bridge_skips_when_no_tools() -> None:
-    """self.tools is None -> no crash."""
-    rail = _make_rail()
-
-    state = DeepAgentState(iteration=1)
-    ctx = _make_ctx(session=MagicMock())
-    ctx.session.get_session_id.return_value = "sess-6"
-    ctx.agent.load_state.return_value = state
-
-    await rail.after_task_iteration(ctx)
-
-    assert state.task_plan is None
+    tool.sync_statuses.assert_not_awaited()
 
 
 # ================================================================
