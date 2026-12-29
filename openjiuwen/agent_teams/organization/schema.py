@@ -339,6 +339,28 @@ class OrgTeamPlacementRecord(OrgTeamPlacement, table=True):
     team_id: str = SQLField(primary_key=True)
 
 
+class OrgTurnRoute(SQLModel, table=True):
+    """Routing metadata only. The running coroutine belongs to the assigned node."""
+
+    __tablename__ = "org_turn_route"
+    __table_args__ = (
+        Index("ix_org_turn_interaction", "session_id", "interaction_id"),
+        Index("ix_org_turn_active", "session_id", "team_id", "status"),
+    )
+
+    session_id: str = SQLField(primary_key=True)
+    organization_id: str = SQLField(primary_key=True, foreign_key="org_info.organization_id", ondelete="CASCADE")
+    team_id: str = SQLField(primary_key=True)
+    turn_request_id: str = SQLField(primary_key=True)
+    node_id: str
+    source: str
+    status: str = "running"
+    interaction_id: str = ""
+    interrupt_id: str = ""
+    sequence: int = 0
+    history_sequence: int = -1
+
+
 class OrgTaskRecord(SQLModel, table=True):
     __tablename__ = "org_task"
     __table_args__ = (
@@ -478,7 +500,7 @@ def default_root_aggregation(task_id: str) -> OrgTaskAggregationConfig:
 
 def org_static_tables(*, shared: bool = False) -> list[Table]:
     """Return organization static tables from the global SQLModel registry."""
-    names = (*ORG_STATIC_TABLE_NAMES, "org_team_placement") if shared else ORG_STATIC_TABLE_NAMES
+    names = (*ORG_STATIC_TABLE_NAMES, "org_team_placement", "org_turn_route") if shared else ORG_STATIC_TABLE_NAMES
     return [table for name, table in SQLModel.metadata.tables.items() if name in names]
 
 
@@ -523,6 +545,7 @@ __all__ = [
     "OrgTeamPlacementRecord",
     "OrgTeamPlacementSource",
     "OrgTeamPlacementState",
+    "OrgTurnRoute",
     "default_root_aggregation",
     "org_static_tables",
 ]
