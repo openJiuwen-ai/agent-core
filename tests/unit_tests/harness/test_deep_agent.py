@@ -537,6 +537,73 @@ async def test_invoke_task_loop_requires_session() -> None:
         await agent.invoke("no_session")
 
 
+async def _assert_overlap_rejected(agent: DeepAgent, session: Session, stream: bool) -> None:
+    with pytest.raises(BaseError, match="already active") as error:
+        if stream:
+            await asyncio.wait_for(anext(agent.stream("second", session)), timeout=2)
+        else:
+            await asyncio.wait_for(agent.invoke("second", session), timeout=2)
+    assert error.value.status is StatusCode.DEEPAGENT_RUNTIME_ERROR
+    assert agent.is_invoke_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_session", [True, False])
+@pytest.mark.parametrize("second_stream", [False, True])
+async def test_task_loop_rejects_overlap_without_disturbing_owner(same_session: bool, second_stream: bool) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    inner = FakeReactAgent()
+    agent.set_react_agent(inner, initialized=True)
+    session = Session(session_id="owner")
+    other = session if same_session else Session(session_id="other")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_invoke(inputs: dict, session: Session, **kwargs: Any) -> dict:
+        started.set()
+        await release.wait()
+        return await FakeReactAgent.invoke(inner, inputs, session)
+
+    with patch.object(inner, "invoke", blocked_invoke):
+        first = asyncio.create_task(agent.invoke("first", session))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await _assert_overlap_rejected(agent, other, second_stream)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(first, timeout=5)
+
+    assert result["output"] == "echo:first"
+    assert not agent.is_invoke_active
+    assert (await agent.invoke("retry", other))["output"] == "echo:retry"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_stream", [False, True])
+async def test_stream_blocks_overlap_during_initialization_and_releases_on_cancel(second_stream: bool) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    agent.set_react_agent(FakeReactAgent(), initialized=True)
+    session = Session(session_id="stream-owner")
+    started = asyncio.Event()
+
+    async def initialize() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch.object(agent, "_ensure_initialized", initialize):
+        first = asyncio.create_task(anext(agent.stream("first", session)))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await _assert_overlap_rejected(agent, session, second_stream)
+        finally:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+    assert not agent.is_invoke_active
+    assert (await agent.invoke("retry", session))["output"] == "echo:retry"
+
+
 @pytest.mark.asyncio
 async def test_invoke_task_loop_delegates_to_event_queue() -> None:
     agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
