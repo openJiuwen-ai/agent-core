@@ -459,9 +459,7 @@ async def test_search_tool_normalizes_missing_created_at_to_empty_string():
     provider._client = fake
     await provider.initialize(session_id="search-session")
 
-    data = json.loads(
-        await provider.handle_tool_call("external_memory_search", {"query": "x"})
-    )
+    data = json.loads(await provider.handle_tool_call("external_memory_search", {"query": "x"}))
     assert data["results"][0]["created_at"] == ""
 
 
@@ -805,3 +803,68 @@ async def test_sync_turn_disabled_is_noop():
     # initialize 的建会话调用不被回滚；sync_turn 不产生任何新调用
     assert fake.session_call == session_call_after_init
     assert fake.message_call is None
+
+
+# ---------------------------------------------------------------- capability probing (PR #4844 review)
+
+
+@pytest.mark.asyncio
+async def test_search_tool_tolerates_old_sdk_dataclass_without_optional_fields(monkeypatch):
+    """Old SDK (0.1.6): MemorySearchFilter lacks rerank/only_actived — search must not raise TypeError."""
+    config_module = sys.modules["agentarts.sdk.memory.inner.config"]
+
+    @dataclass
+    class OldSdkFilter:
+        query: str | None = None
+        strategy_type: str | None = None
+        actor_id: str | None = None
+        start_time: int | None = None
+        end_time: int | None = None
+        top_k: int | None = None
+        min_score: float | None = None
+
+    monkeypatch.setattr(config_module, "MemorySearchFilter", OldSdkFilter)
+
+    provider = AgentArtsMemoryProvider(api_key="k", space_id="space", actor_id="u1")
+    fake = FakeAgentArtsClient()
+    provider._client = fake
+
+    data = json.loads(
+        await provider.handle_tool_call(
+            "external_memory_search",
+            {"query": "x", "only_actived": True, "strategy_type": "semantic"},
+        )
+    )
+    assert data["count"] == 1
+    filters = fake.search_calls[-1]["filters"]
+    assert isinstance(filters, OldSdkFilter)
+    assert filters.query == "x"
+    assert filters.actor_id == "u1"
+    assert "rerank" not in vars(filters)  # capability-probed out
+    assert "only_actived" not in vars(filters)
+
+
+@pytest.mark.asyncio
+async def test_search_tool_probes_plain_class_constructor_capabilities(monkeypatch):
+    """Non-dataclass filter (e.g. an OfficeAce-style fake): probe the constructor, not dataclasses.fields."""
+    config_module = sys.modules["agentarts.sdk.memory.inner.config"]
+
+    class PlainKwargsFilter:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    monkeypatch.setattr(config_module, "MemorySearchFilter", PlainKwargsFilter)
+
+    provider = AgentArtsMemoryProvider(api_key="k", space_id="space")
+    fake = FakeAgentArtsClient()
+    provider._client = fake
+
+    await provider.handle_tool_call(
+        "external_memory_search",
+        {"query": "x", "only_actived": True, "user_id": "call-user", "start_time": 1},
+    )
+    kwargs = fake.search_calls[-1]["filters"].kwargs
+    assert kwargs["query"] == "x"
+    assert kwargs["only_actived"] is True  # **kwargs accepts options: pre-review passthrough behavior
+    assert kwargs["rerank"] is False
+    assert kwargs["start_time"] == 1  # **kwargs forwards probed optional names verbatim

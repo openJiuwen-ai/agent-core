@@ -40,14 +40,13 @@ from openjiuwen.core.session.checkpointer.jsonl.checkpointer import (
     DEFAULT_IDLE_TIMEOUT_SECONDS,
     DEFAULT_MAX_OPEN_HANDLES,
     JsonlCheckpointer,
-    _Entity,
-    _agent_key,
     _probe_live_entities,
-    _replay,
 )
 from openjiuwen.core.session.checkpointer.jsonl.engine import (
     DEFAULT_MAX_SEGMENT_BYTES,
     DEFAULT_MAX_SEGMENT_EVENTS,
+    RecoverResult,
+    SingleSessionJsonlEngine,
 )
 from openjiuwen.core.session.checkpointer.jsonl.path_security import validate_session_id
 from openjiuwen.core.session.checkpointer.base import SESSION_NAMESPACE_AGENT
@@ -232,35 +231,19 @@ class AgentArtsCheckpointer(JsonlCheckpointer):
             part_limit=opts.part_limit,
         )
 
-    async def _ensure_loaded(self, handle) -> None:
-        """Remote recovery: dispatch to this engine's async ``read_and_recover``.
+    async def _recover_engine(
+        self, session_id: str, create_engine: Callable[[], SingleSessionJsonlEngine]
+    ) -> RecoverResult:
+        """Read and recover the remote log through the async client.
 
-        The jsonl base class (since the startup-perf rework) hard-dispatches
+        The jsonl base class dispatches recovery through
         ``SingleSessionJsonlEngine.recover_new`` → ``_open_and_recover_sync``,
         which assumes a local file lock (``self._file_lock``) that the remote
-        engine does not have. Override to keep the pre-rework polymorphic
+        engine does not have. Override to keep the polymorphic
         ``engine.read_and_recover()`` call; remote recovery is already async,
         so there is no worker round trip to save.
         """
-        if handle.loaded:
-            return
-        try:
-            # Lazy engine creation mirrors the base flow: recover before this
-            # point the handle has no engine attached yet.
-            engine = handle.engine if handle._engine is not None else handle.create_engine(self._new_engine)
-            result = await engine.read_and_recover()
-            handle.entities = _replay(result.records)
-            # Apply any begin_agent_steps() calls recorded before this session was loaded.
-            pending_agents = [aid for sid, aid in self._pending_active if sid == handle.session_id]
-            for aid in pending_agents:
-                self._pending_active.discard((handle.session_id, aid))
-                entity = handle.entities.setdefault(_agent_key(aid), _Entity())
-                entity.resume = None
-                entity.status = "active"
-            handle.loaded = True
-        except BaseException:
-            await self._retire(handle)
-            raise
+        return await create_engine().read_and_recover()
 
     # ------------------------------------------------------------------ session level
 
