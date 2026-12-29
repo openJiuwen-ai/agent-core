@@ -5,6 +5,7 @@ import asyncio
 import datetime
 from datetime import timezone
 from typing import Dict, List, Any, AsyncIterator, Optional, Callable
+from uuid import uuid4
 
 from openjiuwen.core.common.constants.enums import ControllerType
 from openjiuwen.core.runner import Runner
@@ -67,6 +68,19 @@ def _memory_log_task_exception(task: asyncio.Task) -> None:
         logger.warning("add memory task: [%s] cancelled", task_name)
     except Exception as e:
         logger.exception("add memory task: [%s] failed: %s", task_name, e)
+
+
+def ensure_conversation_id(inputs: Dict) -> Dict:
+    """Give every invocation its own conversation id unless the caller passed one.
+
+    A fixed default id made unrelated invocations share one session, so one
+    caller's context and history showed up in the next caller's answer.
+    """
+    if inputs.get("conversation_id"):
+        return inputs
+    return dict(inputs, conversation_id=f"session_{uuid4().hex}")
+
+
 
 
 def _extract_answer_output(result) -> str:
@@ -139,8 +153,19 @@ class LLMAgent(ControllerAgent):
         Returns:
             Execution result
         """
+        created_session_id = None
+        if session is None:
+            provided_conversation_id = inputs.get("conversation_id")
+            inputs = ensure_conversation_id(inputs)
+            if not provided_conversation_id:
+                created_session_id = inputs["conversation_id"]
+
         # Fully delegate to ControllerAgent implementation
-        result = await super().invoke(inputs, session)
+        try:
+            result = await super().invoke(inputs, session)
+        finally:
+            if created_session_id is not None:
+                await self.controller.cleanup_conversation(created_session_id)
 
         if self._enable_memory:
             # Async write AI result message memory
@@ -166,8 +191,13 @@ class LLMAgent(ControllerAgent):
             )
 
         # If session not provided, create one
-        session_id = inputs.get("conversation_id", "default_session")
+        created_session_id = None
         if session is None:
+            provided_conversation_id = inputs.get("conversation_id")
+            inputs = ensure_conversation_id(inputs)
+            session_id = inputs["conversation_id"]
+            if not provided_conversation_id:
+                created_session_id = session_id
             agent_session = create_agent_session(session_id=session_id,
                                                  card=AgentCard(id=self.agent_config.id, name=self.agent_config.id,
                                                                 description=self.agent_config.description))
@@ -186,9 +216,13 @@ class LLMAgent(ControllerAgent):
                 Runner.resource_mgr.add_tool(tool=tools_to_add, tag=self.agent_config.id)
             # Sync agent's workflows to external session
             # When external session is provided, agent's workflows need to be registered
-        async for chunk in self._inner_stream(inputs=inputs, session=agent_session,
-                                              need_cleanup=need_cleanup, own_stream=own_stream):
-            yield chunk
+        try:
+            async for chunk in self._inner_stream(inputs=inputs, session=agent_session,
+                                                  need_cleanup=need_cleanup, own_stream=own_stream):
+                yield chunk
+        finally:
+            if created_session_id is not None:
+                await self.controller.cleanup_conversation(created_session_id)
 
 
     @with_session()
