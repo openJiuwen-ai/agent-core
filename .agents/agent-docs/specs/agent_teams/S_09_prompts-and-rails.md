@@ -24,7 +24,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/prompts/`, `openjiuwen/agent_teams/rails/` |
-| 最近一次修订日期 | 2026-12-04 |
+| 最近一次修订日期 | 2026-12-29 |
 | 关联 feature | `F_18_hide-human-agent-role-from-teammate.md`、`F_25_external-cli-hardening-and-gemini.md`、`F_50_hitt-contract-roster-split-and-finish-md-externalization.md`、`F_51_external-cli-inbound-xml-and-tag-notice-relocation.md`、`F_52_unify-member-roster-and-static-sections.md`、`F_68_member-identity-out-of-prompt-prefix.md`、`F_70_team-context-into-history.md`、`F_72_nested-team-note-inside-annotated-block.md`、`F_73_avatar-controller-channel-separation.md`、`F_76_leader-progressive-policy-disclosure.md`、`F_78_steering-batch-quota-hook.md`、`F_80_fork-identity-conversion.md`、`F_122_framework-bootstrapped-generic-team.md`、`F_20261103_0928_model-group-routed-model.md` |
 
 ## 范围 / 边界
@@ -240,6 +240,11 @@ Agent Loop 使用这两个字段路由 `prompt.compose`、`prompt.section` 和 `
     （`update_member_served_model`，只写去重后的变化、找不到成员行时下次路由重试），写成功即 bump
     `updated_at` 触发 `TeamContextTracker` 的名册 diff 重投。leader 不列自己——它读
     runtime.setting 的实时占位符（跨仓契约，见 F 文档）。
+32. **外部 CLI 成员在名册行携带 `cli_agent=`**：`TeamContextTracker._list_roster` 从成员的持久化
+    `options` 读取 `get_member_cli_agent(member)`，非空时写入名册条目 `cli_agent` 字段；
+    `format_member_line` 在 `display_name=` 之后渲染 `cli_agent=<kind>`（与 `spawn_teammate` /
+    `spawn_expert` 返回值词表一致），`_TRACKED_MEMBER_FIELDS` 同步跟踪 `cli_agent`。普通内置成员无
+    `cli_agent` 时输出保持逐字节不变。
 
 ## 接口契约
 
