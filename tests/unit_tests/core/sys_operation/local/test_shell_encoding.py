@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """GitCode issue #7658: Chinese text through Git Bash on a cp936 Windows host."""
 
+import locale
 import os
 import sys
 from pathlib import Path
@@ -21,6 +22,10 @@ windows_git_bash = pytest.mark.skipif(
     os.name != "nt" or shell_module._available_git_bash() is None, reason="requires Git Bash on Windows",
 )
 
+code_page_936 = pytest.mark.skipif(
+    os.name != "nt" or locale.getencoding() != "cp936", reason="requires Windows with code page 936",
+)
+
 
 @pytest.fixture(name="shell")
 def shell_fixture(monkeypatch: pytest.MonkeyPatch) -> ShellOperation:
@@ -33,17 +38,17 @@ def shell_fixture(monkeypatch: pytest.MonkeyPatch) -> ShellOperation:
     )
 
 
-async def _run(shell: ShellOperation, command: str, cwd: Path, entry: str) -> str:
+async def _run(shell: ShellOperation, command: str, cwd: Path, entry: str, shell_type: str = "bash") -> str:
     if entry == "stream":
-        chunks = [chunk async for chunk in shell.execute_cmd_stream(command, cwd=str(cwd), shell_type="bash",
+        chunks = [chunk async for chunk in shell.execute_cmd_stream(command, cwd=str(cwd), shell_type=shell_type,
                                                                    options={"chunk_size": 5})]
         return "".join(chunk.data.text or "" for chunk in chunks if chunk.data.type == "stdout")
     if entry == "managed":
         run = ManagedShellRun(10_000)
         with managed_shell_scope(shell, run):
-            await shell.execute_cmd(command, cwd=str(cwd), shell_type="bash")
+            await shell.execute_cmd(command, cwd=str(cwd), shell_type=shell_type)
         return run.stdout
-    result = await shell.execute_cmd(command, cwd=str(cwd), shell_type="bash")
+    result = await shell.execute_cmd(command, cwd=str(cwd), shell_type=shell_type)
     return result.data.stdout
 
 
@@ -87,6 +92,57 @@ async def test_background_heredoc_and_early_error(shell: ShellOperation, tmp_pat
     assert "中文" in result.message
 
 
+# The GBK bytes of this word are also valid UTF-8, so trying UTF-8 first would garble it.
+AMBIGUOUS = "目录"
+
+
+@code_page_936
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["invoke", "stream", "managed"])
+@pytest.mark.parametrize(("shell_type", "command"), [
+    ("cmd", f"echo {AMBIGUOUS}"),
+    ("powershell", f"Write-Output '{AMBIGUOUS}'"),
+    ("auto", f"echo {AMBIGUOUS}"),
+    ("auto", f"powershell -Command \"Write-Output '{AMBIGUOUS}'\""),
+])
+async def test_cmd_and_powershell_output_uses_the_code_page(
+        shell: ShellOperation, tmp_path: Path, entry: str, shell_type: str, command: str,
+) -> None:
+    assert (await _run(shell, command, tmp_path, entry, shell_type)).strip() == AMBIGUOUS
+
+
+@code_page_936
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("shell_type", "command"), [
+    ("cmd", f"echo {AMBIGUOUS}>&2& exit 3"),
+    ("powershell", f"[Console]::Error.WriteLine('{AMBIGUOUS}'); exit 3"),
+])
+async def test_cmd_and_powershell_background_error_uses_the_code_page(
+        shell: ShellOperation, tmp_path: Path, shell_type: str, command: str,
+) -> None:
+    result = await shell.execute_cmd_background(command, cwd=str(tmp_path), shell_type=shell_type, grace=10)
+    assert AMBIGUOUS in result.message
+
+
+@windows_git_bash
+@code_page_936
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["invoke", "stream", "managed"])
+async def test_git_bash_started_from_cmd_matches_the_code_page(
+        shell: ShellOperation, tmp_path: Path, entry: str,
+) -> None:
+    command = f'"{shell_module._available_git_bash()}" -c "echo 中文"'
+    assert await _run(shell, command, tmp_path, entry, "cmd") == "中文\n"
+
+
+@windows_git_bash
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["invoke", "stream", "managed"])
+async def test_auto_selected_bash_uses_utf8(shell: ShellOperation, tmp_path: Path, entry: str) -> None:
+    assert await _run(shell, HEREDOC, tmp_path, entry, "auto") == TEXT
+    assert (tmp_path / "report.md").read_bytes().decode("utf-8") == TEXT
+
+
 @pytest.mark.parametrize(("env", "explicit", "expected"), [
     ({}, None, {"LANG": "C.UTF-8"}),
     ({"LANG": "C.GBK", "LC_ALL": "C.GBK", "LC_CTYPE": "C"}, None, {"LANG": "C.UTF-8"}),
@@ -99,9 +155,21 @@ def test_only_inherited_legacy_locales_are_replaced(
         expected: dict[str, str],
 ) -> None:
     monkeypatch.setattr(shell_module.os, "name", "nt")
-    ShellOperation._use_utf8_locale(env, explicit)
+    ShellOperation._set_windows_locale(env, explicit, code_page=False)
     assert env == expected
 
 
 def test_requested_output_encoding_wins() -> None:
-    assert ShellOperation._output_encodings({"encoding": "gbk"}) == ("gbk", None)
+    for code_page in (True, False):
+        assert ShellOperation._output_encodings({"encoding": "gbk"}, code_page) == ("gbk", None)
+
+
+@pytest.mark.parametrize(("explicit", "expected"), [(None, "C.GBK"), ({"LANG": "C.UTF-8"}, "C.UTF-8")])
+def test_code_page_shells_get_a_matching_locale(
+        monkeypatch: pytest.MonkeyPatch, explicit: dict[str, str | None] | None, expected: str,
+) -> None:
+    monkeypatch.setattr(shell_module.os, "name", "nt")
+    monkeypatch.setattr(shell_module.locale, "getencoding", lambda: "cp936")
+    env = {"LANG": "C.UTF-8"}
+    ShellOperation._set_windows_locale(env, explicit, code_page=True)
+    assert env == {"LANG": expected}
