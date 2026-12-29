@@ -35,6 +35,7 @@ from openjiuwen.core.controller.schema.event import (
     EventType,
     InputEvent,
 )
+from openjiuwen.core.foundation.llm.model_error_normalizer import model_error_code_from_exception
 from openjiuwen.core.foundation.llm.timeout import get_timeout_details
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
@@ -318,6 +319,7 @@ class TaskLoopEventExecutor(TaskExecutor):
             if self._get_plan_task(state, task_id):
                 state.task_plan.mark_cancelled(task_id, err_text)
 
+            error_code = model_error_code_from_exception(exc)
             # Fire AFTER_TASK_ITERATION on the failure path too, so per-round
             # cleanup rails run symmetrically with the success path. Carry an
             # error-shaped result and the exception; a callback failing here
@@ -327,6 +329,8 @@ class TaskLoopEventExecutor(TaskExecutor):
                     "result_type": "error",
                     "error": err_text,
                 }
+                if error_code:
+                    iter_inputs.result["code"] = error_code
                 ctx.inputs = iter_inputs
                 ctx.exception = exc
                 try:
@@ -346,6 +350,8 @@ class TaskLoopEventExecutor(TaskExecutor):
                     )
 
             metadata = {"task_id": task_id}
+            if error_code:
+                metadata["code"] = error_code
             details = get_timeout_details(exc)
             if details is not None:
                 metadata["error_details"] = details

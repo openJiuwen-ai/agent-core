@@ -341,4 +341,33 @@ async def test_executor_preserves_timeout_details_on_stream():
                                description="timeout", status=CoreTaskStatus.SUBMITTED))
     executor = TaskLoopEventExecutor(deps, agent)
     chunks = [chunk async for chunk in executor.execute_ability("t", FakeSession())]
-    assert chunks[0].payload.metadata == {"task_id": "t", "error_details": details}
+    assert chunks[0].payload.metadata == {
+        "task_id": "t",
+        "error_details": details,
+        "code": "llm_first_chunk_timeout",
+    }
+
+
+@pytest.mark.asyncio
+async def test_executor_does_not_label_tool_http_failure_as_model_error():
+    import httpx
+    from unittest.mock import AsyncMock
+
+    agent = _make_agent()
+    request = httpx.Request("GET", "http://example.com")
+    response = httpx.Response(429, request=request)
+    agent.react_agent.invoke = AsyncMock(
+        side_effect=httpx.HTTPStatusError("tool throttled", request=request, response=response)
+    )
+    deps, tm = _make_deps()
+    await tm.add_task(CoreTask(
+        session_id="s1",
+        task_id="t",
+        task_type=DEEP_TASK_TYPE,
+        description="tool",
+        status=CoreTaskStatus.SUBMITTED,
+    ))
+    executor = TaskLoopEventExecutor(deps, agent)
+    chunks = [chunk async for chunk in executor.execute_ability("t", FakeSession())]
+    assert chunks[0].payload.type == EventType.TASK_FAILED
+    assert "code" not in chunks[0].payload.metadata

@@ -62,6 +62,7 @@ from openjiuwen.core.controller.schema.event import (
 )
 from openjiuwen.core.controller.schema.task import TaskStatus
 from openjiuwen.core.foundation.llm import BaseMessage, Model, SystemMessage
+from openjiuwen.core.foundation.llm.model_error_normalizer import model_error_code_from_exception
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session
@@ -3202,6 +3203,9 @@ class DeepAgent(BaseAgent):
                     "result_type": "error",
                     "error_origin_class": f"{type(e).__module__}.{type(e).__qualname__}",
                 }
+                error_code = model_error_code_from_exception(e)
+                if error_code:
+                    error_result["code"] = error_code
                 await self._write_round_result_to_stream(error_result, session)
             finally:
                 # Only close the stream emitter to send END_FRAME,
@@ -3881,6 +3885,12 @@ class DeepAgent(BaseAgent):
             return RoundOutcome(next_work=next_work)
         except Exception as exc:
             logger.exception("[DeepAgent] interaction round execution failed")
+            error_code = model_error_code_from_exception(exc)
+            if error_code:
+                return RoundOutcome(
+                    error_code=error_code,
+                    error_message=str(exc),
+                )
             return RoundOutcome(
                 error_code=_classify_round_error(exc),
                 error_message=_format_exception_summary(exc),

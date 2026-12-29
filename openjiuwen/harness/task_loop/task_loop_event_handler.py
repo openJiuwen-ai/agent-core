@@ -603,6 +603,8 @@ class TaskLoopEventHandler(EventHandler):
         failure = {"error": str(error_msg)}
         if event.metadata and "error_details" in event.metadata:
             failure["error_details"] = event.metadata["error_details"]
+        if event.metadata and event.metadata.get("code"):
+            failure["code"] = event.metadata["code"]
         self._resolve_future(failure, round_id)
         return {"status": "failed", "task_id": task_id, **failure}
 
