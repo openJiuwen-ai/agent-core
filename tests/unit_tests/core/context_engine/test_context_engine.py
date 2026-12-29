@@ -143,6 +143,74 @@ class TestContextEngine:
         assert context.get_messages() == history
 
     @pytest.mark.asyncio
+    async def test_create_context_with_history_after_other_context_saved(self, engine, session):
+        await engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
+        )
+        await engine.save_contexts(session)
+
+        history = [UserMessage(content="b")]
+        context = await engine.create_context(context_id="ctx_b", session=session, history_messages=history)
+
+        assert context.get_messages() == history
+
+    @pytest.mark.asyncio
+    async def test_seeded_history_survives_recreate_without_history(self, engine, session):
+        """Seeding must persist the merged states back to the session.
+
+        Regression: get_state returns a deepcopy, so a seed that only existed
+        in that copy vanished, and a later create_context for the same id
+        (without history_messages) rebuilt the buffer empty while other
+        persisted contexts were still present in the session state."""
+        await engine.create_context(
+            context_id="ctx_llm", session=session, history_messages=[UserMessage(content="llm-state")]
+        )
+        await engine.save_contexts(session, context_ids=["ctx_llm"])
+
+        seeded = await engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="seed-history")]
+        )
+        assert [m.content for m in seeded.get_messages()] == ["seed-history"]
+
+        # The seed write-back must not touch other contexts' snapshots.
+        llm_snapshot = session.get_state("context")["ctx_llm"]
+
+        recreated = await engine.create_context(context_id="ctx_a", session=session)
+        assert [m.content for m in recreated.get_messages()] == ["seed-history"]
+        assert session.get_state("context")["ctx_llm"] == llm_snapshot
+
+    @pytest.mark.asyncio
+    async def test_seeded_history_persists_on_empty_session(self, engine, session):
+        """A session with NO persisted context state must still persist the
+        seed: the previous `states is None` early return dropped it, and a
+        later create_context for the same id rebuilt an empty buffer."""
+        seeded = await engine.create_context(
+            context_id="ctx_seed", session=session, history_messages=[UserMessage(content="seed")]
+        )
+        assert [m.content for m in seeded.get_messages()] == ["seed"]
+
+        states = session.get_state("context")
+        assert states["ctx_seed"]["messages"][0].content == "seed"
+
+        reloaded_engine = ContextEngine(ContextEngineConfig(default_window_message_num=5))
+        recreated = await reloaded_engine.create_context(context_id="ctx_seed", session=session)
+        assert [m.content for m in recreated.get_messages()] == ["seed"]
+
+    @pytest.mark.asyncio
+    async def test_seeded_invalid_history_leaves_no_dirty_state(self, engine, session):
+        """load_state validation must run before the seed is persisted: a
+        history containing non-BaseMessage entries raises and must not leave
+        a poisoned seeded entry in the session state."""
+        with pytest.raises(Exception):
+            await engine.create_context(
+                context_id="ctx_bad", session=session,
+                history_messages=[{"role": "user", "content": "not-a-message"}],
+            )
+
+        states = session.get_state("context")
+        assert not states or "ctx_bad" not in states
+
+    @pytest.mark.asyncio
     async def test_create_context_reuses_existing(self, engine, session):
         ctx1 = await engine.create_context(context_id="ctx", session=session)
         ctx2 = await engine.create_context(context_id="ctx", session=session)
