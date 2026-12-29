@@ -95,6 +95,10 @@ def test_terminal_report_records_the_usage():
         {"event": "model_call_end", "call_id": "m1", "usage": {"input_tokens": 11, "output_tokens": 4}},
     ])
 
+    path = modules_dir(_RUN) / "experiment_design" / "round_001_attempt_001" / "agent_trace.jsonl"
+    with path.open("ab") as stream:
+        stream.write('{"message":"中'.encode("utf-8")[:-1])
+
     write_crash_terminal(run_id=_RUN, status="failed", reason="stopped for the test")
 
     report = json.loads(manager_report_path(_RUN).read_text(encoding="utf-8"))

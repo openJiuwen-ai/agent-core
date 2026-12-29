@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 
 _CST = timezone(timedelta(hours=8))
@@ -521,20 +522,19 @@ def summarize_model_usage(run_id: str) -> dict[str, dict[str, int]]:
     return summary
 
 
-def _trace_records(path: Path) -> list[dict[str, Any]]:
+def _trace_records(path: Path) -> Iterator[dict[str, Any]]:
+    # Decode each JSONL record separately: an in-progress write may end mid-character.
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except ValueError:  # includes JSONDecodeError and UnicodeDecodeError
+                    continue
+                if isinstance(record, dict):
+                    yield record
     except OSError:
-        return []
-    records = []
-    for line in lines:
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue  # a line another process is still writing
-        if isinstance(record, dict):
-            records.append(record)
-    return records
+        return
 
 
 __all__ = [
