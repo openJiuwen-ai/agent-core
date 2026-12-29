@@ -207,7 +207,12 @@ author_email: yangzequ1@huawei.com
     构造依赖，必须覆盖 `fork_for_agent` 并返回同类型实例；`TeamSkillUseRail` 必须保留
     `visibility_provider`。来源见
     [B_20261221_1642](../../bugfix/harness/B_20261221_1642_skill-refresh-shared-subagent-rail.md)。
-21. **rail 可中途停止流式回答；回答重新开始前，调用方先收到通知**（`ReActAgent` 流式路径；
+21. **ContextAssembleRail 只读启用 section 并按需刷新**：`build_context_file_sections`
+    通过 `file_keys` 限制读取范围，rail 只读取 `_SYSTEM_CONTEXT_SECTIONS | _ATTACHMENT_CONTEXT_SECTIONS`
+    对应的文件；`before_invoke` 重新读取并缓存，`before_model_call` 在同一 turn 内复用缓存；
+    写文件类或命令类工具参数涉及 `HEARTBEAT.md` 时由 `after_tool_call` 使该会话缓存失效，
+    下一次 model call 重新读取；新 turn 或 `after_invoke` 清理后重新读取。
+22. **rail 可中途停止流式回答；回答重新开始前，调用方先收到通知**（`ReActAgent` 流式路径；
     用户文档见“构建 ReActAgent”）：
     - rail 在模型调用的回调上下文上调用 `ctx.request_model_stream_stop(reason)`，流在下一个块处关闭
       （只带流式更新的块也算）。已输出的文本不带工具调用写入对话，空白文本不写入；该回答的工具调用

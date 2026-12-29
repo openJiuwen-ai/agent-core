@@ -71,7 +71,7 @@ class SandboxLauncherConfig(BaseModel)
   * `"delete"`：销毁沙箱
   * `"pause"`：暂停沙箱，下次启动时可恢复
   * `"keep"`：保持沙箱运行
-* **idle_ttl_seconds**(int, 可选)：空闲超时时间（秒），超时后自动驱逐沙箱。默认值：`None`。
+* **idle_ttl_seconds**(int, 可选)：空闲超时时间（秒）。默认值：`None`。对 `jiuwenbox` / `jiuwenbox-conch`，该值会写入 Box 根 policy，空闲沙箱由 Box reaper 回收，网关不会按此 TTL 删除沙箱。对其它沙箱类型，网关在超时后驱逐并删除沙箱。
 * **extra_params**(Dict[str, Any], 可选)：传递给 Launcher 的任意参数。默认值：`{}`。
 
 ## class PreDeployLauncherConfig

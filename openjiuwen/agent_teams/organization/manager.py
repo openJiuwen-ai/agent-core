@@ -8,9 +8,15 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable
 
 from openjiuwen.agent_teams.messager import Messager
-from openjiuwen.agent_teams.organization.db import OrgStorage, organization_cleanup_session, resolve_org_storage
+from openjiuwen.agent_teams.organization.db import (
+    OrgStorage,
+    PostgresOrgDbContext,
+    organization_cleanup_session,
+    resolve_org_storage,
+)
 from openjiuwen.agent_teams.organization.events import BaseOrgEvent, OrgTopic
 from openjiuwen.agent_teams.organization.message_service import OrgMessageService
+from openjiuwen.agent_teams.organization.placements import OrgTeamPlacementStore
 from openjiuwen.agent_teams.organization.schema import OrganizationSpec, OrgLeaderHandle, OrgUnclaimedTaskPolicy
 from openjiuwen.agent_teams.organization.task_pool import OrgTaskManager
 from openjiuwen.agent_teams.tools.database import TeamDatabase
@@ -32,6 +38,10 @@ class TeamOrganizationManager:
         self.messager = messager
         self.session_id = session_id
         self.db_context = resolve_org_storage(db, db_context)
+        self.placements = (
+            OrgTeamPlacementStore(self.db_context, organization_id, session_id)
+            if isinstance(self.db_context, PostgresOrgDbContext) else None
+        )
         self.task_pool = OrgTaskManager(
             db=db,
             organization_id=organization_id,
@@ -54,8 +64,10 @@ class TeamOrganizationManager:
         description: str | None = None,
         metadata: dict[str, Any] | None = None,
         unclaimed_task_policy: OrgUnclaimedTaskPolicy | None = None,
+        owner_node_id: str | None = None,
     ) -> OrganizationSpec:
         return await self.task_pool.ensure_organization(
+            owner_node_id=owner_node_id,
             display_name=display_name,
             description=description,
             metadata=metadata,
@@ -93,6 +105,12 @@ class TeamOrganizationManager:
             deleted.update(await self.task_pool.dissolve_organization(db_session=session))
             await session.commit()
         return deleted
+
+    def set_messager(self, messager: Messager) -> None:
+        """Attach the session's transport without replacing services already held by callers."""
+        self.messager = messager
+        self.task_pool.messager = messager
+        self.message_service.messager = messager
 
     async def publish_event(self, event: BaseOrgEvent, *, team_inbox_id: str | None = None) -> None:
         """Publish a small organization event after durable state is updated."""

@@ -16,8 +16,20 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from openjiuwen.agent_teams.organization import OrgTaskCreator, PostgresOrgDbContext, TeamOrganizationManager
+from openjiuwen.agent_teams.organization import (
+    OrgTaskCreator,
+    OrgTeamPlacementSource,
+    OrgTeamPlacementState,
+    OrganizationRuntimeManager,
+    PostgresOrgDbContext,
+    TeamOrganizationManager,
+    list_team_placements,
+    set_process_org_db_context_resolver,
+)
 from openjiuwen.agent_teams.organization.db import OrgSessionConflictError
+from openjiuwen.agent_teams.organization.pool import get_process_org_manager
+
+pytest_plugins = ["tests.unit_tests.agent_teams.organization.test_task_pool"]
 
 
 @pytest_asyncio.fixture
@@ -56,8 +68,10 @@ async def test_processes_share_tasks_and_leader_mail(postgres_url, monkeypatch):
         a = TeamOrganizationManager(organization_id="org", session_id="s", db_context=owner)
         b = TeamOrganizationManager(organization_id="org", session_id="s", db_context=worker)
         await a.initialize()
-        await a.register_leader(team_id="A", leader_id="leader-a")
-        await b.register_leader(team_id="B", leader_id="leader-b")
+        for manager, team_id in ((a, "A"), (b, "B")):
+            await manager.placements.reserve(team_id=team_id, node_id=team_id, source=OrgTeamPlacementSource.EXISTING)
+            await manager.register_leader(team_id=team_id, leader_id=f"leader-{team_id.lower()}")
+            await manager.placements.mark_ready(team_id=team_id, node_id=team_id)
         assert await b.task_pool.find_organization_ids_for_team(None, "B", db_context=worker, session_id="s") == ["org"]
         assert await b.task_pool.find_organization_ids_for_team(None, "B", db_context=worker, session_id="other") == []
 
@@ -88,6 +102,15 @@ async def test_processes_share_tasks_and_leader_mail(postgres_url, monkeypatch):
         received = await b.message_service.get_leader_message(message_id=sent.data["message_id"], team_id="B")
         assert received["content"] == "ready"
 
+        await a.placements.begin_detach()
+        with pytest.raises(ValueError, match="membership is being detached"):
+            await b.initialize()
+        with pytest.raises(ValueError, match="awaiting detachment"):
+            await b.task_pool.release_membership()
+        with pytest.raises(ValueError, match="awaiting detachment"):
+            await a.dissolve_organization()
+        for team_id in ("A", "B"):
+            await a.placements.complete_detach(team_id=team_id, node_id=team_id)
         with monkeypatch.context() as patch:
             patch.setattr(a.task_pool, "dissolve_organization", AsyncMock(side_effect=RuntimeError("stop delete")))
             with pytest.raises(RuntimeError, match="stop delete"):
@@ -151,6 +174,8 @@ async def test_cleanup_is_idempotent_and_session_scoped(postgres_url):
         await manager.initialize()
         with pytest.raises(OrgSessionConflictError):
             await other.dissolve_organization()
+        with pytest.raises(OrgSessionConflictError):
+            await other.placements.begin_detach()
         deleted = await manager.dissolve_organization()
         assert deleted["organization"] == 1
         assert await manager.dissolve_organization() == dict.fromkeys(deleted, 0)
@@ -170,6 +195,7 @@ async def test_legacy_timestamp_migration_preserves_session_binding(postgres_url
     try:
         await bootstrap.initialize()
         async with bootstrap.sessions.write() as session:
+            await session.execute(text("DROP TABLE org_team_placement"))
             await session.execute(text("ALTER TABLE org_info ALTER COLUMN created_at TYPE INTEGER"))
             await session.execute(text("ALTER TABLE org_info DROP COLUMN session_id"))
             await session.execute(text(
@@ -196,3 +222,119 @@ async def test_legacy_timestamp_migration_preserves_session_binding(postgres_url
         assert (await right_session.get_organization()).organization_id == "org"
     finally:
         await migrated.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_placement_conflict_rolls_back_organization(postgres_url, active_organization_runtime):
+    owner, agents, session_id = active_organization_runtime
+    other = OrganizationRuntimeManager(owner._team_runtime_manager)
+    owner.set_local_node_id("node-a")
+    other.set_local_node_id("node-b")
+    storage = PostgresOrgDbContext(postgres_url, name="owner", initialize_schema=True)
+    set_process_org_db_context_resolver(lambda sid: storage if sid == session_id else None)
+    args = dict(organization_id="org", owner_team_id="team-a", session_id=session_id)
+    try:
+        await owner.create_organization(**args, display_name="original")
+        with pytest.raises(ValueError, match="conflicts with its existing reservation"):
+            await other.create_organization(**args, display_name="changed")
+        manager = get_process_org_manager(
+            organization_id="org", session_id=session_id, db=agents["team-a"].team_backend.db,
+        )
+        assert (await manager.get_organization()).display_name == "original"
+        assert (await manager.placements.get("team-a")).node_id == "node-a"
+        competing = TeamOrganizationManager(organization_id="other", session_id=session_id, db_context=storage)
+        with pytest.raises(ValueError, match="already placed in another organization"):
+            await competing.initialize(metadata={"owner_team_id": "team-a"}, owner_node_id="node-b")
+        assert await competing.get_organization() is None
+    finally:
+        await other.close()
+        await owner.close()
+        set_process_org_db_context_resolver(None)
+        await storage.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup", ["release_membership", "dissolve_organization"])
+async def test_shared_placement_controls_routing_and_recovery(postgres_url, active_organization_runtime, cleanup):
+    owner_runtime, agents, session_id = active_organization_runtime
+    worker = OrganizationRuntimeManager(owner_runtime._team_runtime_manager)
+    storage = PostgresOrgDbContext(postgres_url, name="placement", initialize_schema=True)
+    set_process_org_db_context_resolver(lambda sid: storage if sid == session_id else None)
+    owner_runtime.set_local_node_id("node-a")
+    worker.set_local_node_id("node-b")
+    owner, team = "team-a", "team-b"
+    try:
+        await owner_runtime.create_organization(organization_id="org", owner_team_id=owner, session_id=session_id)
+        manager = get_process_org_manager(
+            organization_id="org", session_id=session_id, db=agents[owner].team_backend.db,
+        )
+        placement = manager.placements
+        fields = dict(node_id="node-b", source=OrgTeamPlacementSource.PACKAGE, agent_group_name="research")
+        first = await placement.reserve(team_id=team, **fields)
+        assert await placement.reserve(team_id="retry-id", **fields) == first
+        competing = TeamOrganizationManager(organization_id="other-org", session_id=session_id, db_context=storage)
+        await competing.initialize()
+        with pytest.raises(ValueError, match="already placed in another organization"):
+            await competing.placements.reserve(team_id=team, **fields)
+        await manager.register_leader(team_id=team, leader_id=f"leader-{team}")
+        assert {leader.team_id for leader in (await manager.get_organization()).leaders} == {owner}
+        assert team not in {row["team_id"] for row in await owner_runtime.list_available_teams(session_id=session_id)}
+        assert not await worker.ensure_team_binding(team_id=team, session_id=session_id)
+        with pytest.raises(ValueError, match="no active placement"):
+            await owner_runtime.bind_placed_team(organization_id="org", team_id=team, session_id=session_id)
+
+        create = dict(
+            title="Research", description="Read the report", required_capabilities=["research"],
+            created_by=OrgTaskCreator(organization_id="org", creator_id=f"leader-{owner}", team_id=owner),
+        )
+        broadcast = dict(from_team_id=owner, from_leader_id=f"leader-{owner}", content="ready")
+        assert not (await manager.task_pool.create_task(**create, delegated_to_team_id=team)).ok
+        assert not (await manager.message_service.send_leader_message(**broadcast)).ok
+
+        joined = await worker.bind_placed_team(organization_id="org", team_id=team, session_id=session_id)
+        assert {leader.team_id for leader in joined.leaders} == {owner, team}
+        assert not await owner_runtime.ensure_team_binding(team_id=team, session_id=session_id)
+        delegated = await manager.task_pool.create_task(**create, delegated_to_team_id=team)
+        assert delegated.ok
+        assert (await manager.message_service.send_leader_message(**broadcast)).ok
+        assert (await manager.message_service.send_leader_message(
+            from_team_id="__organization__", from_leader_id="__organization__",
+            to_team_id=team, content="Summary Team provisioning failed",
+        )).ok
+
+        finish = getattr(owner_runtime, cleanup)
+        args = dict(organization_id="org", owner_team_id=owner, session_id=session_id)
+        scanner = owner_runtime._unclaimed_services[session_id, "org"]
+        with pytest.raises(ValueError, match="remote teams awaiting detachment"):
+            await finish(**args)
+        assert (await placement.get(owner)).state == OrgTeamPlacementState.READY
+        assert not (await manager.get_organization()).metadata.get("membership_dissolving")
+        await placement.begin_detach()
+        with pytest.raises(ValueError, match="remote teams awaiting detachment"):
+            await finish(**args)
+        assert agents[owner].team_backend.org_task_manager is manager.task_pool
+        assert owner_runtime._unclaimed_services[session_id, "org"] is scanner
+        assert (await placement.get(owner)).state == OrgTeamPlacementState.PENDING_DETACH
+        rows = await list_team_placements(storage, node_id="node-b")
+        assert [(row.team_id, row.state) for row in rows] == [(team, OrgTeamPlacementState.PENDING_DETACH)]
+        assert not await worker.ensure_team_binding(team_id=team, session_id=session_id)
+        assert not (await manager.task_pool.create_task(**create, delegated_to_team_id=team)).ok
+        assert not (await manager.task_pool.start_task(task_id=delegated.task.task_id, team_id=team)).ok
+        with pytest.raises(ValueError, match="cannot be marked ready"):
+            await placement.mark_ready(team_id=team, node_id="node-b")
+        await worker.detach_placed_team(organization_id="org", team_id=team, session_id=session_id)
+        assert await placement.complete_detach(team_id=team, node_id="node-b")
+        assert not await placement.complete_detach(team_id=team, node_id="node-b")
+        await finish(**args)
+        if cleanup == "release_membership":
+            released = await manager.get_organization()
+            assert released.owner_team_id is None and not released.metadata.get("membership_dissolving")
+            assert await manager.task_pool.get_task(delegated.task.task_id) is not None
+            await manager.dissolve_organization()
+        await owner_runtime.release_membership(organization_id="org", owner_team_id=owner, session_id=session_id)
+        assert await manager.get_organization() is None
+    finally:
+        await worker.close()
+        await owner_runtime.close()
+        set_process_org_db_context_resolver(None)
+        await storage.close()
