@@ -355,6 +355,46 @@ def test_member_line_with_prefix():
 
 
 @pytest.mark.level0
+def test_member_line_renders_cli_agent():
+    member = {
+        "member_name": "agent-d687bbe0",
+        "display_name": "三方专家",
+        "desc": "test",
+        "role": "external_cli",
+        "cli_agent": "claude",
+    }
+    assert format_member_line(member) == (
+        "- member_name=agent-d687bbe0 display_name=三方专家 cli_agent=claude :: test"
+    )
+    assert format_member_line(member, prefix="加入") == (
+        "- [加入] member_name=agent-d687bbe0 display_name=三方专家 cli_agent=claude :: test"
+    )
+
+
+@pytest.mark.level0
+def test_roster_snapshot_and_delta_include_cli_agent():
+    ext = {
+        "member_name": "agent-1",
+        "display_name": "三方专家",
+        "desc": "test",
+        "role": "external_cli",
+        "cli_agent": "claude",
+    }
+    native = _member("dev1", "Dev", "Coder")
+    snapshot = build_roster_snapshot_text(members=[ext, native], language="cn")
+    assert snapshot is not None
+    assert "- member_name=agent-1 display_name=三方专家 cli_agent=claude :: test" in snapshot
+    assert "- member_name=dev1 display_name=Dev :: Coder" in snapshot
+
+    updated = {**ext, "cli_agent": "codex"}
+    delta = diff_roster([ext], [updated])
+    assert [m["cli_agent"] for m in delta.changed] == ["codex"]
+    delta_body = build_roster_delta_text(delta=delta, language="cn")
+    assert delta_body is not None
+    assert "[信息更新] member_name=agent-1 display_name=三方专家 cli_agent=codex :: test" in delta_body
+
+
+@pytest.mark.level0
 def test_team_context_wrapper_escapes_body():
     rendered = render_team_context(body="a < b & c")
     assert rendered.startswith("<team-context>")
