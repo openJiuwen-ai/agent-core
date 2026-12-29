@@ -17,7 +17,7 @@ import inspect
 import json
 import time
 import uuid
-from contextlib import ExitStack, aclosing
+from contextlib import ExitStack, aclosing, nullcontext
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Literal, Optional, Tuple, Union, cast
 
@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, ModelError, build_error, raise_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.single_agent.request_model import prepare_request_agent
 
 try:
     from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_logging import (
@@ -718,6 +719,7 @@ class ReActAgent(BaseAgent):
         self._usage_agent_id: str | None = None
         super().__init__(card)
         self._hitl_handler = ToolInterruptHandler(self)
+        self._request_model_lease = None
         self._ability_manager.set_context_engine(self.context_engine)
         self._kv_cache_model_call_hook = kv_cache_react_model_call_hook.KVCacheModelCallHook()
         self._context_usage_aggregator = SessionKVCacheAggregator()
@@ -944,6 +946,42 @@ class ReActAgent(BaseAgent):
             model_config=model_config,
             model_client_config=model_client_config,
         )
+
+    def activate_request_model(self):
+        """Enter the request binding on this view without exposing its lease."""
+        if self._request_model_lease is None:
+            raise PermissionError("Missing request model binding")
+        return self._request_model_lease.activate()
+
+    def create_request_view(self, lease):
+        # Share tools/rails but never write model fields or context caches on the owner.
+        from copy import copy
+
+        view = copy(self)
+        # BaseAgent installs instance wrappers bound to the original agent. The
+        # public entry has already run them. Dispatch the inner call on the view.
+        view.__dict__.pop("invoke", None)
+        view.__dict__.pop("stream", None)
+        view._hitl_handler = ToolInterruptHandler(view)
+        view._config = self._config.model_copy()
+        affinity = lease.binding.kv_cache_affinity_config
+        if affinity is not None:
+            view._config.kv_cache_affinity_config = affinity
+        if affinity is not None and self._config.context_processors:
+            view._config.context_processors = [
+                (name, config.model_copy(update={"enable_kv_cache_affinity": affinity.enable_kv_cache_affinity}))
+                if hasattr(config, "enable_kv_cache_affinity") else (name, config)
+                for name, config in self._config.context_processors
+            ]
+        view.context_engine = self.context_engine.for_request(view._config.context_engine_config)
+        if not getattr(lease.binding.model.model_config, "model_name", None):
+            raise ValueError("Missing request model name")
+        view.set_llm(lease.binding.model)
+        if lease.binding.context_window:
+            view.update_model_context(model_name=view._config.model_name, model=lease.binding.model,
+                                      context_window_tokens=lease.binding.context_window)
+        view._request_model_lease = lease
+        return view
 
     def set_llm(self, llm: Model) -> None:
         """Set LLM model instance directly.
@@ -2277,6 +2315,9 @@ class ReActAgent(BaseAgent):
             extra_kwargs["logprobs"] = True
             extra_kwargs["top_logprobs"] = self._config.llm_top_logprobs
 
+        lease = getattr(self, "_request_model_lease", None)
+        if lease is not None:
+            lease.check()
         if not ctx.extra.get("_streaming"):
             try:
                 ai_message = await llm.invoke(
@@ -3462,6 +3503,10 @@ class ReActAgent(BaseAgent):
         Returns:
             Dict with output and result_type
         """
+        view = await prepare_request_agent(self, inputs)
+        if view is not self:
+            with view.activate_request_model():
+                return await view.invoke(inputs, session, **kwargs)
         if not isinstance(inputs, (dict, str)):
             raise ValueError("Input must be dict with 'query' or str")
 
@@ -4285,6 +4330,14 @@ class ReActAgent(BaseAgent):
         Yields:
             Session writer envelopes for the selected channels.
         """
+        view = await prepare_request_agent(self, inputs)
+        if view is not self:
+            async with aclosing(view.stream(
+                inputs, session, stream_modes, _background_task_lifecycle=_background_task_lifecycle,
+            )) as frames:
+                async for frame in frames:
+                    yield frame
+            return
         # Auto-create session when not provided
         need_cleanup = False
         if session is None:
@@ -4328,12 +4381,15 @@ class ReActAgent(BaseAgent):
             nonlocal abort_persisted
             result_received = False
             try:
-                final_result = await self.invoke(
-                    inputs,
-                    session,
-                    _streaming=True,
-                    _stream_lifecycle_owner=True,
-                )
+                lease = getattr(self, "_request_model_lease", None)
+                # Bind in the producer task, never across a yield to the stream consumer.
+                with lease.activate() if lease is not None else nullcontext():
+                    final_result = await self.invoke(
+                        inputs,
+                        session,
+                        _streaming=True,
+                        _stream_lifecycle_owner=True,
+                    )
                 result_received = True
                 if isinstance(final_result, list):
                     for schema in final_result:

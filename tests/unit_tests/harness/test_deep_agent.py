@@ -1810,6 +1810,31 @@ def test_build_research_agent_config_uses_research_factory() -> None:
     assert spec.rails is None
 
 
+def test_subagent_inherits_model_only_inside_request(tmp_path):
+    from openjiuwen.core.kv_cache import KVCacheAffinityConfig
+    from openjiuwen.core.single_agent.request_model import RequestModelBinding, RequestModelLease
+
+    default, selected = _create_dummy_model(), _create_dummy_model()
+    parent = create_deep_agent(
+        model=default, card=AgentCard(name="parent"), workspace=str(tmp_path),
+        subagents=[build_code_agent_config(default, language="en")],
+    )
+    affinity = KVCacheAffinityConfig(enable_kv_cache_affinity=True)
+    binding = RequestModelBinding(selected, lambda: True, kv_cache_affinity_config=affinity)
+    lease = RequestModelLease(parent.react_agent, binding)
+    try:
+        with patch("openjiuwen.harness.subagents.code_agent.create_code_agent",
+                   side_effect=lambda **kwargs: DeepAgent(AgentCard(name="code_agent"))) as factory:
+            with lease.activate():
+                parent.create_subagent("code_agent", "bound")
+                assert factory.call_args.kwargs["model"] is selected
+                assert factory.call_args.kwargs["kv_cache_affinity_config"] is affinity
+            parent.create_subagent("code_agent", "normal")
+            assert factory.call_args.kwargs["model"] is default
+    finally:
+        lease.close()
+
+
 def test_create_subagent_inherits_environment_only_for_new_unconfigured_children(tmp_path) -> None:
     shared = DeepAgent(AgentCard(name="shared"))
     parent = create_deep_agent(

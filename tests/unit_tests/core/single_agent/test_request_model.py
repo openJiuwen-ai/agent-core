@@ -91,3 +91,61 @@ async def test_member_preparer_stays_local():
     with pytest.raises(PermissionError):
         await prepare_request_agent(owner, {"run_context": expiring.attach(None)})
     lease.close()
+
+
+@pytest.mark.asyncio
+async def test_invoke_stream_and_stale_reference():
+    owner = ReActAgent(AgentCard(name="agent", description="test"))
+    owner.set_llm(model("base"))
+    lease = RequestModelLease(owner, RequestModelBinding(model("selected"), lambda: True))
+    with pytest.raises(PermissionError):
+        owner.activate_request_model()
+    with lease.view.activate_request_model() as active:
+        assert active is lease.view
+    inputs = lease.attach({"query": "demo"})
+    lease.view.invoke = AsyncMock(return_value={"output": "selected"})
+    assert await owner.invoke(inputs) == {"output": "selected"}
+    frames = []
+
+    async def stream(*args, **kwargs):
+        try:
+            yield "selected"
+        finally:
+            frames.append("closed")
+
+    lease.view.stream = stream
+    assert [frame async for frame in owner.stream(inputs)] == ["selected"]
+    assert frames == ["closed"]
+    lease.close()
+    with pytest.raises(PermissionError):
+        await owner.invoke(inputs)
+    assert owner.get_llm().model_config.model_name == "base"
+
+
+@pytest.mark.asyncio
+async def test_real_react_call_uses_private_model_and_rechecks_authorization():
+    from openjiuwen.core.foundation.llm import AssistantMessage, Model, ModelClientConfig, ModelRequestConfig
+    from openjiuwen.core.single_agent.agents.react_agent import ReActAgentConfig
+
+    owner = ReActAgent(AgentCard(id="model-lease-test"))
+    owner.configure(ReActAgentConfig(model_name="base", max_iterations=2))
+    client = ModelClientConfig(client_provider="OpenAI", api_key="fake", api_base="http://127.0.0.1:1/v1")
+    base = Model(client, ModelRequestConfig(model="base"))
+    owner.set_llm(base)
+    selected = Model(client, ModelRequestConfig(model="selected"))
+    selected.invoke = AsyncMock(return_value=AssistantMessage(content="reply"))
+    base.invoke = AsyncMock(side_effect=AssertionError("shared model used"))
+    allowed = True
+    lease = RequestModelLease(owner, RequestModelBinding(selected, lambda: allowed))
+    try:
+        inputs = lease.attach({"query": "test", "conversation_id": "private-model"})
+        response = await owner.invoke(inputs)
+        assert response["output"] == "reply"
+        assert selected.invoke.await_args.kwargs["model"] == "selected"
+        allowed = False
+        with pytest.raises(PermissionError):
+            await owner.invoke(inputs)
+        selected.invoke.assert_awaited_once()
+        base.invoke.assert_not_awaited()
+    finally:
+        lease.close()

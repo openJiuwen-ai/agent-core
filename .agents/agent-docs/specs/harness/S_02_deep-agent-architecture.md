@@ -191,3 +191,14 @@ def loop_coordinator(self) -> Optional[LoopCoordinator]
 - `_load_goal_record_locked` / `_promote_loop_follow_ups` 的 goal 语义见 `S_11`。
 - `switch_mode` / plan 文件路径解析最终落到 `tools/agent_mode_tools.py` 的
   `resolve_plan_file_path` / `get_or_create_plan_slug`，见 `S_05`。
+
+### Request-scoped model execution
+
+A host can create a RequestModelLease for one ReAct owner. Only an opaque
+reference travels in RunContext.extra. A live lease selects a private
+configuration and context engine at invoke/stream entry. Its authorization is
+checked before every SDK call. A closed reference cannot revert to the
+shared model. A local RequestModelPreparer may resolve independent member
+tasks before ReAct begins. Neither registry transports credentials to another
+process. Hosts close leases after stream consumption and keep only authorized
+selection identifiers across suspended requests.

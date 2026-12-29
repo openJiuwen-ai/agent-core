@@ -8,7 +8,6 @@ import secrets
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import copy
 from dataclasses import dataclass, replace
 from typing import Any
 from weakref import WeakValueDictionary
@@ -25,6 +24,7 @@ class RequestModelBinding:
     model: Any
     authorize: Callable[[], bool]
     context_window: int | None = None
+    kv_cache_affinity_config: Any = None
 
     def check(self) -> None:
         if not self.authorize():
@@ -49,25 +49,11 @@ class RequestModelLease:
         self.binding = binding
         self.ref = secrets.token_urlsafe(32)
         self.closed = False
-        self.view = self._create_view(agent)
+        self.view = agent.create_request_view(self)
         _references[self.ref] = self
 
-    def _create_view(self, agent):
-        # Share tools/rails but never write model fields or context caches on the owner.
-        view = copy(agent)
-        view._config = agent._config.model_copy()
-        view.context_engine = agent.context_engine.for_request(view._config.context_engine_config)
-        if not getattr(self.binding.model.model_config, "model_name", None):
-            raise ValueError("Missing request model name")
-        view.set_llm(self.binding.model)
-        if self.binding.context_window:
-            view.update_model_context(model_name=view._config.model_name, model=self.binding.model,
-                                      context_window_tokens=self.binding.context_window)
-        view._request_model_lease = self
-        return view
-
     def check(self):
-        if self.closed or self.view._llm is not self.binding.model:
+        if self.closed or self.view.get_llm() is not self.binding.model:
             raise PermissionError("Request model is no longer active")
         self.binding.check()
 
@@ -173,3 +159,14 @@ def inherited_model(agent, configured, default):
         lease.check()
         return lease.binding.model
     return configured or default
+
+
+def inherited_affinity(agent, configured, default, affinity):
+    """Only children inheriting the request model inherit its cache settings."""
+    lease = _active.get()
+    if lease is None or lease.agent is not agent:
+        return affinity
+    if configured is not None and configured is not default:
+        return affinity
+    lease.check()
+    return lease.binding.kv_cache_affinity_config or affinity
