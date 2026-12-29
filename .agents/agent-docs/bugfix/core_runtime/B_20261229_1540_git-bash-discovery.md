@@ -33,7 +33,8 @@ agent-core 的 `shell_operation.py` 是第三份实现，主 `bash` 工具使用
 - 从 `git.exe` 向上逐级推断安装目录，不要求目录名为 `Git`；不探测盘符根目录。
 - 绕过 launcher 会丢失它设置的 `MSYSTEM`，`/etc/profile` 因此不把 `mingw64/bin` 加入 PATH，
   Git 不在 PATH 时 bash 内找不到 `git`。启动时按安装的工具链目录补回该变量。
-  没有 launcher 的 bash（如 MSYS2）不补，保持其默认环境。
+  以 `cmd/git.exe` 识别 Git for Windows，缺少 launcher 的安装也会补。
+  不能只看工具链目录：MSYS2 也可能有 `mingw64/bin`，应保持其默认环境。
 - 显式指定 `shell_type=bash` 且没有原生 bash 时仍可使用 WSL，保持既有行为。
 
 未采用“保留 launcher、改为结束整个进程树”：agent-core 的 Windows Job 已能做到，但不使用 Job 的调用方仍受影响。
@@ -45,6 +46,7 @@ Windows 11 / Python 3.12 / 本机 Git for Windows，基于 develop `df953ed45`�
 - 只结束 PID 后，输出管道关闭耗时：launcher 6.86 秒（等命令自行结束），`usr/bin/bash.exe` 0.00 秒。
 - 最小 PATH 下，补 `MSYSTEM` 后与 launcher 的环境只差 `EXEPATH`、`PLINK_PROTOCOL` 和 PATH 重复项，工作目录一致。
 - 真实 Git Bash 用例在 Git 不在 PATH 时能找到 `git`、`ls`、`grep`；去掉 `MSYSTEM` 后该用例失败。
+- 复制本机 Git 并去掉 `bin/bash.exe`，最小 PATH 下补 `MSYSTEM` 前 `git` 报 command not found，补后正常。
 
 其余安装布局用临时目录模拟。未在 ARM64、32 位 Git 或 MSYS2 真机上验证。
 

@@ -109,13 +109,13 @@ def git_bash_environment(bash: str) -> dict[str, str]:
     """Return the variables a login shell needs when the launcher is bypassed.
 
     The launcher sets MSYSTEM, from which /etc/profile derives PATH. Without it
-    the shell cannot find the git it was installed with. Other bash builds, such
-    as MSYS2, have no launcher and keep their own default.
+    the shell cannot find the git it was installed with. cmd/git.exe identifies
+    Git for Windows even if the launcher is missing; other bash builds, such as
+    MSYS2, keep their own default although they may have the same toolchains.
     """
     path = Path(bash)
     root = _installation_root(path)
-    real, launcher = _bash_in(root)
-    if not _is_windows() or path != real or not os.path.isfile(launcher):
+    if not _is_windows() or path != _bash_in(root)[0] or not os.path.isfile(root / "cmd" / "git.exe"):
         return {}
     for directory, msystem in _GIT_TOOLCHAINS:
         if os.path.isdir(root / directory / "bin"):

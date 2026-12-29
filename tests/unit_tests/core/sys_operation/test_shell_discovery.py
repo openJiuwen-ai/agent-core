@@ -127,12 +127,17 @@ def test_other_platforms_use_path_only(monkeypatch, tmp_path):
     ("mingw64", "MINGW64"), ("mingw32", "MINGW32"), ("clangarm64", "CLANGARM64"),
 ])
 def test_bypassed_launcher_environment_matches_the_toolchain(windows, tmp_path, directory, msystem):
-    root = _install(tmp_path / "Git", REAL_BASH, LAUNCHER, f"{directory}/bin/git.exe")
+    root = _install(tmp_path / "Git", REAL_BASH, LAUNCHER, "cmd/git.exe", f"{directory}/bin/git.exe")
     assert module.git_bash_environment(str(root / REAL_BASH)) == {"MSYSTEM": msystem}
     assert module.git_bash_environment(str(root / LAUNCHER)) == {}
 
 
-def test_bash_without_a_launcher_keeps_its_own_environment(windows, tmp_path):
+def test_git_for_windows_without_a_launcher_gets_its_environment(windows, tmp_path):
+    root = _install(tmp_path / "Git", REAL_BASH, "cmd/git.exe", "mingw64/bin/git.exe")
+    assert module.git_bash_environment(str(root / REAL_BASH)) == {"MSYSTEM": "MINGW64"}
+
+
+def test_other_bash_builds_keep_their_own_environment(windows, tmp_path):
     msys2 = _install(tmp_path / "msys64", REAL_BASH, "mingw64/bin/gcc.exe")
     assert module.git_bash_environment(str(msys2 / REAL_BASH)) == {}
 
