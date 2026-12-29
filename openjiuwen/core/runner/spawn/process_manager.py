@@ -47,6 +47,8 @@ class SpawnedProcessHandle:
     max_health_failures: int = field(default=2, repr=False)
     _health_check_task: Optional[BackgroundTask] = field(default=None, repr=False)
     _stderr_drain_task: Optional[asyncio.Task] = field(default=None, repr=False)
+    _stderr_tail: list[str] = field(default_factory=list, repr=False)
+    _stderr_tail_max_lines: int = field(default=20, repr=False)
     _is_healthy: bool = field(default=True, repr=False)
     _shutdown_requested: bool = field(default=False, repr=False)
     _consecutive_failures: int = field(default=0, repr=False)
@@ -73,9 +75,12 @@ class SpawnedProcessHandle:
                 chunk = await stderr.read(4096)
                 if not chunk:
                     break
-                logger.debug(
-                    f"Spawned process {self.process_id} stderr: {chunk.decode('utf-8', 'replace').rstrip()}"
-                )
+                text = chunk.decode('utf-8', 'replace').rstrip()
+                logger.debug(f"Spawned process {self.process_id} stderr: {text}")
+                for line in text.splitlines():
+                    self._stderr_tail.append(line)
+                    if self._stderr_tail_max_lines > 0 and len(self._stderr_tail) > self._stderr_tail_max_lines:
+                        del self._stderr_tail[:-self._stderr_tail_max_lines]
         except asyncio.CancelledError:
             return
         except (OSError, ValueError, RuntimeError) as e:
@@ -87,17 +92,76 @@ class SpawnedProcessHandle:
                 exception=e,
             )
 
-    async def stop_stderr_drain(self) -> None:
+    async def stop_stderr_drain(self, *, wait_for_eof: bool = False, eof_timeout: float = 1.0) -> None:
         task = self._stderr_drain_task
         if task is None:
+            self._log_stderr_tail_on_abnormal_exit(self.process.returncode)
             return
-        self._stderr_drain_task = None
-        if not task.done():
-            task.cancel()
-            # gather(..., return_exceptions=True) keeps the drain's own
-            # CancelledError as a result while still propagating cancellation
-            # of the caller (e.g. an anyio cancel scope).
-            await asyncio.gather(task, return_exceptions=True)
+        # Keep the task referenced until cleanup completes so cancellation of
+        # the caller cannot orphan a still-running background drain task.
+        try:
+            if not task.done() and wait_for_eof:
+                # After process.wait() the stderr pipe may still hold buffered
+                # tail data; let the drain read to EOF before cancelling so the
+                # retained tail contains the final traceback lines. Only
+                # TimeoutError is swallowed here: caller cancellation must
+                # still propagate.
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=eof_timeout)
+                except asyncio.TimeoutError:
+                    pass
+                except Exception as exc:
+                    # Drain task failures must not mask the caller's exception.
+                    logger.debug(
+                        "stderr drain task failed for %s: %s",
+                        self.process_id,
+                        exc,
+                        process_id=self.process_id,
+                    )
+            if not task.done():
+                task.cancel()
+                # gather(..., return_exceptions=True) keeps the drain's own
+                # CancelledError as a result while still propagating cancellation
+                # of the caller (e.g. an anyio cancel scope).
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            # On caller cancellation the gather above may be interrupted before
+            # the drain task finishes. Clearing the field unconditionally would
+            # orphan that still-running task; keep the reference until the task
+            # actually completes (via its done callback) and let it be cleaned
+            # up by a subsequent stop_stderr_drain() call.
+            if task.done() and self._stderr_drain_task is task:
+                self._stderr_drain_task = None
+        code = self.process.returncode
+        if code is not None and code != 0:
+            self._log_stderr_tail_on_abnormal_exit(code)
+
+    def _log_stderr_tail_on_abnormal_exit(self, exit_code: Optional[int]) -> None:
+        """Surface the retained stderr tail at warning level when a child fails."""
+        if exit_code == 0 or exit_code is None or not self._stderr_tail:
+            return
+        tail = "\n".join(self._stderr_tail)
+        self._stderr_tail.clear()
+        if self._shutdown_requested:
+            # Intentional kill/terminate during cleanup is not a failure; avoid
+            # a misleading WARNING with normal stderr logs.
+            logger.info(
+                "Spawned process %s terminated with code %s; stderr tail:\n%s",
+                self.process_id,
+                exit_code,
+                tail,
+                process_id=self.process_id,
+                exit_code=exit_code,
+            )
+            return
+        logger.warning(
+            "Spawned process %s exited with code %s; stderr tail:\n%s",
+            self.process_id,
+            exit_code,
+            tail,
+            process_id=self.process_id,
+            exit_code=exit_code,
+        )
 
     @property
     def is_alive(self) -> bool:
@@ -272,7 +336,7 @@ class SpawnedProcessHandle:
 
                     with anyio.fail_after(2.0):
                         await self.process.wait()
-                    await self.stop_stderr_drain()
+                    await self.stop_stderr_drain(wait_for_eof=True)
                     return True
             except TimeoutError:
                 logger.warning(
@@ -302,7 +366,7 @@ class SpawnedProcessHandle:
         try:
             self.process.kill()
             await self.process.wait()
-            await self.stop_stderr_drain()
+            await self.stop_stderr_drain(wait_for_eof=True)
             logger.info(
                 f"Force killed process {self.process_id}",
                 process_id=self.process_id,
@@ -321,7 +385,9 @@ class SpawnedProcessHandle:
             The exit code of the process
         """
         if not self.is_alive:
-            return self.exit_code if self.exit_code is not None else -1
+            code = self.exit_code if self.exit_code is not None else -1
+            await self.stop_stderr_drain(wait_for_eof=True)
+            return code
 
         await self.stop_health_check()
 
@@ -329,7 +395,7 @@ class SpawnedProcessHandle:
             self.process.stdin.close()
 
         exit_code = await self.process.wait()
-        await self.stop_stderr_drain()
+        await self.stop_stderr_drain(wait_for_eof=True)
 
         logger.info(
             f"Process {self.process_id} completed",
@@ -494,7 +560,7 @@ class SpawnedProcessHandle:
                 )
                 self.process.kill()
                 await self.process.wait()
-            await self.stop_stderr_drain()
+            await self.stop_stderr_drain(wait_for_eof=True)
 
             logger.info(
                 f"Force terminated process {self.process_id}",
@@ -575,9 +641,11 @@ async def spawn_process(
     try:
         await handle.send_message(init_message)
     except (Exception, asyncio.CancelledError):
+        # Kill the child first so its stderr pipe reaches EOF; waiting for EOF
+        # before killing would always block until eof_timeout and drop the tail.
         with anyio.CancelScope(shield=True):
-            await handle.stop_stderr_drain()
             await handle.force_kill()
+            await handle.stop_stderr_drain(wait_for_eof=True)
         raise
 
     logger.info(
