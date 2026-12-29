@@ -11,6 +11,7 @@ class PregelConfig(TypedDict, total=False):
     session_id: Optional[str]
     recursion_limit: int
     ns: Optional[str]
+    is_main: bool
 
 
 class InnerPregelConfig(PregelConfig, total=False):

@@ -32,6 +32,7 @@ from openjiuwen.core.graph.executable import (
 )
 from openjiuwen.core.graph.pregel import (
     END,
+    IS_MAIN,
     MAX_RECURSIVE_LIMIT,
     Pregel,
     PregelBuilder,
@@ -307,18 +308,28 @@ class PregelGraph(Graph):
             await node.reset()
 
 
+def resolve_is_main(config: Any = None) -> bool:
+    """Return whether this graph owns the workflow checkpoint.
+
+    A caller that passes a config keeps the subgraph reading unless it sets
+    is_main explicitly, so existing nested executions do not start checkpointing.
+    """
+    if config is None:
+        return True
+    return bool(config.get(IS_MAIN, False))
+
+
 class CompiledGraph(ExecutableGraph):
     def __init__(self, pregel: Pregel, checkpointer: Checkpointer):
         self._pregel = pregel
         self._checkpointer = checkpointer
 
     async def _invoke(self, inputs: Input, session: BaseSession, config: Any = None) -> Output:
-        is_main = False
         session_id = session.session_id()
         workflow_id = session.workflow_id()
 
+        is_main = resolve_is_main(config)
         if config is None:
-            is_main = True
             config = PregelConfig(session_id=session_id, ns=workflow_id, recursion_limit=MAX_RECURSIVE_LIMIT)
 
         try:
