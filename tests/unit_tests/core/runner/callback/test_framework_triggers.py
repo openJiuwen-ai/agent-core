@@ -7,6 +7,7 @@ Tests for callback framework trigger methods.
 
 import asyncio
 import logging
+from openjiuwen.core.runner.callback.decorator import _TRANSFORM_NOOP
 import time
 
 import pytest
@@ -1029,3 +1030,231 @@ async def test_modify_filter_only_kwargs(framework):
     # Args should be original, kwargs should be modified
     assert received[0]["args"] == (1, 2, 3)
     assert received[0]["kwargs"] == {"new_key": "new_value", 'session': None}
+
+
+@pytest.mark.asyncio
+async def test_once_transform_claimed_before_await(framework):
+    """Two concurrent trigger_transform calls must not both run the same
+    once callback: the second claim arriving while the first await is still
+    pending finds the callback already disabled and yields noop."""
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @framework.on("ev", callback_type="transform", once=True)
+    async def cb(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        await release.wait()
+        return "changed"
+
+    t1 = asyncio.create_task(framework.trigger_transform("ev"))
+    await started.wait()
+    t2 = asyncio.create_task(framework.trigger_transform("ev"))
+    # Deterministic handshake: the claim flips `enabled` before the await, so
+    # polling it avoids any sleep-based race on slow event loop ticks. Bounded
+    # so an unfixed build fails the assertions instead of hanging forever.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while framework._callbacks["ev"][0].enabled and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+
+    assert calls == [1]
+    assert r1 == "changed"
+    assert r2 is _TRANSFORM_NOOP
+
+
+@pytest.mark.asyncio
+async def test_once_trigger_claimed_before_await(framework):
+    """Concurrent trigger() calls share the same claim contract: exactly one
+    execution of a once callback, the second trigger skips it."""
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @framework.on("ev", once=True)
+    async def cb(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        await release.wait()
+        return "done"
+
+    t1 = asyncio.create_task(framework.trigger("ev"))
+    await started.wait()
+    t2 = asyncio.create_task(framework.trigger("ev"))
+    # Bounded so an unfixed build (claim still after the await) fails the
+    # assertions instead of hanging forever on this poll.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while framework._callbacks["ev"][0].enabled and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    release.set()
+    await asyncio.gather(t1, t2)
+
+    assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_once_parallel_claimed_before_await(framework):
+    """trigger_parallel honours the same claim contract across concurrent
+    invocations."""
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @framework.on("ev", once=True)
+    async def cb(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        await release.wait()
+        return "done"
+
+    t1 = asyncio.create_task(framework.trigger_parallel("ev"))
+    await started.wait()
+    t2 = asyncio.create_task(framework.trigger_parallel("ev"))
+    # Bounded so an unfixed build (claim still after the await) fails the
+    # assertions instead of hanging forever on this poll.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while framework._callbacks["ev"][0].enabled and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+
+    assert calls == [1]
+    assert r1 == ["done"]
+    assert r2 == []
+
+
+@pytest.mark.asyncio
+async def test_once_transform_stays_disabled_after_exception(framework):
+    """A once callback that raises is consumed: a later trigger must not
+    re-run it (running once includes running unsuccessfully)."""
+    calls = []
+
+    @framework.on("ev", callback_type="transform", once=True)
+    async def cb(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        await framework.trigger_transform("ev")
+    assert await framework.trigger_transform("ev") is _TRANSFORM_NOOP
+    assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_once_until_claimed_before_await(framework):
+    """Concurrent trigger_until() calls share the claim contract: exactly one
+    execution of a once callback, the second trigger skips it."""
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @framework.on("ev", once=True)
+    async def cb(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        await release.wait()
+        return 42
+
+    t1 = asyncio.create_task(framework.trigger_until("ev", lambda r: r == 42))
+    await started.wait()
+    t2 = asyncio.create_task(framework.trigger_until("ev", lambda r: r == 42))
+    # Deterministic handshake: the claim flips `enabled` before the await, so
+    # polling it avoids any sleep-based race on slow event loop ticks. Bounded
+    # so an unfixed build fails the assertions instead of hanging forever.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while framework._callbacks["ev"][0].enabled and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+
+    assert calls == [1]
+    assert r1 == 42
+    assert r2 is None
+
+
+@pytest.mark.asyncio
+async def test_once_until_stays_disabled_after_exception(framework):
+    """trigger_until consumes a once callback even when it raises: a later
+    trigger must not re-run it (running once includes running unsuccessfully)."""
+    calls = []
+
+    @framework.on("ev", once=True)
+    async def cb(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError("boom")
+
+    assert await framework.trigger_until("ev", lambda r: False) is None
+    assert calls == [1]
+    assert not framework._callbacks["ev"][0].enabled
+
+    assert await framework.trigger_until("ev", lambda r: False) is None
+    assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_once_generator_claimed_before_await(framework):
+    """trigger_generator honours the claim contract: a once callback already
+    claimed by a suspended trigger is skipped by concurrent triggers."""
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @framework.on("ev", once=True)
+    async def cb(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        await release.wait()
+        yield "item"
+
+    async def collect():
+        items = []
+        async for item in framework.trigger_generator("ev"):
+            items.append(item)
+        return items
+
+    t1 = asyncio.create_task(collect())
+    await started.wait()
+    t2 = asyncio.create_task(collect())
+    # Bounded so an unfixed build (claim still after the await) fails the
+    # assertions instead of hanging forever on this poll.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while framework._callbacks["ev"][0].enabled and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+
+    assert calls == [1]
+    assert r1 == ["item"]
+    assert r2 == []
+
+
+@pytest.mark.asyncio
+async def test_once_generator_stays_disabled_after_exception(framework):
+    """A once callback whose generator raises mid-iteration is consumed: a
+    later trigger_generator call must not re-run it."""
+    calls = []
+
+    @framework.on("ev", once=True)
+    async def cb(*args, **kwargs):
+        calls.append(1)
+        yield "first"
+        raise RuntimeError("boom")
+
+    items = []
+    async for item in framework.trigger_generator("ev"):
+        items.append(item)
+    assert items == ["first"]
+    assert calls == [1]
+    assert not framework._callbacks["ev"][0].enabled
+
+    async for item in framework.trigger_generator("ev"):
+        items.append(item)
+    assert items == ["first"]
+    assert calls == [1]

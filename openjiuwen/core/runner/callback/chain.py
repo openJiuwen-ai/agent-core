@@ -99,6 +99,12 @@ class CallbackChain:
             if not callback_info.enabled:
                 continue
 
+            # Claim once-only callbacks before awaiting: a concurrent chain
+            # execution must not run the same once callback, and running once
+            # includes running unsuccessfully. Retry attempts within this
+            # execution still re-run the claimed callback.
+            callback_info.claim_once()
+
             context.current_index = i
             callback = callback_info.callback
 
@@ -156,10 +162,6 @@ class CallbackChain:
                         context.results.append(result)
 
                     executed_callbacks.append(callback)
-
-                    # Handle once-only callbacks
-                    if callback_info.once:
-                        callback_info.enabled = False
 
                     break  # Success, exit retry loop
 
