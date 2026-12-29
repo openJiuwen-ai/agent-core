@@ -23,6 +23,11 @@ from openjiuwen.core.sys_operation.local.windows_elevation import observed_launc
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.shell import BaseShellOperation, ShellType
+from openjiuwen.core.sys_operation.shell_discovery import (
+    available_bash as _available_bash,
+    available_sh as _available_sh,
+    git_bash_environment,
+)
 from openjiuwen.core.sys_operation.base import OperationMode
 from openjiuwen.core.sys_operation.registry import operation
 from openjiuwen.core.sys_operation.result import (
@@ -125,67 +130,6 @@ def _available_powershell() -> str:
         if resolved:
             return resolved
     return "powershell"
-
-
-def _is_wsl_bash_path(path: str) -> bool:
-    normalized = os.path.normcase(os.path.normpath(path))
-    system_root = os.path.normcase(os.path.normpath(os.environ.get("SystemRoot") or r"C:\Windows"))
-    return normalized == os.path.join(system_root, "system32", "bash.exe") or (
-        "\\microsoft\\windowsapps\\bash.exe" in normalized
-    )
-
-
-def _git_bash_candidates() -> list[pathlib.Path]:
-    candidates: list[pathlib.Path] = []
-    env_path = os.environ.get("GIT_BASH") or os.environ.get("GIT_BASH_PATH")
-    if env_path:
-        candidates.append(pathlib.Path(env_path))
-
-    for root in (
-        os.environ.get("ProgramFiles"),
-        os.environ.get("ProgramFiles(x86)"),
-        os.environ.get("LocalAppData") and str(pathlib.Path(os.environ["LocalAppData"]) / "Programs"),
-    ):
-        if root:
-            candidates.append(pathlib.Path(root) / "Git" / "bin" / "bash.exe")
-
-    git_path = shutil.which("git")
-    if git_path:
-        git_exe = pathlib.Path(git_path)
-        # Typical layout: C:\Program Files\Git\cmd\git.exe -> ..\bin\bash.exe
-        candidates.append(git_exe.parent.parent / "bin" / "bash.exe")
-
-    return candidates
-
-
-def _available_git_bash() -> str | None:
-    if os.name != "nt":
-        return None
-    for candidate in _git_bash_candidates():
-        if candidate.exists():
-            return str(candidate)
-    return None
-
-
-def _available_bash(*, allow_wsl: bool = True) -> str | None:
-    if os.name == "nt":
-        git_bash = _available_git_bash()
-        if git_bash:
-            return git_bash
-    resolved = shutil.which("bash")
-    if resolved and (allow_wsl or not _is_wsl_bash_path(resolved)):
-        return resolved
-    return None
-
-
-def _available_sh() -> str | None:
-    if os.name == "nt":
-        for bash_path in (_available_git_bash(),):
-            if bash_path:
-                sh_path = pathlib.Path(bash_path).parent.parent / "usr" / "bin" / "sh.exe"
-                if sh_path.exists():
-                    return str(sh_path)
-    return shutil.which("sh")
 
 
 def _strip_matching_quotes(value: str) -> str:
@@ -424,7 +368,9 @@ class ShellOperation(BaseShellOperation):
         Returns:
             asyncio.subprocess.Process
         """
-        args, use_shell, _ = self._resolve_execution_plan(command, shell_type)
+        args, use_shell, shell_name = self._resolve_execution_plan(command, shell_type)
+        if os.name == "nt" and shell_name == "bash":
+            env = {**env, **git_bash_environment(args[0])}
 
         if background:
             stdout = asyncio.subprocess.DEVNULL
