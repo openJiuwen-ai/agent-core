@@ -252,6 +252,56 @@ class openjiuwen.core.foundation.llm.model_clients.base_model_client.BaseModelCl
 
 ---
 
+## apply_reasoning_plan(params: dict, plan: ReasoningPlan, *, override: bool = False) -> None
+
+下面两个函数返回的 `ReasoningPlan` 包含 SDK 参数、额外请求字段和警告。`apply_reasoning_plan` 直接更新 `params`，默认保留已有值。传入 `override=True` 可用计划中的值覆盖同名参数。
+
+---
+
+## build_anthropic_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan
+
+自定义 Anthropic Messages 接口调用此函数选择推理格式。请按接口要求选择模板，避免同时指定其他推理控制项。使用服务端默认值时跳过此调用。
+
+* `anthropic` 使用 `thinking.type=adaptive`，`anthropic-deepseek` 使用 `thinking.type=enabled`。两者都把档位写入 `output_config.effort`，保留顶层或 `extra_body` 中的 `output_config.format`。
+* `anthropic-zai` 使用 `thinking.type=enabled`，档位写入请求体顶层的 `reasoning_effort`。
+* `anthropic-budget` 使用 `thinking.type=enabled`，将无前导零的十进制字符串转换为整数 `thinking.budget_tokens`。预算须在 1024 至 999999999 之间，且小于请求的 `max_tokens`。
+* `anthropic-qwen` 仅用于关闭推理。传入 `value="false", disabled=True`，请求体顶层发送布尔值 `enable_thinking=false`。
+* `anthropic-qwen-budget` 将一至九位无前导零的正整数字符串转换为顶层整数 `thinking_budget`。该模板不支持关闭，也不添加 `thinking` 字段。
+
+`anthropic`、`anthropic-deepseek`、`anthropic-zai` 和 `anthropic-budget` 都用 `value="disabled", disabled=True` 关闭推理，只发送 `thinking.type=disabled`。其他档位值限 1–64 位 ASCII 字母、数字、点、连字符或下划线。无效模板或值触发 `MODEL_INVOKE_PARAM_ERROR`。
+
+```python
+from openjiuwen.core.foundation.llm import ModelRequestConfig, apply_reasoning_plan, build_anthropic_effort_plan
+
+params = {"model": "my-model"}
+apply_reasoning_plan(params, build_anthropic_effort_plan("anthropic", "high"))
+config = ModelRequestConfig(**params)
+```
+
+---
+
+## build_chat_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan
+
+自定义 Chat Completions 接口可显式选择推理参数格式。模板不改变请求地址，也不按模型名改写档位。使用服务端默认值时跳过此调用，显式设置时避免同时指定其他推理控制项。
+
+* `openai`、`openrouter`、`string-thinking` 分别写入 `reasoning_effort`、`reasoning.effort`、`thinking`。关闭时传入服务端约定的值。
+* `deepseek`、`zai`、`qwen`、`together` 同时传入开关和 `reasoning_effort`。设置 `disabled=True` 时只发送开关，前两者要求 `value="disabled"`，后两者要求 `value="false"`。
+* `vllm` 仅用于关闭推理。传入 `value="false", disabled=True`，发送 `chat_template_kwargs.enable_thinking=false`，合并顶层和 `extra_body` 中的 `chat_template_kwargs`，保留其他选项。该开关优先于模型的自动推理配置 `reasoning`。
+* `thinking-budget` 将一至九位无前导零的正整数字符串转换为 `thinking_budget` 数字，不支持关闭。
+* 其他模板的值限 1–64 位 ASCII 字母、数字、点、连字符或下划线。无效输入触发 `MODEL_INVOKE_PARAM_ERROR`。
+
+下面的示例发送 `{"thinking":{"type":"enabled"},"reasoning_effort":"high"}`。
+
+```python
+from openjiuwen.core.foundation.llm import ModelRequestConfig, apply_reasoning_plan, build_chat_effort_plan
+
+params = {"model": "my-model"}
+apply_reasoning_plan(params, build_chat_effort_plan("deepseek", "high"))
+config = ModelRequestConfig(**params)
+```
+
+---
+
 ## class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIModelClient
 
 ```
