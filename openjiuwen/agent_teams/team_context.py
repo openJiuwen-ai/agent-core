@@ -82,7 +82,11 @@ from openjiuwen.agent_teams.prompts.messages import (
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.agent_teams.timefmt import format_absolute_time
 from openjiuwen.agent_teams.tools.database.engine import get_current_time
-from openjiuwen.agent_teams.tools.member_options import MemberServedModel, get_member_served_models
+from openjiuwen.agent_teams.tools.member_options import (
+    MemberServedModel,
+    get_member_cli_agent,
+    get_member_served_models,
+)
 from openjiuwen.core.common.logging import team_logger
 
 if TYPE_CHECKING:
@@ -593,6 +597,10 @@ class TeamContextTracker:
     async def _list_roster(self) -> list[dict[str, Any]]:
         """Read the peer roster (the backend already excludes this member).
 
+        External-CLI peers carry ``cli_agent`` so the leader (and peers) can
+        identify third-party runtime members such as ``claude`` / ``codex``
+        even when their names or descriptions do not mention the backend.
+
         On a model-group pool the leader's roster also lists the models each
         member's calls were routed to, with when each took over -- the pool's
         ``"*"`` hides which model a member actually runs on, and the leader
@@ -611,6 +619,9 @@ class TeamContextTracker:
                 "desc": member.desc or "",
                 "role": member.role,
             }
+            cli_agent = get_member_cli_agent(member)
+            if cli_agent:
+                entry["cli_agent"] = cli_agent
             if label is not None:
                 entry["model_group"] = label
                 entry["models_used"] = _render_served_models(get_member_served_models(member))

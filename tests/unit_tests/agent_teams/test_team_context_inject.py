@@ -312,3 +312,83 @@ async def test_emitted_blank_updated_at_does_not_loop_after_stamp():
     assert second_body is None, "after the stamp, the probe must not re-fire"
     assert second_updated["member_prompt_mtime"] == stamped_mtime
 
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_predefined_external_cli_member_exposes_cli_agent_in_leader_roster():
+    """Predefined ExternalCliMemberSpec surfaces cli_agent in the leader's roster."""
+    from unittest.mock import AsyncMock
+
+    from openjiuwen.agent_teams.context import reset_session_id, set_session_id
+    from openjiuwen.agent_teams.messager import Messager
+    from openjiuwen.agent_teams.schema.team import (
+        ExternalCliAgentSpec,
+        ExternalCliMemberSpec,
+        TeamMemberSpec,
+    )
+    from openjiuwen.agent_teams.tools.database import DatabaseConfig, DatabaseType, TeamDatabase
+    from openjiuwen.agent_teams.tools.team import TeamBackend
+
+    class _StubSession:
+        def __init__(self) -> None:
+            self.state: dict[str, Any] = {}
+
+        def get_state(self, key: str | None = None) -> Any:
+            return dict(self.state) if key is None else self.state.get(key)
+
+        def update_state(self, data: dict[str, Any]) -> None:
+            self.state.update(data)
+
+        async def commit(self) -> None:
+            return None
+
+    token = set_session_id("session_cli_roster")
+    database = TeamDatabase(DatabaseConfig(db_type=DatabaseType.SQLITE, connection_string=":memory:"))
+    try:
+        await database.initialize()
+        backend = TeamBackend(
+            team_name="third_party_team",
+            member_name="team_leader",
+            is_leader=True,
+            db=database,
+            messager=AsyncMock(spec=Messager),
+            predefined_members=[
+                ExternalCliMemberSpec(
+                    member_name="agent-d687bbe0",
+                    display_name="三方专家",
+                    desc="test",
+                    prompt="",
+                    external_cli=ExternalCliAgentSpec(cli_agent="claude"),
+                ),
+                TeamMemberSpec(
+                    member_name="native-expert",
+                    display_name="内置专家",
+                    desc="native desc",
+                    prompt="",
+                ),
+            ],
+        )
+        await backend.build_team(
+            display_name="三方专家团",
+            desc="team desc",
+            leader_display_name="负责人",
+            leader_desc="leader desc",
+        )
+        tracker = TeamContextTracker(
+            team_backend=backend,
+            member_name="team_leader",
+            role=TeamRole.LEADER,
+            display_name="负责人",
+            language="cn",
+        )
+        session = _StubSession()
+        pending = await tracker.pending_text(session)
+
+        assert pending is not None
+        assert '<team-event kind="roster">' in pending
+        assert "- member_name=agent-d687bbe0 display_name=三方专家 cli_agent=claude :: test" in pending
+        assert "- member_name=native-expert display_name=内置专家 :: native desc" in pending
+    finally:
+        reset_session_id(token)
+        await database.close()
+
