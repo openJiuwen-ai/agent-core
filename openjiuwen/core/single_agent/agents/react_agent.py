@@ -2125,6 +2125,8 @@ class ReActAgent(BaseAgent):
         final messages and tools; a result dict from it is returned instead
         of calling the model.
         """
+        # Only the attempt that returns a stopped answer may end the turn as stopped.
+        ctx.extra.pop(_model_stream.STOP_REASON_KEY, None)
         # --- Finalize system message and context window (post-rails) ---
         llm = self._get_llm()
         kv_runtime = self._kv_cache_model_call_hook.resolve_runtime(
@@ -2440,16 +2442,16 @@ class ReActAgent(BaseAgent):
                 provider_metadata=accumulated_chunk.provider_metadata,
                 provider_content=accumulated_chunk.provider_content,
             )
-        if stop_reason is not None:
-            await self._close_stream_updates(
-                session, update_trail, _model_stream.STREAM_STOPPED_REASON, stop_reason, chunk_index
-            )
-            return await self._stopped_stream_message(ctx, context_window, ai_message, stop_reason)
-        ctx.inputs.response = ai_message
         try:
+            if stop_reason is not None:
+                await self._close_stream_updates(
+                    session, update_trail, _model_stream.STREAM_STOPPED_REASON, stop_reason, chunk_index
+                )
+                return await self._stopped_stream_message(ctx, context_window, ai_message, stop_reason)
+            ctx.inputs.response = ai_message
             await self._report_model_response(ctx, context_window, ai_message)
         except Exception as exc:
-            # The stream ended but its response failed the check: a retry restarts what was shown too.
+            # A retry also replaces output shown before a stop or response check failed.
             if shown:
                 ctx.extra[_model_stream.RESTART_REASON_KEY] = _model_stream.stream_failure_reason(exc)
             raise

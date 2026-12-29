@@ -264,6 +264,31 @@ async def test_a_rail_stops_the_answer_while_a_tool_call_is_written(stream_model
 
 
 @pytest.mark.asyncio
+async def test_retry_after_usage_failure_drops_the_stopped_answer(monkeypatch):
+    model, bodies = _scripted_model([(_message("Partial"), None), (_message("Complete."), None)])
+    agent = _agent(model)
+
+    def stop_first_attempt(ctx, chunk):
+        if ctx.retry_attempt == 0 and chunk.content:
+            ctx.request_model_stream_stop("enough")
+
+    await agent.register_rail(_InspectorRail(stop_first_attempt))
+    await agent.register_rail(_RetryOnceRail())
+    monkeypatch.setattr(agent, "_emit_context_usage", AsyncMock(side_effect=[RuntimeError("usage failed"), None]))
+
+    frames = await _frames(agent, _inputs("weather?"))
+
+    assert len(bodies) == 2
+    assert _final(frames)["termination_reason"] == AgentTerminationReason.TEXT_TERMINATION
+    assert _final(frames)["output"] == "Complete."
+    kinds = [frame.type for frame in frames]
+    assert kinds.count("llm_stream_restart") == 1
+    restart = kinds.index("llm_stream_restart")
+    assert _texts(frames[:restart]) == ["Partial"]
+    assert _texts(frames[restart:]) == ["Complete."]
+
+
+@pytest.mark.asyncio
 async def test_a_stop_asked_for_before_the_answer_streams_is_dropped():
     model, bodies = _scripted_model([(_message("Sunny."), None)])
 
