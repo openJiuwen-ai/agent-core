@@ -220,7 +220,8 @@ class AgentArtsMemoryProvider(MemoryProvider):
         names = {
             name
             for name, param in signature.parameters.items()
-            if name != "self" and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            if name != "self"
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
         }
         if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()):
             names.update(optional)
