@@ -459,7 +459,9 @@ async def test_search_tool_normalizes_missing_created_at_to_empty_string():
     provider._client = fake
     await provider.initialize(session_id="search-session")
 
-    data = json.loads(await provider.handle_tool_call("external_memory_search", {"query": "x"}))
+    data = json.loads(
+        await provider.handle_tool_call("external_memory_search", {"query": "x"})
+    )
     assert data["results"][0]["created_at"] == ""
 
 
@@ -805,6 +807,7 @@ async def test_sync_turn_disabled_is_noop():
     assert fake.message_call is None
 
 
+
 # ---------------------------------------------------------------- capability probing (PR #4844 review)
 
 
@@ -839,8 +842,9 @@ async def test_search_tool_tolerates_old_sdk_dataclass_without_optional_fields(m
     filters = fake.search_calls[-1]["filters"]
     assert isinstance(filters, OldSdkFilter)
     assert filters.query == "x"
-    assert filters.actor_id == "u1"
-    assert "rerank" not in vars(filters)  # capability-probed out
+    assert filters.actor_id == "u1"  # scope conditions always forwarded
+    assert filters.strategy_type == "semantic"
+    assert "rerank" not in vars(filters)  # capability-probed out (0.1.6 lacks the field)
     assert "only_actived" not in vars(filters)
 
 
@@ -868,3 +872,49 @@ async def test_search_tool_probes_plain_class_constructor_capabilities(monkeypat
     assert kwargs["only_actived"] is True  # **kwargs accepts options: pre-review passthrough behavior
     assert kwargs["rerank"] is False
     assert kwargs["start_time"] == 1  # **kwargs forwards probed optional names verbatim
+
+
+@pytest.mark.asyncio
+async def test_search_tool_opaque_signature_forwards_scope_conditions(monkeypatch):
+    """Uninspectable constructor: scope/condition filters stay forwarded; only rerank/only_actived are gated."""
+    config_module = sys.modules["agentarts.sdk.memory.inner.config"]
+
+    class OpaqueFilter:
+        # C-implemented or otherwise opaque __init__: inspect.signature raises ValueError.
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    import openjiuwen.core.memory.external.agentarts_memory_provider as provider_module
+
+    real_signature = provider_module.inspect.signature
+
+    def raising_signature(*_args, **_kwargs):
+        raise ValueError("no signature found for builtin-type __init__")
+
+    monkeypatch.setattr(provider_module.inspect, "signature", raising_signature)
+    monkeypatch.setattr(config_module, "MemorySearchFilter", OpaqueFilter)
+
+    provider = AgentArtsMemoryProvider(api_key="k", space_id="space")
+    fake = FakeAgentArtsClient()
+    provider._client = fake
+
+    await provider.handle_tool_call(
+        "external_memory_search",
+        {
+            "query": "x",
+            "only_actived": True,
+            "user_id": "call-user",
+            "strategy_type": "semantic",
+            "start_time": 1700000000000,
+            "end_time": 1700086400000,
+        },
+    )
+    kwargs = fake.search_calls[-1]["filters"].kwargs
+    assert kwargs["query"] == "x"
+    assert kwargs["actor_id"] == "call-user"  # scope preserved, never silently dropped
+    assert kwargs["strategy_type"] == "semantic"
+    assert kwargs["start_time"] == 1700000000000
+    assert kwargs["end_time"] == 1700086400000
+    assert kwargs["only_actived"] is True  # opaque path treated as supporting the options
+    assert kwargs["rerank"] is False
+    monkeypatch.setattr(provider_module.inspect, "signature", real_signature)
