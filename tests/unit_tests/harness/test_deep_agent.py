@@ -36,7 +36,7 @@ from openjiuwen.core.single_agent.rail.base import (
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.harness import Workspace, create_deep_agent
-from openjiuwen.harness.deep_agent import DeepAgent
+from openjiuwen.harness.deep_agent import DeepAgent, _classify_round_error, _format_exception_summary
 from openjiuwen.harness.observability.rail import AgentObservabilityRail
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.rails._multimodal import should_enable_read_image_multimodal
@@ -2213,4 +2213,273 @@ def test_create_subagent_wrapper_hooks_preserve_parent_session_id(tmp_path: Path
         assert mock_browser.call_args.kwargs["parent_session_id"] == "root-1"
     finally:
         DeepAgent.create_subagent = orig_cls_method  # type: ignore[method-assign]
+
+
+def test_classify_round_error_detects_rate_limit_in_message() -> None:
+    """Error messages containing rate-limit text signals are classified as rate_limit."""
+    assert _classify_round_error(RuntimeError("too many requests")) == "rate_limit"
+
+
+def test_classify_round_error_detects_http_429_with_context() -> None:
+    """429 only counts when it appears in an HTTP/limiting context."""
+    assert _classify_round_error(RuntimeError("http status 429")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("api request failed with code 429")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("server returned 429 too many requests")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("request returned 429 error")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("response code: 429")) == "rate_limit"
+
+
+def test_classify_round_error_detects_rate_limit_in_type_name() -> None:
+    """Exception class names containing rate_limit signals are classified as rate_limit."""
+    class RateLimitExceededError(RuntimeError):
+        pass
+    assert _classify_round_error(RateLimitExceededError("upstream refused")) == "rate_limit"
+
+
+def test_classify_round_error_follows_cause_chain() -> None:
+    """Rate-limit cause nested via exception chaining is still detected."""
+    cause = RuntimeError("upstream rate_limit")
+    wrapped = RuntimeError("round failed")
+    wrapped.__cause__ = cause
+    assert _classify_round_error(wrapped) == "rate_limit"
+
+
+def test_classify_round_error_follows_context_chain() -> None:
+    """Rate-limit cause nested via exception context is still detected."""
+    cause = RuntimeError("upstream rate_limit")
+    wrapped = RuntimeError("round failed")
+    wrapped.__context__ = cause
+    assert _classify_round_error(wrapped) == "rate_limit"
+
+
+def test_classify_round_error_checks_context_even_when_cause_exists() -> None:
+    """If __cause__ does not contain the signal, __context__ is still checked."""
+    cause = RuntimeError("unrelated cause")
+    context = RuntimeError("upstream rate_limit")
+    wrapped = RuntimeError("round failed")
+    wrapped.__cause__ = cause
+    wrapped.__context__ = context
+    assert _classify_round_error(wrapped) == "rate_limit"
+
+
+def test_classify_round_error_handles_circular_chain() -> None:
+    """Circular exception chains must not cause an infinite loop."""
+    first = RuntimeError("first")
+    second = RuntimeError("second")
+    first.__cause__ = second
+    second.__cause__ = first
+    assert _classify_round_error(first) == "round_execution_error"
+
+
+def test_classify_round_error_rejects_embedded_429_numbers() -> None:
+    """Numeric codes like 1429 or 4290 must not be mistaken for HTTP 429."""
+    assert _classify_round_error(RuntimeError("error code 1429")) == "round_execution_error"
+    assert _classify_round_error(RuntimeError("error code 4290")) == "round_execution_error"
+
+
+def test_classify_round_error_rejects_bare_429_without_http_context() -> None:
+    """Standalone 429 without HTTP/limiting context must not be treated as rate-limit."""
+    # JSON parse error commonly seen in agent loops.
+    assert (
+        _classify_round_error(
+            RuntimeError("Expecting value: line 1 column 429 (char 429)")
+        )
+        == "round_execution_error"
+    )
+    # Unrelated token/offset counts.
+    assert _classify_round_error(RuntimeError("exceeded by 429 tokens")) == "round_execution_error"
+    # Request id containing 429-like substring.
+    assert (
+        _classify_round_error(RuntimeError('request_id="b6429d0e-1234-5678-9abc-def012345678"'))
+        == "round_execution_error"
+    )
+
+
+def test_classify_round_error_falls_back_to_round_execution_error() -> None:
+    """Unrelated exceptions should still fold to round_execution_error."""
+    assert _classify_round_error(RuntimeError("something unrelated")) == "round_execution_error"
+
+
+def test_classify_round_error_priority_auth_quota_signals_over_rate_limit() -> None:
+    """Auth/quota/billing signals take precedence over generic 429/rate-limit.
+
+    When a wrapped response contains both 429 and an a concrete APIG auth/quota
+    code, the round should remain ``round_execution_error`` so downstream
+    consumers (e.g. jiuwenswarm) can still classify it as ``login_required``,
+    ``quota_exhausted`` or ``free_model_endpoint_error``.
+    """
+    # APIG.0305 login/auth failure wrapped in 429.
+    assert (
+        _classify_round_error(
+            RuntimeError(
+                "[181001] model call failed, reason: Error code: 429 - "
+                "{'error_code': 'APIG.0305'}"
+            )
+        )
+        == "round_execution_error"
+    )
+    # APIG.0308 daily quota exhausted should not become rate_limit.
+    assert (
+        _classify_round_error(
+            RuntimeError("upstream error code 429, error_code: APIG.0308")
+        )
+        == "round_execution_error"
+    )
+    # insufficient_quota should not become rate_limit even with 429 context.
+    assert (
+        _classify_round_error(
+            RuntimeError("error code: 429, insufficient_quota")
+        )
+        == "round_execution_error"
+    )
+    # free_model_endpoint_error should not become rate_limit.
+    assert (
+        _classify_round_error(RuntimeError("error 429, free_model_endpoint_error"))
+        == "round_execution_error"
+    )
+    # Chinese quota indicators should not become rate_limit.
+    assert (
+        _classify_round_error(RuntimeError("请求失败 429，余额不足"))
+        == "round_execution_error"
+    )
+
+
+def test_classify_round_error_detects_structured_429_status_code() -> None:
+    """Structured status_code/status attributes should be recognised."""
+
+    class StatusCodeException(RuntimeError):
+        def __init__(self, status_code: int) -> None:
+            super().__init__("upstream error")
+            self.status_code = status_code
+
+    class Response:
+        def __init__(self, status_code: int):
+            self.status_code = status_code
+
+    class WithResponse(RuntimeError):
+        def __init__(self) -> None:
+            super().__init__("upstream error")
+            self.response = Response(429)
+
+    class WithDetails(RuntimeError):
+        def __init__(self) -> None:
+            super().__init__("upstream error")
+            self.details = {"status_code": 429}
+
+    assert _classify_round_error(StatusCodeException(429)) == "rate_limit"
+    assert _classify_round_error(WithResponse()) == "rate_limit"
+    assert _classify_round_error(WithDetails()) == "rate_limit"
+    # Non-429 status codes should not be treated as rate-limit.
+    assert _classify_round_error(StatusCodeException(500)) == "round_execution_error"
+
+
+def test_classify_round_error_detects_common_429_text_formats() -> None:
+    """Common textual 429 representations should be recognised as rate-limit."""
+    assert _classify_round_error(RuntimeError("status_code=429")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("HTTPStatusCode: 429")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("429 Status Code")) == "rate_limit"
+    assert _classify_round_error(RuntimeError("429 RESOURCE_EXHAUSTED")) == "rate_limit"
+    assert (
+        _classify_round_error(
+            RuntimeError("Response status code was unacceptable: 429")
+        )
+        == "rate_limit"
+    )
+    assert (
+        _classify_round_error(RuntimeError("请求过于频繁，请稍后再试"))
+        == "rate_limit"
+    )
+    assert _classify_round_error(RuntimeError("接口被限流，429")) == "rate_limit"
+
+
+def test_classify_round_error_detects_additional_auth_quota_signals() -> None:
+    """Additional auth/quota/billing signals from jiuwenswarm must take priority."""
+    # APIG.0316 / APIG.0319 are login_required in jiuwenswarm.
+    assert (
+        _classify_round_error(RuntimeError("Error code: 429 - {'error_code': 'APIG.0316'}"))
+        == "round_execution_error"
+    )
+    assert (
+        _classify_round_error(RuntimeError("Error code: 429 - {'error_code': 'APIG.0319'}"))
+        == "round_execution_error"
+    )
+    # Quota/billing text signals.
+    assert _classify_round_error(RuntimeError("429 欠费")) == "round_execution_error"
+    assert _classify_round_error(RuntimeError("额度已用完，429")) == "round_execution_error"
+    assert _classify_round_error(RuntimeError("insufficient_balance")) == "round_execution_error"
+    assert _classify_round_error(RuntimeError("budget_exceeded")) == "round_execution_error"
+    assert _classify_round_error(RuntimeError("quota_exhausted")) == "round_execution_error"
+
+
+def test_classify_round_error_scans_details_and_code_attributes() -> None:
+    """Structured error info in details/code/response should be scanned."""
+
+    class DetailsException(RuntimeError):
+        def __init__(self, details: Dict[str, Any]) -> None:
+            super().__init__("Error code: 429")
+            self.details = details
+
+    class CodeException(RuntimeError):
+        def __init__(self, code: str) -> None:
+            super().__init__("upstream error")
+            self.code = code
+
+    # details.error_code outranks generic 429.
+    assert (
+        _classify_round_error(DetailsException({"error_code": "APIG.0305"}))
+        == "round_execution_error"
+    )
+    assert (
+        _classify_round_error(DetailsException({"error_code": "APIG.0308"}))
+        == "round_execution_error"
+    )
+    # .code attribute outranks generic 429.
+    assert _classify_round_error(CodeException("APIG.0308")) == "round_execution_error"
+    # Generic details without priority signals still rate-limits when 429 is present.
+    assert (
+        _classify_round_error(DetailsException({"status_code": 429, "message": "too many"}))
+        == "rate_limit"
+    )
+
+
+def test_format_exception_summary_carries_diagnostic_fields() -> None:
+    """Exception summary should carry enough context for downstream classifiers."""
+
+    class DummyException(RuntimeError):
+        def __init__(self) -> None:
+            super().__init__("upstream refused")
+            self.status_code = 429
+            self.code = "APIG.0308"
+            self.details = {"error_code": "APIG.0308"}
+
+    summary = _format_exception_summary(DummyException())
+    assert "DummyException: upstream refused" in summary
+    assert "status_code=429" in summary
+    assert "code=APIG.0308" in summary
+    assert "error_code=APIG.0308" in summary
+
+
+def test_classify_round_error_priority_wins_over_rate_limit_in_mixed_chains() -> None:
+    """Priority auth/quota signals anywhere in the chain outrank rate-limit.
+
+    The classification must depend on semantic priority, not on whether a
+    signal happens to sit in ``__cause__`` or ``__context__``.
+    """
+    # cause is priority, context is rate-limit -> round_execution_error
+    wrapped = RuntimeError("round failed")
+    wrapped.__cause__ = RuntimeError("Error code: 429 - {'error_code': 'APIG.0305'}")
+    wrapped.__context__ = RuntimeError("too many requests")
+    assert _classify_round_error(wrapped) == "round_execution_error"
+
+    # cause is rate-limit, context is priority -> round_execution_error
+    wrapped = RuntimeError("round failed")
+    wrapped.__cause__ = RuntimeError("upstream rate_limit")
+    wrapped.__context__ = RuntimeError("APIG.0308 daily quota exhausted")
+    assert _classify_round_error(wrapped) == "round_execution_error"
+
+    # Both sides are rate-limit -> rate_limit
+    wrapped = RuntimeError("round failed")
+    wrapped.__cause__ = RuntimeError("upstream rate_limit")
+    wrapped.__context__ = RuntimeError("too many requests")
+    assert _classify_round_error(wrapped) == "rate_limit"
 
