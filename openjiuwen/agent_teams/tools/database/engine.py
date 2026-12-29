@@ -913,6 +913,17 @@ def _ensure_dynamic_table_indexes(
                     f"ALTER TABLE {q_table} ADD COLUMN change_notes {text_ddl}"
                 )
                 team_logger.info("Migrated task table %s: added change_notes column", table_name)
+            for column in ("requires_artifacts", "waiting_on", "artifact_validation"):
+                if column not in task_columns:
+                    sync_conn.exec_driver_sql(
+                        f"ALTER TABLE {q_table} ADD COLUMN {column} {text_ddl}"
+                    )
+                    team_logger.info("Migrated task table %s: added %s column", table_name, column)
+            if "waiting_since" not in task_columns:
+                sync_conn.exec_driver_sql(
+                    f"ALTER TABLE {q_table} ADD COLUMN waiting_since BIGINT"
+                )
+                team_logger.info("Migrated task table %s: added waiting_since column", table_name)
 
             # MySQL/MariaDB create() used to emit VARCHAR(255) for bare str
             # Fields. Widen existing short columns so long notes/content land.

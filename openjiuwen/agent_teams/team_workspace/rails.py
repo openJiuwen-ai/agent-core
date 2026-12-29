@@ -57,6 +57,10 @@ class TeamWorkspaceRail(DeepAgentRail):
         self._outputs_dir = os.path.abspath(os.path.expanduser(outputs_dir)) if outputs_dir else None
         self._last_pull_time: float = 0.0
         self._pull_interval: float = 5.0
+        # #28 P1 failure-stop: per-path write failure count. One retry is
+        # allowed; a second failure blocks the path with a diagnostic mark
+        # instead of letting the model loop forever.
+        self._write_failures: dict[str, int] = {}
 
     def init(self, agent) -> None:
         """Populate team_workspace on the agent's CwdState.
@@ -158,6 +162,21 @@ class TeamWorkspaceRail(DeepAgentRail):
         if not self._is_deliverable_path(path):
             return
 
+        if self._tool_failed(ctx):
+            failures = self._write_failures.get(path, 0) + 1
+            self._write_failures[path] = failures
+            if failures <= 1:
+                ctx.extra["workspace_write_retry"] = (
+                    f"Deliverable write failed for {path}; retry at most once with a corrected path."
+                )
+            else:
+                ctx.extra["workspace_write_blocked"] = (
+                    f"Deliverable write failed twice for {path}; stopping retries and reporting a diagnostic failure."
+                )
+                team_logger.error("deliverable write failed twice for %s; blocking retries", path)
+            return
+        self._write_failures.pop(path, None)
+
         real_path = self._resolve_workspace_relative(path)
 
         # Auto version control (includes push in distributed mode)
@@ -176,6 +195,21 @@ class TeamWorkspaceRail(DeepAgentRail):
                     artifact_path=real_path,
                 ),
             )
+
+    @staticmethod
+    def _tool_failed(ctx: AgentCallbackContext) -> bool:
+        """Best-effort detection of a failed write tool result (#28 P1)."""
+        if getattr(ctx, "exception", None) is not None:
+            return True
+        result = getattr(ctx.inputs, "tool_result", None)
+        if result is None:
+            return False
+        success = getattr(result, "success", None)
+        if isinstance(success, bool):
+            return not success
+        if isinstance(result, dict) and isinstance(result.get("success"), bool):
+            return not result["success"]
+        return False
 
     async def _maybe_pull(self) -> None:
         """Throttled pull: at most once per _pull_interval seconds."""

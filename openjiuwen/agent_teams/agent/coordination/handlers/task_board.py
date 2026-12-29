@@ -13,6 +13,7 @@ Stale-task sweeping on poll ticks lives in :class:`StaleTaskHandler`.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import ClassVar
 
 from openjiuwen.agent_teams.agent.coordination.event_bus import (
@@ -54,7 +55,9 @@ class TaskBoardHandler(BaseCoordinationHandler):
         TeamEvent.TASK_STARTED: "on_task_board_event",
         TeamEvent.TASK_COMPLETED: "on_task_board_event",
         TeamEvent.TASK_UNBLOCKED: "on_task_board_event",
+        TeamEvent.TASK_ARTIFACTS_MISSING: "on_task_artifacts_missing",
         TeamEvent.TASK_RELEASED: "on_task_board_event",
+        TeamEvent.WORKSPACE_ARTIFACT_UPDATED: "on_workspace_artifact_updated",
         # Verify gate (F_59): submit targets reviewers, verdict targets the author
         TeamEvent.TASK_SUBMITTED_FOR_REVIEW: "on_task_submitted_for_review",
         TeamEvent.TASK_VERIFIED: "on_task_verified",
@@ -568,6 +571,8 @@ class TaskBoardHandler(BaseCoordinationHandler):
         member_name = self._blueprint.member_name
         if not member_name or self._infra.task_manager is None:
             return
+        if event.event_type == TeamEvent.TASK_COMPLETED:
+            await self._wake_waiting_on_task(event.get_payload().task_id)
         await self._consume_acceptance(event)
         await self._poll.resume_polls()
         if self._blueprint.role != TeamRole.LEADER and event.event_type not in self._TEAMMATE_NUDGE_EVENTS:
@@ -589,6 +594,94 @@ class TaskBoardHandler(BaseCoordinationHandler):
         if self._blueprint.role == TeamRole.LEADER and event.event_type in self._LEADER_COMPLETION_EVENTS:
             just_completed = event.get_payload().task_id
         await self._nudge_idle_agent(member_name, just_completed=just_completed)
+
+    async def on_workspace_artifact_updated(self, event: EventMessage) -> None:
+        """Wake members waiting on a just-written deliverable and recheck gated deps (#28)."""
+        payload = event.get_payload()
+        artifact_path = str(getattr(payload, "artifact_path", "") or "")
+        task_manager = self._infra.task_manager
+        if task_manager is None:
+            return
+        try:
+            await task_manager.recheck_artifact_dependencies()
+        except Exception as exc:  # noqa: BLE001 - event handling stays best effort
+            team_logger.warning("artifact dependency recheck failed: %s", exc)
+        member_name = self._blueprint.member_name
+        if not member_name:
+            return
+        tasks = await task_manager.list_tasks()
+        for task in tasks:
+            waiting = (task.waiting_on or "").strip()
+            if task.assignee != member_name or not waiting.startswith("artifact:"):
+                continue
+            target = waiting[len("artifact:"):].strip()
+            if not target:
+                continue
+            if not (
+                artifact_path == target
+                or artifact_path.endswith("/" + target.lstrip("/"))
+                or artifact_path.endswith("\\" + target)
+                or Path(artifact_path).name == Path(target).name
+            ):
+                continue
+            await task_manager.clear_waiting_on(task.task_id)
+            body = (
+                f"Artifact '{target}' is now available at {artifact_path}. "
+                f"You were waiting on it for task #{task.task_id}; resume your work."
+            )
+            await self._round.deliver_input(
+                render_event(kind="artifact-ready", body=body, task_id=task.task_id),
+                use_steer=False,
+            )
+            team_logger.info(
+                "[%s] woke task %s after artifact %s arrived",
+                member_name,
+                task.task_id,
+                artifact_path,
+            )
+
+    async def _wake_waiting_on_task(self, completed_task_id: str) -> None:
+        """Wake tasks that registered ``waiting_on=task:<completed_task_id>``."""
+        task_manager = self._infra.task_manager
+        member_name = self._blueprint.member_name
+        if task_manager is None or not member_name:
+            return
+        target = f"task:{completed_task_id}"
+        for task in await task_manager.list_tasks():
+            if task.assignee != member_name or (task.waiting_on or "").strip() != target:
+                continue
+            await task_manager.clear_waiting_on(task.task_id)
+            body = (
+                f"Upstream task #{completed_task_id} has completed. "
+                f"You were waiting on it for task #{task.task_id}; resume your work."
+            )
+            await self._round.deliver_input(
+                render_event(kind="task-ready", body=body, task_id=task.task_id),
+                use_steer=False,
+            )
+
+    async def on_task_artifacts_missing(self, event: EventMessage) -> None:
+        """Explicitly tell the leader that a completed upstream lacks deliverables (#28)."""
+        payload = event.get_payload()
+        await self._poll.resume_polls()
+        if self._blueprint.role != TeamRole.LEADER:
+            return
+        missing = ", ".join(payload.missing_artifacts or ()) or "-"
+        body = (
+            f"Upstream task #{payload.upstream_task_id} completed but required artifacts are missing "
+            f"for downstream task #{payload.task_id}: {missing}. "
+            f"Task #{payload.task_id} remains BLOCKED until the artifacts exist."
+        )
+        await self._round.deliver_input(
+            render_event(kind="task-artifacts-missing", body=body, task_id=payload.task_id),
+            use_steer=False,
+        )
+        team_logger.info(
+            "leader notified: task %s blocked by missing artifacts %s from upstream %s",
+            payload.task_id,
+            missing,
+            payload.upstream_task_id,
+        )
 
     async def _leader_needs_no_decision(self, event: EventMessage) -> bool:
         """Whether a board event is progress only, from the leader's point of view (F_121).
