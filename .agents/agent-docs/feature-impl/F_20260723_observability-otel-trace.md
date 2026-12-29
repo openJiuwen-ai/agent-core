@@ -48,6 +48,17 @@ migration_sha256: 7b1a492fca2ce1ea9796392cc787815a1f25ec2ea7b26be297ec089a81074f
 | 范围 | `openjiuwen/agent_teams/observability/` + `openjiuwen/harness/observability/`（agent 层 span 的归属层） |
 | Refs | #1013 |
 
+## 2026-12-29 定向复验
+
+[!1684](https://gitcode.com/openJiuwen/agent-core/pull/1684/discuss) 在 `5ccb1ac85` 同时修订本记录并加入 [Team 模拟模型测试](../../../tests/unit_tests/agent_teams/observability/test_team_observability_mock_llm.py)。
+本次在 `cf7b5eefe`（Windows、Python 3.13.12、pytest 9.1.1）复跑该文件。首次收集因缺少 `agent_shield` 中断，随后通过 `PYTHONPATH` 引入项目锁定的 agent-security `40cc6de264` 源码。
+
+```text
+python -B -X utf8 -m pytest -o addopts= -p no:cacheprovider -q --tb=short --disable-warnings tests/unit_tests/agent_teams/observability/test_team_observability_mock_llm.py
+```
+
+`test_leader_single_iteration_trace_via_runner` 通过（1 项，4 条警告）。用例通过内存导出器检查 Agent span 的父链回到 Team span，且没有孤立 span。此次未连接真实模型或外部 OTLP 后端，结果仅适用于上述版本，原始交付时的执行结果仍待核实。
+
 ## 设计目标
 
 将 Agent Team 运行期的 span 树通过 OTLP 协议发送到 OpenTelemetry 兼容后端（Langfuse / Grafana / Jaeger / SigNoz 等），用于事后排查和性能分析。
