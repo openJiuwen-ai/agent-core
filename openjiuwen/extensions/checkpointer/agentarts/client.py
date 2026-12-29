@@ -129,8 +129,10 @@ class AgentArtsMemoryClient:
 
     @property
     def closed(self) -> bool:
-        """Whether explicitly closed (for in-process cache invalidation; a lazily
-        created session that was never built does not count as closed)."""
+        """Whether explicitly closed (for in-process cache invalidation).
+
+        A lazily created session that was never built does not count as closed.
+        """
         return self._closed
 
     async def _http(self) -> aiohttp.ClientSession:

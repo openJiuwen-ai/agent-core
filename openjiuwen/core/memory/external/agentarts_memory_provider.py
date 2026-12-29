@@ -217,12 +217,12 @@ class AgentArtsMemoryProvider(MemoryProvider):
             signature = inspect.signature(filter_cls.__init__)
         except (TypeError, ValueError):
             return frozenset(optional)
-        names = {
-            name
-            for name, param in signature.parameters.items()
-            if name != "self"
-            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        }
+        names: set[str] = set()
+        for name, param in signature.parameters.items():
+            if name == "self":
+                continue
+            if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                names.add(name)
         if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()):
             names.update(optional)
         return frozenset(names)

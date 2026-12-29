@@ -107,8 +107,10 @@ class AgentArtsFrameError(ValidationError, ValueError):
 
 
 class AgentArtsFrameTooLargeError(AgentArtsFrameError):
-    """The encoded frame exceeds the parts or request-body limit; there is no
-    large-object API, so fail explicitly instead of truncating."""
+    """Encoded frame exceeds the parts or request-body limit.
+
+    There is no large-object API, so fail explicitly instead of truncating.
+    """
 
 
 class AgentArtsConfError(ValidationError, ValueError):
@@ -141,8 +143,11 @@ def validate_part_limit(value: object) -> int:
 
 
 def utf16_len(value: str) -> int:
-    """UTF-16 unit count of ``value`` (characters outside the BMP count as 2, matching
-    the remote's JS-style length counting)."""
+    """UTF-16 unit count of ``value``.
+
+    Characters outside the BMP count as 2, matching the remote's JS-style
+    length counting.
+    """
     return len(value.encode("utf-16-le")) // 2
 
 
