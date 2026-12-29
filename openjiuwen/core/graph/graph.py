@@ -32,12 +32,14 @@ from openjiuwen.core.graph.executable import (
 )
 from openjiuwen.core.graph.pregel import (
     END,
+    IS_MAIN,
     MAX_RECURSIVE_LIMIT,
     Pregel,
     PregelBuilder,
     PregelConfig,
     START,
 )
+from openjiuwen.core.graph.pregel.constants import NS, RECURSION_LIMIT, SESSION_ID
 from openjiuwen.core.graph.pregel.constants import SESSION_ID
 from openjiuwen.core.graph.store import GraphStore
 from openjiuwen.core.graph.vertex import Vertex
@@ -307,19 +309,38 @@ class PregelGraph(Graph):
             await node.reset()
 
 
+def resolve_is_main(config: Any = None) -> bool:
+    """Return whether this graph owns the workflow checkpoint.
+
+    A caller that passes a config keeps the subgraph reading unless it sets
+    is_main explicitly, so existing nested executions do not start checkpointing.
+    """
+    if config is None:
+        return True
+    return bool(config.get(IS_MAIN, False))
+
+
+def normalize_config(config: Any, session_id: str, workflow_id: str) -> PregelConfig:
+    """Fill the keys Pregel needs; the caller only supplies what it wants to override."""
+    resolved = dict(config) if config is not None else {}
+    resolved.setdefault(SESSION_ID, session_id)
+    resolved.setdefault(NS, workflow_id)
+    if not resolved.get(RECURSION_LIMIT):
+        resolved[RECURSION_LIMIT] = MAX_RECURSIVE_LIMIT
+    return resolved
+
+
 class CompiledGraph(ExecutableGraph):
     def __init__(self, pregel: Pregel, checkpointer: Checkpointer):
         self._pregel = pregel
         self._checkpointer = checkpointer
 
     async def _invoke(self, inputs: Input, session: BaseSession, config: Any = None) -> Output:
-        is_main = False
         session_id = session.session_id()
         workflow_id = session.workflow_id()
 
-        if config is None:
-            is_main = True
-            config = PregelConfig(session_id=session_id, ns=workflow_id, recursion_limit=MAX_RECURSIVE_LIMIT)
+        is_main = resolve_is_main(config)
+        config = normalize_config(config, session_id, workflow_id)
 
         try:
             if is_main:
