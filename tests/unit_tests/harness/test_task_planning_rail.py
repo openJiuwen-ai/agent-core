@@ -1018,3 +1018,38 @@ async def test_after_tool_call_publishes_todo_result_without_extra_read() -> Non
     assert tool.load_snapshot.await_count == 0
     manager.add_section.assert_awaited_once()
     assert json.loads(manager.add_section.await_args.kwargs["content"]) == snapshot
+
+
+@pytest.mark.asyncio
+async def test_before_model_call_probes_sandbox_todo_file_through_fs_backend() -> None:
+    """An existing todo file is discovered via the tool FS backend, not host stat."""
+    import json
+    from types import SimpleNamespace
+
+    snapshot = {"revision": "r1", "todos": [{"id": "a", "content": "Task a", "status": "pending"}]}
+    session = Session(session_id="sandbox-todo-session")
+    session.update_state({"deepagent": {"iteration": 0, "task_plan": None}})
+    rail = TaskPlanningRail(inject_prompt=False)
+    rail.system_prompt_builder = MagicMock(language="en")
+    tool = MagicMock()
+    tool.get_file_path.return_value = "/workspace/sandbox-todo-session/todo.json"
+    tool.fs.list_files = AsyncMock(return_value=SimpleNamespace(
+        code=0,
+        data=SimpleNamespace(list_items=[SimpleNamespace(name="todo.json")]),
+    ))
+    tool.load_snapshot = AsyncMock(return_value=snapshot)
+    rail.tools = [tool]
+    manager = MagicMock()
+    manager.add_section = AsyncMock()
+    manager.clear_section = AsyncMock()
+    ctx = SimpleNamespace(
+        agent=SimpleNamespace(prompt_attachment_manager=manager),
+        session=session,
+        extra={},
+    )
+
+    await rail.before_model_call(ctx)
+
+    assert tool.load_snapshot.await_count == 1
+    manager.add_section.assert_awaited_once()
+    assert json.loads(manager.add_section.await_args.kwargs["content"]) == snapshot

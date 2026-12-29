@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import os
 from typing import Any, Dict, Optional, List
 
 from openjiuwen.core.common.logging import logger
@@ -195,7 +195,7 @@ class TaskPlanningRail(DeepAgentRail):
                 self._todo_snapshots[session_id] = snapshot
             elif (
                 session_id in self._todo_snapshot_dirty
-                or self._todo_file_exists(tool, session_id)
+                or await self._todo_file_exists(tool, session_id)
                 or self._has_prior_assistant_message(ctx)
             ):
                 try:
@@ -399,7 +399,22 @@ class TaskPlanningRail(DeepAgentRail):
         return _UNSET
 
     @staticmethod
-    def _todo_file_exists(tool: Any, session_id: str) -> bool:
+    async def _probe_todo_file(tool, path: str) -> Optional[bool]:
+        """Whether ``path`` is listed in its parent directory, or None."""
+        try:
+            listing = await tool.fs.list_files(os.path.dirname(path))
+        except Exception:
+            return None
+        if getattr(listing, "code", -1) != 0 or listing.data is None:
+            # A missing parent directory is the normal "no todo list yet" case.
+            return False
+        name = os.path.basename(path)
+        items = getattr(listing.data, "list_items", None) or []
+        return any(getattr(item, "name", None) == name for item in items)
+
+    @staticmethod
+    async def _todo_file_exists(tool: Any, session_id: str) -> bool:
+        """Probe the session's todo file through the tool's FS backend; unknown counts as present."""
         getter = getattr(tool, "get_file_path", None)
         if not callable(getter):
             return False
@@ -409,10 +424,8 @@ class TaskPlanningRail(DeepAgentRail):
             return False
         if not isinstance(path, str) or not path:
             return False
-        try:
-            return Path(path).is_file()
-        except OSError:
-            return False
+        listed = await TaskPlanningRail._probe_todo_file(tool, path)
+        return listed is not False
 
     @staticmethod
     def _has_prior_assistant_message(ctx: Any) -> bool:
