@@ -18,9 +18,14 @@ import asyncio
 import os
 from pathlib import Path
 
+from openjiuwen.core.common.logging import session_logger
 from openjiuwen.core.session.vcs import constants as const
 from openjiuwen.core.session.vcs.backend import decode_log_entry, encode_log_entry
 from openjiuwen.core.session.vcs.models import Commit, Head, LogEntry, Snapshot
+
+# Upper bound on the tail kept in memory when inspecting a torn final line.
+# Larger tails are treated as torn and discarded rather than copied repeatedly.
+_MAX_TORN_TAIL_BYTES = 1024 * 1024
 
 
 class JsonlBackend:
@@ -67,12 +72,16 @@ class JsonlBackend:
                 handle.seek(-1, os.SEEK_END)
                 if handle.read(1) != b"\n":
                     # A prior crash left a torn line without its terminating
-                    # newline. Discard it back to the last complete record so
-                    # new entries never concatenate onto it and become unreadable.
-                    # Scan backwards in chunks to avoid loading the whole WAL.
+                    # newline. First check whether it is a complete valid record
+                    # missing only '\n'; if so, append the newline instead of
+                    # silently deleting a valid entry. Otherwise discard back to
+                    # the last complete record so new entries never concatenate
+                    # onto it and become unreadable.
                     size = handle.tell()
                     cut = 0
                     pos = size
+                    tail = b""
+                    tail_too_large = False
                     while pos > 0:
                         step = min(8192, pos)
                         pos -= step
@@ -81,8 +90,54 @@ class JsonlBackend:
                         idx = chunk.rfind(b"\n")
                         if idx != -1:
                             cut = pos + idx + 1
+                            if not tail_too_large:
+                                tail = chunk[idx + 1:] + tail
                             break
-                    handle.truncate(cut)
+                        if not tail_too_large:
+                            tail = chunk + tail
+                            if len(tail) > _MAX_TORN_TAIL_BYTES:
+                                tail_too_large = True
+                                tail = b""
+                    # Only rescue a complete record that HEAD already covers:
+                    # a record with event_id > HEAD was written before put_head
+                    # and is an uncommitted crash leftover; rescuing it would
+                    # duplicate the event_id of the next append() on replay.
+                    try:
+                        tail_text = tail.decode("utf-8")
+                    except UnicodeDecodeError:
+                        tail_text = ""
+                    head_event_id = 0
+                    try:
+                        head = self._load_head()
+                    except (ValueError, OSError) as exc:
+                        # A corrupt HEAD must not permanently block WAL appends;
+                        # treat it conservatively as event 0 so no unverified
+                        # trailing record is rescued. get_head() stays strict:
+                        # returning None for a corrupt HEAD would make
+                        # SessionVcsManager._ensure_loaded mistake it for a new
+                        # session and replay/overwrite the WAL.
+                        session_logger.warning(
+                            "Unreadable HEAD %s (%s); discarding torn WAL tail",
+                            self._head_path,
+                            exc,
+                        )
+                        head = None
+                    if head is not None:
+                        head_event_id = head.event_id
+                    rescued = decode_log_entry(tail_text) if tail_text else None
+                    if rescued is not None and rescued.event_id <= head_event_id:
+                        handle.seek(0, os.SEEK_END)
+                        handle.write(b"\n")
+                        if self._fsync_policy == const.FSYNC_EACH:
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                    else:
+                        session_logger.warning(
+                            "Discarded torn WAL tail (%d bytes) in %s before appending",
+                            size - cut,
+                            self._log_path,
+                        )
+                        handle.truncate(cut)
             handle.seek(0, os.SEEK_END)
             handle.write((line + "\n").encode("utf-8"))
             if self._fsync_policy == const.FSYNC_EACH:
@@ -97,7 +152,10 @@ class JsonlBackend:
         if not self._log_path.exists():
             return []
         entries: list[LogEntry] = []
-        with open(self._log_path, encoding="utf-8") as handle:
+        # errors="replace" keeps a torn multi-byte character from raising
+        # UnicodeDecodeError; the corrupted line then fails decode_log_entry
+        # (crc mismatch) and stops replay cleanly.
+        with open(self._log_path, encoding="utf-8", errors="replace") as handle:
             for raw in handle:
                 line = raw.rstrip("\n")
                 if not line:
@@ -184,16 +242,18 @@ class JsonlBackend:
     def _truncate(self, after_event_id: int) -> None:
         if self._log_path.exists():
             kept: list[str] = []
-            with open(self._log_path, encoding="utf-8") as handle:
+            with open(self._log_path, encoding="utf-8", errors="replace") as handle:
                 for raw in handle:
                     line = raw.rstrip("\n")
                     if not line:
                         continue
                     entry = decode_log_entry(line)
-                    if entry is None:
+                    # Mirror _read_log + _restore_at_event exactly: stop at the
+                    # first corrupt line or the first entry beyond after_event_id,
+                    # and keep only entries that replay would have applied.
+                    if entry is None or entry.event_id > after_event_id:
                         break
-                    if entry.event_id <= after_event_id:
-                        kept.append(line)
+                    kept.append(line)
             content = ("\n".join(kept) + "\n") if kept else ""
             self._write_atomic(self._log_path, content)
         for snap in self._load_all(self._snapshot_dir, Snapshot):
