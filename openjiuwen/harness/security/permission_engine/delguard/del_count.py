@@ -56,9 +56,10 @@ _RECURSIVE_FLAGS = frozenset({"-r", "-r", "-rf", "-fr", "-R", "--recursive", "-r
 
 # 拆分链式命令：`;`、`&&`、`||`、`|`、代码块起始的 `{`、以及幂等断开用的换行。
 # 管道右侧同样是真实执行的命令，不切分会漏掉其中的删除目标。
-# 代码块（``if(...){ ... }``、``foreach(...){ ... }``）里的命令紧跟在 `{` 后面，
-# 在这里断开才能让它落在命令段首。``${var}`` 和文件名里的 `{` 后面不是空白，不受影响。
-_SEGMENT_SPLIT_RE = re.compile(r"(?:\r?\n|&&|\|\||;|\||\{(?=\s))")
+# 代码块（``if(...){ ... }``、``foreach(...){ ... }``）里的命令紧跟在 ``{`` 后面，
+# 在这里断开才能让它落在命令段首。只断开前面是行首、空白或 ``)`` 等分隔位置的 ``{``，
+# ``${var}`` 和路径里的 ``{`` 前面是其他字符，不会被切开。
+_SEGMENT_SPLIT_RE = re.compile(r"(?:\r?\n|&&|\|\||;|\||(?:^|(?<=[\s)};&|]))\{)")
 
 # 未展开变量外壳（例如 ``$x`` / ``${x}`` / ``%VAR%``）和命令替换 ``$(...)``。
 _UNEXPANDED_VAR_RE = re.compile(r"\$(\w+|\{[^}]+\}|\()|%\w+%")
@@ -216,9 +217,10 @@ def split_shell_operands(token: str, *, shell_type: str, cmd0: str) -> list[str]
     return [peeled]
 
 
-def _absolute_path(raw: str, base: Path) -> Path:
+def _absolute_path(raw: str, base: Path, *, expand: bool = True) -> Path:
     """把操作数拼成绝对路径。只做规范化，不解析链接（``resolve()`` 会跟随链接）。"""
-    expanded = os.path.expandvars(os.path.expanduser(raw))
+    # 单引号里不展开变量和 ``~``：``'$HOME'``、``'~'`` 是字面文件名，expand=False 时原样使用。
+    expanded = os.path.expandvars(os.path.expanduser(raw)) if expand else raw
     p = Path(expanded)
     candidate = p if p.is_absolute() else base / p
     return Path(os.path.normpath(os.path.abspath(str(candidate))))
@@ -235,13 +237,22 @@ def _is_link_like(path: str | os.PathLike[str], info: os.stat_result | None = No
     return bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _is_unexpanded_variable(token: str) -> bool:
-    """操作数里是否有运行时才展开的内容。
+def _is_single_quoted(token: str) -> bool:
+    """操作数是否是整段单引号字符串。
 
     单引号内两种 shell 都不做展开，``'$R59QXYG'``（回收站文件名）是字面路径。
+    中间还夹着引号的是拼接串，不能整体当作字面量。
     """
     text = token.strip()
-    if len(text) >= 2 and text.startswith("'") and text.endswith("'"):
+    if len(text) < 2 or not (text.startswith("'") and text.endswith("'")):
+        return False
+    return "'" not in text[1:-1] and '"' not in text[1:-1]
+
+
+def _is_unexpanded_variable(token: str) -> bool:
+    """操作数里是否有运行时才展开的内容。"""
+    text = token.strip()
+    if _is_single_quoted(text):
         return False
     return bool(_UNEXPANDED_VAR_RE.search(text.strip('"').strip("'")))
 
@@ -254,6 +265,7 @@ def _expand_target(raw: str, base: Path) -> list[Path]:
     的链接是例外，见下方分支注释。
     """
     unexpanded = _is_unexpanded_variable(raw)
+    literal = _is_single_quoted(raw)
     raw = raw.strip().strip('"').strip("'")
     if not raw or unexpanded:
         return []
@@ -261,10 +273,10 @@ def _expand_target(raw: str, base: Path) -> list[Path]:
     # PowerShell Remove-Item 对 ``link/`` 强制按目录解析并跟随链接，删除的是
     # 目标目录的内容，不能与 ``rm -rf link``（只删链接本体）同路径同计数。
     trailing_sep = raw.endswith(("/", "\\"))
-    expanded = os.path.expandvars(os.path.expanduser(raw))
+    expanded = raw if literal else os.path.expandvars(os.path.expanduser(raw))
     has_glob = any(c in expanded for c in ("*", "?", "["))
     try:
-        candidate = _absolute_path(expanded, base)
+        candidate = _absolute_path(expanded, base, expand=not literal)
     except (OSError, ValueError):
         return []
 
@@ -350,15 +362,32 @@ def _extend_cwds(
     raw = operands[0].strip().strip('"').strip("'")
     if not raw or _is_unexpanded_variable(operands[0]):
         return
+    # 单引号里的 ``$`` 和 ``~`` 是字面字符，不展开。
+    expand = not _is_single_quoted(operands[0])
     for cwd in list(cwds):
         if len(cwds) >= _MAX_CWD_CANDIDATES:
             return
         try:
-            target = _absolute_path(raw, cwd)
+            target = _absolute_path(raw, cwd, expand=expand)
         except (OSError, ValueError):
             continue
         if target.is_dir():
             cwds.add(target)
+
+
+def _delete_operands(tokens: list[str], shell_type: str, cmd0: str) -> list[str]:
+    """删除命令的路径操作数。
+
+    代码块的首尾花括号会落进命令段，例如 ``if($x){ Remove-Item $x }`` 的最后一段带着 ``}``。
+    花括号不是路径，不计入操作数；否则块内不带路径的删除会因为有了一个“操作数”，
+    被当作目标明确而放行。
+    """
+    operands: list[str] = []
+    for token in tokens:
+        for operand in split_shell_operands(token, shell_type=shell_type, cmd0=cmd0):
+            if operand.strip("{}"):
+                operands.append(operand)
+    return operands
 
 
 def count_deletion_targets(
@@ -398,9 +427,7 @@ def count_deletion_targets(
             continue
         if cmd0 not in delete_cmds:
             continue
-        operands: list[str] = []
-        for tok in tokens[1:]:
-            operands.extend(split_shell_operands(tok, shell_type=shell_type, cmd0=cmd0))
+        operands = _delete_operands(tokens[1:], shell_type, cmd0)
         for tok in operands:
             for cwd in sorted(cwds, key=str):
                 for candidate in _expand_target(tok, cwd):
@@ -422,13 +449,12 @@ def count_deletion_targets(
 def unresolved_delete_targets(command: str, shell_type: str) -> bool:
     """命令中有删除语句的目标无法静态确定，实际删除数量未知。
 
-    目标是变量或命令替换，或者 PowerShell 删除命令不带路径、从管道读取目标时，
+    目标是变量或命令替换，或者删除命令不带路径参数、从管道读取目标时，
     :func:`count_deletion_targets` 计为 0，这个 0 不代表删除数量低于阈值。
     """
     if not command or not isinstance(command, str):
         return False
     delete_cmds = _delete_cmds_for(shell_type)
-    powershell = (shell_type or "").strip().lower() in {"powershell", "pwsh", "ps"}
     for segment in _segments(command):
         tokens = _split_tokens(segment)
         if not tokens:
@@ -436,13 +462,9 @@ def unresolved_delete_targets(command: str, shell_type: str) -> bool:
         cmd0 = _basename_lower(tokens[0].strip('"').strip("'"))
         if cmd0 not in delete_cmds:
             continue
-        operands: list[str] = []
-        for token in tokens[1:]:
-            operands.extend(split_shell_operands(token, shell_type=shell_type, cmd0=cmd0))
-        # 操作数是变量，或 PowerShell 删除命令不带路径、从管道读取目标：数量未知。
-        if any(_is_unexpanded_variable(operand) for operand in operands) or (
-            not operands and (powershell or cmd0 in {"remove-item", "ri"})
-        ):
+        # 不带路径参数（从管道读取目标），或操作数是变量：删除数量未知。
+        operands = _delete_operands(tokens[1:], shell_type, cmd0)
+        if not operands or any(_is_unexpanded_variable(operand) for operand in operands):
             return True
     return False
 
