@@ -13,18 +13,23 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from openjiuwen.extensions.observability.config import ObservabilityConfig
 from openjiuwen.extensions.observability.runtime import ObservabilityRuntime
 from openjiuwen.extensions.observability.semconv import (
+    GEN_AI_INPUT_MESSAGES,
     OJ_SESSION_ID,
     OJ_TRAJECTORY_PAYLOAD,
 )
 from openjiuwen.extensions.observability.span_context import reset_state
 from openjiuwen.extensions.observability.trajectory_events import (
+    DEFAULT_GEN_AI_ATTR_MAX_BYTES,
     DEFAULT_TRAJECTORY_PAYLOAD_MAX_BYTES,
     DEFAULT_TRAJECTORY_PAYLOAD_MAX_CHUNKS,
+    GEN_AI_ATTR_MAX_BYTES_ENV,
     TRAJECTORY_PAYLOAD_MAX_BYTES_ENV,
     TRAJECTORY_PAYLOAD_MAX_CHUNKS_ENV,
+    budget_guard_json_array,
     emit_context_window_commit,
     emit_native_trajectory_event,
     record_native_trajectory_log_event,
+    resolve_gen_ai_attr_max_bytes,
     resolve_trajectory_payload_max_bytes,
     resolve_trajectory_payload_max_chunks,
 )
@@ -430,7 +435,7 @@ def test_tool_result_bounded_chunks_oversized_output() -> None:
 
     span = _FakeToolSpan()
     big = "读" * 6000  # 18000 UTF-8 bytes, well past the 7500 budget
-    OtelCallbackHandler._set_tool_result_bounded(None, span, big)
+    OtelCallbackHandler._set_tool_result_bounded(span, big)
     env = json.loads(span.attrs["gen_ai.tool.call.result"])
     assert env["trajectory.payload.truncated"] is True
     assert env["original_bytes"] == 18000
@@ -447,7 +452,164 @@ def test_tool_result_bounded_small_output_passthrough() -> None:
     from openjiuwen.extensions.observability.callback_handler import OtelCallbackHandler
 
     span = _FakeToolSpan()
-    OtelCallbackHandler._set_tool_result_bounded(None, span, "ok result")
+    OtelCallbackHandler._set_tool_result_bounded(span, "ok result")
     assert span.attrs["gen_ai.tool.call.result"] == "ok result"
     assert span.attrs["gen_ai.tool.output"] == "ok result"
     assert not any(k.startswith("gen_ai.tool.call.result.chunk.") for k in span.attrs)
+
+
+# ---------------------------------------------------------------------------
+# Structured gen_ai array guard: the array contract must survive the budget
+# ---------------------------------------------------------------------------
+
+
+def _long_conversation_messages(count: int = 300) -> list[dict]:
+    """1 system + N user messages, the shape the team UT sends."""
+    messages = [{"role": "system", "parts": [{"type": "text", "content": "sys"}]}]
+    messages += [
+        {"role": "user", "parts": [{"type": "text", "content": f"msg-{i}"}]}
+        for i in range(count)
+    ]
+    return messages
+
+
+def test_resolve_gen_ai_attr_max_bytes_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(GEN_AI_ATTR_MAX_BYTES_ENV, raising=False)
+    assert resolve_gen_ai_attr_max_bytes() == DEFAULT_GEN_AI_ATTR_MAX_BYTES
+    monkeypatch.setenv(GEN_AI_ATTR_MAX_BYTES_ENV, "not-a-number")
+    assert resolve_gen_ai_attr_max_bytes() == DEFAULT_GEN_AI_ATTR_MAX_BYTES
+    monkeypatch.setenv(GEN_AI_ATTR_MAX_BYTES_ENV, "9000")
+    assert resolve_gen_ai_attr_max_bytes() == 9000
+    monkeypatch.setenv(GEN_AI_ATTR_MAX_BYTES_ENV, "0")
+    assert resolve_gen_ai_attr_max_bytes() == 0
+
+
+def test_budget_guard_json_array_under_budget_untouched() -> None:
+    serialized = json.dumps(
+        [{"role": "user", "parts": [{"type": "text", "content": "hi"}]}],
+        ensure_ascii=False,
+    )
+    rendered, metadata = budget_guard_json_array(serialized, DEFAULT_GEN_AI_ATTR_MAX_BYTES)
+    assert rendered == serialized
+    assert metadata is None
+
+
+def test_budget_guard_json_array_default_keeps_long_conversation() -> None:
+    # Existing contract: a 301-message conversation (~18KB serialized) stays
+    # fully recorded under the DEFAULT budget — no trimming, no metadata.
+    serialized = json.dumps(_long_conversation_messages(), ensure_ascii=False)
+    assert len(serialized.encode("utf-8")) > DEFAULT_TRAJECTORY_PAYLOAD_MAX_BYTES
+    rendered, metadata = budget_guard_json_array(
+        serialized, resolve_gen_ai_attr_max_bytes()
+    )
+    assert rendered == serialized
+    assert metadata is None
+
+
+def test_budget_guard_json_array_caps_bodies_without_dropping_entries() -> None:
+    # A few messages with one huge body: bodies are capped in place, every
+    # entry survives, and metadata rides separately.
+    messages = [
+        {"role": "system", "parts": [{"type": "text", "content": "sys"}]},
+        {"role": "user", "parts": [{"type": "text", "content": "x" * 20000}]},
+        {"role": "user", "parts": [{"type": "text", "content": "tail"}]},
+    ]
+    serialized = json.dumps(messages, ensure_ascii=False)
+    rendered, metadata = budget_guard_json_array(serialized, 7500)
+    parsed = json.loads(rendered)
+    assert isinstance(parsed, list)
+    assert len(parsed) == 3
+    assert "dropped_entries" not in metadata
+    assert len(rendered.encode("utf-8")) <= 7500
+    big = parsed[1]["parts"][0]["content"]
+    assert big.endswith("…")
+    assert len(big.encode("utf-8")) < 20000
+    # Small bodies stay intact when the cap is above them.
+    assert parsed[0]["parts"][0]["content"] == "sys"
+    assert parsed[2]["parts"][0]["content"] == "tail"
+
+
+def test_budget_guard_json_array_tight_budget_stays_a_list() -> None:
+    # Under a tight (APM-constrained) budget the attribute must still parse
+    # as a JSON list: the scalar envelope is reserved for scalar payloads.
+    serialized = json.dumps(_long_conversation_messages(), ensure_ascii=False)
+    rendered, metadata = budget_guard_json_array(serialized, 7500)
+    parsed = json.loads(rendered)
+    assert isinstance(parsed, list)
+    assert len(parsed) >= 1
+    assert len(rendered.encode("utf-8")) <= 7500
+    assert metadata["truncated"] is True
+    assert metadata["original_bytes"] == len(serialized.encode("utf-8"))
+    assert metadata["content_sha256"] == hashlib.sha256(
+        serialized.encode("utf-8")
+    ).hexdigest()
+    # The structure floor (300 entries) alone exceeds the budget, so the
+    # oldest entries are dropped; the most recent messages survive.
+    assert metadata["dropped_entries"] == 301 - len(parsed)
+    roles = [entry.get("role") for entry in parsed]
+    assert roles[-1] == "user"
+    kept_contents = [
+        part.get("content", "")
+        for entry in parsed
+        for part in entry.get("parts", [])
+    ]
+    assert kept_contents[-1] == "msg-299"
+
+
+def test_budget_guard_json_array_zero_disables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(GEN_AI_ATTR_MAX_BYTES_ENV, "0")
+    serialized = json.dumps(_long_conversation_messages(), ensure_ascii=False)
+    rendered, metadata = budget_guard_json_array(
+        serialized, resolve_gen_ai_attr_max_bytes()
+    )
+    assert rendered == serialized
+    assert metadata is None
+
+
+def test_set_gen_ai_array_attribute_records_sibling_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openjiuwen.extensions.observability.callback_handler import (
+        _set_gen_ai_array_attribute,
+    )
+
+    span = _FakeToolSpan()
+    serialized = json.dumps(
+        [{"role": "user", "parts": [{"type": "text", "content": "读" * 6000}]}],
+        ensure_ascii=False,
+    )
+    monkeypatch.setenv(GEN_AI_ATTR_MAX_BYTES_ENV, "7500")
+    _set_gen_ai_array_attribute(span, GEN_AI_INPUT_MESSAGES, serialized)
+    parsed = json.loads(span.attrs[GEN_AI_INPUT_MESSAGES])
+    # The value stays a list even though the body blew the budget.
+    assert isinstance(parsed, list)
+    assert len(parsed) == 1
+    assert parsed[0]["role"] == "user"
+    assert len(parsed[0]["parts"][0]["content"]) < 6000
+    # Trimming metadata rides on sibling attributes, not in the value.
+    assert span.attrs["gen_ai.input.messages.truncated"] is True
+    assert span.attrs["gen_ai.input.messages.original_bytes"] == len(
+        serialized.encode("utf-8")
+    )
+    assert span.attrs["gen_ai.input.messages.sha256"] == hashlib.sha256(
+        serialized.encode("utf-8")
+    ).hexdigest()
+    assert "gen_ai.input.messages.dropped_entries" not in span.attrs
+
+
+def test_set_gen_ai_array_attribute_under_budget_writes_no_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openjiuwen.extensions.observability.callback_handler import (
+        _set_gen_ai_array_attribute,
+    )
+
+    monkeypatch.delenv(GEN_AI_ATTR_MAX_BYTES_ENV, raising=False)
+    span = _FakeToolSpan()
+    serialized = json.dumps(
+        [{"role": "user", "parts": [{"type": "text", "content": "hi"}]}],
+        ensure_ascii=False,
+    )
+    _set_gen_ai_array_attribute(span, GEN_AI_INPUT_MESSAGES, serialized)
+    assert span.attrs[GEN_AI_INPUT_MESSAGES] == serialized
+    assert not any(k.startswith("gen_ai.input.messages.") for k in span.attrs)

@@ -9,8 +9,10 @@ manages the generic LLM/tool span lifecycle and root metadata propagation.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
 import threading
 from collections import OrderedDict
 import time
@@ -39,8 +41,10 @@ from openjiuwen.extensions.observability.redaction import (
 from openjiuwen.extensions.observability.config import ObservabilityConfig
 from openjiuwen.extensions.observability.demand import publish_span_snapshot
 from openjiuwen.extensions.observability.trajectory_events import (
+    budget_guard_json_array,
     budget_guard_json_text,
     emit_context_window_commit,
+    resolve_gen_ai_attr_max_bytes,
     resolve_trajectory_payload_max_bytes,
 )
 from openjiuwen.extensions.observability.semconv import (
@@ -351,11 +355,37 @@ def _slim_tool_definitions_for_telemetry(tools: Any, budget: int) -> str:
                 })
                 break
             slim = candidate
-        except Exception:
+        except Exception as exc:
+            # One unserializable entry must not lose the whole tool set from
+            # telemetry; log the drop instead of swallowing it silently.
+            logger.warning("otel: tool telemetry entry dropped: {}", exc)
             continue
     if not slim:
         slim = [{"name": "<unserializable>"}]
     return json.dumps(slim, ensure_ascii=False)
+
+
+def _set_gen_ai_array_attribute(span: Any, base_key: str, serialized: str) -> None:
+    """Record one structured gen_ai attribute inside the array byte budget.
+
+    The GenAI structured attributes (``gen_ai.input.messages`` /
+    ``gen_ai.system_instructions`` / ``gen_ai.output.messages``) are consumed
+    as JSON arrays, so an oversized value keeps its array shape: the guard
+    caps message bodies in place and its metadata is recorded on sibling
+    attributes (``<key>.truncated`` / ``.original_bytes`` / ``.sha256`` /
+    ``.dropped_entries``) instead of being folded into the value as a
+    scalar envelope.
+    """
+    rendered, metadata = budget_guard_json_array(
+        serialized, resolve_gen_ai_attr_max_bytes(),
+    )
+    span.set_attribute(base_key, rendered)
+    if metadata is not None:
+        span.set_attribute(f"{base_key}.truncated", metadata["truncated"])
+        span.set_attribute(f"{base_key}.original_bytes", metadata["original_bytes"])
+        span.set_attribute(f"{base_key}.sha256", metadata["content_sha256"])
+        if metadata.get("dropped_entries") is not None:
+            span.set_attribute(f"{base_key}.dropped_entries", metadata["dropped_entries"])
 
 
 def _json_compatible(
@@ -847,7 +877,8 @@ class OtelCallbackHandler:
         except Exception as exc:
             logger.warning("otel: on_tool_call_started failed: {}", exc)
 
-    def _set_tool_result_bounded(self, span: Any, redacted: str) -> None:
+    @staticmethod
+    def _set_tool_result_bounded(span: Any, redacted: str) -> None:
         """Set tool-result attributes with a byte budget + on-span chunking.
 
         Oversized results (read_file originals etc.) would blow past the
@@ -856,9 +887,6 @@ class OtelCallbackHandler:
         full base64 payload is split across ``gen_ai.tool.call.result.chunk.N``
         attributes on the same span (each ASCII chunk stays under the limit).
         """
-        import base64
-        import os
-
         raw = redacted.encode("utf-8", "replace")
         max_bytes = int(os.getenv("OPENJIUWEN_TOOL_RESULT_MAX_BYTES", "7500") or 7500)
         if len(raw) <= max_bytes:
@@ -866,8 +894,6 @@ class OtelCallbackHandler:
             span.set_attribute(GEN_AI_TOOL_CALL_RESULT, redacted)
             span.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, redacted)
             return
-        import hashlib
-        import json as _json
 
         digest = hashlib.sha256(raw).hexdigest()
         chunk_chars = int(os.getenv("OPENJIUWEN_TOOL_RESULT_CHUNK_CHARS", "6900") or 6900)
@@ -875,10 +901,10 @@ class OtelCallbackHandler:
             chunk_chars = 6900
         max_chunks = int(os.getenv("OPENJIUWEN_TOOL_RESULT_MAX_CHUNKS", "64") or 64)
         encoded = base64.b64encode(raw).decode("ascii")
-        chunks = [encoded[i : i + chunk_chars] for i in range(0, len(encoded), chunk_chars)]
+        chunks = [encoded[i:i + chunk_chars] for i in range(0, len(encoded), chunk_chars)]
         if len(chunks) > max_chunks:
             chunks = chunks[:max_chunks]
-        envelope = _json.dumps(
+        envelope = json.dumps(
             {
                 "trajectory.payload.truncated": True,
                 "original_bytes": len(raw),
@@ -1430,17 +1456,15 @@ class OtelCallbackHandler:
                     **start_kwarg,
                 )
                 redacted_reasoning = redact_completion(reasoning_text, self._config)
-                reasoning_span.set_attribute(
+                _set_gen_ai_array_attribute(
+                    reasoning_span,
                     GEN_AI_OUTPUT_MESSAGES,
-                    budget_guard_json_text(
-                        json.dumps(
-                            [{
-                                "role": "reasoning",
-                                "parts": [{"type": "text", "content": redacted_reasoning}],
-                            }],
-                            ensure_ascii=False,
-                        ),
-                        resolve_trajectory_payload_max_bytes(),
+                    json.dumps(
+                        [{
+                            "role": "reasoning",
+                            "parts": [{"type": "text", "content": redacted_reasoning}],
+                        }],
+                        ensure_ascii=False,
                     ),
                 )
                 # Langfuse observation input/output for UI visibility
@@ -1763,18 +1787,17 @@ class OtelCallbackHandler:
                 )
                 continue
             input_messages.append(structured)
-        budget = resolve_trajectory_payload_max_bytes()
         if system_parts:
-            span.set_attribute(
+            _set_gen_ai_array_attribute(
+                span,
                 GEN_AI_SYSTEM_INSTRUCTIONS,
-                budget_guard_json_text(
-                    json.dumps(system_parts, ensure_ascii=False, default=str), budget),
+                json.dumps(system_parts, ensure_ascii=False, default=str),
             )
         if input_messages:
-            span.set_attribute(
+            _set_gen_ai_array_attribute(
+                span,
                 GEN_AI_INPUT_MESSAGES,
-                budget_guard_json_text(
-                    json.dumps(input_messages, ensure_ascii=False, default=str), budget),
+                json.dumps(input_messages, ensure_ascii=False, default=str),
             )
 
     def _record_input_message_provenance(self, span: Span, messages: Any) -> None:
