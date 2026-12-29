@@ -40,6 +40,23 @@ from tests.unit_tests.fixtures.fake_llm_servers import StreamFault
 from tests.unit_tests.harness.test_deep_agent import FakeReactAgent
 
 
+@pytest.mark.parametrize("boundary", ["tool_call", "tool_result", "answer"])
+def test_restart_after_a_boundary_keeps_the_completed_answer(boundary):
+    start = AnswerStart()
+    text = []
+    reasoning = []
+    start.see("llm_reasoning", text, reasoning)
+    reasoning.append("Check the forecast.")
+    start.see("llm_output", text, reasoning)
+    text.append("Let me check.")
+    start.see(boundary, text, reasoning)
+
+    start.see(LLM_STREAM_RESTART, text, reasoning)
+
+    assert text == ["Let me check."]
+    assert reasoning == ["Check the forecast."]
+
+
 def test_consecutive_restarts_consume_the_answer_offsets_only_once():
     start = AnswerStart()
     text = ["Earlier answer."]

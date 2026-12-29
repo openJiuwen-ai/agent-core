@@ -29,8 +29,8 @@ class AnswerStart:
 
     The reader calls :meth:`see` for every chunk, before it adds the chunk's text to its parts.
     The answer starts at the first of a run of answer chunks (``llm_output``, ``llm_reasoning``,
-    ``llm_stream_event``); other frames, like the usage report between a broken answer and its
-    restart, don't move it. On a restart the text added since then is dropped.
+    ``llm_stream_event``). A tool call, tool result or final answer commits that text.
+    A usage report preserves the start so a restart can still drop the partial answer.
     """
 
     def __init__(self) -> None:
@@ -50,4 +50,6 @@ class AnswerStart:
                 self._starts = tuple(len(texts) for texts in parts)
             self._in_answer = True
         else:
+            if chunk_type in ("tool_call", "tool_result", "answer"):
+                self._starts = ()
             self._in_answer = False
