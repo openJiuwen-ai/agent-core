@@ -1376,3 +1376,52 @@ class TestContextEngine:
 
         engine.update_model_context(model_name="model-b", context_window_tokens=262144)
         assert context.context_window_tokens() == 65536
+
+
+class TestProcessorRegistry:
+    def test_re_register_warns_and_replaces(self, monkeypatch):
+        warnings = []
+        monkeypatch.setattr(
+            "openjiuwen.core.context_engine.context_engine.context_engine_logger",
+            type("_Logger", (), {"warning": staticmethod(lambda *args, **kwargs: warnings.append(args))})(),
+        )
+
+        class First:
+            @staticmethod
+            def processor_type():
+                return "re_register_demo"
+
+        class Second:
+            @staticmethod
+            def processor_type():
+                return "re_register_demo"
+
+        ContextEngine.register_processor()(First)
+        try:
+            ContextEngine.register_processor()(Second)
+
+            assert ContextEngine._PROCESSOR_MAP["re_register_demo"] is Second
+            assert len(warnings) == 1
+            assert warnings[0][2:] == ("First", "Second")
+        finally:
+            ContextEngine._PROCESSOR_MAP.pop("re_register_demo", None)
+
+    def test_registering_same_class_twice_does_not_warn(self, monkeypatch):
+        warnings = []
+        monkeypatch.setattr(
+            "openjiuwen.core.context_engine.context_engine.context_engine_logger",
+            type("_Logger", (), {"warning": staticmethod(lambda *args, **kwargs: warnings.append(args))})(),
+        )
+
+        class Only:
+            @staticmethod
+            def processor_type():
+                return "re_register_same_demo"
+
+        try:
+            ContextEngine.register_processor()(Only)
+            ContextEngine.register_processor()(Only)
+
+            assert warnings == []
+        finally:
+            ContextEngine._PROCESSOR_MAP.pop("re_register_same_demo", None)
