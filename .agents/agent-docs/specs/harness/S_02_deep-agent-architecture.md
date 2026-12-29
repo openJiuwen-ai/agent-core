@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/deep_agent.py`、`openjiuwen/harness/schema/interaction.py`、`openjiuwen/harness/schema/state.py`、`openjiuwen/harness/schema/agent_mode.py` |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-29 |
 | 关联 feature | `F_04_authoritative-terminal-stream.md`、`F_06_opt-in-stream-task-lifecycle.md` |
 
 ## 范围 / 边界
@@ -52,8 +52,11 @@ author_email: yangzequ1@huawei.com
 1. `DeepAgent` 的公开执行入口**只有** `invoke` / `stream` / `follow_up` / `steer` /
    `abort` / `start` / `stop` / `send_input` 八个（外加 `run_one_round` 供 supervisor
    内部单轮执行）。任何宿主不得直接触碰 `_run_task_loop*` 私有方法。
-2. `invoke(inputs, session)`（单轮或 task-loop 模式）在返回前**必先** `_ensure_initialized()`；
-   未初始化前的 `invoke` 抛 `build_error`（react agent 未构造）。
+2. 启用 `enable_task_loop` 时，同一实例的 `invoke` 和 `stream` 共用活动标志。
+   在首次异步初始化前检查并占用，流从首次迭代开始占用。重叠调用即使使用不同会话也抛出
+   `DEEPAGENT_RUNTIME_ERROR`，不得进入会话绑定或清理在途调用。持有者完成、出错、取消或关闭流时释放。
+   见[故障记录](../../bugfix/harness/B_20261229_2127_deep-agent-overlap.md)。
+   通过检查后先执行 `_ensure_initialized()`，未构造 react agent 时抛出配置错误。
 3. `start(*, session)` 绑定会话并启动交互式 supervisor；`session=None` 时创建
    `create_agent_session()` （id 为 `"default"`，仅测试 / 简单嵌入用）。`start` 是**幂等的**
    ——已启动时 `_ensure_interaction_running()` 只复位运行态，不二次绑定；`stop()` 走后
