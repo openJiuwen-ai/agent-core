@@ -14,12 +14,14 @@ from sqlmodel import col
 
 from openjiuwen.agent_teams.organization.db import (
     OrgStorage,
+    PostgresOrgDbContext,
     json_dumps,
     json_loads,
     organization_cleanup_session,
     organization_session,
     resolve_org_storage,
 )
+from openjiuwen.agent_teams.organization.placements import filter_ready_leaders
 from openjiuwen.agent_teams.organization.schema import (
     OrgLeaderMessageReceiptRecord,
     OrgLeaderMessageRecord,
@@ -88,6 +90,15 @@ class OrgMessageService:
         message_id = create_message_id()
         now = get_current_time()
         async with self._write() as session:
+            system_sender = from_team_id == from_leader_id == "__organization__"
+            if isinstance(self.db_context, PostgresOrgDbContext) and not system_sender:
+                sender = filter_ready_leaders(select(col(OrgLeaderRecord.team_id)).where(
+                    col(OrgLeaderRecord.organization_id) == self.organization_id,
+                    col(OrgLeaderRecord.team_id) == from_team_id,
+                    col(OrgLeaderRecord.leader_id) == from_leader_id,
+                ).limit(1), self.db_context, self.session_id)
+                if await session.scalar(sender) is None:
+                    return OrgMessageOpResult(ok=False, reason="sender is not a ready organization leader")
             recipient_leaders = await self._resolve_recipients(
                 session,
                 from_team_id=from_team_id,
@@ -387,6 +398,7 @@ class OrgMessageService:
             stmt = stmt.where(col(OrgLeaderRecord.team_id) == to_team_id)
         else:
             stmt = stmt.where(col(OrgLeaderRecord.team_id) != from_team_id)
+        stmt = filter_ready_leaders(stmt, self.db_context, self.session_id)
         leaders = (await session.execute(stmt)).scalars().all()
         if to_leader_id:
             leaders = [leader for leader in leaders if leader.leader_id == to_leader_id]

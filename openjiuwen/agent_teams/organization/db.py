@@ -41,8 +41,8 @@ _ORG_TASK_NEW_COLUMNS = (
 )
 
 
-def ensure_org_static_tables(sync_conn: Connection) -> None:
-    tables = org_static_tables()
+def ensure_org_static_tables(sync_conn: Connection, *, shared: bool = False) -> None:
+    tables = org_static_tables(shared=shared)
     SQLModel.metadata.create_all(sync_conn, tables=tables)
     inspector = inspect(sync_conn)
     info_columns = {column["name"] for column in inspector.get_columns("org_info")}
@@ -51,6 +51,8 @@ def ensure_org_static_tables(sync_conn: Connection) -> None:
         sync_conn.exec_driver_sql(f"ALTER TABLE org_info ADD COLUMN session_id {session_id_type}")
     if "unclaimed_task_policy_json" not in info_columns:
         sync_conn.exec_driver_sql("ALTER TABLE org_info ADD COLUMN unclaimed_task_policy_json TEXT")
+    if shared and "profile_id" not in {column["name"] for column in inspector.get_columns("org_team_placement")}:
+        sync_conn.exec_driver_sql("ALTER TABLE org_team_placement ADD COLUMN profile_id VARCHAR")
     if sync_conn.dialect.name == "postgresql":
         for table in tables:
             columns = {column["name"]: column["type"] for column in inspector.get_columns(table.name)}
@@ -218,7 +220,7 @@ class PostgresOrgDbContext:
                         await conn.execute(
                             text("SELECT pg_advisory_xact_lock(hashtextextended('openjiuwen:org:schema', 0))")
                         )
-                        await conn.run_sync(ensure_org_static_tables)
+                        await conn.run_sync(ensure_org_static_tables, shared=True)
                 else:
                     async with self._engine.connect() as conn:
                         await conn.run_sync(_check_pg_org_schema)
@@ -237,7 +239,7 @@ class PostgresOrgDbContext:
 
 def _check_pg_org_schema(conn: Connection) -> None:
     inspector = inspect(conn)
-    for table in org_static_tables():
+    for table in org_static_tables(shared=True):
         if not inspector.has_table(table.name):
             raise RuntimeError(f"organization schema is not ready: {table.name}")
         columns = {column["name"]: column["type"] for column in inspector.get_columns(table.name)}

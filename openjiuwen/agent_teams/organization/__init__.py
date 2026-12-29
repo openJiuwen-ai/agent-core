@@ -13,6 +13,7 @@ from openjiuwen.agent_teams.organization.message_service import (
     OrgMessageOpResult,
     OrgMessageService,
 )
+from openjiuwen.agent_teams.organization.placements import list_team_placements
 from openjiuwen.agent_teams.organization.pool import set_process_org_db_context_resolver
 from openjiuwen.agent_teams.organization.runtime import OrganizationRuntimeManager
 from openjiuwen.agent_teams.organization.schema import (
@@ -29,6 +30,9 @@ from openjiuwen.agent_teams.organization.schema import (
     OrgTaskReviewStatus,
     OrgTaskSource,
     OrgTaskStatus,
+    OrgTeamPlacement,
+    OrgTeamPlacementSource,
+    OrgTeamPlacementState,
     OrgUnclaimedPhase,
     OrgUnclaimedTaskPolicy,
     OrgUnclaimedTaskState,
@@ -79,9 +83,13 @@ __all__ = [
     "OrgTaskReviewStatus",
     "OrgTaskSource",
     "OrgTaskStatus",
+    "OrgTeamPlacement",
+    "OrgTeamPlacementSource",
+    "OrgTeamPlacementState",
     "TeamOrganizationManager",
     "SummaryTeamLauncher",
     "TransportAPI",
     "TransportResult",
+    "list_team_placements",
     "set_process_org_db_context_resolver",
 ]
