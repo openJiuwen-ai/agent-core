@@ -31,6 +31,8 @@ migration_sha256: fab4e7a117db1dca9f8ec661fb4dc48a2740119d9c90827364652ac5c46412
 
 # Swarmflow Resume Journal 落盘接线与 sessions/workflows 目录布局
 
+中断恢复设计 [SDD-0003](../designs/archive/D_20260608_swarmflow-interruption-recovery-and-durable-state/design.md) 将 F_38、F_40 和 F_43 一并回溯归档。按 run 拆分日志的后续修订见 [SDD-0027](../designs/archive/D_20260916_swarmflow-per-run-journal-wal-split/design.md)。
+
 ## 元信息
 
 | 项 | 值 |

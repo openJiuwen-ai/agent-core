@@ -723,11 +723,11 @@ tests/unit_tests/agent_teams/test_database.py
 
 | commit | 日期 | 代码事实 |
 |---|---|---|
-| `fd5c5c33e` | 2026-07-10 | 引入 scheduled dispatch runtime 与 review voting |
-| `6262ffc4b` | 2026-07-14 | handoff 改为交付时模板渲染 |
+| `fd5c5c33e` | 2026-07-10 | [引入 scheduled dispatch runtime 与 review voting](../../../feature-impl/F_20260710_scheduled-dispatch-runtime-and-review-voting.md) |
+| `6262ffc4b` | 2026-07-14 | [handoff 改为交付时模板渲染](../../../feature-impl/F_20260714_scheduler-message-templating-and-delivery-render.md) |
 | `1208ed1d6` | 2026-08-01 | scheduled reviewer 改为临时 harness |
-| `9229d8762` | 2026-08-07 | review fail 返工/重规划与 reviewer 角色 |
-| `5aad9c9c8` / `7e48843c2` | 2026-08-10 | reviewer feedback 接入 skill evolution rail 并下沉编排 |
+| `9229d8762` | 2026-08-07 | [review fail 返工/重规划与 reviewer 角色](../../../feature-impl/F_20260807_reviewer-role-split-and-flexible-verification.md) |
+| `5aad9c9c8` / `7e48843c2` | 2026-08-10 | [reviewer feedback 接入 skill evolution rail 并下沉编排](../../../feature-impl/F_20260806_reviewer-feedback-skill-evolution-boundaries.md) |
 | `5055ed2a` | 2026-08-17 | 本文审计基线 |
 
 主要落点：

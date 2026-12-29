@@ -650,6 +650,7 @@ revert 后失败消息回到空白，无状态迁移。
 
 ## 13. 参考与关联设计
 
+- [F_115_swarmflow-model-hint-fail-fast](../../../feature-impl/F_20260929_swarmflow-model-hint-fail-fast.md)
 - SDD-0002（有状态会话与人工参与）——agent_session / avatar 机制的奠基设计，本设计的会话
   固定模型检查与 per-turn timeout 语义作用于其定义的 send 机制
 - SDD-0007（worker 与 team DB 解耦）——worker base spec 派生路径（derive_member_spec）的

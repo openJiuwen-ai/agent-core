@@ -42,7 +42,7 @@ migration_sha256: 4ca42e15817482a61226f979ec5033058124690e97bee8398db5d9162a9db7
 
 ## 背景
 
-SDD-0020 v4（options-bag value governance）：引擎此前对 options 只做**键**治理（`_build_opts`
+[SDD-0020](../designs/proposals/D_20260914_swarmflow-operator-options/design.md) v4（options-bag value governance）：引擎此前对 options 只做**键**治理（`_build_opts`
 校验未知键 fail-fast），**值**不治理。`agent(model=...)` 是第一个有真实值的 hint，其行为是
 F_31 决策 4 定下的"未命中静默回退 base spec model"。两个缺口随使用暴露：
 

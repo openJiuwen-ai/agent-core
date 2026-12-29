@@ -31,6 +31,8 @@ migration_sha256: db36baa236a32ca5e23c96c5fe52be0e7c2920100050dc72faacfba72d92e2
 
 # 外部 swarmflow 会话的 fork（provider 原生分支）
 
+[SDD-0021](../designs/proposals/D_20260918_swarmflow-toolsearch-and-thirdparty-agent/design.md) 在实现记录中引用了本文，涉及外部会话 fork。
+
 ## 元信息
 
 | 项 | 值 |

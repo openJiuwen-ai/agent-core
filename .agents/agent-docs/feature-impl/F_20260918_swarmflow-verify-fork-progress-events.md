@@ -38,7 +38,7 @@ migration_sha256: 5459297b511eb6cc1e9a84aa1e5ae2bf6bf29206797ebcd55a2361265dbd17
 | 日期 | 2026-09-18 |
 | 范围 | `workflow/engine/progress.py`（ProgressKind + 事件字段）、`workflow/engine/primitives.py`（verify() 事件发射、AgentSession fork 父标识）、`schema/events.py`（WorkflowProgressTeamEvent +7 字段）、`workflow/tool_swarmflow.py`（字段桥接）、测试 `test_verify_fork_progress_events.py`（新增） |
 | 测试基线 | `tests/unit_tests/agent_teams/workflow/` 离线 UT（含新增 7 例） |
-| Refs | #751（SDD-0017 verify / SDD-0014 fork 的可观测性补全） |
+| Refs | #751（[SDD-0017](../designs/proposals/D_20260826_swarmflow-verify-primitive/design.md) verify / [SDD-0014](../designs/active/D_20260817_swarmflow-session-fork/design.md) fork 的可观测性补全） |
 
 ## 决策
 

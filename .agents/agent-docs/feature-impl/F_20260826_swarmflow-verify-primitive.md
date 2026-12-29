@@ -40,7 +40,7 @@ migration_sha256: 19a09473d989427665ae3cae3a0590f6d015784b7d8ba362cb09e347ee0901
 | 日期 | 2026-08-26 |
 | 范围 | `openjiuwen/agent_teams/workflow/{engine/verify.py, engine/primitives.py, engine/facade.py, engine/__init__.py, review.py}`、`openjiuwen/agent_teams/prompts/{cn,en}/swarmflow_reviewer_{verifier,inspector,challenger}.md`、`openjiuwen/agent_teams/tools/locales/descs/{cn,en}/workflow/swarmflow.md`、`tests/unit_tests/agent_teams/workflow/test_verify.py` |
 | 测试基线 | `tests/unit_tests/agent_teams/workflow/` 全量通过 |
-| Refs | #—（关联 SDD-0017） |
+| Refs | #—（关联 [SDD-0017](../designs/proposals/D_20260826_swarmflow-verify-primitive/design.md)） |
 
 ## 背景
 
