@@ -100,6 +100,18 @@ class ContextEngine:
         self._compaction = CompactionCoordinator(self)
         self._window_mutators: List[Callable[[ModelContext, ContextWindow], Awaitable[ContextWindow]]] = []
 
+    def for_request(self, config: ContextEngineConfig) -> "ContextEngine":
+        """Keep host hooks and workspace, but isolate model windows and compaction state.
+
+        Contexts are restored from the normal session history on create_context.
+        """
+        engine = ContextEngine(config, workspace=self._workspace, sys_operation=self._sys_operation)
+        for mutator in self._window_mutators:
+            engine.register_window_mutator(mutator)
+        if self._compaction.hook is not None:
+            engine.register_compaction_hook(self._compaction.hook)
+        return engine
+
     def register_window_mutator(
         self,
         mutator: Callable[[ModelContext, ContextWindow], Awaitable[ContextWindow]],
