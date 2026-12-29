@@ -17,6 +17,18 @@ import anyio
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.local._code_sandbox import (
+    StreamSandboxViolationTracker,
+    extract_sandbox_violation,
+    prepare_sandboxed_code_env,
+    verify_python_sandbox_activation,
+)
+from openjiuwen.core.sys_operation.local._sandbox import (
+    check_shell_sandbox,
+    extract_abs_paths,
+    get_sandbox_roots,
+    is_within,
+)
 from openjiuwen.core.sys_operation.local.utils import InvokeData, OperationUtils, StreamEvent, StreamEventType
 from openjiuwen.core.sys_operation.managed_shell import current_managed_shell, wait_for_cleanup
 from openjiuwen.core.sys_operation.local.windows_elevation import observed_launch
@@ -83,9 +95,6 @@ _BASH_CONTROL_FLOW_PATTERNS = (
 )
 _QUOTED_WINDOWS_PATH_PATTERN = re.compile(r"(?P<quote>['\"])(?P<path>[A-Za-z]:\\[^'\"]+)(?P=quote)")
 _UNQUOTED_WINDOWS_PATH_PATTERN = re.compile(r"(?<![\w/])(?P<path>[A-Za-z]:\\[^\s|&;]+)")
-# Unix-style absolute paths (/some/path). Requires ≥1 non-separator char after '/' so bare '/'
-# and short escape sequences (/n, /t …) are excluded.
-_UNIX_ABS_PATH_PATTERN = re.compile(r"(?:^|[\s\"'(=,])(/[a-zA-Z0-9_.][^\s\"'|&;()*?]*)")
 
 
 def _track_shell_process(proc: asyncio.subprocess.Process) -> str | None:
@@ -617,7 +626,7 @@ class ShellOperation(BaseShellOperation):
                 return _create_exec_cmd_err(error_msg="command not allowed by allowlist",
                                             data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            exec_env, sandbox_err = await self._prepare_sandboxed_shell_env(command, actual_cwd, environment)
             if sandbox_err:
                 return _create_exec_cmd_err(
                     error_msg=f"Access denied: {sandbox_err}",
@@ -627,7 +636,6 @@ class ShellOperation(BaseShellOperation):
             # The caller owns the execution budget; do not shorten it here.
             timeout = timeout or 300
 
-            exec_env = OperationUtils.prepare_environment(environment)
             is_tui, tui_warning = self._detect_and_mitigate_tui(command, exec_env)
             if is_tui and tui_warning:
                 sys_operation_logger.warning(
@@ -687,6 +695,22 @@ class ShellOperation(BaseShellOperation):
                                                 stdout=invoke_data.stdout,
                                                 stderr=invoke_data.stderr
                                             ))
+            sandbox_violation = (
+                extract_sandbox_violation(invoke_data.stderr or "")
+                if self._get_sandbox_roots()
+                else None
+            )
+            if sandbox_violation:
+                return _create_exec_cmd_err(
+                    error_msg=sandbox_violation,
+                    data=ExecuteCmdData(
+                        command=command,
+                        cwd=str(actual_cwd),
+                        exit_code=invoke_data.exit_code,
+                        stdout=invoke_data.stdout,
+                        stderr=invoke_data.stderr,
+                    ),
+                )
             success_result = ExecuteCmdResult(
                 code=StatusCode.SUCCESS.code,
                 message="Command executed successfully",
@@ -791,7 +815,7 @@ class ShellOperation(BaseShellOperation):
                     data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1))
                 return
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            exec_env, sandbox_err = await self._prepare_sandboxed_shell_env(command, actual_cwd, environment)
             if sandbox_err:
                 yield _create_exec_cmd_stream_err(
                     error_msg=f"Access denied: {sandbox_err}",
@@ -802,7 +826,6 @@ class ShellOperation(BaseShellOperation):
             # Match execute_cmd: preserve the caller's execution budget.
             timeout = timeout or 300
 
-            exec_env = OperationUtils.prepare_environment(environment)
             is_tui, tui_warning = self._detect_and_mitigate_tui(command, exec_env)
             if is_tui and tui_warning:
                 sys_operation_logger.warning(
@@ -886,9 +909,20 @@ class ShellOperation(BaseShellOperation):
                 else:
                     return handler(stream_event_data, data_idx)
 
+            sandbox_active = bool(self._get_sandbox_roots())
+            violation_tracker = StreamSandboxViolationTracker()
             events = process_handler.stream()
             try:
                 async for chunk in events:
+                    if sandbox_active and chunk.type == StreamEventType.STDERR:
+                        violation_tracker.feed(str(chunk.data or ""))
+                    if chunk.type == StreamEventType.EXIT and violation_tracker.message:
+                        exit_code = chunk.data if isinstance(chunk.data, int) else -1
+                        yield _create_exec_cmd_stream_err(
+                            violation_tracker.message,
+                            ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=exit_code),
+                        )
+                        return
                     modify_data = _stream_event_trans(chunk, chunk_index)
                     if modify_data:
                         yield modify_data
@@ -977,14 +1011,13 @@ class ShellOperation(BaseShellOperation):
                     error_msg="command not allowed by allowlist",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)))
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            exec_env, sandbox_err = await self._prepare_sandboxed_shell_env(command, actual_cwd, environment)
             if sandbox_err:
                 return _create_exec_cmd_background_err(
                     error_msg=f"Access denied: {sandbox_err}",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)),
                 )
 
-            exec_env = OperationUtils.prepare_environment(environment)
             process = await self._create_subprocess(
                 command, actual_cwd, exec_env, shell_type=shell_type_enum, background=True
             )
@@ -1189,79 +1222,74 @@ class ShellOperation(BaseShellOperation):
     @staticmethod
     def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:
         """Return True when path is equal to or nested under root."""
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            return False
+        return is_within(path, root)
 
     def _get_sandbox_roots(self) -> list[pathlib.Path] | None:
         """Return resolved sandbox roots when restrict_to_sandbox is active, else None."""
-        if not getattr(self._run_config, "restrict_to_sandbox", False):
-            return None
-        from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
-
-        configured = getattr(self._run_config, "sandbox_root", None)
-        if configured:
-            raw_roots = list(configured)
-        else:
-            # cwd is its own root: the three layers are independent, so a
-            # member running in the project dir (or a worktree) with a private
-            # workspace elsewhere would otherwise be locked out of its own cwd.
-            raw_roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
-        resolved = [pathlib.Path(r).expanduser().resolve() for r in raw_roots]
-        return resolved or None
+        return get_sandbox_roots(self._run_config)
 
     def _extract_abs_paths(self, command: str) -> list[pathlib.PurePath]:
-        """Extract absolute filesystem paths explicitly referenced in a shell command string.
+        """Extract absolute filesystem paths explicitly referenced in a shell command string."""
+        return extract_abs_paths(command, is_windows=os.name == "nt")
 
-        Covers Windows-style (``D:\\…``) and, on non-Windows hosts, Unix-style (``/…``)
-        absolute paths.  Variable-interpolated paths (``$var``) are not detected by
-        design — static analysis of shell variables is out of scope.
-        """
-        results: list[pathlib.PurePath] = []
-        for m in _QUOTED_WINDOWS_PATH_PATTERN.finditer(command):
-            # Use PureWindowsPath (cross-platform) to avoid WindowsPath instantiation on non-Windows hosts.
-            results.append(pathlib.PureWindowsPath(m.group("path")))
-        for m in _UNQUOTED_WINDOWS_PATH_PATTERN.finditer(command):
-            results.append(pathlib.PureWindowsPath(m.group("path")))
-        if os.name != "nt":
-            # Skip well-known virtual/system paths that are never real data dirs.
-            system_prefixes = ("/dev/", "/proc/", "/sys/")
-            for m in _UNIX_ABS_PATH_PATTERN.finditer(command):
-                raw = m.group(1)
-                if not any(raw.startswith(pfx) for pfx in system_prefixes):
-                    results.append(pathlib.Path(raw))
-        return results
+    @staticmethod
+    def _caller_overrides_path(environment: dict[str, str | None] | None) -> bool:
+        """Return True when caller-supplied ``environment`` attempts to override or unset ``PATH``."""
+        if not environment:
+            return False
+        if os.name == "nt":
+            return any(key.upper() == "PATH" for key in environment)
+        return "PATH" in environment
 
-    def _check_shell_sandbox(self, command: str, actual_cwd: pathlib.Path) -> str | None:
-        """Return an error string when the command or cwd violates the sandbox, else None.
-
-        Checks two things:
-        1. The working directory (``actual_cwd``) must be within a sandbox root.
-        2. Every absolute path explicitly referenced in ``command`` must also be within
-           a sandbox root.
-        """
+    async def _prepare_sandboxed_shell_env(
+        self,
+        command: str,
+        actual_cwd: pathlib.Path,
+        environment: dict[str, str | None] | None,
+    ) -> tuple[Dict[str, str], Optional[str]]:
+        """Build subprocess env, enforce sandbox checks, and verify Python sandbox hooks."""
         roots = self._get_sandbox_roots()
-        if not roots:
-            return None
-
-        cwd_resolved = pathlib.Path(os.path.normpath(actual_cwd)).resolve(strict=False)
-        if not any(self._is_within(cwd_resolved, root) for root in roots):
-            return (
-                f"shell workdir {actual_cwd} is outside sandbox "
-                f"{[str(r) for r in roots]}"
+        if roots and bool(getattr(self._run_config, "require_os_sandbox", False)):
+            return {}, (
+                "require_os_sandbox=True is not supported for local shell execution "
+                "(use container mode or sandboxed Python CodeOperation)"
             )
+        if roots and self._caller_overrides_path(environment):
+            return {}, "overriding PATH in environment is not allowed inside sandbox"
+        exec_env = OperationUtils.prepare_environment(environment)
+        python_cmds: list[str] = []
+        sandbox_err = self._check_shell_sandbox(command, actual_cwd, env=exec_env, python_cmds=python_cmds)
+        if sandbox_err:
+            return exec_env, sandbox_err
+        if roots:
+            exec_env = prepare_sandboxed_code_env(
+                exec_env,
+                roots,
+                require_os_sandbox=bool(getattr(self._run_config, "require_os_sandbox", False)),
+            )
+            for py_cmd in python_cmds:
+                probe_err = await verify_python_sandbox_activation(py_cmd, exec_env, actual_cwd)
+                if probe_err:
+                    return exec_env, probe_err
+        return exec_env, None
 
-        for abs_path in self._extract_abs_paths(command):
-            resolved = pathlib.Path(os.path.normpath(abs_path)).resolve(strict=False)
-            if not any(self._is_within(resolved, root) for root in roots):
-                return (
-                    f"command references path {abs_path} outside sandbox "
-                    f"{[str(r) for r in roots]}"
-                )
-
-        return None
+    def _check_shell_sandbox(
+        self,
+        command: str,
+        actual_cwd: pathlib.Path,
+        *,
+        env: Optional[Dict[str, str]] = None,
+        python_cmds: Optional[list[str]] = None,
+    ) -> str | None:
+        """Return an error string when the command or cwd violates the sandbox, else None."""
+        return check_shell_sandbox(
+            command,
+            actual_cwd,
+            self._run_config,
+            is_windows=os.name == "nt",
+            env=env,
+            python_cmds=python_cmds,
+        )
 
     def _wrap_command_with_buffering(self, command: str) -> str:
         """"Wraps a command string with OS-specific buffering wrapper if available."""

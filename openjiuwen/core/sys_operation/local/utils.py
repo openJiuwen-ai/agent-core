@@ -462,12 +462,17 @@ class OperationUtils:
     """Utility class for common subprocess operation helper methods."""
 
     @staticmethod
-    async def create_tmp_file(file_content: str, file_suffix: str) -> str:
+    async def create_tmp_file(
+        file_content: str,
+        file_suffix: str,
+        directory: Optional[str] = None,
+    ) -> Optional[str]:
         """Asynchronously creates a unique temporary file and writes content to it.
 
         Args:
             file_content: Content to be written into the temporary file (UTF-8 encoded)
             file_suffix: Suffix of the temporary file, must start with dot (e.g. '.py', '.sh', '.txt')
+            directory: Optional directory in which to create the temporary file.
 
         Returns:
             str: Absolute and unique path of the created temporary file
@@ -475,8 +480,13 @@ class OperationUtils:
 
         def _sync_create_tmp():
             try:
-                with tempfile.NamedTemporaryFile(suffix=file_suffix, delete=False,
-                                                 mode='w', encoding='utf-8') as tmp_file:
+                with tempfile.NamedTemporaryFile(
+                    suffix=file_suffix,
+                    dir=directory,
+                    delete=False,
+                    mode='w',
+                    encoding='utf-8',
+                ) as tmp_file:
                     tmp_file.write(file_content)
                     return tmp_file.name
             except Exception as e:
