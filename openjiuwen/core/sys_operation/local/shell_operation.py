@@ -56,6 +56,21 @@ _POWERSHELL_TOKENS = (
     "$env:", "$psversiontable", "$null", "$true", "$false",
 )
 
+# Approved verbs (`Get-Verb`) plus the unapproved ones used by built-in *-Object cmdlets. Matching any
+# `word-word` name instead would also catch CLIs such as docker-compose, pre-commit and apt-get.
+_CMDLET_VERBS = (
+    "add", "approve", "assert", "backup", "block", "build", "checkpoint", "clear", "close", "compare",
+    "complete", "compress", "confirm", "connect", "convert", "convertfrom", "convertto", "copy", "debug",
+    "deny", "deploy", "disable", "disconnect", "dismount", "edit", "enable", "enter", "exit", "expand",
+    "export", "find", "foreach", "format", "get", "grant", "group", "hide", "import", "initialize",
+    "install", "invoke", "join", "limit", "lock", "measure", "merge", "mount", "move", "new", "open",
+    "optimize", "out", "ping", "pop", "protect", "publish", "push", "read", "receive", "redo", "register",
+    "remove", "rename", "repair", "request", "reset", "resize", "resolve", "restart", "restore", "resume",
+    "revoke", "save", "search", "select", "send", "set", "show", "skip", "sort", "split", "start", "step",
+    "stop", "submit", "suspend", "switch", "sync", "tee", "test", "trace", "unblock", "undo", "uninstall",
+    "unlock", "unprotect", "unpublish", "unregister", "update", "use", "wait", "watch", "where", "write",
+)
+_CMDLET_NAME_PATTERN = re.compile(rf"(?:{'|'.join(_CMDLET_VERBS)})-[a-z][a-z0-9]*(?=\s|$)", re.IGNORECASE)
 _PS_VARIABLE_PATTERN = re.compile(r"(^|[\s;(])\$[A-Za-z_][A-Za-z0-9_]*")
 # `$name = ...` assignments are PowerShell-only; bash assigns without the `$` sigil.
 _PS_ASSIGNMENT_PATTERN = re.compile(r"(^|[\s;(])\$[A-Za-z_][A-Za-z0-9_]*\s*[-+*/]?=(?!=)")
@@ -110,7 +125,7 @@ def _looks_like_powershell(command: str) -> bool:
         return True
     if _PS_ASSIGNMENT_PATTERN.search(command):
         return True
-    return False
+    return _has_cmdlet_segment(command)
 
 
 def _available_powershell() -> str:
@@ -254,6 +269,12 @@ def _segment_base_command(segment: str) -> str:
         return ""
     base = _strip_matching_quotes(tokens[0]).rsplit("/", maxsplit=1)[-1].rsplit("\\", maxsplit=1)[-1].lower()
     return base[:-4] if base.endswith(".exe") else base
+
+
+def _has_cmdlet_segment(command: str) -> bool:
+    """Return whether any command segment starts with a Verb-Noun cmdlet name."""
+    # Match the raw text: a path such as ./start-server is a script, not a cmdlet.
+    return any(_CMDLET_NAME_PATTERN.match(segment) for segment in _split_shell_segments(command))
 
 
 def _looks_like_posix(command: str) -> bool:

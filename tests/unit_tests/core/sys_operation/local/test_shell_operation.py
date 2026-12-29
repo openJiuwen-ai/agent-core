@@ -203,6 +203,58 @@ def test_windows_auto_keeps_powershell_variables_on_powershell(monkeypatch, comm
     assert resolved_shell == "powershell"
 
 
+@pytest.mark.parametrize("command", [
+    "Copy-Item a.txt b.txt",
+    "Move-Item a.txt b.txt",
+    "Get-Item a.txt",
+    "cOPY-iTEM a.txt b.txt",
+    "Get-Date",
+    "echo start; Copy-Item a.txt b.txt",
+    "echo start\nCopy-Item a.txt b.txt",
+    "Get-Item a.txt | sort",
+    "cat a.txt | Sort-Object",
+])
+def test_windows_auto_routes_cmdlets_to_powershell(monkeypatch, command):
+    """A Verb-Noun cmdlet leading any segment routes to PowerShell, even next to POSIX-named commands."""
+    import openjiuwen.core.sys_operation.local.shell_operation as shell_operation
+
+    exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+    monkeypatch.setattr(shell_operation.os, "name", "nt", raising=False)
+    monkeypatch.setattr(shell_operation, "_available_powershell", lambda: exe)
+    monkeypatch.setattr(shell_operation, "_available_bash", lambda *, allow_wsl=True: "bash.exe")
+
+    args, use_shell, resolved_shell = ShellOperation._resolve_execution_plan(command, ShellType.AUTO)
+
+    assert use_shell is False
+    assert resolved_shell == "powershell"
+    assert args == [exe, "-NoProfile", "-NonInteractive", "-Command", command]
+
+
+@pytest.mark.parametrize(("command", "expected_shell"), [
+    ("docker-compose up", "cmd"),
+    ("pre-commit run", "cmd"),
+    ("pip-compile requirements.in", "cmd"),
+    ("apt-get install curl", "cmd"),
+    ("echo Copy-Item", "cmd"),
+    ('echo "a; Copy-Item b"', "cmd"),
+    ("./start-server", "cmd"),
+    ("copy-item-tool a b", "cmd"),
+    ("ls; docker-compose up", "bash"),
+    ("ls | grep Copy-Item", "bash"),
+])
+def test_windows_auto_does_not_treat_hyphenated_names_as_cmdlets(monkeypatch, command, expected_shell):
+    """Hyphenated CLIs, script paths and cmdlet names used as arguments keep their existing routing."""
+    import openjiuwen.core.sys_operation.local.shell_operation as shell_operation
+
+    monkeypatch.setattr(shell_operation.os, "name", "nt", raising=False)
+    monkeypatch.setattr(shell_operation, "_available_bash", lambda *, allow_wsl=True: "bash.exe")
+
+    _, _, resolved_shell = ShellOperation._resolve_execution_plan(command, ShellType.AUTO)
+
+    assert resolved_shell == expected_shell
+
+
 def test_windows_auto_does_not_treat_powershell_do_loop_as_bash(monkeypatch):
     """PowerShell do/while syntax must not be treated as a Bash control-flow marker."""
     import openjiuwen.core.sys_operation.local.shell_operation as shell_operation
