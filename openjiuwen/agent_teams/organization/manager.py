@@ -94,6 +94,12 @@ class TeamOrganizationManager:
             await session.commit()
         return deleted
 
+    def set_messager(self, messager: Messager) -> None:
+        """Attach the session's transport without replacing services already held by callers."""
+        self.messager = messager
+        self.task_pool.messager = messager
+        self.message_service.messager = messager
+
     async def publish_event(self, event: BaseOrgEvent, *, team_inbox_id: str | None = None) -> None:
         """Publish a small organization event after durable state is updated."""
 
