@@ -17,6 +17,8 @@ so no MCP server runs.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -25,6 +27,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from mcp.types import AudioContent, BlobResourceContents, CallToolResult, EmbeddedResource, ImageContent
+from PIL import Image
 
 from openjiuwen.core.context_engine.context_engine import ContextEngine
 from openjiuwen.core.foundation.llm import AssistantMessage, Model, ModelClientConfig, ModelRequestConfig
@@ -75,12 +78,12 @@ async def runner():
     await Runner.stop()
 
 
-def _model(api_mode: Optional[str]) -> Model:
+def _model(api_mode: Optional[str], api_base: str = "https://api.example.test/v1") -> Model:
     return Model(
         ModelClientConfig(
             client_provider="OpenAI",
             api_key="mock-api-key",
-            api_base="https://api.example.test/v1",
+            api_base=api_base,
             verify_ssl=False,
             api_mode=api_mode,
         ),
@@ -88,10 +91,10 @@ def _model(api_mode: Optional[str]) -> Model:
     )
 
 
-def _agent(agent_id: str, api_mode: Optional[str], **config: Any) -> ReActAgent:
+def _agent(agent_id: str, api_mode: Optional[str], api_base: Optional[str] = None, **config: Any) -> ReActAgent:
     agent = ReActAgent(card=AgentCard(id=agent_id))
     agent.configure(ReActAgentConfig(model_name="gpt-test", max_iterations=4, **config))
-    agent.set_llm(_model(api_mode))
+    agent.set_llm(_model(api_mode, api_base) if api_base else _model(api_mode))
     return agent
 
 
@@ -163,7 +166,15 @@ def _keys_and_types(value: Any, keys: set[str], types: set[str]) -> None:
             _keys_and_types(item, keys, types)
 
 
-async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, streaming: bool, tag: str = ""):
+async def _run_camera_task(
+    fake_model_server,
+    api_mode: Optional[str],
+    *,
+    streaming: bool,
+    tag: str = "",
+    api_base: Optional[str] = None,
+    image_url: str = _IMAGE_URL,
+):
     pictures: list[str] = []
 
     def take_picture(label: str) -> ToolOutput:
@@ -172,7 +183,7 @@ async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, stream
             success=True,
             data={
                 "content": f"Picture of {label} taken.",
-                "multimodal": [{"type": "image", "source_path": "camera.png", "data_url": _IMAGE_URL}],
+                "multimodal": [{"type": "image", "source_path": "camera.png", "data_url": image_url}],
             },
         )
 
@@ -183,7 +194,9 @@ async def _run_camera_task(fake_model_server, api_mode: Optional[str], *, stream
         description="Take a picture of something.",
         input_params=_CAMERA_PARAMS,
     )
-    agent = _agent(f"camera_agent_{suffix}", api_mode, prompt_template=[{"role": "system", "content": _SYSTEM_PROMPT}])
+    agent = _agent(
+        f"camera_agent_{suffix}", api_mode, api_base, prompt_template=[{"role": "system", "content": _SYSTEM_PROMPT}]
+    )
     Runner.resource_mgr.add_tool(LocalFunction(card=card, func=take_picture), tag=agent.card.id)
     agent.ability_manager.add(card)
     fake_model_server.add_reply(tool_calls=[FakeToolCall(name="take_picture", arguments={"label": "cat"})])
@@ -276,6 +289,40 @@ async def test_stored_replies_keep_what_the_model_returned(
     ]
     assert [reply.provider_metadata for reply in replies] == [provider_metadata] * 2
     assert [reply.metadata.get("responses_items", {}).get("items") for reply in replies] == saved_items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
+async def test_camera_task_puts_the_picture_inside_its_call_output_on_openai(
+    fake_model_server, runner, monkeypatch, streaming,
+):
+    contexts = []
+    create_context = ContextEngine.create_context
+
+    async def keep_context(engine, *args, **kwargs):
+        contexts.append(await create_context(engine, *args, **kwargs))
+        return contexts[-1]
+
+    monkeypatch.setattr(ContextEngine, "create_context", keep_context)
+    picture = Image.new("RGB", (32, 16), (10, 120, 200))
+    buffer = io.BytesIO()
+    picture.save(buffer, format="PNG")
+    image_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+    answer, _, bodies = await _run_camera_task(
+        fake_model_server, "responses", streaming=streaming, tag="_openai",
+        api_base="https://api.openai.com/v1", image_url=image_url,
+    )
+
+    assert answer == _ANSWER
+    assert _conversation(bodies[-1])[-1] == ("tool result", "call_1", [
+        {"type": "input_text", "text": "Picture of cat taken."},
+        {"type": "input_text", "text": "Image loaded from tool: camera.png"},
+        {"type": "input_image", "image_url": image_url},
+    ])
+    stored = contexts[-1].get_messages()
+    assert [message.role for message in stored[-3:]] == ["tool", "user", "assistant"]
+    assert stored[-2].content[-1] == {"type": "image_url", "image_url": {"url": image_url}}
 
 
 @pytest.mark.asyncio

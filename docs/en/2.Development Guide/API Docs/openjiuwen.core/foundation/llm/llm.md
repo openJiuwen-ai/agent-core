@@ -292,6 +292,8 @@ Settings written for Chat Completions are translated:
 
 Tools of a type other than `function` (`web_search`, `mcp`, ...) are sent unchanged; whether they work depends on the provider.
 
+Tool images (see "Images in tool results" in the tool API docs) go inside their call's `function_call_output` where the endpoint takes them there (OpenAI, the ChatGPT login, OpenRouter, DeepSeek, Kimi, Qwen and MiniMax), and in a user message after the tool results elsewhere. Each image is first fitted to the provider's limits (for OpenAI and the ChatGPT login, also to a 1750-pixel side): shrunk, converted to PNG, or replaced by a short note when it can't be sent. If the provider refuses images inside tool results, the request is sent once more with them in a user message, and the client remembers that for the model. `extensions.responses.tool_image_placement` (`"auto"`, the default, `"inside"` or `"separate"`) sets the layout per model.
+
 **Parameters**:
 
 * **model_config** (ModelRequestConfig): Model request parameters.
