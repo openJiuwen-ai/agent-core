@@ -181,13 +181,12 @@ def _expert_resolver(catalog: "ExpertCatalog | None", binding: "ExpertBinding | 
 # ========== Tool Factory ==========
 
 
-def _resolve_team_outputs_dir(parent_agent: Any, agent_team: Any) -> str | None:
+def _resolve_team_outputs_dir(parent_agent: Any) -> str | None:
     """Return the host-owned team outputs directory for artifact validation."""
-    for owner in (parent_agent, agent_team):
-        context = getattr(owner, "build_context", None)
-        value = getattr(context, "team_outputs_dir", None) if context is not None else None
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+    context = getattr(parent_agent, "build_context", None)
+    value = getattr(context, "team_outputs_dir", None) if context is not None else None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
     return None
 
 
@@ -370,7 +369,7 @@ def create_team_tools(
             task_mgr,
             t,
             desc_key=_MEMBER_COMPLETE_DESC_KEY[dispatch_mode],
-            team_outputs_dir=_resolve_team_outputs_dir(parent_agent, agent_team),
+            team_outputs_dir=_resolve_team_outputs_dir(parent_agent),
         ),
         # Messaging
         "send_message": send_message_cls(msg_mgr, t, team=agent_team),

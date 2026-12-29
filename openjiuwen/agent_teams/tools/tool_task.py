@@ -2285,27 +2285,29 @@ class MemberCompleteTaskTool(TeamTool):
             if isinstance(team_outputs_dir, str) and team_outputs_dir.strip()
             else None
         )
+        properties = {
+            "task_id": {
+                "type": "string",
+                "description": t("member_complete_task", "task_id"),
+            },
+            "summary": {
+                "type": "string",
+                "description": t("member_complete_task", "summary"),
+            },
+            "note": {
+                "type": "string",
+                "description": t("member_complete_task", "note"),
+            },
+        }
+        if self.team_outputs_dir:
+            properties["artifacts"] = {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": t("member_complete_task", "artifacts"),
+            }
         self.card.input_params = {
             "type": "object",
-            "properties": {
-                "task_id": {
-                    "type": "string",
-                    "description": t("member_complete_task", "task_id"),
-                },
-                "summary": {
-                    "type": "string",
-                    "description": t("member_complete_task", "summary"),
-                },
-                "note": {
-                    "type": "string",
-                    "description": t("member_complete_task", "note"),
-                },
-                "artifacts": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": t("member_complete_task", "artifacts"),
-                },
-            },
+            "properties": properties,
             "required": ["task_id"],
         }
 
@@ -2371,13 +2373,13 @@ class MemberCompleteTaskTool(TeamTool):
         """Validate declared deliverables before the task can complete."""
         if artifacts is None:
             return None
+        if not self.team_outputs_dir:
+            # The artifacts field is not exposed in the schema without a
+            # configured outputs directory; if a caller supplies it anyway,
+            # skip validation rather than trapping the model in a retry loop.
+            return None
         if not isinstance(artifacts, list) or not artifacts:
             return "Artifact validation failed: 'artifacts' must be a non-empty list of paths"
-        if not self.team_outputs_dir:
-            return (
-                "Artifact validation failed: team outputs directory is not configured; "
-                "cannot verify deliverables"
-            )
         root = Path(self.team_outputs_dir).expanduser().resolve(strict=False)
         errors: list[str] = []
         for raw in artifacts:

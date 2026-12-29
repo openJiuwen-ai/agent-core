@@ -287,3 +287,17 @@ async def test_rendered_output_follows_the_executor_language(backend):
 
     assert "m ago" in text or "just now" in text
     assert "分钟前" not in text and "刚刚" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_passive_executor_injects_team_outputs_dir(backend, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    executor = PassiveToolExecutor(backend, team_outputs_dir=str(outputs))
+
+    tools = await executor._tools_for("pm-1")
+
+    complete = tools["member_complete_task"]
+    assert complete.team_outputs_dir == str(outputs)
+    assert "artifacts" in complete.card.input_params["properties"]

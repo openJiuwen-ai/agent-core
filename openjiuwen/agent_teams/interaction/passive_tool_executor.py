@@ -56,9 +56,20 @@ class PassiveToolExecutor:
     passive human member.
     """
 
-    def __init__(self, backend: "TeamBackend", *, language: str = "cn") -> None:
+    def __init__(
+        self,
+        backend: "TeamBackend",
+        *,
+        language: str = "cn",
+        team_outputs_dir: str | None = None,
+    ) -> None:
         self._backend = backend
         self._language = language
+        self._team_outputs_dir = (
+            team_outputs_dir.strip()
+            if isinstance(team_outputs_dir, str) and team_outputs_dir.strip()
+            else None
+        )
         self._tool_cache: dict[str, dict[str, Tool]] = {}
 
     async def execute(self, sender: str, tool_name: str, tool_args: dict[str, Any]) -> ToolOutput:
@@ -185,6 +196,7 @@ class PassiveToolExecutor:
                 task_manager,
                 t,
                 desc_key=_MEMBER_COMPLETE_DESC_KEY[dispatch_mode],
+                team_outputs_dir=self._team_outputs_dir,
             )
         if "verify_task" in allowed:
             tools["verify_task"] = VerifyTaskTool(
