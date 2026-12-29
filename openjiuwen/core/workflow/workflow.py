@@ -147,6 +147,16 @@ class Workflow(metaclass=_WorkflowMeta):
 
         The start component is the entry point that receives initial inputs.
 
+        For example, to expose the top-level input ``msg`` to a downstream
+        component as ``${start.msg}``, map the field explicitly::
+
+            wf.set_start_comp("start", Start(), inputs_schema={"msg": "${msg}"})
+            wf.set_end_comp("end", End(), inputs_schema={"msg": "${start.msg}"})
+            wf.add_connection("start", "end")
+
+        Here ``${msg}`` reads the workflow input, while ``${start.msg}``
+        reads the output of the component whose ID is ``start``.
+
         Args:
             start_comp_id: Unique identifier for the start component
             component: The component instance to use as start
