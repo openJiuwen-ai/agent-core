@@ -20,6 +20,7 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.schema.config import DeepAgentConfig
+from openjiuwen.harness.stream_restart import LLM_STREAM_RESTART, AnswerStart
 from openjiuwen.harness.subagent_runtime.stream_output import TurnOutputAggregator
 from openjiuwen.harness.tools.subagent.task_tool import _run_subagent_with_observable_stream
 from openjiuwen.harness_protocol import DeliveryMode, MessageRole, ProviderEvent
@@ -37,6 +38,27 @@ from tests.unit_tests.agent.react_agent.test_react_agent_stream_updates import (
 from tests.unit_tests.cli.test_renderer_stream_restart import _with_usage_before_restart
 from tests.unit_tests.fixtures.fake_llm_servers import StreamFault
 from tests.unit_tests.harness.test_deep_agent import FakeReactAgent
+
+
+def test_consecutive_restarts_consume_the_answer_offsets_only_once():
+    start = AnswerStart()
+    text = ["Earlier answer."]
+    reasoning = ["Earlier reasoning."]
+    start.see("llm_output", text, reasoning)
+    text.append("Partial answer.")
+    start.see("llm_reasoning", text, reasoning)
+    reasoning.append("Partial reasoning.")
+    start.see("context.usage", text, reasoning)
+
+    start.see(LLM_STREAM_RESTART, text, reasoning)
+    assert text == ["Earlier answer."]
+    assert reasoning == ["Earlier reasoning."]
+
+    # A reader may append its own notice before another restart arrives.
+    text.append("Retrying.")
+    start.see(LLM_STREAM_RESTART, text, reasoning)
+    assert text == ["Earlier answer.", "Retrying."]
+    assert reasoning == ["Earlier reasoning."]
 
 
 async def _replay(frames: list):

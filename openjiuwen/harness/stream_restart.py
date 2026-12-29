@@ -42,6 +42,7 @@ class AnswerStart:
         if chunk_type == LLM_STREAM_RESTART:
             for start, texts in zip(self._starts, parts):
                 del texts[start:]
+            self._starts = ()
             self._in_answer = False
         elif chunk_type in _MODEL_ANSWER_CHUNKS:
             # Tool-call deltas also arrive as llm_output, so a tool-only attempt gets its own start.
