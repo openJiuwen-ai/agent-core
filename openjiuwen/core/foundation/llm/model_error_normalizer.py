@@ -387,18 +387,19 @@ def _parse_text_facts(facts: ModelErrorFacts) -> None:
 
 def _extract_facts(chain: list[BaseException]) -> ModelErrorFacts:
     facts = ModelErrorFacts()
-    has_model_code = False
+    has_model_boundary = any(_is_model_call_base_error(obj) for obj in chain)
     for obj in chain:
         _collect_object_facts(obj, facts)
+        # Keep collecting provider facts, but only model boundaries can supply
+        # a code in a model chain. The first explicit or derived code wins.
+        if has_model_boundary and (facts.explicit_code or not _is_model_call_base_error(obj)):
+            continue
         details = getattr(obj, "details", None)
-        if not isinstance(details, Mapping) or has_model_code:
+        if not isinstance(details, Mapping):
             continue
         code = _explicit_details_code(details)
         if code:
             facts.explicit_code = code
-            # The outermost model boundary owns the code exposed to callers.
-            if _is_model_call_base_error(obj):
-                has_model_code = True
         elif not facts.explicit_code:
             stage = details.get("stage")
             if isinstance(stage, str) and stage in _TIMEOUT_STAGES:
