@@ -6,8 +6,8 @@ import pytest
 from openjiuwen.core.foundation.llm.schema.message_chunk import (
     AssistantMessageChunk,
     ToolMessageChunk,
-    merge_parser_content,
     merge_dicts,
+    merge_parser_content,
     merge_pydantic_models,
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
@@ -82,10 +82,7 @@ def test_merge_dicts_list_concat():
 
 def test_merge_dicts_nested():
     """Test merge_dicts with nested dicts."""
-    result = merge_dicts(
-        {"outer": {"inner": "left"}},
-        {"outer": {"inner": "right"}}
-    )
+    result = merge_dicts({"outer": {"inner": "left"}}, {"outer": {"inner": "right"}})
     assert result == {"outer": {"inner": "leftright"}}
 
 
@@ -99,9 +96,7 @@ def test_merge_dicts_overwrite():
 def test_merge_pydantic_models_tool_call():
     """Test merge_pydantic_models with ToolCall."""
     left = ToolCall(id="call_1", type="function", name="func", arguments="{", index=0)
-    right = ToolCall(
-        id="call_1", type="function", name="", arguments='"x": 1}'
-    )
+    right = ToolCall(id="call_1", type="function", name="", arguments='"x": 1}')
     result = merge_pydantic_models(left, right)
     # merge_pydantic_models concatenates same-type fields
     assert result.id == "call_1call_1"
@@ -164,9 +159,7 @@ def test_assistant_add_merges_tool_calls_with_same_id():
         tool_calls=[tc1],
     )
 
-    tc2 = ToolCall(
-        id="call_1", type="function", name="", arguments='"x": 1}'
-    )
+    tc2 = ToolCall(id="call_1", type="function", name="", arguments='"x": 1}')
     chunk2 = AssistantMessageChunk(
         role="assistant",
         content="",
@@ -505,6 +498,107 @@ def test_assistant_add_merges_legacy_fragments_without_id_or_index():
 
     assert len(result.tool_calls) == 1
     assert result.tool_calls[0].arguments == '{"x":1}'
+
+
+def test_assistant_add_separates_idless_parallel_calls_by_index():
+    """Issue #2912: id-less fragments follow their index into separate calls.
+
+    OpenAI-compatible endpoints (older vLLM, llama.cpp server, some gateways)
+    stream parallel tool calls without a call id; the provider's ``index`` is
+    then the only stable key. Fragments of interleaved parallel calls must not
+    be spliced into a single call with concatenated arguments.
+    """
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="read_file", arguments="", index=0)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="write_file", arguments="", index=1)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"path":"a.txt"}', index=0)],
+    )
+    chunk4 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(
+                id="",
+                type="function",
+                name="",
+                arguments='{"path":"b.txt","content":"x"}',
+                index=1,
+            )
+        ],
+    )
+
+    result = chunk1 + chunk2 + chunk3 + chunk4
+
+    assert [(tc.name, tc.arguments, tc.index) for tc in result.tool_calls] == [
+        ("read_file", '{"path":"a.txt"}', 0),
+        ("write_file", '{"path":"b.txt","content":"x"}', 1),
+    ]
+
+
+def test_assistant_add_starts_new_call_for_idless_indexed_stream():
+    """A sequential id-less indexed stream keeps each call whole.
+
+    The endpoint sends call 0 complete, then call 1. The second call's frame
+    carries an index no existing call claims, so it must open a new call.
+    """
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="read_file", arguments='{"path":"a.txt"}', index=0)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="write_file", arguments='{"path":"b.txt"}', index=1)],
+    )
+
+    result = chunk1 + chunk2
+
+    assert [(tc.name, tc.arguments, tc.index) for tc in result.tool_calls] == [
+        ("read_file", '{"path":"a.txt"}', 0),
+        ("write_file", '{"path":"b.txt"}', 1),
+    ]
+
+
+def test_assistant_add_keeps_id_based_merging_alongside_idless_indexed_calls():
+    """Fragments that carry an id keep merging by id next to id-less calls."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="read_file", arguments="", index=0)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_x", type="function", name="write_file", arguments="", index=1)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"a":1}', index=0)],
+    )
+    chunk4 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_x", type="function", name="", arguments='{"b":2}', index=1)],
+    )
+
+    result = chunk1 + chunk2 + chunk3 + chunk4
+
+    assert [(tc.id, tc.name, tc.arguments) for tc in result.tool_calls] == [
+        ("", "read_file", '{"a":1}'),
+        ("call_x", "write_file", '{"b":2}'),
+    ]
 
 
 def test_assistant_add_copies_tool_call_with_index():
