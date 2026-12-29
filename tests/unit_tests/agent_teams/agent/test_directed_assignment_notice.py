@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 
+from openjiuwen.agent_teams.agent.coordination.event_bus import InnerEventMessage, InnerEventType
 from openjiuwen.agent_teams.agent.coordination.handlers import (
     ScheduledTaskBoardHandler,
     TaskBoardHandler,
