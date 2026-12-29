@@ -4,7 +4,34 @@
 from enum import Enum
 from typing import Optional, List, Dict, Any, Union, Literal
 
-from pydantic import Field, BaseModel
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ShellResourceLimits(BaseModel):
+    """Host policy for local shell executions; never exposed as a tool parameter.
+
+    A configured limit that cannot be applied fails the command instead of
+    running it without the limit.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    process_address_space_bytes: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Linux only. RLIMIT_AS inherited by each process separately; it does not cap their total. "
+                    "It counts reserved virtual memory, so runtimes such as Node.js and Java may fail to start.")
+
+    tree_memory_bytes: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Total memory of one shell execution including all descendants. Uses a cgroup on Linux "
+                    "(requires cgroup_parent) and Job Object committed memory on Windows.")
+
+    cgroup_parent: Optional[str] = Field(
+        default=None,
+        description="Linux only. Absolute path of a writable cgroup v1 memory or v2 directory delegated by the "
+                    "deployment. Each execution gets its own child group. Limiting this directory itself caps "
+                    "all concurrent executions together.")
 
 
 class LocalWorkConfig(BaseModel):
@@ -38,6 +65,11 @@ class LocalWorkConfig(BaseModel):
         description="Optional host hook: regexes that Local execute_cmd hard-blocks. "
                     "None means no Local table (Engine builtin_rules owns overlapping policy). "
                     "A non-None list replaces the table entirely.")
+
+    shell_resource_limits: Optional[ShellResourceLimits] = Field(
+        default=None,
+        description="Optional memory limits for foreground, streaming and background shell commands. "
+                    "None applies no limit.")
 
 
 class ContainerScope(str, Enum):

@@ -15,6 +15,10 @@ import time
 from pathlib import Path
 from typing import Any, Protocol
 
+from openjiuwen.core.common.logging import sys_operation_logger
+from openjiuwen.core.sys_operation._memory_cgroup import MemoryCgroup
+from openjiuwen.core.sys_operation.config import ShellResourceLimits
+
 
 class ProcessOwner(Protocol):
     """Own processes until explicitly stopped or the execution group is empty."""
@@ -29,6 +33,10 @@ class ProcessOwner(Protocol):
         ...
 
     def is_empty(self) -> bool:
+        ...
+
+    def memory_limit_exceeded(self) -> bool:
+        """Report an OS memory-limit event, also after close; never infer it from an exit code."""
         ...
 
     def close_verified(self) -> None:
@@ -135,15 +143,33 @@ async def await_posix_process_group(pid: int, pgid: int, *, timeout: float = 2.0
         await asyncio.sleep(0)
 
 
-def wrap_posix_command(arguments: list[str], *, process_group: int | None = None) -> list[str]:
+def wrap_posix_command(
+    arguments: list[str],
+    *,
+    process_group: int | None = None,
+    keep_terminal: bool = False,
+    cgroup_procs: str | None = None,
+    address_space_bytes: int | None = None,
+) -> list[str]:
     """Detach the command's controlling terminal without leaving its owned group."""
     # A fresh interpreter avoids running Python preexec_fn in a threaded host.
-    from openjiuwen.core.sys_operation._posix_command import JOIN_PROCESS_GROUP_FLAG
+    from openjiuwen.core.sys_operation._posix_command import (
+        ADDRESS_SPACE_FLAG,
+        JOIN_CGROUP_FLAG,
+        JOIN_PROCESS_GROUP_FLAG,
+        KEEP_TERMINAL_FLAG,
+    )
 
     launcher = str(Path(__file__).with_name("_posix_command.py").resolve())
     prefix = [sys.executable, "-I", "-S", launcher]
     if process_group is not None:
         prefix.extend([JOIN_PROCESS_GROUP_FLAG, str(process_group)])
+    if keep_terminal:
+        prefix.append(KEEP_TERMINAL_FLAG)
+    if cgroup_procs is not None:
+        prefix.extend([JOIN_CGROUP_FLAG, cgroup_procs])
+    if address_space_bytes is not None:
+        prefix.extend([ADDRESS_SPACE_FLAG, str(address_space_bytes)])
     return [*prefix, *arguments]
 
 
@@ -154,9 +180,11 @@ class PosixProcessOwner:
     also cleans the group when the SDK process exits, including abrupt exits.
     This owns ordinary shell descendants, not programs that deliberately leave
     their process group (those require a sandbox or cgroup containment).
+    With a memory cgroup, such programs remain owned through its membership.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, memory_cgroup: MemoryCgroup | None = None) -> None:
+        self._memory_cgroup = memory_cgroup
         self._lock = threading.RLock()
         self._closed = False
         self._empty_since: float | None = None
@@ -176,6 +204,14 @@ class PosixProcessOwner:
     def spawn_options(self) -> dict[str, Any]:
         return {"process_group": self._guardian.pid}
 
+    @property
+    def cgroup_procs(self) -> str | None:
+        return self._memory_cgroup.procs_path if self._memory_cgroup is not None else None
+
+    def memory_limit_exceeded(self) -> bool:
+        with self._lock:
+            return self._memory_cgroup is not None and self._memory_cgroup.oom_killed()
+
     @staticmethod
     def attach(pid: int) -> None:
         # Stdlib asyncio sets membership via process_group= before exec.
@@ -192,6 +228,8 @@ class PosixProcessOwner:
                 return True
             try:
                 members = _posix_members(self._guardian.pid)
+                if self._memory_cgroup is not None:
+                    members |= self._memory_cgroup.members()
             except (OSError, subprocess.SubprocessError, ValueError):
                 self._empty_since = None
                 raise
@@ -234,6 +272,14 @@ class PosixProcessOwner:
                     if time.monotonic() >= deadline:
                         raise TimeoutError("shell process group is still running")
                     time.sleep(0.2)
+            if self._memory_cgroup is not None:
+                # Before reaping the guardian: a failure here must leave its PID
+                # valid for signalling the group again on retry.
+                self._memory_cgroup.kill_and_remove(timeout=3 if verify else 1)
+                if self._memory_cgroup.oom_killed():
+                    # A background command has no pending tool result to report this in.
+                    sys_operation_logger.warning("Shell execution exceeded its memory limit (group %s)",
+                                                 self._guardian.pid)
             self._guardian.wait(timeout=3)
             if self._guardian.stdin is not None:
                 self._guardian.stdin.close()
@@ -247,11 +293,32 @@ def process_tree_ownership_enabled() -> bool:
     }
 
 
-def create_process_owner() -> ProcessOwner | None:
-    if not process_tree_ownership_enabled():
+def check_resource_limits_supported(limits: ShellResourceLimits) -> None:
+    """Reject a limit this platform cannot enforce, instead of ignoring it."""
+    linux = sys.platform.startswith(("linux", "ohos"))
+    if limits.process_address_space_bytes is not None and not linux:
+        raise OSError("process_address_space_bytes is only supported on Linux")
+    if limits.tree_memory_bytes is not None and os.name != "nt":
+        if not linux:
+            raise OSError("tree_memory_bytes is only supported on Linux and Windows")
+        if not limits.cgroup_parent:
+            raise OSError("tree_memory_bytes requires cgroup_parent on Linux")
+
+
+def create_process_owner(limits: ShellResourceLimits | None = None) -> ProcessOwner | None:
+    """Create the owner; a tree limit needs one even when ownership is disabled."""
+    tree_memory = limits.tree_memory_bytes if limits is not None else None
+    if tree_memory is None and not process_tree_ownership_enabled():
         return None
     if os.name == "nt":
         from openjiuwen.core.sys_operation._windows_process_job import WindowsProcessJob
 
-        return WindowsProcessJob()
-    return PosixProcessOwner()
+        return WindowsProcessJob(tree_memory)
+    if tree_memory is None:
+        return PosixProcessOwner()
+    cgroup = MemoryCgroup(limits.cgroup_parent, tree_memory)
+    try:
+        return PosixProcessOwner(cgroup)
+    except BaseException:
+        cgroup.kill_and_remove(timeout=1)
+        raise

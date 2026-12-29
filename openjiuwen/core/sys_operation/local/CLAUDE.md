@@ -138,6 +138,18 @@ On macOS/Linux, shell commands may be wrapped to force unbuffered output:
 
 Non-background subprocesses use `stdin=DEVNULL`. Never set `stdin=None` (which inherits parent stdin) — in non-interactive agent contexts, programs waiting for stdin will hang indefinitely.
 
+### Memory Limits
+
+`LocalWorkConfig.shell_resource_limits` is applied in `_create_subprocess()`, before the user command runs, for all three modes:
+
+- `tree_memory_bytes` — one cgroup per execution on Linux (`_memory_cgroup.py`), Job memory limit on Windows. The SDK process stays outside the group.
+- `process_address_space_bytes` — `RLIMIT_AS`, set by `_posix_command.py` just before exec, also when `JW_START_NEW_SESSION=false`.
+- A limit that cannot be applied fails the command. Never fall back to a weaker limit.
+- Report an exceeded limit only from OS events (`oom_kill`, Job notification), never from exit code 137.
+- Remove the cgroup before reaping the guardian, so that a failed close can be retried safely.
+
+`CodeOperation` does not use this path and is not limited.
+
 ## CWD Architecture
 
 CWD is managed by `openjiuwen/core/sys_operation/cwd.py` via ContextVars,

@@ -48,6 +48,10 @@ class _ExtendedLimits(ctypes.Structure):
     ]
 
 
+class _CompletionPort(ctypes.Structure):
+    _fields_ = [("CompletionKey", ctypes.c_void_p), ("CompletionPort", wintypes.HANDLE)]
+
+
 class _Accounting(ctypes.Structure):
     _fields_ = [
         ("TotalUserTime", ctypes.c_int64),
@@ -93,6 +97,13 @@ def _kernel32():
         "Thread32Next": ([wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)], wintypes.BOOL),
         "OpenThread": ([wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
         "ResumeThread": ([wintypes.HANDLE], wintypes.DWORD),
+        "CreateIoCompletionPort": (
+            [wintypes.HANDLE, wintypes.HANDLE, ctypes.c_size_t, wintypes.DWORD], wintypes.HANDLE,
+        ),
+        "GetQueuedCompletionStatus": (
+            [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_size_t),
+             ctypes.POINTER(ctypes.c_void_p), wintypes.DWORD], wintypes.BOOL,
+        ),
     }
     for name, (arguments, result) in signatures.items():
         function = getattr(kernel, name)
@@ -104,19 +115,48 @@ def _kernel32():
 class WindowsProcessJob:
     """Retain the job after its initial process exits; close only on cleanup."""
 
-    def __init__(self) -> None:
+    def __init__(self, memory_limit_bytes: int | None = None) -> None:
         self._lock = threading.RLock()
         self._kernel = _kernel32()
         self._pid: int | None = None
+        self._port = None
+        self._limit_exceeded = False
         self._handle = self._kernel.CreateJobObjectW(None, None)
         if not self._handle:
             raise ctypes.WinError(ctypes.get_last_error())
         limits = _ExtendedLimits()
         limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if memory_limit_bytes is not None:
+            limits.BasicLimitInformation.LimitFlags |= 0x200  # JOB_OBJECT_LIMIT_JOB_MEMORY
+            limits.JobMemoryLimit = memory_limit_bytes
         if not self._kernel.SetInformationJobObject(self._handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             error = ctypes.WinError(ctypes.get_last_error())
             self.close()
             raise error
+        if memory_limit_bytes is not None:
+            self._watch_memory_limit()
+
+    def _watch_memory_limit(self) -> None:
+        """Receive limit events; a denied allocation does not by itself end the command."""
+        self._port = self._kernel.CreateIoCompletionPort(ctypes.c_void_p(-1).value, None, 0, 1)
+        if self._port:
+            info = _CompletionPort(None, self._port)
+            # 7: JobObjectAssociateCompletionPortInformation
+            if self._kernel.SetInformationJobObject(self._handle, 7, ctypes.byref(info), ctypes.sizeof(info)):
+                return
+        error = ctypes.WinError(ctypes.get_last_error())
+        self.close()
+        raise error
+
+    def memory_limit_exceeded(self) -> bool:
+        with self._lock:
+            message, key, overlapped = wintypes.DWORD(), ctypes.c_size_t(), ctypes.c_void_p()
+            while self._port and self._kernel.GetQueuedCompletionStatus(
+                self._port, ctypes.byref(message), ctypes.byref(key), ctypes.byref(overlapped), 0,
+            ):
+                if message.value == 10:  # JOB_OBJECT_MSG_JOB_MEMORY_LIMIT
+                    self._limit_exceeded = True
+            return self._limit_exceeded
 
     @staticmethod
     def spawn_options() -> dict[str, Any]:
@@ -201,3 +241,7 @@ class WindowsProcessJob:
                 if not self._kernel.CloseHandle(self._handle):
                     raise ctypes.WinError(ctypes.get_last_error())
                 self._handle = None
+                if self._port:
+                    self.memory_limit_exceeded()  # Keep the answer available after close.
+                    self._kernel.CloseHandle(self._port)
+                    self._port = None

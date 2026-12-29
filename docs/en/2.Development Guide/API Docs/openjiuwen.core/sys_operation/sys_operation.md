@@ -17,6 +17,19 @@ Represents the local work environment configuration used when system operations 
 
 * **shell_allowlist** (List[str], optional): Whitelist of allowed Shell command prefixes. Default value: `["echo", "ls", "dir", "cd", "pwd", "python", "python3", "pip", "pip3", "npm", "node", "git", "cat", "type", "mkdir", "md", "rm", "rd", "cp", "copy", "mv", "move", "grep", "find", "curl", "wget", "ps", "df", "ping"]`. If value is `None`, it means all Shell commands are allowed. Note that this does not meet security requirements, so it is not recommended to set it to `None`.
 * **work_dir** (str, optional): Local working directory path. Default value: `None`.
+* **shell_resource_limits** (ShellResourceLimits, optional): Memory limits for local Shell commands (foreground, streaming and background). Default value: `None`, meaning no limit. If a limit cannot be applied, the command is not run and an error is returned.
+
+## class ShellResourceLimits
+
+Resource policy for local Shell commands. It is set by the host and is not exposed to the model as a tool parameter.
+
+**Parameters**:
+
+* **tree_memory_bytes** (int, optional): Total memory limit for one command and all of its child processes. Linux uses a cgroup and requires `cgroup_parent`; Windows uses a Job Object and counts committed memory.
+* **cgroup_parent** (str, optional): Linux only. Absolute path of a cgroup v1 memory directory or v2 directory that the deployment has made writable. Each command gets its own group below it. Limiting this directory itself caps the total memory of concurrent commands.
+* **process_address_space_bytes** (int, optional): Linux only. Limits the virtual address space of each process through `RLIMIT_AS`; it does not limit the total of several processes. Node.js and Java reserve large amounts of virtual memory and may fail to start under a small value.
+
+When the operating system reports that `tree_memory_bytes` was exceeded, `memory_limit_exceeded` in the result is `True` and the reason and advice are appended to stderr. The exit code may still be 0.
 
 
 

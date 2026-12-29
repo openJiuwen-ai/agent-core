@@ -722,6 +722,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261221_1957_windows-managed-shell-launcher](core_runtime/B_20261221_1957_windows-managed-shell-launcher.md) | B | Windows 宿主启动器下受管 Shell 无法启动 | Asker9527 | 无独立 D：恢复现有受管 Shell 的进程树回收契约，无独立设计。 |
+| [B_20261229_1050_shell-tree-memory-limit](core_runtime/B_20261229_1050_shell-tree-memory-limit.md) | B | 本地 Shell 命令耗尽宿主机内存并连带终止共享 Worker | chenran0522 | 无独立 D：依据长稳问题分析中给出的修复方案实施，无独立设计文档。 |
 
 <a id="module-tests-unit_tests-agent-react_agent"></a>
 

@@ -115,6 +115,12 @@ class ManagedShellRun:
             return self.stdout, self.stderr
         return "".join(self._foreground["stdout"]), "".join(self._foreground["stderr"])
 
+    def append_stderr(self, text: str) -> None:
+        """Add a host notice to both the foreground result and the bounded tail."""
+        if self._foreground is not None:
+            self._foreground["stderr"].append(text)
+        self.stderr = (self.stderr + text)[-self._limit:] if self._limit else ""
+
     async def close(self, process: asyncio.subprocess.Process, tasks: Sequence[asyncio.Task] = ()) -> None:
         """Close the process tree, drain outstanding readers and reap the command."""
         if not tasks:

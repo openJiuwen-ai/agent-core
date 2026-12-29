@@ -44,14 +44,52 @@ def take_join_process_group(arguments: list[str]) -> list[str]:
     return arguments
 
 
+KEEP_TERMINAL_FLAG = "--keep-terminal"
+JOIN_CGROUP_FLAG = "--join-cgroup"
+ADDRESS_SPACE_FLAG = "--address-space"
+
+
+def take_option(arguments: list[str], flag: str) -> tuple[str | None, list[str]]:
+    """Take one leading ``flag value`` pair emitted by wrap_posix_command."""
+    if len(arguments) >= 2 and arguments[0] == flag:
+        return arguments[1], arguments[2:]
+    return None, arguments
+
+
+def apply_limits(cgroup_procs: str | None, address_space: str | None) -> None:
+    """Limit this process before exec, so that the command and its children inherit it."""
+    try:
+        if cgroup_procs is not None:
+            with open(cgroup_procs, "w", encoding="ascii") as procs:
+                procs.write("0")  # The writing process, independent of PID namespaces.
+        if address_space is not None:
+            import resource
+
+            limit = int(address_space)
+            _, hard = resource.getrlimit(resource.RLIMIT_AS)
+            if hard != resource.RLIM_INFINITY:
+                limit = min(limit, hard)
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"Cannot apply shell resource limits, command was not started: {exc}\n")
+        sys.exit(126)
+
+
 def main() -> None:
     arguments = take_join_process_group(sys.argv[1:])
-    detach_terminal()
+    keep_terminal = arguments[:1] == [KEEP_TERMINAL_FLAG]
+    if keep_terminal:
+        arguments = arguments[1:]
+    cgroup_procs, arguments = take_option(arguments, JOIN_CGROUP_FLAG)
+    address_space, arguments = take_option(arguments, ADDRESS_SPACE_FLAG)
+    if not keep_terminal:
+        detach_terminal()
     # Match Popen(restore_signals=True) after this interpreter's startup.
     for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
         number = getattr(signal, name, None)
         if number is not None:
             signal.signal(number, signal.SIG_DFL)
+    apply_limits(cgroup_procs, address_space)
     os.execv(arguments[0], arguments)
 
 
