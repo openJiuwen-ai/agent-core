@@ -43,7 +43,7 @@ python examples/demo.py                   # 双领域演示
 | `verify_batch(claims)` | 上述 claim 的可迭代集合 | `{total, valid, invalid, unverified, pass_rate, results}` |
 | `lint(text, patterns=None)` | 自由文本、可选正则列表 | `{found, valid, invalid, items}` |
 | `get_stats()` | 无 | `{plugin, version, corpus_size, alias_count, id_fields, load_calls, strict}` |
-| `explain(citation)` | 引用字符串 | `{citation, valid, matched, steps, suggestion}` |
+| `explain(citation)` | 引用字符串 | `{citation, valid, matched, steps, reason, suggestion}`（空引用固定判 `invalid`，与 `verify` 一致） |
 
 `status` 语义：`valid` = 命中真实来源；`invalid` = 缺失引用或编号不存在（默认严格模式）；`unverified` = 宽松模式下编号未命中。
 

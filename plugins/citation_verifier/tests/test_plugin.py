@@ -51,6 +51,11 @@ class TestCitationVerifierPlugin(unittest.TestCase):
         p = CitationVerifierPlugin(CORPUS, aliases={"JTG D60 3.1.2": ["D60-3.1.2"]})
         self.assertTrue(p.verify("D60-3.1.2")["valid"])
         self.assertTrue(p.verify("jtg d60 3.1.2")["valid"])
+        # 别名键大小写无关，canonical 大小写不一致时仍返回索引原始 ID
+        q = CitationVerifierPlugin(CORPUS, aliases={"jtg d60 3.1.2": ["d60-3.1.2"]})
+        r = q.verify("D60-3.1.2")
+        self.assertTrue(r["valid"])
+        self.assertEqual(r["matched"], "JTG D60 3.1.2")
 
     def test_batch_stats(self):
         r = self.p.verify_batch([
@@ -100,6 +105,17 @@ class TestCitationVerifierPlugin(unittest.TestCase):
         e = self.p.explain("JTG D60 9.9.9")
         self.assertFalse(e["valid"])
         self.assertIn("判定: invalid", e["steps"])
+        # 命中分支补齐 suggestion 与 reason，契约与 verify 一致
+        ok = self.p.explain("JTG D60 3.1.2")
+        self.assertTrue(ok["valid"])
+        self.assertEqual(ok["suggestion"], "")
+        self.assertEqual(ok["reason"], "引用在语料库中真实存在")
+        # 空引用固定 invalid，与 strict 无关
+        loose = CitationVerifierPlugin(CORPUS, strict=False)
+        empty = loose.explain("")
+        self.assertFalse(empty["valid"])
+        self.assertEqual(empty["reason"], "结论缺少引用标识")
+        self.assertEqual(empty["suggestion"], "补充可核验的来源编号")
 
 
 if __name__ == "__main__":

@@ -32,12 +32,17 @@ DEFAULT_LINT_PATTERNS: Tuple[str, ...] = (
 
 
 def _normalize(text: Any) -> str:
-    """归一化引用标识：去首尾空白、统一空白与大小写，便于稳定匹配。"""
+    """归一化引用标识：去首尾空白、统一空白，便于稳定匹配（保留原始大小写）。"""
     if text is None:
         return ""
     s = str(text).strip()
     s = re.sub(r"\s+", " ", s)
     return s
+
+
+def _fold(text: Any) -> str:
+    """大小写无关的比较键：用于索引与别名的稳定匹配。"""
+    return _normalize(text).lower()
 
 
 def _compose_id(item: Mapping[str, Any], id_fields: Sequence[str], sep: str = " ") -> str:
@@ -93,7 +98,7 @@ class CitationVerifierPlugin:
             for canonical, alt_list in aliases.items():
                 canon = _normalize(canonical)
                 for alt in alt_list:
-                    self._alias_to_id[_normalize(alt)] = canon
+                    self._alias_to_id[_fold(alt)] = canon
 
         if sources is not None:
             self.load_corpus(sources)
@@ -149,19 +154,25 @@ class CitationVerifierPlugin:
         raise TypeError(f"不支持的语料来源类型: {type(sources).__name__}")
 
     def _resolve(self, citation: Any) -> Tuple[str, Optional[str]]:
-        """把原始引用解析为 (规范化ID, 命中的规范ID或None)。"""
+        """把原始引用解析为 (规范化ID, 命中的索引原始ID或None)。
+
+        索引与别名均按大小写无关键匹配；命中别名时返回语料索引中的原始 ID，
+        避免 canonical 大小写差异导致「别名指向存在但查不到」。
+        """
         raw = _normalize(citation)
         if not raw:
             return "", None
         if raw in self._index:
             return raw, raw
-        if raw in self._alias_to_id:
-            canon = self._alias_to_id[raw]
-            return raw, canon if canon in self._index else None
-        low = raw.lower()
+        low = _fold(raw)
         for cid in self._index:
-            if cid.lower() == low:
+            if _fold(cid) == low:
                 return raw, cid
+        if low in self._alias_to_id:
+            canon = self._alias_to_id[low]
+            for cid in self._index:
+                if _fold(cid) == _fold(canon):
+                    return raw, cid
         return raw, None
 
     # ------------------------------------------------------------------
@@ -252,24 +263,40 @@ class CitationVerifierPlugin:
         }
 
     def explain(self, citation: str) -> Dict[str, Any]:
-        """解释一次引用核验的判定过程，便于 Agent 输出可审计的理由。"""
+        """解释一次引用核验的判定过程，便于 Agent 输出可审计的理由。
+
+        返回契约与 ``verify`` 对齐：始终包含 ``reason`` 与 ``suggestion``；
+        空引用与 ``verify`` 一致固定判 ``invalid``，不受 ``strict`` 影响。
+        """
         raw, matched = self._resolve(citation)
         step = [
             f"输入规范化: {raw!r}",
             f"索引字段: {list(self.id_fields)}",
             f"索引规模: {len(self._index)}",
         ]
+        if not raw:
+            reason = "结论缺少引用标识"
+            suggestion = "补充可核验的来源编号"
+            step.append(f"缺失引用: {reason}")
+            step.append("判定: invalid")
+            return {"citation": raw, "valid": False, "matched": None, "steps": step,
+                    "reason": reason, "suggestion": suggestion}
         if matched:
+            reason = "引用在语料库中真实存在"
             step.append(f"命中规范ID: {matched}")
-            step.append("判定: valid")
-            return {"citation": raw, "valid": True, "matched": matched, "steps": step}
-        if raw in self._alias_to_id:
-            step.append(f"别名指向: {self._alias_to_id[raw]}（未命中索引）")
+            step.append(f"判定: valid（{reason}）")
+            return {"citation": raw, "valid": True, "matched": matched, "steps": step,
+                    "reason": reason, "suggestion": ""}
+        low = _fold(raw)
+        if low in self._alias_to_id:
+            step.append(f"别名指向: {self._alias_to_id[low]}（未命中索引）")
         cand = self._suggest(raw)
         if cand:
             step.append(f"最接近的合法引用: {cand}")
-        step.append("判定: invalid" if self.strict else "判定: unverified")
-        return {"citation": raw, "valid": False, "matched": None, "steps": step, "suggestion": cand}
+        status = "invalid" if self.strict else "unverified"
+        step.append(f"判定: {status}")
+        return {"citation": raw, "valid": False, "matched": None, "steps": step,
+                "reason": "引用编号在语料库中不存在（疑似幻觉或旧版编号）", "suggestion": cand}
 
     # ------------------------------------------------------------------
     # 内部辅助
