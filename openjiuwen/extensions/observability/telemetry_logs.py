@@ -25,7 +25,6 @@ import threading
 import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
 
 from opentelemetry._logs import LogRecord, SeverityNumber
 from opentelemetry.sdk._logs import LoggerProvider, ReadableLogRecord
@@ -36,7 +35,6 @@ from opentelemetry.sdk._logs.export import (
     LogRecordExportResult,
 )
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.trace import get_current_span
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -46,9 +44,6 @@ from openjiuwen.core.events.telemetry import (
     TelemetryRecord,
 )
 from openjiuwen.extensions.observability.config import TelemetryLogsConfig
-
-if TYPE_CHECKING:
-    from opentelemetry.trace import TraceFlags
 
 _TELEMETRY_LOGGER_NAME = "openjiuwen.telemetry"
 
@@ -86,14 +81,6 @@ _TELEMETRY_DAY_FILE = re.compile(r"^telemetry-\d{4}-\d{2}-\d{2}\.jsonl$")
 def _is_telemetry_day_file(entry: str) -> bool:
     """Return whether ``entry`` is a day file this exporter owns."""
     return _TELEMETRY_DAY_FILE.fullmatch(entry) is not None
-
-
-def _active_span_context() -> tuple[int | None, int | None, "TraceFlags | None"]:
-    """Return the valid active Span's trace context, or all-None."""
-    span_context = get_current_span().get_span_context()
-    if not span_context.is_valid:
-        return (None, None, None)
-    return (span_context.trace_id, span_context.span_id, span_context.trace_flags)
 
 
 class TelemetryLogsBackend:
@@ -172,12 +159,10 @@ def _to_log_record(record: TelemetryRecord) -> LogRecord:
         attributes[ATTR_SOURCE_COMPONENT] = record.source.component
     if record.session_id is not None:
         attributes[ATTR_SESSION_ID] = record.session_id
-    trace_id, span_id, trace_flags = _active_span_context()
+    # LogRecord reads the trace context from the active Span by itself; the explicit
+    # trace_id / span_id / trace_flags arguments were removed in opentelemetry-api 1.46.
     return LogRecord(
         timestamp=time.time_ns(),
-        trace_id=trace_id,
-        span_id=span_id,
-        trace_flags=trace_flags,
         severity_text=_SEVERITY_TEXT.get(severity),
         severity_number=severity,
         body=body,
