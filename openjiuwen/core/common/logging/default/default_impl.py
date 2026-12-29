@@ -608,6 +608,77 @@ class SafeRotatingFileHandler(RotatingFileHandler):
             return None
 
 
+_FOLLOW_STANDARD_STREAM = object()
+
+
+class _DynamicStreamHandler(logging.StreamHandler):
+    """Follow the active standard stream until the caller explicitly binds a stream."""
+
+    def __init__(self, stream_name: str = "stdout") -> None:
+        if stream_name not in ("stdout", "stderr"):
+            raise ValueError("stream_name must be 'stdout' or 'stderr'")
+        self._stream_name = stream_name
+        self._stream_override = _FOLLOW_STANDARD_STREAM
+        # Passing the sentinel avoids StreamHandler.__init__(None) pinning sys.stderr.
+        super().__init__(stream=_FOLLOW_STANDARD_STREAM)
+
+    def _resolve_stream(self) -> Any:
+        if self._stream_override is not _FOLLOW_STANDARD_STREAM:
+            return self._stream_override
+        return getattr(sys, self._stream_name, None)
+
+    @property
+    def stream(self) -> Any:
+        return self._resolve_stream()
+
+    @stream.setter
+    def stream(self, value: Any) -> None:
+        with self.lock:
+            self._stream_override = value
+
+    @staticmethod
+    def _is_stream_available(stream: Any) -> bool:
+        return stream is not None and getattr(stream, "closed", False) is not True
+
+    def setStream(self, stream: Any) -> Any:
+        with self.lock:
+            current = self._resolve_stream()
+            if stream is current:
+                return None
+            self._write_and_flush(current)
+            self._stream_override = stream
+            return current
+
+    def flush(self) -> None:
+        with self.lock:
+            self._write_and_flush(self._resolve_stream())
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with self.lock:
+            try:
+                self._write_and_flush(self._resolve_stream(), record)
+            except RecursionError:
+                raise
+            except Exception:
+                self.handleError(record)
+
+    def _write_and_flush(self, stream: Any, record: Optional[logging.LogRecord] = None) -> None:
+        """Flush one snapshot, optionally writing a record to it first."""
+        if not self._is_stream_available(stream):
+            return
+        # Formatting errors must reach handleError even if the stream closes meanwhile.
+        line = self.format(record) + self.terminator if record is not None else None
+        try:
+            if line is not None:
+                stream.write(line)
+            flush = getattr(stream, "flush", None)
+            if callable(flush):
+                flush()
+        except ValueError as error:
+            if isinstance(error, UnicodeError) or getattr(stream, "closed", False) is not True:
+                raise
+
+
 class ContextFilter(logging.Filter):
     """
     Context filter
@@ -768,10 +839,10 @@ class DefaultLogger(DefaultStructuredLoggerMixin, LoggerProtocol):
 
         # Add console handler
         if "console" in output:
-            stream_handler = logging.StreamHandler(stream=sys.stdout)
-            stream_handler.addFilter(ContextFilter(self.log_type))
-            stream_handler.setFormatter(self._get_formatter())
-            self._logger.addHandler(stream_handler)
+            handler = _DynamicStreamHandler("stdout")
+            handler.addFilter(ContextFilter(self.log_type))
+            handler.setFormatter(self._get_formatter())
+            self._logger.addHandler(handler)
 
         # Add file handler
         if "file" in output:

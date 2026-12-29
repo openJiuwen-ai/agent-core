@@ -104,6 +104,7 @@ async def test_a_restart_drops_the_partial_answer_and_shows_one_line(fault, line
 @pytest.mark.asyncio
 async def test_json_output_drops_the_partial_answer(capsys):
     frames = await _broken_then_retried_frames(StreamFault.cut(after=3), stream_model_events=False)
+    capsys.readouterr()
 
     await _output_json(_replay(frames), SimpleNamespace(model="gpt-5.6-luna"))
 
