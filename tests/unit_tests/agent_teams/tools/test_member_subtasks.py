@@ -31,7 +31,7 @@ from openjiuwen.agent_teams.prompts.sections import (
 )
 from openjiuwen.agent_teams.schema.blueprint import LeaderSpec, TeamAgentSpec
 from openjiuwen.agent_teams.schema.events import TeamEvent
-from openjiuwen.agent_teams.schema.status import MemberMode, TaskStatus
+from openjiuwen.agent_teams.schema.status import MemberMode, MemberStatus, TaskStatus
 from openjiuwen.agent_teams.schema.task import TaskGraphSpec
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.agent_teams.tools.database import DatabaseConfig, DatabaseType, TeamDatabase
@@ -687,3 +687,75 @@ def test_descriptor_carries_the_depth_through_json():
         max_subtask_depth=2,
     )
     assert TeamJoinDescriptor.model_validate_json(descriptor.to_json()).max_subtask_depth == 2
+
+
+async def _seed_member_with_status(db, name: str, status: str) -> None:
+    """Create a teammate using canonical status values and transition to ``status``."""
+    await db.member.create_member(
+        member_name=name,
+        team_name=TEAM,
+        display_name=name,
+        agent_card=AgentCard().model_dump_json(),
+        status=MemberStatus.READY.value,
+        role="teammate",
+        mode=MemberMode.BUILD_MODE.value,
+    )
+    if status != MemberStatus.READY.value:
+        assert await db.member.update_member_status(name, TEAM, MemberStatus.SHUTDOWN_REQUESTED.value)
+        if status != MemberStatus.SHUTDOWN_REQUESTED.value:
+            assert await db.member.update_member_status(name, TEAM, status)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize(
+    "retired_status",
+    [MemberStatus.SHUTDOWN.value, MemberStatus.SHUTDOWN_REQUESTED.value],
+)
+async def test_member_subtask_rejects_retired_assignee_and_keeps_parent_in_progress(
+    db, bus, retired_status
+):
+    """Splitting a task onto a shut-down or shutting-down teammate must fail (#4134)."""
+    scheduler, _host, _mm, tm = _scheduler(db, bus)
+    await _start_parent(db, bus, scheduler)
+    await _seed_member_with_status(db, "helper", retired_status)
+
+    out = await _create_tool(db, bus).invoke({"tasks": [_subtask("s1", "helper")]})
+    assert not out.success
+    assert "helper" in (out.error or "")
+
+    parent = await tm.get("parent")
+    assert parent.status == TaskStatus.IN_PROGRESS.value
+    assert await tm.open_subtask_ids("parent") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_member_subtask_rejects_self_assignment_when_shutting_down(db, bus):
+    """A member that is shutting down cannot delegate subtasks to itself (#4134)."""
+    await _seed_member_with_status(db, "worker", MemberStatus.READY.value)
+    scheduler, _host, _mm, tm = _scheduler(db, bus)
+    await _start_parent(db, bus, scheduler, assignee="worker")
+    assert await db.member.update_member_status("worker", TEAM, MemberStatus.SHUTDOWN_REQUESTED.value)
+
+    out = await _create_tool(db, bus, "worker").invoke({"tasks": [_subtask("s1", "worker")]})
+    assert not out.success
+    assert "worker" in (out.error or "")
+
+    parent = await tm.get("parent")
+    assert parent.status == TaskStatus.IN_PROGRESS.value
+    assert await tm.open_subtask_ids("parent") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_member_subtask_allows_dormant_assignee(db, bus):
+    """DORMANT teammates remain assignable for member subtasks (scheduler wakes them)."""
+    scheduler, _host, _mm, tm = _scheduler(db, bus)
+    await _start_parent(db, bus, scheduler)
+    await _seed_member_with_status(db, "sleeper", MemberStatus.DORMANT.value)
+
+    out = await _create_tool(db, bus).invoke({"tasks": [_subtask("s1", "sleeper")]})
+    assert out.success, out.error
+    assert (await tm.get("parent")).status == TaskStatus.BLOCKED.value
+    assert await tm.open_subtask_ids("parent") == ["s1"]

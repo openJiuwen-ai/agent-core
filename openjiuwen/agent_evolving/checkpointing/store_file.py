@@ -4,11 +4,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import tempfile
+from contextlib import suppress
 from dataclasses import asdict
 from typing import Any, Dict, Optional
 
 from openjiuwen.agent_evolving.checkpointing.state import EvolveCheckpoint
+
+logger = logging.getLogger(__name__)
 
 
 def _to_json_compatible(obj: Any) -> Any:
@@ -63,9 +68,22 @@ class FileCheckpointStore:
             return None
         self._ensure_dir()
         path = os.path.join(self._base_dir, filename)
-        with open(path, "w", encoding="utf-8") as f:
-            serialized = _to_json_compatible(ckpt)
-            json.dump(serialized, f, ensure_ascii=False, indent=2)
+        # Write through a temp file and atomically replace: a crash mid-dump
+        # must not leave a truncated latest.json behind.
+        serialized = _to_json_compatible(ckpt)
+        temporary: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self._base_dir, prefix=f".{filename}.", suffix=".tmp", delete=False
+            ) as f:
+                temporary = f.name
+                json.dump(serialized, f, ensure_ascii=False, indent=2)
+            os.replace(temporary, path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    os.unlink(temporary)
         return path
 
     def load_checkpoint(self, path: str) -> Optional[EvolveCheckpoint]:
@@ -73,9 +91,13 @@ class FileCheckpointStore:
             return None
         if not os.path.exists(path):
             return None
-        with open(path, "r", encoding="utf-8") as f:
-            raw: Dict[str, Any] = json.load(f)
-        return EvolveCheckpoint(**raw)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw: Dict[str, Any] = json.load(f)
+            return EvolveCheckpoint(**raw)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("Unreadable checkpoint %s (%s); caller starts fresh", path, exc)
+            return None
 
     def load_state_dict(self, path: str) -> Optional[Dict[str, Dict[str, Any]]]:
         """

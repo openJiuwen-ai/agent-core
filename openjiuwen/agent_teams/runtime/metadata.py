@@ -14,6 +14,7 @@ context, allocator state, and lifecycle hint for one team.
         "lifecycle": "running"|"paused",  # optional, written by pause path
         "db_state": "pending_create"|"created"|"cleaned",
         "pending_resume": {"query": ...}, # optional, set by pause / consumed by start
+        "pending_model_remap": "name",    # optional, old session model awaiting member migration
         "checkpoints": {name: count},     # optional, named fork snapshots
     }
 
@@ -39,6 +40,7 @@ from typing import Any
 
 TEAMS_KEY = "teams"
 TEAM_PENDING_RESUME_KEY = "pending_resume"
+TEAM_PENDING_MODEL_REMAP_KEY = "pending_model_remap"
 TEAM_DB_STATE_KEY = "db_state"
 TEAM_CHECKPOINTS_KEY = "checkpoints"
 TEAM_DB_STATE_PENDING_CREATE = "pending_create"
@@ -124,6 +126,39 @@ def clear_pending_resume(session, team_name: str) -> bool:
     teams[team_name] = bucket
     session.update_state({TEAMS_KEY: teams})
     return True
+
+
+def read_pending_model_remap(session, team_name: str) -> str | None:
+    """Return the old session model name awaiting a member migration, if any."""
+    bucket = read_team_namespace(session, team_name)
+    if bucket is None:
+        return None
+    value = bucket.get(TEAM_PENDING_MODEL_REMAP_KEY)
+    if not isinstance(value, str) or not value:
+        return None
+    return value
+
+
+def merge_pending_model_remap(session, team_name: str, model_name: str) -> None:
+    """Record the old session model that member rows still have to leave.
+
+    The marker is written when a rebuild finds that the session model was
+    switched while the team was stopped. Member rows still assigned to the
+    old model are migrated when the leader starts, and the marker is cleared
+    only after that migration, so an interrupted migration is repeated.
+    """
+    merge_team_namespace(session, team_name, {TEAM_PENDING_MODEL_REMAP_KEY: model_name})
+
+
+def clear_pending_model_remap(session, team_name: str) -> None:
+    """Drop the migration marker once consumed.
+
+    Session state merges nested maps instead of replacing them, so a key
+    cannot be removed by rewriting the bucket without it. The marker is
+    therefore cleared by overwriting it with ``None``, which readers treat
+    as absent.
+    """
+    merge_team_namespace(session, team_name, {TEAM_PENDING_MODEL_REMAP_KEY: None})
 
 
 def read_team_checkpoints(session, team_name: str) -> dict[str, dict] | None:

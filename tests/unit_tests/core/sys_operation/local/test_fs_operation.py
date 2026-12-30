@@ -13,8 +13,10 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 
+import aiofiles
 import pytest
 import pytest_asyncio
 import filelock._async_read_write as _filelock_async_rw
@@ -108,6 +110,51 @@ async def test_fs_read_write(sys_op, work_dir):
     await sys_op.fs().write_file(path=bin_file, content=bin_data, mode="bytes")
     read_bin = await sys_op.fs().read_file(path=bin_file, mode="bytes")
     assert read_bin.data.content == bin_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params, expected", [
+    ({"head": 3}, ["first\n", "longer than one block\u2028", "last"]),
+    ({"line_range": (2, 2)}, ["longer than one block\u2028"]),
+    ({"line_range": (3, 4)}, ["last"]),
+])
+async def test_fs_partial_reads_use_bounded_blocks(sys_op, work_dir, monkeypatch, params, expected):
+    path = Path(work_dir) / "blocks.txt"
+    path.write_bytes("first\r\nlonger than one block\u2028last".encode("utf-16"))
+    original_open = aiofiles.open
+
+    @asynccontextmanager
+    async def short_reads(*args, **kwargs):
+        async with original_open(*args, **kwargs) as stream:
+            read = stream.read
+
+            async def read_block(size=-1):
+                assert size > 0, "partial reads must not load the entire file at once"
+                return await read(min(size, 4))
+
+            stream.read = read_block
+            yield stream
+
+    monkeypatch.setattr(aiofiles, "open", short_reads)
+    result = await sys_op.fs().read_file(path=str(path), encoding="utf-16", **params)
+    assert result.code == StatusCode.SUCCESS.code
+    assert result.data.content == "".join(expected)
+
+    chunks = [c async for c in sys_op.fs().read_file_stream(path=str(path), encoding="utf-16", **params)]
+    assert all(c.code == StatusCode.SUCCESS.code for c in chunks)
+    assert [c.data.chunk_content for c in chunks] == expected
+    assert [c.data.is_last_chunk for c in chunks] == [False] * (len(expected) - 1) + [True]
+
+
+@pytest.mark.asyncio
+async def test_fs_partial_read_reports_late_decode_error(sys_op, work_dir):
+    path = Path(work_dir) / "invalid.txt"
+    path.write_bytes(b"first\nsecond\n" + b"x" * (2 * 1024 * 1024) + b"\xff")
+
+    result = await sys_op.fs().read_file(path=str(path), head=1)
+    assert result.code != StatusCode.SUCCESS.code
+    codes = [c.code async for c in sys_op.fs().read_file_stream(path=str(path), line_range=(1, 2))]
+    assert codes == [result.code]
 
 
 @pytest.mark.asyncio
@@ -1836,3 +1883,48 @@ async def test_fs_read_default_encoding_stays_utf8(sys_op, work_dir):
     result = await sys_op.fs().read_file(path=file_path)
     assert result.code != StatusCode.SUCCESS.code
     assert "utf-8" in result.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_fs_transfer_rejects_sandbox_escape_on_local_side(sys_op, work_dir, tmp_path):
+    """upload/download must enforce restrict_to_sandbox on the local-side path too."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_src = outside_dir / "secret.txt"
+    outside_src.write_text("SECRET", encoding="utf-8")
+
+    upload_res = await sys_op.fs().upload_file(local_path=str(outside_src), target_path="leak.txt")
+    assert upload_res.code == StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR.code
+    assert "Access denied" in upload_res.message
+    assert not (Path(work_dir) / "leak.txt").exists()
+
+    stream_upload_chunks = []
+    async for chunk in sys_op.fs().upload_file_stream(
+        local_path=str(outside_src), target_path="leak_stream.txt"
+    ):
+        stream_upload_chunks.append(chunk)
+    assert len(stream_upload_chunks) == 1
+    assert stream_upload_chunks[0].code == StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR.code
+    assert "Access denied" in stream_upload_chunks[0].message
+    assert not (Path(work_dir) / "leak_stream.txt").exists()
+
+    await sys_op.fs().write_file("source.txt", "sandbox content", prepend_newline=False)
+    outside_nested = outside_dir / "nested" / "target.txt"
+    download_res = await sys_op.fs().download_file(
+        source_path="source.txt", local_path=str(outside_nested), create_parent_dirs=True
+    )
+    assert download_res.code == StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR.code
+    assert "Access denied" in download_res.message
+    assert not outside_nested.exists()
+    assert not outside_nested.parent.exists()
+
+    stream_download_chunks = []
+    async for chunk in sys_op.fs().download_file_stream(
+        source_path="source.txt", local_path=str(outside_nested), create_parent_dirs=True
+    ):
+        stream_download_chunks.append(chunk)
+    assert len(stream_download_chunks) == 1
+    assert stream_download_chunks[0].code == StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR.code
+    assert "Access denied" in stream_download_chunks[0].message
+    assert not outside_nested.exists()
+    assert not outside_nested.parent.exists()

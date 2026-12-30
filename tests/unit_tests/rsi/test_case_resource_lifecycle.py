@@ -30,6 +30,9 @@ class _ProbeTool(Tool):
 async def test_case_cleanup_preserves_concurrent_case_and_judge(tmp_path, monkeypatch, ending):
     agents = []
     tools = []
+    agents_by_card = {}
+    tools_by_card = {}
+    session_cards = {}
     both_started = asyncio.Event()
     second_can_finish = asyncio.Event()
     stop = AsyncMock()
@@ -51,9 +54,12 @@ async def test_case_cleanup_preserves_concurrent_case_and_judge(tmp_path, monkey
         )
         agents.append(agent)
         tools.append(tool)
+        agents_by_card[card.id] = agent
+        tools_by_card[card.id] = tool
         return agent
 
     async def run(agent, inputs, *, session):
+        session_cards[session] = agent.card.id
         if session == "first":
             await both_started.wait()
             if ending == "error":
@@ -82,14 +88,17 @@ async def test_case_cleanup_preserves_concurrent_case_and_judge(tmp_path, monkey
             result = await asyncio.wait_for(tasks[0], timeout=10)
             assert result.execution_status == ("passed" if ending == "success" else "failed")
         stop.assert_not_awaited()
-        agents[0].cleanup_task_resources.assert_awaited_once()
-        assert Runner.resource_mgr.get_tool(tools[0].card.id) is None
-        assert Runner.resource_mgr.get_tool(tools[1].card.id) is tools[1]
-        assert await tools[1].invoke({}) == "still available"
+        first_card = session_cards["first"]
+        second_card = session_cards["second"]
+        agents_by_card[first_card].cleanup_task_resources.assert_awaited_once()
+        agents_by_card[second_card].cleanup_task_resources.assert_not_awaited()
+        assert Runner.resource_mgr.get_tool(tools_by_card[first_card].card.id) is None
+        assert Runner.resource_mgr.get_tool(tools_by_card[second_card].card.id) is tools_by_card[second_card]
+        assert await tools_by_card[second_card].invoke({}) == "still available"
         assert Runner.resource_mgr.get_tool(judge_tool.card.id) is judge_tool
         second_can_finish.set()
         await asyncio.wait_for(tasks[1], timeout=10)
-        assert Runner.resource_mgr.get_tool(tools[1].card.id) is None
+        assert Runner.resource_mgr.get_tool(tools_by_card[second_card].card.id) is None
     finally:
         for task in tasks:
             task.cancel()

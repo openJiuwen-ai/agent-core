@@ -292,6 +292,45 @@ def test_run_background_cancel_with_abort_stop_publishes_stopped_and_backend_err
     assert stopped and stopped[0].payload["text"] == "workflow stopped"
 
 
+def test_run_background_cancel_workflow_aborted_publishes_stopped_and_reraises_cancelled():
+    """async_task_cancel path: WorkflowAborted(cancel) -> WORKFLOW_STOPPED + silent CancelledError."""
+    tool = _make_tool(messager=_CapturingMessager())
+    with patch(
+        "openjiuwen.agent_teams.workflow.runner.run_swarmflow",
+        side_effect=WorkflowAborted(reason="cancel"),
+    ):
+        _run_abort_and_drain(
+            tool, "task-aborted-cancel", _inputs("wf_1"), expect=asyncio.CancelledError
+        )
+    assert ProgressKind.WORKFLOW_STOPPED in _published_kinds(tool)
+    stopped = [
+        m for _, m in tool._messager.published if m.payload["kind"] == ProgressKind.WORKFLOW_STOPPED
+    ]
+    assert stopped and stopped[0].payload["text"] == "workflow stopped"
+
+
+def test_run_background_cancel_with_abort_cancel_publishes_stopped_and_reraises_cancelled():
+    """async_task_cancel mid-call path: CancelledError + abort_event(cancel) -> WORKFLOW_STOPPED + CancelledError."""
+    tool = _make_tool(messager=_CapturingMessager())
+
+    def _raise_cancelled(script_path, abort_event=None, **kwargs):
+        abort_event.set("cancel")
+        raise asyncio.CancelledError()
+
+    with patch(
+        "openjiuwen.agent_teams.workflow.runner.run_swarmflow",
+        side_effect=_raise_cancelled,
+    ):
+        _run_abort_and_drain(
+            tool, "task-cancel-async", _inputs("wf_1"), expect=asyncio.CancelledError
+        )
+    assert ProgressKind.WORKFLOW_STOPPED in _published_kinds(tool)
+    stopped = [
+        m for _, m in tool._messager.published if m.payload["kind"] == ProgressKind.WORKFLOW_STOPPED
+    ]
+    assert stopped and stopped[0].payload["text"] == "workflow stopped"
+
+
 def test_run_background_external_cancel_publishes_nothing_and_reraises():
     """External (non-controller) cancel: abort_event unset -> silent CancelledError, no events."""
     tool = _make_tool(messager=_CapturingMessager())

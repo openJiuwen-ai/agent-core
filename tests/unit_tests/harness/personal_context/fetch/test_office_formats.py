@@ -8,10 +8,24 @@ from openjiuwen.harness.personal_context.fetch import local_files, local_markdow
 
 
 def test_office_formats_have_document_size_limits():
-    assert len(local_files._SUPPORTED_EXTENSIONS) == 40
-    assert {".png", ".jpg", ".jpeg"} <= local_files._SUPPORTED_EXTENSIONS
-    for extension in (".png", ".jpg", ".jpeg"):
+    assert len(local_files._SUPPORTED_EXTENSIONS) == 70
+    assert local_files._IMAGE_EXTENSIONS <= local_files._SUPPORTED_EXTENSIONS
+    assert local_files._AUDIO_EXTENSIONS <= local_files._SUPPORTED_EXTENSIONS
+    assert local_files._AUDIO_EXTENSIONS == {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".amr"}
+    for extension in local_files._AUDIO_EXTENSIONS:
+        assert local_files._max_size(extension) == 200 * 1024 * 1024
+    assert local_files._VIDEO_EXTENSIONS <= local_files._SUPPORTED_EXTENSIONS
+    assert local_files._VIDEO_EXTENSIONS == {
+        ".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".flv", ".wmv", ".mpeg", ".mpg", ".ts",
+    }
+    for extension in local_files._VIDEO_EXTENSIONS:
+        assert local_files._max_size(extension) == 2 * 1024 * 1024 * 1024
+        assert local_files._max_size(extension.upper()) == 2 * 1024 * 1024 * 1024
+    assert local_markdown._SUBTITLE_EXTENSIONS <= local_files._SUPPORTED_EXTENSIONS
+    for extension in local_files._IMAGE_EXTENSIONS:
         assert local_files._max_size(extension) == 8 * 1024 * 1024
+    for extension in local_markdown._SUBTITLE_EXTENSIONS:
+        assert local_files._max_size(extension) == 1024 * 1024
     for extension in local_markdown.OFFICE_EXTENSIONS:
         assert local_files._max_size(extension) == 20 * 1024 * 1024
 

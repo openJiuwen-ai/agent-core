@@ -6,16 +6,52 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.sdk.trace.export import SpanExporter
 
+from openjiuwen.core.events.telemetry import (
+    TelemetryRecord,
+    bind_telemetry_backend,
+)
 from openjiuwen.extensions.observability.config import ObservabilityConfig
 from openjiuwen.extensions.observability.runtime import ObservabilityRuntime
 
+if TYPE_CHECKING:
+    from openjiuwen.core.events.bus import ExtensionEventBus
 
 _runtime = ObservabilityRuntime()
+
+
+class _SharedTelemetrySink:
+    """Resolve the live logs backend from the shared runtime per submission."""
+
+    async def submit(self, record: TelemetryRecord) -> None:
+        backend = _runtime.get_telemetry_logs_backend()
+        if backend is None:
+            return None
+        await backend.submit(record)
+
+
+def _telemetry_logs_gate() -> bool:
+    """Return whether both observability switches enable the logs signal."""
+    config = _runtime.get_config()
+    if config is None or not config.enabled:
+        return False
+    return config.telemetry_logs.enabled
+
+
+def attach_telemetry_to_bus(bus: ExtensionEventBus) -> None:
+    """Bind the shared telemetry logs sink and gate to one extension bus.
+
+    Call during host initialization, before ``ops.build`` runs on the bus
+    (``Registry.init`` is the natural place). The gate reads the shared
+    observability config on every call: with the logs signal off — or the
+    runtime uninitialized — ``ops.telemetry.log`` / ``ops.telemetry.mark``
+    stay callable and return ``None`` without validating or triggering.
+    """
+    bind_telemetry_backend(bus, _SharedTelemetrySink(), gate=_telemetry_logs_gate)
 
 
 def init_observability(
@@ -70,6 +106,7 @@ def get_observability_runtime() -> ObservabilityRuntime:
 
 
 __all__ = [
+    "attach_telemetry_to_bus",
     "force_flush_provider",
     "get_config",
     "get_observability_runtime",

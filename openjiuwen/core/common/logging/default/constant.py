@@ -8,7 +8,7 @@ DEFAULT_INNER_LOG_CONFIG = {
     "structured_output_format": "json",
     "backup_count": 20,
     "max_bytes": 20971520,
-    "format": "%(asctime)s | %(log_type)s | %(trace_id)s | %(levelname)s | %(message)s",
+    "format": "%(asctime)s.%(msecs)03d | %(levelname)s | %(log_type)s | %(correlation)s | %(message)s",
     "log_path": "./logs/",
     "log_file": "run/jiuwen.log",
     "propagate": True,

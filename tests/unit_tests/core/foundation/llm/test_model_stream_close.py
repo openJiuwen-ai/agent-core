@@ -219,7 +219,7 @@ async def test_chat_stream_stopped_early_closes_response_but_keeps_shared_client
 
         # Closed at once, not when the abandoned stream is garbage collected.
         assert bodies[0].closed is True
-        (shared_client,) = OpenAIModelClient._client_cache.values()
+        (shared_client,) = OpenAIModelClient._client_cache.snapshot().values()
         assert shared_client.is_closed() is False
     finally:
         await OpenAIModelClient.aclose()

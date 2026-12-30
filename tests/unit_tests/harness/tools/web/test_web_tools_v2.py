@@ -890,7 +890,8 @@ async def test_read_capped_zero_limit():
 
     non_empty_body, non_empty_truncated = await _read_capped(_FakeResp([b"x"]), max_bytes=0)
     assert non_empty_truncated is True
-    assert non_empty_body == b""
+    # Over-limit behavior keeps the bytes read so far alongside truncated=True.
+    assert non_empty_body == b"x"
 
 
 # --------------------------------------------------------------------------- #

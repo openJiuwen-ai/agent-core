@@ -19,6 +19,7 @@ from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.rails.task_completion_rail import TaskCompletionRail
 from openjiuwen.harness.schema.build_context import SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY, BuildContext
 from openjiuwen.harness.schema.deep_agent_spec import (
+    BuiltinToolSpec,
     DeepAgentSpec,
     ModelSpec,
     RailSpec,
@@ -105,6 +106,79 @@ class TestDeepAgentColdBuild:
         ).resolve_parts()
 
         assert parts.config.completion_timeout is None
+
+    @pytest.mark.asyncio
+    async def test_event_registration_falls_back_to_legacy_without_extension_bus(self) -> None:
+        """A deserialized event spec must not queue work without a live bus."""
+        spec = DeepAgentSpec(
+            card=AgentCard(name="event_without_bus"),
+            tools=[BuiltinToolSpec(type="core.audio")],
+            tool_registration_mode="event",
+            event_tool_types=["core.audio"],
+            subagents=[
+                SubAgentSpec(
+                    agent_card=AgentCard(name="event-subagent"),
+                    system_prompt="event subagent",
+                ),
+            ],
+            subagent_registration_mode="event",
+            event_subagent_types=["event-subagent"],
+            auto_create_workspace=False,
+            enable_sys_operation=False,
+            enable_security_rail=False,
+            enable_model_anomaly_detection_rail=False,
+            enable_tool_resilience_rail=False,
+            rails=[],
+        )
+        spec = DeepAgentSpec.model_validate_json(spec.model_dump_json())
+
+        parts = spec.resolve_parts()
+
+        assert parts.extension_bus is None
+        assert parts.config.tool_registration_mode == "legacy"
+        assert parts.config.subagent_registration_mode == "legacy"
+        assert parts.event_tool_instances is None
+        assert parts.config.event_subagent_configs is None
+        assert parts.config.tools
+        assert parts.config.subagents
+
+        agent = spec.build()
+        await agent.ensure_initialized()
+        assert agent._pending_tool_registrations == []
+
+    def test_event_registration_is_preserved_with_extension_bus(self) -> None:
+        """An injected live bus keeps event registration for serialized specs."""
+        spec = DeepAgentSpec(
+            card=AgentCard(name="event_with_bus"),
+            tools=[BuiltinToolSpec(type="core.audio")],
+            tool_registration_mode="event",
+            event_tool_types=["core.audio"],
+            subagents=[
+                SubAgentSpec(
+                    agent_card=AgentCard(name="event-subagent"),
+                    system_prompt="event subagent",
+                ),
+            ],
+            subagent_registration_mode="event",
+            event_subagent_types=["event-subagent"],
+            auto_create_workspace=False,
+            enable_sys_operation=False,
+            enable_security_rail=False,
+            enable_model_anomaly_detection_rail=False,
+            enable_tool_resilience_rail=False,
+            rails=[],
+        )
+        context = BuildContext(extension_bus=object())
+
+        parts = spec.resolve_parts(context)
+
+        assert parts.extension_bus is context.extension_bus
+        assert parts.config.tool_registration_mode == "event"
+        assert parts.config.subagent_registration_mode == "event"
+        assert parts.event_tool_instances is not None
+        assert len(parts.event_tool_instances) == 1
+        assert parts.config.event_subagent_configs is not None
+        assert len(parts.config.event_subagent_configs) == 1
 
     def test_build_publishes_parent_model_without_mutating_caller_extras(self) -> None:
         """build injects core.subagent.* with parent model; caller extras stay untouched."""

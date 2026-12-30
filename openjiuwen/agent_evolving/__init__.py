@@ -49,7 +49,14 @@ from openjiuwen.agent_evolving.optimizer import (
 from openjiuwen.agent_evolving.optimizer.skill_call import SkillExperienceOptimizer
 
 # trainer
-from openjiuwen.agent_evolving.trainer import Trainer, Progress, Callbacks
+from openjiuwen.agent_evolving.trainer import (
+    Trainer,
+    Progress,
+    Callbacks,
+    AdmissionDecision,
+    AdmissionFn,
+    require_higher_mean_score,
+)
 
 # trajectory
 from openjiuwen.agent_evolving.trajectory import Trajectory
@@ -113,6 +120,9 @@ __all__ = [
     "Trainer",
     "Progress",
     "Callbacks",
+    "AdmissionDecision",
+    "AdmissionFn",
+    "require_higher_mean_score",
     "Trajectory",
     "Updater",
     "SingleDimUpdater",

@@ -117,7 +117,9 @@ class SentenceSplitter(Splitter):
 
             # Single sentence longer than token budget: flush buffer, then sub-split or keep whole
             if sent_len > self.chunk_size:
-                chunks, cur_sents = self._flush(chunks, cur_sents)
+                # The long sentence is emitted separately, so prior overlap cannot carry past it.
+                chunks, _ = self._flush(chunks, cur_sents)
+                cur_sents = []
                 if self.tokenizer_dec is not None:
                     sub_chunks = self._split_long_segment(sent_text, sent_start, sent_end)
                     chunks.extend(sub_chunks)

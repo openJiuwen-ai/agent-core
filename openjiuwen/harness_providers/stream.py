@@ -104,6 +104,16 @@ class BufferedEventCursor:
         return self
 
     async def __anext__(self) -> HarnessEvent:
+        try:
+            return await self._next_event()
+        except asyncio.CancelledError:
+            # ``__anext__`` is not an async generator, so a cancelled waiter
+            # never reaches the ``aclose`` calls below. Release the lease here
+            # or the stream stays owned by a dead consumer forever.
+            await self.aclose()
+            raise
+
+    async def _next_event(self) -> HarnessEvent:
         if self._closed:
             raise StopAsyncIteration
 

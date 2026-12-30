@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import DeepAgent
     from openjiuwen.harness.goal.schema import GoalStopConfig
     from openjiuwen.harness.schema.config import DeepAgentConfig
+    from openjiuwen.harness.schema.deep_agent_spec import TeamModelConfig
 
 
 @dataclass
@@ -518,6 +519,30 @@ class TeamHarness:
             run_context=run_context,
         )
 
+    @property
+    def agent_spec(self) -> "DeepAgentSpec":
+        """The spec the current native was built from, and the next one will be."""
+        return self._agent_spec
+
+    def replace_model(
+        self,
+        model: "TeamModelConfig",
+        *,
+        kv_cache_affinity_config: Any = None,
+        client: Any = None,
+    ) -> None:
+        """Run this member on ``model`` from its next round on.
+
+        The spec is updated first, so a native rebuilt later follows the new
+        model as well. No round may be running. ``client`` is a model client
+        already built from ``model``.
+        """
+        self._agent_spec = self._agent_spec.model_copy(update={"model": model})
+        if self._native is not None:
+            self._native.replace_model(
+                model, kv_cache_affinity_config=kv_cache_affinity_config, client=client
+            )
+
     def leader_stop(self) -> dict | None:
         return self._native.leader_stop() if self._native is not None else None
 
@@ -556,14 +581,19 @@ class TeamHarness:
         if self._is_cycle_active():
             await self._native.pause()
 
-    async def resume(self, *, query: str | None = None) -> None:
+    async def resume(
+        self,
+        *,
+        query: str | None = None,
+        replay_query: bool = False,
+    ) -> None:
         """Continue a paused round in place, from its preserved context.
 
         A no-op when no run cycle is live. ``query`` drives a cold resume after
         the native was rebuilt (see :meth:`NativeHarness.resume`).
         """
         if self._is_cycle_active():
-            await self._native.resume(query=query)
+            await self._native.resume(query=query, replay_query=replay_query)
 
     @property
     def paused_query(self) -> Optional[str]:
@@ -571,6 +601,13 @@ class TeamHarness:
         if self._native is None:
             return None
         return self._native.paused_query
+
+    @property
+    def paused_needs_query_replay(self) -> bool:
+        """Whether resuming the paused round must re-append ``paused_query``."""
+        if self._native is None:
+            return False
+        return self._native.paused_needs_query_replay
 
     def _is_cycle_active(self) -> bool:
         """Return whether a run cycle is live (native started, not yet stopped).

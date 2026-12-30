@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/subagents/`（9 文件）、`openjiuwen/harness/tools/cua/`、`openjiuwen/harness/subagent_lifecycle.py`、`openjiuwen/harness/manifest/harness_elements.py`（subagent 构建器） |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-29 |
 | 关联 feature | F_05_browser-task-integrity、F_07_browser-jev-policy、F_08_browser-jev-handover、F_09_browser-runtime-phase-contract、F_10_browser-runtime-simplification、F_11_browser-p0-closure、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_14_browser-model-usage-summary、F_20_react-iteration-limit、F_21_cua-desktop-subagent |
 
 ## 范围 / 边界
@@ -54,15 +54,15 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
 
 ## 构建前的扩展事件
 
-宿主在创建或重载时调用 `openjiuwen.harness.subagent_compose.compose_subagent_specs`，按下表顺序触发两个独立事件。每次均从当前预制声明重新计算名单。两个事件仅匹配空模式，CORE 默认返回空变更。
+宿主在创建或完整重载时调用 `compose_subagent_specs`。提供 `load_initial` 时，删除事件的 CORE 按需生成一次预置名单。显式传入的名单优先，包括空列表。两个事件均匹配空模式，共用 `SubagentOutput`，`subagents` 为原生列表。
 
-| 事件 | 输入 | 输出与约束 |
+| 顺序 | CORE 提供的内容 | 扩展在 `output = await next_handler(event)` 后执行 |
 |---|---|---|
-| `subagent.dispose` | `SubagentDisposeInput(language, names)`，仅列出可移除的预制名 | `SubagentDisposeOutput.names` 为各处理器请求移除的名称并集（`frozenset[str]`）。宿主只移除原名单中的预制项。 |
-| `subagent.register` | `SubagentRegisterInput(language, names)`，列出删除后保留的名称与宿主预留的名称 | `SubagentRegisterOutput.specs` 只包含新增声明（`tuple[SubAgentSpec, ...]`）。 |
+| 1. `subagent.dispose` | `SubagentDisposeInput(language)`，输出包含初始名单 | 按 `spec.agent_card.name` 找到目标预置项后执行 `output.subagents.remove(spec)` 并退出循环。名称不存在时跳过。 |
+| 2. `subagent.register` | `SubagentRegisterInput(language, names)`，输出包含删除后的名单。输入名称还包括宿主预留名 | `output.subagents.append(spec)`。只可追加声明。 |
 
-1. 扩展通过 `subagent_dispose_handler(["plan_agent"])` 和 `subagent_register_handler(["override_plan_agent/agent"])` 分别注册。两者也支持原有的关键字参数 `remove=` 和 `add=`。两个处理器先调用 `next_handler`，再追加各自的请求。注册顺序不改变事件先后，同名替换须先移除可删除的预置项。宿主通过 `reserved_names` 预留稍后注入的名称，只在注册阶段校验占用。Swarm 只在当前模式允许且配置启用时预留 `general-purpose`，该名称不进入可删除名单。
-2. `add` 接受 `SubAgentSpec` 或包内声明目录，路径加载见 [S_13](S_13_resources-packages.md)。标准处理器按包标记新增项来源。加载或名称校验失败时，仅丢弃当前处理器的这一批新增声明。已完成的删除和其他处理器的注册结果继续生效，包括同一包中的其他处理器。
+1. 两个处理器各自返回收到的 `output`。每次编辑都在独立副本上进行。宿主按处理器检查类型、顺序、名称、路径并填写来源，整批通过才合入。修改旧项、重复名称、异常或返回其他对象都丢弃本次编辑。同一优先级时后注册的处理器先从 `next_handler` 返回，先通过校验的名称被占用。要替换预置项，先删除再注册。Swarm 启用的 `general-purpose` 是保留项，进入注册阶段的占用名，不参与删除。
+2. 扩展自行注册事件处理器，直接编辑 `output.subagents`。注册时追加 `SubAgentSpec` 对象。若声明来自包内目录，可先用 `load_subagent_spec` 读取，见 [S_13](S_13_resources-packages.md)。
 3. 总线跳过异常或输出非法的单个处理器。若整个事件触发失败或返回错误类型，宿主只跳过该事件。删除失败时，注册事件收到原名单的占用名。注册失败时，宿主沿用删除后的名单，同名替换失败会使该名称空缺。异步取消继续向上传播。无总线时直接沿用输入。
 4. 仅最终名单进入构建。预制构建错误继续抛出，扩展项构建失败时丢弃该项。
 5. 热重载以最新声明为准。声明保持一致时保留已绑定的实例，移除或替换时同时清理对应能力、加载记录和待登记项。比较时忽略自动生成的卡片 ID，保留显式 ID、工具和 Rail 声明参数，以及 Provider 从上下文解析的实际配置。对声明直接引用的工具和 Rail 的 Python 文件，使用实际编译的源码摘要判断内容变化。路径与类名相同但内容发生变化时，后续派发使用新实现。补充来源时保留 Provider 原对象。新增和替换项在初始化时通过 `agent.register` 登记。已派发的任务继续运行。回归依据见[子智能体热重载修复记录](../../bugfix/harness/B_20261214_1722_subagent-hot-reload.md)。
@@ -71,7 +71,7 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
 
 ### 已加载专家与同名扩展
 
-1. 专家模板的子代理随模板加载和卸载。`subagent.dispose` 只接收宿主可移除的预置名，不能删除专家配置。
+1. 专家模板的子代理随模板加载和卸载。`subagent.dispose` 只允许移除预置声明，不能删除专家配置。
 2. 专家生效后，扩展在热重载时可以提供同名实现。每个名称只派发到一份配置。撤销覆盖后，仍在使用的专家恢复原配置。若先卸载专家，保留有效的扩展实现，后续撤销扩展时不再恢复该专家。
 3. 加载专家时仍按 [S_13](S_13_resources-packages.md) 执行重名检查与整批失败回滚。只有成功加载的模板可以参与后续恢复。
 4. 同名扩展的 `agent.register` 被拒绝或抛出异常时，仍在使用的专家子代理继续可派发。此规则只保护已绑定的专家，不恢复已被 `subagent.dispose` 移除的预置项。
@@ -221,7 +221,7 @@ authoritative_browser_result 保留兼容名，但权威范围限于执行/观�
 效果仍禁止盲重放。该行为同时适用于 llm/hybrid，不再由 strict/lean 切换执行真值。
 
 此前 F_10/F_12/F_13/F_16 中与本节冲突的预算、自动证明和试验开关约定由本节取代。
-详见 [F_17](../../features/harness/F_17_browser-runtime-reduction.md)。
+详见 [F_17](../../feature-impl/F_20261007_browser-runtime-reduction.md)。
 
 ## 接口契约
 
@@ -425,7 +425,7 @@ Jev 候选避免重交页面已经观察到的同一搜索，默认把回到已�
 已执行的新输入/选择、显式新局部目标可表达后续工作；固定读取和其他局部动作继续开放。
 LLM/Jev 共享 local_context，复杂目标复用可选 objective/绑定；普通查询无需额外阶段调用。
 
-详见 [F_18](../../features/harness/F_18_browser-receipts-and-local-continuity.md)。
+详见 [F_18](../../feature-impl/F_20261008_browser-receipts-and-local-continuity.md)。
 
 ## Browser 默认观察与结果交接（F_19，当前契约）
 
@@ -438,7 +438,7 @@ LLM/Jev 共享 local_context，复杂目标复用可选 objective/绑定；普�
 统一终态携带 worker 判断、执行回执、来源观察和 summary；字段诊断不替代原文。阻断列表不是完备枚举，
 为空不能证明没有页面障碍。父层与 resume 保留同一结果；模型渲染只展示一次结果，避免三份重复投影。
 常用等待使用已有目标/文本/URL 条件；缺目标仍拒绝，旧目标校验、串行派发、权限和真实未知效果保护保留。
-本节取代 F_17 中继续默认维护 inferred 诊断和语义反证的部分，详见 [F_19](../../features/harness/F_19_browser-observation-first-results.md)。
+本节取代 F_17 中继续默认维护 inferred 诊断和语义反证的部分，详见 [F_19](../../feature-impl/F_20261008_browser-observation-first-results.md)。
 
 ### October 9 Jev head thresholds and recovery (F_21)
 
@@ -452,7 +452,7 @@ are unchanged. Swarm explicitly configures action=0.50 and target=0.60.
 LLM recovery can prepare a short local objective and observed bindings through the existing
 optional phase mechanism; no runtime-generated business plan or compulsory phase step.
 Observation handoff and local candidate continuity follow S_05 and
-[F_21](../../features/harness/F_21_browser-decision-observation-handoff.md).
+[F_21](../../feature-impl/F_20261013_browser-decision-observation-handoff.md).
 
 
 ### Normal local intent handoff (2026-10-09)

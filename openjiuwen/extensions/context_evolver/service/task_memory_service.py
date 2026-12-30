@@ -102,6 +102,15 @@ class AddMemoryRequest:
     attributes: Optional[Dict[str, Any]] = None
 
 
+def _resolve_verify_ssl(value: Any, default: bool = True) -> bool:
+    """Normalize a config or env value into a bool for SSL verification."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ("0", "false", "no")
+
+
 class LLMWrapper:
     """Wrapper for OpenAIModelClient supporting OpenAI-compatible APIs (OpenAI, DeepSeek, etc.)."""
 
@@ -113,6 +122,7 @@ class LLMWrapper:
         provider: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
+        verify_ssl: bool = True,
     ):
         """Initialize LLM wrapper for any OpenAI-compatible API provider.
 
@@ -124,6 +134,7 @@ class LLMWrapper:
                 used for telemetry. Does not affect routing or API call behaviour.
             temperature: Sampling temperature
             max_tokens: Maximum tokens in response
+            verify_ssl: Whether to verify SSL certificates
         """
         self.model_name = model_name
         self.temperature = temperature
@@ -149,7 +160,7 @@ class LLMWrapper:
             client_provider=provider,
             api_key=api_key,
             api_base=base_url,
-            verify_ssl=False,
+            verify_ssl=verify_ssl,
         )
 
         # Create model request config
@@ -274,6 +285,7 @@ class EmbeddingWrapper:
         model_name: str = "text-embedding-3-small",
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
+        verify_ssl: bool = True,
     ):
         """Initialize OpenAI embedding model wrapper.
 
@@ -281,6 +293,7 @@ class EmbeddingWrapper:
             model_name: Model name (e.g., 'text-embedding-3-small', 'text-embedding-ada-002')
             api_key: API key
             base_url: Base URL for API
+            verify_ssl: Whether to verify SSL certificates
         """
         self.model_name = model_name
 
@@ -302,7 +315,7 @@ class EmbeddingWrapper:
         # Create the embedding client
         self.client = CoreOpenAIEmbedding(
             config=embedding_config,
-            verify=False,
+            verify=verify_ssl,
         )
 
         logger.info("Initialized OpenAI Embedding with model: %s", model_name)
@@ -436,12 +449,16 @@ class TaskMemoryService:
 
             llm_provider = config.get("MODEL_PROVIDER") or "OpenAI"
             llm_temperature = config.get("LLM_TEMPERATURE") or 0.7
+            llm_verify_ssl = _resolve_verify_ssl(config.get("LLM_SSL_VERIFY", True))
+            embedding_verify_ssl = _resolve_verify_ssl(config.get("EMBEDDING_SSL_VERIFY", True))
             self.llm = LLMWrapper(
                 model_name=llm_model, api_key=api_key, base_url=api_base,
                 provider=llm_provider, temperature=llm_temperature,
+                verify_ssl=llm_verify_ssl,
             )
             self.embedding = EmbeddingWrapper(
                 model_name=embedding_model, api_key=embedding_api_key, base_url=embedding_api_base,
+                verify_ssl=embedding_verify_ssl,
             )
             self.vector_store = MemoryVectorStore()
 

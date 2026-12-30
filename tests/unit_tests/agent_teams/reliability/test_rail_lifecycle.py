@@ -146,7 +146,7 @@ async def test_reliability_rail_observes_real_model_and_tool_success_lifecycle(a
 
 
 @pytest.mark.asyncio
-async def test_reliability_rail_observes_model_failure_finally_lifecycle(agent_factory):
+async def test_reliability_rail_reports_a_failed_model_call_as_exception_not_success(agent_factory):
     agent = agent_factory("reliability_unused_model_error_tool", lambda a, b: a + b)
     monitor = _RecordingMonitor()
     await agent.register_rail(ReliabilityRail(monitor=monitor, member_name="worker"))
@@ -163,10 +163,8 @@ async def test_reliability_rail_observes_model_failure_finally_lifecycle(agent_f
     assert [signal.kind for signal in monitor.signals] == [
         SignalKind.BEFORE_MODEL_CALL,
         SignalKind.MODEL_EXCEPTION,
-        SignalKind.AFTER_MODEL_CALL,
     ]
     assert monitor.signals[1].error == "mock model failure"
-    assert monitor.signals[2].text_len is None
 
 
 @pytest.mark.asyncio
@@ -195,7 +193,7 @@ async def test_reliability_rail_reports_a_failed_tool_as_exception_not_success(a
 
 
 @pytest.mark.asyncio
-async def test_reliability_rail_model_retry_emits_after_for_each_attempt(agent_factory):
+async def test_reliability_rail_model_retry_emits_after_only_on_success(agent_factory):
     agent = agent_factory("reliability_unused_model_retry_tool", lambda a, b: a + b)
     monitor = _RecordingMonitor()
     await agent.register_rail(ReliabilityRail(monitor=monitor, member_name="worker"))
@@ -218,7 +216,6 @@ async def test_reliability_rail_model_retry_emits_after_for_each_attempt(agent_f
     assert [signal.kind for signal in monitor.signals] == [
         SignalKind.BEFORE_MODEL_CALL,
         SignalKind.MODEL_EXCEPTION,
-        SignalKind.AFTER_MODEL_CALL,
         SignalKind.BEFORE_MODEL_CALL,
         SignalKind.AFTER_MODEL_CALL,
     ]
@@ -283,10 +280,6 @@ async def test_real_tool_lifecycle_preserves_args_for_repeat_detection(agent_fac
     assert tool_before.tool_args == {"a": 1, "b": 2}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AFTER_MODEL_CALL fires after an exception and currently resets the model-error streak",
-)
 @pytest.mark.asyncio
 async def test_real_model_failures_reach_consecutive_threshold(agent_factory):
     agent = agent_factory("reliability_unused_model_streak_tool", lambda a, b: a + b)

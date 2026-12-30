@@ -162,6 +162,37 @@ def test_normal_affinity_request_keeps_explicit_max_tokens():
     }
 
 
+def test_agent_hint_request_snapshot_matches_wire_shape_without_prompt_payloads():
+    client = _affinity_client()
+    snapshot = client._agent_hint_request_snapshot({
+        "model": "qwen",
+        "messages": [{"role": "user", "content": "large prompt"}],
+        "tools": [{"type": "function"}],
+        "stream": True,
+        "extra_body": {
+            "agent_hint": {
+                "session_id": "sess",
+                "context_management": {
+                    "manage_request": True,
+                    "edits": [{"type": "offload", "target": "messages"}],
+                },
+            },
+        },
+    })
+
+    assert snapshot == {
+        "model": "qwen",
+        "stream": True,
+        "agent_hint": {
+            "session_id": "sess",
+            "context_management": {
+                "manage_request": True,
+                "edits": [{"type": "offload", "target": "messages"}],
+            },
+        },
+    }
+
+
 def test_affinity_invoke_kwargs_keep_explicit_turn_num():
     client = _affinity_client()
 
@@ -312,9 +343,22 @@ async def test_session_affinity_action_builds_one_messages_argument(action):
     model = object.__new__(Model)
     model._client = client
     sdk_client = AsyncMock()
-    sdk_client.chat.completions.create = AsyncMock(return_value=_Obj())
+    sdk_client.chat.completions.create = AsyncMock(return_value=_Obj(
+        agent_hint_response={
+            "edit_results": [{
+                "type": action.removesuffix("_kvc"),
+                "op_status": True,
+                "fail_reason": "",
+            }],
+        },
+    ))
 
-    with patch.object(client, "_create_async_openai_client", return_value=sdk_client):
+    with (
+        patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+        patch.object(client, "_record_agent_hint_request_dispatch", new_callable=AsyncMock) as dispatch,
+        patch.object(client, "_record_agent_hint_request_completion", new_callable=AsyncMock) as completion,
+    ):
+        dispatch.return_value = "dispatch-1"
         result = await getattr(model, action)(
             session_id="child",
             parent_session_id="parent",
@@ -324,6 +368,12 @@ async def test_session_affinity_action_builds_one_messages_argument(action):
         )
 
     assert result is True
+    dispatch.assert_awaited_once()
+    completion.assert_awaited_once_with(
+        "dispatch-1",
+        op_status=True,
+        fail_reason=None,
+    )
     sent = sdk_client.chat.completions.create.call_args.kwargs
     assert sent["messages"] == []
     assert sent["extra_body"]["agent_hint"] == {
@@ -335,6 +385,51 @@ async def test_session_affinity_action_builds_one_messages_argument(action):
             "manage_request": True,
         },
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "expected_reason"),
+    [
+        (
+            _Obj(agent_hint_response={
+                "edit_results": [{
+                    "type": "prefetch",
+                    "op_status": False,
+                    "fail_reason": "cache not found",
+                }],
+            }),
+            "cache not found",
+        ),
+        (_Obj(), "missing agent_hint_response"),
+    ],
+)
+async def test_affinity_management_requires_successful_agent_hint_result(
+        response,
+        expected_reason,
+):
+    client = _affinity_client()
+    sdk_client = AsyncMock()
+    sdk_client.chat.completions.create = AsyncMock(return_value=response)
+
+    with (
+        patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+        patch.object(
+            client,
+            "_record_agent_hint_request_dispatch",
+            new_callable=AsyncMock,
+            return_value="dispatch-1",
+        ),
+        patch.object(client, "_record_agent_hint_request_completion", new_callable=AsyncMock) as completion,
+    ):
+        result = await client.prefetch_kvc(session_id="child")
+
+    assert result is False
+    completion.assert_awaited_once_with(
+        "dispatch-1",
+        op_status=False,
+        fail_reason=expected_reason,
+    )
 
 
 def test_gateway_parser_accepts_token_text_and_reasoning():

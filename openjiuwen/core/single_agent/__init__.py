@@ -24,6 +24,7 @@ from .ability_manager import AbilityManager, AddAbilityResult
 from .agents.react_agent import ReActAgent, ReActAgentConfig
 from .agents.react_agent_evolve import ReActAgentEvolve
 from .schema.agent_card import AgentCard
+from .tool_registry import ToolRegistry
 
 # Legacy classes (need this import for IDE hinting to work)
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ __all__ = [
     "create_agent_session",
     "BaseAgent",
     "AbilityManager",
+    "ToolRegistry",
     # For compatibility
     "LegacyBaseAgent",
     "AddAbilityResult"

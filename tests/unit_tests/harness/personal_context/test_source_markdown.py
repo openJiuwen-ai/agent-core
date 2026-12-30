@@ -78,11 +78,14 @@ def test_web_links_and_code_are_preserved(markdown: str) -> None:
         '[guide](<../space name.md> "title")',
         "![diagram](../image.png)",
         "[**nested [label]**](../a_(b).md)",
+        '[read `code`](../guide.md "try `code`")',
         "[guide][ref]\n\n[ref]: ../README.md\n",
+        '[see][guide]\n\n[guide]: ../guide.md "Use `x`"\n',
         "[guide][]\n\n[guide]: ../README.md\n",
         "[guide]\n\n[guide]: ../README.md\n",
         '<a href="../README.md">guide</a>',
         '<img src="../image.png" alt="diagram">',
+        '<a title="`code`" href="../README.md">guide</a>',
     ],
 )
 def test_other_source_link_forms_are_not_active(markdown: str) -> None:
@@ -159,3 +162,51 @@ async def test_all_profiles_normalize_before_creating_documents_and_blocks(tmp_p
     assert "原文链接" in result["documents"][0]["markdown"]
     assert all("[other](../other.md)" not in block["text"] for block in result["blocks"])
     assert item.content == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["rules", "balanced", "agent"])
+async def test_pipeline_parses_only_changed_markdown_across_events(
+    tmp_path: Path, profile: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openjiuwen.harness.personal_context import source_markdown
+
+    config = PersonalContextConfig.from_dict({
+        "strategy_profile": profile,
+        "model_client": {"client_provider": "OpenAI", "api_key": "test", "api_base": "https://example.test"}
+        if profile != "rules" else None,
+        "model_request": {"model": "test"} if profile != "rules" else None,
+        "fetch_services": [],
+    })
+    queue = asyncio.Queue()
+    pipeline = ContextPipelineService(home=tmp_path, config=config, input_queue=queue)
+    parse = source_markdown._parse_protected_ranges
+    parsed = []
+    outputs = []
+
+    def record(text):
+        parsed.append(text)
+        return parse(text)
+
+    async def process(pages):
+        for text in pages:
+            outputs.append(await asyncio.to_thread(source_markdown.markdown_reference_text, text))
+
+    monkeypatch.setattr(source_markdown, "_parse_protected_ranges", record)
+    monkeypatch.setattr(pipeline, "_process_queue_item", process)
+    unchanged = "# A\n`[[ref:1]]`"
+    original = "# B\n`[[ref:2]]`"
+    edited = "# B\n[[ref:2]]"
+    consumer = asyncio.create_task(pipeline._consume())
+    try:
+        queue.put_nowait([unchanged, original])
+        queue.put_nowait([unchanged, edited])
+        await queue.join()
+    finally:
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+    assert parsed == [unchanged, original, edited]
+    assert outputs[0] == outputs[2]
+    assert "[[ref:2]]" not in outputs[1]
+    assert "[[ref:2]]" in outputs[3]

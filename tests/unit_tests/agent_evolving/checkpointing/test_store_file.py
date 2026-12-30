@@ -68,6 +68,30 @@ class TestFileCheckpointStoreSave:
             assert path.endswith(".json")
 
     @staticmethod
+    def test_failed_save_preserves_previous_checkpoint(monkeypatch):
+        """A write that dies mid-dump must not truncate the previous checkpoint."""
+        from openjiuwen.agent_evolving.checkpointing import store_file
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = FileCheckpointStore(tmpdir)
+            path = store.save_checkpoint(make_mock_checkpoint(), filename="latest.json")
+            with open(path, "r", encoding="utf-8") as f:
+                before = f.read()
+            assert before
+
+            def boom(*args, **kwargs):
+                raise RuntimeError("interrupted mid-write")
+
+            monkeypatch.setattr(store_file.json, "dump", boom)
+            with pytest.raises(RuntimeError):
+                store.save_checkpoint(make_mock_checkpoint(), filename="latest.json")
+            monkeypatch.undo()
+            with open(path, "r", encoding="utf-8") as f:
+                after = f.read()
+            assert after == before
+            assert store.load_checkpoint(path).run_id == "test_run"
+
+    @staticmethod
     def test_save_checkpoint_content():
         """Saved checkpoint contains correct data."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -115,6 +139,20 @@ class TestFileCheckpointStoreLoad:
         store = FileCheckpointStore(None)
         result = store.load_checkpoint("any_path.json")
         assert result is None
+
+    @staticmethod
+    def test_load_corrupt_checkpoint_returns_none():
+        """A truncated or schema-drifted checkpoint reads as None, not a crash."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = FileCheckpointStore(tmpdir)
+            truncated = os.path.join(tmpdir, "truncated.json")
+            with open(truncated, "w", encoding="utf-8") as f:
+                f.write('{"version": "v1", "run_i')
+            assert store.load_checkpoint(truncated) is None
+            drifted = os.path.join(tmpdir, "drifted.json")
+            with open(drifted, "w", encoding="utf-8") as f:
+                json.dump({"unknown_field": 1}, f)
+            assert store.load_checkpoint(drifted) is None
 
     @staticmethod
     def test_load_state_dict():

@@ -279,4 +279,4 @@ flowchart LR
 ## 11. 参考与交接
 
 - 关联 spec：`specs/agent_teams/S_27_external-harness-member-runtime.md`、`S_18_harness-interaction-contract.md`。
-- 关联实施归档：尚无。
+- 关联实施归档：[F_20261110_1851_leader-external-harness](../../../feature-impl/F_20261110_1851_leader-external-harness.md)、[F_20261203_2023_external-leader-native-fork](../../../feature-impl/F_20261203_2023_leader-external-harness_external-leader-native-fork.md)。

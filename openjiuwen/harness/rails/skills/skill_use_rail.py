@@ -43,8 +43,10 @@ from openjiuwen.harness.rails._multimodal import (
 from openjiuwen.harness.rails.skills.skill_lifecycle_events import (
     is_skill_complete_call,
 )
-from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter
+from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
+from openjiuwen.harness.skills.mount import SkillRootMount, split_skill_front_matter, starts_skill_front_matter
 from openjiuwen.harness.tools import BashTool, ReadFileTool, ListSkillTool, SkillTool
+from openjiuwen.harness.workspace.host_visible_read import sandbox_host_file_is_readable
 from openjiuwen.agent_evolving.checkpointing import EvolutionStore
 
 # Per-task skill name for tool-call attribution.
@@ -325,6 +327,30 @@ class SkillUseRail(DeepAgentRail):
     def skills_meta(self) -> List[Skill]:
         """Return all managed skills."""
         return list(self.skills)
+
+    def fork_for_agent(self) -> "SkillUseRail":
+        """Return a separate rail for one sub-agent run.
+
+        Sub-agent specs are reusable templates. Reusing this rail object would
+        also reuse its scan cache, pending refresh and prompt-builder binding,
+        so concurrent parent and child model calls could overwrite each other's
+        skill view. Copy only construction settings; runtime state starts empty.
+        """
+        skills_dir = list(self.skills_dir) if isinstance(self.skills_dir, list) else self.skills_dir
+        return SkillUseRail(
+            skills_dir=skills_dir,
+            skill_mode=self.skill_mode,
+            list_skill_model=self.list_skill_model,
+            enable_cache=self.enable_cache,
+            include_tools=self.include_tools,
+            enabled_skills=sorted(self.enabled_skills) or None,
+            disabled_skills=sorted(self.disabled_skills),
+            evolution_store=self.evolution_store,
+            multimodal_skill_mode=self.multimodal_skill_mode,
+            max_skills=self.max_skills,
+            max_total_chars=self.max_total_chars,
+            catalog_attachment=self._catalog_attachment,
+        )
 
     async def _refresh_view(self) -> Optional[Tuple[int, int]]:
         """Scan the skill roots, fetch the evolution texts and stamp the signature.
@@ -737,17 +763,23 @@ class SkillUseRail(DeepAgentRail):
         )
 
         if self.include_tools:
-            tools.extend(
-                [
-                    ReadFileTool(
-                        self.sys_operation,
-                        language=lang,
-                        agent_id=agent_id,
-                        enable_image_multimodal=enable_read_image_multimodal,
-                    ),
-                    BashTool(self.sys_operation, language=lang, agent_id=agent_id),
-                ]
+            tools.append(
+                ReadFileTool(
+                    self.sys_operation,
+                    language=lang,
+                    agent_id=agent_id,
+                    enable_image_multimodal=enable_read_image_multimodal,
+                )
             )
+            if getattr(agent, SysOperationRail.SHELL_DISABLED_ATTR, False):
+                logger.debug(
+                    "[SkillUseRail] shell is explicitly disabled on this agent; "
+                    "skip the fallback bash tool registration"
+                )
+            else:
+                tools.append(
+                    BashTool(self.sys_operation, language=lang, agent_id=agent_id)
+                )
 
         if self.skill_mode == self.SKILL_MODE_AUTO_LIST:
             tools.append(
@@ -1631,8 +1663,9 @@ class SkillUseRail(DeepAgentRail):
     async def _read_local_skill_text(path: Path, *, head: Optional[int] = None) -> str:
         """Read UTF-8 text straight from the local file at *path*.
 
-        Only used while the rail has no ``sys_operation`` (a standalone
-        ``load_skills_from_dir`` or an unmounted ``reload_skills``). Mirrors
+        Used while the rail has no ``sys_operation`` (a standalone
+        ``load_skills_from_dir`` or an unmounted ``reload_skills``), and when
+        a sandbox sysop can read a host-visible SKILL.md. Mirrors
         ``LocalFS.read_file``: ``head > 0`` keeps the first *head* lines and
         streams only those (a 64-line probe never reads the whole body),
         ``head == 0`` or ``None`` means no limit, and a negative *head*
@@ -1663,8 +1696,11 @@ class SkillUseRail(DeepAgentRail):
         """Read SKILL.md text, optionally only its first *head* lines.
 
         An unmounted rail (``sys_operation`` is ``None``) reads the local file
-        directly. Once a ``sys_operation`` is bound, every read goes through
-        it, so a sandboxed or virtual filesystem stays authoritative.
+        directly. A LOCAL ``sys_operation`` stays authoritative so lock and
+        ``restrict_to_sandbox`` semantics are preserved. A SANDBOX
+        ``sys_operation`` reads the host file when that file already exists,
+        because workspace skills are bind-mounted and the host copy is the
+        same bytes. If the host copy is missing, the sandbox backend is used.
 
         Args:
             path: Path to the SKILL.md file.
@@ -1679,6 +1715,14 @@ class SkillUseRail(DeepAgentRail):
         """
         if self.sys_operation is None:
             return await self._read_local_skill_text(path, head=head)
+        if sandbox_host_file_is_readable(self.sys_operation, path):
+            try:
+                return await self._read_local_skill_text(path, head=head)
+            except FileNotFoundError:
+                logger.debug(
+                    "host skill read failed, falling back to sys_operation: %s",
+                    path,
+                )
 
         result = await self.sys_operation.fs().read_file(
             str(path),
@@ -1730,7 +1774,7 @@ class SkillUseRail(DeepAgentRail):
         parsed = self._split_front_matter(head_text)
         if parsed is not None:
             return parsed[0]
-        if not head_text.startswith("---"):
+        if not starts_skill_front_matter(head_text):
             return None
         yaml_data, _ = await self._load_yaml(path)
         return yaml_data

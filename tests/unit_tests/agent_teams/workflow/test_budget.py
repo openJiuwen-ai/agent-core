@@ -911,3 +911,125 @@ def test_budget_rail_bill_carries_the_usage_split():
     assert rail.call_output_tokens == 601
     assert rail.call_cache_tokens == 10624
 
+
+# ---------------------------------------------------------------------------
+# Post-gate budget re-check under cap=1 parallel queueing (#4036)
+# ---------------------------------------------------------------------------
+
+_PARALLEL_QUEUE_SCRIPT = '''
+from swarmflow import agent, parallel
+
+META = {"name": "queue-agent", "description": "cap=1 queued budget check", "phases": []}
+
+async def run(args):
+    return await parallel([lambda: agent("A"), lambda: agent("B"), lambda: agent("C")])
+'''
+
+_PARALLEL_SESSION_QUEUE_SCRIPT = '''
+from swarmflow import agent_session, parallel
+
+META = {"name": "queue-session", "description": "cap=1 queued session budget check", "phases": []}
+
+async def run(args):
+    async def turn(name):
+        sess = agent_session(label=name)
+        return await sess.send(name)
+    return await parallel([lambda: turn("A"), lambda: turn("B"), lambda: turn("C")])
+'''
+
+
+class _YieldingDualBudgetBackend(AgentBackend):
+    """Yields once so sibling parallel branches queue on gate.acquire() before billing."""
+
+    def __init__(self, cost: int = 10) -> None:
+        super().__init__()
+        self._cost = cost
+        self.started: list[str] = []
+        self.opened: list[str] = []
+
+    async def run(
+        self, prompt: str, opts: dict, schema_json: dict | None, *, call_key: str | None = None
+    ) -> AgentResult:
+        self.started.append(prompt)
+        await asyncio.sleep(0)
+        self.budget.add(self._cost)
+        if self.workflow_budget is not None:
+            self.workflow_budget.add(self._cost)
+        return AgentResult(text=f"ok:{prompt}", tokens=self._cost)
+
+    async def ensure_member_name(self, *, kind: str, opts: dict) -> str:
+        """Reserve a deterministic fake member name for stateful session tests."""
+        return f"member-{opts.get('label') or kind}"
+
+    async def open_session(self, **kwargs: Any) -> str:
+        """Record session opening and return a synthetic session id."""
+        opts = kwargs.get("opts") or {}
+        sid = f"sid-{len(self.opened)}"
+        self.opened.append(opts.get("label") or sid)
+        return sid
+
+    async def send_turn(self, *args: Any, **kwargs: Any) -> AgentResult:
+        """Yield once so sibling sessions queue on the gate, then bill both ledgers."""
+        prompt = args[1] if len(args) > 1 else kwargs["prompt"]
+        self.started.append(prompt)
+        await asyncio.sleep(0)
+        self.budget.add(self._cost)
+        if self.workflow_budget is not None:
+            self.workflow_budget.add(self._cost)
+        return AgentResult(text=f"ok:{prompt}", tokens=self._cost)
+
+    async def close_session(self, session_id: str) -> None:
+        """No-op session teardown for test backend."""
+
+
+def test_parallel_cap_one_stops_queued_agents_after_budget_exhausted(tmp_path):
+    """Queued parallel agent() calls must re-check budget after acquiring the gate,
+    and the completed first call must still persist to the journal/WAL."""
+    journal = str(tmp_path / "queue_agent.jsonl")
+    backend = _YieldingDualBudgetBackend(cost=10)
+    ledger = BudgetLedger(total=10)
+    with pytest.raises(BudgetExhausted) as exc_info:
+        asyncio.run(
+            run_workflow(
+                _write(tmp_path, _PARALLEL_QUEUE_SCRIPT),
+                backend=backend,
+                cap=1,
+                workflow_budget=ledger,
+                journal_path=journal,
+                run_id="run-queue-agent",
+            )
+        )
+    assert exc_info.value.scope == "workflow"
+    assert backend.started == ["A"]
+    assert ledger.spent == 10
+    loaded = asyncio.run(Journal.load(journal, wal_path=f"{journal}.wal"))
+    call_records = [rec for rec in loaded.prior.values() if rec.get("kind") == "str"]
+    assert len(call_records) == 1
+    assert call_records[0]["result"] == "ok:A"
+
+
+def test_parallel_cap_one_stops_queued_agent_sessions_after_budget_exhausted(tmp_path):
+    """Queued parallel agent_session.send() turns must re-check budget after gate.acquire()
+    before opening a new backend session or running send_turn, preserving completed WAL."""
+    journal = str(tmp_path / "queue_sess.jsonl")
+    backend = _YieldingDualBudgetBackend(cost=10)
+    ledger = BudgetLedger(total=10)
+    with pytest.raises(BudgetExhausted) as exc_info:
+        asyncio.run(
+            run_workflow(
+                _write(tmp_path, _PARALLEL_SESSION_QUEUE_SCRIPT),
+                backend=backend,
+                cap=1,
+                workflow_budget=ledger,
+                journal_path=journal,
+                run_id="run-queue-session",
+            )
+        )
+    assert exc_info.value.scope == "workflow"
+    assert backend.opened == ["A"]
+    assert backend.started == ["A"]
+    assert ledger.spent == 10
+    loaded = asyncio.run(Journal.load(journal, wal_path=f"{journal}.wal"))
+    call_records = [rec for rec in loaded.prior.values() if rec.get("kind") == "str"]
+    assert len(call_records) == 1
+    assert call_records[0]["result"] == "ok:A"

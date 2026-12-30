@@ -41,6 +41,53 @@ async def test_retain_related_documents_preserves_valid_managed_block(tmp_path: 
     assert one.read_text(encoding="utf-8") == original
 
 
+def test_managed_block_bounds_ignores_code_examples_and_rejects_real_markers() -> None:
+    start, end = context_pipeline._RELATED_START, context_pipeline._RELATED_END
+    examples = (
+        f"```markdown\n{start}\n{end}\n```\n~~~~\n{start}\n~~~~\n\n"
+        f"`{start}`\n\n    {end}\n\n<!-- documentation includes {start} -->\n"
+    )
+    prefix = ("# Page `\n\n" + examples).replace("\n", "\r\n")
+    original = prefix + f"{start} kept {end}\r\n"
+    assert context_pipeline._managed_block_bounds(examples, start=start, end=end) is None
+    assert context_pipeline._replace_managed_block(
+        original, start=start, end=end, body="New\nBody", default_heading="Page",
+    ) == prefix + f"{start}\r\nNew\r\nBody\r\n{end}\r\n"
+    for malformed in (start, end, f"{start}\n{start}\n{end}", f"\\`{start}`"):
+        with pytest.raises(BaseError, match="managed Markdown block markers"):
+            context_pipeline._managed_block_bounds(malformed, start=start, end=end)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "raises"), [("published", None), ("finishing", BaseError), ("published", asyncio.CancelledError)],
+)
+async def test_sandbox_cleanup_respects_publication_and_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, raises: type[BaseException] | None,
+) -> None:
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    key = ("notes", "run")
+    lease = object()
+    released: list[object] = []
+
+    def fail(_key: tuple[str, str]) -> None:
+        if raises is asyncio.CancelledError:
+            raise asyncio.CancelledError
+        raise context_pipeline._publish_error("run sandbox could not be removed")
+
+    monkeypatch.setattr(context_pipeline, "release_sandbox", released.append)
+    monkeypatch.setattr(service, "_delete_run_sandbox", fail)
+    service._run_states[key] = {"status": status, "sandbox_lease": lease}
+
+    if raises is None:
+        await service._cleanup_run_state(key)
+        assert released == [lease] and not service._run_states
+    else:
+        with pytest.raises(raises):
+            await service._cleanup_run_state(key)
+        assert not released and service._run_states[key]["sandbox_lease"] is lease
+
+
 @pytest.mark.asyncio
 async def test_retain_related_documents_prunes_only_stale_managed_block(tmp_path: Path) -> None:
     context_root = tmp_path / "context"
@@ -484,8 +531,6 @@ def _item(
 # Upper bound for one queued event to complete. It only turns a hang into a
 # failure; finishing a run does real CPU work (briefing and publication), so a
 # tight bound fails on a loaded CI machine although nothing is stuck.
-
-
 @pytest.mark.asyncio
 async def test_workspace_symlink_is_rejected_before_publication(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
@@ -521,3 +566,167 @@ async def test_start_rejects_uncontrolled_stale_sandbox_entry(tmp_path: Path) ->
     assert not service.is_running()
 
 
+def test_incremental_related_rankings_match_full_corpus(tmp_path, monkeypatch):
+    pipeline = context_pipeline
+    fields = {
+        "a.md": {"中文": 2.0, "123": 1.0, "alpha": 4.0},
+        "B.md": {"中文": 1.0, "123": 2.0},
+        "c.md": {"中文": 1.0, "123": 2.0},
+        "d.md": {"other": 1.0},
+    }
+    monkeypatch.setattr(pipeline, "_related_context_pages", lambda root: [root / name for name in fields])
+    monkeypatch.setattr(pipeline, "_related_page_fields", lambda page: fields[page.name])
+    monkeypatch.setattr(pipeline, "_managed_pages_by_source", lambda root: {"one": root / "a.md"})
+    calls = []
+    rank = pipeline._rank_postings
+
+    def counted(*args):
+        calls.append(args[0])
+        return rank(*args)
+
+    def check():
+        actual, _ = pipeline._related_rankings(tmp_path, hybrid=False)
+        query = fields["a.md"]
+        names = sorted((name for name in fields if name != "a.md" and query.keys() & fields[name].keys()),
+                       key=lambda name: (name.casefold(), name))
+        scores = pipeline._sparse_semantic_scores(query, [fields[name] for name in names])
+        expected = sorted(zip(names, scores, strict=True), key=lambda item: -item[1])
+        assert actual["a.md"] == expected
+
+    monkeypatch.setattr(pipeline, "_rank_postings", counted)
+    token = pipeline.publication_cache.set(pipeline.make_publication_cache())
+    try:
+        check()
+        fields["d.md"]["other"] += 1
+        check()
+        assert len(calls) == 1
+        fields["d.md"]["alpha"] = 1.0
+        check()
+        fields["new.md"] = fields.pop("B.md")
+        check()
+        del fields["c.md"]
+        check()
+        assert len(calls) == 4
+    finally:
+        pipeline.publication_cache.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_idle_index_is_read_only_and_retries_after_failure(tmp_path, monkeypatch):
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    root = tmp_path / "workspace/context"
+    root.mkdir(parents=True)
+    page = root / "note.md"
+    page.write_text("# Original", encoding="utf-8")
+    calls = []
+    original = context_pipeline._related_rankings
+
+    def inspect(*args, **kwargs):
+        calls.append(context_pipeline.publication_cache.get())
+        if len(calls) == 1:
+            raise OSError("unavailable")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(context_pipeline, "_related_rankings", inspect)
+    service._accepting = True
+    await service._warm_publication_index(lambda: False)
+    assert not calls
+    for _ in range(3):
+        await service._warm_publication_index(lambda: True)
+    assert calls == [service._derived, service._derived]
+    assert page.read_text(encoding="utf-8") == "# Original"
+
+
+def test_only_changed_endpoints_are_scored_until_full_correction(tmp_path, monkeypatch):
+    pipeline = context_pipeline
+    fields = {name: {"shared": 1.0, name: 1.0} for name in ("a", "b", "c", "d")}
+    fields["a"]["a"] = 3.0  # Unequal lengths expose the change in BM25 normalization.
+    monkeypatch.setattr(pipeline, "_related_context_pages", lambda root: [root / name for name in fields])
+    monkeypatch.setattr(pipeline, "_related_page_fields", lambda page: fields[page.name])
+    monkeypatch.setattr(pipeline, "_managed_pages_by_source", lambda root: {n: root / n for n in fields})
+    monkeypatch.setattr(pipeline, "_RELATED_LIMIT", 1)
+    monkeypatch.setattr(pipeline, "_SPARSE_SHORTLIST_LIMIT", 1)
+    scored = []
+    rank = pipeline._rank_postings
+
+    def counted(path, query, targets, *args):
+        scored.extend((path, other) for other in targets)
+        return rank(path, query, targets, *args)
+
+    monkeypatch.setattr(pipeline, "_rank_postings", counted)
+
+    def run(previous=None):
+        scored.clear()
+        with pipeline._ranking_session(previous) as session:
+            result, _ = pipeline._related_rankings(tmp_path, hybrid=False)
+            return session["next"], result
+
+    initial, original = run()
+    assert len(scored) == 12
+    fields["d"]["long"] = 99.0
+    updated, result = run(initial)
+    assert len(scored) == 6 and all("d" in pair for pair in scored)
+    assert original["a"] == result["a"]
+    assert initial["rows"]["a"][0] is not updated["rows"]["a"][0]
+    corrected, exact = run()
+    assert len(scored) == 12 and exact["a"] != result["a"]
+    names = ["b", "c", "d"]
+    expected = pipeline._sparse_semantic_scores(fields["a"], [fields[n] for n in names])
+    assert exact["a"] == [("b", expected[0])]
+    del fields["b"]
+    updated, result = run(corrected)
+    assert not scored and result["a"][0][0] == "c"
+    fields["e"] = {"shared": 1.0}
+    updated, _ = run(updated)
+    assert len(scored) == 6 and all("e" in pair for pair in scored)
+    fields["e"] = {"isolated": 1.0}
+    _, result = run(updated)
+    assert not scored and result["e"] == []
+    assert all(name != "e" for items in result.values() for name, _ in items)
+
+
+@pytest.mark.asyncio
+async def test_stale_correction_does_not_replace_live_index(tmp_path, monkeypatch):
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    root = tmp_path / "workspace/context"
+    root.mkdir(parents=True)
+    page = root / "note.md"
+    page.write_text("# Before", encoding="utf-8")
+    service._accepting = True
+    previous = service._related_baseline = {}
+    original = context_pipeline._related_rankings
+
+    def change_live(*args, **kwargs):
+        result = original(*args, **kwargs)
+        page.write_text("# Newer", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(context_pipeline, "_related_rankings", change_live)
+    await service._warm_publication_index(lambda: True)
+    assert service._related_baseline is previous
+    assert service._index_day is None
+    assert page.read_text(encoding="utf-8") == "# Newer"
+
+
+@pytest.mark.asyncio
+async def test_hybrid_reuses_only_unchanged_text_pairs(tmp_path, monkeypatch):
+    pipeline = context_pipeline
+    pages = {name: name for name in ("a", "b", "c")}
+    monkeypatch.setattr(pipeline, "_related_context_pages", lambda root: [root / name for name in pages])
+    monkeypatch.setattr(pipeline, "_related_page_semantics", lambda page: ({"same": 1.0}, pages[page.name]))
+    monkeypatch.setattr(pipeline, "_managed_pages_by_source", lambda root: {n: root / n for n in pages})
+    monkeypatch.setattr(pipeline, "_render_related_document_selections", lambda *args, **kwargs: set())
+    pairs = []
+
+    async def embed(texts):
+        pairs.extend((texts[0], text) for text in texts[1:])
+        return [[1.0, 0.0] for _ in texts]
+
+    with pipeline._ranking_session(None) as first:
+        await pipeline._refresh_related_documents_hybrid(tmp_path, embed_texts=embed)
+    assert len(pairs) == 6
+    pairs.clear()
+    pages["c"] = "updated"
+    with pipeline._ranking_session(first["next"]):
+        await pipeline._refresh_related_documents_hybrid(tmp_path, embed_texts=embed)
+    assert len(pairs) == 4 and all("updated" in pair for pair in pairs)

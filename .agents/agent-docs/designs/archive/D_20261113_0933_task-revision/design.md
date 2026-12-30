@@ -80,7 +80,7 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 
 ## 11. 参考与交接
 
-- 实施记录 [任务版本与过期感知：任务被修改后，执行者一定能知道](../../../features/agent_teams/F_129_task-revision-and-staleness.md)。
+- 实施记录 [任务版本与过期感知：任务被修改后，执行者一定能知道](../../../feature-impl/F_20261025_task-revision-and-staleness.md)。
 - 关联设计 [AgentTeam 调度模式：任务图驱动的低通信协同与验证闭环](../../proposals/D_20260820_agent-team-scheduled-dispatch/design.md)。
 - 关联设计 [调度成员子任务与父任务恢复](../D_20261109_1544_subtask-resume/design.md)。
 

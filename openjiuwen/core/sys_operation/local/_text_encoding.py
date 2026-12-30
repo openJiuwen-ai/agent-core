@@ -110,6 +110,21 @@ def _choose_candidate(candidates: dict[str, str]) -> Optional[str]:
     return best if scores[best] > 0 else None
 
 
+def decode_cjk_bytes(raw: bytes) -> tuple[str, str] | None:
+    """Return text and its detected CJK encoding from a single byte snapshot."""
+    candidates = {}
+    for encoding in _CANDIDATE_ENCODINGS:
+        try:
+            candidates[encoding] = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    best = _choose_candidate(candidates)
+    if best is None:
+        return None
+    text = candidates.get(best)
+    return (text, best) if text is not None else None
+
+
 def _normalize_encoding(encoding: str) -> str:
     try:
         return codecs.lookup(encoding).name
@@ -171,15 +186,9 @@ def detect_text_encoding(file_path: str | os.PathLike[str]) -> str:
         if any(byte >= 0x80 for byte in sample):
             return "utf-8"
 
-    candidates = {}
-    for encoding in _CANDIDATE_ENCODINGS:
-        try:
-            candidates[encoding] = sample.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    best = _choose_candidate(candidates)
-    if best is not None:
-        return _normalize_encoding(best)
+    decoded_sample = decode_cjk_bytes(sample)
+    if decoded_sample is not None:
+        return _normalize_encoding(decoded_sample[1])
 
     # Last resort: charset-normalizer, but only when the decoded sample looks
     # like CJK text. This avoids turning arbitrary binary into "successful" text.

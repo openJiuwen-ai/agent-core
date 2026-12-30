@@ -53,6 +53,17 @@ ReAct 最后一次 `has_pending_steering()` 检查之后、`_settle_round_done` 
 `_drain_follow_ups_discard` 连同 follow-up 一起丢；`_on_send` 的 PAUSING 分支一律排队不 steer——
 用户已要求停，晚到消息等 resume 之后的收尾再进 FOLLOW_UP。
 
+## 换模型：只替换模型
+
+原地切换会话模型（S_06 不变量 17）不能在某个成员跑到一半时进行，也不能重新走一遍装配。`switch_model` 会等正在执行的轮次结束，并在等待和替换期间暂停轮询；它不暂存输入，替换期间到达的成员消息仍可能叫醒 agent。
+
+- **`TeamHarness.replace_model(model, client=None)` → `NativeHarness.replace_model(model, client=None)`**：先改
+  `agent_spec`（之后按 spec 重建的 native 也用新模型；`team_agent.agent_model` 读的就是它，即 agent 正在使用的模型），再对当前 native 调 `_hot_reload_model`，
+  最后 `set_llm(client)`，`client` 没有传入时用 `model.build()` 构建。**不要用 `DeepAgent.configure` 换模型**：它会把
+  `ProgressiveToolRail` 等配置驱动的 rail 再排一次队，下次初始化就多注册一份；而
+  `_hot_reload_model` 在只改模型名、服务地址 / 密钥 / 供应商不变时会沿用旧的模型客户端，
+  所以客户端必须显式替换。调用方保证调用时没有轮次在执行。原地切换会先为每个 agent 构建好客户端再开始改动，出错时不会停在替换做了一半的状态。
+
 ## Goal round
 
 `enable_goal(stop_config, ready=None)` 之后 harness 在 `start()` 里构造 `GoalManager`（状态仍独占于它，
@@ -77,7 +88,7 @@ user turn）。
 
 该 rail 用 **harness back-ref**（公共只读属性 `harness.active_round`）定位活跃 round —— inner loop 跑在
 TaskScheduler 的 exec task 里，ContextVar 读不到。详见 [`S_18`](../../../.agents/agent-docs/specs/agent_teams/S_18_harness-interaction-contract.md)
-与 [`F_60`](../../../.agents/agent-docs/features/agent_teams/F_60_native-harness-pause-abort-resume.md)。
+与 [`F_60`](../../../.agents/agent-docs/feature-impl/F_20260709_native-harness-pause-abort-resume.md)。
 
 ## 轨迹 turn（`turn.py`）
 
@@ -174,7 +185,7 @@ pause/resume。`checkpoint.py` 使用 JSON 信封和现有 VCS context codec 保
 恢复后 start 保持 IDLE、resume 延续原 Turn 和 queued receipt；不序列化活跃后台执行。
 统一工厂 `provider="native_v2"` 惰性加载本目录的 `NativeV2HarnessProvider`，复用同一 manifest
 装配逻辑，card/checkpoint provider 均为 native_v2。`provider="native"` 仍对应 DeepAgent。
-见 [F_97](../../../.agents/agent-docs/features/agent_teams/F_97_native-harness-protocol-adapter.md)。
+见 [F_97](../../../.agents/agent-docs/feature-impl/F_20260910_native-harness-protocol-adapter.md)。
 
 ## 成员工具环境
 

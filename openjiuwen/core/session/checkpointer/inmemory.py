@@ -13,7 +13,10 @@ from openjiuwen.core.graph.store import (
 )
 from openjiuwen.core.session.checkpointer import Checkpointer
 from openjiuwen.core.session.checkpointer.base import Storage, safe_agent_id
-from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
+from openjiuwen.core.session.constants import (
+    FORCE_DEL_WORKFLOW_STATE_KEY,
+    WORKFLOW_STATE_CLEANUP_DISABLED_REASON,
+)
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.session import BaseSession
 
@@ -78,7 +81,7 @@ class InMemoryCheckpointer(Checkpointer):
             else:
                 raise build_error(StatusCode.CHECKPOINTER_PRE_WORKFLOW_EXECUTION_ERROR, session_id=session_id,
                                   workflow=workflow_id,
-                                  reason="workflow state exists but non-interactive input and cleanup is disabled")
+                                  reason=WORKFLOW_STATE_CLEANUP_DISABLED_REASON)
 
     async def post_workflow_execute(self, session: BaseSession, result, exception):
         session_id = session.session_id()
@@ -494,9 +497,17 @@ class WorkflowStorage(Storage):
 
     async def recover(self, session: BaseSession, inputs: InteractiveInput = None):
         workflow_id = session.workflow_id()
+        state = None
         state_blob = self.state_blobs.get(workflow_id)
         if state_blob and state_blob[0] != "empty":
             state = self.serde.loads_typed(state_blob)
+
+        state_updates = None
+        state_updates_blob = self.state_updates_blobs.get(workflow_id)
+        if state_updates_blob:
+            state_updates = self.serde.loads_typed(state_updates_blob)
+
+        if state is not None:
             session.state().set_state(state)
 
         if inputs.raw_inputs is not None:
@@ -514,9 +525,7 @@ class WorkflowStorage(Storage):
                     node_session.state().update({INTERACTIVE_INPUT: [value]})
             session.state().commit()
 
-        state_updates_blob = self.state_updates_blobs.get(workflow_id)
-        if state_updates_blob:
-            state_updates = self.serde.loads_typed(state_updates_blob)
+        if state_updates is not None:
             session.state().set_updates(state_updates)
 
     async def clear(self, workflow_id: str):

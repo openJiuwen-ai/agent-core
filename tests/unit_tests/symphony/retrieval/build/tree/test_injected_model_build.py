@@ -65,6 +65,30 @@ def test_one_shot_repair_and_retries_share_one_loop_and_account_usage():
     assert {name for leaf in result.leaves for name in leaf.skills} == {"Alpha", "Beta"}
 
 
+def test_casefolded_names_use_worker_ids_for_entire_batch_and_repair():
+    skills = [
+        OneShotSkill("Ledger", "Skill description", "skill:ledger", "ledger/SKILL.md"),
+        OneShotSkill("ledger", "Expert description", "expert:ledger"),
+        OneShotSkill("expert:ledger", "Another skill", "skill:other"),
+    ]
+    replies = iter([
+        '{"skills/invoices": ["skill:ledger", "skill:other"]}',
+        '{"skills/audits": ["expert:ledger"]}',
+    ])
+    model = RecordingModel(lambda _: next(replies))
+    result = OneShotSkillTreeBuilder(model=model).build(skills)
+    first, repair = [call["messages"][-1]["content"] for call in model.calls]
+    assert all("### " + skill.worker_id in first and skill.description in first for skill in skills)
+    assert "名称：Ledger" in first and "名称：ledger" in first
+    assert "### expert:ledger" in repair and "Expert description" in repair
+    assert "### skill:" not in repair
+    leaves = [(leaf.path, leaf.skills) for leaf in result.leaves]
+    assert leaves == [(("audits",), ("expert:ledger",)), (("invoices",), ("skill:ledger", "skill:other"))]
+    nodes = {node["worker_id"]: node for node in result.tree_preset["nodes"] if node["type"] == "leaf"}
+    assert nodes["skill:ledger"]["skill_path"] == "ledger/SKILL.md"
+    assert nodes["expert:ledger"]["description"] == "Expert description"
+
+
 def test_one_shot_uses_the_config_module_budget_model():
     model = RecordingModel()
     OneShotSkillTreeBuilder(

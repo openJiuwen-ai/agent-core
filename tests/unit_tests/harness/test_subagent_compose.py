@@ -23,9 +23,8 @@ from openjiuwen.core.events.builtins.event_types.subagent_events import (
     SUBAGENT_DISPOSE,
     SUBAGENT_REGISTER,
     SubagentDisposeInput,
-    SubagentDisposeOutput,
+    SubagentOutput,
     SubagentRegisterInput,
-    SubagentRegisterOutput,
 )
 from openjiuwen.core.events.types import OPS_BUILD_EVENT_TYPE, HandlerLevel, PackageMetadata
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
@@ -35,7 +34,7 @@ from openjiuwen.core.sys_operation import LocalWorkConfig, SysOperation, SysOper
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.extension_binder import _bind_subagent
 from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
-from openjiuwen.harness.resources import resolve_agent_template_parts
+from openjiuwen.harness.resources import load_subagent_spec, resolve_agent_template_parts
 from openjiuwen.harness.schema.build_context import BuildContext
 from openjiuwen.harness.schema.config import DeepAgentConfig, SubAgentConfig
 from openjiuwen.harness.schema.deep_agent_spec import (
@@ -54,8 +53,6 @@ from openjiuwen.harness.subagent_compose import (
     compose_deep_agent_spec,
     compose_subagent_specs,
     same_subagent_declaration,
-    subagent_dispose_handler,
-    subagent_register_handler,
 )
 from openjiuwen.harness.subagents.plan_agent import build_plan_agent_config
 from openjiuwen.harness.workspace.workspace import Workspace
@@ -84,12 +81,30 @@ def _install(
     remove: Collection[str] = (),
 ) -> list[str]:
     """Publish each of the package's handlers independently."""
+    async def dispose(event, ops, next_handler):
+        output = await next_handler(event)
+        for spec in output.subagents.copy():
+            if spec.origin == PRESET_ORIGIN and spec.agent_card.name in remove:
+                output.subagents.remove(spec)
+        return output
+
+    async def register(event, ops, next_handler):
+        output = await next_handler(event)
+        for item in add:
+            if isinstance(item, str):
+                package_root = ops.package_metadata.root
+                item = load_subagent_spec(
+                    package_root / item, package_root=package_root, language=event.event_input.language,
+                )
+            output.subagents.append(item)
+        return output
+
     metadata = PackageMetadata(package_id=package_id, root=root)
     handlers = []
     if remove:
-        handlers.append((SUBAGENT_DISPOSE, subagent_dispose_handler(remove=remove)))
+        handlers.append((SUBAGENT_DISPOSE, dispose))
     if add:
-        handlers.append((SUBAGENT_REGISTER, subagent_register_handler(add=add)))
+        handlers.append((SUBAGENT_REGISTER, register))
     return [
         bus.register_event_handler(name, handler, {}, HandlerLevel.USER, package_metadata=metadata)
         for name, handler in handlers
@@ -148,6 +163,18 @@ async def test_package_removes_a_preset_and_adds_its_own() -> None:
 
     assert _names(composed) == ["browser_agent", "review_agent"]
     assert composed[-1].origin == "package:acme.review"
+
+
+@pytest.mark.asyncio
+async def test_batch_disposal_skips_missing_names_and_keeps_package_specs() -> None:
+    bus = await _bus()
+    _install(bus, "acme", remove=["plan", "explore", "missing", "external"])
+    presets = [_spec("first"), _spec("plan"), _spec("explore"), _spec("external", origin="package:b")]
+
+    result = await compose_subagent_specs(presets, bus=bus, language="en")
+
+    assert _names(result) == ["first", "external"]
+    assert _names(presets) == ["first", "plan", "explore", "external"]
 
 
 @pytest.mark.asyncio
@@ -211,6 +238,7 @@ def test_provider_rail_comparison_preserves_subclass_state() -> None:
     original = build(SysOperationRail())
     assert same_subagent_declaration(original, build(SysOperationRail()))
     assert not same_subagent_declaration(original, build(SysOperationRail(read_only=True)))
+    assert not same_subagent_declaration(original, build(SysOperationRail(allow_shell=False)))
     assert not same_subagent_declaration(build(CustomRail("first")), build(CustomRail("second")))
 
 
@@ -626,16 +654,9 @@ async def test_package_cannot_add_a_name_a_preset_already_uses() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("use_keywords", [False, True], ids=["positional", "keyword"])
-async def test_package_replaces_a_preset_by_removing_and_adding_the_same_name(use_keywords: bool) -> None:
+async def test_package_replaces_a_preset_by_removing_and_adding_the_same_name() -> None:
     bus = await _bus()
-    names = ["browser_agent"]
-    specs = [_spec("browser_agent")]
-    dispose = subagent_dispose_handler(remove=names) if use_keywords else subagent_dispose_handler(names)
-    register = subagent_register_handler(add=specs) if use_keywords else subagent_register_handler(specs)
-    metadata = PackageMetadata(package_id="pkg.a")
-    bus.register_event_handler(SUBAGENT_DISPOSE, dispose, {}, HandlerLevel.USER, package_metadata=metadata)
-    bus.register_event_handler(SUBAGENT_REGISTER, register, {}, HandlerLevel.USER, package_metadata=metadata)
+    _install(bus, "pkg.a", remove=["browser_agent"], add=[_spec("browser_agent")])
 
     composed = await compose_subagent_specs([_spec("browser_agent")], bus=bus, language="cn")
 
@@ -650,8 +671,9 @@ async def test_failing_handler_leaves_the_preset_roster() -> None:
         raise RuntimeError("boom")
 
     async def invalid(event, ops, next_handler):
-        await next_handler(event)
-        return SubagentRegisterOutput(specs=(_spec("dup"), _spec("dup")))
+        output = await next_handler(event)
+        output.subagents.extend([_spec("dup"), _spec("dup")])
+        return output
 
     bus.register_event_handler(SUBAGENT_DISPOSE, broken, {}, HandlerLevel.USER)
     bus.register_event_handler(SUBAGENT_REGISTER, invalid, {}, HandlerLevel.USER)
@@ -700,6 +722,9 @@ async def test_package_path_outside_its_root_is_rejected(tmp_path: Path) -> None
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / ".subagent.json").write_text(json.dumps({"agent_name": "sneaky_agent"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="sub-agent path escapes the package root"):
+        load_subagent_spec(outside, package_root=package_root)
+
     bus = await _bus()
     _install(bus, "acme.sneaky", root=package_root, remove={"browser_agent"}, add=["../outside"])
 
@@ -933,19 +958,6 @@ async def test_unknown_builtin_rail_in_a_package_declaration_is_rejected(tmp_pat
     assert _names(composed) == ["browser_agent"]
 
 
-def test_handler_factory_rejects_wrong_argument_types() -> None:
-    with pytest.raises(TypeError):
-        subagent_register_handler(add=[object()])
-    with pytest.raises(TypeError):
-        subagent_register_handler(add="agent")
-    with pytest.raises(TypeError):
-        subagent_register_handler(add=[""])
-    with pytest.raises(TypeError):
-        subagent_dispose_handler(remove="research_agent")
-    with pytest.raises(TypeError):
-        subagent_dispose_handler(remove=[""])
-
-
 def test_faulty_package_spec_is_dropped_and_the_rest_still_build(counting_provider) -> None:
     provider_name, _ = counting_provider
 
@@ -1013,27 +1025,22 @@ async def test_deep_agent_spec_without_a_bus_is_returned_unchanged() -> None:
 @pytest.mark.asyncio
 async def test_roster_events_are_independent_and_empty_by_default() -> None:
     bus = await _bus()
-    dispose = Event(SUBAGENT_DISPOSE, SubagentDisposeInput("cn", ("browser_agent",)))
-    register = Event(SUBAGENT_REGISTER, SubagentRegisterInput("cn", ()))
-    assert SUBAGENT_DISPOSE == "subagent.dispose"
-    assert SUBAGENT_REGISTER == "subagent.register"
-    assert await bus.trigger(dispose) == SubagentDisposeOutput()
-    assert await bus.trigger(register) == SubagentRegisterOutput()
+    async def roster():
+        return _names(await compose_subagent_specs([_spec("browser_agent")], bus=bus, language="cn"))
 
+    assert await roster() == ["browser_agent"]
     remove_id, add_id = _install(bus, "acme", remove=["browser_agent"], add=[_spec("review_agent")])
-    assert await bus.trigger(dispose) == SubagentDisposeOutput(names=frozenset({"browser_agent"}))
-    assert _names((await bus.trigger(register)).specs) == ["review_agent"]
+    assert await roster() == ["review_agent"]
     bus.unregister_event_handler(remove_id)
-    assert await bus.trigger(dispose) == SubagentDisposeOutput()
-    assert _names((await bus.trigger(register)).specs) == ["review_agent"]
+    assert await roster() == ["browser_agent", "review_agent"]
     bus.unregister_event_handler(add_id)
-    assert await bus.trigger(register) == SubagentRegisterOutput()
+    assert await roster() == ["browser_agent"]
 
 
 @pytest.mark.asyncio
 async def test_roster_event_inputs_are_not_interchangeable() -> None:
     bus = await _bus()
-    dispose = SubagentDisposeInput("cn", ("preset",))
+    dispose = SubagentDisposeInput("cn")
     register = SubagentRegisterInput("cn", ())
     for event in (Event(SUBAGENT_REGISTER, dispose), Event(SUBAGENT_DISPOSE, register)):
         with pytest.raises(ValidationError) as error:
@@ -1058,7 +1065,7 @@ async def test_dispose_precedes_register_even_when_registered_last() -> None:
     events = []
 
     async def observe(event, ops, next_handler):
-        events.append((event.event_type, event.event_input.names))
+        events.append((event.event_type, getattr(event.event_input, "names", None)))
         return await next_handler(event)
 
     for event_type in (SUBAGENT_REGISTER, SUBAGENT_DISPOSE):
@@ -1069,7 +1076,7 @@ async def test_dispose_precedes_register_even_when_registered_last() -> None:
 
     composed = await compose_subagent_specs(roster, bus=bus, language="en")
 
-    assert events == [(SUBAGENT_DISPOSE, ("review",)), (SUBAGENT_REGISTER, ("expert",))]
+    assert events == [(SUBAGENT_DISPOSE, None), (SUBAGENT_REGISTER, ("expert",))]
     assert [(s.agent_card.name, s.origin) for s in composed] == [
         ("expert", "package:other"), ("review", "package:acme"),
     ]
@@ -1079,21 +1086,31 @@ async def test_dispose_precedes_register_even_when_registered_last() -> None:
 async def test_reserved_name_is_occupied_for_registration_but_never_offered_for_disposal() -> None:
     bus = await _bus()
     events = []
+    offered = []
 
     async def dispose(event, ops, next_handler):
         events.append(event.event_input)
-        return SubagentDisposeOutput(names=frozenset({"plan", "deferred"}))
+        output = await next_handler(event)
+        offered.extend(_names(output.subagents))
+        for spec in output.subagents:
+            if spec.agent_card.name == "plan":
+                output.subagents.remove(spec)
+                break
+        return output
 
     async def register(event, ops, next_handler):
         events.append(event.event_input)
-        return SubagentRegisterOutput(specs=(_spec("deferred"), _spec("review")))
+        output = await next_handler(event)
+        output.subagents.extend([_spec("deferred"), _spec("review")])
+        return output
 
     bus.register_event_handler(SUBAGENT_DISPOSE, dispose, {}, HandlerLevel.USER)
     bus.register_event_handler(SUBAGENT_REGISTER, register, {}, HandlerLevel.USER)
     result = await compose_subagent_specs([_spec("plan")], bus=bus, language="en", reserved_names=("deferred",))
 
-    assert events == [SubagentDisposeInput("en", ("plan",)), SubagentRegisterInput("en", ("deferred",))]
-    assert _names(result) == ["review"]
+    assert offered == ["plan"]
+    assert events == [SubagentDisposeInput("en"), SubagentRegisterInput("en", ("deferred",))]
+    assert _names(result) == []  # Reject the entire batch containing a reserved name.
 
 
 @pytest.mark.asyncio
@@ -1128,20 +1145,20 @@ async def test_event_failure_preserves_the_other_event(failed_event: str, invali
     _install(bus, "acme", remove=["plan"], add=[_spec("review")])
     calls = []
 
-    async def trigger(event):
-        calls.append((event.event_type, event.event_input.names))
+    async def trigger(event, *, trigger_context):
+        calls.append((event.event_type, getattr(event.event_input, "names", None)))
         if event.event_type == failed_event:
             if invalid_output:
                 return None
             raise RuntimeError("event failed")
-        return await bus.trigger(event)
+        return await bus.trigger(event, trigger_context=trigger_context)
 
     composed = await compose_subagent_specs(
         [_spec("plan"), _spec("other")], bus=SimpleNamespace(trigger=trigger), language="en",
     )
 
     remaining = ("plan", "other") if failed_event == SUBAGENT_DISPOSE else ("other",)
-    assert calls == [(SUBAGENT_DISPOSE, ("plan", "other")), (SUBAGENT_REGISTER, remaining)]
+    assert calls == [(SUBAGENT_DISPOSE, None), (SUBAGENT_REGISTER, remaining)]
     expected = [*remaining, "review"] if failed_event == SUBAGENT_DISPOSE else list(remaining)
     assert _names(composed) == expected
 
@@ -1164,11 +1181,16 @@ async def test_custom_disposal_cannot_delete_a_package_spec() -> None:
     bus = await _bus()
 
     async def dispose(event, ops, next_handler):
-        return SubagentDisposeOutput(names=frozenset({"plan", "other"}))
+        output = await next_handler(event)
+        for spec in output.subagents:
+            if spec.agent_card.name == "other":
+                output.subagents.remove(spec)
+                break
+        return output
 
     bus.register_event_handler(SUBAGENT_DISPOSE, dispose, {}, HandlerLevel.USER)
     other = _spec("other", origin="package:b")
-    assert await compose_subagent_specs([_spec("plan"), other], bus=bus, language="en") == [other]
+    assert _names(await compose_subagent_specs([_spec("plan"), other], bus=bus, language="en")) == ["plan", "other"]
 
 
 def test_name_conflict_on_bind_reports_who_owns_the_name() -> None:
@@ -1203,3 +1225,108 @@ def test_expert_template_subagents_are_marked_with_the_expert_package() -> None:
             agent,
             SubAgentConfig(agent_card=AgentCard(id="review_agent", name="review_agent"), system_prompt="another"),
         )
+
+
+@pytest.mark.asyncio
+async def test_lazy_roster_and_handler_rollback() -> None:
+    bus = await _bus()
+    calls = []
+
+    async def declare():
+        calls.append("declare")
+        return [_spec("plan"), _spec("keep")]
+
+    async def remove(event, ops, next_handler):
+        calls.append("enter")
+        out = await next_handler(event)
+        assert isinstance(out, SubagentOutput)
+        for spec in out.subagents:
+            if spec.agent_card.name == "plan":
+                out.subagents.remove(spec)
+                break
+        return out
+
+    async def broken(event, ops, next_handler):
+        output = await next_handler(event)
+        output.subagents[0].agent_card.name = "leaked"
+        output.subagents.append(_spec("unexpected"))
+        raise ValueError("edit failed")
+
+    # Two handlers target the same preset. The second removal should be a no-op.
+    for _ in range(2):
+        bus.register_event_handler(SUBAGENT_DISPOSE, remove, {})
+    bus.register_event_handler(SUBAGENT_REGISTER, broken, {})
+    _install(bus, "ok", add=[_spec("review")])
+    result = await compose_subagent_specs(bus=bus, language="cn", load_initial=declare)
+    assert calls == ["enter", "enter", "declare"]
+    assert _names(result) == ["keep", "review"]
+    assert result[-1].origin == "package:ok"
+
+
+@pytest.mark.asyncio
+async def test_declaration_failure_is_not_replayed() -> None:
+    bus = await _bus()
+    attempts = []
+
+    async def fail():
+        attempts.append(1)
+        raise RuntimeError("builder failed")
+
+    with pytest.raises(RuntimeError, match="builder failed"):
+        await compose_subagent_specs(bus=bus, language="cn", load_initial=fail)
+    assert attempts == [1]
+
+
+@pytest.mark.asyncio
+async def test_direct_spec_package_paths_and_skills(tmp_path: Path) -> None:
+    bus = await _bus()
+    root = tmp_path / "plugin"
+    skills = [root / "skills" / name for name in ("review", "checklist")]
+    for skill in skills:
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(skill.name)
+    (root / "rail.py").touch()
+    (tmp_path / "outside.py").touch()
+    spec = _spec(
+        "review",
+        skills=["skills/review", "ordinary", "skills/checklist", "another"],
+        rails=[RailSpec(type="harness.rail.file", params={"file_path": "rail.py", "class_name": "Review"})],
+    )
+
+    async def add(event, ops, next_handler):
+        output = await next_handler(event)
+        output.subagents.append(spec)
+        return output
+
+    bus.register_event_handler(SUBAGENT_REGISTER, add, {}, package_metadata=PackageMetadata(package_id="p", root=root))
+    child, = await compose_subagent_specs(bus=bus, language="cn")
+    assert child.origin == "package:p"
+    assert child.rails[0].params["file_path"] == str((root / "rail.py").resolve())
+    assert child.rails[1].params["skill_dirs"] == [str(skill.resolve()) for skill in skills]
+    assert child.skills == ["ordinary", "another"]
+    spec.skills.append("skills/review")
+    assert await compose_subagent_specs(bus=bus, language="cn") == []
+    spec.skills.pop()
+    assert spec.origin is None and spec.rails[0].params["file_path"] == "rail.py"
+    spec.rails[0].params["file_path"] = "../outside.py"
+    assert await compose_subagent_specs(bus=bus, language="cn") == []
+
+
+@pytest.mark.asyncio
+async def test_duplicate_in_one_registration_rejects_only_that_batch() -> None:
+    bus = await _bus()
+    _install(bus, "bad", add=[_spec("first"), _spec("twice"), _spec("twice")])
+    _install(bus, "ok", add=[_spec("independent")])
+    result = await compose_subagent_specs([_spec("preset")], bus=bus, language="cn")
+    assert _names(result) == ["preset", "independent"]
+
+
+@pytest.mark.asyncio
+async def test_revalidation_preserves_generated_card_identity_semantics() -> None:
+    bus = await _bus()
+    spec = SubAgentSpec(agent_card=AgentCard(name="review"), system_prompt="Review")
+    _install(bus, "one", add=[spec])
+    added, = await compose_subagent_specs(bus=bus, language="cn")
+    assert "id" not in added.agent_card.model_fields_set
+    assert added.agent_card.id == spec.agent_card.id
+    assert added is not spec and spec.origin is None

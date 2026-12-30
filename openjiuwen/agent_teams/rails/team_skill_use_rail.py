@@ -10,13 +10,15 @@ declared in ``skills-visibility.json`` at its own workspace root, composed with
 the team-wide document (see ``openjiuwen.agent_teams.skill.visibility``).
 
 :class:`TeamSkillUseRail` is the team's own subclass of the shared
-``SkillUseRail``. It changes exactly two things and inherits everything else:
+``SkillUseRail``. It changes the visibility filter and inherits everything else:
 
 - the allow / deny sets are recomputed from the visibility declarations on every
   filter pass and on every snapshot-signature build, so a grant written by
   another process lands on the member's next turn without rebuilding the agent;
 - the snapshot signature carries the composed decision itself, so a change of
-  grants forces a prompt rebuild even when nothing under the library moved.
+  grants forces a prompt rebuild even when nothing under the library moved;
+- ``fork_for_agent`` returns another ``TeamSkillUseRail`` that keeps the same
+  visibility provider, so a sub-agent run does not drop the member's grants.
 
 Empty allow keeps its inherited meaning: "do not filter", i.e. inherit the whole
 library. Deny always wins over allow.
@@ -86,6 +88,21 @@ class TeamSkillUseRail(SkillUseRail):
         # Seed the sets before the first refresh so an early call to
         # ``get_skills_for_session`` already sees the member's real view.
         self._apply_visibility()
+
+    def fork_for_agent(self) -> "TeamSkillUseRail":
+        """Return a separate team rail for one sub-agent run.
+
+        The base ``SkillUseRail`` fork would drop ``visibility_provider`` and
+        expose the unfiltered library. Keep the same provider and construction
+        settings; runtime scan state starts empty.
+        """
+        skills_dir = list(self.skills_dir) if isinstance(self.skills_dir, list) else self.skills_dir
+        return TeamSkillUseRail(
+            skills_dir=skills_dir,
+            visibility_provider=self.visibility_provider,
+            skill_mode=self.skill_mode,
+            include_tools=self.include_tools,
+        )
 
     def _apply_visibility(self) -> None:
         """Recompute the allow / deny sets from the visibility provider.

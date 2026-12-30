@@ -192,3 +192,227 @@ def test_cancel_tool():
     assert ok.success is True
     assert missing.success is False
     assert runtime.get("a").status == "error"
+
+
+def test_cancel_tool_routes_swarmflow_through_controller_and_stays_silent():
+    """Regression (#8742): async_task_cancel on a swarmflow task goes through BackgroundTaskController.
+
+    Verifies the full chain:
+    - abort_event is set with reason='cancel'
+    - backend.abort_sessions() is awaited (no leaked avatar sessions)
+    - WORKFLOW_STOPPED is published before invoke() returns (unblocks Monitor/idle guard)
+    - no completion/failure text is injected back into the caller
+    - record settles on status='error', error='cancelled'
+    """
+    from unittest.mock import patch
+
+    from openjiuwen.agent_teams.runtime.background_task_controller import BackgroundTaskController
+    from openjiuwen.agent_teams.workflow.engine.progress import ProgressKind
+    from openjiuwen.agent_teams.workflow.tool_swarmflow import SwarmflowTool
+
+    t = make_translator("cn")
+    injected: list[str] = []
+    published: list[Any] = []
+
+    async def _capture_inject(text: str) -> None:
+        injected.append(text)
+
+    class _Messager:
+        async def publish(self, topic_id: str, message: Any) -> None:
+            published.append((topic_id, message))
+
+    class _Backend:
+        def __init__(self) -> None:
+            self.aborted = False
+
+        async def abort_sessions(self) -> None:
+            self.aborted = True
+
+    class _Host:
+        model = "fake-model"
+
+        def __init__(self, runtime: AsyncToolRuntime, controller: BackgroundTaskController) -> None:
+            self.async_tool_runtime = runtime
+            self.background_task_controller = controller
+
+    async def _scenario():
+        runtime = AsyncToolRuntime(inject=_capture_inject)
+        controller = BackgroundTaskController()
+        host = _Host(runtime, controller)
+        messager = _Messager()
+        backend = _Backend()
+        started = asyncio.Event()
+
+        tool = object.__new__(SwarmflowTool)
+        tool._parent_agent = host
+        tool._messager = messager
+        tool._team_name = "team-test"
+        tool._language = "cn"
+        tool._model_resolver = None
+        tool._worker_base_spec = None
+        tool._human_base_spec = None
+        tool._budget = None
+        tool._governor = None
+        tool._team_backend = None
+
+        async def _fake_run_swarmflow(script_path, *, on_backend_ready=None, **kwargs):
+            if on_backend_ready is not None:
+                on_backend_ready(backend)
+            started.set()
+            await asyncio.sleep(3600)
+
+        inputs = {
+            "_run_id": "wf_cancel_test",
+            "_agent_gate": None,
+            "_workflow_ticket": None,
+            "_completion_ctx": {},
+            "script_path": "/tmp/flow.py",
+        }
+        with patch("openjiuwen.agent_teams.workflow.runner.run_swarmflow", side_effect=_fake_run_swarmflow):
+            runtime.launch(
+                "w_task_cancel",
+                lambda: tool.run_background("w_task_cancel", inputs),
+                tool_name="swarmflow",
+                description="swarmflow: /tmp/flow.py",
+                format_failed=lambda error: f"FAILED:{error}",
+            )
+            await started.wait()
+
+            cancel_tool = AsyncTaskCancelTool(host, t)
+            out = await cancel_tool.invoke({"task_id": "w_task_cancel"})
+            # Event must already be delivered before cancel_tool.invoke() returned.
+            kinds_at_return = [m.payload["kind"] for _, m in published]
+            await asyncio.sleep(0)
+            return out, runtime, controller, backend, kinds_at_return
+
+    out, runtime, controller, backend, kinds_at_return = asyncio.run(_scenario())
+    assert out.success is True
+    assert out.data == {"task_id": "w_task_cancel", "status": "cancelled"}
+    assert backend.aborted is True
+    assert ProgressKind.WORKFLOW_STOPPED in kinds_at_return
+    assert injected == []
+    rec = runtime.get("w_task_cancel")
+    assert rec is not None
+    assert rec.status == "error"
+    assert rec.error == "cancelled"
+    assert controller._active == {}
+    assert controller._paused == {}
+
+
+def test_cancel_tool_falls_back_to_runtime_for_non_controller_tasks():
+    """With a controller attached, non-swarmflow tasks still cancel via async_tool_runtime."""
+    from openjiuwen.agent_teams.runtime.background_task_controller import BackgroundTaskController
+
+    t = make_translator("cn")
+
+    class _HostWithController(_FakeHarness):
+        def __init__(self, runtime: AsyncToolRuntime, controller: BackgroundTaskController) -> None:
+            super().__init__(runtime)
+            self.background_task_controller = controller
+
+    async def _scenario():
+        runtime = _runtime()
+        controller = BackgroundTaskController()
+        started = asyncio.Event()
+
+        async def _slow() -> None:
+            started.set()
+            await asyncio.sleep(10)
+
+        runtime.launch("plain_1", _slow, tool_name="demo", description="plain")
+        await started.wait()
+        tool = AsyncTaskCancelTool(_HostWithController(runtime, controller), t)
+        out = await tool.invoke({"task_id": "plain_1"})
+        await asyncio.sleep(0.01)
+        return runtime, out
+
+    runtime, out = asyncio.run(_scenario())
+    assert out.success is True
+    assert runtime.get("plain_1").status == "error"
+    assert runtime.get("plain_1").error == "cancelled"
+
+
+def test_cancel_tool_drops_paused_swarmflow_ticket_so_resume_cannot_revive():
+    """async_task_cancel on a paused swarmflow drops its _paused ticket and announces stopped."""
+    from unittest.mock import patch
+
+    from openjiuwen.agent_teams.runtime.background_task_controller import BackgroundTaskController
+    from openjiuwen.agent_teams.workflow.engine.progress import ProgressKind
+    from openjiuwen.agent_teams.workflow.tool_swarmflow import SwarmflowTool
+
+    t = make_translator("cn")
+    published: list[Any] = []
+
+    class _Messager:
+        async def publish(self, topic_id: str, message: Any) -> None:
+            published.append((topic_id, message))
+
+    class _Backend:
+        async def abort_sessions(self) -> None:
+            return None
+
+    class _Host:
+        model = "fake-model"
+
+        def __init__(self, runtime: AsyncToolRuntime, controller: BackgroundTaskController) -> None:
+            self.async_tool_runtime = runtime
+            self.background_task_controller = controller
+
+    async def _scenario():
+        runtime = AsyncToolRuntime(inject=_no_inject)
+        controller = BackgroundTaskController()
+        host = _Host(runtime, controller)
+        messager = _Messager()
+        backend = _Backend()
+        started = asyncio.Event()
+
+        tool = object.__new__(SwarmflowTool)
+        tool._parent_agent = host
+        tool._messager = messager
+        tool._team_name = "team-test"
+        tool._language = "cn"
+        tool._model_resolver = None
+        tool._worker_base_spec = None
+        tool._human_base_spec = None
+        tool._budget = None
+        tool._governor = None
+        tool._team_backend = None
+
+        async def _fake_run_swarmflow(script_path, *, on_backend_ready=None, **kwargs):
+            if on_backend_ready is not None:
+                on_backend_ready(backend)
+            started.set()
+            await asyncio.sleep(3600)
+
+        inputs = {
+            "_run_id": "wf_paused_cancel",
+            "_agent_gate": None,
+            "_workflow_ticket": None,
+            "_completion_ctx": {},
+            "script_path": "/tmp/flow.py",
+        }
+        with patch("openjiuwen.agent_teams.workflow.runner.run_swarmflow", side_effect=_fake_run_swarmflow):
+            runtime.launch(
+                "w_task_paused",
+                lambda: tool.run_background("w_task_paused", inputs),
+                tool_name="swarmflow",
+                description="swarmflow: /tmp/flow.py",
+            )
+            await started.wait()
+            assert await controller.pause("wf_paused_cancel") is True
+            assert controller.is_paused("wf_paused_cancel") is True
+
+            cancel_tool = AsyncTaskCancelTool(host, t)
+            out = await cancel_tool.invoke({"task_id": "w_task_paused"})
+            resumed_single = await controller.resume("wf_paused_cancel")
+            resumed_all = await controller.resume(None)
+            kinds = [m.payload["kind"] for _, m in published]
+            return out, controller, resumed_single, resumed_all, kinds
+
+    out, controller, resumed_single, resumed_all, kinds = asyncio.run(_scenario())
+    assert out.success is True
+    assert controller.is_paused("wf_paused_cancel") is False
+    assert resumed_single is False
+    assert resumed_all is False
+    assert ProgressKind.WORKFLOW_PAUSED in kinds
+    assert ProgressKind.WORKFLOW_STOPPED in kinds

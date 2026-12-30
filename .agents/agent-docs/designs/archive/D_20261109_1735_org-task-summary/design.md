@@ -61,8 +61,8 @@ flowchart TD
 
 箭头表示交付依赖。分支在拆分前选定，验收后按已选方式推进。
 
-- 组织任务独立结算，团内调度沿用现有实现。覆盖原有 Team 入口或强制初始化组织会影响独立团队，历史取舍见 [F_115 的拒绝方案](../../../features/agent_teams/F_115_team-organization-develop-integration.md#拒绝的方案)。
-- 汇总以正式提交为完成点。把草稿自动视作成果会绕过验收输入和提交检查。单纯增加迭代预算会继续消耗在错误工具或重复研究上。采用受限补偿并把阻塞报告给负责方，历史取舍见 [F_116 的拒绝方案](../../../features/agent_teams/F_116_summary-submission-closeout.md#拒绝的方案)。
+- 组织任务独立结算，团内调度沿用现有实现。覆盖原有 Team 入口或强制初始化组织会影响独立团队，历史取舍见 [F_115 的拒绝方案](../../../feature-impl/F_20261007_team-organization-develop-integration.md#拒绝的方案)。
+- 汇总以正式提交为完成点。把草稿自动视作成果会绕过验收输入和提交检查。单纯增加迭代预算会继续消耗在错误工具或重复研究上。采用受限补偿并把阻塞报告给负责方，历史取舍见 [F_116 的拒绝方案](../../../feature-impl/F_20261008_summary-submission-closeout.md#拒绝的方案)。
 
 ## 5. 详细设计
 
@@ -91,14 +91,14 @@ flowchart TD
 
 根任务负责方重绑后，可为仍处于 `PROVISIONING` 且有控制者 Leader 的执行重新准备并绑定 Summary Team。装配或绑定再次失败时，将执行和汇总任务记为 `FAILED`，并尝试通知根任务控制者。已绑定的 Summary Team 重绑后，可重排仍为 `RUNNING` 且汇总任务处于 `DELEGATED` 或 `IN_PROGRESS` 的执行。重绑流程还会重新核对 `WAITING_SOURCES` 的验收门槛。
 
-已完成执行不会重排汇总。若根任务负责方仍有持久化且未处理的 `summary_completed` 消息，重绑时可以重建复核交付回合。恢复工作从数据库状态重建，内存队列、正在执行的模型轮和本地补偿、失败及撰稿计数不会还原。宿主重启后可重新打开原持久化 TeamDB，同一时刻的组织绑定和路由限于当前宿主进程。F_115 排除恢复是当时的交付边界，现有重绑语义以代码为准。 [重绑与执行恢复](../../../../../openjiuwen/agent_teams/organization/runtime.py) · [F_115 的原始边界](../../../features/agent_teams/F_115_team-organization-develop-integration.md#已知边界)
+已完成执行不会重排汇总。若根任务负责方仍有持久化且未处理的 `summary_completed` 消息，重绑时可以重建复核交付回合。恢复工作从数据库状态重建，内存队列、正在执行的模型轮和本地补偿、失败及撰稿计数不会还原。宿主重启后可重新打开原持久化 TeamDB，同一时刻的组织绑定和路由限于当前宿主进程。F_115 排除恢复是当时的交付边界，现有重绑语义以代码为准。 [重绑与执行恢复](../../../../../openjiuwen/agent_teams/organization/runtime.py) · [F_115 的原始边界](../../../feature-impl/F_20261007_team-organization-develop-integration.md#已知边界)
 
 ## 6. 影响面与实施设计
 
 | 实施单元 | 行为边界 | 直接实施记录 |
 | --- | --- | --- |
-| I-01 Organization 接入 | 组织绑定与权限、任务池、Leader 通信及组织工作区。重绑恢复按当前代码单独说明。 | [F_115 决策](../../../features/agent_teams/F_115_team-organization-develop-integration.md#决策) |
-| I-02 汇总提交与异常收尾 | 正式提交、受限补偿、成员失败升级及面向根任务负责方的交付或阻塞通知。 | [F_116 决策](../../../features/agent_teams/F_116_summary-submission-closeout.md#决策) · [成员迭代耗尽修复](../../../features/agent_teams/F_116_summary-submission-closeout.md#成员迭代耗尽补充修复) |
+| I-01 Organization 接入 | 组织绑定与权限、任务池、Leader 通信及组织工作区。重绑恢复按当前代码单独说明。 | [F_115 决策](../../../feature-impl/F_20261007_team-organization-develop-integration.md#决策) |
+| I-02 汇总提交与异常收尾 | 正式提交、受限补偿、成员失败升级及面向根任务负责方的交付或阻塞通知。 | [F_116 决策](../../../feature-impl/F_20261008_summary-submission-closeout.md#决策) · [成员迭代耗尽修复](../../../feature-impl/F_20261008_summary-submission-closeout.md#成员迭代耗尽补充修复) |
 
 本次复用现有契约与数据模型。Agent Teams 当前没有对应的模块开发计划条目，实施范围、进展和已执行的验证从两份 F 查询。
 
@@ -128,13 +128,13 @@ flowchart TD
 
 ### 直接实施
 
-- [F_115 Team Organization 合入 develop](../../../features/agent_teams/F_115_team-organization-develop-integration.md)记录组织接入及其原始交付边界。
-- [F_116 Summary Submission Closeout](../../../features/agent_teams/F_116_summary-submission-closeout.md)记录 SDK 汇总收尾与成员失败处理。验证证据保留于两份原记录。
+- [F_115 Team Organization 合入 develop](../../../feature-impl/F_20261007_team-organization-develop-integration.md)记录组织接入及其原始交付边界。
+- [F_116 Summary Submission Closeout](../../../feature-impl/F_20261008_summary-submission-closeout.md)记录 SDK 汇总收尾与成员失败处理。验证证据保留于两份原记录。
 
 ### 章节背景
 
 - [任务图调度 D 的开工扫描与定向唤醒](../../proposals/D_20260820_agent-team-scheduled-dispatch/design.md#442-开工扫描与定向唤醒)和[自主模式任务板 D 的看板唤醒](../D_20261109_1717_autonomous-task-board/design.md#51-看板事件与唤醒)说明团队内部运行方式。
 - [运行时池 Spec 的范围与边界](../../../specs/agent_teams/S_06_runtime-pool-dispatch.md#范围--边界)说明进程内绑定与并发门禁。当前 Organization 契约以 [S_29](../../../specs/agent_teams/S_29_team-organization.md#接口契约)为准。
-- [F_116 决策](../../../features/agent_teams/F_116_summary-submission-closeout.md#决策)中的前端入口、缓存和轮询，以及[成员迭代耗尽补充修复](../../../features/agent_teams/F_116_summary-submission-closeout.md#成员迭代耗尽补充修复)中的 JiuwenSwarm 宿主错误帧转发与角色预算，仅说明接入上下文。宿主转发入口为 JiuwenSwarm 的 `jiuwenswarm/agents/harness/team/expert_org/launcher.py`。
+- [F_116 决策](../../../feature-impl/F_20261008_summary-submission-closeout.md#决策)中的前端入口、缓存和轮询，以及[成员迭代耗尽补充修复](../../../feature-impl/F_20261008_summary-submission-closeout.md#成员迭代耗尽补充修复)中的 JiuwenSwarm 宿主错误帧转发与角色预算，仅说明接入上下文。宿主转发入口为 JiuwenSwarm 的 `jiuwenswarm/agents/harness/team/expert_org/launcher.py`。
 
 后续核对按第 8 节的场景和两份 F 的原有证据执行。

@@ -500,3 +500,7 @@ UT 全绿（153 passed，`tests/unit_tests/agent_teams/` 下 infra/attach/owner/
 locales/factory/leader/reply_buffer/engine_retryable/pause_resume/runner/
 invoke_control/shutdown_stops_owned_runs 13 件）。嵌入层（jiuwenswarm）适配与端到端验证见该仓
 F_20261030_2018_teammate-swarmflow-adaptation。
+
+## 实施记录
+
+- [F_20261030_2012_teammate-swarmflow-orchestration](../../../feature-impl/F_20261030_2012_teammate-swarmflow-orchestration.md)

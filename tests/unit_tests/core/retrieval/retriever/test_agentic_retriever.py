@@ -9,7 +9,7 @@ import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.core.retrieval import AgenticRetriever, GraphRetriever, RetrievalResult, Retriever
+from openjiuwen.core.retrieval import AgenticRetriever, GraphRetriever, RetrievalResult, Retriever, SearchResult
 
 
 @pytest.fixture
@@ -480,3 +480,49 @@ async def test_agentic_retriever_rejects_bool_top_k(mock_graph_retriever, mock_l
     with pytest.raises(BaseError) as exc_false:
         await retriever.retrieve("hello", top_k=False)
     assert exc_false.value.code == StatusCode.RETRIEVAL_RETRIEVER_TOP_K_INVALID.code
+
+
+@pytest.mark.asyncio
+async def test_chunk_filters_are_not_forwarded_to_triple_lookup(mock_graph_retriever, mock_llm_client):
+    """Agentic graph path keeps chunk filters on chunk lookups, not triple lookup."""
+    mock_chunk_retriever = AsyncMock()
+    mock_chunk_retriever.retrieve = AsyncMock(
+        return_value=[RetrievalResult(text="chunk", score=0.9, chunk_id="c1", doc_id="d1")]
+    )
+    mock_triple_retriever = AsyncMock()
+    mock_triple_retriever.retrieve_search_results = AsyncMock(
+        return_value=[
+            SearchResult(
+                id="t1",
+                text="triple",
+                score=0.8,
+                metadata={"chunk_id": "c1", "doc_id": "d1"},
+            )
+        ]
+    )
+    mock_graph_retriever.get_retriever_for_mode = MagicMock(
+        side_effect=lambda mode, is_chunk: mock_chunk_retriever if is_chunk else mock_triple_retriever
+    )
+
+    retriever = AgenticRetriever(retriever=mock_graph_retriever, llm_client=mock_llm_client)
+
+    linked = await retriever._link_triples(  # pylint: disable=protected-access
+        [("a", "b", "c")],
+        "hybrid",
+        filters={"tenant": "acme"},
+        alpha=0.3,
+    )
+
+    assert len(linked) == 1
+    triple_kwargs = mock_triple_retriever.retrieve_search_results.await_args.kwargs
+    assert "filters" not in triple_kwargs
+    assert triple_kwargs["alpha"] == 0.3
+
+    passages = await retriever._link_passages(  # pylint: disable=protected-access
+        [("a", "b", "c")],
+        "hybrid",
+        filters={"tenant": "acme"},
+    )
+
+    assert len(passages) == 1
+    assert mock_chunk_retriever.retrieve.await_args.kwargs["filters"] == {"tenant": "acme"}

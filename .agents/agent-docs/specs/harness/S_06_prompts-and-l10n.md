@@ -19,7 +19,7 @@ author_email: yangzequ1@huawei.com
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/prompts/`（67 文件） |
 | 最近一次修订日期 | 2026-12-05 |
-| 关联 feature | [F_26 Prompt Attachment Agent Loop 事件接入](../../features/harness/F_26_prompt-attachment-event-agent-loop.md) |
+| 关联 feature | [F_26 Prompt Attachment Agent Loop 事件接入](../../feature-impl/F_20261107_prompt-attachment-event-agent-loop.md) |
 
 ## 范围 / 边界
 
@@ -166,9 +166,10 @@ attachment 内容计算，因此改写不会制造新的 delta。异常 attachme
 摘要压缩确实替换上下文后，`context.compression_state` 的发送路径记录压缩操作 ID。
 启用分组的会话按该 ID 建立新附件基线，即使历史仍保留上一批附件。正式请求从当前生产者恢复
 完整内容，技能和延迟工具目录由原 Rail 重新生成全量。最终窗口只投影当前压缩后的有效附件，
-重建回调只在本次请求的准备阶段有效。已压缩窗口的快照恢复允许一次额外准备。重建或写入再次失败时
-保留原因并终止请求，最终窗口仍缺快照时也终止请求。普通增量同步失败仍记录告警。用量预览只读，
-卸载、失败和无变化的压缩不切换基线。
+重建回调只在本次请求的准备阶段有效。已压缩窗口的快照恢复允许一次额外准备。补写的快照绑定当前压缩 ID，
+该次重建跳过读取窗口时可能改写上下文的处理器，再投影和校验附件。下一次普通请求照常运行上下文处理器。
+重建或写入再次失败时保留原因并终止请求，最终窗口仍缺快照时也终止请求。普通增量同步失败仍记录告警。
+用量预览只读，卸载、失败和无变化的压缩不切换基线。
 
 启用技能目录附件时，`SkillUseRail` 在提交后保存实际展示的目录基线，供
 `skills.runtime_changes` 计算新增、移除和同名摘要更新。当前目录为空时撤下旧附件。会话历史

@@ -5,12 +5,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
+from weakref import ReferenceType, ref
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import raise_error
+from openjiuwen.core.common.run_context import RunContext
 from openjiuwen.core.events.builtins.event_types.tool_call import (
     TOOL_CALL,
     ToolCallEventInput,
@@ -38,6 +44,30 @@ if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import DeepAgent
 
 _TOOL_CHECK_ACTIVE: ContextVar[bool] = ContextVar("openjiuwen_ops_tool_check_active", default=False)
+_TURN_START: ContextVar[tuple[ReferenceType[asyncio.Task], ReferenceType[AgentCallbackContext]] | None] = (
+    ContextVar("openjiuwen_turn_start", default=None)
+)
+
+
+@contextmanager
+def bind_turn_start_context(ctx: AgentCallbackContext) -> Iterator[None]:
+    """Keep the caller available to direct Ops calls without retaining it in child tasks."""
+    task = asyncio.current_task()
+    token = _TURN_START.set((ref(task), ref(ctx)) if task is not None else None)
+    try:
+        yield
+    finally:
+        _TURN_START.reset(token)
+
+
+def _turn_start_run_context(agent: DeepAgent, session: Session) -> RunContext | None:
+    binding = _TURN_START.get()
+    if binding is None or binding[0]() is not asyncio.current_task():
+        return None
+    caller = binding[1]()
+    if caller is None or caller.agent is not agent or caller.session is not session:
+        return None
+    return getattr(caller.inputs, "run_context", None)
 
 
 class _ToolOps:
@@ -48,7 +78,11 @@ class _ToolOps:
 
     async def call(self, ops: EventHandlerOps, tool_name: str, arguments: object) -> ToolCallEventOutput:
         """Run one tool through a single-item ``tool.call`` batch and return its public output."""
-        _, ctx, tool_call = await self._root_call(ops, tool_name, arguments)
+        try:
+            agent, ctx, tool_call = await self._root_call(ops, tool_name, arguments)
+        except BaseException as failure:
+            self._mark_nested_ops_failure(failure)
+            raise
         session_context = ops.session_context
 
         async def invoke_original(tool_calls: list[ToolCall]) -> list[tuple[object, ToolMessage | None]]:
@@ -67,6 +101,9 @@ class _ToolOps:
                     StatusCode.EVENTS_STATE_INVALID,
                     reason="ops.tool.call session does not match the event context",
                 )
+            run_context = _turn_start_run_context(agent, session)
+            if run_context is not None:
+                ctx.extra["run_context"] = copy.deepcopy(run_context)
             return await ctx.agent.ability_manager.execute(
                 ctx=ctx,
                 tool_call=tool_calls,
@@ -97,7 +134,11 @@ class _ToolOps:
             raise_error(StatusCode.EVENTS_STATE_INVALID, reason="ops.tool.check cannot be called inside ops.tool.check")
         token = _TOOL_CHECK_ACTIVE.set(True)
         try:
-            agent, ctx, _ = await self._root_call(ops, tool_name, arguments)
+            try:
+                agent, ctx, _ = await self._root_call(ops, tool_name, arguments)
+            except BaseException as failure:
+                self._mark_nested_ops_failure(failure)
+                raise
             rails = agent.find_rails_by_type((PermissionInterruptRail,))
             if rails:
                 invoke_original = rails[0].execute_tool_check
@@ -119,6 +160,13 @@ class _ToolOps:
             )
         finally:
             _TOOL_CHECK_ACTIVE.reset(token)
+
+    @staticmethod
+    def _mark_nested_ops_failure(failure: BaseException) -> None:
+        """Mark Ops failures raised before the nested event reaches the bus."""
+        from openjiuwen.core.events.bus import _mark_nested_trigger_failure
+
+        _mark_nested_trigger_failure(failure)
 
     @staticmethod
     async def _root_call(

@@ -77,10 +77,10 @@ FACT 和 TIP 分别维护经验记录。写入仍执行相应的去重、合并�
 
 本次登记为补录草案。历史审批和验收事实以可追溯记录为准。
 
-2026-11-13，将 TTSE 关闭与写入权交接集中到本设计。历史插件适配的实施归属和验证范围见[TTSE 插件实施 F 的验证与交接](../../../features/F_20261027_1810_ttse-plugin-runtime.md#验证与交接)。
+2026-11-13，将 TTSE 关闭与写入权交接集中到本设计。历史插件适配的实施归属和验证范围见[TTSE 插件实施 F 的验证与交接](../../../feature-impl/F_20261027_1810_ttse-plugin-runtime.md#验证与交接)。
 
 ## 11. 参考与交接
 
-- 实施记录 [TTSE 经验检索前置提示词约束](../../../features/F_20261029_1036_ttse-consult-prerequisites.md)。
-- 实施记录 [移除 TTSE 经验库条数上限](../../../features/F_20261031_1022_ttse-unbounded-bank.md)。
-- 通用装配与回滚见[文件 Rail D 的构造与部分失败](../D_20261111_1704_ttse-plugin-lifecycle/design.md#51-构造与部分失败)。插件适配的历史验证见[TTSE 插件实施 F 的验证与交接](../../../features/F_20261027_1810_ttse-plugin-runtime.md#验证与交接)。
+- 实施记录 [TTSE 经验检索前置提示词约束](../../../feature-impl/F_20261029_1036_ttse-consult-prerequisites.md)。
+- 实施记录 [移除 TTSE 经验库条数上限](../../../feature-impl/F_20261031_1022_ttse-unbounded-bank.md)。
+- 通用装配与回滚见[文件 Rail D 的构造与部分失败](../D_20261111_1704_ttse-plugin-lifecycle/design.md#51-构造与部分失败)。插件适配的历史验证见[TTSE 插件实施 F 的验证与交接](../../../feature-impl/F_20261027_1810_ttse-plugin-runtime.md#验证与交接)。

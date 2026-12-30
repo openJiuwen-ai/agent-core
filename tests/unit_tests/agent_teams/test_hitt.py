@@ -594,6 +594,27 @@ async def test_reassign_task_owned_by_human_agent_is_refused(built_team, db):
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_reassign_active_task_to_human_starts_it_without_a_claim(built_team, db):
+    """An autonomous human assignee does not have to claim handed-over work."""
+    from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+
+    await built_team.spawn_member(
+        member_name="dev-1",
+        display_name="Dev",
+        agent_card=AgentCard(name="Dev"),
+    )
+    await _create_and_assign(built_team, db, "t-handoff", "dev-1")
+
+    result = await built_team.task_manager.reassign("t-handoff", HUMAN_AGENT_MEMBER_NAME)
+
+    assert result.ok, result.reason
+    task = await built_team.task_manager.get("t-handoff")
+    assert task.assignee == HUMAN_AGENT_MEMBER_NAME
+    assert task.status == TaskStatus.IN_PROGRESS.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_cancel_all_preserves_human_agent_claimed_task(built_team, db):
     # One human-claimed + one unassigned: cancel_all must keep the former.
     await _create_and_assign(built_team, db, "t-human", HUMAN_AGENT_MEMBER_NAME)

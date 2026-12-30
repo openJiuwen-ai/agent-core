@@ -8,7 +8,7 @@ Built-in guardrails that hook into the `DeepAgent` lifecycle. Rails are register
 |---|---|
 | `DeepAgentRail` | Base rail class for `DeepAgent`-specific lifecycle hooks. |
 | `ContextEngineeringRail` | Manages context window by compressing or offloading older messages. |
-| `SysOperationRail` | Enforces file-system access boundaries (e.g. restrict to workspace). |
+| `SysOperationRail` | Registers the file-system and shell tools (read/write/edit file, glob, grep, list files, bash). `read_only=True` removes only the write/edit/code tools; bash can still change files, so add `allow_shell=False` for an agent that must not modify the workspace (e.g. a reviewer). |
 | `HeartbeatRail` | Emits periodic heartbeat events during long-running loops. |
 | `MemoryRail` | Integrates long-term memory read/write into the agent loop. |
 | `JiuwenMemoryRail` | Integrates a host-provided memory provider and combines interrupted requests with user answers before syncing a turn. |

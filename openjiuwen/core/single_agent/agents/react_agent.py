@@ -68,9 +68,11 @@ from openjiuwen.core.foundation.llm import (
 )
 from openjiuwen.core.foundation.llm.model_clients import uses_responses_api
 from openjiuwen.core.foundation.llm.schema.config import (
+    LLMApiMode,
     ModelClientConfig,
     ModelRequestConfig,
 )
+from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.prompt import PromptTemplate
@@ -87,6 +89,7 @@ from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.session.stream.base import StreamMode, stream_mode_for_chunk
+from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.interrupt.handler import ResumeContext, ToolInterruptHandler
@@ -130,6 +133,7 @@ from openjiuwen.core.single_agent.rail.base import (
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.single_agent.tool_call_events import react_tool_call_scope
+from openjiuwen.core.sys_operation.managed_shell import wait_for_cleanup
 
 
 def _is_model_error(err: BaseError) -> bool:
@@ -156,6 +160,9 @@ _IMAGE_INPUT_SCAN_MAX_DEPTH = 8
 # it answers (multimodal item ``"keep_in_context": False``).
 _IMAGE_PARTS_SHOWN_ONCE_METADATA = "_openjiuwen_image_parts_shown_once"
 _IMAGE_SHOWN_ONCE_NOTE = "This image was shown once and is no longer attached."
+# Key under which a tool image item (a copy) carries the id of the call that made it,
+# also while it waits for the paused calls of its turn.
+_TOOL_CALL_ID_ITEM_KEY = "_openjiuwen_tool_call_id"
 # Above this, the per-stage breakdown of invoke preparation is reported at INFO
 # so a slow start shows up without having to enable debug logging. Preparation
 # loads interruption state and builds the prompt, which is normal work worth a
@@ -538,6 +545,7 @@ class ReActAgentConfig(BaseModel):
         verify_ssl: bool = True,
         *,
         ssl_cert: str | None = None,
+        api_mode: Optional[Union[LLMApiMode, str]] = None,
     ) -> "ReActAgentConfig":
         """Configure model client for LLM initialization
 
@@ -551,6 +559,8 @@ class ReActAgentConfig(BaseModel):
             model_name: Model name
             verify_ssl: Whether to verify SSL (default True)
             ssl_cert: Optional CA bundle path for verified HTTPS connections.
+            api_mode: The API the model is called through: "chat_completions",
+                "responses" or "anthropic_messages". Unset means Chat Completions.
 
         Returns:
             self (supports chaining)
@@ -567,6 +577,7 @@ class ReActAgentConfig(BaseModel):
             verify_ssl=verify_ssl,
             ssl_cert=ssl_cert,
             custom_headers=self.custom_headers,
+            api_mode=api_mode,
         )
         if self.model_config_obj is None:
             self.model_config_obj = ModelRequestConfig(model_name=model_name)
@@ -702,6 +713,7 @@ class ReActAgent(BaseAgent):
         # Per-session results of the running tool batch, kept until they are written to the context
         # (retain_tool_facts_on_abort only).
         self._tool_fact_journals: Dict[str, Dict[str, ToolMessage]] = {}
+        self.background_notices: BackgroundNoticeArbiter | None = None
         # Optional per-instance check of each final model request; off unless installed.
         self._final_request_check: Optional[FinalRequestCheck] = None
 
@@ -1492,7 +1504,8 @@ class ReActAgent(BaseAgent):
             ctx,
             final_system,
         )
-        if not commit_attachments:
+        if not commit_attachments or force_attachment_snapshot:
+            # Attachment recovery must keep the compaction ID used by the snapshot.
             context_window_kwargs["run_processors"] = False
         attachment_manager = getattr(self, "prompt_attachment_manager", None)
         build_window_mutator = getattr(attachment_manager, "build_model_window_mutator", None)
@@ -2852,6 +2865,10 @@ class ReActAgent(BaseAgent):
                     observation["name"] = observation.get("name") or tool_names.get(tool_message.tool_call_id)
                     ctx.extra.setdefault("_iteration_observations", []).append(observation)
 
+        notices = self.background_notices
+        turn = ctx.extra.get("_background_turn")
+        if notices is not None and turn is not None:
+            await notices.settle_receipts(turn, context)
         await self._add_tool_result_images(ctx, results, context, journal_key=journal_key)
         return results
 
@@ -2869,8 +2886,12 @@ class ReActAgent(BaseAgent):
         user message must not come between the tool messages of one turn.
         """
         image_items = ctx.extra.pop(DEFERRED_TOOL_IMAGES_KEY, None) or []
-        for tool_result, _ in results:
-            image_items.extend(self._iter_multimodal_image_items(tool_result))
+        for tool_result, tool_message in results:
+            call_id = getattr(tool_message, "tool_call_id", None)
+            image_items.extend(
+                {**item, _TOOL_CALL_ID_ITEM_KEY: call_id} if call_id else item
+                for item in self._iter_multimodal_image_items(tool_result)
+            )
         # The handler writes the literal boolean True; compare strictly so a
         # context that is not a real AgentCallbackContext (extra is not a
         # dict) cannot read as paused and leak the journal past the batch.
@@ -2908,6 +2929,7 @@ class ReActAgent(BaseAgent):
         content: List[dict[str, Any]] = []
         loaded_paths: List[str] = []
         shown_once: set[int] = set()
+        call_ids: dict[int, str] = {}
 
         for item in image_items:
             source = str(item.get("source") or "tool")
@@ -2928,6 +2950,8 @@ class ReActAgent(BaseAgent):
             }
             if item.get("keep_in_context") is False:
                 shown_once.add(id(image_part))
+            if item.get(_TOOL_CALL_ID_ITEM_KEY):
+                call_ids[id(image_part)] = str(item[_TOOL_CALL_ID_ITEM_KEY])
             content.append(image_part)
 
         if not content:
@@ -2949,6 +2973,11 @@ class ReActAgent(BaseAgent):
             metadata[_IMAGE_PARTS_SHOWN_ONCE_METADATA] = [
                 index for index, part in enumerate(content) if id(part) in shown_once
             ]
+        if call_ids:
+            # The request builder uses it to show each image with its call (see responses_tool_images).
+            metadata[OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA] = {
+                str(index): call_ids[id(part)] for index, part in enumerate(content) if id(part) in call_ids
+            }
         return UserMessage(content=content, metadata=metadata)
 
     @staticmethod
@@ -3409,6 +3438,14 @@ class ReActAgent(BaseAgent):
         ctx.context_usage_attribution = context_usage_attribution
         attribution_token = bind_usage_attribution(ctx.context_usage_attribution)
         ctx.extra["_streaming"] = kwargs.get("_streaming", False)
+        notices = self.background_notices
+        background_turn = None
+        if notices is not None and session is not None and session.get_session_id() == notices.session_id:
+            background_turn = notices.turn
+            if background_turn is not None:
+                ctx.extra["_background_turn"] = background_turn
+                ctx.extra["origin_turn_id"] = background_turn.turn_id
+                ctx.extra["_allow_background_launch"] = background_turn.allow_background
         if isinstance(inputs, dict):
             turn_state = inputs.get("_turn_state")
             if turn_state is not None:
@@ -3440,7 +3477,8 @@ class ReActAgent(BaseAgent):
                 user_input = ctx.inputs.query
                 # A continuation round carries no new query: it picks the
                 # preserved context of a paused round back up in place.
-                resume_continuation = bool(ctx.extra.get("_resume_continuation"))
+                system_turn = background_turn is not None and background_turn.system
+                resume_continuation = system_turn or bool(ctx.extra.get("_resume_continuation"))
                 if not user_input and not resume_continuation:
                     raise ValueError("Input must contain 'query'")
                 invocation_accepted = True
@@ -3598,6 +3636,12 @@ class ReActAgent(BaseAgent):
                             tools = await self.ability_manager.list_tool_info()
                             tools_revision = self.ability_manager.registry_revision
 
+                        if background_turn is not None:
+                            written = await notices.inject(context, background_turn)
+                            if system_turn and iteration == start_iteration and not written:
+                                invoke_inputs.result = {"output": "", "result_type": "answer"}
+                                break
+
                         try:
                             ai_message = await self._call_model(
                                 ctx,
@@ -3699,6 +3743,10 @@ class ReActAgent(BaseAgent):
                                 # No usable final answer from the model.
                                 ctx.finish(AgentTerminationReason.MODEL_ERROR)
                                 break
+                            if background_turn is not None and notices.continue_or_seal(
+                                background_turn, budget_available=iteration + 1 < iteration_limit,
+                            ):
+                                continue
                             await self.context_engine.save_contexts(session)
                             result = {"output": ai_message.content, "result_type": "answer"}
                             # The final answer is a completed step too.
@@ -3814,6 +3862,14 @@ class ReActAgent(BaseAgent):
             raise  # Preserve the original ReAct failure for the caller
         finally:
             try:
+                if background_turn is not None:
+                    notices.end_turn(background_turn)
+                    try:
+                        await wait_for_cleanup(
+                            notices.settle_receipts(background_turn, ctx.context, discard_missing=True),
+                        )
+                    except Exception:
+                        logger.exception("Unable to reconcile background launch receipts")
                 # Close this run's step records before any commit, so
                 # post_agent_execute sees an idle or interrupted agent. An invoke
                 # rejected before the loop began keeps its resume point. The abort

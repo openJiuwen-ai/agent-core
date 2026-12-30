@@ -25,6 +25,8 @@ generated: true
 | [extensions/a2a](#module-extensions-a2a) |
 | [harness](#module-harness) |
 | [harness/rails](#module-harness-rails) |
+| [llm](#module-llm) |
+| [sandbox](#module-sandbox) |
 | [symphony](#module-symphony) |
 
 <a id="module-agent_evolving-ttse"></a>
@@ -155,6 +157,7 @@ generated: true
 | [S_17_personal-context](harness/S_17_personal-context.md) | S | S_17 Personal Context | yangzequ | — |
 | [S_18_subagents-and-lifecycle](harness/S_18_subagents-and-lifecycle.md) | S | S_18 SubAgent 预设与生命周期 | yangzequ | — |
 | [S_19_harness-providers](harness/S_19_harness-providers.md) | S | S_19 Harness Providers（协议实现、IO Adapter 与 Manifest 工厂） | alan_cheng | — |
+| [S_20_tool-undo](harness/S_20_tool-undo.md) | S | S_20 工具操作撤销（记录、撤销单与确认后执行） | Song Haoran | — |
 
 <a id="module-harness-rails"></a>
 
@@ -164,6 +167,22 @@ generated: true
 |---|---|---|---|---|
 | [S_02_session-step-checkpoints](core_runtime/S_02_session-step-checkpoints.md) | S | S_02 单 Agent 按 Step 断点续跑 | n993577028 | — |
 
+<a id="module-llm"></a>
+
+## llm
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_chat-effort-templates](llm/S_01_chat-effort-templates.md) | S | 自定义 Chat 推理参数编码契约 | lizhiyuan | — |
+
+<a id="module-sandbox"></a>
+
+## sandbox
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_gateway-idle-eviction](sandbox/S_01_gateway-idle-eviction.md) | S | 沙箱网关空闲驱逐规约 | hanjiahui | — |
+
 <a id="module-symphony"></a>
 
 ## symphony
@@ -171,3 +190,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_taxonomy-build-budget](symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |
+| [S_02_compose-experience](symphony/S_02_compose-experience.md) | S | 自动路由中的编排经验与请求内续规划 | lin-xiaoyu | — |

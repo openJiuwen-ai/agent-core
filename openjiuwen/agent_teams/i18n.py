@@ -218,6 +218,15 @@ STRINGS: dict[str, dict[str, str]] = {
             "如需回顾详情请用 view_task；请继续推进，完成后用 claim_task(status='completed') 标记完成。"
         ),
         # agent/coordination/handlers/stale_task.py — idle-clock stall nudges (autonomous, F_65)
+        "dispatcher.resume_owned_task": (
+            "[恢复任务] 任务 [{task_id}] {title} 仍由你负责，已处于执行中。"
+            "请用 view_task 核对任务，先检查已有结果，再继续未完成的工作。"
+        ),
+        "dispatcher.resume_owned_plan": (
+            "[恢复任务计划] 任务 [{task_id}] {title} 仍由你负责，目前处于计划阶段。"
+            "请用 view_task 核对任务，检查已有草稿和审批反馈，继续拟定或修订计划，"
+            "然后用 submit_plan 提交审批。获批后再开始执行。"
+        ),
         "dispatcher.stale_idle_claim_self": (
             "[催促] 任务 [{task_id}] {title} 归你负责（当前状态：{status}），"
             "但你已空闲 {minutes} 分钟未推进。如需回顾详情请用 view_task；"
@@ -272,6 +281,13 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         "dispatcher.task_verified_to_self": (
             "[验证通过] 你的任务 [{task_id}] 已通过验证并标记完成。请通过 view_task 查看是否有新的可认领任务。"
+        ),
+        # agent/team_agent.py — direct notice for tasks the member itself just unblocked
+        # (B_20261215): the member's own TASK_UNBLOCKED events are dropped by the
+        # kernel self-filter, so this rides deliver_input instead of the mailbox.
+        "dispatcher.task_unblocked_to_self": (
+            "[任务解锁] 以下指派给你的任务已解除全部依赖：\n{tasks}\n\n"
+            "用 claim_task(status=claimed) 认领并开始执行。"
         ),
         # agent/scheduling/render.py — leader-side digests / escalations (F_62).
         # Member handoffs are NOT here: they are mailbox messages rendered at
@@ -760,6 +776,15 @@ STRINGS: dict[str, dict[str, str]] = {
             "claim_task(status='completed') when done."
         ),
         # agent/coordination/handlers/stale_task.py — idle-clock stall nudges (autonomous, F_65)
+        "dispatcher.resume_owned_task": (
+            "[Resume Task] Task [{task_id}] {title} is still assigned to you and is in progress. "
+            "Use view_task to review it and check for existing results before continuing unfinished work."
+        ),
+        "dispatcher.resume_owned_plan": (
+            "[Resume Task Planning] Task [{task_id}] {title} is still assigned to you and is in planning. "
+            "Use view_task to review the task, check for an existing draft and review feedback, then continue drafting "
+            "or revising the plan. Use submit_plan to request approval and wait for approval before executing."
+        ),
         "dispatcher.stale_idle_claim_self": (
             "[Nudge] Task [{task_id}] {title} is yours (currently {status}) but you have been idle "
             "for {minutes} minute(s) without progressing it. Use view_task to review the details; "
@@ -819,6 +844,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "dispatcher.task_verified_to_self": (
             "[Verified] Your task [{task_id}] passed verification and is now completed. "
             "Call view_task to find your next available task."
+        ),
+        # agent/team_agent.py — direct notice for tasks the member itself just unblocked
+        # (B_20261215): the member's own TASK_UNBLOCKED events are dropped by the
+        # kernel self-filter, so this rides deliver_input instead of the mailbox.
+        "dispatcher.task_unblocked_to_self": (
+            "[Task Unblocked] The following task(s) assigned to you have all dependencies "
+            "resolved:\n{tasks}\n\nClaim and start them with claim_task(status=claimed)."
         ),
         # agent/scheduling/render.py — leader-side digests / escalations (F_62).
         # Member handoffs are NOT here: they are mailbox messages rendered at

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Tupl
 
 from pydantic import BaseModel, ValidationError, field_validator
 
+from openjiuwen.core.foundation.tool.attachments import make_tool_image
 from openjiuwen.core.foundation.tool.base import Tool, ToolCard
 from openjiuwen.core.foundation.tool.execution import ToolExecution
 from openjiuwen.core.foundation.tool.schema import ToolOutput
@@ -212,9 +213,7 @@ def default_client_output(result: ClientToolResult, tool_name: str = "") -> Tool
     data: Dict[str, Any] = {"content": text}
     if images:
         label = f"{tool_name} result" if tool_name else "client tool result"
-        data["multimodal"] = [
-            {"type": "image", "data_url": url, "source": "client", "source_path": label} for url in images
-        ]
+        data["multimodal"] = [make_tool_image(url, source="client", source_path=label) for url in images]
     if result.data is not None:
         data["result"] = result.data
     if not result.failed:

@@ -58,6 +58,13 @@ from openjiuwen.harness.tools.web._decode import _decode_response_text
 from openjiuwen.harness.tools.web._budget import WebResearchBudget, get_web_budget
 from openjiuwen.harness.tools.web._assessment import SearchAssessment, assess_candidates, resolve_search_model
 from openjiuwen.harness.tools.web._quality import WebContentError, challenge_reason
+from openjiuwen.harness.tools.web._reachability import (
+    BING_HOST,
+    DOMESTIC_ENGINE_HOSTS,
+    JINA_READER_HOST,
+    host_from,
+    is_dead,
+)
 
 # These endpoints are used only when the caller has explicitly constrained
 # search to domestic academic domains.  They deliberately stay in this
@@ -71,6 +78,46 @@ _DOMESTIC_SEARCH_DOMAINS = (
 )
 _DOMESTIC_ENGINE_NAMES = frozenset({"baidu-scholar", "baidu-web", "cnki", "wanfang"})
 _BING_MARKETS = {"en-US": ("en-US", "US"), "zh-CN": ("zh-Hans", "CN")}
+
+_DOMESTIC_ENGINE_HOSTS = DOMESTIC_ENGINE_HOSTS
+
+
+def _engine_host(engine_name: str) -> str:
+    """Return the network host a free-search engine will connect to."""
+    if engine_name == "duckduckgo":
+        return host_from(_duckduckgo_search_url("q"))
+    if engine_name == "duckduckgo-jina":
+        return JINA_READER_HOST
+    if engine_name == "bing":
+        return BING_HOST
+    return _DOMESTIC_ENGINE_HOSTS.get(engine_name, "")
+
+
+def _engine_probe_url(engine_name: str) -> str:
+    """Return a representative URL for checking proxy routing of an engine."""
+    if engine_name == "duckduckgo":
+        return _duckduckgo_search_url("q")
+    host = _engine_host(engine_name)
+    return f"https://{host}/" if host else ""
+
+
+def _filter_reachable_engines(
+    engines: list[tuple[str, Any]],
+    proxy_url: str | None,
+    session: aiohttp.ClientSession | None,
+) -> list[tuple[str, Any]]:
+    """Skip engines whose direct endpoint is marked dead, with an all-dead fallback."""
+    reachable: list[tuple[str, Any]] = []
+    for entry in engines:
+        engine_name = entry[0]
+        if is_dead(_engine_host(engine_name)) and not _http.uses_proxy(
+            _engine_probe_url(engine_name),
+            proxy_url,
+            session=session,
+        ):
+            continue
+        reachable.append(entry)
+    return reachable or engines
 
 
 @dataclass(frozen=True)
@@ -983,8 +1030,15 @@ class WebFreeSearchTool(Tool):
             )
             raise WebContentError("disabled", reason)
 
+        # Skip engines whose endpoint is currently known unreachable directly.
+        # Proxied requests bypass the direct-only cache because their egress
+        # path is independent. If filtering would leave nothing to try (as
+        # opposed to nothing being configured), retry them all anyway so a
+        # transient all-dead state can self-heal.
+        candidate_engines = _filter_reachable_engines(engines, proxy_url, session)
+
         blocked_providers: set[str] = set()
-        for engine_name, runner in engines:
+        for engine_name, runner in candidate_engines:
             provider_name = "duckduckgo" if engine_name == "duckduckgo-jina" else engine_name
             if provider_name in blocked_providers:
                 continue

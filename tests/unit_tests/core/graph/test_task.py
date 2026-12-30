@@ -50,6 +50,24 @@ async def task_c_fast(config):
 class TestTaskExecutorPool:
 
     @pytest.mark.asyncio
+    async def test_concurrent_error_takes_priority_over_cancelled_node(self):
+        async def fail():
+            raise ValueError("node failed")
+
+        pool = TaskExecutorPool(PregelConfig())
+        pool.submit(PregelNode("cancelled", lambda: None, []), 1)
+        next(iter(pool.running_tasks)).cancel()
+        pool.submit(PregelNode("failed", fail, []), 1)
+        await asyncio.wait(list(pool.running_tasks))
+
+        with pytest.raises(ValueError, match="node failed"):
+            await pool.wait_all()
+
+        assert not pool.running_tasks
+        assert isinstance(pool.failed["cancelled"].exception[0], asyncio.CancelledError)
+        assert isinstance(pool.failed["failed"].exception[0], ValueError)
+
+    @pytest.mark.asyncio
     async def test_pool_runtime_exception(self):
         """
         Case 1: Runtime exception (ValueError) triggers FIRST_EXCEPTION semantics.

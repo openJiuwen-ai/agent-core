@@ -10,6 +10,38 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+class TelemetryLogsConfig(BaseModel):
+    """Configuration for the telemetry Logs signal.
+
+    Attributes:
+        enabled: Sub-switch for telemetry logs. Both this and
+            ``ObservabilityConfig.enabled`` must be True for the logs backend
+            to initialize; ``ops.telemetry.log`` / ``ops.telemetry.mark``
+            return None before validating anything otherwise.
+        exporter: Logs exporter backend. ``otlp_grpc`` ships OTLP log records
+            via gRPC; ``otlp_http`` ships them via OTLP HTTP/protobuf (the
+            4318 signal port, one collector URL per signal);
+            ``file`` appends one JSON line per record to a per-day
+            ``telemetry-<YYYY-MM-DD>.jsonl`` file under ``logs_dir``;
+            ``console`` writes OTel JSON records straight to stderr through
+            a synchronous processor - a local-debug channel, not for daily
+            operation.
+        endpoint: OTLP endpoint for the logs signal (gRPC default
+            localhost:4317, HTTP 4318 with the ``/v1/logs`` signal path).
+            Ignored when ``exporter`` is ``file``.
+        logs_dir: Root directory for the ``file`` exporter. Relative paths
+            resolve against the process working directory.
+        file_retention_days: Log files older than this (by mtime) are lazily
+            deleted by the ``file`` exporter. Default 7 days.
+    """
+
+    enabled: bool = False
+    exporter: Literal["otlp_grpc", "otlp_http", "file", "console"] = "otlp_grpc"
+    endpoint: str = "http://localhost:4317"
+    logs_dir: str = "./telemetry-logs"
+    file_retention_days: int = 7
+
+
 class ObservabilityConfig(BaseModel):
     """Runtime knobs for the observability subsystem.
 
@@ -65,6 +97,8 @@ class ObservabilityConfig(BaseModel):
             The ``OPENJIUWEN_OTEL_GLOBAL_INSTRUMENT_ENABLE`` environment
             variable overrides this value; the flag is read once at
             initialization, so changes require a process restart.
+        telemetry_logs: Telemetry Logs signal configuration. Sub-switch
+            defaults to False; see :class:`TelemetryLogsConfig`.
     """
 
     enabled: bool = True
@@ -87,3 +121,5 @@ class ObservabilityConfig(BaseModel):
     file_retention_days: int = 7
     # global HTTP instrumentation (traceparent propagation)
     global_instrument_enable: bool = False
+    # telemetry logs signal (ops.telemetry.log / ops.telemetry.mark)
+    telemetry_logs: TelemetryLogsConfig = Field(default_factory=TelemetryLogsConfig)

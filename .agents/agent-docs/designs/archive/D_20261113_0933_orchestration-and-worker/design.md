@@ -156,12 +156,12 @@ Fork 子会话的 `AGENT_STARTED` 携带 `parent_session_id`，其值在 Fork �
 - jiuwenswarm 的验证轮次、逐票结果与 Fork 父子标识见[SwarmFlow Web verify/fork D](../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/D_20260922_swarmflow-verify-fork-observability/design.md)。
 
 
-- 实施记录 [F_36 swarmflow worker 改用 TeamHarness + TeamHarness.run_once 非流式接口](../../../features/agent_teams/F_36_swarmflow-worker-teamharness-and-run-once.md)。
-- 实施记录 [Swarmflow 多 Agent 工作流编排](../../../features/agent_teams/F_27_swarmflow-workflow-orchestration.md)。
-- 实施记录 [Worker 去团队成员化](../../../features/agent_teams/F_44_swarmflow-worker-not-teammate-no-db.md)。
+- 实施记录 [F_36 swarmflow worker 改用 TeamHarness + TeamHarness.run_once 非流式接口](../../../feature-impl/F_20260605_swarmflow-worker-teamharness-and-run-once.md)。
+- 实施记录 [Swarmflow 多 Agent 工作流编排](../../../feature-impl/F_20260602_swarmflow-workflow-orchestration.md)。
+- 实施记录 [Worker 去团队成员化](../../../feature-impl/F_20260623_swarmflow-worker-not-teammate-no-db.md)。
 - 历史设计 [SDD-0007 Worker 去团队成员化与会话存储解耦](../D_20260623_swarmflow-worker-decouple-from-team-db/design.md)保留当时的方案、取舍和验证记录。
 - 关联设计 [SwarmFlow 脚本定义增强与 Claude Code 工具对齐](../D_20260622_swarmflow-script-enhancement-and-cc-alignment/design.md)。
-- 实施记录 [F_100 验证与 Fork 进度事件](../../../features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md)。
+- 实施记录 [F_100 验证与 Fork 进度事件](../../../feature-impl/F_20260918_swarmflow-verify-fork-progress-events.md)。
 - 历史设计 [SwarmFlow 验证与 Fork 进度事件](../D_20261111_1704_progress-events/design.md)保留合并前方案和验证条件。
-- 实施记录 [F_118 专家 Worker](../../../features/agent_teams/F_118_swarmflow-agent-template-expert-worker.md)。
+- 实施记录 [F_118 专家 Worker](../../../feature-impl/F_20261014_swarmflow-agent-template-expert-worker.md)。
 - 历史设计 [SDD-0030 专家 Worker](../../proposals/D_20261014_swarmflow-agent-group-expert-worker/design.md)保留原方案、取舍、验收条件及跨仓联调记录。

@@ -1,8 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Capacity test helpers for deterministic commits and disposable workers."""
+"""Capacity test helpers for deterministic commits."""
 
 import json
-
 from openjiuwen.harness.personal_context import _capacity_commit
 from openjiuwen.harness.personal_context import context_capacity as capacity
 
@@ -19,5 +18,3 @@ def maintain_without_deadline(home, *, limit_bytes, commit_candidate=commit_with
     return capacity.maintain_capacity(
         home, limit_bytes=limit_bytes, deadline=float("inf"), commit_candidate=commit_candidate,
     )
-
-

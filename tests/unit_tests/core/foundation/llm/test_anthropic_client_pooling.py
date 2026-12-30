@@ -17,6 +17,22 @@ from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import 
 from openjiuwen.core.foundation.llm.schema.config import LLMAuthMode
 
 
+class _EmptyAnthropicStream:
+    response = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
 def _build_mock_anthropic_response(text: str = "ok") -> MagicMock:
     block = MagicMock()
     block.type = "text"
@@ -28,15 +44,18 @@ def _build_mock_anthropic_response(text: str = "ok") -> MagicMock:
     return resp
 
 
-def _make_model(use_shared: bool = True) -> Model:
+def _make_model(use_shared: bool = True, timeout: float = None) -> Model:
+    config_kwargs = {
+        "client_provider": ProviderType.Anthropic,
+        "api_key": "sk-ant",
+        "api_base": "https://api.anthropic.com",
+        "verify_ssl": False,
+        "use_shared_llm_http_client": use_shared,
+    }
+    if timeout is not None:
+        config_kwargs["timeout"] = timeout
     return Model(
-        model_client_config=ModelClientConfig(
-            client_provider=ProviderType.Anthropic,
-            api_key="sk-ant",
-            api_base="https://api.anthropic.com",
-            verify_ssl=False,
-            use_shared_llm_http_client=use_shared,
-        ),
+        model_client_config=ModelClientConfig(**config_kwargs),
         model_config=ModelRequestConfig(model="claude-opus-4"),
     )
 
@@ -82,6 +101,58 @@ class TestSharedClientPooling:
 
         assert build_mock.call_count == 1
         assert mock_async_client.messages.create.call_args.kwargs["timeout"] == 15.0
+
+    @pytest.mark.asyncio
+    async def test_shared_client_uses_each_config_timeout_for_invoke_and_stream(self):
+        first = _make_model(timeout=25.0)
+        second = _make_model(timeout=1800.0)
+        client = first._client
+        mock_async_client = _mock_async_client()
+        mock_async_client.messages.create = AsyncMock(
+            side_effect=[_build_mock_anthropic_response(), _build_mock_anthropic_response()]
+        )
+        mock_async_client.messages.stream = MagicMock(
+            return_value=_EmptyAnthropicStream()
+        )
+
+        with patch.object(client, "_build_async_anthropic_client", return_value=mock_async_client) as build_mock:
+            await first.invoke(messages=[UserMessage(content="probe")])
+            await second.invoke(messages=[UserMessage(content="long request")])
+            [chunk async for chunk in second.stream(messages=[UserMessage(content="long stream")])]
+
+        assert build_mock.call_count == 1
+        assert first._client._client_cache[first._client._client_cache_key()] is mock_async_client
+        assert second._client._create_async_anthropic_client() is mock_async_client
+        sent_invoke_timeout = [
+            call.kwargs["timeout"] for call in mock_async_client.messages.create.call_args_list
+        ]
+        assert sent_invoke_timeout == [25.0, 1800.0]
+        assert mock_async_client.messages.stream.call_args.kwargs["timeout"] == 1800.0
+
+    @pytest.mark.asyncio
+    async def test_explicit_timeout_overrides_config_timeout_for_invoke_and_stream(self):
+        first = _make_model(timeout=25.0)
+        second = _make_model(timeout=1800.0)
+        client = first._client
+        mock_async_client = _mock_async_client()
+        mock_async_client.messages.create = AsyncMock(
+            side_effect=[_build_mock_anthropic_response(), _build_mock_anthropic_response()]
+        )
+        mock_async_client.messages.stream = MagicMock(
+            return_value=_EmptyAnthropicStream()
+        )
+
+        with patch.object(client, "_build_async_anthropic_client", return_value=mock_async_client) as build_mock:
+            await first.invoke(messages=[UserMessage(content="probe")])
+            await second.invoke(messages=[UserMessage(content="override")], timeout=12.0)
+            [chunk async for chunk in second.stream(messages=[UserMessage(content="override stream")], timeout=12.0)]
+
+        assert build_mock.call_count == 1
+        sent_invoke_timeout = [
+            call.kwargs["timeout"] for call in mock_async_client.messages.create.call_args_list
+        ]
+        assert sent_invoke_timeout == [25.0, 12.0]
+        assert mock_async_client.messages.stream.call_args.kwargs["timeout"] == 12.0
 
     @pytest.mark.asyncio
     async def test_aclose_closes_cached_clients_and_clears_cache(self):

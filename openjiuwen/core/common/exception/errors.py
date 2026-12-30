@@ -233,12 +233,27 @@ class ToolError(ExecutionError):
     ):
         if card:
             self._card = deepcopy(card)
-            if details is None:
-                details = {}
-            details = details.update({"card": self._card})
+            details = self._details_with_card(details)
         else:
             self._card = None
         super().__init__(status=status, msg=msg, details=details, cause=cause, card=card, **kwargs)
+
+    def _details_with_card(self, details: Optional[Any]) -> Dict[str, Any]:
+        """Return a copy of ``details`` carrying the tool card.
+
+        ``dict.update`` returns ``None``, so the previous in-place assignment
+        wiped out ``details`` (including the keys supplied by the caller) and
+        even mutated the caller's mapping as a side effect. A copy is built
+        here instead, and a non-mapping payload is preserved under ``details``.
+        """
+        if isinstance(details, dict):
+            merged: Dict[str, Any] = dict(details)
+        elif details is None:
+            merged = {}
+        else:
+            merged = {"details": details}
+        merged["card"] = self._card
+        return merged
 
     def card(self):
         return self._card

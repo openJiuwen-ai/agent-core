@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import asyncio
 import fnmatch
+import hashlib
 import os
 import posixpath
 import shlex
@@ -165,13 +166,33 @@ def _quote_shell_value(value: str) -> str:
     return shlex.quote(value)
 
 
-def _split_marked_shell_output(output: str) -> Tuple[str, str]:
+_STDERR_MARKER = "__OJW_STDERR__:"
+_STDOUT_MARKER = "__OJW_STDOUT__:"
+_TIMEOUT_SENTINEL_PREFIX = "__OJW_TIMEOUT__:"
+_DONE_SENTINEL_PREFIX = "__OJW_DONE__:"
+
+
+def _sentinel(prefix: str, command: str, timeout: Optional[int]) -> str:
+    """Return a per-command control marker that cannot collide with user output."""
+    digest = hashlib.sha256(f"{command}\0{timeout}".encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}{digest}"
+
+
+def _split_marked_shell_output(
+        output: str, control_sentinels: Optional[Tuple[str, str]] = None
+) -> Tuple[str, str]:
     stdout_lines: List[str] = []
     stderr_lines: List[str] = []
     for line in output.splitlines(keepends=True):
-        if line.startswith("__OJW_STDERR__:"):
-            stderr_lines.append(line.removeprefix("__OJW_STDERR__:"))
+        stripped = line.strip()
+        if control_sentinels and stripped in control_sentinels:
+            continue  # control markers for outer timeout, not user output
+        if line.startswith(_STDERR_MARKER):
+            stderr_lines.append(line.removeprefix(_STDERR_MARKER))
+        elif line.startswith(_STDOUT_MARKER):
+            stdout_lines.append(line.removeprefix(_STDOUT_MARKER))
         else:
+            # Legacy wrapper emitted only stderr markers; keep supporting it.
             stdout_lines.append(line)
     return "".join(stdout_lines), "".join(stderr_lines)
 
@@ -906,7 +927,7 @@ class AIOShellProvider(BaseShellProvider):
             cwd: Optional[str] = None,
             timeout: Optional[int] = None,
             environment: Optional[Dict[str, str]] = None,
-    ) -> str:
+    ) -> Tuple[str, Optional[Tuple[str, str]]]:
         inner_parts: List[str] = []
         if cwd:
             inner_parts.append(f"cd {_quote_shell_value(cwd)}")
@@ -919,12 +940,44 @@ class AIOShellProvider(BaseShellProvider):
             for key, value in environment.items():
                 if value is None:
                     inner_parts.append(f"unset -- {_quote_shell_value(key)}")
-        inner_parts.append(f"{{ {command}; }} 2> >(sed 's/^/__OJW_STDERR__:/')")
+        # Both stdout and stderr are marked through fd 3, which is owned by
+        # the outer shell (not redirected by the inner redirections). This
+        # prevents process-substitution interleaving from nesting a stderr
+        # marker inside a stdout line, and escapes user stdout lines that
+        # themselves start with the stderr marker. awk always emits a trailing
+        # newline, unlike GNU sed, so a marker line can never glue onto the
+        # following control sentinel or the other stream's marker.
+        inner_parts.append(
+            f"( {command} ) 3>&1 "
+            f"> >(awk -v p={_quote_shell_value(_STDOUT_MARKER)} '{{print p $0}}' >&3) "
+            f"2> >(awk -v p={_quote_shell_value(_STDERR_MARKER)} '{{print p $0}}' >&3)"
+        )
         inner_command = " && ".join(inner_parts)
-        shell_command = f"/bin/bash -lc {_quote_shell_value(inner_command)}"
+        control_sentinels: Optional[Tuple[str, str]] = None
+        timeout_sentinel = ""
+        done_sentinel = ""
         if timeout is not None and timeout > 0:
-            shell_command = f"timeout {int(timeout)}s {shell_command}"
-        return shell_command
+            # GNU timeout also returns 124 when the command itself exits 124.
+            # Emit a done sentinel from inside the inner shell (after wait, so
+            # redirected streams are flushed) and a timeout sentinel outside;
+            # only the absence of the done sentinel marks a real timeout.
+            timeout_sentinel = _sentinel(_TIMEOUT_SENTINEL_PREFIX, inner_command, timeout)
+            done_sentinel = _sentinel(_DONE_SENTINEL_PREFIX, inner_command, timeout)
+            control_sentinels = (timeout_sentinel, done_sentinel)
+        inner_script = inner_command
+        if done_sentinel:
+            inner_script = (
+                f"{inner_command}; rc=$?; wait; "
+                f"printf '%s\\n' {_quote_shell_value(done_sentinel)}; exit \"$rc\""
+            )
+        shell_command = f"/bin/bash -lc {_quote_shell_value(inner_script)}"
+        if timeout is not None and timeout > 0:
+            shell_command = (
+                f"timeout {int(timeout)}s {shell_command}; "
+                f"rc=$?; if [ \"$rc\" -eq 124 ]; then "
+                f"printf '%s\\n' {_quote_shell_value(timeout_sentinel)}; fi; exit \"$rc\""
+            )
+        return shell_command, control_sentinels
 
     async def execute_cmd(
             self,
@@ -941,7 +994,7 @@ class AIOShellProvider(BaseShellProvider):
         deadline = time.time() + max(1, int(self._timeout_seconds))
         delay = 0.5
         last: Optional[Exception] = None
-        wrapped_command = self._build_wrapped_command(
+        wrapped_command, control_sentinels = self._build_wrapped_command(
             command,
             cwd=cwd or ".",
             timeout=timeout,
@@ -953,8 +1006,15 @@ class AIOShellProvider(BaseShellProvider):
                     res = client.shell.exec_command(command=wrapped_command)
                     raw_exit = res.data.exit_code if hasattr(res.data, "exit_code") else 0
                     raw_output = getattr(res.data, "output", "") or ""
-                    stdout, stderr = _split_marked_shell_output(raw_output)
-                    if raw_exit == 124:
+                    stdout, stderr = _split_marked_shell_output(raw_output, control_sentinels)
+                    raw_lines = raw_output.splitlines()
+                    # A user command exiting 124 also makes the outer `timeout`
+                    # return 124, so the timeout sentinel alone is ambiguous:
+                    # a real timeout is the absence of the inner done sentinel.
+                    timed_out = bool(control_sentinels) and (
+                        control_sentinels[0] in raw_lines and control_sentinels[1] not in raw_lines
+                    )
+                    if timed_out:
                         return _build_shell_error_result(
                             "execute_cmd",
                             f"execution timeout after {timeout} seconds",

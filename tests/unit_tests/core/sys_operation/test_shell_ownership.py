@@ -4,6 +4,7 @@
 """Ownership and cancellation tests without creating operating system processes."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -12,6 +13,24 @@ from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode
 from openjiuwen.core.sys_operation import shell_process_registry as registry_module
 from openjiuwen.core.sys_operation._process_owner import ProcessOwner
 from openjiuwen.core.sys_operation.local import shell_operation as shell_module
+from openjiuwen.core.sys_operation.local.process_launcher import bind_process_launcher
+from openjiuwen.core.sys_operation.managed_shell import ManagedShellRun, managed_shell_scope, supports_managed_shell
+
+
+def test_managed_shell_requires_builtin_local_backend():
+    class CustomShell(shell_module.ShellOperation):
+        pass
+
+    operation = Mock(mode=OperationMode.SANDBOX)
+    assert not supports_managed_shell(operation)
+    operation.shell.assert_not_called()
+
+    operation.mode = OperationMode.LOCAL
+    config = LocalWorkConfig()
+    operation.shell.return_value = CustomShell("shell", OperationMode.LOCAL, "custom", config)
+    assert not supports_managed_shell(operation)
+    operation.shell.return_value = shell_module.ShellOperation("shell", OperationMode.LOCAL, "local", config)
+    assert supports_managed_shell(operation)
 
 
 @pytest.fixture
@@ -171,6 +190,56 @@ def spawn_runtime(registry, monkeypatch):
         yield shell, process, owner
     finally:
         registry_module.reset_shell_session_id(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [False, True])
+async def test_managed_launcher_attaches_before_host_resume(registry, spawn_runtime, monkeypatch, denied):
+    shell, process, owner = spawn_runtime
+    monkeypatch.setattr(shell_module, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    run = ManagedShellRun(4000)
+
+    async def launch(factory, *args, **options):
+        child = await factory(*args, **options)
+        owner.attach.assert_called_once_with(child.pid)
+        owner.start.assert_not_called()
+        assert not registry._pending and not registry._processes and not registry._owners
+        if denied:
+            raise PermissionError("host denied startup")
+        return child
+
+    with managed_shell_scope(shell, run), bind_process_launcher(launch):
+        if denied:
+            with pytest.raises(PermissionError, match="host denied startup"):
+                await shell._create_subprocess("unused", ".", {})
+            owner.close.assert_called_once()
+            process.kill.assert_called_once()
+            process.wait.assert_awaited_once()
+            assert run.owner is None
+        else:
+            assert await shell._create_subprocess("unused", ".", {}) is process
+            owner.close.assert_not_called()
+            assert run.owner is owner
+    owner.start.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unmanaged_launcher_registers_before_host_resume(registry, spawn_runtime, monkeypatch):
+    shell, process, owner = spawn_runtime
+    monkeypatch.setattr(shell_module, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+
+    async def launch(factory, *args, **options):
+        child = await factory(*args, **options)
+        assert registry._processes["session"] == {child}
+        return child
+
+    with bind_process_launcher(launch):
+        assert await shell._create_subprocess("unused", ".", {}) is process
+    owner.attach.assert_not_called()
+    owner.start.assert_not_called()
+    assert not registry._pending
 
 
 @pytest.mark.asyncio

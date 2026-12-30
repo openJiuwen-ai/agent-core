@@ -302,7 +302,7 @@ async def _select_summary_aggregation(manager, *, root_task_id: str, leader: Org
 
 
 async def _create_claimed_child(manager, *, creator, parent_id: str, child_id: str, claim: bool = True):
-    await manager.create_task(
+    created = await manager.create_task(
         task_id=child_id,
         parent_task_id=parent_id,
         title=child_id,
@@ -310,8 +310,10 @@ async def _create_claimed_child(manager, *, creator, parent_id: str, child_id: s
         required_capabilities=["analysis"],
         created_by=creator,
     )
+    assert created.ok, created.reason
     if claim:
-        await manager.claim_task(task_id=child_id, team_id="team-b")
+        claimed = await manager.claim_task(task_id=child_id, team_id="team-b")
+        assert claimed.ok, claimed.reason
 
 
 def _capture_org_turns(runtime):
@@ -3379,6 +3381,39 @@ def test_claimed_root_prompt_distinguishes_aggregation_modes(active_organization
     assert "org_create_summary_execution" in prompt
     assert "Do not directly complete a SUMMARY_TEAM root" in prompt
     assert scheduled[0]["relay_source"] == "org_root_background"
+
+
+@pytest.mark.asyncio
+async def test_distributed_parent_notification_waits_for_a_reviewed_child(org_manager):
+    from openjiuwen.agent_teams.organization.runtime import _TeamNotificationState
+
+    pool, _ = org_manager
+    await pool.register_leader(team_id="team-a", leader_id="leader-a")
+    await pool.register_leader(team_id="team-b", leader_id="leader-b")
+    _, leader = _org1_creators()
+    assert (await pool.create_task(task_id="root", title="Root", description="Root",
+                                  required_capabilities=["analysis"], created_by=leader)).ok
+    assert (await pool.claim_task(task_id="root", team_id="team-a")).ok
+    await _select_hierarchical_aggregation(pool, root_task_id="root")
+    runtime = OrganizationRuntimeManager(SimpleNamespace())
+    runtime._distributed_org_teams["session-1", "org-1", "team-a"] = _TeamNotificationState(set())
+    scheduled = []
+    runtime._schedule_parent_ready_turn = lambda **kw: scheduled.append(kw["parent_task_id"])
+
+    async def scan():
+        await runtime._resume_parent_followups(manager=SimpleNamespace(organization_id="org-1", task_pool=pool),
+                                               team_id="team-a", session_id="session-1")
+
+    await scan()
+    assert not scheduled
+    await _create_claimed_child(pool, creator=leader, parent_id="root", child_id="child")
+    await scan()
+    assert not scheduled
+    assert (await pool.complete_task(task_id="child", team_id="team-b", output_abstract="Done")).ok
+    assert (await pool.review_task(task_id="child", reviewer_team_id="team-a",
+                                   review_status=OrgTaskReviewStatus.ACCEPTED)).ok
+    await scan()
+    assert scheduled == ["root"]
 
 
 @pytest.mark.asyncio

@@ -440,9 +440,9 @@ class StreamController:
 - **transient retry 在 forwarder 里就地消化，不再 raise**：`_handle_retry` 检出
   `task_failed` chunk（`[code] ...` 前缀，`_ERROR_CODE_PATTERN` 解析）后，若
   `code ∈ _RETRYABLE_ERROR_CODES`（当前 `{181001}`）且 `_retry_attempt <
-  _MAX_RETRY_ATTEMPTS`（10），就置 `_swallow_failed_round=True` 吞掉该 round 剩余
+  _MAX_RETRY_ATTEMPTS`（10），且不是直连模型的欠费或余额不足，就置 `_swallow_failed_round=True` 吞掉该 round 剩余
   chunk，并 `harness.send(_RETRY_QUERY)` 重驱一轮。**重试耗尽或非重试错误码 →
-  返回 False，让 `task_failed` chunk 原样流给消费者**——supervisor 模型下不再有
+  返回 False，让 `task_failed` chunk 原样流给消费者**。模型组仍由路由器判断是否切换。supervisor 模型下不再有
   "耗尽即 raise `build_error(...)`" 的路径。
 - `_forward_outputs` 整体包在 `except Exception` 里记 exception 日志；
   `CancelledError` 是 `BaseException`，不会被捕获，cancel 正常向上传播（`stop()`

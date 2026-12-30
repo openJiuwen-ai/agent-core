@@ -38,12 +38,16 @@ _DASHSCOPE_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 
 def _client_config(api_base: str = _OPENAI_BASE, **settings: Any) -> ModelClientConfig:
+    # These cases check how reasoning settings are translated, so reasoning replay is off: what a
+    # reasoning request asks for when it is on is tested in test_responses_reasoning_replay.py.
+    extensions = {"responses": {"reasoning_replay": "off"}, **settings.pop("extensions", {})}
     return ModelClientConfig(
         client_provider="OpenAI",
         api_key="sk-test",
         api_base=api_base,
         api_mode="responses",
         verify_ssl=False,
+        extensions=extensions,
         **settings,
     )
 
@@ -293,7 +297,8 @@ def test_max_completion_tokens_warning_only_when_an_output_limit_is_sent(login):
         (_OPENAI_BASE, "gpt-5.5", _OFF),
         (_OPENAI_BASE, "gpt-5-mini", None),
         (_OPENAI_BASE, "gpt-6-astra", None),
-        ("https://open.bigmodel.cn/api/paas/v4", "glm-5.3", None),
+        # GLM's Responses base: its Chat base /api/paas/v4 is refused in Responses mode.
+        ("https://open.bigmodel.cn/api/v1", "glm-5.3", None),
         (_DASHSCOPE_BASE, "glm-5.3", None),
         (_OPENROUTER_BASE, "z-ai/glm-5.3", None),
         ("https://api.moonshot.cn/v1", "kimi-k3", None),
@@ -356,7 +361,7 @@ def test_client_without_api_mode_uses_the_responses_rules_on_a_config_copy(provi
         messages="hello", tools=None, temperature=None, top_p=None, model=None, max_tokens=None, stop=None
     )
 
-    assert body["reasoning"] == {"effort": "high"}
+    assert body["reasoning"]["effort"] == "high"
     assert not {"thinking", "enable_thinking", "thinking_budget"} & body.keys()
     assert client.model_client_config.api_mode == LLMApiMode.Responses
     assert client_config.api_mode is None

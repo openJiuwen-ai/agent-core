@@ -1,5 +1,10 @@
 # Harness 文档入口已迁移
 
+新 F 直接平铺于仓库根 `.agents/agent-docs/feature-impl/`，使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）；存量 F 在对应迁移批次前保留原位置、编号和入口。现行建档遵循根 `AGENTS.md`，原有关系声明保持。
+
+受管 F 由 `.agents/agent-docs/feature-impl/INDEX.md` 导航，原稿通过迁移映射和固定 Git 版本追溯。业务目录中的 F 保留原路径、编号和阅读入口。
+
+
 本目录维护 Harness 的公共设计规约、特性记录和文档模板。本文规定文档组织与维护方式，
 也供模块文档目录显式引用；模块设计写入对应文档，代码行为以实现和测试为准。
 

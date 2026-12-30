@@ -19,6 +19,12 @@ from openjiuwen.core.sys_operation.config import (
 )
 from openjiuwen.core.common.exception.codes import StatusCode
 
+# jiuwenbox idle reclamation is owned by the Box reaper. Gateway idle eviction
+# must not delete these sandboxes: last_used_ts is not refreshed on provider-cache
+# hits, so a later isolation key creating a sandbox could otherwise delete an
+# in-use shared sandbox.
+_JIUWENBOX_GATEWAY_IDLE_SKIP_TYPES = frozenset({"jiuwenbox", "jiuwenbox-conch"})
+
 
 def _compute_container_config_hash(config):
     """Compute hash of container-level configuration fields."""
@@ -279,11 +285,16 @@ class SandboxGateway:
         idle_ttl = getattr(config.launcher_config, "idle_ttl_seconds", None)
         if idle_ttl is None:
             return
-        for record in await self._store.evict_expired(idle_ttl, now):
-            launcher = SandboxRegistry.create_launcher(record.launcher_type)
+        for key, record in await self._store.list_expired(idle_ttl, now):
+            if record.sandbox_type in _JIUWENBOX_GATEWAY_IDLE_SKIP_TYPES:
+                continue
+            removed = await self._store.hdel(key)
+            if removed is None:
+                continue
+            launcher = SandboxRegistry.create_launcher(removed.launcher_type)
             await launcher.delete(
-                record.sandbox_id or "",
-                base_url=record.base_url,
-                isolation_key=(record.metadata or {}).get("isolation_key"),
-                sandbox_type=record.sandbox_type,
+                removed.sandbox_id or "",
+                base_url=removed.base_url,
+                isolation_key=(removed.metadata or {}).get("isolation_key"),
+                sandbox_type=removed.sandbox_type,
             )

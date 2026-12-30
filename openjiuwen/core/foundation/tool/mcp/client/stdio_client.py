@@ -134,7 +134,7 @@ class StdioClient(McpClient):
         try:
             actual_timeout = self._resolve_timeout(timeout)
             async with asyncio.timeout(actual_timeout):
-                tools_response = await self._session.list_tools()
+                tools = await self._list_all_tools(self._session)
             tools_list = [
                 McpToolCard(
                     name=tool.name,
@@ -143,7 +143,7 @@ class StdioClient(McpClient):
                     input_params=getattr(tool, "inputSchema", {}),
                     annotations=mcp_tool_annotations(tool),
                 )
-                for tool in tools_response.tools
+                for tool in tools
             ]
             logger.info(f"Retrieved {len(tools_list)} tools from Stdio server")
             return tools_list

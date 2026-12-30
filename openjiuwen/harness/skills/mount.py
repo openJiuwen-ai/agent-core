@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,11 +17,20 @@ if TYPE_CHECKING:
     from openjiuwen.harness.rails.skills.skill_use_rail import SkillUseRail
 
 
+_FRONT_MATTER_FENCE = re.compile(r"^---[ \t]*\r?$", re.MULTILINE)
+
+
+def starts_skill_front_matter(text: str) -> bool:
+    """Recognize the opening line even when a bounded read omits the closing fence."""
+    return _FRONT_MATTER_FENCE.match(text.removeprefix("\ufeff")) is not None
+
+
 def split_skill_front_matter(text: str) -> tuple[dict, str] | None:
     """Parse the native SKILL.md frontmatter format without reading its body."""
-    if not text.startswith("---"):
+    if not starts_skill_front_matter(text):
         return None
-    parts = text.split("---", 2)
+    # Only unindented fence lines delimit YAML. A scalar may itself contain "---".
+    parts = _FRONT_MATTER_FENCE.split(text.removeprefix("\ufeff"), maxsplit=2)
     if len(parts) < 3:
         return None
     _, yaml_block, body = parts

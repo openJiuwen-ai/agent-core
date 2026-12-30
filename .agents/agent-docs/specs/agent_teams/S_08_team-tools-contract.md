@@ -233,8 +233,8 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     的全部活跃行）校验，命中即拒绝（`exclude_task_id` 放行幂等 re-claim / re-assign / re-start
     同一任务）；`UpdateTaskTool` 的校验落在改派**之前**，
     拒绝时原任务与当前 owner 均不受扰动。改派已有 owner 的任务走
-    `TeamTaskManager.reassign`——DAO 层**原子 CAS 交换 assignee**，`SET` 只动 assignee，
-    因此**任务保持原状态、不经 PENDING**。可改派状态集是 `TASK_REASSIGNABLE_STATUSES`
+    `TeamTaskManager.reassign`——DAO 层**原子 CAS 交换 assignee**。执行中的任务转为归新负责人所有的 `PENDING`，
+    由新负责人领取或由调度器开工。其他可改派任务维持原状态。可改派状态集是 `TASK_REASSIGNABLE_STATUSES`
     = {`PENDING`, `BLOCKED`, `IN_PROGRESS`}（`schema/status.py`）：前两个是"有主但没开工"
     （调度模式的常驻态、以及创建时预指派的自主任务），交接不丢任何在途工作，是**最安全**
     的改派时机（例外：有未终态子任务的 `BLOCKED` 父任务已做了一半，`reassign` 拒绝，见不变量 30）；`IN_PROGRESS` 代价是原 owner 的在途推理，由 `TASK_REVOKED` 让它停手。

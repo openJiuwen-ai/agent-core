@@ -174,6 +174,12 @@ WARNING），只有 tool 事件才真中断。
 4. 有几个 rail 存在但**没从 `rails/__init__.py` 导出**（`ToolCallResilienceRail`、
    `ContextProcessorRail`、`ContextAssembleRail`、各决策类型），要走子模块路径 import。
    `__init__.py` 顶部的 `# fmt: off` / `# ruff: noqa: I001` 是刻意的，import 顺序手排过。
+5. **有状态 rail 被 subagent spec 复用时必须实现 `fork_for_agent`**。`create_subagent`
+   只在 rail 提供该方法时复制实例；否则父子共享扫描缓存、pending refresh 和 prompt
+   builder。`SkillUseRail` / `PackageSkillRail` / `AgentObservabilityRail` 是现有范本。
+   子类若增加构造依赖（如 `TeamSkillUseRail.visibility_provider`），必须覆盖 fork 并返回
+   同类型实例。见 S_04 不变量 20 与
+   `B_20261221_1642_skill-refresh-shared-subagent-rail`。
 
 ## Skill 发现：谁负责找到哪一层
 

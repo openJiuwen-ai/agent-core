@@ -330,7 +330,7 @@ class Trajectory:
 | `context.window.commit`、`compaction.completed` | 不匹配 → **不捕获** | None |
 | run root `agent.{mode}.{sid}` | agent（按名字） | agent |
 
-`2105c5e1c` 把分类改为以 `gen_ai.operation.name` 优先。起因是 `e305880af` 把 span 名改成 `chat {model}` / `execute_tool {tool}` 之后，LLM 与工具 span 在投影中**静默消失**。
+`2105c5e1c` 把分类改为以 `gen_ai.operation.name` 优先。起因是 `e305880af` 把 span 名改成 `chat {model}` / [`execute_tool {tool}`](../../../feature-impl/F_20260903_genai-semconv-tool-spans.md) 之后，LLM 与工具 span 在投影中**静默消失**。
 
 #### 4.3.3 属性到投影字段的映射
 

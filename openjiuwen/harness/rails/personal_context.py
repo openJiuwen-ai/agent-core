@@ -36,7 +36,7 @@ _READ_TOOL_NAME = "pcs_read"
 _CONFIG_FILENAME = "personal_context.yaml"
 _MAX_CONFIG_BYTES = 4 * 1024 * 1024
 _MAX_DESCRIPTION_CHARS = 3000
-_TRUNCATION_NOTICE = "本次仅载入前 3000 个字符；根说明文件更大，请按 description_path 继续读取。"
+_MAX_DESCRIPTION_COUNT_BYTES = 2 * 1024 * 1024
 
 
 def _warn(operation: str, exc: BaseException | None = None) -> None:
@@ -121,13 +121,15 @@ def _messages_are_contiguous(messages: list[Any]) -> bool:
 
 
 def _read_description(path: Path) -> tuple[str, int] | None:
-    """Read a regular UTF-8 description file, retaining one extra char for truncation detection."""
+    """Count bounded descriptions and retain prefix access to larger legacy files."""
 
     path_stat = path.stat()
     if not stat.S_ISREG(path_stat.st_mode) or path.is_symlink():
         raise OSError("description path is not a regular file")
+    read_chars = (_MAX_DESCRIPTION_CHARS + 1 if path_stat.st_size > _MAX_DESCRIPTION_COUNT_BYTES
+                  else _MAX_DESCRIPTION_COUNT_BYTES + 1)
     with path.open("r", encoding="utf-8", errors="strict") as file:
-        content = file.read(_MAX_DESCRIPTION_CHARS + 1)
+        content = file.read(read_chars)
     if not content.strip():
         return None
     return content, path_stat.st_size
@@ -145,7 +147,17 @@ def _render_content(
     truncated = len(description) > _MAX_DESCRIPTION_CHARS
     body = description[:_MAX_DESCRIPTION_CHARS] if truncated else description
     if truncated:
-        body = f"{body}\n\n[{_TRUNCATION_NOTICE}]"
+        offset = body.count("\n")
+        if description_size_bytes > _MAX_DESCRIPTION_COUNT_BYTES:
+            total = f"根说明文件共 {description_size_bytes} 字节"
+            continuation = f'read_file(file_path="{description_path.as_posix()}", offset={offset}, limit=200)'
+        else:
+            total = f"根说明共 {len(description)} 字符"
+            continuation = f'pcs_read(file_path="description.md", offset={offset}, limit=200)'
+        body += (
+            f"\n\n[{total}，当前显示第 1 至 {len(body)} 字符，内容已截断。"
+            f"继续读取请调用 {continuation}，offset 按行计算。]"
+        )
     return (
         "# 主动上下文\n\n"
         "这是当前模型调用的临时运行时附件，不是新的用户请求；仅在与当前任务相关时使用。\n\n"
@@ -244,12 +256,21 @@ class PersonalContextRail(DeepAgentRail):
                     "Read a published PersonalContext Markdown page by its path relative to context_root, "
                     "including paths returned by pcs_search. Prefer this tool for PCS reads so successful "
                     "body reads update last-use time for capacity eviction. Navigation reads do not renew bodies. "
-                    "Existing file tools and Bash remain allowed. Maximum page size is 2 MiB."
+                    "Delegates to read_file. file_path (or legacy path) is relative to context_root; "
+                    "offset skips lines, limit caps lines, omitted limit uses read_file defaults. "
+                    "Use a search hit's offset to read near a match. A truncated knowledge page has an original "
+                    "source entry; consult that source when the saved excerpt is insufficient. "
+                    "Maximum page size is 2 MiB."
                 ),
                 input_params={
                     "type": "object",
-                    "properties": {"path": {"type": "string", "description": "Relative POSIX Markdown path."}},
-                    "required": ["path"], "additionalProperties": False,
+                    "properties": {
+                        "file_path": {"type": "string", "description": "Relative POSIX Markdown path."},
+                        "path": {"type": "string", "description": "Legacy alias for file_path."},
+                        "offset": {"type": "integer", "minimum": 0, "description": "Lines to skip, default 0."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines to return."},
+                    },
+                    "additionalProperties": False,
                 },
                 exposure="direct", idempotent=True,
             )
@@ -259,9 +280,18 @@ class PersonalContextRail(DeepAgentRail):
         except Exception as exc:
             _warn("sync read tool", exc)
 
-    async def _read(self, path: str, *, tool_card: ToolCard) -> dict[str, object]:
-        from openjiuwen.harness.personal_context.context_usage import read_with_usage
+    async def _read(
+        self, path: str | None = None, *, tool_card: ToolCard,
+        file_path: str | None = None, offset: int = 0, limit: int | None = None,
+    ) -> dict[str, object]:
+        from openjiuwen.core.session import get_current_session
+        from openjiuwen.harness.personal_context.agent_support import _make_sys_operation
+        from openjiuwen.harness.personal_context.context_graph import context_page_path, read_context_graph_page
+        from openjiuwen.harness.personal_context.context_pipeline import _assert_path_chain_no_symlinks
+        from openjiuwen.harness.personal_context.context_usage import record_read
+        from openjiuwen.harness.personal_context.path_safety import assert_existing_chain_is_plain
         from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
+        from openjiuwen.harness.tools.filesystem import ReadFileTool
 
         cancelled = threading.Event()
 
@@ -272,7 +302,60 @@ class PersonalContextRail(DeepAgentRail):
             )
 
         try:
-            result = await asyncio.to_thread(read_with_usage, self._home, path, allowed=allowed)
+            conflicting_paths = path is not None and file_path is not None and path != file_path
+            if not allowed() or conflicting_paths:
+                raise build_error(StatusCode.CONTEXT_PROACTIVE_STATE_INVALID, error_msg="PCS read is unavailable")
+            relative = file_path if file_path is not None else path
+            if not isinstance(relative, str) or ":" in relative:
+                raise build_error(StatusCode.CONTEXT_PROACTIVE_STATE_INVALID, error_msg="file_path must be relative")
+            await asyncio.to_thread(_assert_path_chain_no_symlinks, self._context_root)
+            target = await asyncio.to_thread(context_page_path, self._home, f"page:{relative}")
+            await asyncio.to_thread(assert_existing_chain_is_plain, target, stop=self._context_root)
+            expected = await asyncio.to_thread(target.stat)
+            reader = ReadFileTool(_make_sys_operation(self._context_root), "en")
+            inputs = {"file_path": str(target)}
+            if offset is not None:
+                inputs["offset"] = offset
+            if limit is not None:
+                inputs["limit"] = limit
+            output = await reader.invoke(inputs)
+            result = {"path": relative, "success": output.success}
+            if not output.success:
+                result["error"] = output.error
+            else:
+                # read_file owns the window and its limits. Keep raw Markdown and
+                # the full-page H1 for existing programmatic consumers, separately
+                # from its numbered model presentation.
+                page = await asyncio.to_thread(read_context_graph_page, self._home, f"page:{relative}")
+                current = await asyncio.to_thread(target.stat)
+
+                def identity(value):
+                    return value.st_dev, value.st_ino, value.st_mtime_ns, value.st_size
+
+                if identity(current) != identity(expected):
+                    raise build_error(StatusCode.CONTEXT_PROACTIVE_STATE_INVALID,
+                                      error_msg="PCS page changed during reading; retry the read")
+                data = dict(output.data)
+                presentation = data.pop("content", "")
+                start = int(data.get("start_line", 1)) - 1
+                count = int(data.get("line_count", 0))
+                markdown = "".join(page["markdown"].splitlines(keepends=True)[start:start + count]) if count else ""
+                result.update({**data, "file_path": relative, "node_id": page["node_id"], "title": page["title"],
+                               "markdown": markdown})
+                if not count:
+                    result["content"] = presentation
+                if count:
+                    try:
+                        session = get_current_session()
+                        session_id = getattr(session, "session_id", None)
+                        if callable(session_id):
+                            session_id = session_id()
+                        await asyncio.to_thread(
+                            record_read, self._home, relative, allowed=allowed, markdown=page["markdown"],
+                            session_id=session_id if isinstance(session_id, str) else None, expected=current,
+                        )
+                    except Exception as exc:
+                        _warn("record read", exc)
             if (
                 not await asyncio.to_thread(_agent_use_enabled, self._config_path)
                 or not self._owns_read_tool(tool_card)

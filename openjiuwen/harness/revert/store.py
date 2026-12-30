@@ -124,25 +124,46 @@ class RevertStore:
     # --------------------------------------------------------------------- notes
 
     async def add_note(self, session_id: str, note: str, note_id: str | None = None) -> None:
-        """Queue a note for the model; ``note_id`` marks it in the context, by default a digest of the text."""
-        notes = await self.pending_notes(session_id)
-        entries = [{"id": nid, "text": text} for nid, text in [*notes, (note_id or _note_id(note), note)]]
-        await self._kv.set(f"{self._session(session_id)}:notes", json.dumps(entries, ensure_ascii=False))
+        """Queue a note for the model; ``note_id`` marks it in the context, by default a digest of the text.
+
+        Each note lands on its own key (sequence-allocated like ops and rounds), so
+        concurrent writers never overwrite each other through a whole-list rewrite.
+        """
+        seq = await self._next(f"{self._session(session_id)}:note_seq")
+        entry = {"id": note_id or _note_id(note), "text": note}
+        await self._kv.set(f"{self._session(session_id)}:note:{seq:012d}", json.dumps(entry, ensure_ascii=False))
 
     async def pending_notes(self, session_id: str) -> list[tuple[str, str]]:
         """Notes not yet saved in the session's context, oldest first, as ``(id, text)``. Reading keeps them."""
-        raw = json.loads(_text(await self._kv.get(f"{self._session(session_id)}:notes")) or "[]")
-        return [(entry["id"], entry["text"]) if isinstance(entry, dict) else (_note_id(entry), entry)
-                for entry in raw]
+        # Layout before per-note keys: one list value per session, where concurrent
+        # writers overwrote each other. Those notes are strictly older than any
+        # per-note key, so they come first to keep the oldest-first contract.
+        entries: list[tuple[str, str]] = []
+        legacy = json.loads(_text(await self._kv.get(f"{self._session(session_id)}:notes")) or "[]")
+        entries.extend((entry["id"], entry["text"]) if isinstance(entry, dict) else (_note_id(entry), entry)
+                       for entry in legacy)
+        raw_map = await self._kv.get_by_prefix(f"{self._session(session_id)}:note:")
+        for _key, value in sorted(raw_map.items()):
+            entry = json.loads(_text(value))
+            entries.append((entry["id"], entry["text"]))
+        return entries
 
     async def ack_notes(self, session_id: str, note_ids: set[str]) -> None:
         """Drop the notes now saved in the session's context; notes queued since stay."""
-        key = f"{self._session(session_id)}:notes"
-        left = [{"id": nid, "text": text} for nid, text in await self.pending_notes(session_id) if nid not in note_ids]
-        if left:
-            await self._kv.set(key, json.dumps(left, ensure_ascii=False))
-        else:
-            await self._kv.delete(key)
+        raw_map = await self._kv.get_by_prefix(f"{self._session(session_id)}:note:")
+        for key, value in raw_map.items():
+            entry = json.loads(_text(value))
+            if entry["id"] in note_ids:
+                await self._kv.delete(key)
+        legacy_key = f"{self._session(session_id)}:notes"
+        legacy = json.loads(_text(await self._kv.get(legacy_key)) or "[]")
+        if legacy:
+            left = [entry for entry in legacy
+                    if (entry["id"] if isinstance(entry, dict) else _note_id(entry)) not in note_ids]
+            if left:
+                await self._kv.set(legacy_key, json.dumps(left, ensure_ascii=False))
+            else:
+                await self._kv.delete(legacy_key)
 
     # --------------------------------------------------------------------- plans
 

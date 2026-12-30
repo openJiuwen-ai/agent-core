@@ -32,7 +32,97 @@ from openjiuwen.core.graph.pregel.router import (
     ConditionalRouter,
     StaticRouter,
 )
+from openjiuwen.core.graph.store.inmemory import InMemoryStore
 from openjiuwen.core.session.checkpointer import CheckpointerFactory
+
+
+@pytest.mark.asyncio
+async def test_node_cancellation_stops_sibling_and_resumes_only_pending_nodes():
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    calls = []
+
+    async def cancel_once():
+        calls.append("cancel")
+        if calls.count("cancel") == 1:
+            await started.wait()
+            raise asyncio.CancelledError("node stopped")
+
+    async def sibling():
+        calls.append("sibling")
+        if calls.count("sibling") == 1:
+            started.set()
+            try:
+                # Bound the blocked node only, excluding graph initialization.
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
+            finally:
+                stopped.set()
+
+    nodes = {
+        "start": PregelNode("start", lambda: calls.append("start"), [StaticRouter(["cancel", "sibling", "fast"])]),
+        "cancel": PregelNode("cancel", cancel_once, []),
+        "sibling": PregelNode("sibling", sibling, []),
+        "fast": PregelNode("fast", lambda: calls.append("fast"), [StaticRouter(["end"])]),
+        "end": PregelNode("end", lambda: calls.append("end"), []),
+    }
+    store = InMemoryStore()
+    graph = Pregel(nodes, [TriggerChannel(name) for name in nodes], initial="start", store=store)
+    config = PregelConfig(session_id="session", ns="graph")
+
+    with pytest.raises(asyncio.CancelledError, match="node stopped"):
+        await graph.run(config)
+
+    assert stopped.is_set()
+    assert "end" not in calls
+    state = await store.get("session", "graph")
+    assert state is not None and state.is_resumable()
+    assert set(state.pending_node) == {"cancel", "sibling"}
+    assert all(isinstance(node.exception[0], asyncio.CancelledError) for node in state.pending_node.values())
+    assert [message.target for message in state.pending_buffer] == ["end"]
+
+    await graph.run(config)
+    assert sorted(calls) == ["cancel", "cancel", "end", "fast", "sibling", "sibling", "start"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_graph_cleans_up_without_creating_a_checkpoint():
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def block():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    store = InMemoryStore()
+    nodes = {"start": PregelNode("start", block, [])}
+    graph = Pregel(nodes, [TriggerChannel("start")], initial="start", store=store)
+    execution = asyncio.create_task(graph.run(PregelConfig(session_id="session", ns="graph")))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=30)
+    finally:
+        execution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await execution
+
+    assert stopped.is_set()
+    assert await store.get("session", "graph") is None
+
+
+@pytest.mark.asyncio
+async def test_node_cancellation_survives_checkpoint_write_failure():
+    async def cancel():
+        raise asyncio.CancelledError("node stopped")
+
+    store = InMemoryStore()
+    nodes = {"start": PregelNode("start", cancel, [])}
+    graph = Pregel(nodes, [TriggerChannel("start")], initial="start", store=store)
+    with patch.object(store, "save", side_effect=OSError("unavailable")) as save:
+        with pytest.raises(asyncio.CancelledError, match="node stopped"):
+            await graph.run(PregelConfig(session_id="session", ns="graph"))
+        save.assert_awaited_once()
 
 
 @pytest.mark.asyncio

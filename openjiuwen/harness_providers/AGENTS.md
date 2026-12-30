@@ -37,10 +37,10 @@ The provider card names are `deepagent`, `native_v2`, `claude-code`, `codex`, `d
 its implementation stays in the team package and reuses NativeHarness manifest construction.
 
 Design records: spec `.agents/agent-docs/specs/harness/S_19_harness-providers.md`, feature
-`.agents/agent-docs/features/harness/F_03_harness-providers-and-manifest-factory.md`, third-party
-provider packages `.agents/agent-docs/features/harness/F_07_third-party-harness-provider-packages.md`, team wiring
+`.agents/agent-docs/feature-impl/F_20260909_harness-providers-and-manifest-factory.md`, third-party
+provider packages `.agents/agent-docs/feature-impl/F_20261010_third-party-harness-provider-packages.md`, team wiring
 `.agents/agent-docs/specs/agent_teams/S_27_external-harness-member-runtime.md` and
-`.agents/agent-docs/features/agent_teams/F_96_protocol-harness-providers-and-member-migration.md`.
+`.agents/agent-docs/feature-impl/F_20260909_protocol-harness-providers-and-member-migration.md`.
 
 ## Invariants
 

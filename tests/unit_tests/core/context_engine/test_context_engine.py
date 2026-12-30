@@ -150,6 +150,19 @@ class TestContextEngine:
         assert ctx1 is ctx2
 
     @pytest.mark.asyncio
+    async def test_create_context_with_history_when_other_state_saved(self, engine, session):
+        """A session that already persisted another context has no entry for the new one."""
+        await engine.create_context(context_id="ctx_a", session=session)
+        await engine.save_contexts(session)
+
+        context = await engine.create_context(
+            context_id="ctx_b", session=session, history_messages=[UserMessage(content="hi")]
+        )
+
+        assert context.context_id() == "ctx_b"
+        assert [message.content for message in context.get_messages()] == ["hi"]
+
+    @pytest.mark.asyncio
     async def test_save_contexts_partial_save_keeps_other_contexts(self, engine, session):
         await engine.create_context(
             context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
@@ -1376,3 +1389,52 @@ class TestContextEngine:
 
         engine.update_model_context(model_name="model-b", context_window_tokens=262144)
         assert context.context_window_tokens() == 65536
+
+
+class TestProcessorRegistry:
+    def test_re_register_warns_and_replaces(self, monkeypatch):
+        warnings = []
+        monkeypatch.setattr(
+            "openjiuwen.core.context_engine.context_engine.context_engine_logger",
+            type("_Logger", (), {"warning": staticmethod(lambda *args, **kwargs: warnings.append(args))})(),
+        )
+
+        class First:
+            @staticmethod
+            def processor_type():
+                return "re_register_demo"
+
+        class Second:
+            @staticmethod
+            def processor_type():
+                return "re_register_demo"
+
+        ContextEngine.register_processor()(First)
+        try:
+            ContextEngine.register_processor()(Second)
+
+            assert ContextEngine._PROCESSOR_MAP["re_register_demo"] is Second
+            assert len(warnings) == 1
+            assert warnings[0][2:] == ("First", "Second")
+        finally:
+            ContextEngine._PROCESSOR_MAP.pop("re_register_demo", None)
+
+    def test_registering_same_class_twice_does_not_warn(self, monkeypatch):
+        warnings = []
+        monkeypatch.setattr(
+            "openjiuwen.core.context_engine.context_engine.context_engine_logger",
+            type("_Logger", (), {"warning": staticmethod(lambda *args, **kwargs: warnings.append(args))})(),
+        )
+
+        class Only:
+            @staticmethod
+            def processor_type():
+                return "re_register_same_demo"
+
+        try:
+            ContextEngine.register_processor()(Only)
+            ContextEngine.register_processor()(Only)
+
+            assert warnings == []
+        finally:
+            ContextEngine._PROCESSOR_MAP.pop("re_register_same_demo", None)

@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from openjiuwen.symphony import OrchestrationConfig, OrchestrationService, PlanningContext, SymphonyGraphEngine
+from openjiuwen.symphony import (
+    OrchestrationConfig, OrchestrationService, PlanningContext, PreparedRoute, RoutingExperience, SymphonyGraphEngine,
+)
 from openjiuwen.symphony.orchestration.artifacts import GraphArtifacts
 from openjiuwen.symphony.orchestration.routing import route_task
 
@@ -53,6 +55,133 @@ class _Model:
 def _service(tmp_path, model):
     return OrchestrationService(graph_artifact_root=tmp_path / "graph", capability_provider=[], model=model,
                                 config=OrchestrationConfig(enabled=True))
+
+
+def _experience(identifier="report", **overrides):
+    return RoutingExperience.model_validate({
+        "id": identifier, "description": "Read and report", "members": ["read", "write"],
+        "when_to_use": "Prepare a report", "do_not_use": "Reading only",
+        "required_inputs": "Source material", "final_output": "A report", "side_effects": "Write file",
+        **overrides,
+    })
+
+
+@pytest.mark.asyncio
+async def test_auto_selects_one_experience_without_graph_or_duplicate_roots(tmp_path):
+    model = _Model({"strategy": "compose_experience", "experience_id": "summary", "reason": "Exact match"})
+    engine = SymphonyGraphEngine(_service(tmp_path, model), unavailable_reason="No graph")
+    context = _context(
+        skills=[{"id": key} for key in ("read", "write", "report", "summary")],
+        required_skill_ids=["write"], allow_experts=False,
+        experiences=[_experience(), _experience("summary", final_output="A short summary")],
+    )
+    result = await engine.plan("Summarize the supplied text", context=context, defer_planning=True)
+    assert len(model.requests) == 1
+    catalog = model.requests[0]["context"]
+    assert [item["id"] for item in catalog["skills"]] == ["write", "read"]  # Required Skills first.
+    assert [item["id"] for item in catalog["experiences"]] == ["report", "summary"]
+    assert "single_expert" not in model.system_prompts[0]
+    assert "compose_experience" in model.system_prompts[0]
+    route = result["execution_route"]
+    assert route["experience_id"] == "summary" and not route["requires_planning"]
+    assert route["strategy"] == "compose_experience" and not route["skill_ids"]
+    assert result.prepared_route is None
+    assert "planned_graph" not in result and not (tmp_path / "graph").exists()
+
+
+@pytest.mark.parametrize("options, changes", [
+    ({"candidate_ids": []}, {}),
+    ({"candidate_ids": ["read", "write"]}, {}),
+    ({"disabled_capability_ids": ["report"]}, {}),
+    ({"disabled_capability_ids": ["write"]}, {}),
+    ({}, {"skills": [{"id": "read"}]}),
+    ({}, {"experiences": [_experience(do_not_use="x" * 5000)]}),
+])
+@pytest.mark.asyncio
+async def test_ineligible_experience_keeps_original_prompt_and_output(tmp_path, options, changes):
+    model = _Model({"strategy": "direct_answer", "reason": "Already known"})
+    view = _context(**{"experiences": [_experience()], **changes})
+    plan = await _service(tmp_path, model).plan("Explain", context=view, **options)
+    assert "compose_experience" not in model.system_prompts[0]
+    assert "experiences" not in model.requests[0]["context"]
+    assert "experience_id" not in plan["execution_route"]
+
+
+@pytest.mark.parametrize("change", [
+    {"experience_id": "unknown"}, {"experience_id": None}, {"skill_ids": ["read"]},
+    {"missing_inputs": ["source"]}, {"strategy": "direct_answer"},
+])
+@pytest.mark.asyncio
+async def test_experience_must_be_eligible_complete_and_exclusive(tmp_path, change):
+    model = _Model({"strategy": "compose_experience", "experience_id": "report", "reason": "Exact", **change})
+    with pytest.raises(ValueError, match="invalid decision"):
+        await _service(tmp_path, model).plan("Prepare report", context=_context(experiences=[_experience()]))
+    assert len(model.requests) == 2
+    assert "validation_feedback" in model.requests[1]
+
+
+@pytest.mark.asyncio
+async def test_experience_cap_and_expert_requirement(tmp_path):
+    many = [_experience(f"report-{i}") for i in range(14)]
+    model = _Model({"strategy": "compose_experience", "experience_id": "report-12", "reason": "Unavailable"})
+    with pytest.raises(ValueError, match="invalid decision"):
+        await _service(tmp_path, model).plan("Report", context=_context(experiences=many))
+    assert len(model.requests[0]["context"]["experiences"]) == 12
+    with pytest.raises(ValueError, match="invalid decision"):
+        await _service(tmp_path, model).plan("Report", context=_context(
+            experiences=many, required_expert_ids=["reviewer"],
+        ))
+    assert "experiences" not in model.requests[-1]["context"]
+
+
+@pytest.mark.asyncio
+async def test_deferred_expert_plan_reuses_private_decision_and_accepts_new_inputs(tmp_path):
+    model = _Model({"strategy": "single_expert", "reason": "Review"})
+    engine = SymphonyGraphEngine(_service(tmp_path, model), unavailable_reason="No graph")
+    first = await engine.plan("Review", context=_context(experiences=[_experience()]), defer_planning=True)
+    assert set(first.to_dict()) == {"execution_route"}
+    assert first["execution_route"]["requires_planning"]
+    assert len(model.requests) == 1 and isinstance(first.prepared_route, PreparedRoute)
+    first["execution_route"]["strategy"] = "direct_answer"
+    events = []
+    material = {"kind": "text", "name": "note", "value": "New material"}
+    result = await engine.plan("Review", context=_context(), prepared_route=first.prepared_route,
+                               progress=events.append, inputs=[material])
+    assert events[0].event == "route_reused"
+    assert len(model.requests) == 2
+    assert result["planning_inputs"] == [material]
+    assert result["planned_graph"]["graph"]["metadata"]["plan_kind"] == "expert_tasks"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [
+    {"query": "Different task"}, {"context": _context(request_id="other")},
+    {"context": _context(allow_experts=False)}, {"candidate_ids": ["read"]},
+    {"context": _context(experiences=[_experience("other")])},
+    {"inputs": [{"kind": "text", "name": "file", "value": "changed"}]},
+])
+async def test_deferred_route_reclassifies_changed_scope(tmp_path, changes):
+    model = _Model({"strategy": "direct_answer", "reason": "Known"})
+    service = _service(tmp_path, model)
+    args = dict(query="Explain", context=_context(), inputs=[{"kind": "text", "name": "file", "value": "old"}])
+    first = await service.plan(**args, defer_planning=True)
+    await service.plan(**{**args, **changes}, prepared_route=first.prepared_route)
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_deferred_reconsideration_budget_survives_resume(tmp_path):
+    model = _Model({"strategy": "direct_answer", "reason": "Known"})
+    service = _service(tmp_path, model)
+    first = await service.plan("Explain", context=_context(reconsiderations=1), defer_planning=True)
+    result = await service.plan("Explain", context=_context(), prepared_route=first.prepared_route)
+    assert result["execution_route"]["reconsiderations"] == 1
+    assert len(model.requests) == 1
+    with pytest.raises(ValueError, match="PreparedRoute"):
+        await service.plan("Explain", context=_context(), prepared_route=first.to_dict())
+    for kind in ("skill", "expert"):
+        with pytest.raises(ValueError, match="type=auto"):
+            await service.plan("Explain", type=kind, defer_planning=True)
 
 
 @pytest.mark.asyncio
@@ -120,7 +249,8 @@ async def test_single_expert_overflow_reconsiders_multi_expert_only_once(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_skill_workflow_prepares_graph_after_routing_and_filters_visibility(tmp_path, monkeypatch):
+@pytest.mark.parametrize("defer", [False, True])
+async def test_skill_workflow_prepares_graph_after_routing_and_filters_visibility(tmp_path, monkeypatch, defer):
     model = _Model({"strategy": "capability_workflow", "reason": "Two Skills", "skill_ids": ["read", "write"]})
     service = _service(tmp_path, model)
     engine = SymphonyGraphEngine(service)
@@ -136,10 +266,19 @@ async def test_skill_workflow_prepares_graph_after_routing_and_filters_visibilit
         assert len(model.requests) == 1
         prepared.append(True)
 
-    result = await engine.plan(
-        "Read then write", ["read", "write"],
-        context=_context(skills=[{"id": key} for key in ["read", "write", "hidden"]]), prepare_skill_graph=prepare,
-    )
+    context = _context(skills=[{"id": key} for key in ["read", "write", "hidden"]])
+    candidates = ["read", "write"]
+    snapshot = None
+    if defer:
+        first = await engine.plan(
+            "Read then write", [*candidates, "report"], prepare_skill_graph=prepare, defer_planning=True,
+            context=context.model_copy(update={"experiences": [_experience()]}),
+        )
+        assert "planned_graph" not in first and not prepared
+        assert model.requests[0]["context"]["experiences"][0]["id"] == "report"
+        snapshot = first.prepared_route
+    result = await engine.plan("Read then write", candidates, context=context, prepare_skill_graph=prepare,
+                               prepared_route=snapshot)
     assert prepared == [True]
     assert result["execution_route"]["strategy"] == "capability_workflow"
     assert {item["id"] for item in model.requests[-1]["skills"]} == {"read", "write"}

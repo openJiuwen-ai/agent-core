@@ -373,6 +373,41 @@ async def test_handle_retry_swallows_and_redrives_retryable_failure() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.level1
+@pytest.mark.parametrize(
+    "reason",
+    ["APIStatusError: Error code: 402", "Error code: 429 - insufficient_quota", "模型欠费，余额不足"],
+)
+async def test_forward_outputs_delivers_billing_error_without_redrive(reason: str) -> None:
+    failed = _task_failed_chunk(f"[181001] model call failed, reason: {reason}")
+    runtime = _FakeRuntime([failed])
+    sc = _make_controller(runtime)
+    sc.stream_queue = asyncio.Queue()
+
+    await sc._forward_outputs()
+
+    assert runtime.sent == []
+    assert sc._retry_attempt == 0
+    assert sc.stream_queue.get_nowait().payload == failed.payload
+    assert sc.stream_queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_handle_retry_preserves_switchable_model_group() -> None:
+    runtime = _FakeRuntime()
+    sc = _make_controller(runtime)
+    sc._model_group_label_getter = lambda: "test-group"
+
+    consumed = await sc._handle_retry(_task_failed_chunk(
+        "[181001] The first model failed (HTTP 402). Switching to another model in the group."
+    ))
+
+    assert consumed is True
+    assert runtime.sent == [(_RETRY_QUERY, False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
 async def test_handle_retry_forwards_non_retryable_failure() -> None:
     """A non-retryable task_failed falls through so the consumer sees the error."""
     runtime = _FakeRuntime()

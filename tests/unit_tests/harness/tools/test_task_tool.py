@@ -703,6 +703,7 @@ class TestTaskTool(unittest.IsolatedAsyncioTestCase):
                 {
                     "subagent_type": "browser_agent",
                     "task_description": "Try the whole Taobao search again with another selector",
+                    "resume_task_id": first.data["resume_task_id"],
                     "browser_capabilities": [],
                 },
                 session=session,
@@ -711,6 +712,7 @@ class TestTaskTool(unittest.IsolatedAsyncioTestCase):
                 {
                     "subagent_type": "browser_agent",
                     "task_description": "Verify everything one more time",
+                    "resume_task_id": first.data["resume_task_id"],
                     "browser_capabilities": [],
                 },
                 session=session,

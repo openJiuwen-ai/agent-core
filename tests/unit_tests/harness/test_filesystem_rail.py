@@ -13,8 +13,10 @@ from openjiuwen.core.sys_operation import (
     OperationMode,
     SysOperationCard,
 )
-from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.rails import _multimodal as multimodal_policy
+from openjiuwen.harness.rails import sys_operation_rail as sys_operation_rail_module
+from openjiuwen.harness.rails.skills.skill_use_rail import SkillUseRail
+from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.schema.config import VisionModelConfig
 from openjiuwen.harness.tools import VisualQuestionAnsweringTool
 from openjiuwen.harness.tools.filesystem import ReadFileTool
@@ -28,6 +30,9 @@ class _AbilityManager:
     def add(self, card):
         self.cards[card.name] = card
         return type("_AddResult", (), {"name": card.name, "added": True})()
+
+    def get(self, name: str):
+        return self.cards.get(name)
 
     def remove(self, name: str):
         self.cards.pop(name, None)
@@ -157,6 +162,147 @@ def test_sys_operation_rail_read_only(tmp_path):
             assert "code" not in agent.ability_manager.cards
         finally:
             rail.uninit(agent)
+            Runner.resource_mgr.remove_sys_operation(sys_operation_id=card.id)
+            await Runner.stop()
+
+    asyncio.run(_run())
+
+
+def test_sys_operation_rail_read_only_without_shell(tmp_path):
+    async def _run():
+        await Runner.start()
+        try:
+            card = SysOperationCard(
+                id="test_sys_operation_rail_read_only_without_shell",
+                mode=OperationMode.LOCAL,
+                work_config=LocalWorkConfig(work_dir=str(tmp_path)),
+            )
+            Runner.resource_mgr.add_sys_operation(card)
+            sys_operation = Runner.resource_mgr.get_sys_operation(card.id)
+
+            rail = SysOperationRail(read_only=True, allow_shell=False, with_code_tool=True)
+            rail.set_sys_operation(sys_operation)
+            agent = _Agent()
+
+            rail.init(agent)
+
+            assert set(agent.ability_manager.cards) == {"read_file", "glob", "list_files", "grep"}
+        finally:
+            rail.uninit(agent)
+            Runner.resource_mgr.remove_sys_operation(sys_operation_id=card.id)
+            await Runner.stop()
+
+    asyncio.run(_run())
+
+
+def test_sys_operation_rail_writable_without_shell(tmp_path):
+    async def _run():
+        await Runner.start()
+        try:
+            card = SysOperationCard(
+                id="test_sys_operation_rail_writable_without_shell",
+                mode=OperationMode.LOCAL,
+                work_config=LocalWorkConfig(work_dir=str(tmp_path)),
+            )
+            Runner.resource_mgr.add_sys_operation(card)
+            sys_operation = Runner.resource_mgr.get_sys_operation(card.id)
+
+            rail = SysOperationRail(read_only=False, allow_shell=False)
+            rail.set_sys_operation(sys_operation)
+            agent = _Agent()
+
+            rail.init(agent)
+
+            assert set(agent.ability_manager.cards) == {
+                "read_file",
+                "write_file",
+                "edit_file",
+                "glob",
+                "list_files",
+                "grep",
+            }
+            assert "bash" not in agent.ability_manager.cards
+            assert "powershell" not in agent.ability_manager.cards
+        finally:
+            rail.uninit(agent)
+            Runner.resource_mgr.remove_sys_operation(sys_operation_id=card.id)
+            await Runner.stop()
+
+    asyncio.run(_run())
+
+
+def test_sys_operation_rail_windows_powershell_gated_by_allow_shell(tmp_path, monkeypatch):
+    async def _run():
+        await Runner.start()
+        try:
+            monkeypatch.setattr(sys_operation_rail_module.os, "name", "nt")
+            card = SysOperationCard(
+                id="test_sys_operation_rail_windows_powershell_gate",
+                mode=OperationMode.LOCAL,
+                work_config=LocalWorkConfig(work_dir=str(tmp_path)),
+            )
+            Runner.resource_mgr.add_sys_operation(card)
+            sys_operation = Runner.resource_mgr.get_sys_operation(card.id)
+
+            rail_enabled = SysOperationRail(read_only=True, allow_shell=True)
+            rail_enabled.set_sys_operation(sys_operation)
+            agent_enabled = _Agent()
+            try:
+                rail_enabled.init(agent_enabled)
+                assert "bash" in agent_enabled.ability_manager.cards
+                assert "powershell" in agent_enabled.ability_manager.cards
+            finally:
+                rail_enabled.uninit(agent_enabled)
+
+            rail_disabled = SysOperationRail(read_only=True, allow_shell=False)
+            rail_disabled.set_sys_operation(sys_operation)
+            agent_disabled = _Agent()
+            try:
+                rail_disabled.init(agent_disabled)
+                assert "bash" not in agent_disabled.ability_manager.cards
+                assert "powershell" not in agent_disabled.ability_manager.cards
+            finally:
+                rail_disabled.uninit(agent_disabled)
+        finally:
+            Runner.resource_mgr.remove_sys_operation(sys_operation_id=card.id)
+            await Runner.stop()
+
+    asyncio.run(_run())
+
+
+def test_sys_operation_rail_allow_shell_false_blocks_skill_use_rail_bash_fallback(tmp_path):
+    async def _run():
+        await Runner.start()
+        try:
+            card = SysOperationCard(
+                id="test_sys_operation_rail_skill_use_rail_no_bash",
+                mode=OperationMode.LOCAL,
+                work_config=LocalWorkConfig(work_dir=str(tmp_path)),
+            )
+            Runner.resource_mgr.add_sys_operation(card)
+            sys_operation = Runner.resource_mgr.get_sys_operation(card.id)
+
+            sys_rail = SysOperationRail(read_only=True, allow_shell=False)
+            sys_rail.set_sys_operation(sys_operation)
+            skill_rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=True)
+            skill_rail.set_sys_operation(sys_operation)
+            agent = _Agent()
+
+            # Initialize in priority order (SysOperationRail=100, SkillUseRail=95).
+            assert sys_rail.priority > skill_rail.priority
+            sys_rail.init(agent)
+            skill_rail.init(agent)
+
+            assert "bash" not in agent.ability_manager.cards
+            assert "powershell" not in agent.ability_manager.cards
+            assert {"read_file", "glob", "list_files", "grep", "skill_tool"}.issubset(
+                set(agent.ability_manager.cards)
+            )
+            assert getattr(agent, SysOperationRail.SHELL_DISABLED_ATTR, False) is True
+        finally:
+            skill_rail.uninit(agent)
+            sys_rail.uninit(agent)
+            assert getattr(agent, SysOperationRail.SHELL_DISABLED_ATTR, False) is False
             Runner.resource_mgr.remove_sys_operation(sys_operation_id=card.id)
             await Runner.stop()
 
