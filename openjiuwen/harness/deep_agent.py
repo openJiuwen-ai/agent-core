@@ -383,6 +383,7 @@ class DeepAgent(BaseAgent):
         extension_bus: "ExtensionEventBusProtocol | None" = None,
     ):
         self._deep_config: Optional[DeepAgentConfig] = None
+        self.inherit_subagent_execution_environment = False
         self._react_agent: Optional[ReActAgent] = None
         self._pending_rails: List[AgentRail] = []
         self._pending_tool_registrations: List[Tool] = []
@@ -2329,6 +2330,18 @@ class DeepAgent(BaseAgent):
             pass
         return subagent
 
+    def bind_subagent_execution_environment(self, child: "DeepAgent") -> None:
+        """Share the live tool environment resolver with a newly created, dedicated child."""
+        if not self.inherit_subagent_execution_environment:
+            return
+        resolver = self.ability_manager.execution_environment_resolver
+        if resolver is not None and child.ability_manager.execution_environment_resolver is None:
+            child.ability_manager.execution_environment_resolver = resolver
+
+    def _finalize_new_subagent(self, child: "DeepAgent") -> "DeepAgent":
+        self.bind_subagent_execution_environment(child)
+        return self._bind_inherited_artifact_root(child)
+
     def create_subagent(
         self,
         subagent_type: str,
@@ -2510,7 +2523,7 @@ class DeepAgent(BaseAgent):
                     )
                 if browser_capabilities is not None:
                     factory_kwargs["browser_capabilities"] = list(browser_capabilities)
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_browser_agent(
                         **browser_create_kwargs,
                         **factory_kwargs,
@@ -2521,7 +2534,7 @@ class DeepAgent(BaseAgent):
                     create_code_agent,
                 )
 
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_code_agent(
                         **create_kwargs,
                         **dict(spec.factory_kwargs or {}),
@@ -2532,7 +2545,7 @@ class DeepAgent(BaseAgent):
                     create_research_agent,
                 )
 
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_research_agent(
                         **create_kwargs,
                         **dict(spec.factory_kwargs or {}),
@@ -2543,7 +2556,7 @@ class DeepAgent(BaseAgent):
                     create_mobile_gui_agent,
                 )
 
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_mobile_gui_agent(
                         **create_kwargs,
                         **dict(spec.factory_kwargs or {}),
@@ -2554,7 +2567,7 @@ class DeepAgent(BaseAgent):
                     create_cua_agent,
                 )
 
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_cua_agent(
                         **create_kwargs,
                         **dict(spec.factory_kwargs or {}),
@@ -2568,7 +2581,7 @@ class DeepAgent(BaseAgent):
 
         from openjiuwen.harness.factory import create_deep_agent
 
-        return self._bind_inherited_artifact_root(
+        return self._finalize_new_subagent(
             create_deep_agent(**create_kwargs, **dict(spec.factory_kwargs or {}))
         )
 
