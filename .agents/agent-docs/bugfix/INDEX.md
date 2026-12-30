@@ -588,6 +588,7 @@ generated: true
 | [B_20261203_0012_windows-test-env-platform-gating](core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
 | [B_20261216_1426_shell-registry-regex-backtracking](harness/B_20261216_1426_shell-registry-regex-backtracking.md) | B | shell_registry_delete 正则嵌套量词导致指数回溯，阻塞权限判定 | liangfuqi | 无独立 D：只修正内置命令行规则的写法，不改权限三态、规则集合、严重度或判定优先级，无独立设计。 |
 | [B_20261216_1530_registry-regex-backtracking](harness/B_20261216_1530_registry-regex-backtracking.md) | B | shell_registry_delete 正则嵌套量词导致指数回溯，阻塞权限判定 | liangfuqi | 无独立 D：只修正内置命令行规则的写法，不改权限三态、规则集合、严重度或判定优先级，无独立设计。 |
+| [B_20261230_1017_shell-permission-tools-powershell](harness/B_20261230_1017_shell-permission-tools-powershell.md) | B | skill_permissions.json 的 shell 工具整工具 allow 黑名单漏掉 powershell | Hu Keping | 无独立 D：修正 skill 授权 schema 的校验名单，不改授权流程、审批卡协议或合成语义，无独立设计。 |
 
 <a id="module-harness-subagents"></a>
 
