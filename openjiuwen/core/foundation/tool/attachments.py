@@ -354,7 +354,8 @@ def _default_filename(source_path: str, mime_type: str) -> str:
     name = posixpath.basename(source_path.replace("\\", "/"))
     if "." in name:
         return name
-    return f"{name or 'attachment'}{mimetypes.guess_extension(mime_type) or ''}"
+    extension = ".wav" if mime_type == "audio/wav" else mimetypes.guess_extension(mime_type) or ""
+    return f"{name or 'attachment'}{extension}"
 
 
 def _decoded(encoded: str) -> bytes:
