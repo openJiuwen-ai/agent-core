@@ -41,6 +41,7 @@ async def _run_live_check(query: str, session_id: str, cancel_after_s: float = 0
         model_name=settings.model_name,
         mcp_cfg=settings.mcp_cfg,
         guardrails=settings.guardrails,
+        api_mode=settings.api_mode,
     )
 
     try:

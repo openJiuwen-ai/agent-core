@@ -1753,3 +1753,55 @@ def test_agent_session_picks_expert_spec_and_prepends_persona(monkeypatch):
     assert harnesses[0].spec.agent_template_spec == {"agent_card": {"id": "clip", "name": "clip"}}
     assert harnesses[0].spec.system_prompt == f"PERSONA\n\n{_SESSION_SYS_PROMPT_AGENT}\n\nbe brief"
     assert harnesses[1].spec.system_prompt == _SESSION_SYS_PROMPT_AGENT
+
+
+def test_discard_unsubmitted_external_session_clears_reserved_identity(monkeypatch):
+    manager = _external_mgr(monkeypatch)
+
+    async def scenario():
+        session_id = await manager.open_session(
+            kind="agent", instructions=None, opts={"agent_type": "codex"},
+        )
+        assert await manager.discard_unsubmitted_session(session_id) is True
+        assert await manager.discard_unsubmitted_session(session_id) is False
+        with pytest.raises(BackendError, match="unknown session"):
+            await manager.send_turn(session_id, "unused", {}, None)
+        assert await manager.capture_fork(session_id, keep_rounds=None, fork_mode="full") is None
+        await manager.aclose()
+
+    asyncio.run(scenario())
+    assert _FakeTurns.instances == []
+
+
+def test_discard_unsubmitted_keeps_an_external_session_after_submission(monkeypatch):
+    manager = _external_mgr(monkeypatch)
+    options = {"agent_type": "codex"}
+
+    async def scenario():
+        session_id = await manager.open_session(kind="agent", instructions=None, opts=options)
+        await manager.send_turn(session_id, "first", options, None)
+        assert await manager.discard_unsubmitted_session(session_id) is False
+        result = await manager.send_turn(session_id, "second", options, None)
+        assert result.text == "ext:second"
+        await manager.aclose()
+
+    asyncio.run(scenario())
+    assert len(_FakeTurns.instances) == 1
+    assert _FakeTurns.instances[0].stopped == 1
+
+
+def test_discard_unsubmitted_keeps_native_session(monkeypatch):
+    harnesses = []
+    _patch_build(monkeypatch, harnesses)
+    manager = _mgr()
+
+    async def scenario():
+        session_id = await manager.open_session(kind="agent", instructions=None, opts={})
+        assert await manager.discard_unsubmitted_session(session_id) is False
+        result = await manager.send_turn(session_id, "still open", {}, None)
+        assert result.text
+        await manager.aclose()
+
+    asyncio.run(scenario())
+    assert len(harnesses) == 1
+    assert harnesses[0].disposed is True

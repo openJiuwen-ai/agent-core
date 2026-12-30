@@ -28,6 +28,7 @@ from openjiuwen.core.single_agent.rail.base import (
     MODEL_VISIBLE_OUTPUT_EMITTED_KEY,
     AgentCallbackContext,
 )
+from openjiuwen.core.single_agent.rail.model_backup import _exception_chain
 from openjiuwen.harness.rails.base import DeepAgentRail
 
 _STREAM_CHUNK_INSPECTORS_KEY = "_stream_chunk_inspectors"
@@ -41,6 +42,7 @@ _STREAM_TIMEOUT_MARKERS = (
 # The last value is reused if there are more retries than entries.
 _DEFAULT_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 _DEFAULT_TRANSIENT_MAX_RETRIES = 3
+_DEFAULT_STREAM_INTERRUPT_MAX_RETRIES = 2
 _DEFAULT_TRANSIENT_BASE_DELAY_SECONDS = 2.0
 _MAX_RETRY_AFTER_SECONDS = 60.0
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
@@ -60,23 +62,6 @@ class _TransientDecision:
     retryable: bool
     status_code: Optional[int] = None
     retry_after_seconds: Optional[float] = None
-
-
-def _exception_chain(exc: Optional[BaseException]) -> List[BaseException]:
-    chain: List[BaseException] = []
-    seen: set[int] = set()
-    current: Optional[BaseException] = exc
-    while isinstance(current, BaseException) and id(current) not in seen:
-        seen.add(id(current))
-        chain.append(current)
-        cause = getattr(current, "__cause__", None)
-        if not isinstance(cause, BaseException):
-            cause = getattr(current, "cause", None)
-        if not isinstance(cause, BaseException) and not getattr(current, "__suppress_context__", False):
-            context = getattr(current, "__context__", None)
-            cause = context if isinstance(context, BaseException) else None
-        current = cause if isinstance(cause, BaseException) else None
-    return chain
 
 
 def _coerce_status_code(value: Any) -> Optional[int]:
@@ -271,7 +256,8 @@ Latest-round tool results:
 **Please break out of the repeated tool calls**
 """
 
-_TOOL_LOOP_BAILOUT_MESSAGE = (
+_TOOL_LOOP_BAILOUT_REASON_CN = "检测到模型陷入重复工具调用，已自动中止本次任务。"
+_TOOL_LOOP_BAILOUT_REASON_EN = (
     "Detected that the model fell into repeated tool calls; "
     "this task has been automatically aborted."
 )
@@ -279,6 +265,30 @@ _TOOL_LOOP_BAILOUT_MESSAGE = (
 _TOOL_LOOP_WARNING_TEMPLATES = {
     "cn": _TOOL_LOOP_WARNING_TEMPLATE_CN,
     "en": _TOOL_LOOP_WARNING_TEMPLATE_EN,
+}
+
+# User-facing abort copy. The English template stays identical to
+# StatusCode.CONTEXT_EXECUTION_ERROR; Chinese is the localized counterpart.
+# Other context-execution errors keep the global English StatusCode text.
+_CONTEXT_EXECUTION_ERROR_USER_TEMPLATES = {
+    "cn": "上下文执行错误，原因: {error_msg}",
+    "en": StatusCode.CONTEXT_EXECUTION_ERROR.errmsg,
+}
+
+_TOOL_LOOP_BAILOUT_REASONS = {
+    "cn": _TOOL_LOOP_BAILOUT_REASON_CN,
+    "en": _TOOL_LOOP_BAILOUT_REASON_EN,
+}
+
+# User-facing model-call copy. English stays identical to StatusCode.MODEL_CALL_FAILED.
+_MODEL_CALL_FAILED_USER_TEMPLATES = {
+    "cn": "模型调用失败，原因: {error_msg}",
+    "en": StatusCode.MODEL_CALL_FAILED.errmsg,
+}
+
+_REPEAT_STREAM_USER_REASONS = {
+    "cn": "检测到模型重复输出，已停止重试。",
+    "en": "Detected repeated model output; retries have stopped.",
 }
 
 
@@ -321,9 +331,15 @@ class _ToolRound:
 class ModelAnomalyDetectionRail(DeepAgentRail):
     """Detect and handle selected model anomalies.
 
-    Handles four failure modes:
+    Handles five failure modes:
       - repeated output suffixes in reasoning/content streams
       - stream frame timeout errors raised by ``Model.stream``
+      - broken Responses streams (``ResponsesStreamInterruptedError``): retried up to
+        ``stream_interrupt_max_retries`` times with the ``backoff_seconds`` schedule, even
+        after part of the answer was shown (the agent tells callers to drop it). Its
+        counter is kept per session and starts again with each model call. Cancelled
+        streams and failures carrying a "don't retry" marker or a context-length message
+        are not retried.
       - transient provider failures (429, 408, 409, 5xx, connection drops)
       - consecutive identical tool-call/args loops (compact or bail out)
     """
@@ -344,10 +360,14 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         tool_loop_compact: ToolLoopCompactConfig | Dict[str, Any] | None = None,
         transient_max_retries: int = _DEFAULT_TRANSIENT_MAX_RETRIES,
         transient_base_delay_seconds: float = _DEFAULT_TRANSIENT_BASE_DELAY_SECONDS,
+        stream_interrupt_max_retries: int = _DEFAULT_STREAM_INTERRUPT_MAX_RETRIES,
+        ui_language: str | None = None,
     ) -> None:
         super().__init__()
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
+        if stream_interrupt_max_retries < 0:
+            raise ValueError("stream_interrupt_max_retries must be >= 0")
         if transient_max_retries < 0:
             raise ValueError("transient_max_retries must be >= 0")
         if transient_base_delay_seconds < 0:
@@ -388,11 +408,19 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         self.repeat_retry_count = 0
         self.stream_timeout_retry_count = 0
         self.transient_retry_count = 0
+        self.stream_interrupt_max_retries = stream_interrupt_max_retries
 
         self._tool_loop_compact = self._normalize_tool_loop_compact_config(tool_loop_compact)
         # Per-session, per-invoke counters. Keyed by session id because the same
         # rail instance may be shared across concurrent sessions.
         self._tool_loop_compact_counts: Dict[str, int] = {}
+        # Broken-stream retries of each session's current model call, keyed the same way.
+        self._stream_interrupt_retry_counts: Dict[str, int] = {}
+        self._ui_language = ui_language
+
+    def set_ui_language(self, language: str | None) -> None:
+        """Update the UI language used for user-facing tool-loop abort copy."""
+        self._ui_language = language
 
     @staticmethod
     def _normalize_tool_loop_compact_config(
@@ -423,13 +451,18 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         self.repeat_retry_count = 0
         self.stream_timeout_retry_count = 0
         self.transient_retry_count = 0
+        self._stream_interrupt_retry_counts.pop(self._session_key(ctx), None)
         self._reset_tool_loop_compact_counter(ctx)
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
+        self._stream_interrupt_retry_counts.pop(self._session_key(ctx), None)
         self._reset_tool_loop_compact_counter(ctx)
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         """Compact tool loops (if needed) and install a stream chunk inspector."""
+        if ctx.retry_attempt == 0:
+            # A new model call: its broken streams get their own retries.
+            self._stream_interrupt_retry_counts.pop(self._session_key(ctx), None)
         self._maybe_compact_or_bailout_tool_loop(ctx)
         ctx.extra[_MODEL_ANOMALY_STATE_KEY] = {
             "reasoning_content": "",
@@ -453,7 +486,7 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
             text = getattr(chunk, field_name, None)
             if not text:
                 continue
-            self._append_and_check(state, field_name, str(text))
+            self._append_and_check(state, field_name, str(text), ctx)
 
     async def on_model_exception(self, ctx: AgentCallbackContext) -> None:
         """Retry selected model-call failures."""
@@ -465,7 +498,11 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
             self._request_retry_or_reset(ctx, "stream_timeout")
             return
 
-        if ctx.extra.get(MODEL_VISIBLE_OUTPUT_EMITTED_KEY) and not self._is_broken_stream_before_answer_text(ctx):
+        if self._is_stream_interrupted_exception(ctx.exception):
+            self._request_stream_interrupt_retry(ctx)
+            return
+
+        if ctx.extra.get(MODEL_VISIBLE_OUTPUT_EMITTED_KEY):
             return
 
         decision = _classify_transient_failure(ctx.exception)
@@ -484,7 +521,13 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         if decision.retryable:
             self._request_transient_retry(ctx, decision)
 
-    def _append_and_check(self, state: Dict[str, str], field_name: str, text: str) -> None:
+    def _append_and_check(
+        self,
+        state: Dict[str, str],
+        field_name: str,
+        text: str,
+        ctx: AgentCallbackContext | None = None,
+    ) -> None:
         tail = (state.get(field_name, "") + text)[-self.repeat_window_chars:]
         state[field_name] = tail
         detected = self._detect_repeated_suffix(tail)
@@ -492,12 +535,17 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
             return
 
         repeated_unit, repeat_count = detected
+        diagnostic = (
+            f"{_REPEAT_ERROR_MARKER}: field={field_name}, "
+            f"unit={self._format_unit(repeated_unit)!r}, repeat_count={repeat_count}"
+        )
+        language = self._resolve_user_facing_language(ctx)
         raise build_error(
             StatusCode.MODEL_CALL_FAILED,
-            error_msg=(
-                f"{_REPEAT_ERROR_MARKER}: field={field_name}, "
-                f"unit={self._format_unit(repeated_unit)!r}, repeat_count={repeat_count}"
+            msg=_build_model_call_failed_message(
+                language, _REPEAT_STREAM_USER_REASONS[language]
             ),
+            error_msg=diagnostic,
         )
 
     def _detect_repeated_suffix(self, text: str) -> Optional[Tuple[str, int]]:
@@ -603,32 +651,52 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         )
         ctx.request_retry(delay_seconds=delay)
 
-    @staticmethod
-    def _is_broken_stream_before_answer_text(ctx: AgentCallbackContext) -> bool:
-        """Whether a Responses stream broke after reasoning was shown but before any answer text.
+    def _request_stream_interrupt_retry(self, ctx: AgentCallbackContext) -> None:
+        """Retry a broken stream from the start, whatever it showed, up to ``stream_interrupt_max_retries``."""
+        if not _classify_transient_failure(ctx.exception).retryable:
+            return
+        key = self._session_key(ctx)
+        current = self._stream_interrupt_retry_counts.get(key, 0)
+        if current >= self.stream_interrupt_max_retries:
+            self._stream_interrupt_retry_counts.pop(key, None)
+            return
+        delay = self.backoff_delay(current)
+        self._stream_interrupt_retry_counts[key] = current + 1
+        logger.warning(
+            "[ModelAnomalyDetectionRail] retrying model call after broken stream reason=%s "
+            "(%d/%d) after %.2fs backoff",
+            self._stream_interrupted_reason(ctx.exception),
+            current + 1,
+            self.stream_interrupt_max_retries,
+            delay,
+        )
+        ctx.request_retry(delay_seconds=delay)
 
-        Reasoning models stream their reasoning first, so a broken stream is retried as long as
-        no answer text was shown; only the reasoning is shown again. Other failures keep the
-        visible-output rule.
-        """
-        if not any(isinstance(item, ResponsesStreamInterruptedError) for item in _exception_chain(ctx.exception)):
-            return False
-        state = ctx.extra.get(_MODEL_ANOMALY_STATE_KEY)
-        return isinstance(state, dict) and not state.get("content")
+    @staticmethod
+    def _stream_interrupted_reason(exc: Optional[BaseException]) -> Optional[str]:
+        """The reason of a broken Responses stream in the exception chain, or None."""
+        for item in _exception_chain(exc):
+            if isinstance(item, ResponsesStreamInterruptedError):
+                return item.reason
+        return None
+
+    def _is_stream_interrupted_exception(self, exc: Optional[BaseException]) -> bool:
+        return self._stream_interrupted_reason(exc) is not None
 
     @staticmethod
     def _is_repeat_exception(exc: Optional[BaseException]) -> bool:
-        return exc is not None and _REPEAT_ERROR_MARKER in str(exc)
+        return exc is not None and _REPEAT_ERROR_MARKER in _exception_diagnostic_text(exc)
 
     @staticmethod
     def _is_stream_timeout_exception(exc: Optional[BaseException]) -> bool:
         if exc is None:
             return False
-        message = str(exc)
+        message = _exception_diagnostic_text(exc)
         return any(marker in message for marker in _STREAM_TIMEOUT_MARKERS)
 
     @staticmethod
-    def _tool_loop_compact_session_key(ctx: AgentCallbackContext) -> str:
+    def _session_key(ctx: AgentCallbackContext) -> str:
+        """The key of the per-session counters: the session id, or the session object's identity."""
         session = ctx.session
         if session is None:
             return ""
@@ -647,13 +715,13 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
 
     def _get_tool_loop_compact_count(self, ctx: AgentCallbackContext) -> int:
         return self._tool_loop_compact_counts.get(
-            self._tool_loop_compact_session_key(ctx), 0
+            self._session_key(ctx), 0
         )
 
     def _set_tool_loop_compact_count(
         self, ctx: AgentCallbackContext, count: int
     ) -> None:
-        key = self._tool_loop_compact_session_key(ctx)
+        key = self._session_key(ctx)
         if count <= 0:
             self._tool_loop_compact_counts.pop(key, None)
         else:
@@ -696,7 +764,11 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         language = self._resolve_tool_loop_warning_language(ctx)
         if config.bailout_threshold > 0 and next_count >= config.bailout_threshold:
             self._reset_tool_loop_compact_counter(ctx)
-            bailout_msg = _TOOL_LOOP_BAILOUT_MESSAGE
+            ui_language = self._resolve_tool_loop_bailout_language(ctx)
+            bailout_reason = _TOOL_LOOP_BAILOUT_REASONS.get(
+                ui_language, _TOOL_LOOP_BAILOUT_REASON_CN
+            )
+            bailout_msg = _build_tool_loop_bailout_message(ui_language)
             logger.warning(
                 "[ModelAnomalyDetectionRail] tool-loop bailout: "
                 "next_compaction=%d >= threshold=%d; %s",
@@ -708,7 +780,8 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
                 bailout_msg,
                 cause=build_error(
                     StatusCode.CONTEXT_EXECUTION_ERROR,
-                    error_msg=bailout_msg,
+                    msg=bailout_msg,
+                    error_msg=bailout_reason,
                 ),
             )
 
@@ -740,6 +813,18 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         builder = getattr(agent, "system_prompt_builder", None) if agent is not None else None
         language = getattr(builder, "language", None) if builder is not None else None
         return _normalize_language(language)
+
+    def _resolve_tool_loop_bailout_language(self, ctx: AgentCallbackContext) -> str:
+        """User-facing abort language: UI locale first, then prompt language."""
+        return self._resolve_user_facing_language(ctx)
+
+    def _resolve_user_facing_language(self, ctx: AgentCallbackContext | None) -> str:
+        """User-facing copy language: UI locale first, then prompt language."""
+        if self._ui_language:
+            return _normalize_language(self._ui_language)
+        if ctx is None:
+            return "cn"
+        return self._resolve_tool_loop_warning_language(ctx)
 
 
 def _find_tool_loop_compact_range(
@@ -889,6 +974,51 @@ def _build_tool_loop_warning_content(
         tool_calls=tool_calls,
         tool_results=tool_results,
     ).strip()
+
+
+def _build_tool_loop_bailout_message(language: str) -> str:
+    normalized = _normalize_language(language)
+    reason = _TOOL_LOOP_BAILOUT_REASONS.get(normalized, _TOOL_LOOP_BAILOUT_REASON_CN)
+    template = _CONTEXT_EXECUTION_ERROR_USER_TEMPLATES.get(
+        normalized, _CONTEXT_EXECUTION_ERROR_USER_TEMPLATES["cn"]
+    )
+    return template.format(error_msg=reason)
+
+
+def _build_model_call_failed_message(language: str, reason: str) -> str:
+    normalized = _normalize_language(language)
+    template = _MODEL_CALL_FAILED_USER_TEMPLATES.get(
+        normalized, _MODEL_CALL_FAILED_USER_TEMPLATES["cn"]
+    )
+    return template.format(error_msg=reason)
+
+
+def _exception_diagnostic_text(exc: Optional[BaseException]) -> str:
+    """Collect diagnostic text used for retry detection.
+
+    User-facing ``str(exc)`` may already be localized, so retry matching also
+    reads the StatusCode template and ``error_msg`` parameter.
+    """
+    parts: List[str] = []
+    seen: set[int] = set()
+    for item in _exception_chain(exc):
+        item_id = id(item)
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        parts.append(str(item))
+        template = getattr(item, "_template_message", None)
+        if isinstance(template, str) and template:
+            parts.append(template)
+        params = getattr(item, "params", None)
+        if isinstance(params, dict):
+            error_msg = params.get("error_msg")
+            if error_msg:
+                parts.append(str(error_msg))
+        message = getattr(item, "message", None)
+        if isinstance(message, str) and message:
+            parts.append(message)
+    return "\n".join(parts)
 
 
 def _parse_tool_arguments(raw: Any) -> Any:

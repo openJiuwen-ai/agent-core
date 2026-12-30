@@ -8,6 +8,8 @@ Covers ``body_sha256`` (the evolution baseline comparison value),
 ``ValueError``), ``write_frontmatter`` round-trip and ``atomic_write``.
 """
 
+import sys
+
 import pytest
 
 from openjiuwen.agent_teams.team_workspace.frontmatter import (
@@ -109,3 +111,103 @@ class TestAtomicWrite:
         atomic_write(target, "first")
         atomic_write(target, "second")
         assert target.read_text(encoding="utf-8") == "second"
+
+    def test_concurrent_writers_do_not_share_temp_name(self, tmp_path):
+        """Concurrent writers to one target must not collide on a shared .tmp.
+
+        Regression for GitCode #2994 / GitHub #4500: a fixed ``<name>.tmp``
+        caused FileNotFoundError on replace, published another writer's
+        content, and exposed empty/torn reads.
+        """
+        import threading
+
+        target = tmp_path / "member_prompt.md"
+        text_a = "A" * 20000
+        text_b = "B" * 20000
+        errors, torn = [], []
+        lock = threading.Lock()
+        stop, ready = threading.Event(), threading.Event()
+
+        def writer(text):
+            ready.wait()
+            for _ in range(60):
+                try:
+                    atomic_write(target, text)
+                except Exception as exc:
+                    with lock:
+                        errors.append(f"{type(exc).__name__}: {exc}")
+
+        def reader():
+            ready.wait()
+            while not stop.is_set():
+                try:
+                    data = target.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    # Windows sharing violation while a writer replaces target.
+                    continue
+                except OSError as exc:
+                    with lock:
+                        errors.append(f"reader {type(exc).__name__}: {exc}")
+                    continue
+                # Empty/torn reads are exactly the #2994 symptom: never allow "".
+                if data not in (text_a, text_b):
+                    with lock:
+                        torn.append(len(data))
+
+        writers = [threading.Thread(target=writer, args=(text_a,)),
+                   threading.Thread(target=writer, args=(text_b,))]
+        rd = threading.Thread(target=reader)
+        for th in writers + [rd]:
+            th.start()
+        ready.set()
+        for th in writers:
+            th.join(timeout=30)
+        stop.set()
+        for th in writers + [rd]:
+            th.join(timeout=10)
+            assert not th.is_alive(), "worker thread did not finish"
+
+        assert not errors, errors[:5]
+        assert not torn, torn[:5]
+        assert target.read_text(encoding="utf-8") in (text_a, text_b)
+        assert not [q for q in tmp_path.iterdir() if q.name.endswith(".tmp")], (
+            "temp files must be cleaned up"
+        )
+
+    def test_multiline_text_roundtrip(self, tmp_path):
+        """Multiline text must round-trip without double newline translation."""
+        target = tmp_path / "multiline.md"
+        text = "---\nkind: member\n---\nline1\nline2\n"
+        atomic_write(target, text)
+        assert target.read_text(encoding="utf-8") == text
+        # CRLF on Windows / LF on POSIX: at most one translation, matching Path.write_text.
+        expected_raw = text.replace("\n", "\r\n") if sys.platform == "win32" else text
+        assert target.read_bytes() == expected_raw.encode("utf-8")
+
+    def test_no_shared_fixed_tmp_name_left_behind(self, tmp_path):
+        """Each call uses a unique temp name and leaves no fixed <name>.tmp."""
+        target = tmp_path / "f.md"
+        atomic_write(target, "one")
+        atomic_write(target, "two")
+        assert target.read_text(encoding="utf-8") == "two"
+        assert not (tmp_path / "f.md.tmp").exists()
+        assert list(tmp_path.iterdir()) == [target]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_preserves_existing_mode_and_umask_default(self, tmp_path):
+        """New and existing modes match Path.write_text (umask baseline)."""
+        import os
+        import stat
+
+        reference = tmp_path / "reference.md"
+        reference.write_text("x", encoding="utf-8")
+        expected_mode = stat.S_IMODE(reference.stat().st_mode)
+
+        target = tmp_path / "f.md"
+        atomic_write(target, "first")
+        assert stat.S_IMODE(target.stat().st_mode) == expected_mode
+        os.chmod(target, 0o640)
+        atomic_write(target, "second")
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640

@@ -29,12 +29,13 @@ from openjiuwen.agent_teams.harness.async_tools import AsyncTool, render_result_
 from openjiuwen.agent_teams.i18n import STRINGS
 from openjiuwen.agent_teams.id_generator import generate_id
 from openjiuwen.agent_teams.tools.locales import Translator, make_translator
-from openjiuwen.agent_teams.workflow.backends.expert_specs import bound_group_expert_loader
+from openjiuwen.agent_teams.workflow.backends.expert_specs import workflow_expert_loader
 from openjiuwen.agent_teams.workflow.concurrency import ConcurrencyGovernor
 from openjiuwen.agent_teams.workflow.engine.budget import BudgetLedger
 from openjiuwen.agent_teams.workflow.engine.runtime import AbortSignal
 from openjiuwen.agent_teams.rails.team_context import (
     get_swarmflow_expert_specs,
+    get_swarmflow_group,
     get_swarmflow_external_cli_agents,
 )
 from openjiuwen.core.common.logging import team_logger
@@ -163,6 +164,19 @@ class SwarmflowTool(AsyncTool):
         self._human_base_spec = human_base_spec
         self._governor = concurrency_governor
         self._budget = budget
+        group = get_swarmflow_group(getattr(parent_agent, "build_context", None))
+        if lang == "cn":
+            scope = (
+                f"裸专家名只指向已绑定专家团 {group}，*/专家名指向独立专家，团名/专家名指向指定专家团"
+                if group else "裸专家名指向独立专家，团名/专家名指向指定专家团"
+            )
+        else:
+            scope = (
+                f"Bare expert names select only the bound AgentGroup {group}; */expert selects a standalone expert; "
+                "group/expert selects a named group member"
+                if group else "Bare names select standalone experts; group/expert selects a named group member"
+            )
+        self.card.description += f"\n\n{scope}."
         # Append the built-in model catalog when any CLI kind declares one, so
         # the ``builtin_model`` option's pickable names ride the description
         # exactly when the option is usable (see ``_builtin_model_catalog``).
@@ -837,7 +851,8 @@ class SwarmflowTool(AsyncTool):
                 expert_specs=get_swarmflow_expert_specs(
                     getattr(self._parent_agent, "build_context", None)
                 ),
-                expert_loader=bound_group_expert_loader(
+                agent_group_name=get_swarmflow_group(getattr(self._parent_agent, "build_context", None)),
+                expert_loader=workflow_expert_loader(
                     getattr(self._parent_agent, "build_context", None), self._worker_base_spec
                 ),
                 team_backend=self._team_backend,

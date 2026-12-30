@@ -14,7 +14,7 @@ from contextlib import contextmanager, suppress
 from copy import deepcopy
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.trace import Span
@@ -91,71 +91,102 @@ def mark_span_forced_close(span: Span, reason: str) -> None:
         root_span.set_attribute(OJ_TRACE_FORCED_CLOSE, True)
 
 
+def _span_key(span: Span | ReadableSpan | None) -> tuple[int, int] | None:
+    """The SDK sends a different, read-only span object to on_end."""
+    context = getattr(span, "context", None)
+    trace_id = getattr(context, "trace_id", None)
+    span_id = getattr(context, "span_id", None)
+    if not isinstance(trace_id, int) or not isinstance(span_id, int):
+        return None
+    if trace_id <= 0 or span_id <= 0:
+        return None
+    return trace_id, span_id
+
+
+def _safe_log(level: str, message: str, *args: Any) -> None:
+    """A broken diagnostic sink must never interrupt span processing."""
+    with suppress(Exception):
+        getattr(logger, level)(message, *args)
+
+
 class ActiveSpanTracker(SpanProcessor):
     """SpanProcessor that tracks all active spans for reliable cleanup.
 
-    Uses strong references (regular ``set``) to ensure spans survive
-    asyncio task cancellation.  Properly ended spans are removed in
-    ``on_end`` so they don't accumulate; only spans that were never
-    explicitly ended remain in the set and are closed by ``flush_all_spans``.
+    Strong references keep spans alive across task cancellation. Indexing
+    by trace and span ID lets on_end release the original recording span.
     """
 
     def __init__(self):
-        self._spans_by_trace: dict[int, set[Span]] = {}
+        self._spans_by_trace: dict[int, dict[int, Span]] = {}
         # Open llm.call spans indexed by the id of the LLM request that
         # opened them (see ``openjiuwen.core.foundation.llm.call_scope``).
         # This is the correlation the chunk / usage / completion callbacks
         # resolve against, so a request always writes onto its own span.
         self._llm_spans_by_call_id: dict[str, Span] = {}
+        self._llm_call_ids_by_span: dict[tuple[int, int], str] = {}
+        self._shutdown: bool = False
         self._lock = threading.Lock()
         self._on_start_count = 0
         self._on_end_count = 0
 
     def _dump_state(self, *, force: bool = False) -> None:
         """Log current tracking state.  Only dumps every 50 starts or when forced."""
-        if not force and self._on_start_count % 50 != 0:
-            return
         with self._lock:
-            total_spans = 0
-            for s_set in self._spans_by_trace.values():
-                total_spans += len(s_set)
-            logger.debug(
-                "ActiveSpanTracker state: traces={} total_spans={} "
-                "start_calls={} end_calls={}",
-                len(self._spans_by_trace), total_spans,
-                self._on_start_count, self._on_end_count,
-            )
+            if not force and self._on_start_count % 50 != 0:
+                return
+            trace_count = len(self._spans_by_trace)
+            total_spans = sum(map(len, self._spans_by_trace.values()))
+            starts, ends = self._on_start_count, self._on_end_count
+        _safe_log(
+            "debug", "ActiveSpanTracker state: traces={} total_spans={} start_calls={} end_calls={}",
+            trace_count, total_spans, starts, ends,
+        )
 
     def on_start(self, span: Span, parent_context: Any = None) -> None:
         try:
-            if hasattr(span, 'context') and span.context:
-                trace_id = span.context.trace_id
-                with self._lock:
-                    self._spans_by_trace.setdefault(trace_id, set()).add(span)
+            key = _span_key(span)
+            if key is None:
+                return
+            trace_id, span_id = key
+            with self._lock:
+                if self._shutdown:
+                    return
+                self._spans_by_trace.setdefault(trace_id, {})[span_id] = span
                 self._on_start_count += 1
-                self._dump_state()
+            self._dump_state()
         except Exception as exc:
-            logger.warning("ActiveSpanTracker.on_start failed: {}", exc)
+            _safe_log("warning", "ActiveSpanTracker.on_start failed: {}", exc)
 
     def on_end(self, span: ReadableSpan) -> None:
         """Remove properly ended spans so they don't accumulate."""
         try:
-            if hasattr(span, 'context') and span.context:
-                trace_id = span.context.trace_id
-                state = getattr(span, "otel_llm_state", None)
-                call_id = getattr(state, "call_id", "") if state is not None else ""
-                with self._lock:
-                    trace_set = self._spans_by_trace.get(trace_id)
-                    if trace_set is not None:
-                        trace_set.discard(cast(Span, span))
-                    # An ended span is never a lookup target again; dropping
-                    # the index entry here is what keeps the map bounded even
-                    # when a close path forgot to pop it.
-                    if call_id and self._llm_spans_by_call_id.get(call_id) is span:
-                        self._llm_spans_by_call_id.pop(call_id, None)
+            key = _span_key(span)
+            if key is None:
+                return
+            trace_id, span_id = key
+            with self._lock:
+                trace_spans = self._spans_by_trace.get(trace_id)
+                original = None
+                if trace_spans is not None:
+                    original = trace_spans.pop(span_id, None)
+                    if not trace_spans:
+                        del self._spans_by_trace[trace_id]
+                self._remove_llm_index(key, span, original)
                 self._on_end_count += 1
         except Exception as exc:
-            logger.warning("ActiveSpanTracker.on_end failed: {}", exc)
+            if not self._shutdown:
+                _safe_log("warning", "ActiveSpanTracker.on_end failed: {}", exc)
+
+    def _remove_llm_index(
+        self, key: tuple[int, int], span: Span | ReadableSpan, original: Span | None = None,
+    ) -> None:
+        """Drop both mappings under the lock, sparing retries that reused the call ID."""
+        call_id = self._llm_call_ids_by_span.pop(key, None)
+        if not call_id and self._llm_spans_by_call_id:
+            state = getattr(span, "otel_llm_state", None) or getattr(original, "otel_llm_state", None)
+            call_id = getattr(state, "call_id", None)
+        if call_id and _span_key(self._llm_spans_by_call_id.get(call_id)) == key:
+            del self._llm_spans_by_call_id[call_id]
 
     def register_llm_span(self, call_id: str, span: Span) -> None:
         """Index an open llm.call span under the LLM request that opened it.
@@ -167,10 +198,23 @@ class ActiveSpanTracker(SpanProcessor):
                 then and lookups fall back to parent matching.
             span: The freshly opened ``llm.call`` span.
         """
-        if not call_id:
+        if not call_id or not span.is_recording():
+            return
+        key = _span_key(span)
+        if key is None:
             return
         with self._lock:
+            # on_end may have run between the first recording check and this lock.
+            if self._shutdown or not span.is_recording():
+                return
+            previous_key = _span_key(self._llm_spans_by_call_id.get(call_id))
+            if previous_key is not None:
+                self._llm_call_ids_by_span.pop(previous_key, None)
+            previous_id = self._llm_call_ids_by_span.get(key)
+            if previous_id is not None:
+                self._llm_spans_by_call_id.pop(previous_id, None)
             self._llm_spans_by_call_id[call_id] = span
+            self._llm_call_ids_by_span[key] = call_id
 
     def peek_current_llm_span(self) -> Span | None:
         return self._find_llm_span(pop=False)
@@ -192,25 +236,23 @@ class ActiveSpanTracker(SpanProcessor):
 
         closed = 0
         with self._lock:
-            spans = list(self._spans_by_trace.get(trace_id, set()))
+            trace_spans = self._spans_by_trace.get(trace_id, {})
+            spans = list(trace_spans.values())
         for span in spans:
-            if not _is_llm_call(span) or not span.is_recording():
-                continue
-            parent = span.parent
-            if parent is None or parent.span_id != parent_span_id:
-                continue
             try:
-                logger.warning(
-                    "ORPHAN LLM span in cascade-close: span_id={:016x} "
-                    "parent_span_id={:016x} — close callback did not fire",
-                    span.context.span_id, parent_span_id,
-                )
+                if not _is_open_llm_call_of(span, parent_span_id):
+                    continue
                 mark_span_forced_close(span, "missing_llm_terminal_callback")
                 span.end()
                 closed += 1
+                _safe_log(
+                    "warning", "ORPHAN LLM span in cascade-close: span_id={:016x} "
+                    "parent_span_id={:016x} — close callback did not fire",
+                    span.context.span_id, parent_span_id,
+                )
             except Exception as exc:
-                logger.warning(
-                    "ActiveSpanTracker: failed to cascade-close llm span "
+                _safe_log(
+                    "warning", "ActiveSpanTracker: failed to cascade-close llm span "
                     "span_id={:016x}: {}",
                     span.context.span_id if hasattr(span, 'context') and span.context else 0,
                     exc,
@@ -268,12 +310,13 @@ class ActiveSpanTracker(SpanProcessor):
             span = self._llm_spans_by_call_id.get(call_id)
             if span is None:
                 return None
-            if not span.is_recording():
+            recording = span.is_recording()
+            if pop or not recording:
                 self._llm_spans_by_call_id.pop(call_id, None)
-                return None
-            if pop:
-                self._llm_spans_by_call_id.pop(call_id, None)
-        return span
+                key = _span_key(span)
+                if key is not None:
+                    self._llm_call_ids_by_span.pop(key, None)
+        return span if recording else None
 
     def _find_llm_span_by_parent(self) -> Span | None:
         """Return the single recording llm.call span under the current parent.
@@ -291,17 +334,15 @@ class ActiveSpanTracker(SpanProcessor):
         trace_id = root_span.context.trace_id
 
         with self._lock:
-            span_set = self._spans_by_trace.get(trace_id)
-            if span_set is None:
-                return None
-            all_spans = list(span_set)
+            trace_spans = self._spans_by_trace.get(trace_id, {})
+            all_spans = list(trace_spans.values())
 
         exact = [s for s in all_spans if _is_open_llm_call_of(s, parent_id)]
         if len(exact) == 1:
             return exact[0]
         if len(exact) > 1:
-            logger.warning(
-                "ActiveSpanTracker: {} open llm.call spans share parent_span_id={:016x} "
+            _safe_log(
+                "warning", "ActiveSpanTracker: {} open llm.call spans share parent_span_id={:016x} "
                 "and the callback carries no LLM call id — skipping rather than "
                 "guessing which one it belongs to",
                 len(exact), parent_id,
@@ -312,7 +353,9 @@ class ActiveSpanTracker(SpanProcessor):
         pass
 
     def shutdown(self) -> None:
-        self.flush_all_spans()
+        # OTel may call this at process exit, after application log sinks close.
+        spans = self._detach_spans(exclude_root_span=True, shutdown=True)
+        self._drain_spans(spans, emit_diagnostics=False)
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         # Do NOT call flush_all_spans here — force_flush is called by
@@ -327,107 +370,72 @@ class ActiveSpanTracker(SpanProcessor):
         *,
         exclude_span_id: int | None = None,
     ) -> int:
-        """Close all active spans for a specific trace.
+        """Close orphan spans in one trace, retaining exclusions for their owners."""
+        spans = self._detach_spans(
+            trace_id=trace_id, exclude_root_span=exclude_root_span, exclude_span_id=exclude_span_id,
+        )
+        return self._drain_spans(spans, trace_id=trace_id, emit_diagnostics=True)
 
-        Spans that carry ``otel_llm_state`` are leaked LLM spans whose normal
-        close callback never fired — logged at error level.  Other spans
-        (tool / task / event) reaching this path are also unexpected and
-        logged as errors.
+    def flush_all_spans(self, exclude_root_span: bool = True) -> int:
+        """Close remaining spans, optionally retaining the current root."""
+        spans = self._detach_spans(exclude_root_span=exclude_root_span)
+        return self._drain_spans(spans, emit_diagnostics=True)
 
-        The trace's root span is spared when *exclude_root_span* is set: it is
-        the caller's to end, and closing it here would both steal its end time
-        and report it as leaked.
-        """
-        closed_count = 0
+    def _detach_spans(
+        self,
+        *,
+        exclude_root_span: bool,
+        trace_id: int | None = None,
+        exclude_span_id: int | None = None,
+        shutdown: bool = False,
+    ) -> list[Span]:
+        """Claim spans atomically before end() calls back into the tracker."""
         root_span = _resolve_root_span() if exclude_root_span else None
-
+        detached = []
         with self._lock:
-            spans_to_close = list(self._spans_by_trace.pop(trace_id, set()))
+            if self._shutdown:
+                return []
+            if shutdown:
+                self._shutdown = True
+                self._llm_spans_by_call_id.clear()
+                self._llm_call_ids_by_span.clear()
+            trace_ids = list(self._spans_by_trace) if trace_id is None else [trace_id]
+            for tid in trace_ids:
+                trace_spans = self._spans_by_trace.pop(tid, {})
+                for span_id, span in trace_spans.items():
+                    if span_id == exclude_span_id or _is_root_span(span, root_span):
+                        if not shutdown:
+                            self._spans_by_trace.setdefault(tid, {})[span_id] = span
+                        continue
+                    if not shutdown:
+                        self._remove_llm_index((tid, span_id), span)
+                    detached.append(span)
+        return detached
 
-        for span in spans_to_close:
+    @staticmethod
+    def _drain_spans(spans: list[Span], *, emit_diagnostics: bool, trace_id: int | None = None) -> int:
+        """End in reverse start order so children can still mark their recording root."""
+        reason = "trace_safety_flush" if trace_id is not None else "provider_shutdown_flush"
+        closed = 0
+        for span in reversed(spans):
             try:
                 if not span.is_recording():
                     continue
-
-                span_context = getattr(span, "context", None)
-                if (
-                    exclude_span_id is not None
-                    and getattr(span_context, "span_id", None) == exclude_span_id
-                ):
-                    continue
-
-                if exclude_root_span and _is_root_span(span, root_span):
-                    continue
-
-                # Spans with _llm_state are leaked LLM spans. Log and stamp an
-                # explicit forced-close fact; never manufacture normal output.
-                state = getattr(span, "otel_llm_state", None)
-                if state is not None:
-                    _log_orphan_llm_span(span, state)
-                else:
-                    logger.warning(
-                        "ORPHAN non-LLM span at flush: name={} span_id={:016x} "
-                        "— span was never properly closed",
-                        span.name if hasattr(span, 'name') else '<no-name>',
-                        span.context.span_id if hasattr(span, 'context') and span.context else 0,
-                    )
-                mark_span_forced_close(span, "trace_safety_flush")
+                mark_span_forced_close(span, reason)
                 span.end()
-                closed_count += 1
+                closed += 1
+                if emit_diagnostics:
+                    _log_orphan_span(span)
             except Exception as exc:
-                logger.warning("ActiveSpanTracker: failed to close span for trace {}: {}", trace_id, exc)
+                if emit_diagnostics:
+                    _safe_log("warning", "ActiveSpanTracker: failed to close span: {}", exc)
 
-        if closed_count > 0:
-            logger.info("ActiveSpanTracker: closed {} spans for trace {:032x}", closed_count, trace_id)
-
-        return closed_count
-
-    def flush_all_spans(self, exclude_root_span: bool = True) -> int:
-        """Close all remaining active spans (finalize / shutdown)."""
-        closed_count = 0
-        root_span = _resolve_root_span() if exclude_root_span else None
-
-        with self._lock:
-            all_traces = list(self._spans_by_trace.items())
-            self._spans_by_trace.clear()
-            if all_traces:
-                logger.info(
-                    "ActiveSpanTracker.flush_all_spans BEFORE: traces={} "
-                    "trace_ids=[{}]",
-                    len(all_traces),
-                    ", ".join("{:032x}".format(tid) for tid, _ in all_traces),
-                )
-
-        for trace_id, span_set in all_traces:
-            for span in list(span_set):
-                try:
-                    if not span.is_recording():
-                        continue
-
-                    if exclude_root_span and _is_root_span(span, root_span):
-                        continue
-
-                    state = getattr(span, "otel_llm_state", None)
-                    if state is not None:
-                        _log_orphan_llm_span(span, state)
-                    else:
-                        logger.warning(
-                            "ORPHAN non-LLM span at flush: name={} span_id={:016x} "
-                            "— span was never properly closed",
-                            span.name if hasattr(span, 'name') else '<no-name>',
-                            span.context.span_id if hasattr(span, 'context') and span.context else 0,
-                        )
-                    mark_span_forced_close(span, "provider_shutdown_flush")
-                    span.end()
-                    closed_count += 1
-                except Exception as exc:
-                    logger.warning("ActiveSpanTracker: failed to close span: {}", exc)
-
-        if closed_count > 0:
-            logger.info("ActiveSpanTracker.flush_all_spans: closed {} spans across {} traces",
-                           closed_count, len(all_traces))
-
-        return closed_count
+        if emit_diagnostics and closed:
+            if trace_id is None:
+                _safe_log("info", "ActiveSpanTracker.flush_all_spans: closed {} spans", closed)
+            else:
+                _safe_log("info", "ActiveSpanTracker: closed {} spans for trace {:032x}", closed, trace_id)
+        return closed
 
 
 _active_span_tracker: ActiveSpanTracker | None = None
@@ -485,6 +493,11 @@ class LlmSpanState:
     span: Span
     start_ns: int
     call_id: str = ""
+    # External host request the model call serves, separate from ``call_id``.
+    gateway_request_id: str = ""
+    # openjiuwen.request.id propagated from the root/agent span at open time.
+    propagated_request_id: str = ""
+    enduser_id: str = ""
     is_streaming: bool = False
     first_chunk_ns: int | None = None
     last_chunk_ns: int | None = None
@@ -1079,28 +1092,20 @@ def set_current_agent_span(span: Span | None) -> None:
     _current_agent_span.set(span)
 
 
-def _log_orphan_llm_span(span: Span, state: LlmSpanState) -> None:
-    """Log and close an orphan LLM span that reached the flush path.
-
-    A span with ``otel_llm_state`` reaching ``flush_spans_for_trace`` or
-    ``flush_all_spans`` means it was opened normally but its close
-    callback (on_llm_output / on_llm_invoke_output) never fired AND
-    cascade-close missed it.  This is a real bug — log at error level
-    so the root cause can be investigated.
-
-    Unlike the old ``_finalize_llm_span_from_state``, this does NOT set a
-    "stream_finalized" output attribute, because that would mask the fact
-    that the span was leaked.
-    """
-    logger.warning(
-        "ORPHAN LLM span at flush: span_id={:016x} streaming={} "
-        "recording={} first_chunk_ns={} — span was opened but never "
-        "properly closed; its normal close callback did not fire",
-        span.context.span_id if hasattr(span, 'context') and span.context else 0,
-        getattr(state, "is_streaming", None),
-        span.is_recording(),
-        getattr(state, "first_chunk_ns", None),
-    )
+def _log_orphan_span(span: Span) -> None:
+    """Report a completed safety close without manufacturing normal LLM output."""
+    state = getattr(span, "otel_llm_state", None)
+    if state is None:
+        _safe_log(
+            "warning", "ORPHAN non-LLM span at flush: name={} span_id={:016x} — span was never properly closed",
+            getattr(span, "name", "<no-name>"), span.context.span_id,
+        )
+    else:
+        _safe_log(
+            "warning", "ORPHAN LLM span at flush: span_id={:016x} streaming={} first_chunk_ns={} "
+            "— span was opened but never properly closed; its normal close callback did not fire",
+            span.context.span_id, getattr(state, "is_streaming", None), getattr(state, "first_chunk_ns", None),
+        )
 
 
 def cascade_close_children() -> int:
@@ -1355,17 +1360,17 @@ def flush_child_spans(*, trace_id: int | None = None) -> int:
                 exclude_span_id=root_span_id,
             )
             if closed > 0:
-                logger.info(
-                    "flush_child_spans: closed {} spans for trace {:032x}",
+                _safe_log(
+                    "info", "flush_child_spans: closed {} spans for trace {:032x}",
                     closed, effective_trace_id,
                 )
             return closed
         else:
-            logger.warning(
-                "flush_child_spans: cannot determine trace_id — no root span in "
+            _safe_log(
+                "warning", "flush_child_spans: cannot determine trace_id — no root span in "
                 "ContextVar and no explicit trace_id provided; skipping flush"
             )
             return 0
     except Exception as exc:
-        logger.warning("flush_child_spans: ActiveSpanTracker failed: {}", exc)
+        _safe_log("warning", "flush_child_spans: ActiveSpanTracker failed: {}", exc)
         return 0

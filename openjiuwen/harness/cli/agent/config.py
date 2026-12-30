@@ -21,6 +21,9 @@ def _default_workspace() -> str:
 #: Fixed path for the user-level settings file.
 SETTINGS_PATH = Path.home() / ".openjiuwen" / "settings.json"
 
+#: The values of ``LLMApiMode``. Spelled out because the CLI reads its config before the SDK is imported.
+API_MODES = ("chat_completions", "responses", "anthropic_messages")
+
 
 def load_settings_json(
     path: Optional[Path] = None,
@@ -81,6 +84,8 @@ class CLIConfig:
         model: Model name (e.g. ``"gpt-4o"``).
         api_key: Provider API key.
         api_base: Provider API base URL.
+        api_mode: The API the model is called through: ``"chat_completions"``,
+            ``"responses"`` or ``"anthropic_messages"``. Empty means Chat Completions.
         max_iterations: Maximum ReAct + TaskLoop iterations.
         max_tokens: Maximum tokens per model call.
         server_url: Remote agent-server URL; empty means local mode.
@@ -95,6 +100,7 @@ class CLIConfig:
     model: str = "gpt-4o"
     api_key: str = ""
     api_base: str = "https://api.openai.com/v1"
+    api_mode: str = ""
     max_iterations: int = 30
     max_tokens: int = 8192
     server_url: str = ""
@@ -107,8 +113,9 @@ class CLIConfig:
         """Validate configuration values.
 
         Raises:
-            ValueError: If ``api_key`` is missing (local mode) or
-                ``max_tokens`` is dangerously small.
+            ValueError: If ``api_key`` is missing (local mode),
+                ``max_tokens`` is dangerously small, or ``api_mode``
+                is not a known mode.
         """
         if not self.api_key and not self.server_url:
             raise ValueError(
@@ -132,6 +139,11 @@ class CLIConfig:
             if not cert.is_file():
                 raise ValueError("OPENJIUWEN_SSL_CERT must point to a CA bundle file.")
             self.ssl_cert = str(cert.resolve())
+        if self.api_mode and self.api_mode not in API_MODES:
+            raise ValueError(
+                f"api_mode={self.api_mode!r} is not one of {', '.join(API_MODES)}. "
+                "Check --api-mode, OPENJIUWEN_API_MODE or apiMode in settings.json."
+            )
 
 
 def _int_setting(value: object, *, option: str) -> int:
@@ -156,6 +168,7 @@ def load_config(
     server_url: Optional[str] = None,
     workspace: Optional[str] = None,
     verbose: bool = False,
+    api_mode: str | None = None,
 ) -> CLIConfig:
     """Build a :class:`CLIConfig` by merging three layers.
 
@@ -171,6 +184,7 @@ def load_config(
         server_url: Override for ``OPENJIUWEN_SERVER_URL``.
         workspace: Override for ``OPENJIUWEN_WORKSPACE``.
         verbose: Enable verbose logging.
+        api_mode: Override for ``OPENJIUWEN_API_MODE``.
 
     Returns:
         Validated :class:`CLIConfig` instance.
@@ -206,6 +220,12 @@ def load_config(
             or settings.get("apiBase")
             or "https://api.openai.com/v1"
         ),
+        api_mode=str(
+            api_mode
+            or os.getenv("OPENJIUWEN_API_MODE")
+            or settings.get("apiMode")
+            or ""
+        ).strip(),
         max_iterations=_int_setting(
             os.getenv("OPENJIUWEN_MAX_ITERATIONS")
             or settings.get("maxIterations")

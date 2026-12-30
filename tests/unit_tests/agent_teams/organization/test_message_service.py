@@ -1,5 +1,7 @@
 # coding: utf-8
 
+from unittest.mock import AsyncMock
+
 import pytest
 import pytest_asyncio
 
@@ -67,6 +69,23 @@ async def test_send_rejects_non_member_team_id(message_service: OrgMessageServic
     assert not result.ok
     assert "not an organization member team" in result.reason
     assert await message_service.list_leader_messages(team_id="team-b") == []
+
+
+@pytest.mark.asyncio
+async def test_broadcast_continues_after_publish_failure(message_service):
+    bus = AsyncMock()
+    bus.publish.side_effect = [OSError("offline"), None]
+    message_service.messager = bus
+    result = await message_service.send_leader_message(
+        from_team_id="team-a", from_leader_id="leader-a", content="broadcast",
+    )
+    assert not result.ok and result.reason
+    assert result.data["delivered_to"] == ["team-c"]
+    assert result.data["failed_to"] == ["team-b"]
+    assert [call.args[1].payload["to_team_id"] for call in bus.publish.await_args_list] == ["team-b", "team-c"]
+    for team_id in ("team-b", "team-c"):
+        unread = await message_service.list_leader_messages(team_id=team_id, unread_only=True)
+        assert [message["message_id"] for message in unread] == [result.data["message_id"]]
 
 
 @pytest.mark.asyncio

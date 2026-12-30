@@ -37,6 +37,8 @@ class StringLengthCounter(TokenCounter):
             total += self.count(f"<|start|>{message.role}\n{content}<|end|>")
             if isinstance(message, AssistantMessage) and message.tool_calls:
                 total += self.count(json.dumps([call.model_dump() for call in message.tool_calls], ensure_ascii=False))
+            if isinstance(message, AssistantMessage):
+                total += self.count_saved_reasoning(message)
         return total + 3
 
     def count_tools(self, tools: List[ToolInfo], *, model: str = "", **kwargs) -> int:

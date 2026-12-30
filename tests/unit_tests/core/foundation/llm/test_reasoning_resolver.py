@@ -1,6 +1,8 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import json
+
 import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -9,13 +11,24 @@ from openjiuwen.core.foundation.llm import (
     ModelClientConfig,
     ModelRequestConfig,
     ReasoningConfig,
+    ReasoningPlan,
+    apply_reasoning_plan,
+    build_anthropic_effort_plan,
+    build_chat_effort_plan,
     get_reasoning_capability,
     get_reasoning_capability_catalog,
 )
-from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import AnthropicModelClient
+from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import (
+    AnthropicModelClient,
+    _anthropic_sdk_httpx_module,
+)
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import OpenAIAccountModelClient
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
-from openjiuwen.core.foundation.llm.reasoning import reasoning_request_controls, resolve_reasoning_plan
+from openjiuwen.core.foundation.llm.reasoning import (
+    REASONING_CONFIG_IGNORED,
+    reasoning_request_controls,
+    resolve_reasoning_plan,
+)
 from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, LLMAuthMode, ProviderType
 from openjiuwen.core.foundation.llm.utils.endpoint_profiles import normalize_model_client_config
 
@@ -28,6 +41,222 @@ def _openai_config(**overrides) -> ModelClientConfig:
     }
     data.update(overrides)
     return ModelClientConfig(**data)
+
+
+@pytest.mark.parametrize(
+    ("template", "value", "disabled"),
+    [
+        ("unsupported", "high", False),
+        ("openai", "", False),
+        ("openai", "x" * 65, False),
+        ("openai", {"model": "other"}, False),
+        ("openai", "high\n", False),
+        ("openai", "high", "false"),
+        ("deepseek", "high", True),
+        ("qwen", "true", True),
+        ("vllm", "false", False),
+        ("vllm", "true", True),
+        ("vllm", False, True),
+        ("anthropic-qwen", "false", True),
+        ("anthropic-qwen-budget", "1024", False),
+        ("thinking-budget", "0", False),
+        ("thinking-budget", "9999999999", False),
+        ("thinking-budget", "1.5", False),
+        ("thinking-budget", "1024", True),
+    ],
+)
+def test_invalid_chat_effort_settings(template, value, disabled):
+    with pytest.raises(BaseError) as caught:
+        build_chat_effort_plan(template, value, disabled=disabled)
+    assert caught.value.status == StatusCode.MODEL_INVOKE_PARAM_ERROR
+
+
+@pytest.mark.parametrize(
+    ("template", "value", "disabled"),
+    [
+        ("openai", "high", False),
+        ("unknown", "disabled", True),
+        ("anthropic", "", False),
+        ("anthropic", "x" * 65, False),
+        ("anthropic", {"thinking": {}}, False),
+        ("anthropic", "high", "false"),
+        ("anthropic-deepseek", "high\n", False),
+        ("anthropic-zai", "none", True),
+        ("vllm", "false", True),
+        ("anthropic-qwen", "false", False),
+        ("anthropic-qwen", "disabled", True),
+        ("anthropic-qwen", False, True),
+        ("anthropic-qwen-budget", "1024", True),
+        ("anthropic-qwen-budget", "0", False),
+        ("anthropic-qwen-budget", "012", False),
+        ("anthropic-qwen-budget", "1000000000", False),
+        ("anthropic-qwen-budget", "1.5", False),
+        ("anthropic-qwen-budget", 1024, False),
+        ("anthropic-budget", "1023", False),
+        ("anthropic-budget", "01024", False),
+        ("anthropic-budget", "1000000000", False),
+        ("anthropic-budget", "1024.0", False),
+        ("anthropic-budget", "1024", True),
+    ],
+)
+def test_invalid_anthropic_effort_settings(template, value, disabled):
+    with pytest.raises(BaseError) as caught:
+        build_anthropic_effort_plan(template, value, disabled=disabled)
+    assert caught.value.status == StatusCode.MODEL_INVOKE_PARAM_ERROR
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_explicit_vllm_disable_preserves_template_options(override: bool) -> None:
+    plan = build_chat_effort_plan("vllm", "false", disabled=True)
+    original = {"enable_thinking": True, "add_generation_prompt": True}
+    params = {"extra_body": {"chat_template_kwargs": original}}
+    apply_reasoning_plan(params, plan, override=override)
+    assert params["extra_body"]["chat_template_kwargs"] == {**original, "enable_thinking": not override}
+    assert original["enable_thinking"] is True
+    assert plan.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_nested_thinking_switch_takes_precedence_over_model_reasoning(enabled: bool) -> None:
+    config = ModelRequestConfig(
+        model="custom-model",
+        reasoning=ReasoningConfig(effort="high"),
+        extra_body={"chat_template_kwargs": {"enable_thinking": enabled}},
+    )
+    plan = resolve_reasoning_plan(_openai_config(endpoint_profile="vllm"), config)
+    assert plan == ReasoningPlan(warnings=[REASONING_CONFIG_IGNORED])
+
+
+@pytest.mark.parametrize("options", [{"add_generation_prompt": True}, {"enable_thinking": None}, None])
+def test_template_options_without_switch_allow_model_reasoning(options: dict | None) -> None:
+    config = ModelRequestConfig(model="custom-model", reasoning=ReasoningConfig(effort="high"))
+    plan = resolve_reasoning_plan(
+        _openai_config(), config, explicit_kwargs={"extra_body": {"chat_template_kwargs": options}},
+    )
+    assert plan == ReasoningPlan(sdk_params={"reasoning_effort": "high"})
+
+
+def test_implicit_template_kwargs_keep_whole_object_precedence() -> None:
+    plan = ReasoningPlan(extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+    original = {"add_generation_prompt": True}
+    params = {"extra_body": {"chat_template_kwargs": original}}
+    apply_reasoning_plan(params, plan)
+    assert params["extra_body"]["chat_template_kwargs"] is original
+    apply_reasoning_plan(params, plan, override=True)
+    assert params["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_automatic_anthropic_effort_keeps_output_config_precedence() -> None:
+    plan = resolve_reasoning_plan(
+        ModelClientConfig(client_provider="Anthropic", api_key="mock", api_base="https://api.anthropic.com"),
+        ModelRequestConfig(model="claude-sonnet-5", reasoning=ReasoningConfig(mode="enabled", effort="high")),
+    )
+    original = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+    params = {"output_config": original}
+    apply_reasoning_plan(params, plan)
+    assert params["output_config"] is original
+    assert "effort" not in original
+    apply_reasoning_plan(params, plan, override=True)
+    assert params["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_anthropic_effort_preserves_structured_output(override):
+    original = {"format": {"type": "json_schema", "schema": {"type": "object"}}, "effort": "low"}
+    params = {"output_config": original}
+    apply_reasoning_plan(params, build_anthropic_effort_plan("anthropic", "high"), override=override)
+    assert original["effort"] == "low"
+    assert params["output_config"] == {**original, "effort": "high" if override else "low"}
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_anthropic_effort_merges_extra_output_config(override):
+    extra = {"routing": "keep", "output_config": {"effort": "low"}}
+    params = {"output_config": {"format": {"type": "json_schema"}, "effort": "medium"}, "extra_body": extra}
+    apply_reasoning_plan(params, build_anthropic_effort_plan("anthropic", "high"), override=override)
+    assert params["output_config"] == {"format": {"type": "json_schema"}, "effort": "high" if override else "low"}
+    assert params["extra_body"] == {"routing": "keep"}
+    assert extra == {"routing": "keep", "output_config": {"effort": "low"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("template", "value", "thinking", "effort", "extension"),
+    [
+        ("anthropic", "High_1", {"type": "adaptive"}, "High_1", {}),
+        ("anthropic-qwen", "false", None, None, {"enable_thinking": False}),
+        ("anthropic-qwen-budget", "1", None, None, {"thinking_budget": 1}),
+        ("anthropic-qwen-budget", "999999999", None, None, {"thinking_budget": 999999999}),
+        ("anthropic-deepseek", "xhigh", {"type": "enabled"}, "xhigh", {}),
+        ("anthropic-zai", "high", {"type": "enabled"}, None, {"reasoning_effort": "high"}),
+        ("anthropic-budget", "1024", {"type": "enabled", "budget_tokens": 1024}, None, {}),
+        ("anthropic", "disabled", {"type": "disabled"}, None, {}),
+        ("anthropic-deepseek", "disabled", {"type": "disabled"}, None, {}),
+        ("anthropic-zai", "disabled", {"type": "disabled"}, None, {}),
+        ("anthropic-budget", "disabled", {"type": "disabled"}, None, {}),
+    ],
+)
+async def test_explicit_anthropic_effort_on_wire(monkeypatch, stream, template, value, thinking, effort, extension):
+    anthropic = pytest.importorskip("anthropic")
+    httpx = _anthropic_sdk_httpx_module()
+    requests = []
+
+    def respond(request):
+        assert request.url.path == "/v1/messages"
+        body = json.loads(request.content)
+        requests.append(body)
+        message = {
+            "id": "msg-1", "role": "assistant", "type": "message", "model": body["model"], "content": [],
+            "usage": {"input_tokens": 1, "output_tokens": 0},
+        }
+        if body.get("stream"):
+            events = [{"type": "message_start", "message": message}, {"type": "message_stop"}]
+            data = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+            return httpx.Response(200, text=data, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={**message, "content": [{"type": "text", "text": "ok"}]})
+
+    output_format = {"type": "json_schema", "schema": {"type": "object"}}
+    params = {
+        "model": "custom-model", "max_tokens": 2048,
+        "output_config": {"format": output_format}, "extra_body": {"routing": "keep"},
+    }
+    if template == "anthropic-deepseek" and effort:
+        params["extra_body"]["output_config"] = params.pop("output_config")
+    disabled = value in ("disabled", "false")
+    apply_reasoning_plan(params, build_anthropic_effort_plan(template, value, disabled=disabled))
+    client = AnthropicModelClient(
+        ModelRequestConfig(**params),
+        ModelClientConfig(client_provider="Anthropic", api_key="mock", api_base="https://example.invalid"),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+        sdk = anthropic.AsyncAnthropic(
+            base_url="https://example.invalid", api_key="mock", http_client=http_client, max_retries=0,
+        )
+        monkeypatch.setattr(client, "_create_async_anthropic_client", lambda **_: sdk)
+        if stream:
+            async for _ in client.stream("hello"):
+                pass
+        else:
+            await client.invoke("hello")
+
+    (body,) = requests
+    assert body.pop("messages")
+    assert body.pop("stream", False) is stream
+    expected_output = {"format": output_format}
+    if effort:
+        expected_output["effort"] = effort
+    expected = {
+        "model": "custom-model", "max_tokens": 2048, "routing": "keep",
+        "output_config": expected_output, **extension,
+    }
+    if thinking is not None:
+        expected["thinking"] = thinking
+    assert body == expected
+    if "enable_thinking" in extension:
+        assert body["enable_thinking"] is False
+    if "thinking_budget" in extension:
+        assert type(body["thinking_budget"]) is int
 
 
 def test_reasoning_config_is_public_recommended_shape() -> None:
@@ -878,7 +1107,8 @@ def test_openai_account_responses_reasoning_effort_maps_to_reasoning_body() -> N
         stop=None,
     )
 
-    assert body["reasoning"] == {"effort": "high"}
+    # An explicit effort still asks for a readable summary, as the API-key client does.
+    assert body["reasoning"] == {"effort": "high", "summary": "auto"}
 
 
 def test_generic_openai_profile_infers_qianfan_from_api_base_for_glm() -> None:

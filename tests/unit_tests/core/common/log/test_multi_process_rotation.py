@@ -1,34 +1,29 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2027. All rights reserved.
-"""Several processes appending to one log file must not damage lines.
-
-Ordinary writes never take a lock. Rotation takes one, so that only one
-process at a time copies and truncates the shared file, and keeps what the
-others appended meanwhile. Between copying the end of the file and emptying
-it there is a short moment in which a line another process appends is lost;
-those lines are the only ones that may be missing.
-"""
+"""Several processes must retain every line while appending and rotating."""
 
 import logging
 import multiprocessing
 import re
 import time
+from pathlib import Path
+
+import pytest
 
 _MAX_BYTES = 256 * 1024
 _BACKUPS = 80
 _SECONDS = 1.2
 _LINE = re.compile(rb"^(P\d)-(\d{7})-x+\r?$")
-# Lines another process may append in the moment between the copy of the end of
-# the file and emptying it, for each rotation and each writer.
-_LINES_THAT_MAY_BE_LOST_PER_ROTATION = 50
 
 
-def _write_lines(log_file: str, tag: str, seconds: float, results) -> None:
+def _write_lines(log_file: str, tag: str, seconds: float, results, lock_mode: str) -> None:
     """Append numbered lines to ``log_file`` for ``seconds`` and report how many."""
     try:
         from openjiuwen.core.common.logging.default.default_impl import SafeRotatingFileHandler
 
         handler = SafeRotatingFileHandler(
-            log_file, maxBytes=_MAX_BYTES, backupCount=_BACKUPS, encoding="utf-8"
+            log_file, maxBytes=_MAX_BYTES, backupCount=_BACKUPS, encoding="utf-8",
+            log_lock_dir=Path(log_file).parent / "log-locks" if lock_mode == "centralized" else None,
+            lock_on_log_file=lock_mode == "active",
         )
         handler.setFormatter(logging.Formatter("%(message)s"))
         logger = logging.getLogger("rotation." + tag)
@@ -46,21 +41,17 @@ def _write_lines(log_file: str, tag: str, seconds: float, results) -> None:
         results.put(error)
 
 
-def _reversed(items):
-    return list(items)[::-1]
-
-
 def _archives(log_dir):
-    paths = [path for path in log_dir.glob("shared.log.*") if not path.name.endswith(".lock")]
-    return sorted(paths, key=lambda path: int(path.name.rsplit(".", 1)[1]))
+    return sorted(log_dir.glob("shared_*.log"))
 
 
-def test_three_processes_share_one_file_without_damaging_lines(tmp_path):
+@pytest.mark.parametrize("lock_mode", ["legacy", "centralized", "active"])
+def test_three_processes_share_one_file_without_damaging_lines(tmp_path, lock_mode):
     log_file = str(tmp_path / "shared.log")
     context = multiprocessing.get_context("spawn")
     results = context.Queue()
     processes = [
-        context.Process(target=_write_lines, args=(log_file, f"P{index}", _SECONDS, results))
+        context.Process(target=_write_lines, args=(log_file, f"P{index}", _SECONDS, results, lock_mode))
         for index in (1, 2, 3)
     ]
     for process in processes:
@@ -74,8 +65,10 @@ def test_three_processes_share_one_file_without_damaging_lines(tmp_path):
     assert all(isinstance(count, int) for count in counts), f"a writer failed: {counts}"
     written = sum(counts)
 
-    # The oldest archive has the highest number; the active file holds the newest lines.
-    files = [*_reversed(_archives(tmp_path)), tmp_path / "shared.log"]
+    # Timestamped archives sort oldest first; the active file holds the newest lines.
+    archives = _archives(tmp_path)
+    assert archives, "the test must trigger rotation"
+    files = [*archives, tmp_path / "shared.log"]
     found = damaged = duplicates = 0
     last_number = {"P1": 0, "P2": 0, "P3": 0}
     seen = set()
@@ -98,12 +91,15 @@ def test_three_processes_share_one_file_without_damaging_lines(tmp_path):
     assert damaged == 0, "a line was cut by a concurrent write or truncation"
     assert duplicates == 0, "a line was written to the file twice"
 
-    rotations = len(_archives(tmp_path))
-    lost = written - found
-    assert lost <= _LINES_THAT_MAY_BE_LOST_PER_ROTATION * rotations, f"{lost} of {written} lines were lost"
+    assert found == written, f"{written - found} of {written} lines were lost"
 
-    numbers = [int(path.name.rsplit(".", 1)[1]) for path in _archives(tmp_path)]
-    assert numbers == list(range(1, len(numbers) + 1)), "archive numbering has gaps"
+    assert all(re.fullmatch(r"shared_[0-9]{8}_[0-9]{6}\.log", path.name) for path in archives)
     # Every archive is a rotated full file: none was overwritten or truncated
     # by a second rotation of the same segment.
-    assert all(path.stat().st_size >= _MAX_BYTES * 0.9 for path in _archives(tmp_path))
+    assert all(path.stat().st_size >= _MAX_BYTES * 0.9 for path in archives)
+    if lock_mode == "centralized":
+        lock_dir = tmp_path / "log-locks"
+        assert len(list(lock_dir.glob("shared.log-*.lock"))) == 1
+        assert not list(tmp_path.glob("*.lock"))
+    elif lock_mode == "active":
+        assert not list(tmp_path.rglob("*.lock"))

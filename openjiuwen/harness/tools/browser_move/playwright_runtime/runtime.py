@@ -40,7 +40,7 @@ from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentRail,
 )
-from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
+from openjiuwen.harness.browser_task_deadline import BROWSER_SUMMARY_ONLY_S, browser_task_budget_s, browser_task_type
 from openjiuwen.harness.rails._multimodal import (
     should_enable_read_image_multimodal,
 )
@@ -414,6 +414,32 @@ def _contains_any_token(value: str, tokens: Iterable[str]) -> bool:
     return False
 
 
+def _model_failure_diagnostic_text(exception: Exception | None) -> str:
+    """Collect diagnostic text that may be hidden behind a localized user message."""
+    parts: list[str] = []
+    current: BaseException | None = exception
+    visited: set[int] = set()
+    while isinstance(current, BaseException) and id(current) not in visited:
+        visited.add(id(current))
+        parts.append(str(current))
+        template = getattr(current, "_template_message", None)
+        if isinstance(template, str) and template:
+            parts.append(template)
+        params = getattr(current, "params", None)
+        if isinstance(params, dict):
+            error_msg = params.get("error_msg")
+            if error_msg:
+                parts.append(str(error_msg))
+        message = getattr(current, "message", None)
+        if isinstance(message, str) and message:
+            parts.append(message)
+        cause = getattr(current, "cause", None)
+        if not isinstance(cause, BaseException):
+            cause = current.__cause__
+        current = cause if isinstance(cause, BaseException) else None
+    return "\n".join(parts)
+
+
 def _has_non_empty_mapping_value(
     value: Dict[str, Any],
     keys: Iterable[str],
@@ -451,6 +477,7 @@ class BrowserAgentRuntime:
         guardrails: BrowserRunGuardrails,
         instance: Optional[BrowserInstanceConfig] = None,
         allowed_tool_names: Optional[Iterable[str]] = None,
+        api_mode: str | None = None,
     ) -> None:
         ensure_browser_runtime_client_patch()
         self._instance = instance
@@ -466,6 +493,7 @@ class BrowserAgentRuntime:
             guardrails=guardrails,
             instance=instance,
             allowed_tool_names=resolved_allowed_tool_names,
+            api_mode=api_mode,
         )
         self._browser_custom_action_tool = None
         self._browser_list_actions_tool = None
@@ -2930,7 +2958,7 @@ class BrowserRuntimeRail(AgentRail):
         # still bounds synthesis in both llm and hybrid modes.
         remaining = min(float(state.get("deadline_at") or time.time() + 60) - time.time(),
                         float(state.get("invocation_remaining_s", 60)))
-        if remaining <= 15 and str(state.get("status")) not in _BROWSER_TERMINAL_STATUSES:
+        if remaining <= BROWSER_SUMMARY_ONLY_S and str(state.get("status")) not in _BROWSER_TERMINAL_STATUSES:
             state["status"] = "partial" if self._has_task_evidence(state) else "blocked"
             state["terminal_reason"] = "task_deadline_insufficient_for_action"
             state["next_action_class"] = "finish"
@@ -3233,7 +3261,11 @@ class BrowserRuntimeRail(AgentRail):
                             "retryable": True, "finish_reason": details["finish_reason"],
                             "output_tokens": details["output_tokens"]}
             current = getattr(current, "cause", None) or current.__cause__
-        if "llm repeated stream output detected" in message:
+        diagnostic = _model_failure_diagnostic_text(exception).lower()
+        if (
+            "llm repeated stream output detected" in message
+            or "llm repeated stream output detected" in diagnostic
+        ):
             code, source, stage, retryable = "model_repeated_output", "model", "stream", False
         elif "first_chunk" in message or "first_token" in message:
             code, source, stage, retryable = "model_first_chunk_timeout", "client", "first_chunk", True
@@ -3316,6 +3348,12 @@ class BrowserRuntimeRail(AgentRail):
         now = time.time()
         observations = cls._task_observations(state)
         excerpt = observations
+        retryable = cls._terminal_result_retryable({**state, "status": status}, missing)
+        execution = execution_journal.project(state)
+        recovery = cls._recommended_recovery(state, missing)
+        if execution["unresolved"] and not retryable:
+            # Keep uncertain effects visible without asking for an impossible retry.
+            recovery = execution["recovery"] = "report_retained_facts_without_retry"
         return {
             "status": status,
             "task_id": state.get("task_id"),
@@ -3337,7 +3375,7 @@ class BrowserRuntimeRail(AgentRail):
                 "text_completeness_unknown_count": sum(item.get("raw_text_truncated") is None for item in excerpt),
                 "order": "historical_observation_order",
             },
-            "execution": execution_journal.project(state),
+            "execution": execution,
             "verification_scope": "execution_and_observations",
             "completion_basis": "worker_judgment",
             "blockers": blockers[:10],
@@ -3360,8 +3398,8 @@ class BrowserRuntimeRail(AgentRail):
             "current_page": dict(state.get("last_page") or {}),
             "terminal_reason": "runtime_completion_requirements_missing"
             if state.get("status") == "completed" and missing else state.get("terminal_reason"),
-            "retryable": cls._terminal_result_retryable({**state, "status": status}, missing),
-            "recommended_recovery": cls._recommended_recovery(state, missing),
+            "retryable": retryable,
+            "recommended_recovery": recovery,
             "resume_count": int(state.get("resume_count") or 0),
             "deadline": {
                 "budget_s": float(state.get("deadline_budget_s") or 0.0),
@@ -3387,6 +3425,8 @@ class BrowserRuntimeRail(AgentRail):
             return False
         deadline_at = float(state.get("deadline_at") or 0.0)
         if deadline_at and deadline_at <= time.time():
+            return False
+        if deadline_at and deadline_at - time.time() <= BROWSER_SUMMARY_ONLY_S and unresolved_writes(state):
             return False
         failure = state.get("model_failure") or {}
         if failure and not failure.get("retryable"):

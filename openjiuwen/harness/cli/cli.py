@@ -181,6 +181,7 @@ class CLIOptions:
         model: Model name.
         api_key: API key.
         api_base: API base URL.
+        api_mode: API mode of the model (empty means Chat Completions).
         remote: Remote agent-server URL.
         verbose: Verbose logging flag.
         workspace: Agent workspace directory.
@@ -190,6 +191,7 @@ class CLIOptions:
     model: Optional[str] = None
     api_key: Optional[str] = None
     api_base: Optional[str] = None
+    api_mode: str | None = None
     remote: Optional[str] = None
     verbose: bool = False
     workspace: Optional[str] = None
@@ -214,6 +216,7 @@ async def _run_chat(opts: CLIOptions) -> None:
         server_url=opts.remote,
         workspace=opts.workspace,
         verbose=opts.verbose,
+        api_mode=opts.api_mode,
     )
 
     backend = create_backend(cfg)
@@ -243,6 +246,7 @@ async def _run_once(
         server_url=opts.remote,
         workspace=opts.workspace,
         verbose=opts.verbose,
+        api_mode=opts.api_mode,
     )
     return await run_once(cfg, prompt, output_format)
 
@@ -258,6 +262,11 @@ async def _run_once(
 @click.option("--provider", default=None, help="LLM provider.")
 @click.option("--api-key", default=None, help="API key.")
 @click.option("--api-base", default=None, help="API base URL.")
+@click.option(
+    "--api-mode",
+    default=None,
+    help="API mode: chat_completions (default), responses or anthropic_messages.",
+)
 @click.option(
     "--remote",
     default=None,
@@ -279,6 +288,7 @@ def cli(ctx: click.Context, **kwargs: Any) -> None:
         provider=kwargs.get("provider"),
         api_key=kwargs.get("api_key"),
         api_base=kwargs.get("api_base"),
+        api_mode=kwargs.get("api_mode"),
         remote=kwargs.get("remote"),
         verbose=kwargs.get("verbose", False),
         workspace=kwargs.get("workspace"),
@@ -308,6 +318,7 @@ def chat(ctx: click.Context) -> None:
                 model=setup["model"],
                 api_key=setup["api_key"],
                 api_base=setup["api_base"],
+                api_mode=opts.api_mode,
                 remote=opts.remote,
                 verbose=opts.verbose,
                 workspace=opts.workspace,
@@ -485,6 +496,7 @@ async def _run_auto_harness(
         api_base=opts.api_base,
         workspace=opts.workspace,
         verbose=opts.verbose,
+        api_mode=getattr(opts, "api_mode", None),
     )
     model = Model(
         model_client_config=ModelClientConfig(
@@ -493,6 +505,7 @@ async def _run_auto_harness(
             api_base=cli_cfg.api_base,
             timeout=config.model_timeout_secs,
             ssl_cert=cli_cfg.ssl_cert,
+            api_mode=getattr(cli_cfg, "api_mode", "") or None,
         ),
         model_config=ModelRequestConfig(
             model=cli_cfg.model,

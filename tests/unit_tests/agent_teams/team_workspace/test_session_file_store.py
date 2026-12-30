@@ -122,6 +122,87 @@ class TestSessionFileStore:
         assert store.get(addr) == accepted[0]
         assert not list(store._resolve(addr).parent.glob("*.tmp"))
 
+    @pytest.mark.parametrize("same_content", [False, True])
+    def test_concurrent_task_writers_publish_complete_content(
+        self, store, same_content, tmp_path
+    ):
+        addr = self._addr()
+        text_a = "A" * 4096
+        text_b = text_a if same_content else "B" * 4096
+        texts = [text_a, text_b]
+        barrier = threading.Barrier(2)
+
+        def write(text):
+            barrier.wait()
+            store.put(text, addr)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(write, t) for t in texts]
+            for fut in futs:
+                fut.result()
+
+        assert store.get(addr) in texts
+        assert not list(tmp_path.rglob("*.tmp"))
+
+    def test_task_revision_concurrent_writers_publish_complete_content(
+        self, store, tmp_path
+    ):
+        addr = self._addr(kind="task_revision", revision=3)
+        texts = ["rev-A" * 1024, "rev-B" * 1024]
+        barrier = threading.Barrier(2)
+
+        def write(text):
+            barrier.wait()
+            store.put(text, addr)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(write, t) for t in texts]
+            for fut in futs:
+                fut.result()
+
+        assert store.get(addr) in texts
+        assert not list(tmp_path.rglob("*.tmp"))
+
+    def test_task_writer_does_not_reuse_other_writers_temp_file(
+        self, store, monkeypatch
+    ):
+        import os
+        addr = self._addr()
+        srcs = []
+        barrier = threading.Barrier(2)
+        real_replace = os.replace
+
+        def tracked_replace(src, dst, *args, **kwargs):
+            srcs.append(os.fspath(src))
+            return real_replace(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", tracked_replace)
+
+        def write(text):
+            barrier.wait()
+            store.put(text, addr)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(write, ["one" * 1024, "two" * 1024]))
+
+        assert len(srcs) == 2
+        assert len(set(srcs)) == 2
+
+    def test_task_put_failure_keeps_previous_content_and_cleans_tmp(
+        self, store, monkeypatch, tmp_path
+    ):
+        addr = self._addr()
+        assert store.put("previous", addr) == CONTENT_IN_FILE
+
+        def fail_replace(*args, **kwargs):
+            raise OSError("publish failed")
+
+        monkeypatch.setattr("os.replace", fail_replace)
+        with pytest.raises(OSError, match="publish failed"):
+            store.put("new", addr)
+        assert store.get(addr) == "previous"
+        assert not list(tmp_path.rglob("*.tmp"))
+
     def test_get_missing_file_raises(self, store):
         """A placeholder with no backing file must not surface silently."""
         with pytest.raises(FileNotFoundError, match="content file missing"):

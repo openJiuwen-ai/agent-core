@@ -107,8 +107,8 @@ def narrow_permissions(
         Deep-copied config dict with the ``tools`` field narrowed.
     """
     narrowed = copy.deepcopy(base_config)
-    base_tools = narrowed.get("tools", {})
-    defaults = narrowed.get("defaults", {})
+    base_tools = narrowed.get("tools") or {}
+    defaults = narrowed.get("defaults") or {}
 
     for tool_name, override_level_str in tools_override.items():
         override_level = PermissionLevel(override_level_str)
@@ -184,10 +184,11 @@ def format_base_permissions_for_desc(
 
     Returns:
         Multi-line string describing current base permissions and narrowing
-        rules.  Returns empty string if ``tools`` is empty or missing.
+        rules.  Returns empty string if both ``tools`` and ``defaults`` are
+        empty or missing.
     """
-    tools = config.get("tools", {})
-    defaults = config.get("defaults", {})
+    tools = config.get("tools") or {}
+    defaults = config.get("defaults") or {}
     if not tools and not defaults:
         return ""
 
@@ -201,6 +202,17 @@ def format_base_permissions_for_desc(
     # List explicit tool rules first.
     for tool, level in sorted(tools.items()):
         lines.append(f"- {tool}: {level}")
+
+    # List per-tool defaults that are not shadowed by an explicit rule above.
+    # narrow_permissions resolves defaults[tool] before defaults["*"], so the
+    # description must expose the same precedence.
+    for tool, level in sorted(defaults.items()):
+        if tool == "*" or tools.get(tool) is not None:
+            continue
+        if lang == "cn":
+            lines.append(f"- {tool}: {level} (defaults 兜底)")
+        else:
+            lines.append(f"- {tool}: {level} (defaults fallback)")
 
     # Show the default wildcard if present (tools not listed above follow this).
     wildcard = defaults.get("*")

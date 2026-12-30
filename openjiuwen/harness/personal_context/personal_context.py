@@ -1399,10 +1399,21 @@ class PersonalContext:
                 raise _state_error("only fetch service schedule fields may be updated")
             source_changed = current.source != service.source
             interval_changed = current.interval_seconds != service.interval_seconds
+            # Provider snapshots time_range and max_items_per_run at creation; either
+            # change must rebuild the provider or the new values stay dormant until
+            # the next process restart.
+            schedule_changed = (
+                current.time_range != service.time_range
+                or current.max_items_per_run != service.max_items_per_run
+            )
             services[index] = service
             updated = config.model_copy(update={"fetch_services": tuple(services)})
-            new_provider = self._create_fetch_provider(service) if source_changed else None
             async with _control_lock(self._fetch_lock):
+                # Build inside the lock so a transcriber update arriving while
+                # waiting for the lock is not overwritten by the stale capture.
+                new_provider = (
+                    self._create_fetch_provider(service) if (source_changed or schedule_changed) else None
+                )
                 pipeline = self._pipeline_service
                 if pipeline is not None:
                     pipeline.replace_configuration(updated)

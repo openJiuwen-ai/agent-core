@@ -9,6 +9,7 @@ P2P (send) and Pub-Sub (publish/subscribe) messaging through a MessageBus.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from typing import Any, Optional, TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -232,8 +233,7 @@ class TeamRuntime:
 
         runtime_ref = self
 
-        def wrapped():
-            agent = provider()
+        def _bind(agent):
             if isinstance(agent, CommunicableAgent):
                 agent.bind_runtime(runtime_ref, agent_id)
                 logger.debug(
@@ -247,7 +247,17 @@ class TeamRuntime:
                 )
             return agent
 
-        return wrapped
+        if inspect.iscoroutinefunction(provider):
+            async def wrapped_async():
+                agent = await provider()
+                return _bind(agent)
+            return wrapped_async
+
+        def wrapped_sync():
+            agent = provider()
+            return _bind(agent)
+
+        return wrapped_sync
 
     def unregister_agent(self, agent_id: str) -> Optional[AgentCard]:
         """Remove an agent from this runtime.

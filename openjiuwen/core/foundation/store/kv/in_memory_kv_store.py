@@ -55,7 +55,7 @@ class InMemoryKVStore(BaseKVStore):
                     return False
 
             # Either not present or expired → set it
-            expiry_ts = current_time + expiry if expiry is not None else None
+            expiry_ts = current_time + expiry if expiry else None
             self._store[key] = (value, expiry_ts)
             return True
 
