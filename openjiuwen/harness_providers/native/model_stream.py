@@ -109,6 +109,10 @@ class ModelStreamItems:
         """Mark an envelope id another item of the turn uses, so no model item takes it."""
         self._used_ids.add(item_id)
 
+    def reserved_item_ids(self) -> list[str]:
+        """Return the model and tool ids a resumed turn must keep reserved."""
+        return sorted(self._used_ids)
+
     def _start(self, event: ModelStreamEvent) -> ItemEvent:
         item_type = event.item_type or "unknown"
         if event.call_id:

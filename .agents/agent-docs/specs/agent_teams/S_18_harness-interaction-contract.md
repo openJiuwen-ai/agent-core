@@ -237,7 +237,9 @@ finally:
 PERSISTENT_SESSION；可选宿主能力为 USER_INPUT、CHECKPOINT_SINK、MODEL_STREAM_OBSERVATION。宿主声明
 MODEL_STREAM_OBSERVATION 时，`agent.start` 之后才打开 `stream_model_events`（`_prepare` 可能重建内部
 ReAct agent），模型流 item（仅 Responses 模式的模型产生）与 restart 处理同 `DeepAgentHarness`，见 S_19
-与 `harness_providers/AGENTS.md` 不变量 13。
+与 `harness_providers/AGENTS.md` 不变量 13。进入 PAUSED 前，适配器先发出剩余的参数增量，
+再以 `status=interrupted`、`reason=paused` 关闭仍打开的模型 item。暂停快照保留本 Turn 已占用的
+item ID，恢复时不重放已关闭的 item。无论热恢复还是冷恢复，重试复用 provider ID 时都分配新的信封 ID。
 checkpoint schema=1 保存父上下文/DeepAgent 状态、暂停 query、Turn/message ID
 及 queued receipt；仅在暂停/IDLE 安全边界导出。恢复时校验 scope/card/cwd，start 保持 IDLE，
 resume() 调用原生 cold resume；不能直接 send 覆盖尚未恢复的暂停 Turn。详见 F_98。

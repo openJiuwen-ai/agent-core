@@ -358,7 +358,13 @@ async def test_checkpoint_rejects_running_state_and_foreign_scope(adapter, monke
     await adapter.pause()
     checkpoint = await adapter.export_checkpoint()
     restored = create_native_harness_protocol(AgentTemplateSpec(agent_card=AgentCard(id="protocol-native", name="protocol-native")))
-    for invalid in [replace(checkpoint, provider="other"), replace(checkpoint, schema_version="unknown"), replace(checkpoint, agent_id="other")]:
+    invalid_state = {**checkpoint.data, "output_state": {"reserved_item_ids": [42]}}
+    for invalid in [
+        replace(checkpoint, provider="other"),
+        replace(checkpoint, schema_version="unknown"),
+        replace(checkpoint, agent_id="other"),
+        replace(checkpoint, data=invalid_state),
+    ]:
         with pytest.raises(HarnessProtocolError):
             await restored.start(replace(adapter.context, checkpoint=invalid, resume_policy=ResumePolicy.REQUIRE_RESUME))
     await adapter.stop()
@@ -522,3 +528,89 @@ async def test_model_stream_observation_is_wired_after_native_start(monkeypatch,
                          ("started", "msg_1#2", None), ("completed", "msg_1#2", "completed")]
     else:
         assert items == []
+
+
+async def _write_function_call(session, *, complete):
+    from openjiuwen.core.foundation.llm import ModelStreamEvent, ModelStreamEventKind as Kind
+    from openjiuwen.core.single_agent.agents._model_stream import stream_event_frame
+
+    call = {"item_id": "fc_1", "item_type": "function_call", "call_id": "call_1", "name": "weather"}
+    arguments = '{"city":"Paris"}' if complete else '{"city":'
+    updates = [
+        ModelStreamEvent(kind=Kind.ITEM_STARTED, **call),
+        ModelStreamEvent(kind=Kind.ARGUMENTS_DELTA, delta=arguments, **call),
+    ]
+    if complete:
+        updates.append(ModelStreamEvent(kind=Kind.ITEM_DONE, status="completed", **call))
+        updates.append(ModelStreamEvent(kind=Kind.RESPONSE_DONE, status="completed"))
+    for update in updates:
+        await session.write_stream(stream_event_frame(update, index=0))
+
+
+async def _pause_during_function_call(adapter, monkeypatch):
+    from dataclasses import replace
+
+    from openjiuwen.harness_protocol import HostCapability
+    from tests.unit_tests.agent_teams.harness.fixtures import MockContextEngine
+
+    async def save_contexts(engine, session):
+        return {}
+
+    monkeypatch.setattr(MockContextEngine, "save_contexts", save_contexts, raising=False)
+    context = replace(adapter.context, host_capabilities=frozenset({HostCapability.MODEL_STREAM_OBSERVATION}))
+    await adapter.stop()
+    await adapter.start(context)
+    fake = await start_harness(adapter.native_harness, sleep_seconds=5)
+    receipt = await adapter.send(HarnessInput(content="weather"))
+    consumer = asyncio.create_task(collect(adapter, receipt.turn_id))
+    await wait_invoke_running(fake)
+    await _write_function_call(adapter._agent_session, complete=False)
+    await asyncio.wait_for(adapter.pause(), 3)
+    assert fake.cancelled_count == 1
+    return fake, receipt.turn_id, consumer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
+async def test_pause_closes_model_item_before_retry_with_same_provider_id(adapter, monkeypatch, cold):
+    from dataclasses import replace
+
+    from openjiuwen.harness_protocol import ItemLifecycleEvent, StateChangedEvent
+    from openjiuwen.harness_providers.jsonsafe import to_json_safe
+
+    fake, turn_id, consumer = await _pause_during_function_call(adapter, monkeypatch)
+    events = []
+    if cold:
+        checkpoint = await adapter.export_checkpoint()
+        restored = HarnessCheckpoint(**json.loads(json.dumps(to_json_safe(checkpoint))))
+        context = replace(adapter.context, resume_policy=ResumePolicy.REQUIRE_RESUME, checkpoint=restored)
+        await adapter.stop()
+        events = await asyncio.wait_for(consumer, 4)
+        await adapter.start(context)
+        fake = await start_harness(adapter.native_harness)
+        consumer = asyncio.create_task(collect(adapter, turn_id))
+
+    fake.sleep_seconds = 0
+    invoke = fake.invoke
+
+    async def retry(inputs, session, **kwargs):
+        await _write_function_call(session, complete=True)
+        return await invoke(inputs, session, **kwargs)
+
+    fake.invoke = retry
+    await asyncio.wait_for(adapter.resume(), 3)
+    events.extend(await asyncio.wait_for(consumer, 4))
+    assert kinds(events)[-1] is TurnEventKind.FINISHED
+    items = [e for e in events if isinstance(e.event, ItemLifecycleEvent)]
+    assert [(e.item_id, e.event.kind.value) for e in items] == [
+        ("fc_1", "started"), ("fc_1", "updated"), ("fc_1", "completed"),
+        ("fc_1#2", "started"), ("fc_1#2", "updated"), ("fc_1#2", "completed"),
+    ]
+    paused = next(e for e in events if isinstance(e.event, StateChangedEvent) and e.event.new is HarnessState.PAUSED)
+    assert events.index(items[2]) < events.index(paused)
+    assert items[1].event.data["arguments_delta"] == items[2].event.data["arguments"] == '{"city":'
+    assert items[2].event.data["status"] == "interrupted"
+    assert items[2].event.data["reason"] == "paused"
+    assert items[3].event.data["provider_item_id"] == "fc_1"
+    assert items[4].event.data["arguments_delta"] == items[5].event.data["arguments"] == '{"city":"Paris"}'
+    assert items[5].event.data["status"] == "completed"

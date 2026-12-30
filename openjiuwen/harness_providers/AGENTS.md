@@ -271,8 +271,9 @@ provider packages `.agents/agent-docs/feature-impl/F_20261010_third-party-harnes
     delta is 200 ms old; the item's `COMPLETED` carries the whole arguments,
     `call_id` and `name`. Every opened item is completed: by its own done
     update, by the closing update (`interrupted` with the reason, `failed`,
-    `cancelled`), by a restart, or at the turn's end. Envelope item ids stay
-    unique among all the turn's items: a provider id that an earlier model
+    `cancelled`), by a restart, before `native_v2` enters `PAUSED`, or at the
+    turn's end. The paused checkpoint retains the ids already taken. Envelope
+    item ids stay unique among all the turn's items: a provider id that an earlier model
     item or a tool item uses, or that equals the item's own call id (its tool
     item takes that), gets `#n`, and `data["provider_item_id"]` keeps the
     provider's id. Without the capability the frames are
