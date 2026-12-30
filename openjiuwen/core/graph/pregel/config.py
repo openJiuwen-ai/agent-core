@@ -3,7 +3,7 @@
 
 from typing import TypedDict, Optional
 
-from openjiuwen.core.graph.pregel.constants import MAX_RECURSIVE_LIMIT, RECURSION_LIMIT
+from openjiuwen.core.graph.pregel.constants import IS_MAIN, MAX_RECURSIVE_LIMIT, RECURSION_LIMIT
 
 
 class PregelConfig(TypedDict, total=False):
@@ -11,6 +11,7 @@ class PregelConfig(TypedDict, total=False):
     session_id: Optional[str]
     recursion_limit: int
     ns: Optional[str]
+    is_main: bool
 
 
 class InnerPregelConfig(PregelConfig, total=False):
@@ -20,6 +21,8 @@ class InnerPregelConfig(PregelConfig, total=False):
 
 def create_inner_config(config: PregelConfig) -> InnerPregelConfig:
     inner_config: InnerPregelConfig = config.copy()
+    # is_main 只描述这一次调用；留在 config 里会被嵌套子图/循环继承成主图
+    inner_config.pop(IS_MAIN, None)
     if not inner_config.get(RECURSION_LIMIT):
         inner_config[RECURSION_LIMIT] = MAX_RECURSIVE_LIMIT
     return inner_config

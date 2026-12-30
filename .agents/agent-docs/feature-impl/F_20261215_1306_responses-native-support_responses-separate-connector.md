@@ -57,7 +57,7 @@ migration_sha256: 8a4f92d73cc165d83203f00d7edd1661d41a4844c78ca279cf39fcb6fc0652
 
 ## Basis
 
-- Design: `D-20261127-1102-responses-native-support` (native Responses API support, issue #2898), section 5.3 (F1, a separate Responses connector) and the phase-1 rows of the roadmap in section 6.1.
+- Design: [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) (native Responses API support, issue #2898), section 5.3 (F1, a separate Responses connector) and the phase-1 rows of the roadmap in section 6.1.
 - Specs: none changed. No spec covers the LLM model clients.
 - Date: 2026-12-15.
 - Delivered: phase 1, in the four roadmap PRs below: #3685, #3703 and #3799, merged into `develop`, and the move, which carries this record.

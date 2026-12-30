@@ -10,6 +10,10 @@ from typing import Any, Awaitable, Callable, Mapping
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
+from openjiuwen.core.single_agent.interrupt.state import (
+    INTERRUPTION_KEY,
+    pending_interrupts,
+)
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.rails.evolution.evolution_interrupt_rail import (
     EVOLUTION_APPROVAL_INTERRUPT_KIND,
@@ -35,10 +39,44 @@ from openjiuwen.harness.rails.evolution.manager.types import (
 )
 
 
+def _has_pending_loop_interrupts(agent: Any, *, kind: Any | None = None) -> bool:
+    """Detect whether ``agent.loop_session`` holds any pending tool interrupts."""
+    loop_session = getattr(agent, "loop_session", None)
+    get_state = getattr(loop_session, "get_state", None)
+    if not callable(get_state):
+        return False
+    try:
+        pending = pending_interrupts(get_state(INTERRUPTION_KEY))
+    except Exception:  # noqa: BLE001 - state inspection must never break language/config updates
+        logger.debug("[EvolutionManager] failed to inspect loop interrupt state", exc_info=True)
+        return False
+    if kind is None:
+        return bool(pending)
+    return any(getattr(item, "kind", None) == kind for item in pending)
+
+
+def _has_pending_interrupt_state(agent: Any) -> bool:
+    """Detect whether the agent currently holds any paused tool interrupt."""
+    if agent is None:
+        return False
+    if _has_pending_loop_interrupts(agent):
+        return True
+    checkpointer = getattr(agent, "checkpointer", None)
+    if checkpointer is None:
+        return False
+    for attr in ("_interrupt_states", "interrupt_states"):
+        states = getattr(checkpointer, attr, None)
+        if isinstance(states, Mapping) and any(states.values()):
+            return True
+    return False
+
+
 def _has_pending_evolution_approval_state(agent: Any) -> bool:
     """Detect whether the agent currently holds a paused evolution approval interrupt."""
     if agent is None:
         return False
+    if _has_pending_loop_interrupts(agent, kind=EVOLUTION_APPROVAL_INTERRUPT_KIND):
+        return True
     checkpointer = getattr(agent, "checkpointer", None)
     if checkpointer is None:
         return False
@@ -87,6 +125,7 @@ class EvolutionManager:
     ) -> None:
         self._trajectory_span_processor = trajectory_span_processor
         self._language = str(language or "cn")
+        self._language_sync_pending = False
         self._auto_save = bool(auto_save)
         self._auto_save_deferred = False
         self._sys_operation: Any | None = None
@@ -146,6 +185,11 @@ class EvolutionManager:
     @property
     def language(self) -> str:
         return self._language
+
+    @property
+    def language_sync_pending(self) -> bool:
+        """Whether runtime binding re-sync was deferred while an interrupt replay was pending."""
+        return self._language_sync_pending
 
     @property
     def auto_save(self) -> bool:
@@ -279,6 +323,7 @@ class EvolutionManager:
         if target is None:
             return
         self._agent = target
+        self._language_sync_pending = False
         self._registry.sync_after_reload(manager=self, agent=target)
 
     # ---- Runtime hot updates ----
@@ -288,17 +333,57 @@ class EvolutionManager:
         for module in self._registry.list_modules():
             module.on_model_update(llm, model)
 
-    def update_language(self, language: str) -> None:
-        """Propagate language updates to registry, interrupt rail, modules, and runtime bindings."""
+    def set_approval_language(self, language: str) -> None:
+        """Update only the user-facing approval card language without rebinding tools."""
+        self._interrupt_rail.language = str(language or self._language)
+
+    @staticmethod
+    def _should_defer_binding_sync(
+        target: Any,
+        pending_checker: Callable[[Any], bool] | None = None,
+    ) -> bool:
+        if getattr(target, "is_invoke_active", False) is True:
+            return True
+        if callable(pending_checker) and pending_checker(target):
+            return True
+        return _has_pending_interrupt_state(target)
+
+    def update_language(
+        self,
+        language: str,
+        *,
+        agent: Any | None = None,
+        defer_if_pending: bool = True,
+        pending_checker: Callable[[Any], bool] | None = None,
+        sync_interrupt_rail: bool = True,
+    ) -> bool:
+        """Propagate language updates to registry, interrupt rail, modules, and runtime bindings.
+
+        When an interrupt replay is pending or active, defers ``sync_after_reload``
+        so re-registering localized tool schemas does not invalidate deferred tool
+        fingerprints (such as ``ProgressiveToolRail``) mid-resume.
+        """
         resolved = str(language or "cn")
         changed = resolved != self._language
         self._language = resolved
         self._registry.language = resolved
-        self._interrupt_rail.language = resolved
+        if sync_interrupt_rail:
+            self._interrupt_rail.language = resolved
         for module in self._registry.list_modules():
             module.on_language_update(resolved)
-        if changed and self._agent is not None:
-            self._registry.sync_after_reload(manager=self, agent=self._agent)
+
+        needs_sync = changed or self._language_sync_pending
+        target = agent or self._agent
+        if not needs_sync or target is None:
+            return True
+
+        if defer_if_pending and self._should_defer_binding_sync(target, pending_checker):
+            self._language_sync_pending = True
+            return False
+
+        self._language_sync_pending = False
+        self._registry.sync_after_reload(manager=self, agent=target)
+        return True
 
     def set_auto_save(
         self,

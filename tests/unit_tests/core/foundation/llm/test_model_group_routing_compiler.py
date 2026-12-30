@@ -2,6 +2,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Tests for model selection routing compiler."""
 
+from unittest.mock import patch
+
 import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
@@ -11,7 +13,7 @@ from openjiuwen.core.foundation.llm.routing import (
     compile_model_selection,
     get_model_group_models,
 )
-from openjiuwen.core.foundation.llm.schema.config import ProviderType
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ProviderType
 
 
 def test_compile_single_model_preserves_explicit_request_defaults_and_none():
@@ -355,3 +357,38 @@ def test_get_model_group_models_builds_callable_candidates_from_enabled_routes()
     assert candidates[0].model.model_config.max_tokens == 1024
     assert candidates[0].model.model_config.reasoning is not None
     assert candidates[0].model.model_config.reasoning.effort == "high"
+
+
+def _group_with_routes(strategy, *api_modes):
+    routes = []
+    for index, api_mode in enumerate(api_modes):
+        routes.append({
+            "route_id": f"route-{index}",
+            "model": {
+                "model_id": f"m{index}",
+                "model_name": "gpt-5.6-luna",
+                "provider": ProviderType.OpenAI.value,
+                "api_key": "sk",
+                "api_base": "https://api.openai.com/v1",
+                "client_options": {"api_mode": api_mode} if api_mode else {},
+            },
+        })
+    return {"model_group_id": "group-1", "routing": {"strategy": strategy}, "routes": routes}
+
+
+@pytest.mark.parametrize("api_mode", ["responses", LLMApiMode.Responses], ids=["string", "enum"])
+def test_routed_model_group_warns_that_responses_routes_stay_on_chat(api_mode):
+    with patch("openjiuwen.core.foundation.llm.routing.compiler.llm_logger") as logger:
+        compiled = compile_model_selection(_group_with_routes("ordered-failover", api_mode, None))
+
+    assert compiled.model_client_config.client_provider == ProviderType.IntelliRouter.value
+    assert [call.args[1:] for call in logger.warning.call_args_list] == [("group-1", "route-0")]
+    assert "calls every route through Chat Completions" in logger.warning.call_args.args[0]
+
+
+def test_model_group_without_routing_keeps_the_route_api_mode():
+    with patch("openjiuwen.core.foundation.llm.routing.compiler.llm_logger") as logger:
+        compiled = compile_model_selection(_group_with_routes(None, "responses"))
+
+    assert compiled.model_client_config.api_mode == LLMApiMode.Responses
+    logger.warning.assert_not_called()

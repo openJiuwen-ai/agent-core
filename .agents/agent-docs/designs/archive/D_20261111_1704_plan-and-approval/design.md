@@ -83,8 +83,8 @@ Leader 启动和成员计划审批共用团队运行环境，分别维护会话�
 
 ## 11. 参考与交接
 
-- 直接实施 [F_21 Team.plan 团队计划模式](../../../features/agent_teams/F_21_team-plan.md)。
-- 背景 [F_59「两个对称闸」](../../../features/agent_teams/F_59_condition-named-task-state-machine-with-verify-gate.md#两个对称闸)说明任务状态机与计划闸的沿革。
+- 直接实施 [F_21 Team.plan 团队计划模式](../../../feature-impl/F_20260527_team-plan.md)。
+- 背景 [F_59「两个对称闸」](../../../feature-impl/F_20260709_condition-named-task-state-machine-with-verify-gate.md#两个对称闸)说明任务状态机与计划闸的沿革。
 
 
 ### 可读的旧格式关联原稿

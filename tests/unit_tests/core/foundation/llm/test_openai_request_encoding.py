@@ -10,7 +10,13 @@ import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig, ToolMessage
+from openjiuwen.core.foundation.llm import (
+    ModelClientConfig,
+    ModelRequestConfig,
+    ToolMessage,
+    apply_reasoning_plan,
+    build_chat_effort_plan,
+)
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
 
 
@@ -77,6 +83,84 @@ async def call_model(client, messages, stream, **kwargs):
     if stream:
         return "".join([chunk.content async for chunk in client.stream(messages, **kwargs)])
     return (await client.invoke(messages, **kwargs)).content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("template", "value", "disabled", "expected"),
+    [
+        ("openai", "custom_High-1.0", False, {"reasoning_effort": "custom_High-1.0"}),
+        ("deepseek", "medium", False, {"thinking": {"type": "enabled"}, "reasoning_effort": "medium"}),
+        ("zai", "low", False, {"thinking": {"type": "enabled", "clear_thinking": False}, "reasoning_effort": "low"}),
+        ("qwen", "xhigh", False, {"enable_thinking": True, "reasoning_effort": "xhigh"}),
+        ("openrouter", "high", False, {"reasoning": {"effort": "high"}}),
+        ("together", "max", False, {"reasoning": {"enabled": True}, "reasoning_effort": "max"}),
+        ("string-thinking", "high", False, {"thinking": "high"}),
+        ("thinking-budget", "4096", False, {"thinking_budget": 4096}),
+        ("openai", "minimal", True, {"reasoning_effort": "minimal"}),
+        ("deepseek", "disabled", True, {"thinking": {"type": "disabled"}}),
+        ("zai", "disabled", True, {"thinking": {"type": "disabled"}}),
+        ("qwen", "false", True, {"enable_thinking": False}),
+        ("vllm", "false", True, {"chat_template_kwargs": {"enable_thinking": False, "keep": 1}}),
+        ("openrouter", "none", True, {"reasoning": {"effort": "none"}}),
+        ("together", "false", True, {"reasoning": {"enabled": False}}),
+        ("string-thinking", "none", True, {"thinking": "none"}),
+    ],
+)
+async def test_explicit_chat_effort_on_wire(request_client, stream, template, value, disabled, expected):
+    client, requests, _ = request_client
+    options = {"model": "deepseek-v4-pro", "extra_body": {"provider_option": "keep"}}
+    if template == "vllm":
+        options["extra_body"]["chat_template_kwargs"] = {"keep": 1}
+    client.model_config = ModelRequestConfig(**options)
+    assert await call_model(client, "hello", stream) == "ok"
+
+    apply_reasoning_plan(options, build_chat_effort_plan(template, value, disabled=disabled))
+    client.model_config = ModelRequestConfig(**options)
+    assert await call_model(client, "hello", stream) == "ok"
+    baseline, actual = requests
+    assert actual["provider_option"] == "keep"
+    if template == "vllm":
+        assert actual["chat_template_kwargs"]["enable_thinking"] is False
+    assert actual == {**baseline, **expected}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("profile", ["vllm", "openai"])
+async def test_explicit_vllm_disable_prevents_automatic_controls_on_wire(request_client, stream, profile):
+    client, requests, _ = request_client
+    client.model_client_config.endpoint_profile = profile
+    params = {"model": "custom-model", "reasoning": {"effort": "high"}, "chat_template_kwargs": {"keep": 1}}
+    apply_reasoning_plan(params, build_chat_effort_plan("vllm", "false", disabled=True))
+    client.model_config = ModelRequestConfig(**params)
+
+    assert await call_model(client, "hello", stream) == "ok"
+    (body,) = requests
+    assert body["chat_template_kwargs"] == {"keep": 1, "enable_thinking": False}
+    assert {"enable_thinking", "thinking_budget", "reasoning_effort", "reasoning"}.isdisjoint(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("direct", [{"template": "keep"}, {"template": "keep", "enable_thinking": True}])
+async def test_vllm_merges_top_level_options_on_wire(request_client, stream, override, direct):
+    client, requests, _ = request_client
+    extra = {"chat_template_kwargs": {"add_generation_prompt": True, "template": "nested"}, "routing": "keep"}
+    original = deepcopy(extra)
+    params = {"model": "custom-model", "chat_template_kwargs": direct, "extra_body": extra}
+    apply_reasoning_plan(params, build_chat_effort_plan("vllm", "false", disabled=True), override=override)
+    client.model_config = ModelRequestConfig(**params)
+    assert await call_model(client, "hello", stream) == "ok"
+    (body,) = requests
+    assert body["routing"] == "keep"
+    assert body["chat_template_kwargs"] == {
+        "template": "keep", "add_generation_prompt": True,
+        "enable_thinking": False if override else direct.get("enable_thinking", False),
+    }
+    assert extra == original
 
 
 @pytest.mark.asyncio

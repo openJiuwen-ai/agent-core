@@ -70,4 +70,4 @@ TaskTool 为桌面任务使用独立子会话。超时时先在工具硬超时�
 
 ## 11. 参考与交接
 
-- 实施记录 [cua_agent desktop subagent](../../../features/harness/F_21_cua-desktop-subagent.md)。
+- 实施记录 [cua_agent desktop subagent](../../../feature-impl/F_20261014_cua-desktop-subagent.md)。

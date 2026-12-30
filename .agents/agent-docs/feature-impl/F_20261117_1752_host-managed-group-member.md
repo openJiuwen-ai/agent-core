@@ -31,6 +31,8 @@ migration_sha256: afc00b9103ba49102b9401a2406bf3a4fe525d913facdf79b37be5c1ea3299
 # 宿主管理群成员角色
 
 SwarmChat 宿主需要接入已有 AI 同事，core 为其登记独立 HOST_MANAGED 身份，不创建另一套智能体。
+
+同一设计标识也见 [JiuwenSwarm 的 AI 同事接入记录](https://gitcode.com/openJiuwen/jiuwenswarm/blob/e5fd048e9ad0b3abe9ecca8b37e8fbc839a49ff3/.agents/agent-docs/feature-impl/F_20261117_1752_colleague-swarmchat.md)。两仓均未收录该设计原文。
 spawn_host_managed_member 写入 READY 名册，发布成员事件；register_host_managed_inbound 管理独立回调。
 群广播处理器向被提及的宿主回调传递已持久化 ConversationMessage，消费是否完成由宿主决定。
 

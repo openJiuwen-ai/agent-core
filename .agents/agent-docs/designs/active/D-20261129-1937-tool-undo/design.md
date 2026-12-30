@@ -601,5 +601,5 @@ Core 由宿主显式挂载撤销 rail。挂载后，可能写入的调用串行�
 ## 11. 参考与交接
 
 - [SDK 接口与不变量](../../../specs/harness/S_20_tool-undo.md)
-- [实施与验证记录](../../../features/F_20261130_0350_tool-undo.md)
-- [会话清理记录](../../../features/F_20261208_1655_revert-session-purge.md)
+- [实施与验证记录](../../../feature-impl/F_20261130_0350_tool-undo.md)
+- [会话清理记录](../../../feature-impl/F_20261208_1655_revert-session-purge.md)

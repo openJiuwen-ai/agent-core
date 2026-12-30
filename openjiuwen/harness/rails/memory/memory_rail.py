@@ -22,6 +22,10 @@ from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmen
 from openjiuwen.harness.prompts.sections.memory import build_memory_section
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.tools.memory import create_memory_tools
+from openjiuwen.harness.workspace.host_visible_read import (
+    read_host_text,
+    sandbox_host_file_is_readable,
+)
 
 
 class MemoryRail(DeepAgentRail):
@@ -216,11 +220,25 @@ class MemoryRail(DeepAgentRail):
             if not os.path.isfile(filepath):
                 continue
             try:
-                result = await self.sys_operation.fs().read_file(filepath)
-                if result.data is not None:
-                    content = (result.data.content or "").strip()
-                    if content:
-                        parts.append(f"## {date_str}\n\n{content}")
+                content = ""
+                host_read_ok = False
+                if sandbox_host_file_is_readable(self.sys_operation, filepath):
+                    try:
+                        content = (await read_host_text(filepath)).strip()
+                        host_read_ok = True
+                    except (OSError, UnicodeDecodeError) as exc:
+                        logger.warning(
+                            "[MemoryRail] host daily memory read failed, "
+                            "falling back to sys_operation %s: %s",
+                            filename,
+                            exc,
+                        )
+                if not host_read_ok:
+                    result = await self.sys_operation.fs().read_file(filepath)
+                    if result.data is not None:
+                        content = (result.data.content or "").strip()
+                if content:
+                    parts.append(f"## {date_str}\n\n{content}")
             except Exception as e:
                 logger.warning(
                     f"[MemoryRail] Failed to read daily memory "

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode
 from openjiuwen.core.session.stream.base import (
     OutputSchema,
 )
@@ -370,3 +371,66 @@ class TestAutoHarnessCli:
 
         assert exit_code == 0
         assert preflight_called is True
+
+    @pytest.mark.asyncio
+    async def test_run_builds_the_model_in_the_given_api_mode(
+        self,
+        tmp_path,
+        monkeypatch,
+    ) -> None:
+        """--api-mode 应传入 auto-harness 构建的 Model。"""
+        monkeypatch.chdir(_make_fake_repo(tmp_path, "cwd_repo"))
+
+        def _create(config, **_kwargs):
+            async def _fake_stream(tasks=None):
+                yield OutputSchema(
+                    type="message",
+                    index=0,
+                    payload={"content": "ok"},
+                )
+
+            mock_orch = MagicMock()
+            mock_orch.run_session_stream = _fake_stream
+            mock_orch.results = []
+            return mock_orch
+
+        async def _fake_render(stream, _console, **_kwargs):
+            async for _ in stream:
+                pass
+            return SimpleNamespace(text="")
+
+        opts = SimpleNamespace(
+            workspace=str(tmp_path),
+            provider="OpenAI",
+            model="gpt-4o",
+            api_key="mock-api-key",
+            api_base="https://api.openai.com/v1",
+            api_mode="responses",
+            verbose=False,
+        )
+        (tmp_path / "auto_harness").mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        with (
+            patch(
+                "openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.create_auto_harness_orchestrator",
+                side_effect=_create,
+            ),
+            patch(
+                "openjiuwen.core.foundation.llm.model.Model",
+                return_value=MagicMock(name="mock_model"),
+            ) as model_cls,
+            patch.dict(
+                sys.modules,
+                _install_renderer_stubs(_fake_render),
+            ),
+        ):
+            exit_code = await _run_auto_harness(
+                opts=opts,
+                request=AutoHarnessRunRequest(goal="api mode"),
+            )
+
+        assert exit_code == 0
+        assert model_cls.call_args.kwargs["model_client_config"].api_mode == LLMApiMode.Responses

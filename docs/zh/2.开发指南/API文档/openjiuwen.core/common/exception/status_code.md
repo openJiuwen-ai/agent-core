@@ -28,7 +28,7 @@
 | WORKFLOW_COMPONENT_EXECUTION_ERROR | 100054 | 组件执行错误。 | 根据错误信息排查指定组件的执行逻辑和输入参数。 |
 | |**内置工作流组件相关错误 (101000 - 101999)**| | |
 | | **End组件 (101010 - 101019)** | | |
-| COMPONENT_END_PARAM_INVALID | 100010 | End组件参数无效。 | 检查End组件的responseTemplate配置是否为有效字符串。 |
+| COMPONENT_END_PARAM_INVALID | 101010 | End组件参数无效。 | 检查End组件的responseTemplate配置是否为有效字符串。 |
 | |**Branch组件 (101020 - 101029)**| | |
 | COMPONENT_BRANCH_PARAM_INVALID | 101020 | Branch组件参数无效。 | 检查Branch组件的分支条件配置是否完整。 |
 | COMPONENT_BRANCH_EXECUTION_ERROR | 101021 | Branch组件执行错误。 | 检查分支条件表达式是否正确,确保至少有一个分支可以匹配。 |
@@ -247,7 +247,7 @@
 | MEMORY_REGISTER_OPERATION_VALIDATION_INVALID | 158009 | 内存迁移操作注册失败。             | 检查实体键和版本号配置。 |
 | MEMORY_MIGRATE_MEMORY_EXECUTION_ERROR | 158010 | 内存迁移执行错误。                 | 检查迁移配置和数据。 |
 | | **Foundation Tool相关错误 (160000 - 169999)** | | |
-| (预留) | | | |
+| (预留) | | 本区间暂未分配错误码；工具定义/执行类错误见 182000–182999，其中 MCP 工具类错误见 182300–182399；185000–185999 同样仍预留未分配。 | |
 | | **Optimization Toolchain相关错误 (170000 - 179999)** | | |
 | | **Prompt Self-optimization (170000 - 170999)** | | |
 | TOOLCHAIN_AGENT_PARAM_ERROR | 170000 | 工具链Agent参数错误。 | 检查参数类型和取值范围。 |
@@ -280,6 +280,7 @@
 | TOOL_STREAM_NOT_SUPPORTED | 182010 | 工具不支持流式。 | 使用invoke方法代替stream。 |
 | TOOL_INVOKE_NOT_SUPPORTED | 182011 | 工具不支持invoke。 | 检查工具实现。 |
 | TOOL_EXECUTION_ERROR | 182012 | 工具执行错误。 | 根据错误信息排查工具逻辑。 |
+| TOOL_ATTACHMENT_INVALID | 182013 | 工具结果附件（如图片）无效。 | 传入图片字节、base64 文本或 data URL，无法识别格式时传入 mime_type。 |
 | | **RESTful API (182100 - 182199)** | | |
 | TOOL_RESTFUL_API_CARD_CONFIG_INVALID | 182100 | RESTful API配置无效。 | 检查API配置参数。 |
 | TOOL_RESTFUL_API_EXECUTION_TIMEOUT | 182101 | RESTful API执行超时。 | 增加timeout参数。 |

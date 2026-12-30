@@ -48,7 +48,7 @@ migration_sha256: f4faa2664b78a23ef5e02efce43c150f7a29f371221b6f95d90e9f8ac1d1a1
 
 ## 背景
 
-Team 扩展机制（[F_100](../features/agent_teams/F_100_team-extension-wiring.md)）已交付事件订阅、协作规则改写与 Ops 查询；
+Team 扩展机制（[F_100](F_20261024_team-extension-mechanism_team-extension-wiring.md)）已交付事件订阅、协作规则改写与 Ops 查询；
 可靠性检测器构建见 [F_20261125_1727](F_20261125_1727_team-reliability-harness-events_team-build-reliability-event.md)。插件供给新
 Agent 种类缺少声明式入口（见需求来源）。本特性提供 `team.create_harness`：spec 声明
 且无已知后端的名字经该事件由插件 Handler 供给实例；SDK / adapter / 注册 provider

@@ -506,8 +506,8 @@ class StreamableHttpClient(McpClient):
             raise RuntimeError("Not connected to streamable-http server")
 
         try:
-            tools_response = await self._await_with_optional_timeout(
-                self._session.list_tools(), timeout
+            tools = await self._await_with_optional_timeout(
+                self._list_all_tools(self._session), timeout
             )
             tools_list = [
                 McpToolCard(
@@ -517,7 +517,7 @@ class StreamableHttpClient(McpClient):
                     input_params=getattr(tool, "inputSchema", {}),
                     annotations=mcp_tool_annotations(tool),
                 )
-                for tool in tools_response.tools
+                for tool in tools
             ]
             logger.info("Retrieved %d tools from streamable-http server", len(tools_list))
             return tools_list

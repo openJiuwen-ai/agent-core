@@ -36,6 +36,7 @@ override it without standing up a real LLM.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -56,6 +57,7 @@ from openjiuwen.agent_teams.workflow.backends._result_text import (
 from openjiuwen.agent_teams.workflow.backends.activity_emitter import build_activity_event
 from openjiuwen.agent_teams.workflow.backends.budget_rail import SwarmflowBudgetRail
 from openjiuwen.agent_teams.workflow.backends.external_turns import ExternalMemberTurns, ExternalTurnOutcome
+from openjiuwen.agent_teams.workflow.backends.worker_plan import PreparedCall, expert_ref, template_identity
 from openjiuwen.agent_teams.workflow.engine.backends.base import AgentBackend, AgentResult
 from openjiuwen.agent_teams.workflow.engine.errors import BackendError
 from openjiuwen.agent_teams.workflow.worktree import SwarmflowWorkerWorktrees
@@ -232,6 +234,7 @@ class TeamWorkerBackend(AgentBackend):
         team_backend: Any = None,
         expert_specs: Mapping[str, Any] | None = None,
         expert_loader: Any = None,
+        agent_group_name: str | None = None,
     ) -> None:
         super().__init__()
         self._model = model
@@ -257,6 +260,8 @@ class TeamWorkerBackend(AgentBackend):
         self._external_cli_agents: tuple[Any, ...] = tuple(external_cli_agents)
         self._expert_specs: dict[str, Any] = dict(expert_specs or {})
         self._expert_loader = expert_loader
+        self._group = agent_group_name or getattr(expert_loader, "group", None) or None
+        self._expert_locks: dict[Any, asyncio.Lock] = {}
         self._run_prefix = self._run_id_prefix(run_id)
         self._worktrees = SwarmflowWorkerWorktrees(
             team_name=team_name,
@@ -289,18 +294,16 @@ class TeamWorkerBackend(AgentBackend):
     async def run(
         self, prompt: str, opts: dict, schema_json: dict | None, *, call_key: str | None = None
     ) -> AgentResult:
+        plan = getattr(opts, "plan", None) or await self.prepare_call(opts)
         member_name = self._next_member_name(opts, call_key)
-        agent_type = opts.get("agent_type")
-        # Expert pick (AgentGroup member). Gated before any resource is touched,
-        # like agent_type: a bad member name is a script error, not a retry.
-        # It runs FIRST so a script naming both knobs is told they are mutually
-        # exclusive, instead of hearing about whichever CLI it also named.
-        expert = await self._gate_agent_template(opts)
+        expert = plan.expert if plan else None
         expert_kw = {"expert": expert} if expert is not None else {}
-        # Gate before any resource is touched: a bad agent_type is a script
-        # error; the engine still retries it (cheap, deterministic) before
-        # AGENT_FAILED reaches the leader.
-        entry = self._gate_agent_type(agent_type) if agent_type else None
+        agent_type = opts.get("agent_type")
+        if plan and plan.entry is not None:
+            entry = plan.entry
+            agent_type = entry.cli_agent
+        else:
+            entry = self._gate_agent_type(agent_type) if agent_type else None
         # The engine tags the worker's started/completed events with the
         # deterministic call-path key; reuse it so live activity events resolve
         # to the same worker node downstream.
@@ -316,7 +319,9 @@ class TeamWorkerBackend(AgentBackend):
             # is touched: a rule violation (pool miss, mutual exclusion, bad
             # effort) is a script error that must not have spent a worktree slot.
             model_config = None
-            if entry is not None:
+            if plan and plan.model_plan is not None:
+                model_config = plan.model_plan.primary
+            elif entry is not None:
                 # Imported lazily: external_model lives under agent_teams.external,
                 # whose package __init__ eagerly imports tool_gateway ->
                 # team_workspace.tools, which re-enters this module mid-init
@@ -348,6 +353,10 @@ class TeamWorkerBackend(AgentBackend):
                 )
             await self._worktrees.ensure(member_name, opts)
             if entry is not None:
+                external_prompt = {}
+                if expert is not None:
+                    worker_text = self._t("swarmflow_worker", key="free")
+                    external_prompt["system_prompt"] = f"{expert.persona}\n\n{worker_text}"
                 outcome = await self._execute_external_worker(
                     prompt,
                     member_name=member_name,
@@ -357,6 +366,7 @@ class TeamWorkerBackend(AgentBackend):
                     schema_json=schema_json,
                     budget_rail=budget_rail,
                     model_config=model_config,
+                    **external_prompt,
                 )
                 return AgentResult(
                     text=outcome.text,
@@ -466,6 +476,7 @@ class TeamWorkerBackend(AgentBackend):
                 external_cli_agents=self._external_cli_agents,
                 gate_agent_type=self._gate_agent_type,
                 gate_agent_template=self._gate_agent_template,
+                merge_expert_external_entry=self._merge_expert_external_entry,
                 external_cwd=self._external_cwd,
                 team_backend=self._team_backend,
                 progress_sink=self.progress_sink,
@@ -490,6 +501,10 @@ class TeamWorkerBackend(AgentBackend):
         member_name: str | None = None,
     ) -> str:
         """Open a stateful session (see :class:`AvatarSessionManager`)."""
+        self.validate_target(opts)
+        if opts.get("agent_template") and not getattr(opts, "plan", None):
+            from openjiuwen.agent_teams.workflow.engine.primitives import _PreparedOptions
+            opts = _PreparedOptions(opts, await self.prepare_call(opts))
         return await self._sessions().open_session(
             kind=kind,
             instructions=instructions,
@@ -509,6 +524,10 @@ class TeamWorkerBackend(AgentBackend):
         correlation_id: str | None = None,
     ) -> AgentResult:
         """Advance one turn on an open session."""
+        self.validate_target(opts)
+        if opts.get("agent_template") and not getattr(opts, "plan", None):
+            from openjiuwen.agent_teams.workflow.engine.primitives import _PreparedOptions
+            opts = _PreparedOptions(opts, await self.prepare_call(opts))
         return await self._sessions().send_turn(
             session_id, prompt, opts, schema_json, history=history, correlation_id=correlation_id
         )
@@ -517,6 +536,12 @@ class TeamWorkerBackend(AgentBackend):
         """Close one open session (no-op when no session was ever opened)."""
         if self._session_mgr is not None:
             await self._session_mgr.close_session(session_id)
+
+    async def discard_unsubmitted_session(self, session_id: str) -> bool:
+        """Discard an external session before any request was submitted."""
+        if self._session_mgr is None:
+            return False
+        return await self._session_mgr.discard_unsubmitted_session(session_id)
 
     async def aclose(self) -> None:
         """Dispose every session opened during the run (run-end teardown)."""
@@ -586,15 +611,95 @@ class TeamWorkerBackend(AgentBackend):
         pool_names = getattr(self._model_resolver, "pool_names", None)
         return list(pool_names()) if callable(pool_names) else None
 
-    def describe_base_model(self) -> str | None:
-        """Name the worker base spec's model (same extraction as the converter)."""
-        config = getattr(self._worker_base_spec, "model", None) if self._worker_base_spec is not None else None
+    def describe_base_model(self, spec: Any = None) -> str | None:
+        """Name the selected worker spec's model (same extraction as the converter)."""
+        selected = spec if spec is not None else self._worker_base_spec
+        config = getattr(selected, "model", None) if selected is not None else None
         request = getattr(config, "model_request_config", None)
         name = getattr(request, "model_name", None) or getattr(request, "model", None)
         if name == INTELLI_ROUTER_UNIFIED_MODEL and self._team_backend is not None:
             # A model group picks the model per call; name the group, not "*".
             name = self._team_backend.model_group_label() or name
         return str(name) if name else None
+
+    def validate_target(self, opts: dict) -> Any:
+        targets = [key for key in ("agent_template", "agent_type") if opts.get(key) is not None]
+        if len(targets) > 1:
+            raise BackendError(" and ".join(targets) + " are mutually exclusive", retryable=False)
+        if "agent_template" in targets:
+            return expert_ref(opts["agent_template"], self._group)
+        return None
+
+    async def replay_call(self, opts: dict, record: dict) -> PreparedCall | None:
+        ref = self.validate_target(opts)
+        identity = record.get("worker_identity")
+        if not ref and not identity:
+            return None
+        if not identity or identity.get("version") != 2:
+            raise BackendError("Cannot verify prior worker identity; start a new run", retryable=False)
+        current = await self.prepare_call(opts)
+        if current is None:
+            raise BackendError("Worker identity changed; start a new run", retryable=False)
+        fields = ("ref", "bound", "source", "revision", "cli", "model", "supply", "effort")
+        if any(identity.get(key) != current.identity.get(key) for key in fields):
+            raise BackendError("Expert source, template, runtime, or model changed; start a new run", retryable=False)
+        return PreparedCall(identity)
+
+    async def prepare_call(self, opts: dict) -> PreparedCall | None:
+        ref = self.validate_target(opts)
+        if ref is None:
+            return None
+        expert = await self._gate_agent_template(opts)
+        entry = None
+        model_plan = None
+        if expert.is_external or opts.get("builtin_model") is not None or opts.get("effort") is not None:
+            from openjiuwen.agent_teams.workflow.backends.external_model import plan_external_model
+
+            entry = self._merge_expert_external_entry(expert) if expert.is_external else None
+            model_plan = plan_external_model(
+                cli_agent=entry.cli_agent if entry else None, entry=entry, team_backend=self._team_backend,
+                model_hint=opts.get("model"), builtin_hint=opts.get("builtin_model"), effort_hint=opts.get("effort"),
+            )
+        identity = template_identity(ref, self._group, expert, opts, model_plan)
+        if not expert.is_external and identity["model"] is None:
+            identity["model"] = self.describe_base_model(expert.spec or self._worker_base_spec)
+        return PreparedCall(identity, expert, entry, model_plan)
+
+    def describe_agent_type(self, opts: dict) -> str | None:
+        plan = getattr(opts, "plan", None)
+        if plan:
+            return plan.identity.get("cli")
+        expert = self._lookup_expert(opts)
+        return expert.external_cli.cli_agent if expert and expert.is_external else opts.get("agent_type")
+
+    def _merge_expert_external_entry(self, expert: Any) -> Any:
+        """Combine declared launch settings with the expert before allocation."""
+        from openjiuwen.agent_teams.external.cli_agent.backends import missing_sdk_requirement
+        from openjiuwen.agent_teams.external.manifest import merge_external_cli_config
+
+        kind = getattr(expert.external_cli, "cli_agent", None)
+        if not kind:
+            raise BackendError(f"Invalid external runtime for expert {expert.member_name!r}", retryable=False)
+        try:
+            declared = self._gate_agent_type(kind)
+        except BackendError as exc:
+            raise BackendError(
+                f"External expert {expert.member_name!r}: {exc} "
+                "Enable its runtime in Settings > Third-party Agents (external_cli_agents).",
+                retryable=False,
+            ) from exc
+        requirement = missing_sdk_requirement(kind)
+        if requirement is not None:
+            raise BackendError(
+                f"External expert {expert.member_name!r} requires {requirement.distribution}; "
+                f"install openjiuwen[{requirement.extra}] in the worker environment and enable "
+                f"{kind} in Settings > Third-party Agents (external_cli_agents).",
+                retryable=False,
+            )
+        merged = merge_external_cli_config(declared, expert.external_cli)
+        if merged.codex_bypass_approvals_and_sandbox and not declared.codex_bypass_approvals_and_sandbox:
+            raise BackendError("Expert cannot override the team's approval/sandbox policy", retryable=False)
+        return merged
 
     def describe_model(self, opts: dict) -> str | None:
         """Return the effective model string for an external agent call, or None for native.
@@ -604,7 +709,12 @@ class TeamWorkerBackend(AgentBackend):
         invalid combo never raises here — it surfaces loudly at launch — so the
         fallback is the best-known hint.
         """
-        agent_type = opts.get("agent_type")
+        plan = getattr(opts, "plan", None)
+        if plan:
+            if plan.model_plan:
+                return plan.model_plan.display
+            return plan.identity.get("model") or self.describe_base_model()
+        agent_type = self.describe_agent_type(opts)
         if not agent_type:
             return None
         from openjiuwen.agent_teams.workflow.backends.external_model import plan_external_model
@@ -659,79 +769,94 @@ class TeamWorkerBackend(AgentBackend):
             )
         return next(e for e in self._external_cli_agents if e.cli_agent == agent_type)
 
-    async def _gate_agent_template(self, opts: dict) -> Any | None:
-        """Resolve ``opts["agent_template"]`` against the bound AgentGroup, or None.
-
-        A member missing from the expert table is loaded on demand through the
-        expert loader (and cached for the rest of the run) when the team is
-        bound to a group whose members the host left out of the spec.
-
-        Raises a non-retryable ``BackendError`` for a prefixed name, an unknown
-        member, a missing group, a clash with ``agent_type`` (the template owns
-        the runtime), or an external-runtime member (not run by swarmflow yet).
-        """
-        name = opts.get("agent_template")
-        if not name:
+    def _lookup_expert(self, opts: dict) -> Any:
+        if not opts.get("agent_template"):
             return None
-        if opts.get("agent_type"):
-            raise BackendError(
-                "agent_template and agent_type are mutually exclusive: "
-                "the template decides the runtime; drop agent_type",
-                retryable=False,
-            )
-        if not isinstance(name, str) or "/" in name:
-            raise BackendError(
-                f"agent_template {name!r} must be the bare member name of the bound AgentGroup "
-                "(a string without a 'group/' prefix)",
-                retryable=False,
-            )
-        entry = self._expert_specs.get(name)
-        if entry is None and self._expert_loader is not None:
-            entry = await self._load_bound_expert(name)
+        ref = expert_ref(opts["agent_template"], self._group)
+        return self._cached_expert(ref)
+
+    def _cached_expert(self, ref: Any) -> Any:
+        entry = self._expert_specs.get(ref)
         if entry is None:
-            if name == "leader":
-                # The Leader already drives the conversation that launched this
-                # workflow; its persona is about delegating, not doing a node's work.
-                raise BackendError(
-                    "agent_template 'leader' is the Team Leader, not a worker; "
-                    "pick a worker member of the bound AgentGroup",
-                    retryable=False,
-                )
-            if self._expert_specs:
-                hint = f"available members: {sorted(self._expert_specs)}"
-            elif self._expert_loader is not None:
-                hint = f"it is not a member of the bound AgentGroup '{self._expert_loader.group}'"
-            else:
-                hint = "no AgentGroup is bound to this session; bind one (agent_group_name) before using agent_template"
-            raise BackendError(
-                f"agent_template {name!r} is not a member of the bound AgentGroup; {hint}",
-                retryable=False,
-            )
-        if entry.is_external:
-            raise BackendError(
-                f"agent_template {name!r} declares an external runtime; "
-                "swarmflow does not run external-runtime experts yet",
-                retryable=False,
-            )
+            candidate = self._expert_specs.get(ref.name)
+            if ref.group == self._group:
+                entry = candidate
+            elif ref.group is None and candidate is not None:
+                if candidate.group is None:
+                    entry = candidate
+        if entry is not None and (entry.member_name != ref.name or entry.group != ref.group):
+            raise BackendError("Preloaded expert does not match the requested source", retryable=False)
         return entry
 
-    async def _load_bound_expert(self, name: str) -> Any | None:
-        """Load one bound-group member on demand and cache it; ``None`` when it is not a member."""
-        try:
-            entry = await self._expert_loader.load(name)
-        except (OSError, ValueError) as exc:
-            raise BackendError(
-                f"agent_template {name!r}: the bound AgentGroup '{self._expert_loader.group}' "
-                f"cannot be loaded: {exc}",
-                retryable=False,
-            ) from exc
-        if entry is not None:
-            self._expert_specs[name] = entry
-        return entry
+    async def _gate_agent_template(self, opts: dict) -> Any | None:
+        ref = self.validate_target(opts)
+        if ref is None:
+            return None
+        async with self._expert_locks.setdefault(ref, asyncio.Lock()):
+            entry = self._cached_expert(ref)
+            loader = self._expert_loader
+            if entry is None and loader is not None:
+                try:
+                    if hasattr(loader, "resolve"):
+                        entry = await loader.resolve(ref)
+                    elif ref.group == getattr(loader, "group", None) or self._group is None and not ref.group:
+                        entry = await loader.load(ref.name)
+                except (OSError, ValueError) as exc:
+                    raise BackendError(self._expert_load_error(ref, exc), retryable=False) from exc
+            if entry is None:
+                hint = (
+                    f"not a member of the requested AgentGroup '{ref.group}'"
+                    if ref.group else f"standalone expert '{ref.name}' is not available"
+                )
+                if loader is None:
+                    hint += "; no host ExpertCatalog is available to load this target"
+                    names = sorted(key for key in self._expert_specs if isinstance(key, str))
+                    hint += f"; available members: {names}"
+                raise BackendError(f"agent_template {ref.label()!r} is {hint}", retryable=False)
+            if (entry.spec is None) == (entry.external_cli is None) or entry.member_name != ref.name:
+                raise BackendError(f"Invalid expert template {ref.label()!r}", retryable=False)
+            if entry.group != ref.group:
+                raise BackendError("Expert source mismatch", retryable=False)
+            self._expert_specs[ref] = entry
+            return entry
+
+    @staticmethod
+    def _expert_load_error(ref: Any, error: Exception) -> str:
+        causes: list[BaseException] = []
+        current: BaseException | None = error
+        while current is not None:
+            causes.append(current)
+            current = current.__cause__
+        detail = " ".join(str(cause) for cause in causes).lower()
+        label = ref.label()
+        if any(isinstance(cause, PermissionError) for cause in causes) or "not allowed" in detail:
+            reason_zh, reason_en = "当前会话无权读取或不可见", "not visible or authorized for this session"
+        elif any(isinstance(cause, FileNotFoundError) for cause in causes):
+            reason_zh, reason_en = "专家包目录或 manifest 不存在", "package directory or manifest is missing"
+        elif "package directory missing" in detail:
+            reason_zh, reason_en = "专家包已登记但目录不存在", "package is registered but its directory is missing"
+        elif any(isinstance(cause, OSError) for cause in causes):
+            reason_zh, reason_en = "专家目录服务不可用", "expert directory is unavailable"
+        elif "not installed" in detail:
+            reason_zh, reason_en = "专家包未安装或未注册", "package is not installed in the host expert catalog"
+        elif "not a member" in detail or "not in the bound agentgroup" in detail:
+            reason_zh, reason_en = "指定专家团不存在该成员", "member does not exist in the requested expert group"
+        elif "unsupported runtime" in detail:
+            reason_zh, reason_en = "模板声明了不支持的 Harness", "template declares an unsupported Harness"
+        elif "manifest" in detail or "cannot be loaded" in detail or "invalid" in detail:
+            reason_zh, reason_en = "专家模板或 manifest 损坏", "template or manifest is invalid"
+        elif "package conflict" in detail:
+            reason_zh, reason_en = "专家包目录冲突", "expert package directory conflict"
+        else:
+            reason_zh, reason_en = "专家未安装或对当前会话不可见", "not installed or not visible through the host expert catalog"
+        return f"专家引用 {label!r} 加载失败：{reason_zh} / agent_template {label!r}: {reason_en} ({error})"
 
     def describe_agent_template(self, opts: dict) -> str | None:
-        entry = self._expert_specs.get(opts.get("agent_template") or "")
-        return entry.display_name if entry is not None else None
+        plan = getattr(opts, "plan", None)
+        if plan:
+            return plan.identity.get("display_name")
+        entry = self._lookup_expert(opts)
+        return entry.display_name if entry else None
 
     def _external_cwd(self, member_name: str, entry: Any) -> str | None:
         """Return the working directory for an external CLI worker.
@@ -914,6 +1039,7 @@ class TeamWorkerBackend(AgentBackend):
         schema_json: dict | None,
         budget_rail: SwarmflowBudgetRail,
         model_config: ExternalCliModelConfig | None = None,
+        system_prompt: str | None = None,
     ) -> ExternalTurnOutcome:
         """Run one prompt on a fresh external CLI member and tear it down.
 
@@ -934,7 +1060,7 @@ class TeamWorkerBackend(AgentBackend):
                 member_agent_id=f"{self._team_name}_{member_name}",
                 session_id=self._session_id or "",
                 team_name=self._team_name,
-                system_prompt=self._t("swarmflow_worker", key="free"),
+                system_prompt=system_prompt if system_prompt is not None else self._t("swarmflow_worker", key="free"),
                 cwd=self._external_cwd(member_name, entry),
                 model_config=model_config,
             )

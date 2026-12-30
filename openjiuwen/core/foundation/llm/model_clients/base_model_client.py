@@ -630,11 +630,8 @@ class BaseModelClient(ABC):
             Most OpenAI-compatible providers use the same request payload. Subclasses can call
             this method and then apply provider-specific adjustments (e.g. additional fields).
         """
-        if model is None and self.model_config.model_name is None:
-            raise build_error(
-                StatusCode.MODEL_CONFIG_ERROR.code,
-                StatusCode.MODEL_CONFIG_ERROR.errmsg.format(error_msg="The model cannot be None.")
-            )
+        if not model and not self.model_config.model_name:
+            raise build_error(StatusCode.MODEL_CONFIG_ERROR, error_msg="The model cannot be None.")
 
         # Convert message format
         messages_dict = self._convert_messages_to_dict(messages)

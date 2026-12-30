@@ -42,7 +42,7 @@ def load_manifest(package_root: Path, *, require_domain: bool = False) -> Manife
             reason=f"{MANIFEST_NAME} is missing under {root}",
         )
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ExtensionFailure(
             StatusCode.EXTENSION_MANIFEST_INVALID,

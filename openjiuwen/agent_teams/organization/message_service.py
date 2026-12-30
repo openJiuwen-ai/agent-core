@@ -9,13 +9,19 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
 from openjiuwen.agent_teams.organization.db import (
-    OrgDbContext,
+    OrgStorage,
+    PostgresOrgDbContext,
     json_dumps,
     json_loads,
+    organization_cleanup_session,
+    organization_session,
+    resolve_org_storage,
 )
+from openjiuwen.agent_teams.organization.placements import filter_ready_leaders
 from openjiuwen.agent_teams.organization.schema import (
     OrgLeaderMessageReceiptRecord,
     OrgLeaderMessageRecord,
@@ -49,26 +55,26 @@ class OrgMessageService:
     def __init__(
         self,
         *,
-        db: TeamDatabase,
+        db: TeamDatabase | None = None,
         organization_id: str,
         session_id: str | None = None,
         messager: Any | None = None,
-        db_context: OrgDbContext | None = None,
+        db_context: OrgStorage | None = None,
     ) -> None:
         self.db = db
         self.organization_id = organization_id
         self.session_id = session_id
         self.messager = messager
-        self.db_context = db_context or OrgDbContext(db)
+        self.db_context = resolve_org_storage(db, db_context)
 
     async def initialize(self) -> None:
         await self.db_context.initialize()
 
     def _read(self):
-        return self.db_context.sessions.read()
+        return organization_session(self.db_context, self.organization_id, self.session_id)
 
     def _write(self):
-        return self.db_context.sessions.write()
+        return organization_session(self.db_context, self.organization_id, self.session_id, write=True)
 
     async def send_leader_message(
         self,
@@ -83,31 +89,41 @@ class OrgMessageService:
         await self.initialize()
         message_id = create_message_id()
         now = get_current_time()
-        recipient_leaders = await self._resolve_recipients(
-            from_team_id=from_team_id,
-            to_team_id=to_team_id,
-            to_leader_id=to_leader_id,
-        )
-        if not recipient_leaders:
-            target = str(to_team_id or "").strip()
-            if target:
-                return OrgMessageOpResult(
-                    ok=False,
-                    reason=(
-                        f"org_send_leader_message target is not an organization member team: {target}. "
-                        "Use this Team's send_message for in-team teammates; "
-                        "org_send_leader_message only targets other organization teams "
-                        "(org team_id), never member names."
-                    ),
-                )
-            logger.warning(
-                "leader message has no delivery targets: org=%s from=%s to=%s",
-                self.organization_id,
-                from_team_id,
-                to_team_id,
-            )
-            return OrgMessageOpResult(ok=False, reason="no delivery targets for leader message")
         async with self._write() as session:
+            system_sender = from_team_id == from_leader_id == "__organization__"
+            if isinstance(self.db_context, PostgresOrgDbContext) and not system_sender:
+                sender = filter_ready_leaders(select(col(OrgLeaderRecord.team_id)).where(
+                    col(OrgLeaderRecord.organization_id) == self.organization_id,
+                    col(OrgLeaderRecord.team_id) == from_team_id,
+                    col(OrgLeaderRecord.leader_id) == from_leader_id,
+                ).limit(1), self.db_context, self.session_id)
+                if await session.scalar(sender) is None:
+                    return OrgMessageOpResult(ok=False, reason="sender is not a ready organization leader")
+            recipient_leaders = await self._resolve_recipients(
+                session,
+                from_team_id=from_team_id,
+                to_team_id=to_team_id,
+                to_leader_id=to_leader_id,
+            )
+            if not recipient_leaders:
+                target = str(to_team_id or "").strip()
+                if target:
+                    return OrgMessageOpResult(
+                        ok=False,
+                        reason=(
+                            f"org_send_leader_message target is not an organization member team: {target}. "
+                            "Use this Team's send_message for in-team teammates; "
+                            "org_send_leader_message only targets other organization teams "
+                            "(org team_id), never member names."
+                        ),
+                    )
+                logger.warning(
+                    "leader message has no delivery targets: org=%s from=%s to=%s",
+                    self.organization_id,
+                    from_team_id,
+                    to_team_id,
+                )
+                return OrgMessageOpResult(ok=False, reason="no delivery targets for leader message")
             row = OrgLeaderMessageRecord(
                 message_id=message_id,
                 organization_id=self.organization_id,
@@ -133,6 +149,7 @@ class OrgMessageService:
             await session.commit()
         data = self._message_dict(row)
         delivered: list[str] = []
+        failed: list[str] = []
         if self.messager is not None and self.session_id:
             transport = TransportAPI(
                 organization_id=self.organization_id,
@@ -153,7 +170,8 @@ class OrgMessageService:
                         recipient_team_id,
                         result.reason,
                     )
-                    return OrgMessageOpResult(ok=False, reason=result.reason or "message delivery failed", data=data)
+                    failed.append(recipient_team_id)
+                    continue
                 delivered.append(recipient_team_id)
         elif self.messager is None:
             logger.warning(
@@ -168,6 +186,12 @@ class OrgMessageService:
                 self.organization_id,
             )
         data["delivered_to"] = delivered
+        if failed:
+            data["failed_to"] = failed
+            return OrgMessageOpResult(
+                ok=False, data=data,
+                reason=f"Message {message_id} was saved but notification failed for: {', '.join(failed)}",
+            )
         return OrgMessageOpResult(ok=True, data=data)
 
     async def list_leader_messages(
@@ -178,7 +202,9 @@ class OrgMessageService:
         unread_only: bool = False,
         limit: int = 50,
         offset: int = 0,
+        after_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        """List receipts in display order, or scan by ascending ID with ``after_id``."""
         await self.initialize()
         stmt = (
             select(OrgLeaderMessageRecord, OrgLeaderMessageReceiptRecord)
@@ -196,16 +222,17 @@ class OrgMessageService:
             stmt = stmt.where(col(OrgLeaderMessageRecord.to_team_id) == team_id)
         if unread_only:
             stmt = stmt.where(col(OrgLeaderMessageReceiptRecord.handled_at).is_(None))
-        stmt = (
-            stmt.order_by(
+        if after_id is not None:
+            stmt = stmt.where(col(OrgLeaderMessageRecord.message_id) > after_id).order_by(
+                col(OrgLeaderMessageRecord.message_id)
+            )
+        else:
+            stmt = stmt.order_by(
                 col(OrgLeaderMessageRecord.created_at).desc(),
                 col(OrgLeaderMessageRecord.message_id).desc(),
-            )
-            .offset(offset)
-            .limit(limit)
-        )
+            ).offset(offset)
         async with self._read() as session:
-            rows = (await session.execute(stmt)).all()
+            rows = (await session.execute(stmt.limit(limit))).all()
             return [self._message_dict(message, receipt) for message, receipt in rows]
 
     async def get_leader_message(self, *, message_id: str, team_id: str) -> dict[str, Any] | None:
@@ -305,7 +332,8 @@ class OrgMessageService:
                 message = await session.get(OrgLeaderMessageRecord, message_id)
                 if message is not None and message.from_team_id == "__organization__":
                     metadata = json_loads(message.metadata_json, {})
-                    task = await session.get(OrgTaskRecord, metadata["task_id"])
+                    task_id = metadata.get("task_id")
+                    task = await session.get(OrgTaskRecord, task_id) if task_id else None
                     if self._requires_description_revision(metadata, task, now):
                         logger.warning(
                             "ack_leader_message blocked: revision required before ack (message=%s task=%s)",
@@ -333,11 +361,16 @@ class OrgMessageService:
             and task.unclaimed_deadline_at > now
         )
 
-    async def purge_organization(self) -> int:
+    async def purge_organization(self, *, db_session: AsyncSession | None = None) -> int:
         """Delete every leader message owned by this organization."""
 
-        await self.initialize()
-        async with self._write() as session:
+        if db_session is None:
+            await self.initialize()
+        async with organization_cleanup_session(
+            self.db_context, self.organization_id, self.session_id, db_session=db_session
+        ) as session:
+            if session is None:
+                return 0
             await session.execute(
                 delete(OrgLeaderMessageReceiptRecord).where(
                     col(OrgLeaderMessageReceiptRecord.organization_id) == self.organization_id
@@ -348,11 +381,13 @@ class OrgMessageService:
                     col(OrgLeaderMessageRecord.organization_id) == self.organization_id
                 )
             )
-            await session.commit()
+            if db_session is None:
+                await session.commit()
             return max(result.rowcount or 0, 0)
 
     async def _resolve_recipients(
         self,
+        session: AsyncSession,
         *,
         from_team_id: str,
         to_team_id: str | None,
@@ -363,8 +398,8 @@ class OrgMessageService:
             stmt = stmt.where(col(OrgLeaderRecord.team_id) == to_team_id)
         else:
             stmt = stmt.where(col(OrgLeaderRecord.team_id) != from_team_id)
-        async with self._read() as session:
-            leaders = (await session.execute(stmt)).scalars().all()
+        stmt = filter_ready_leaders(stmt, self.db_context, self.session_id)
+        leaders = (await session.execute(stmt)).scalars().all()
         if to_leader_id:
             leaders = [leader for leader in leaders if leader.leader_id == to_leader_id]
         recipients = {leader.team_id: leader.leader_id for leader in leaders}

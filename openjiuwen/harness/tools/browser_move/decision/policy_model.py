@@ -1800,6 +1800,11 @@ class BrowserPolicyModel(Model):
                     break
                 finally:
                     llm_elapsed_ms += (time.perf_counter() - pull_started) * 1000
+                if chunk.carries_only_stream_events():
+                    # Typed updates alone (the caller asked) are passed on, never counted or timed,
+                    # and never carry the policy metadata: that goes on the first chunk with output.
+                    yield chunk
+                    continue
                 offset_ms = round(llm_elapsed_ms, 3)
                 stream_metrics["chunk_count"] += 1
                 if stream_metrics["first_chunk_ms"] is None:
