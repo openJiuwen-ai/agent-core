@@ -345,6 +345,7 @@ class FullCompactProcessor(ContextProcessor):
         messages_to_add: List[BaseMessage],
         **kwargs: Any,
     ) -> Tuple[ContextEvent | None, List[BaseMessage]]:
+        revision = context.message_revision()
         all_messages = context.get_messages() + list(messages_to_add or [])
         self._reset_compression_usage()
         event, new_context_messages, session_memory_message = await self._build_replacement_messages(
@@ -352,6 +353,9 @@ class FullCompactProcessor(ContextProcessor):
             all_messages,
         )
         if new_context_messages is None:
+            return None, messages_to_add
+        if kwargs.get("force") and context.message_revision() != revision:
+            logger.info("[FullCompact] skipped stale replacement after concurrent message change")
             return None, messages_to_add
         context.set_messages(new_context_messages)
         if event is not None:
