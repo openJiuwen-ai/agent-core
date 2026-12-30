@@ -248,6 +248,56 @@ Asynchronously stream LLM invocation, returning assistant messages chunk by chun
 
 ---
 
+## apply_reasoning_plan(params: dict, plan: ReasoningPlan, *, override: bool = False) -> None
+
+The two builders below return a `ReasoningPlan` with SDK parameters, extra request fields and warnings. `apply_reasoning_plan` updates `params` in place. Existing values take precedence unless you pass `override=True`.
+
+---
+
+## build_anthropic_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan
+
+Select the reasoning format required by a custom Anthropic Messages endpoint. Avoid combining a template with other reasoning controls. Skip this call to use server defaults.
+
+* `anthropic` sets `thinking.type=adaptive` and `anthropic-deepseek` sets `thinking.type=enabled`. Both set `output_config.effort` and preserve `output_config.format` supplied at the top level or in `extra_body`.
+* `anthropic-zai` sets `thinking.type=enabled` and sends the effort as a top-level `reasoning_effort` field.
+* `anthropic-budget` sets `thinking.type=enabled` and converts a decimal string without leading zeros to an integer `thinking.budget_tokens`. The budget must be between 1024 and 999999999 inclusive and below the request's `max_tokens`.
+* `anthropic-qwen` only disables thinking. Pass `value="false", disabled=True` to send the top-level boolean `enable_thinking=false`.
+* `anthropic-qwen-budget` converts a positive decimal string of up to nine digits without leading zeros to a top-level integer `thinking_budget`. It cannot disable thinking and adds no `thinking` field.
+
+`anthropic`, `anthropic-deepseek`, `anthropic-zai` and `anthropic-budget` accept `value="disabled", disabled=True` to send only `thinking.type=disabled`. Effort labels accept 1–64 ASCII letters, digits, periods, hyphens or underscores. Invalid templates or values raise `MODEL_INVOKE_PARAM_ERROR`.
+
+```python
+from openjiuwen.core.foundation.llm import ModelRequestConfig, apply_reasoning_plan, build_anthropic_effort_plan
+
+params = {"model": "my-model"}
+apply_reasoning_plan(params, build_anthropic_effort_plan("anthropic", "high"))
+config = ModelRequestConfig(**params)
+```
+
+---
+
+## build_chat_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan
+
+Select an explicit reasoning format for a custom Chat Completions endpoint. Templates preserve the URL and the API value without model-name inference. Skip this call for server defaults. Avoid combining a template with other reasoning controls.
+
+* `openai`, `openrouter` and `string-thinking` set `reasoning_effort`, `reasoning.effort` and `thinking` respectively. Supply the endpoint's disable value to turn thinking off.
+* `deepseek`, `zai`, `qwen` and `together` send both a switch and `reasoning_effort`. With `disabled=True` they send only the switch. Pass `value="disabled"` for the first two and `value="false"` for the last two.
+* `vllm` only disables thinking. Pass `value="false", disabled=True` to send `chat_template_kwargs.enable_thinking=false` and keep other `chat_template_kwargs` options from both the top level and `extra_body`. This switch takes precedence over automatic `reasoning` settings on the model.
+* `thinking-budget` converts a positive decimal string of up to nine digits without leading zeros to numeric `thinking_budget`. It cannot disable thinking.
+* Other values accept 1–64 ASCII letters, digits, periods, hyphens or underscores. Invalid input raises `MODEL_INVOKE_PARAM_ERROR`.
+
+This example produces `{"thinking":{"type":"enabled"},"reasoning_effort":"high"}`.
+
+```python
+from openjiuwen.core.foundation.llm import ModelRequestConfig, apply_reasoning_plan, build_chat_effort_plan
+
+params = {"model": "my-model"}
+apply_reasoning_plan(params, build_chat_effort_plan("deepseek", "high"))
+config = ModelRequestConfig(**params)
+```
+
+---
+
 ## class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIModelClient
 
 ```
