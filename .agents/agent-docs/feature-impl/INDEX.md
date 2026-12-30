@@ -61,6 +61,7 @@ generated: true
 | [jiuwenswarm/agents/harness](#module-jiuwenswarm-agents-harness) |
 | [jiuwenswarm/extensions_v2/management](#module-jiuwenswarm-extensions_v2-management) |
 | [jiuwenswarm/server/runtime/agent_adapter](#module-jiuwenswarm-server-runtime-agent_adapter) |
+| [llm](#module-llm) |
 | [rsi/harness_rsi/evaluator](#module-rsi-harness_rsi-evaluator) |
 | [subagents](#module-subagents) |
 | [swarmflow](#module-swarmflow) |
@@ -690,6 +691,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261209_1010_subagent-compose-extension](F_20261209_1010_subagent-catalog-extension_subagent-compose-extension.md) | F | 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 | 聪 | [D-20261204-1106-subagent-catalog-extension](../designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
+
+<a id="module-llm"></a>
+
+## llm
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1821_chat-effort-templates](F_20261229_1821_chat-effort-templates.md) | F | 自定义 Chat 推理模板的实现与验证 | lizhiyuan | [D-20261229-1821-chat-effort-templates](../designs/active/D_20261229_1821_chat-effort-templates/design.md) |
 
 <a id="module-rsi-harness_rsi-evaluator"></a>
 

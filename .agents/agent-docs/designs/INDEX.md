@@ -418,6 +418,12 @@ generated: true
 
 ## llm
 
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261229-1821-chat-effort-templates](active/D_20261229_1821_chat-effort-templates/design.md) | 自定义 Chat Completions 推理参数模板 | in-development | lizhiyuan | core | 2026-12-29 |
+
 ### 开发后 (archive)
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |

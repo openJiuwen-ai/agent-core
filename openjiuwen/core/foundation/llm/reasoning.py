@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.reasoning_profiles import (
     MODEL_REASONING_FALLBACKS,
@@ -90,9 +93,119 @@ _API_BASE_PROVIDER_HINTS: tuple[tuple[str, str], ...] = (
 
 @dataclass(frozen=True)
 class ReasoningPlan:
+    """SDK parameters, extra request fields and warnings produced by a reasoning builder."""
+
     sdk_params: dict[str, Any] = field(default_factory=dict)
     extra_body: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    merge_output_config: bool = field(default=False, kw_only=True, compare=False, repr=False)
+    merge_template_kwargs: bool = field(default=False, kw_only=True, compare=False, repr=False)
+
+
+def _thinking_budget_plan(value: str, disabled: bool) -> ReasoningPlan:
+    if disabled or not re.fullmatch(r"[1-9][0-9]{0,8}", value):
+        raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Invalid thinking token budget")
+    return ReasoningPlan(extra_body={"thinking_budget": int(value)})
+
+
+def build_anthropic_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan:
+    """Encode an explicit Anthropic Messages template without provider or model inference.
+
+    Args:
+        template: Name of the Messages wire format required by the endpoint.
+        value: Literal effort, token budget, or the template-specific disable value ("disabled" or "false").
+        disabled: Send only the disabled thinking switch.
+
+    Returns:
+        A fresh plan for apply_reasoning_plan.
+
+    Raises:
+        BaseError: If the template, value or disabled flag is invalid.
+    """
+    if not isinstance(disabled, bool):
+        raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Expected a boolean disabled flag")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", value):
+        raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Invalid Anthropic effort value")
+    if template == "anthropic-qwen-budget":
+        return _thinking_budget_plan(value, disabled)
+    if template == "anthropic-qwen":
+        if not disabled or value != "false":
+            raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Expected a Qwen disable switch")
+        return ReasoningPlan(extra_body={"enable_thinking": False})
+    if template not in ("anthropic", "anthropic-deepseek", "anthropic-zai", "anthropic-budget"):
+        raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Unsupported Anthropic effort template")
+    if disabled:
+        if value != "disabled":
+            raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Invalid Anthropic disable value")
+        return ReasoningPlan(sdk_params={"thinking": {"type": "disabled"}})
+    if template == "anthropic-budget":
+        if not re.fullmatch(r"[1-9][0-9]{0,8}", value) or int(value) < 1024:
+            raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Invalid Anthropic thinking token budget")
+        return ReasoningPlan(sdk_params={"thinking": {"type": "enabled", "budget_tokens": int(value)}})
+    if template == "anthropic-zai":
+        return ReasoningPlan(sdk_params={"thinking": {"type": "enabled"}}, extra_body={"reasoning_effort": value})
+    thinking_type = "adaptive" if template == "anthropic" else "enabled"
+    return ReasoningPlan(
+        sdk_params={"thinking": {"type": thinking_type}, "output_config": {"effort": value}},
+        merge_output_config=True,
+    )
+
+
+def build_chat_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan:
+    """Encode one explicit Chat Completions template without provider or model inference.
+
+    Args:
+        template: Name of the wire format required by the endpoint.
+        value: Literal API effort label, or a positive decimal token count for thinking-budget.
+        disabled: Emit a disable control. Switch templates require "disabled" or "false".
+
+    Returns:
+        A fresh plan for apply_reasoning_plan. The caller owns the choice of template and level.
+
+    Raises:
+        BaseError: If the template or its value is invalid.
+    """
+    if not isinstance(disabled, bool):
+        raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Expected a boolean disabled flag")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", value):
+        raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Invalid chat effort value")
+    if template == "thinking-budget":
+        return _thinking_budget_plan(value, disabled)
+    if template == "vllm":
+        if not disabled or value != "false":
+            raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Expected a vLLM disable switch")
+        return ReasoningPlan(
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            merge_template_kwargs=True,
+        )
+    if template == "openrouter":
+        return ReasoningPlan(extra_body={"reasoning": {"effort": value}})
+    if template == "string-thinking":
+        return ReasoningPlan(extra_body={"thinking": value})
+
+    if template == "openai":
+        return ReasoningPlan(sdk_params={"reasoning_effort": value})
+    return _chat_effort_with_switch(template, value, disabled)
+
+
+def _chat_effort_with_switch(template: str, value: str, disabled: bool) -> ReasoningPlan:
+    if disabled:
+        expected = "disabled" if template in ("deepseek", "zai") else "false"
+        if value != expected:
+            raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Invalid chat disable value")
+    effort = {} if disabled else {"reasoning_effort": value}
+    if template in ("deepseek", "zai"):
+        if disabled:
+            return ReasoningPlan(extra_body={"thinking": {"type": "disabled"}})
+        thinking: dict[str, Any] = {"type": "enabled"}
+        if template == "zai":
+            thinking["clear_thinking"] = False
+        return ReasoningPlan(sdk_params=effort, extra_body={"thinking": thinking})
+    if template == "qwen":
+        return ReasoningPlan(sdk_params=effort, extra_body={"enable_thinking": not disabled})
+    if template == "together":
+        return ReasoningPlan(sdk_params=effort, extra_body={"reasoning": {"enabled": not disabled}})
+    raise build_error(StatusCode.MODEL_INVOKE_PARAM_ERROR, error_msg="Unsupported chat effort template")
 
 
 def _value(value: Any) -> Any:
@@ -315,9 +428,12 @@ def _has_legacy_reasoning_controls(values: Mapping[str, Any]) -> bool:
         if key in values and values[key] is not None:
             return True
     extra_body = values.get("extra_body")
-    if isinstance(extra_body, Mapping):
-        return any(key in extra_body and extra_body[key] is not None for key in _LEGACY_REASONING_EXTRA_BODY_FIELDS)
-    return False
+    if not isinstance(extra_body, Mapping):
+        return False
+    template = extra_body.get("chat_template_kwargs")
+    if isinstance(template, Mapping) and template.get("enable_thinking") is not None:
+        return True
+    return any(key in extra_body and extra_body[key] is not None for key in _LEGACY_REASONING_EXTRA_BODY_FIELDS)
 
 
 def _explicit_reasoning_value(
@@ -983,11 +1099,48 @@ def _reasoning_effort_plan(reasoning: ReasoningConfig, *, disabled_value: str = 
     return ReasoningPlan()
 
 
+def _consolidate_explicit_options(params: dict[str, Any], key: str, *, to_extra: bool) -> None:
+    """Combine SDK and extension options before either client replaces the whole object."""
+    extra = params.get("extra_body")
+    if extra is not None and not isinstance(extra, Mapping):
+        return
+    # Chat moves top-level template arguments into extra_body. Messages applies
+    # extra_body last. In both cases the source wins on existing duplicate keys.
+    incoming = params.get(key) if to_extra else (extra or {}).get(key)
+    if not isinstance(incoming, Mapping):
+        return
+    body = dict(extra or {})
+    source, target = (params, body) if to_extra else (body, params)
+    existing = target.get(key)
+    if existing is not None and not isinstance(existing, Mapping):
+        return
+    target[key] = {**(existing or {}), **source.pop(key)}
+    params["extra_body"] = body
+
+
 def apply_reasoning_plan(params: dict[str, Any], plan: ReasoningPlan, *, override: bool = False) -> None:
+    """Merge a reasoning plan into request parameters in place.
+
+    Args:
+        params: Mutable request options to update before constructing the model request.
+        plan: Reasoning controls and warnings returned by a plan builder.
+        override: Prefer the plan's values over existing options on conflicts.
+    """
     for warning in plan.warnings:
         logger.warning("Reasoning config resolution: %s", warning)
 
+    if plan.merge_output_config:
+        _consolidate_explicit_options(params, "output_config", to_extra=False)
+    if plan.merge_template_kwargs:
+        _consolidate_explicit_options(params, "chat_template_kwargs", to_extra=True)
+
     for key, value in plan.sdk_params.items():
+        if plan.merge_output_config and key == "output_config":
+            # Only explicit Messages templates combine effort with an existing output format.
+            existing = params.get(key)
+            if isinstance(existing, Mapping) and isinstance(value, Mapping):
+                params[key] = {**existing, **value} if override else {**value, **existing}
+                continue
         if override or key not in params:
             params[key] = value
 
@@ -1001,6 +1154,11 @@ def apply_reasoning_plan(params: dict[str, Any], plan: ReasoningPlan, *, overrid
             extra_body.update(plan.extra_body)
         else:
             extra_body = {**plan.extra_body, **extra_body}
+        if plan.merge_template_kwargs:
+            existing = existing_extra_body.get("chat_template_kwargs")
+            switch = plan.extra_body.get("chat_template_kwargs")
+            if isinstance(existing, Mapping) and isinstance(switch, Mapping):
+                extra_body["chat_template_kwargs"] = {**existing, **switch} if override else {**switch, **existing}
     elif existing_extra_body is not None:
         logger.warning(
             "Reasoning extra_body controls %s dropped: request extra_body is %s, not a mapping",
