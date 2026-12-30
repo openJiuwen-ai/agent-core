@@ -7,7 +7,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, get_origin, get_args, Union, TypeVar, ForwardRef, Literal
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, get_origin, get_args, Union, TypeVar, ForwardRef, Literal
 from types import UnionType
 from uuid import UUID
 from pydantic import BaseModel
@@ -225,29 +225,41 @@ class ForwardRefSchemaExtractor(TypeSchemaExtractor):
 class LiteralSchemaExtractor(TypeSchemaExtractor):
     """Handler for Literal[T] types"""
 
+    _json_type_by_value_type = {
+        str: "string",
+        int: "integer",
+        float: "number",
+        bool: "boolean",
+        type(None): "null",
+    }
+
     def can_extract(self, type_hint: Any) -> bool:
         origin = get_origin(type_hint)
         return origin is Literal
 
     def extract(self, type_hint: Any, extractor: 'CallableSchemaExtractor') -> Dict:
         args = get_args(type_hint)
-        if args:
-            # Get the type of the first literal value
-            literal_type = type(args[0])
-            # Map Python type to JSON Schema type
-            type_mapping = {
-                str: "string",
-                int: "integer",
-                float: "number",
-                bool: "boolean"
-            }
-            json_type = type_mapping.get(literal_type, "string")
-            
-            return {
-                "type": json_type,
-                "enum": list(args),
-            }
-        return {"type": "string"}
+        if not args:
+            return {"type": "string"}
+        json_type = self._infer_json_type(args)
+        if json_type is None:
+            # Mixed-type literals cannot be covered by one JSON type; keep only
+            # the enum constraint so every declared value stays accepted.
+            return {"enum": list(args)}
+        return {
+            "type": json_type,
+            "enum": list(args),
+        }
+
+    @classmethod
+    def _infer_json_type(cls, values: tuple) -> Optional[str]:
+        """Infer one JSON type covering all literal values, None if they are mixed."""
+        value_types = {type(value) for value in values}
+        if value_types <= {int, float}:
+            return "number" if float in value_types else "integer"
+        if len(value_types) == 1:
+            return cls._json_type_by_value_type.get(next(iter(value_types)))
+        return None
 
 
 class TypeSchemaExtractorRegistry:
