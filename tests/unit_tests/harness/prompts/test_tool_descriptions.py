@@ -359,3 +359,12 @@ def test_autonomous_teammate_dispatch_uses_todo_write_revision_contract(language
     else:
         for rule in ("full ordered", "original IDs", "Omit revision on first write", "returned revision"):
             assert rule in prompt
+
+
+@pytest.mark.level0
+@pytest.mark.parametrize("language", ["cn", "en"])
+def test_powershell_description_warns_about_ps51_bom_and_gui_com(language: str) -> None:
+    desc = get_tool_description("powershell", language)
+    assert "UTF-8 BOM" in desc
+    assert "Test-Path -LiteralPath" in desc
+    assert "wpp.exe" in desc

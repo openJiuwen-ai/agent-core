@@ -2142,3 +2142,172 @@ async def test_read_file_office_document_rejects_oversized(sandboxed_sys_op, mon
 
     assert result.success is False
     assert "exceeds the maximum allowed size" in (result.error or "")
+
+
+@pytest.mark.parametrize("ext", [".ps1", ".psm1", ".psd1"])
+@pytest.mark.asyncio
+async def test_write_file_adds_utf8_bom_for_non_ascii_powershell_scripts(sys_op, tmp_path, ext):
+    target = tmp_path / f"qa-geometry{ext}"
+    script = '$path = "C:\\Users\\xu\\美国中期选举对全球政治和经济的影响.pptx"\nWrite-Output $path\n'
+
+    res = await WriteFileTool(sys_op).invoke({"file_path": str(target), "content": script})
+
+    assert res.success is True
+    raw = target.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    assert not raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
+    assert raw.decode("utf-8-sig") == script
+    assert res.data["bytes_written"] == len(raw)
+
+    # Reading then editing keeps a single UTF-8 BOM without duplicating it.
+    read_res = await ReadFileTool(sys_op).invoke({"file_path": str(target)})
+    assert read_res.success is True
+    edit_res = await EditFileTool(sys_op).invoke({
+        "file_path": str(target),
+        "old_string": "Write-Output $path",
+        "new_string": "if (Test-Path -LiteralPath $path) { Write-Output $path }",
+    })
+    assert edit_res.success is True
+    edited_raw = target.read_bytes()
+    assert edited_raw.startswith(b"\xef\xbb\xbf")
+    assert not edited_raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
+    assert "Test-Path -LiteralPath" in edited_raw.decode("utf-8-sig")
+
+
+@pytest.mark.asyncio
+async def test_write_file_does_not_add_bom_for_ascii_ps1_or_non_ps_files(sys_op, tmp_path):
+    ascii_ps1 = tmp_path / "render.ps1"
+    utf8_py = tmp_path / "qa_geometry.py"
+
+    res_ps1 = await WriteFileTool(sys_op).invoke({"file_path": str(ascii_ps1), "content": "Write-Output 'ok'\n"})
+    res_py = await WriteFileTool(sys_op).invoke({"file_path": str(utf8_py), "content": 'print("中文路径")\n'})
+
+    assert res_ps1.success is True
+    assert res_py.success is True
+    assert not ascii_ps1.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert not utf8_py.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+@pytest.mark.asyncio
+async def test_write_file_avoids_duplicate_bom_when_content_starts_with_bom(sys_op, tmp_path):
+    target = tmp_path / "with_bom.ps1"
+    content = '\ufeff$p = "中文.pptx"\n'
+
+    res = await WriteFileTool(sys_op).invoke({"file_path": str(target), "content": content})
+
+    assert res.success is True
+    raw = target.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    assert not raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
+    assert raw.decode("utf-8-sig") == '$p = "中文.pptx"\n'
+
+
+@pytest.mark.asyncio
+async def test_edit_file_upgrades_ascii_ps1_to_bom_and_preserves_existing_bom(sys_op, tmp_path):
+    ps1 = tmp_path / "export.ps1"
+    ps1.write_bytes(b'$src = "deck.pptx"\n')
+    assert (await ReadFileTool(sys_op).invoke({"file_path": str(ps1)})).success
+
+    res_edit = await EditFileTool(sys_op).invoke({
+        "file_path": str(ps1),
+        "old_string": 'deck.pptx',
+        "new_string": '美国中期选举.pptx',
+    })
+    assert res_edit.success is True
+    assert ps1.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert ps1.read_bytes().decode("utf-8-sig") == '$src = "美国中期选举.pptx"\n'
+
+    # Creating a non-ASCII .ps1 via EditFileTool(old_string="") also writes BOM.
+    created_ps1 = tmp_path / "created.ps1"
+    res_create = await EditFileTool(sys_op).invoke({
+        "file_path": str(created_ps1),
+        "old_string": "",
+        "new_string": '$title = "中期选举"\n',
+    })
+    assert res_create.success is True
+    assert created_ps1.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    # Existing UTF-8 BOM on regular text files is preserved on edit and overwrite.
+    bom_txt = tmp_path / "notes.txt"
+    bom_txt.write_bytes("alpha\n".encode("utf-8-sig"))
+    assert (await ReadFileTool(sys_op).invoke({"file_path": str(bom_txt)})).success
+    assert (await EditFileTool(sys_op).invoke({
+        "file_path": str(bom_txt),
+        "old_string": "alpha",
+        "new_string": "beta",
+    })).success
+    assert bom_txt.read_bytes() == "beta\n".encode("utf-8-sig")
+    assert (await ReadFileTool(sys_op).invoke({"file_path": str(bom_txt)})).success
+    assert (await WriteFileTool(sys_op).invoke({"file_path": str(bom_txt), "content": "gamma\n"})).success
+    assert bom_txt.read_bytes() == "gamma\n".encode("utf-8-sig")
+
+
+@pytest.mark.asyncio
+async def test_conditional_write_ps1_bom_keeps_sha256_consistent(sys_op, tmp_path):
+    target = tmp_path / "conditional_render.ps1"
+    script = '$src = "C:\\data\\报告.pptx"\nWrite-Output $src\n'
+
+    res_write = await WriteFileTool(sys_op, enable_conditional_writes=True).invoke(
+        {"file_path": str(target), "content": script},
+    )
+    assert res_write.success is True
+    raw = target.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+
+    assert (await ReadFileTool(sys_op).invoke({"file_path": str(target)})).success
+    res_edit = await EditFileTool(sys_op, enable_conditional_writes=True).invoke(
+        {"file_path": str(target), "old_string": "报告.pptx", "new_string": "终版报告.pptx"},
+        _persistent_conditional_write={"expected_content_sha256": hashlib.sha256(raw).hexdigest()},
+    )
+    assert res_edit.success is True
+    edited_raw = target.read_bytes()
+    assert edited_raw.startswith(b"\xef\xbb\xbf")
+    assert not edited_raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
+    assert "终版报告.pptx" in edited_raw.decode("utf-8-sig")
+
+
+@pytest.mark.asyncio
+async def test_write_and_edit_preserve_utf16_bom(sys_op, tmp_path):
+    target = tmp_path / "out_file.txt"
+    # Mirror Windows PowerShell 5.1 Out-File / > default encoding (UTF-16LE with BOM).
+    target.write_bytes(b"\xff\xfe" + "hello world\r\n第二行\r\n".encode("utf-16-le"))
+
+    # Edit first line and verify BOM is preserved and subsequent reads succeed cleanly.
+    read_res = await ReadFileTool(sys_op).invoke({"file_path": str(target)})
+    assert read_res.success is True
+    assert "hello world" in read_res.data["content"]
+
+    edit_res = await EditFileTool(sys_op).invoke({
+        "file_path": str(target),
+        "old_string": "hello world",
+        "new_string": "updated line",
+    })
+    assert edit_res.success is True
+    edited_raw = target.read_bytes()
+    assert edited_raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    assert edited_raw.decode("utf-16") == "updated line\r\n第二行\r\n"
+
+    # Full overwrite via WriteFileTool must also preserve UTF-16 BOM without duplicating it.
+    assert (await ReadFileTool(sys_op).invoke({"file_path": str(target)})).success
+    write_res = await WriteFileTool(sys_op).invoke({
+        "file_path": str(target),
+        "content": "rewritten line\n中文内容\n",
+    })
+    assert write_res.success is True
+    rewritten_raw = target.read_bytes()
+    assert rewritten_raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    assert rewritten_raw.decode("utf-16") == "rewritten line\n中文内容\n"
+
+    # Re-reading and re-editing after overwrite must not produce null-byte mojibake.
+    reread_res = await ReadFileTool(sys_op).invoke({"file_path": str(target)})
+    assert reread_res.success is True
+    assert "\x00" not in reread_res.data["content"]
+    assert "中文内容" in reread_res.data["content"]
+
+    reedit_res = await EditFileTool(sys_op).invoke({
+        "file_path": str(target),
+        "old_string": "rewritten line",
+        "new_string": "final line",
+    })
+    assert reedit_res.success is True
+    assert target.read_bytes().decode("utf-16") == "final line\n中文内容\n"

@@ -606,6 +606,41 @@ def _is_unc_path(path_value: str) -> bool:
     return path_value.startswith("\\\\") or path_value.startswith("//")
 
 
+_POWERSHELL_SCRIPT_EXTENSIONS: frozenset = frozenset({".ps1", ".psm1", ".psd1"})
+
+
+def _detect_bom_encoding(raw: bytes) -> str:
+    """Detect BOM-declared text encoding, defaulting to UTF-8."""
+    if raw.startswith(b"\xff\xfe") and not raw.startswith(b"\xff\xfe\x00\x00"):
+        return "utf-16"
+    if raw.startswith(b"\xfe\xff"):
+        return "utf-16"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    return "utf-8"
+
+
+def _resolve_text_write_encoding(file_path: str, content: str, encoding: str) -> str:
+    """Upgrade UTF-8 PowerShell scripts containing non-ASCII text to UTF-8 with BOM.
+
+    Windows PowerShell 5.1 decodes BOM-less ``.ps1``/``.psm1``/``.psd1`` files
+    using the system ANSI code page (e.g. GBK), corrupting UTF-8 paths and
+    string literals when executed via ``-File`` or ``& script.ps1``.
+    """
+    if encoding.lower().replace("_", "-") == "utf-8":
+        _, ext = os.path.splitext(file_path.lower())
+        if ext in _POWERSHELL_SCRIPT_EXTENSIONS and not content.isascii():
+            return "utf-8-sig"
+    return encoding
+
+
+def _strip_leading_bom_for_codec(content: str, encoding: str) -> str:
+    """Avoid writing a duplicate BOM when encoding with a BOM-emitting codec."""
+    if encoding.lower().replace("_", "-") in {"utf-8-sig", "utf-16"} and content.startswith("\ufeff"):
+        return content[1:]
+    return content
+
+
 class ReadFileTool(Tool):
     MAX_LINES_TO_READ: int = 2000
     MAX_SIZE_BYTES: int = 256 * 1024   # 256 KB
@@ -803,6 +838,12 @@ class ReadFileTool(Tool):
         """Read raw text once to count lines. The text is not kept in the registry."""
         try:
             res = await self.operation.fs().read_file(file_path)
+            if (
+                res.code != StatusCode.SUCCESS.code
+                and getattr(self.operation, "mode", None) == OperationMode.LOCAL
+                and _is_decode_error(res.message)
+            ):
+                res = await self.operation.fs().read_file(file_path, encoding="auto")
             if res.code != StatusCode.SUCCESS.code:
                 return None
             content = res.data.content if res.data else ""
@@ -1465,7 +1506,7 @@ class WriteFileTool(Tool):
 
     @staticmethod
     def _detect_encoding(raw: bytes) -> str:
-        return "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-8"
+        return _detect_bom_encoding(raw)
 
     def _build_history_path(self, session: Any) -> str:
         base_dir = get_agent_history_root()
@@ -1685,6 +1726,9 @@ class WriteFileTool(Tool):
             else:
                 write_options = {"create_if_absent": True}
 
+        encoding = _resolve_text_write_encoding(path, content, encoding)
+        write_content = _strip_leading_bom_for_codec(content, encoding)
+
         write_kwargs = {
             "prepend_newline": False,
             "create_if_not_exist": True,
@@ -1692,7 +1736,7 @@ class WriteFileTool(Tool):
         }
         if self.enable_conditional_writes:
             write_kwargs["options"] = write_options
-        res = await fs_operation.write_file(path, content, **write_kwargs)
+        res = await fs_operation.write_file(path, write_content, **write_kwargs)
         if res.code != StatusCode.SUCCESS.code:
             if self.enable_conditional_writes and res.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code:
                 return ToolOutput(
@@ -1722,7 +1766,7 @@ class WriteFileTool(Tool):
             success=True,
             data={
                 "file_path": path,
-                "bytes_written": len(content.encode(encoding, errors="replace")),
+                "bytes_written": len(write_content.encode(encoding, errors="replace")),
                 "type": operation_type,
                 "created": operation_type == "create",
                 "original_file": old_content,
@@ -1816,11 +1860,13 @@ class EditFileTool(Tool):
 
     @staticmethod
     def _detect_eol(raw: bytes) -> str:
-        return "\r\n" if b"\r\n" in raw else "\n"
+        if b"\r\n" in raw or b"\r\x00\n\x00" in raw or b"\x00\r\x00\n" in raw:
+            return "\r\n"
+        return "\n"
 
     @staticmethod
     def _detect_encoding(raw: bytes) -> str:
-        return "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-8"
+        return _detect_bom_encoding(raw)
 
     @classmethod
     def _desanitize(cls, value: str) -> str:
@@ -2055,9 +2101,10 @@ class EditFileTool(Tool):
 
         # ---- New file creation (old_string == '') --------------------------------
         if old_str == "":
+            encoding = "utf-8"
             if file_exists and not is_unc:
                 try:
-                    existing_content, _ = await self._read_existing_text(file_path)
+                    existing_content, existing_raw = await self._read_existing_text(file_path)
                 except OSError as exc:
                     return ToolOutput(success=False, error=str(exc))
                 if existing_content.strip() != "":
@@ -2065,6 +2112,7 @@ class EditFileTool(Tool):
                         success=False,
                         error="Cannot create new file - file already exists.",
                     )
+                encoding = self._detect_encoding(existing_raw)
             fs_operation = self.operation.fs()
             conditional_supported = getattr(fs_operation, "supports_conditional_write", False) is True
             if self.enable_conditional_writes and not conditional_supported:
@@ -2072,17 +2120,21 @@ class EditFileTool(Tool):
                     success=False,
                     error="Conditional writes are not supported by the configured filesystem backend.",
                 )
+            encoding = _resolve_text_write_encoding(file_path, new_str, encoding)
+            new_str_to_write = _strip_leading_bom_for_codec(new_str, encoding)
             create_kwargs = {
                 "prepend_newline": False,
                 "create_if_not_exist": True,
             }
+            if encoding != "utf-8":
+                create_kwargs["encoding"] = encoding
             if self.enable_conditional_writes:
                 create_kwargs["options"] = (
                     {"expected_content_sha256": persistent_expected_hash}
                     if persistent_expected_hash is not None
                     else {"create_if_absent": True}
                 )
-            write_res = await fs_operation.write_file(file_path, new_str, **create_kwargs)
+            write_res = await fs_operation.write_file(file_path, new_str_to_write, **create_kwargs)
             if write_res.code != StatusCode.SUCCESS.code:
                 if (
                     self.enable_conditional_writes
@@ -2242,9 +2294,13 @@ class EditFileTool(Tool):
         new_content = new_content_lf.replace("\n", eol) if eol == "\r\n" else new_content_lf
 
         # ---- Write back ----------------------------------------------------------
+        encoding = _resolve_text_write_encoding(file_path, new_content, self._detect_encoding(raw))
+        new_content = _strip_leading_bom_for_codec(new_content, encoding)
         write_kwargs = {
             "prepend_newline": False,
         }
+        if encoding != "utf-8":
+            write_kwargs["encoding"] = encoding
         conditional_supported = getattr(self.operation.fs(), "supports_conditional_write", False) is True
         if self.enable_conditional_writes and not conditional_supported:
             return ToolOutput(
