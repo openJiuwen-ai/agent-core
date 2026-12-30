@@ -439,8 +439,10 @@ class _RunnerImpl(_TeamRunnerMixin):
             if self._is_remote_agent(agent_instance):
                 res = await agent_instance.invoke(inputs)
             elif isinstance(agent_instance, LegacyBaseAgent):
-                # ControllerAgent handles its own session lifecycle
-                res = await agent_instance.invoke(inputs, session=None)
+                # ControllerAgent handles its own session lifecycle and reads the
+                # conversation id from inputs, so the caller's session must be
+                # forwarded there or every call starts a new conversation.
+                res = await agent_instance.invoke(self._legacy_agent_inputs(inputs, session), session=None)
             else:
                 res = await agent_instance.invoke(inputs, agent_session)
                 await agent_session.post_run()
@@ -472,8 +474,11 @@ class _RunnerImpl(_TeamRunnerMixin):
                 async for chunk in agent_instance.stream(inputs):
                     yield chunk
             elif isinstance(agent_instance, LegacyBaseAgent):
-                # ControllerAgent handles its own session lifecycle
-                async for chunk in agent_instance.stream(inputs, session=None):
+                # ControllerAgent handles its own session lifecycle and reads the
+                # conversation id from inputs, so the caller's session must be
+                # forwarded there or every call starts a new conversation.
+                legacy_inputs = self._legacy_agent_inputs(inputs, session)
+                async for chunk in agent_instance.stream(legacy_inputs, session=None):
                     yield chunk
             else:
                 stream_options = {}
@@ -554,6 +559,22 @@ class _RunnerImpl(_TeamRunnerMixin):
         agent_session = self._create_agent_session(agent, session_id)
         await agent_session.pre_run(inputs=inputs)
         return agent, agent_session
+
+    def _legacy_agent_inputs(self, inputs: Any, session) -> Any:
+        """Forward the caller's session id to a legacy agent through inputs.
+
+        Legacy agents ignore the ``session`` argument of ``invoke``/``stream``
+        and read ``conversation_id`` from ``inputs`` instead.
+        """
+        if not isinstance(inputs, dict) or inputs.get(self._AGENT_CONVERSATION_ID):
+            return inputs
+        if isinstance(session, AgentSession):
+            session_id = session.session_id()
+        elif isinstance(session, str):
+            session_id = session
+        else:
+            return inputs
+        return dict(inputs, **{self._AGENT_CONVERSATION_ID: session_id})
 
     async def spawn_agent(
         self,

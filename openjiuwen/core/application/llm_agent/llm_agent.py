@@ -82,7 +82,6 @@ def ensure_conversation_id(inputs: Dict) -> Dict:
 
 
 
-
 def _extract_answer_output(result) -> str:
     """Extract answer type output from result, return empty string if not matching"""
     if not (hasattr(result, 'payload') and isinstance(result.payload, dict)):
@@ -143,12 +142,23 @@ class LLMAgent(ControllerAgent):
             context_engine=self.context_engine,
         )
 
+    async def _release_ephemeral_conversation(self, conversation_id: str) -> None:
+        """Drop everything a generated conversation id created for one call."""
+        await self.controller.cleanup_conversation(conversation_id)
+        await self.context_engine.clear_context(session_id=conversation_id)
+        await Runner.release(conversation_id)
+
     async def invoke(self, inputs: Dict, session: Session = None) -> Dict:
         """Synchronous call - fully delegate to controller
 
         Args:
             inputs: Input data, contains query and conversation_id
             session: Session instance (optional)
+
+        Note:
+            Without a conversation_id the call runs in its own temporary
+            conversation and leaves no state behind; pass one to continue a
+            conversation across calls.
 
         Returns:
             Execution result
@@ -165,7 +175,7 @@ class LLMAgent(ControllerAgent):
             result = await super().invoke(inputs, session)
         finally:
             if created_session_id is not None:
-                await self.controller.cleanup_conversation(created_session_id)
+                await self._release_ephemeral_conversation(created_session_id)
 
         if self._enable_memory:
             # Async write AI result message memory
@@ -222,7 +232,7 @@ class LLMAgent(ControllerAgent):
                 yield chunk
         finally:
             if created_session_id is not None:
-                await self.controller.cleanup_conversation(created_session_id)
+                await self._release_ephemeral_conversation(created_session_id)
 
 
     @with_session()

@@ -3,16 +3,12 @@
 
 """Unit tests for the default conversation id used when the caller passes none."""
 
-from unittest.mock import AsyncMock
-
 import pytest
 
-from openjiuwen.core.application.llm_agent.llm_agent import LLMAgent, create_llm_agent_config
-from openjiuwen.core.application.llm_agent.llm_agent import ensure_conversation_id
+from openjiuwen.core.application.llm_agent.llm_agent import LLMAgent, create_llm_agent_config, ensure_conversation_id
 from openjiuwen.core.foundation.llm import BaseModelInfo, ModelConfig
+from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.legacy import ControllerAgent
-
-pytestmark = pytest.mark.asyncio
 
 
 def _make_agent() -> LLMAgent:
@@ -31,7 +27,27 @@ def _make_agent() -> LLMAgent:
     return LLMAgent(config)
 
 
+def _record_release(monkeypatch, agent):
+    """Capture what the ephemeral-conversation cleanup releases."""
+    released = []
+
+    async def fake_cleanup(conversation_id):
+        released.append(("subscription", conversation_id))
+
+    async def fake_clear_context(session_id=None, context_id=None):
+        released.append(("context", session_id))
+
+    async def fake_release(conversation_id, force=False):
+        released.append(("checkpoint", conversation_id))
+
+    monkeypatch.setattr(agent.controller, "cleanup_conversation", fake_cleanup)
+    monkeypatch.setattr(agent.context_engine, "clear_context", fake_clear_context)
+    monkeypatch.setattr(Runner, "release", fake_release)
+    return released
+
+
 class TestEnsureConversationId:
+
     def test_generates_a_distinct_id_per_call(self):
         first = ensure_conversation_id({"query": "a"})
         second = ensure_conversation_id({"query": "b"})
@@ -53,20 +69,18 @@ class TestEnsureConversationId:
 
 
 class TestInvokeConversationId:
+
+    @pytest.mark.asyncio
     async def test_each_invoke_without_a_conversation_id_gets_its_own(self, monkeypatch):
         agent = _make_agent()
         seen = []
-        cleaned = []
 
         async def fake_invoke(self, inputs, session=None):
             seen.append(inputs)
             return {"output": "ok"}
 
-        async def fake_cleanup(conversation_id):
-            cleaned.append(conversation_id)
-
+        released = _record_release(monkeypatch, agent)
         monkeypatch.setattr(ControllerAgent, "invoke", fake_invoke)
-        monkeypatch.setattr(agent.controller, "cleanup_conversation", fake_cleanup)
 
         await agent.invoke({"query": "a"})
         await agent.invoke({"query": "b"})
@@ -74,8 +88,43 @@ class TestInvokeConversationId:
         first, second = (item["conversation_id"] for item in seen)
         assert first != second
         assert first.startswith("session_")
-        assert cleaned == [first, second]
+        for kind in ("subscription", "context", "checkpoint"):
+            assert (kind, first) in released
+            assert (kind, second) in released
 
+    @pytest.mark.asyncio
+    async def test_explicit_conversation_id_is_not_released(self, monkeypatch):
+        agent = _make_agent()
+        seen = []
+
+        async def fake_invoke(self, inputs, session=None):
+            seen.append(inputs)
+            return {"output": "ok"}
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(ControllerAgent, "invoke", fake_invoke)
+
+        await agent.invoke({"query": "a", "conversation_id": "conv-1"})
+
+        assert seen[0]["conversation_id"] == "conv-1"
+        assert released == []
+
+    @pytest.mark.asyncio
+    async def test_failed_invoke_releases_the_generated_conversation(self, monkeypatch):
+        agent = _make_agent()
+
+        async def failing_invoke(self, inputs, session=None):
+            raise RuntimeError("model down")
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(ControllerAgent, "invoke", failing_invoke)
+
+        with pytest.raises(RuntimeError):
+            await agent.invoke({"query": "a"})
+
+        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
+
+    @pytest.mark.asyncio
     async def test_invoke_with_an_external_session_keeps_the_inputs_untouched(self, monkeypatch):
         agent = _make_agent()
         seen = []
@@ -84,8 +133,33 @@ class TestInvokeConversationId:
             seen.append(inputs)
             return {"output": "ok"}
 
+        released = _record_release(monkeypatch, agent)
         monkeypatch.setattr(ControllerAgent, "invoke", fake_invoke)
 
-        await agent.invoke({"query": "a"}, session=AsyncMock())
+        await agent.invoke({"query": "a"}, session=object())
 
         assert "conversation_id" not in seen[0]
+        assert released == []
+
+
+class TestStreamConversationId:
+
+    @pytest.mark.asyncio
+    async def test_stream_releases_the_generated_conversation(self, monkeypatch):
+        agent = _make_agent()
+        seen = []
+
+        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream):
+            seen.append(inputs)
+            return
+            yield
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(LLMAgent, "_inner_stream", fake_inner_stream)
+
+        [chunk async for chunk in agent.stream({"query": "a"})]
+
+        conversation_id = seen[0]["conversation_id"]
+        assert conversation_id.startswith("session_")
+        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
+        assert {value for _, value in released} == {conversation_id}
