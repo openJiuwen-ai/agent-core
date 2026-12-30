@@ -28,7 +28,8 @@ from openjiuwen.core.foundation.llm.schema.message import (
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
-from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig, ModelClientConfig
+from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig, ModelClientConfig, SessionHeaderConfig
+from openjiuwen.core.foundation.llm.session_header import with_session_header
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
@@ -110,10 +111,19 @@ def _fill_routed_model(messages: list[dict[str, Any]], label: str) -> list[dict[
 
 
 class _RoutedModelAdapter:
-    """Provider adapter that fills the routed-model placeholder of a request."""
+    """Provider adapter that adds the routed model's name and the session header to a request."""
 
-    def __init__(self, adapter: Any) -> None:
+    def __init__(self, adapter: Any, session_header: SessionHeaderConfig | None) -> None:
         self._adapter = adapter
+        self._session_header = session_header
+
+    def get_headers(self, deployment: Any) -> dict[str, str]:
+        """Return the provider headers carrying the current session id.
+
+        Deployments are shared by all requests of a router, so the id is added
+        here for each attempt and never stored on the deployment.
+        """
+        return with_session_header(self._adapter.get_headers(deployment), self._session_header)
 
     def transform_request(self, model: str, messages: list[dict[str, Any]], deployment: Any, **kwargs: Any) -> Any:
         # The label is never empty for a routed deployment (it falls back to
@@ -142,11 +152,16 @@ class _RoutedModelRouterMixin:
     the model it went to (``LLM_ROUTE`` only fires once a route answers).
     """
 
+    session_header: SessionHeaderConfig | None = None
+
     def _get_adapter(self, deployment: Any) -> Any:
         # The explicit two-argument super keeps ``self`` visible: the call is
         # identical to bare ``super()`` but passes the instance checks that
         # flag a method that never names its instance.
-        return _RoutedModelAdapter(super(_RoutedModelRouterMixin, self)._get_adapter(deployment))
+        return _RoutedModelAdapter(
+            super(_RoutedModelRouterMixin, self)._get_adapter(deployment),
+            self.session_header,
+        )
 
     def _route_metadata(self, deployment: Any, **extra: Any) -> dict[str, Any]:
         metadata = super(_RoutedModelRouterMixin, self)._route_metadata(deployment, **extra)
@@ -235,6 +250,7 @@ class IntelliRouterClientConfig:
     enable_observability: bool = False
     web_dashboard_port: int = 0
     router_scope: Optional[str] = None
+    session_header: SessionHeaderConfig | None = None
 
     @classmethod
     def from_model_client_config(cls, config: ModelClientConfig) -> "IntelliRouterClientConfig":
@@ -261,6 +277,7 @@ class IntelliRouterClientConfig:
                 enable_observability=router_config.enable_observability,
                 web_dashboard_port=router_config.web_dashboard_port,
                 router_scope=getattr(router_config, "router_scope", None),
+                session_header=config.session_header,
             )
 
         extra = config.__pydantic_extra__ or {}
@@ -276,6 +293,7 @@ class IntelliRouterClientConfig:
             verify_ssl=config.verify_ssl,
             enable_observability=extra.get("intelli_router_enable_observability", False),
             web_dashboard_port=extra.get("intelli_router_web_dashboard_port", 0),
+            session_header=config.session_header,
         )
 
 
@@ -467,7 +485,7 @@ class IntelliRouterModelClient(BaseModelClient):
             f"{config.num_retries}|{config.timeout}|"
             f"{config.enable_health_check}|{config.health_check_interval}|"
             f"{config.verify_ssl}|{config.enable_observability}|"
-            f"{config.web_dashboard_port}|{config.router_scope}"
+            f"{config.web_dashboard_port}|{config.router_scope}|{config.session_header!r}"
         )
         return hashlib.md5(raw.encode()).hexdigest()
 
@@ -583,6 +601,7 @@ class IntelliRouterModelClient(BaseModelClient):
             event_bus=event_bus,
             **config.strategy_kwargs,
         )
+        router.session_header = config.session_header
 
         if config.web_dashboard_port > 0 and metrics_collector is not None:
             try:

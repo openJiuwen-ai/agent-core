@@ -74,6 +74,7 @@ from openjiuwen.core.foundation.llm.schema.config import (
 )
 from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.session_header import header_safe_session_id
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
@@ -201,9 +202,6 @@ _IMAGE_INPUT_UNSUPPORTED_ERROR_PATTERNS = (
 )
 
 
-_SESSION_HEADER_MAX_LENGTH = 256
-
-
 def _responses_session_kwargs(llm: Any, session: Any, context_session_id: Any) -> dict[str, str]:
     """``session_id`` for a model call in Responses mode, so the provider can reuse its prompt cache.
 
@@ -218,13 +216,8 @@ def _responses_session_kwargs(llm: Any, session: Any, context_session_id: Any) -
     config = getattr(llm, "model_client_config", None)
     if not isinstance(config, ModelClientConfig) or not uses_responses_api(config):
         return {}
-    session_id = resolve_session_lineage(session)[0] or context_session_id
-    if not isinstance(session_id, str) or not session_id.strip():
-        return {}
-    session_id = session_id.strip()
-    if not (session_id.isascii() and session_id.isprintable() and len(session_id) <= _SESSION_HEADER_MAX_LENGTH):
-        session_id = "sha256-" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
-    return {"session_id": session_id}
+    session_id = header_safe_session_id(resolve_session_lineage(session)[0] or context_session_id)
+    return {"session_id": session_id} if session_id else {}
 
 
 def _summarize_tool_call(tc: Any) -> str:

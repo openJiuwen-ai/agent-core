@@ -43,6 +43,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.session_header import with_session_header
 from openjiuwen.core.foundation.llm.utils.responses_items import without_reply_items
 from openjiuwen.core.foundation.tool import ToolInfo
 
@@ -87,6 +88,10 @@ class BaseModelClient(ABC):
         self.model_config = model_config
         self.model_client_config = model_client_config
         self._validate_config()
+
+    def _with_session_header(self, headers: dict[str, str], session_id: Any = None) -> dict[str, str]:
+        """Return a copy of ``headers`` carrying this request's session id (see ``with_session_header``)."""
+        return with_session_header(headers, self.model_client_config.session_header, session_id=session_id)
 
     @classmethod
     def parse_openai_usage_metadata(cls, usage: Any, *, model_name: str) -> Optional[UsageMetadata]:

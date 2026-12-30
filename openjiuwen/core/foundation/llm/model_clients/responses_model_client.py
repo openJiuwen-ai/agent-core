@@ -666,7 +666,10 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
 
         try:
             # Inside the try: unusable custom_headers fail the call like any other request error.
-            request_headers = self._build_request_headers(self._base_headers, request_custom_headers)
+            request_headers = self._build_request_headers(
+                self._with_session_header(self._base_headers, session_id),
+                request_custom_headers,
+            )
             response = await self._create_response(
                 body=body,
                 timeout=timeout,
@@ -767,7 +770,10 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         accumulated_for_parser = ""
         try:
             # Inside the try: unusable custom_headers fail the call like any other request error.
-            request_headers = self._build_request_headers(self._base_headers, request_custom_headers)
+            request_headers = self._build_request_headers(
+                self._with_session_header(self._base_headers, session_id),
+                request_custom_headers,
+            )
             # closing_quietly: when the reader stops early, the HTTP response
             # is closed at once instead of waiting for garbage collection.
             async with closing_quietly(self._stream_response(

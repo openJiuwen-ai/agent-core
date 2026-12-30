@@ -31,6 +31,7 @@ from openjiuwen.core.common.security.url_utils import UrlUtils
 from openjiuwen.core.foundation.llm.headers_helper import (
     PROTECTED_HEADERS,
     build_base_headers,
+    merge_headers_case_insensitive,
 )
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.llm.model_clients.dashscope_media import (  # noqa: F401
@@ -684,7 +685,10 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
             timeout: Optional[float] = None,
     ) -> AsyncIterator[AssistantMessageChunk]:
         url = _chat_completions_url(self.model_client_config.api_base)
-        headers = self._affinity_http_headers(stream=True)
+        headers = merge_headers_case_insensitive(
+            self._affinity_http_headers(stream=True),
+            params.get("extra_headers"),
+        )
         body = self._affinity_request_body(params)
         verify = (
             SslUtils.create_strict_ssl_context(self.model_client_config.ssl_cert)
@@ -1027,6 +1031,12 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
             **kwargs,
         )
         self._move_openai_extra_body_extensions(params)
+        effective_headers = self._build_request_headers(
+            self._with_session_header(self._base_headers, session_id),
+            None,
+        )
+        if effective_headers:
+            params["extra_headers"] = effective_headers
 
         # ``ModelClientConfig.max_retries`` no longer drives SDK retries (those
         # clients are created with max_retries=0). This loop is the KV-cache
@@ -1531,7 +1541,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
         )
 
         effective_headers = self._build_request_headers(
-            self._base_headers,
+            self._with_session_header(self._base_headers, kwargs.get("session_id")),
             request_custom_headers,
         )
         if effective_headers:
@@ -1722,7 +1732,7 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
             params["stream_options"] = {"include_usage": True}
 
         effective_headers = self._build_request_headers(
-            self._base_headers,
+            self._with_session_header(self._base_headers, kwargs.get("session_id")),
             request_custom_headers,
         )
         if effective_headers:

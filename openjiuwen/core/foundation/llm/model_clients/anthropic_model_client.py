@@ -1055,7 +1055,10 @@ class AnthropicModelClient(BaseModelClient):
             **kwargs,
         )
 
-        effective_headers = self._build_request_headers(self._base_headers, request_custom_headers)
+        effective_headers = self._build_request_headers(
+            self._with_session_header(self._base_headers, kwargs.get("session_id")),
+            request_custom_headers,
+        )
         if effective_headers:
             params["extra_headers"] = effective_headers
 
@@ -1202,7 +1205,10 @@ class AnthropicModelClient(BaseModelClient):
             **kwargs,
         )
 
-        effective_headers = self._build_request_headers(self._base_headers, request_custom_headers)
+        effective_headers = self._build_request_headers(
+            self._with_session_header(self._base_headers, kwargs.get("session_id")),
+            request_custom_headers,
+        )
         if effective_headers:
             params["extra_headers"] = effective_headers
 

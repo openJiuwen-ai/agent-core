@@ -1,5 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+import re
 import uuid
 from enum import Enum
 from typing import Optional, Union, Any, Self, Literal
@@ -8,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.utils.header_utils import PROTECTED_HEADERS
 
 
 class ProviderType(str, Enum):
@@ -42,6 +44,36 @@ class LLMAuthMode(str, Enum):
     NoneAuth = "none"
     CustomHeaders = "custom_headers"
     OpenAIAccountOAuth = "openai_account_oauth"
+
+
+class SessionHeaderConfig(BaseModel):
+    """Header that tells the model service which agent session a request belongs to.
+
+    Attributes:
+        name: Header name.
+        prefix: Text put in front of the session id.
+        fallback: Id sent when a request has no session. None sends no header.
+    """
+
+    name: str = "x-session-id"
+    prefix: str = ""
+    fallback: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        """Accept only a valid header name that agent-core does not manage itself."""
+        if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", value) or value.lower() in PROTECTED_HEADERS:
+            raise ValueError(f"invalid session header name: {value!r}")
+        return value
+
+    @field_validator("prefix")
+    @classmethod
+    def _validate_prefix(cls, value: str) -> str:
+        """Accept only text that can be sent in a header."""
+        if not value.isascii() or not value.isprintable():
+            raise ValueError("session header prefix must be printable ASCII")
+        return value
 
 
 class KVCacheExtensionConfig(BaseModel):
@@ -224,6 +256,10 @@ class ModelClientConfig(BaseModel):
     custom_headers: Optional[dict[str, Any]] = Field(
         default=None,
         description="Developer-provided headers merged per LLM call"
+    )
+    session_header: Optional[SessionHeaderConfig] = Field(
+        default_factory=SessionHeaderConfig,
+        description="Header carrying the agent session id on every LLM call. None turns it off"
     )
     api_mode: Optional[LLMApiMode] = Field(default=None, description="LLM API mode")
     auth_mode: LLMAuthMode = Field(default=LLMAuthMode.ApiKey, description="LLM authentication mode")
