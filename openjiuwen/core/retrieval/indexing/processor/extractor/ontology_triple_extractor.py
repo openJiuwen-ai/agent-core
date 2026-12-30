@@ -264,7 +264,11 @@ Passage:
 
             parsed = safe_repair_json(content, return_objects=True)
 
+            if parsed is None:
+                logger.error("Failed to parse entities from content: %s", content[:200])
+                return [], False
             if not isinstance(parsed, dict):
+                logger.debug("Entity parsing returned non-dict payload: %s", content[:200])
                 return [], False
 
             entities = parsed.get("entities")
@@ -429,10 +433,10 @@ Passage:
                 lines = content.split("\n")
                 content = "\n".join(lines[1:-1]) if len(lines) > 2 else content
 
-            try:
-                parsed = safe_repair_json(content, return_objects=True)
-            except Exception as e:
-                logger.error("Failed to parse triples from content: %s. Content: %s", e, content[:200])
+            parsed = safe_repair_json(content, return_objects=True)
+
+            if parsed is None:
+                logger.error("Failed to parse triples from content: %s", content[:200])
                 return [], False
 
             if isinstance(parsed, dict):
@@ -442,6 +446,11 @@ Passage:
             elif isinstance(parsed, list):
                 triple_list = parsed
             else:
+                logger.debug(
+                    "Triple parsing returned unsupported payload type=%s content=%s",
+                    type(parsed).__name__,
+                    content[:200],
+                )
                 return [], False
 
             if not triple_list:

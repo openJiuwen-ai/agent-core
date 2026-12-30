@@ -1,16 +1,21 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""json_repair 统一安全包装（OSS-05 · GHSA-xf7x-x43h-rpqh 缓解）。
+"""json_repair 安全包装（OSS-05 · GHSA-xf7x-x43h-rpqh 缓解）。
 
 ``json_repair`` 逐字符扫描输入，恶意或畸形的超长 JSON 会让修复过程长时间占用 CPU。
-本仓所有 ``json_repair`` 调用统一经本模块，提供两道保护：
+经本模块调用的 ``json_repair`` 修复路径由三道保护约束（``rule_compression`` 保留其
+既有的长度门限实现，不经过本模块）：
 
 1. 长度上限：输入字符数超过上限时**不调用** ``json_repair``，立即返回失败并记 warning；
-2. 超时保护：修复在工作线程中执行，超过时限后调用方立即返回失败并记 warning。
-   Python 无法安全强杀线程，超时后工作线程会自然结束；最坏耗时已由长度上限约束。
+2. 并发闸门：同一时刻最多 ``MAX_CONCURRENT_REPAIRS`` 个修复线程在运行；闸门已满时
+   不新建线程，直接返回失败并记 warning；
+3. 超时保护：修复在工作线程中执行，超过时限后调用方立即返回失败并记 warning。
+   超时只表示调用方停止等待：Python 无法安全强杀线程，工作线程会继续运行到自然
+   结束，其资源占用由长度上限与并发闸门共同约束。
 
 任何异常都被收敛为失败返回值（不向调用方抛出），失败值与未修复/解析失败时的既有
-降级路径一致。阈值默认值可用环境变量覆盖，非正值一律回退默认值（不允许关闭保护）。
+降级路径一致。阈值默认值可用环境变量覆盖，非正值或非有限值（inf/nan）一律回退
+默认值（不允许关闭保护）。
 
 ``json_repair`` 采用惰性导入（在包装函数真正需要执行修复时才 import），避免把该
 依赖提前到 ``openjiuwen.core.common`` 导入期或服务启动链上。
@@ -19,17 +24,23 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# 默认 1 MiB 字符；正常 LLM 输出/工具结果远小于该值。
-DEFAULT_MAX_CHARS = 1024 * 1024
+# 默认 65_536 字符，与 rule_compression.common.JSON_REPAIR_MAX_CHARS 对齐；
+# 正常 LLM 输出/工具结果远小于该值，超长输入直接拒绝，避免修复过程长时间占用 CPU。
+DEFAULT_MAX_CHARS = 65_536
 DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_CHARS_ENV = "OPENJIUWEN_JSON_REPAIR_MAX_CHARS"
 TIMEOUT_ENV = "OPENJIUWEN_JSON_REPAIR_TIMEOUT_SECONDS"
+
+# 同时运行的修复线程上限：超时后遗留线程仍占 CPU/GIL，需限制总量。
+MAX_CONCURRENT_REPAIRS = 4
+_repair_slots = threading.BoundedSemaphore(MAX_CONCURRENT_REPAIRS)
 
 
 class _RepairTimeoutError(Exception):
@@ -52,7 +63,7 @@ def _env_int(name: str, default: int) -> int:
     except ValueError:
         logger.warning("[json_repair_guard] invalid %s=%r, fallback to default %d", name, raw, default)
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 def _env_float(name: str, default: float) -> float:
@@ -64,7 +75,7 @@ def _env_float(name: str, default: float) -> float:
     except ValueError:
         logger.warning("[json_repair_guard] invalid %s=%r, fallback to default %s", name, raw, default)
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 def _resolve_max_chars(max_chars: int | None) -> int:
@@ -76,10 +87,15 @@ def _resolve_max_chars(max_chars: int | None) -> int:
 def _resolve_timeout(timeout: float | None) -> float:
     if timeout is None:
         return _env_float(TIMEOUT_ENV, DEFAULT_TIMEOUT_SECONDS)
-    return timeout if timeout > 0 else DEFAULT_TIMEOUT_SECONDS
+    return timeout if math.isfinite(timeout) and timeout > 0 else DEFAULT_TIMEOUT_SECONDS
 
 
 def _run_with_timeout(call, timeout: float, operation: str) -> Any:
+    """在 daemon 线程中执行 ``call``；调用方须已持有 ``_repair_slots`` 槽位。
+
+    槽位所有权转交工作线程，由工作线程在 ``finally`` 中释放；线程启动失败时由
+    本函数归还槽位后重新抛出。
+    """
     outcome: dict[str, Any] = {}
 
     def _worker() -> None:
@@ -87,9 +103,15 @@ def _run_with_timeout(call, timeout: float, operation: str) -> Any:
             outcome["value"] = call()
         except BaseException as exc:  # noqa: BLE001 -- 异常带回调用线程统一判定
             outcome["error"] = exc
+        finally:
+            _repair_slots.release()
 
-    worker = threading.Thread(target=_worker, name=f"json-repair-{operation}", daemon=True)
-    worker.start()
+    try:
+        worker = threading.Thread(target=_worker, name=f"json-repair-{operation}", daemon=True)
+        worker.start()
+    except BaseException:
+        _repair_slots.release()
+        raise
     worker.join(timeout)
     if worker.is_alive():
         raise _RepairTimeoutError(operation)
@@ -124,6 +146,13 @@ def _guarded_repair(
         )
         return failure
     budget = _resolve_timeout(timeout)
+    if not _repair_slots.acquire(blocking=False):
+        logger.warning(
+            "[json_repair_guard] operation=%s skipped: concurrent repair limit=%d reached",
+            operation,
+            MAX_CONCURRENT_REPAIRS,
+        )
+        return failure
     try:
         return _run_with_timeout(call, budget, operation)
     except _RepairTimeoutError:

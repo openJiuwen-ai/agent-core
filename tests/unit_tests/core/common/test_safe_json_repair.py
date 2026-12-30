@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -184,6 +185,102 @@ def test_env_overrides_limit_and_timeout(monkeypatch: pytest.MonkeyPatch) -> Non
     assert safe_json_repair._resolve_timeout(None) == DEFAULT_TIMEOUT_SECONDS
     assert safe_json_repair._resolve_max_chars(-1) == DEFAULT_MAX_CHARS
     assert safe_json_repair._resolve_timeout(-1) == DEFAULT_TIMEOUT_SECONDS
+
+
+def test_env_non_finite_values_fallback_to_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for raw in ("inf", "+inf", "-inf", "Infinity", "nan", "NaN"):
+        monkeypatch.setenv(TIMEOUT_ENV, raw)
+        assert safe_json_repair._resolve_timeout(None) == DEFAULT_TIMEOUT_SECONDS
+        monkeypatch.setenv(MAX_CHARS_ENV, raw)
+        assert safe_json_repair._resolve_max_chars(None) == DEFAULT_MAX_CHARS
+
+    # 显式传入的非有限 timeout 同样回退默认，避免 join(inf) 抛 OverflowError
+    assert safe_json_repair._resolve_timeout(float("inf")) == DEFAULT_TIMEOUT_SECONDS
+    assert safe_json_repair._resolve_timeout(float("nan")) == DEFAULT_TIMEOUT_SECONDS
+
+
+def test_default_limit_boundary_allows_exactly_max_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    assert DEFAULT_MAX_CHARS == 65_536
+
+    payload_at_limit = '{"a":1,}' + (" " * (DEFAULT_MAX_CHARS - 8))
+    assert len(payload_at_limit) == DEFAULT_MAX_CHARS
+    assert safe_repair_loads(payload_at_limit) == {"a": 1}
+
+    with patch("json_repair.loads") as mocked_loads:
+        assert safe_repair_loads(payload_at_limit + " ") is None
+    mocked_loads.assert_not_called()
+
+
+def test_concurrency_gate_rejects_when_saturated(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_env(monkeypatch)
+    gate = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(safe_json_repair, "_repair_slots", gate)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def _blocking(_content):
+        calls.append(1)
+        entered.set()
+        release.wait(timeout=5)
+        return {"ok": True}
+
+    fake_module = SimpleNamespace(loads=_blocking, repair_json=lambda *a, **k: _blocking(None))
+    monkeypatch.setattr(safe_json_repair, "_get_json_repair", lambda: fake_module)
+
+    try:
+        # 第一次调用超时返回，但后台线程仍持有唯一槽位
+        assert safe_repair_loads("{}", timeout=0.05) is None
+        assert entered.wait(timeout=1.0), "worker thread did not start"
+
+        with caplog.at_level(logging.WARNING):
+            started = time.perf_counter()
+            result = safe_repair_loads("{}", timeout=1.0)
+            elapsed = time.perf_counter() - started
+
+        assert result is None
+        assert elapsed < 0.2, f"saturated gate took {elapsed:.3f}s; expected fail-fast"
+        assert len(calls) == 1, "saturated gate must not start another worker"
+        assert any("concurrent repair limit" in record.getMessage() for record in caplog.records)
+    finally:
+        release.set()
+
+    deadline = time.perf_counter() + 2.0
+    while not gate.acquire(blocking=False):
+        assert time.perf_counter() < deadline, "slot not released after worker finished"
+        time.sleep(0.01)
+    gate.release()
+
+
+def test_slot_released_when_thread_start_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_env(monkeypatch)
+    gate = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(safe_json_repair, "_repair_slots", gate)
+
+    class _FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(safe_json_repair.threading, "Thread", _FailingThread)
+    fake_module = SimpleNamespace(loads=lambda _c: {"a": 1}, repair_json=lambda *a, **k: "")
+    monkeypatch.setattr(safe_json_repair, "_get_json_repair", lambda: fake_module)
+
+    with caplog.at_level(logging.WARNING):
+        assert safe_repair_loads("{}") is None
+
+    assert any("failed: RuntimeError" in record.getMessage() for record in caplog.records)
+    assert gate.acquire(blocking=False), "slot leaked after thread start failure"
+    gate.release()
 
 
 def test_query_rewriter_parse_llm_json_still_repairs(monkeypatch: pytest.MonkeyPatch) -> None:
