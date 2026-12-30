@@ -3,6 +3,8 @@
 
 """Unit tests for the default conversation id used when the caller passes none."""
 
+import asyncio
+
 import pytest
 
 from openjiuwen.core.application.llm_agent.llm_agent import LLMAgent, create_llm_agent_config, ensure_conversation_id
@@ -163,3 +165,146 @@ class TestStreamConversationId:
         assert conversation_id.startswith("session_")
         assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
         assert {value for _, value in released} == {conversation_id}
+
+    @pytest.mark.asyncio
+    async def test_stream_failure_releases_and_reraises(self, monkeypatch):
+        agent = _make_agent()
+
+        async def failing_inner_stream(self, inputs, session, need_cleanup, own_stream):
+            raise RuntimeError("model down")
+            yield
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(LLMAgent, "_inner_stream", failing_inner_stream)
+
+        with pytest.raises(RuntimeError):
+            [chunk async for chunk in agent.stream({"query": "a"})]
+
+        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
+
+    @pytest.mark.asyncio
+    async def test_stream_aborted_by_the_caller_releases(self, monkeypatch):
+        agent = _make_agent()
+
+        async def endless_inner_stream(self, inputs, session, need_cleanup, own_stream):
+            yield {"output": "chunk"}
+            yield {"output": "chunk"}
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(LLMAgent, "_inner_stream", endless_inner_stream)
+
+        chunks = agent.stream({"query": "a"})
+        async for _ in chunks:
+            break
+        await chunks.aclose()
+
+        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
+
+    @pytest.mark.asyncio
+    async def test_stream_keeps_an_explicit_conversation_id(self, monkeypatch):
+        agent = _make_agent()
+        seen = []
+
+        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream):
+            seen.append(inputs)
+            return
+            yield
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(LLMAgent, "_inner_stream", fake_inner_stream)
+
+        [chunk async for chunk in agent.stream({"query": "a", "conversation_id": "conv-1"})]
+
+        assert seen[0]["conversation_id"] == "conv-1"
+        assert released == []
+
+    @pytest.mark.asyncio
+    async def test_stream_with_an_external_session_keeps_the_inputs_untouched(self, monkeypatch):
+        agent = _make_agent()
+        seen = []
+
+        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream):
+            seen.append(inputs)
+            return
+            yield
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(LLMAgent, "_inner_stream", fake_inner_stream)
+
+        [chunk async for chunk in agent.stream({"query": "a"}, session=object())]
+
+        assert "conversation_id" not in seen[0]
+        assert released == []
+
+
+class TestTemporaryConversationSideEffects:
+
+    @pytest.mark.asyncio
+    async def test_invoke_does_not_write_memory_for_a_temporary_conversation(self, monkeypatch):
+        agent = _make_agent()
+        agent._enable_memory = True
+        written = []
+
+        async def fake_invoke(self, inputs, session=None):
+            return {"output": "ok"}
+
+        async def fake_write(self, inputs, result=None, session=None):
+            written.append(inputs.get("conversation_id"))
+
+        _record_release(monkeypatch, agent)
+        monkeypatch.setattr(ControllerAgent, "invoke", fake_invoke)
+        monkeypatch.setattr(LLMAgent, "_write_messages_to_memory", fake_write)
+
+        await agent.invoke({"query": "a"})
+        await asyncio.sleep(0)
+
+        assert written == []
+
+    @pytest.mark.asyncio
+    async def test_invoke_writes_memory_when_the_caller_owns_the_conversation(self, monkeypatch):
+        agent = _make_agent()
+        agent._enable_memory = True
+        written = []
+
+        async def fake_invoke(self, inputs, session=None):
+            return {"output": "ok"}
+
+        async def fake_write(self, inputs, result=None, session=None):
+            written.append(inputs.get("conversation_id"))
+
+        _record_release(monkeypatch, agent)
+        monkeypatch.setattr(ControllerAgent, "invoke", fake_invoke)
+        monkeypatch.setattr(LLMAgent, "_write_messages_to_memory", fake_write)
+
+        await agent.invoke({"query": "a", "conversation_id": "conv-1"})
+        await asyncio.sleep(0)
+
+        assert written == ["conv-1"]
+
+    @pytest.mark.asyncio
+    async def test_release_failure_does_not_mask_the_call_error(self, monkeypatch):
+        agent = _make_agent()
+        attempted = []
+
+        async def failing_invoke(self, inputs, session=None):
+            raise RuntimeError("model down")
+
+        async def failing_cleanup(conversation_id):
+            attempted.append("subscription")
+            raise RuntimeError("broker gone")
+
+        async def fake_clear_context(session_id=None, context_id=None):
+            attempted.append("context")
+
+        async def fake_release(conversation_id, force=False):
+            attempted.append("checkpoint")
+
+        monkeypatch.setattr(ControllerAgent, "invoke", failing_invoke)
+        monkeypatch.setattr(agent.controller, "cleanup_conversation", failing_cleanup)
+        monkeypatch.setattr(agent.context_engine, "clear_context", fake_clear_context)
+        monkeypatch.setattr(Runner, "release", fake_release)
+
+        with pytest.raises(RuntimeError, match="model down"):
+            await agent.invoke({"query": "a"})
+
+        assert attempted == ["subscription", "context", "checkpoint"]

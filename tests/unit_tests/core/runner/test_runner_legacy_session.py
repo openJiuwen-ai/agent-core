@@ -3,6 +3,8 @@
 
 """Legacy agents read the conversation id from inputs, so Runner must fill it in."""
 
+from unittest.mock import Mock
+
 import pytest
 
 from openjiuwen.core.runner import runner as runner_module
@@ -38,6 +40,17 @@ async def test_run_agent_forwards_the_session_id(legacy_runner):
     await legacy_runner.run_agent(agent, {"query": "q"}, session="conv-A")
 
     assert agent.seen[0]["conversation_id"] == "conv-A"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_forwards_the_id_of_a_session_object(legacy_runner):
+    agent = _RecordingLegacyAgent()
+    session = Mock(spec=runner_module.AgentSession)
+    session.get_session_id.return_value = "conv-D"
+
+    await legacy_runner.run_agent(agent, {"query": "q"}, session=session)
+
+    assert agent.seen[0]["conversation_id"] == "conv-D"
 
 
 @pytest.mark.asyncio

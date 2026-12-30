@@ -143,10 +143,21 @@ class LLMAgent(ControllerAgent):
         )
 
     async def _release_ephemeral_conversation(self, conversation_id: str) -> None:
-        """Drop everything a generated conversation id created for one call."""
-        await self.controller.cleanup_conversation(conversation_id)
-        await self.context_engine.clear_context(session_id=conversation_id)
-        await Runner.release(conversation_id)
+        """Drop everything a generated conversation id created for one call.
+
+        Called from ``finally``: one failing step must neither skip the rest
+        nor replace the error that ended the call.
+        """
+        await self._release_step("controller subscription", self.controller.cleanup_conversation(conversation_id))
+        await self._release_step("context pool", self.context_engine.clear_context(session_id=conversation_id))
+        await self._release_step("checkpoint", Runner.release(conversation_id))
+
+    @staticmethod
+    async def _release_step(label: str, release) -> None:
+        try:
+            await release
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to release %s for a temporary conversation", label, exc_info=True)
 
     async def invoke(self, inputs: Dict, session: Session = None) -> Dict:
         """Synchronous call - fully delegate to controller
@@ -177,7 +188,9 @@ class LLMAgent(ControllerAgent):
             if created_session_id is not None:
                 await self._release_ephemeral_conversation(created_session_id)
 
-        if self._enable_memory:
+        # A temporary conversation disappears at the end of the call, so memory
+        # written under its id could never be read back.
+        if self._enable_memory and created_session_id is None:
             # Async write AI result message memory
             agent_memory_task = asyncio.create_task(self._write_messages_to_memory(inputs, result, session))
             agent_memory_task.set_name("invoke_add_memory_task")

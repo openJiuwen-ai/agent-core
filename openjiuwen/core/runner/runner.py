@@ -569,7 +569,7 @@ class _RunnerImpl(_TeamRunnerMixin):
         if not isinstance(inputs, dict) or inputs.get(self._AGENT_CONVERSATION_ID):
             return inputs
         if isinstance(session, AgentSession):
-            session_id = session.session_id()
+            session_id = session.get_session_id()
         elif isinstance(session, str):
             session_id = session
         else:
