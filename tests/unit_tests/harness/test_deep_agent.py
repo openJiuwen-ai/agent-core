@@ -62,6 +62,7 @@ from openjiuwen.harness.schema.config import (
     SubAgentConfig,
     VisionModelConfig,
 )
+from openjiuwen.harness.schema.interaction import RoundWorkItem
 from openjiuwen.harness.subagents import (
     build_code_agent_config,
     build_research_agent_config,
@@ -602,6 +603,89 @@ async def test_stream_blocks_overlap_during_initialization_and_releases_on_cance
 
     assert not agent.is_invoke_active
     assert (await agent.invoke("retry", session))["output"] == "echo:retry"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("round_first", [True, False])
+async def test_interaction_round_and_invoke_reject_overlap(round_first: bool) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    agent.set_react_agent(FakeReactAgent(), initialized=True)
+    session = Session(session_id="interaction-overlap")
+    work = RoundWorkItem.user(request_id="user", inputs={"query": "round"})
+    started = asyncio.Event()
+
+    async def initialize() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch.object(agent, "_ensure_initialized", initialize):
+        direct = agent.invoke("direct", session)
+        interaction = agent.run_one_round(work, "task", session)
+        owner, contender = (interaction, direct) if round_first else (direct, interaction)
+        first = asyncio.create_task(owner)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(BaseError, match="already active"):
+                await asyncio.wait_for(contender, timeout=2)
+            await _assert_overlap_rejected(agent, session, stream=True)
+        finally:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+    assert not agent.is_invoke_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_mode", ["break", "temporary", "aclose"])
+async def test_paused_stream_cleanup_before_reuse(close_mode: str) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    inner = FakeReactAgent()
+    agent.set_react_agent(inner, initialized=True)
+    session = Session(session_id="paused")
+    closed = asyncio.Event()
+
+    async def produce(inputs: dict, session: Session, **kwargs: Any) -> dict:
+        from openjiuwen.core.session.stream.base import OutputSchema
+
+        if inputs["query"] == "first":
+            try:
+                await session.write_stream(OutputSchema(type="llm_output", index=0, payload={"content": "draft"}))
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+        assert closed.is_set()
+        return await FakeReactAgent.invoke(inner, inputs, session)
+
+    with patch.object(inner, "invoke", produce):
+        stream = agent.stream("first", session)
+        async with asyncio.timeout(5):
+            async for chunk in stream:
+                assert chunk.type == "llm_output"
+                break
+            if close_mode == "temporary":
+                del stream
+            if close_mode == "aclose":
+                await _assert_overlap_rejected(agent, session, stream=False)
+                await stream.aclose()
+                assert not agent.is_invoke_active
+            assert (await agent.invoke("retry", Session(session_id="retry")))["output"] == "echo:retry"
+            assert closed.is_set()
+            if close_mode == "break":
+                assert await anext(stream, None) is None
+            assert not agent.is_invoke_active
+
+
+@pytest.mark.asyncio
+async def test_single_round_allows_overlap_while_stream_is_paused() -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=False))
+    agent.set_react_agent(FakeReactAgent(), initialized=True)
+    stream = agent.stream("first")
+    assert (await anext(stream))["chunk"] == 1
+    assert (await agent.invoke("second"))["output"] == "echo:second"
+    assert agent.is_invoke_active
+    assert (await anext(stream))["chunk"] == 2
+    await stream.aclose()
+    assert not agent.is_invoke_active
 
 
 @pytest.mark.asyncio
