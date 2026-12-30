@@ -56,6 +56,8 @@ _RECURSIVE_FLAGS = frozenset({"-r", "-r", "-rf", "-fr", "-R", "--recursive", "-r
 
 # 拆分链式命令：`;`、`&&`、`||`、`|`、代码块起始的 `{`、以及幂等断开用的换行。
 # 管道右侧同样是真实执行的命令，不切分会漏掉其中的删除目标。
+# 只在引号外和注释外切分（见 _mask_quoted_and_comments），输出文字里的
+# ``{ Remove-Item $x }`` 不是代码块里的删除。
 # 代码块（``if(...){ ... }``、``foreach(...){ ... }``）里的命令紧跟在 ``{`` 后面，
 # 在这里断开才能让它落在命令段首。只断开前面是行首、空白或 ``)`` 等分隔位置的 ``{``，
 # ``${var}`` 和路径里的 ``{`` 前面是其他字符，不会被切开。
@@ -93,8 +95,57 @@ def _cd_cmds_for(shell_type: str) -> frozenset[str]:
     return _BASH_CD_CMDS | _CMD_CD_CMDS | _PS_CD_CMDS
 
 
-def _segments(command: str) -> list[str]:
-    """把复合命令拆成独立命令段，优先树 sitter，退化为分隔符启发式。"""
+def _mask_quoted_and_comments(text: str, escapes: str) -> str:
+    """把引号内和注释里的字符换成空格，长度不变。
+
+    ``Write-Output 'x { Remove-Item $p }'`` 只输出文字，引号里的花括号不是代码块，
+    注释里的命令也不会执行。回退切分只应看这些内容之外的分隔符。
+
+    Args:
+        escapes: 双引号内用来转义引号的字符。bash 用反斜杠，PowerShell 用反引号。
+    """
+    chars = list(text)
+    quote = ""
+    # 非空表示在注释里：行注释到换行为止，块注释（``<# ... #>``）到 ``#>`` 为止。
+    commented = ""
+    escaped = False
+    previous = " "
+    for index, char in enumerate(text):
+        if commented:
+            # 结束行注释的换行要保留：它是注释下一行命令的分隔符。
+            if char == "\n" and commented == "\n":
+                commented = ""
+            elif text[index - 1 : index + 1] == commented:
+                commented = ""
+            else:
+                chars[index] = " "
+            continue
+        if escaped:
+            # 被转义的字符只是字符串内容，不能当作字符串的结束。
+            escaped = False
+        elif quote == '"' and char in escapes and index + 1 < len(text):
+            escaped = True
+        elif quote:
+            quote = "" if char == quote else quote
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and previous.isspace():
+            commented = "\n"
+        elif char == "#" and previous == "<":
+            commented = "#>"
+        else:
+            previous = char
+            continue
+        chars[index] = " "
+        previous = char
+    return "".join(chars)
+
+
+def _segments(command: str, shell_type: str = "") -> list[str]:
+    """把复合命令拆成独立命令段，优先树 sitter，退化为分隔符启发式。
+
+    启发式切分不看引号内和注释里的分隔符。
+    """
     text = canonicalize_shell_command_for_permission((command or "").strip())
     if not text:
         return []
@@ -102,7 +153,18 @@ def _segments(command: str) -> list[str]:
     subs = [sc.text.strip() for sc in (parsed.subcommands or ()) if sc.text and sc.text.strip()]
     if len(subs) >= 2:
         return subs
-    heuristic = [p.strip() for p in _SEGMENT_SPLIT_RE.split(text) if p.strip()]
+    # 判断不了 shell 时按 PowerShell 处理：PowerShell 路径里反斜杠很常见，
+    # 把反斜杠当成转义会漏掉后面的引号；这条回退路径主要处理的也是 PowerShell 命令。
+    escapes = "\\" if (shell_type or "").strip().lower() in {"bash", "sh"} else "`"
+    masked = _mask_quoted_and_comments(text, escapes)
+    heuristic = []
+    start = 0
+    for separator in _SEGMENT_SPLIT_RE.finditer(masked):
+        heuristic.append(text[start : separator.start()].strip())
+        start = separator.end()
+    heuristic.append(text[start:].strip())
+    # 命令开头、结尾等位置的分隔符会产生空段，去掉。
+    heuristic = list(filter(None, heuristic))
     if len(heuristic) >= 2:
         return heuristic
     if subs:
@@ -417,7 +479,7 @@ def count_deletion_targets(
     # 同一绝对路径只计一次，所以并集不会重复计数。
     cwds: set[Path] = {base}
 
-    for segment in _segments(command):
+    for segment in _segments(command, shell_type):
         tokens = _split_tokens(segment)
         if not tokens:
             continue
@@ -449,22 +511,26 @@ def count_deletion_targets(
 def unresolved_delete_targets(command: str, shell_type: str) -> bool:
     """命令中有删除语句的目标无法静态确定，实际删除数量未知。
 
-    目标是变量或命令替换，或者删除命令不带路径参数、从管道读取目标时，
+    目标是变量或命令替换，或者 PowerShell 删除命令不带路径参数、从管道读取目标时，
     :func:`count_deletion_targets` 计为 0，这个 0 不代表删除数量低于阈值。
     """
     if not command or not isinstance(command, str):
         return False
     delete_cmds = _delete_cmds_for(shell_type)
-    for segment in _segments(command):
+    powershell = (shell_type or "").strip().lower() in {"powershell", "pwsh", "ps"}
+    for segment in _segments(command, shell_type):
         tokens = _split_tokens(segment)
         if not tokens:
             continue
         cmd0 = _basename_lower(tokens[0].strip('"').strip("'"))
         if cmd0 not in delete_cmds:
             continue
-        # 不带路径参数（从管道读取目标），或操作数是变量：删除数量未知。
+        # 操作数是变量时删除数量未知。PowerShell 的删除命令还可以不带路径参数、
+        # 从管道读取目标；bash 的 rm 不带路径时不会删除任何文件，不按未知处理。
         operands = _delete_operands(tokens[1:], shell_type, cmd0)
-        if not operands or any(_is_unexpanded_variable(operand) for operand in operands):
+        variable = any(_is_unexpanded_variable(operand) for operand in operands)
+        pipeline_input = not operands and (powershell or cmd0 in {"remove-item", "ri"})
+        if variable or pipeline_input:
             return True
     return False
 

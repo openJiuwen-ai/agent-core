@@ -35,6 +35,9 @@ from openjiuwen.harness.security.permission_engine.approve.operation_grants impo
     operation_subject,
     scope_options,
 )
+from openjiuwen.harness.security.permission_engine.delguard.deletion_guard import (
+    UNRESOLVED_DELETE_METADATA,
+)
 from openjiuwen.harness.security.permission_engine.fileguard.git_control_plane import (
     is_git_control_plane_result,
 )
@@ -178,7 +181,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
 
     @classmethod
     def _requires_one_time_approval(cls, result: PermissionResult) -> bool:
-        return result.matched_rule in cls._ONE_TIME_APPROVAL_RULES
+        # 删除目标无法预先确定的批量删除只能允许这一次：同一条命令每次可能删除不同的文件。
+        unresolved_delete = bool((result.metadata or {}).get(UNRESOLVED_DELETE_METADATA))
+        return unresolved_delete or result.matched_rule in cls._ONE_TIME_APPROVAL_RULES
 
     def _get_auto_confirm_key(self, tool_call: ToolCall) -> str:
         """Never reuse legacy whole-tool session approvals."""
@@ -1324,6 +1329,11 @@ class PermissionInterruptRail(ConfirmInterruptRail):
     def _one_time_ui_options(self, result):
         if not self._requires_one_time_approval(result):
             return []
+        if (result.metadata or {}).get(UNRESOLVED_DELETE_METADATA):
+            return [
+                {"label": "允许这一次", "value": "approve", "description": "仅允许这一次删除，不记住授权"},
+                {"label": "拒绝", "value": "reject", "description": "取消本次删除"},
+            ]
         return [
             {"label": "允许这一次", "value": "approve", "description": "仅允许当前精确路径和动作，不记住授权"},
             {"label": "拒绝", "value": "reject", "description": "取消本次 Git 控制面或项目执行配置变更"},
