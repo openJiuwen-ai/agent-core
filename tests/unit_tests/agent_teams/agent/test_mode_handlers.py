@@ -29,8 +29,11 @@ from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.harness.task_loop.loop_queues import DeferredInput
 from openjiuwen.agent_teams.schema.events import (
     EventMessage,
+    TaskCancelledEvent,
     TaskCreatedEvent,
+    TaskRevokedEvent,
     TaskSubmittedForReviewEvent,
+    TaskUpdatedEvent,
     TeamEvent,
 )
 from openjiuwen.agent_teams.schema.status import MemberMode, MemberStatus
@@ -76,6 +79,24 @@ class FakeHost:
         # Autonomous stall detection reads the member's idle clock (F_65);
         # None models a busy member, a float models seconds spent idle.
         self.idle: float | None = None
+        # Member-side exhaustion probe (default: healthy dispatch cycle).
+        self.exhausted = False
+        # Leader-side takeover timer (default: no armed exhaustion nudge).
+        self.takeover_pending = False
+        self.promote_result = True
+        self.promote_calls = 0
+
+    def is_member_exhausted(self) -> bool:
+        return self.exhausted
+
+    def has_pending_takeover_nudge(self) -> bool:
+        return self.takeover_pending
+
+    async def promote_member_exhausted_takeover(self) -> bool:
+        self.promote_calls += 1
+        if self.promote_result:
+            self.takeover_pending = False
+        return self.promote_result
 
     def is_agent_ready(self) -> bool:
         return True
@@ -305,6 +326,126 @@ async def test_stall_thresholds_come_from_the_spec(db, bus):
 
 
 @pytest.mark.asyncio
+@pytest.mark.level0
+async def test_stale_pending_defers_to_armed_takeover_nudge(db, bus):
+    """接管提示待触发时，未指派 PENDING 交给它，不再自唤醒。"""
+    host, poll = FakeHost(), FakePoll()
+    host.idle = 700
+    host.takeover_pending = True
+    blueprint = _blueprint(LEADER, TeamRole.LEADER)
+    infra = _infra(db, bus, LEADER)
+    graph = await infra.task_manager.add_graph(
+        [TaskGraphSpec(title="repooled", content="c", task_id="t1")]
+    )
+    assert graph.ok
+
+    handler = StaleTaskHandler(host, blueprint, infra, poll)
+    await handler.on_poll_task(InnerEventMessage(event_type=InnerEventType.POLL_TASK))
+
+    assert host.promote_calls == 1
+    assert host.delivered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_idle_leader_gets_takeover_prompt_before_stale_threshold(db, bus):
+    """单成员耗尽：leader 一空闲就提前注入接管提示，不等 120s。"""
+    host, poll = FakeHost(), FakePoll()
+    host.idle = 5
+    host.takeover_pending = True
+    blueprint = _blueprint(LEADER, TeamRole.LEADER)
+    infra = _infra(db, bus, LEADER)
+    graph = await infra.task_manager.add_graph(
+        [TaskGraphSpec(title="repooled", content="c", task_id="t1")]
+    )
+    assert graph.ok
+
+    handler = StaleTaskHandler(host, blueprint, infra, poll)
+    await handler.on_poll_task(InnerEventMessage(event_type=InnerEventType.POLL_TASK))
+
+    assert host.promote_calls == 1
+    assert host.delivered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_idle_leader_without_takeover_still_waits_for_threshold(db, bus):
+    """无接管提示时，空闲不足阈值仍不触发任何提示。"""
+    host, poll = FakeHost(), FakePoll()
+    host.idle = 5
+    blueprint = _blueprint(LEADER, TeamRole.LEADER)
+    infra = _infra(db, bus, LEADER)
+    graph = await infra.task_manager.add_graph(
+        [TaskGraphSpec(title="parked", content="c", task_id="t1")]
+    )
+    assert graph.ok
+
+    handler = StaleTaskHandler(host, blueprint, infra, poll)
+    await handler.on_poll_task(InnerEventMessage(event_type=InnerEventType.POLL_TASK))
+
+    assert host.promote_calls == 0
+    assert host.delivered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_stale_pending_falls_back_when_early_takeover_fails(db, bus):
+    """提前注入失败时回退到 stale-pending 自提示，不丢唤醒。"""
+    host, poll = FakeHost(), FakePoll()
+    host.idle = 700
+    host.takeover_pending = True
+    host.promote_result = False
+    blueprint = _blueprint(LEADER, TeamRole.LEADER)
+    infra = _infra(db, bus, LEADER)
+    graph = await infra.task_manager.add_graph(
+        [TaskGraphSpec(title="repooled", content="c", task_id="t1")]
+    )
+    assert graph.ok
+
+    handler = StaleTaskHandler(host, blueprint, infra, poll)
+    await handler.on_poll_task(InnerEventMessage(event_type=InnerEventType.POLL_TASK))
+
+    assert host.promote_calls == 1
+    assert len(host.delivered) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_early_takeover_keeps_never_started_prompt(db, bus):
+    """提前接管只收走未指派片，拉起失败的回滚任务仍要提示。"""
+    host, poll = FakeHost(), FakePoll()
+    host.idle = 700
+    host.takeover_pending = True
+    blueprint = _blueprint(LEADER, TeamRole.LEADER)
+    infra = _infra(db, bus, LEADER)
+    graph = await infra.task_manager.add_graph(
+        [
+            TaskGraphSpec(title="unassigned", content="c", task_id="t1"),
+            TaskGraphSpec(title="ghost", content="c", task_id="t2", assignee="rev-1"),
+        ]
+    )
+    assert graph.ok
+    infra.team_backend.list_member_roster = AsyncMock(
+        return_value=[
+            MemberRosterEntry(
+                member_name="rev-1",
+                display_name="Rev",
+                status=MemberStatus.UNSTARTED.value,
+            ),
+        ],
+    )
+
+    handler = StaleTaskHandler(host, blueprint, infra, poll)
+    await handler.on_poll_task(InnerEventMessage(event_type=InnerEventType.POLL_TASK))
+
+    assert host.promote_calls == 1
+    rendered = await render_deliveries(host.delivered)
+    assert len(rendered) == 1
+    assert "t2" in rendered[0]
+    assert "t1" not in rendered[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.level1
 async def test_scheduled_claim_sweep_still_reads_updated_at(db, bus):
     """Scheduled dispatch keeps the pre-F_65 ``updated_at`` claim sweep.
@@ -410,3 +551,66 @@ async def test_scheduled_startup_survey_defers_to_the_scheduler(db, bus):
     scheduled = ScheduledTaskBoardHandler(host, blueprint, infra, poll)
     await scheduled.on_initial_task_poll(tick)
     assert host.delivered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_exhausted_member_is_not_nudged_by_board_events(db, bus):
+    """耗尽成员不再被看板 survey 唤醒。
+    """
+    host, poll = FakeHost(), FakePoll()
+    host.exhausted = True
+    blueprint = _blueprint("dev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "dev-1")
+    graph = await infra.task_manager.add_graph(
+        [TaskGraphSpec(title="claimable", content="c", task_id="t1")]
+    )
+    assert graph.ok
+    event = EventMessage.from_event(
+        TaskCreatedEvent(team_name=TEAM, task_id="t1", status="pending")
+    )
+
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+    await handler.on_task_board_event(event)
+
+    assert host.delivered == []
+    assert poll.resumed >= 1  # 轮询保活不受影响
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_exhausted_member_ignores_self_targeted_notifications(db, bus):
+    """自指的取消/撤回/变更通知不得把耗尽成员重新拉起。
+    """
+    cases = (
+        (TaskCancelledEvent(team_name=TEAM, member_name="dev-1", task_id="t-cancel"), "on_task_cancelled"),
+        (TaskRevokedEvent(team_name=TEAM, member_name="dev-1", task_id="t-revoke"), "on_task_revoked"),
+        (TaskUpdatedEvent(team_name=TEAM, member_name="dev-1", task_id="t-update"), "on_task_updated"),
+    )
+    for event, method_name in cases:
+        host, poll = FakeHost(), FakePoll()
+        host.exhausted = True
+        blueprint = _blueprint("dev-1", TeamRole.TEAMMATE)
+        infra = _infra(db, bus, "dev-1")
+        handler = TaskBoardHandler(host, blueprint, infra, poll)
+
+        await getattr(handler, method_name)(EventMessage.from_event(event))
+
+        assert host.delivered == [], method_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_healthy_member_still_receives_self_notifications(db, bus):
+    """闸只针对耗尽成员：健康成员的自指通知照常投递。"""
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("dev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "dev-1")
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+
+    event = EventMessage.from_event(
+        TaskCancelledEvent(team_name=TEAM, member_name="dev-1", task_id="t1")
+    )
+    await handler.on_task_cancelled(event)
+
+    assert len(host.delivered) == 1

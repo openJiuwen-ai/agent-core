@@ -216,6 +216,15 @@ class _SendMessageBase(TeamTool, ABC):
                     success=False,
                     error=self.t("send_message", "error_member_shutdown", to=to),
                 )
+            # 耗尽成员本轮已退出：消息只会把它重新拉起再失败一次，且
+            # dispatch 硬闸已拒绝派活。显式拒绝，引导改派或直接汇总。
+            if self._team.is_leader and self._team.is_member_exhausted(to):
+                return ToolOutput(
+                    success=False,
+                    error=self.t(
+                        "send_message", "error_member_exhausted", to=to,
+                    ),
+                )
         await self._auto_start_members([to])
         msg_id = await self.message_manager.send_message(content=content, to_member_name=to)
         if not msg_id:
@@ -293,6 +302,14 @@ class _SendMessageBase(TeamTool, ABC):
                     failed.append({
                         "to": name,
                         "reason": self.t("send_message", "error_member_shutdown", to=name),
+                    })
+                    continue
+                if self._team.is_leader and self._team.is_member_exhausted(name):
+                    failed.append({
+                        "to": name,
+                        "reason": self.t(
+                            "send_message", "error_member_exhausted", to=name,
+                        ),
                     })
                     continue
             valid.append(name)

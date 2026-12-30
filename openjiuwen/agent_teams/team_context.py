@@ -73,6 +73,9 @@ _IDENTITY_EMITTED = "identity_emitted"
 _TEAM_INFO_MTIME = "team_info_mtime"
 _ROSTER_MTIME = "roster_mtime"
 _ROSTER = "roster"
+# In-memory roster condition (leader-kernel exhaustion) does not bump the DB
+# roster mtime, so it needs its own baseline field to trigger a re-render.
+_EXHAUSTED_SIG = "roster_exhausted_sig"
 
 # Stable contract tokens for the <team-event> ``kind`` attribute.
 ROSTER_EVENT_KIND = "roster"
@@ -332,7 +335,32 @@ class TeamContextTracker:
             # fail-open：探针读失败本轮不刷新（基线不推进，下轮重试）
             return None
         mtime = activity_probe[1]
-        if mtime == baseline.get(_ROSTER_MTIME):
+        # 耗尽态只存在内存名册，不 bump DB mtime；用已知成员名单先探一次，
+        # 签名变化时即使 mtime 未动也要重渲染 roster。
+        exhausted_probe = getattr(
+            self._team_backend, "is_member_exhausted", None,
+        )
+
+        def _is_exhausted(name: str) -> bool:
+            if not name or not callable(exhausted_probe):
+                return False
+            try:
+                return exhausted_probe(name) is True
+            except Exception:  # noqa: BLE001 - 探针失败按未耗尽
+                return False
+
+        known_names = [
+            item.get("member_name")
+            for item in (baseline.get(_ROSTER) or [])
+            if isinstance(item, dict)
+        ]
+        probe_sig = tuple(sorted(
+            name for name in known_names if _is_exhausted(name)
+        ))
+        if (
+                mtime == baseline.get(_ROSTER_MTIME)
+                and probe_sig == baseline.get(_EXHAUSTED_SIG, ())
+        ):
             return None
         try:
             members = await self._team_backend.list_members()
@@ -349,9 +377,13 @@ class TeamContextTracker:
                 "display_name": member.display_name,
                 "desc": member.desc or "",
                 "role": member.role,
+                "exhausted": _is_exhausted(member.member_name),
             }
             for member in members
         ]
+        exhausted_sig = tuple(sorted(
+            item["member_name"] for item in roster if item["exhausted"]
+        ))
         previous = baseline.get(_ROSTER)
         if previous is None:
             kind = ROSTER_EVENT_KIND
@@ -368,6 +400,7 @@ class TeamContextTracker:
                 language=self._language,
             )
         updated[_ROSTER_MTIME] = mtime
+        updated[_EXHAUSTED_SIG] = exhausted_sig
         if body is None:
             # Nothing worth announcing (no peers yet, or the probe moved on a
             # field the member does not see). Only record the roster once there

@@ -534,6 +534,39 @@ class TestWrapUpRound:
         assert "_skip_tool" not in allowed.extra
 
     @pytest.mark.asyncio
+    async def test_member_exhausted_endgame_blocks_expansion_one_shot(self):
+        """全员耗尽收尾：扩张工具被拒，tag 标记只消费一次。"""
+        rail = TaskCompletionRail()
+        ctx = _make_ctx()
+
+        def _tool_ctx(name: str, args=None) -> AgentCallbackContext:
+            return AgentCallbackContext(
+                agent=ctx.agent,
+                inputs=ToolCallInputs(
+                    tool_call=SimpleNamespace(id="tc1", name=name),
+                    tool_name=name,
+                    tool_args=args,
+                ),
+            )
+
+        rail.mark_member_exhausted_endgame()
+        blocked = _tool_ctx("create_task")
+        await rail.before_tool_call(blocked)
+        assert blocked.extra["_skip_tool"] is True
+
+        status_only = _tool_ctx(
+            "update_task", {"task_id": "t1", "status": "cancelled"},
+        )
+        await rail.before_tool_call(status_only)
+        assert "_skip_tool" not in status_only.extra
+
+        assert rail.consume_member_exhausted_endgame() is True
+        assert rail.consume_member_exhausted_endgame() is False
+        allowed = _tool_ctx("create_task")
+        await rail.before_tool_call(allowed)
+        assert "_skip_tool" not in allowed.extra
+
+    @pytest.mark.asyncio
     async def test_tool_gate_activates_after_member_pool_exhausted(self):
         """成员池到顶后，leader 预留轮也不得再派活/加依赖。"""
         rail = TaskCompletionRail(enable_budget_wrap_up=True)

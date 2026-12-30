@@ -413,6 +413,12 @@ STRINGS: dict[str, str] = {
         "restarted and cannot receive any message. Reassign its leftover work to other "
         "roster members (create_task with a different assignee / send_message to them)."
     ),
+    "send_message.error_member_exhausted": (
+        "Member {to} exhausted its model/budget allowance this round and will not "
+        "process messages. Do not keep retrying; reassign to another member. If no "
+        "member is available, give a final summary of done/undone work and end the "
+        "round instead of retrying."
+    ),
     "send_message.error_content_too_long": (
         "'content' is too long ({actual} chars, limit {limit}): a body this size is an "
         "artifact, not a message. Write it to a file under the shared team workspace "

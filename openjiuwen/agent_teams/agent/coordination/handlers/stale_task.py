@@ -27,7 +27,11 @@ Two sweeps, both throttled per task:
   roster has free capacity, where UNSTARTED/STARTING members count as
   spawnable capacity since assignment launches them), plus assigned tasks
   whose assignee never started (spawn failed and rolled back — only the
-  leader can retry the launch or reassign).
+  leader can retry the launch or reassign). While a member-exhaustion
+  takeover nudge is armed, the sweep runs as soon as the leader is idle
+  (not after the full threshold) and hands the repooled unassigned work
+  to that prompt, so a single-member failure cannot leave the team
+  waiting for the threshold or the takeover timer.
 - **stale in-progress (leader-only)**: an IN_PROGRESS task that goes too
   long without new output (silence) — or runs too long at all (age) —
   self-prompts the leader to review it and, if warranted, send the
@@ -239,7 +243,7 @@ class StaleTaskHandler(BaseCoordinationHandler):
         the stall to the leader itself. A per-task throttle prevents
         re-nudging inside one stale window.
         """
-        if self._budget_exhausted():
+        if self._budget_exhausted() or self._member_exhausted():
             return
         task_manager = self._infra.task_manager
         if task_manager is None:
@@ -385,7 +389,10 @@ class StaleTaskHandler(BaseCoordinationHandler):
             return
 
         idle = self._round.idle_seconds()
-        if idle is None or idle < self._idle_pending_seconds:
+        if idle is None:
+            return
+        # 接管提示武装中（成员耗尽回池）：leader 一空闲就扫，不等 stale 阈值。
+        if idle < self._idle_pending_seconds and not self._takeover_nudge_pending():
             return
 
         all_pending = await task_manager.list_tasks(status=TaskStatus.PENDING.value)
@@ -433,6 +440,17 @@ class StaleTaskHandler(BaseCoordinationHandler):
                 continue
             self._last_pending_nudge[task.task_id] = now
             (fresh_never_started if task.assignee else fresh_unassigned).append(task)
+
+        if fresh_unassigned and self._takeover_nudge_pending():
+            # 成员耗尽回池的未指派任务已由接管提示接管：leader 空闲时提前
+            # 注入，避免 weak 的 stale-pending 自唤醒与 300s 定时器各烧
+            # 一轮。注入失败/竞态下仍回退到本巡检的原自提示。
+            if await self._promote_takeover_nudge():
+                team_logger.info(
+                    "[leader] stale-pending escalated early: member-exhaustion "
+                    "takeover nudge injected",
+                )
+                fresh_unassigned = []
 
         if not fresh_unassigned and not fresh_never_started:
             return
@@ -766,6 +784,8 @@ class ScheduledStaleTaskHandler(StaleTaskHandler):
         that member's stale work. A per-task throttle prevents follow-up
         polls from re-nudging inside the same stale window.
         """
+        if self._budget_exhausted() or self._member_exhausted():
+            return
         task_manager = self._infra.task_manager
         if task_manager is None:
             return

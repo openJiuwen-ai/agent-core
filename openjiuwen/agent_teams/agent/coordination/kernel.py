@@ -177,10 +177,21 @@ class CoordinationKernel:
         self._budget_repool_reported = False
         # 接管提示定时器（leader-only）
         self._takeover_nudge_task: Optional[asyncio.Task] = None
+        # 武装该定时器的触发成员（提前注入时用于留痕）
+        self._takeover_nudge_triggered_by: Optional[str] = None
         # total 账本耗尽上升沿的 leader 收尾唤醒任务（leader-only）
         self._budget_wake_task: Optional[asyncio.Task] = None
         # 新回合复牌标记：open_round_budget 置位，start() 在 DB 就绪后执行
         self._pending_round_revival = False
+        # 全员耗尽收尾：leader-only，本回合至多一次；等待 HITL 时用轮询任务
+        # 延后评估，用户作答后再决定是否进入收尾轮。
+        self._member_exhausted_wrap_up_triggered = False
+        self._member_exhausted_wrap_up_task: Optional[asyncio.Task] = None
+        # 成员耗尽后的 roster 刷新任务（leader-only，短命；保留强引用，
+        # stop/new_round 时取消并回收，避免 fire-and-forget 协程悬挂）。
+        self._team_context_refresh_task: Optional[asyncio.Task] = None
+        # leader 的 TaskCompletionRail 列表（收尾轮置位/工具闸用）
+        self._leader_rails: list = []
 
     @property
     def round_budget_ledger(self) -> Optional["RoundBudgetLedger"]:
@@ -207,6 +218,9 @@ class CoordinationKernel:
         # 新回合/追问 = 旧回合收尾：撤掉上一回合的接管提示定时器。
         if new_round:
             self._cancel_takeover_nudge()
+            self._member_exhausted_wrap_up_triggered = False
+            self._cancel_member_exhausted_wrap_up_task()
+            self._cancel_team_context_refresh_task()
         spec = host.spec
         limit = getattr(spec, "max_total_rounds", None) if spec else None
         if limit is None:
@@ -279,6 +293,316 @@ class CoordinationKernel:
             "[CoordinationKernel] [MemberExhausted] leader noted exhausted member: %s", member_name,
         )
         self._arm_takeover_nudge(member_name)
+        self._schedule_team_context_refresh()
+        # 收尾判定必须在 leader 侧调度：on_member_exhausted 跑在成员
+        # kernel（role != LEADER）里，那里的调度调用只会被角色闸挡住。
+        # 评估放到独立任务里，留给成员侧回池让出事件循环——即便评估
+        # 早于回池，unowned 判定也已把“assignee 属于耗尽名册”算作无人
+        # 推进，不会误读为 0。
+        self._schedule_member_exhausted_wrap_up_check()
+
+    def _schedule_team_context_refresh(self) -> None:
+        """Ask the leader to re-render its roster with the new [exhausted] tag.
+
+        The exhaustion condition lives in memory, not in the DB roster mtime,
+        so the tracker only notices it when a refresh is explicitly requested.
+        Fail-open: a missing/stopped bus simply leaves the next prompt as-is.
+        """
+        bus = self._event_bus
+        if bus is None:
+            return
+        if (
+                self._team_context_refresh_task is not None
+                and not self._team_context_refresh_task.done()
+        ):
+            # One in-flight refresh is enough; exhaustion marks arrive in a
+            # burst and every one of them wants the same roster re-render.
+            return
+
+        async def _enqueue() -> None:
+            await bus.enqueue(
+                InnerEventMessage(
+                    event_type=InnerEventType.REFRESH_TEAM_CONTEXT,
+                )
+            )
+
+        try:
+            task = asyncio.create_task(
+                _enqueue(),
+                name="team-context-refresh-after-exhaustion",
+            )
+        except RuntimeError:
+            team_logger.debug(
+                "[CoordinationKernel] [MemberExhausted] team-context refresh "
+                "not scheduled: no running loop",
+            )
+            return
+        self._team_context_refresh_task = task
+
+        def _done(t: asyncio.Task) -> None:
+            if self._team_context_refresh_task is t:
+                self._team_context_refresh_task = None
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                team_logger.warning(
+                    "[CoordinationKernel] [MemberExhausted] team-context "
+                    "refresh failed",
+                    exc_info=exc,
+                )
+
+        task.add_done_callback(_done)
+
+    def _schedule_member_exhausted_wrap_up_check(self) -> None:
+        """Evaluate the all-members-exhausted wrap-up trigger once per mark.
+
+        HITL is deferred, not skipped: a small poll task waits until the
+        pending interaction clears, then re-evaluates. Any other failure is
+        logged and swallowed — the 600s kill fallback remains the safety net.
+        """
+        if self._host.role != TeamRole.LEADER:
+            return
+        if self._member_exhausted_wrap_up_triggered:
+            return
+        if (
+                self._member_exhausted_wrap_up_task is not None
+                and not self._member_exhausted_wrap_up_task.done()
+        ):
+            return
+        try:
+            task = asyncio.create_task(
+                self._member_exhausted_wrap_up_loop(),
+                name="member-exhausted-wrap-up-check",
+            )
+        except RuntimeError:
+            team_logger.debug(
+                "[CoordinationKernel] [MemberExhausted] wrap-up check not "
+                "scheduled: no running loop",
+            )
+            return
+        self._member_exhausted_wrap_up_task = task
+
+        def _done(t: asyncio.Task) -> None:
+            if self._member_exhausted_wrap_up_task is t:
+                self._member_exhausted_wrap_up_task = None
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                team_logger.warning(
+                    "[CoordinationKernel] [MemberExhausted] wrap-up check "
+                    "task failed",
+                    exc_info=exc,
+                )
+
+        task.add_done_callback(_done)
+
+    async def _member_exhausted_wrap_up_loop(self) -> None:
+        try:
+            while (
+                    self._lifecycle_state == "running"
+                    and not self._member_exhausted_wrap_up_triggered
+            ):
+                if self._host.has_pending_interrupt():
+                    await asyncio.sleep(10.0)
+                    continue
+                await self._evaluate_member_exhausted_wrap_up()
+                return
+        except Exception:  # noqa: BLE001 - safety net must not break kernel
+            team_logger.warning(
+                "[CoordinationKernel] [MemberExhausted] wrap-up check failed",
+                exc_info=True,
+            )
+        finally:
+            if self._member_exhausted_wrap_up_task is asyncio.current_task():
+                self._member_exhausted_wrap_up_task = None
+
+    async def _evaluate_member_exhausted_wrap_up(self) -> None:
+        """Trigger the wrap-up round when no member is left to take work."""
+        host = self._host
+        if self._member_exhausted_wrap_up_triggered:
+            return
+        ledger = self._round_budget_ledger
+        if ledger is not None and ledger.exhausted:
+            # Total-budget wrap-up owns this round; do not double-trigger.
+            return
+        backend = getattr(host.infra, "team_backend", None)
+        if backend is None:
+            return
+        try:
+            members = await backend.db.member.get_team_members(
+                backend.team_name,
+            )
+            tasks = await backend.task_manager.list_tasks()
+        except Exception:  # noqa: BLE001 - transient read, fallback remains
+            team_logger.warning(
+                "[CoordinationKernel] [MemberExhausted] wrap-up probe failed",
+                exc_info=True,
+            )
+            return
+        member_names = [
+            m.member_name for m in members
+            if m.member_name and m.member_name != host.member_name
+        ]
+        if not member_names:
+            return
+        if any(name not in self._round_exhausted_members for name in member_names):
+            return
+        # No member can progress any unfinished task once the whole roster is
+        # exhausted: count "without a live owner" as no assignee OR an
+        # assignee that is itself exhausted (scheduled dispatch keeps
+        # PENDING(assignee) queued; blocked tasks keep their dead assignee).
+        terminal_statuses = (
+            TaskStatus.COMPLETED.value,
+            TaskStatus.CANCELLED.value,
+        )
+        unowned = []
+        for task in tasks:
+            if task.status in terminal_statuses:
+                continue
+            assignee = getattr(task, "assignee", None)
+            if not assignee or assignee in self._round_exhausted_members:
+                unowned.append(task)
+        if not unowned:
+            return
+        rails = [
+            rail for rail in self._leader_rails
+            if callable(getattr(rail, "mark_member_exhausted_endgame", None))
+        ]
+        if not rails:
+            return
+        for rail in rails:
+            try:
+                rail.mark_member_exhausted_endgame()
+            except Exception:  # noqa: BLE001 - fail-open per rail
+                team_logger.warning(
+                    "[CoordinationKernel] [MemberExhausted] wrap-up arm failed",
+                    exc_info=True,
+                )
+        counts = {"pending": 0, "blocked": 0, "completed": 0}
+        for task in tasks:
+            status = task.status
+            if status == TaskStatus.PENDING.value:
+                counts["pending"] += 1
+            elif status == TaskStatus.BLOCKED.value:
+                counts["blocked"] += 1
+            elif status == TaskStatus.COMPLETED.value:
+                counts["completed"] += 1
+        assigned_statuses = {
+            TaskStatus.PENDING.value,
+            TaskStatus.BLOCKED.value,
+            TaskStatus.IN_PROGRESS.value,
+            TaskStatus.PLANNING.value,
+            TaskStatus.IN_REVIEW.value,
+        }
+        assigned_tasks = []
+        for task in tasks:
+            if not getattr(task, "assignee", None):
+                continue
+            if task.status not in assigned_statuses:
+                continue
+            assigned_tasks.append({
+                "task_id": task.task_id,
+                "status": task.status,
+                "assignee": task.assignee,
+            })
+        harness = getattr(host.resources, "harness", None)
+        if harness is None:
+            return
+        from openjiuwen.agent_teams.harness.state import SystemText
+        from openjiuwen.agent_teams.inbound_render import (
+            render_member_exhausted_wrap_up_event,
+        )
+
+        payload = {
+            "members": sorted(member_names),
+            "repooled": [task.task_id for task in unowned],
+            "counts": counts,
+            "assigned_tasks": assigned_tasks,
+        }
+        try:
+            await harness.send(
+                SystemText(render_member_exhausted_wrap_up_event(payload)),
+            )
+        except Exception:  # noqa: BLE001 - fallback remains
+            team_logger.warning(
+                "[CoordinationKernel] [MemberExhausted] wrap-up event "
+                "injection failed",
+                exc_info=True,
+            )
+            return
+        self._member_exhausted_wrap_up_triggered = True
+        # 收尾轮已注入：撤掉接管提示定时器，防 leader 重派必然被拒绝的任务。
+        self._cancel_takeover_nudge()
+        team_logger.warning(
+            "[CoordinationKernel] [MemberExhausted] all members exhausted; "
+            "member-exhausted wrap-up round injected: members=%s "
+            "unassigned=%s",
+            sorted(member_names),
+            payload["repooled"],
+        )
+
+    def _cancel_member_exhausted_wrap_up_task(self) -> None:
+        task = self._member_exhausted_wrap_up_task
+        self._member_exhausted_wrap_up_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _cancel_team_context_refresh_task(self) -> None:
+        task = self._team_context_refresh_task
+        self._team_context_refresh_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def is_member_exhausted(self) -> bool:
+        """Whether this member's current dispatch cycle is exhausted.
+
+        Member-side probe used by self-healing sweeps (stale-claim) so an
+        exhausted member is not woken again by its own backlog. The flag is
+        one-shot per dispatch and reset in ``start``; the leader never sets
+        it (returns False).
+        """
+        return bool(
+            self._host.role != TeamRole.LEADER
+            and self._exhaustion_reported
+        )
+
+    def has_pending_takeover_nudge(self) -> bool:
+        """Whether an armed member-exhaustion takeover nudge is still pending.
+
+        The timer is armed when a member exhausts and fires after a grace
+        window. While it is pending, the leader's stale-pending sweep must
+        not re-prompt about the same repooled work: the takeover prompt
+        already owns that case and carries a stronger instruction.
+        """
+        task = self._takeover_nudge_task
+        return task is not None and not task.done()
+
+    async def promote_member_exhausted_takeover(self) -> bool:
+        """Inject an armed takeover nudge now instead of waiting its timer.
+
+        The leader is idle and the stale-pending sweep has just observed
+        unassigned work while the takeover timer is still pending; waiting
+        out the remaining grace window only burns poll rounds on the weaker
+        self-prompt. The timer is cancelled and the same injection body runs
+        immediately.
+
+        Returns:
+            True when the prompt was sent, False when nothing was injected
+            (no armed timer, budget exhausted, or the unassigned work
+            disappeared) so the caller can fall back to its self-prompt.
+        """
+        if self._host.role != TeamRole.LEADER:
+            return False
+        task = self._takeover_nudge_task
+        if task is None or task.done() or task is asyncio.current_task():
+            return False
+        triggered_by = self._takeover_nudge_triggered_by or "stale-pending"
+        task.cancel()
+        self._takeover_nudge_task = None
+        self._takeover_nudge_triggered_by = None
+        return await self._inject_takeover_nudge(triggered_by)
 
     async def on_member_exhausted(self, cause: str) -> None:
         """成员侧耗尽收口：摘牌→回池→通报。
@@ -342,6 +666,21 @@ class CoordinationKernel:
                 exc_info=True,
             )
 
+    def _release_pending_assignments_enabled(self) -> bool:
+        """Whether PENDING(assignee) should be released during repool.
+
+        Autonomous dispatch: PENDING(assignee) is the exhausted member's
+        backlog/self-wake source, so release it back to the claim pool.
+        Scheduled dispatch: PENDING(assignee) is the normal queued state —
+        the leader's scheduler owns start/reassign, and clearing the
+        assignee makes the row invisible to both the scheduler scan and
+        start_task's CAS. Keep the assignment for the leader to repoint.
+        """
+        blueprint = getattr(self._host, "blueprint", None)
+        spec = getattr(blueprint, "spec", None)
+        mode = str(getattr(spec, "dispatch_mode", "autonomous") or "autonomous")
+        return mode.lower() != "scheduled"
+
     async def _repool_member_inflight_tasks(
             self, member_name: str, *, context: str,
     ) -> list[str]:
@@ -349,32 +688,57 @@ class CoordinationKernel:
 
         两处共用：成员个体额度/模型重试耗尽的收口链，以及 total 耗尽时
         成员停轮后的自助回池。只做任务回池，不动成员状态/名册/公告。
+        PENDING(assignee) 只在 autonomous 模式释放；scheduled 下它是
+        正常排队态，释放会让调度器与 start_task 同时失明。
         """
         backend = getattr(self._host.infra, "team_backend", None)
         if backend is None:
             return []
+        release_pending = self._release_pending_assignments_enabled()
         repooled: list[str] = []
         try:
             tasks = await backend.db.task.get_tasks_by_assignee(
                 backend.team_name, member_name,
             )
             for task in tasks:
-                if task.status not in (
+                if task.status in (
                         TaskStatus.IN_PROGRESS.value,
                         TaskStatus.PLANNING.value,
                         TaskStatus.IN_REVIEW.value,
                 ):
-                    continue
-                try:
-                    await backend.db.task.reset_task(task.task_id)
-                    repooled.append(task.task_id)
-                except Exception:  # noqa: BLE001 - per-task fail-open
-                    team_logger.warning(
-                        "[CoordinationKernel] [%s] repool task %s failed",
-                        context,
-                        task.task_id,
-                        exc_info=True,
-                    )
+                    try:
+                        await backend.db.task.reset_task(task.task_id)
+                        repooled.append(task.task_id)
+                    except Exception:  # noqa: BLE001 - per-task fail-open
+                        team_logger.warning(
+                            "[CoordinationKernel] [%s] repool task %s failed",
+                            context,
+                            task.task_id,
+                            exc_info=True,
+                        )
+                elif (
+                        release_pending
+                        and task.status == TaskStatus.PENDING.value
+                        and task.assignee
+                ):
+                    # 已指派未开工的任务不在三态回池口径内；不释放的话，
+                    # autonomous 耗尽成员的 stale-claim 扫描会把它当成
+                    # 自己的 backlog 反复自唤醒。scheduled 不释放（排队态）。
+                    try:
+                        released = await backend.db.task.release_pending_assignment(
+                            task.task_id,
+                            expected_assignee=member_name,
+                        )
+                        if released is not None:
+                            repooled.append(task.task_id)
+                    except Exception:  # noqa: BLE001 - per-task fail-open
+                        team_logger.warning(
+                            "[CoordinationKernel] [%s] release pending "
+                            "assignment %s failed",
+                            context,
+                            task.task_id,
+                            exc_info=True,
+                        )
         except Exception:  # noqa: BLE001 - fail-open
             team_logger.warning(
                 "[CoordinationKernel] [%s] list tasks failed: %s",
@@ -433,6 +797,7 @@ class CoordinationKernel:
             self._takeover_nudge_task = asyncio.create_task(
                 self._takeover_nudge_after(_TAKEOVER_NUDGE_DELAY_SEC, member_name)
             )
+            self._takeover_nudge_triggered_by = member_name
         except RuntimeError:
             # 无运行中事件循环（进程关闭/测试同步上下文）——让位给
             # jiuwenswarm 侧兜底
@@ -449,6 +814,21 @@ class CoordinationKernel:
             self._clear_takeover_nudge_slot()
             return
         try:
+            await self._inject_takeover_nudge(triggered_by)
+        finally:
+            self._clear_takeover_nudge_slot()
+
+    async def _inject_takeover_nudge(self, triggered_by: str) -> bool:
+        """Send the takeover prompt if it is still warranted.
+
+        Shared by the armed timer and the stale-pending early promotion.
+        Fail-open: any failure is logged and reported as not injected.
+
+        Returns:
+            True when the prompt was sent, False when the conditions no
+            longer hold (budget exhausted, no unassigned work, unwired host).
+        """
+        try:
             # 武装后窗口内 total 预算耗尽：回合已进入收尾序列，重派被
             # 扩张闸禁止。fire 时复查（武装时另有同口径闸）。
             ledger = self._round_budget_ledger
@@ -458,18 +838,18 @@ class CoordinationKernel:
                     "skipped: total budget exhausted (triggered_by=%s)",
                     triggered_by,
                 )
-                return
+                return False
             host = self._host
             backend = getattr(host.infra, "team_backend", None)
             harness = getattr(host.resources, "harness", None)
             if backend is None or harness is None:
-                return
+                return False
             pending = await backend.db.task.get_team_tasks(
                 backend.team_name, status=TaskStatus.PENDING.value,
             )
             unassigned = [t for t in pending if not t.assignee]
             if not unassigned:
-                return
+                return False
             from openjiuwen.agent_teams.harness.state import SystemText
 
             ids = [t.task_id for t in unassigned]
@@ -488,17 +868,18 @@ class CoordinationKernel:
                 triggered_by,
                 ids,
             )
+            return True
         except Exception:  # noqa: BLE001 - 兜底失败只告警
             team_logger.warning(
                 "[CoordinationKernel] [MemberExhausted] takeover nudge failed", exc_info=True,
             )
-        finally:
-            self._clear_takeover_nudge_slot()
+            return False
 
     def _clear_takeover_nudge_slot(self) -> None:
         """Clear the nudge slot so a later round can arm a fresh one."""
         if self._takeover_nudge_task is asyncio.current_task():
             self._takeover_nudge_task = None
+            self._takeover_nudge_triggered_by = None
 
     async def _revive_round_exhausted_members(self) -> None:
         """回合资复牌：新回合开始，清上回合摘牌名册。
@@ -519,6 +900,7 @@ class CoordinationKernel:
     def _cancel_takeover_nudge(self) -> None:
         task = self._takeover_nudge_task
         self._takeover_nudge_task = None
+        self._takeover_nudge_triggered_by = None
         if task is not None and not task.done():
             task.cancel()
 
@@ -681,6 +1063,10 @@ class CoordinationKernel:
             if ledger is None:
                 return None
             return ledger.remaining(name)
+
+        if host.role == TeamRole.LEADER:
+            # 全员耗尽收尾轮要复用 leader rail 的工具闸/末轮打标。
+            self._leader_rails = list(rails)
 
         for rail in rails:
             # 周期边界：main/member 预算与收尾标志在这里清零（每次
@@ -1209,6 +1595,9 @@ class CoordinationKernel:
             return
         host = self._host
         team_logger.info("[CoordinationKernel] [{}] coordination pausing (persistent)", host.member_name or "?")
+        # 暂停即旧回合边界：收尾检查/roster 刷新协程不得跨越暂停。
+        self._cancel_member_exhausted_wrap_up_task()
+        self._cancel_team_context_refresh_task()
         if self._scheduler is not None:
             self._scheduler.deactivate()
         # 周期轮询是最便宜的资源、也是 teardown 中段失败时的泄漏载体（删除会话
@@ -1507,9 +1896,11 @@ class CoordinationKernel:
         The hook is best-effort: its failure is logged and never blocks the
         original Team stop path.
         """
-        # Stop cancels any pending takeover nudge — the round this timer was
-        # armed for is no longer running.
+        # Stop cancels any pending takeover nudge / wrap-up check — the round
+        # those timers were armed for is no longer running.
         self._cancel_takeover_nudge()
+        self._cancel_member_exhausted_wrap_up_task()
+        self._cancel_team_context_refresh_task()
         # Idempotent: terminal state. Pause -> stop is allowed (resources
         # still need close), running -> stop is the normal path, idle/stopped
         # are no-ops.
@@ -1646,6 +2037,8 @@ class CoordinationKernel:
             # kernel it would wake.
             self._cancel_takeover_nudge()
             self._cancel_budget_wake()
+            self._cancel_member_exhausted_wrap_up_task()
+            self._cancel_team_context_refresh_task()
             outcome = await self._run_teardown_steps(
                 context="dispose",
                 steps=(
@@ -2187,8 +2580,11 @@ class CoordinationKernel:
         rather than on every round.
         """
         host = self._host
-        # 回合收尾：撤掉接管提示定时器（迟到的提示不得落进下一回合）。
+        # 回合收尾：撤掉接管提示/收尾检查/roster 刷新定时器（迟到的
+        # 提示与协程不得落进下一回合）。
         self._cancel_takeover_nudge()
+        self._cancel_member_exhausted_wrap_up_task()
+        self._cancel_team_context_refresh_task()
         if self._round_budget_ledger is not None:
             self._round_budget_ledger.close(reason="round_finalize")
         # Tear down this cycle's runtime: stop the controller's forwarder/status

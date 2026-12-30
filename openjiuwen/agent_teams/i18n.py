@@ -96,6 +96,17 @@ STRINGS: dict[str, dict[str, str]] = {
             "不要重新开工，也不要再派活。"
         ),
         "dispatcher.budget_wrap_up_none": "无",
+        # all-members-exhausted wrap-up trigger
+        "dispatcher.member_exhausted_wrap_up": (
+            "[成员耗尽收尾] 本轮可调度的成员已全部耗尽：{members}。"
+            "任务板现状：待办 {pending} 个，被前置任务卡住 {blocked} 个，"
+            "已完成 {completed} 个。仍无主的待办任务：{tasks}。"
+            "仍未完成且仍指派给成员的任务：{assigned}。"
+            "不会再有成员接单，请直接输出最终交付总结：已经做完了什么、"
+            "哪些没做完（未完成的任务保持待办，不要伪造成已完成）、"
+            "失败原因和下一轮怎么接着做。不要重新开工，也不要再派活或发消息催促。"
+        ),
+        "dispatcher.member_exhausted_wrap_up_none": "无",
         # agent/dispatcher.py — task assignment notification
         "dispatcher.task_assigned_to_self": (
             "[任务指派] 任务 [{task_id}] 已指派给你，请通过 view_task 工具查看任务详情并执行。"
@@ -404,6 +415,19 @@ STRINGS: dict[str, dict[str, str]] = {
             "continue. Do not restart work or dispatch new tasks."
         ),
         "dispatcher.budget_wrap_up_none": "none",
+        # all-members-exhausted wrap-up trigger
+        "dispatcher.member_exhausted_wrap_up": (
+            "[Member exhaustion wrap-up] Every schedulable member has "
+            "exhausted this round: {members}. Task board: {pending} to do, "
+            "{blocked} blocked by prerequisites, {completed} done. "
+            "Unassigned to-do tasks: {tasks}. Unfinished tasks still "
+            "assigned to members: {assigned}. No member will take new work; "
+            "produce the final delivery summary now: what is done, what is "
+            "not (leave unfinished tasks pending; do not fake completion), "
+            "failure reasons, and how the next round should continue. Do "
+            "not restart work, dispatch tasks, or keep messaging members."
+        ),
+        "dispatcher.member_exhausted_wrap_up_none": "none",
         # agent/dispatcher.py — task assignment notification
         "dispatcher.task_assigned_to_self": (
             "[Task Assigned] Task [{task_id}] has been assigned to you. "

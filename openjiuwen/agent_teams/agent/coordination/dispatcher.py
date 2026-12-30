@@ -106,6 +106,32 @@ class AgentRoundController(Protocol):
         """
         ...
 
+    def is_member_exhausted(self) -> bool:
+        """Return whether this member's dispatch cycle is exhausted.
+
+        Self-healing sweeps use this to stop waking a member after its
+        individual/model-retry/total exhaustion. Leader / unwired hosts
+        report False.
+        """
+        ...
+
+    def has_pending_takeover_nudge(self) -> bool:
+        """Whether an armed member-exhaustion takeover nudge is pending.
+
+        Leader-only. The stale-pending sweep uses this to defer repooled
+        unassigned work to the takeover prompt instead of waking the leader
+        with its own weaker self-prompt.
+        """
+        ...
+
+    async def promote_member_exhausted_takeover(self) -> bool:
+        """Inject the armed takeover nudge now instead of waiting its timer.
+
+        Returns True when the prompt was sent; False when the sweep should
+        fall back to its normal self-prompt.
+        """
+        ...
+
     async def cancel_agent(self) -> None:
         """Cancel the running agent task."""
         ...
@@ -202,13 +228,13 @@ class EventDispatcher:
     }
 
     def __init__(
-        self,
-        host: DispatcherHost,
-        blueprint: TeamAgentBlueprint,
-        infra: TeamInfra,
-        poll_ctrl: PollController,
-        *,
-        dispatch_mode: str = "autonomous",
+            self,
+            host: DispatcherHost,
+            blueprint: TeamAgentBlueprint,
+            infra: TeamInfra,
+            poll_ctrl: PollController,
+            *,
+            dispatch_mode: str = "autonomous",
     ) -> None:
         # dispatch() only needs the round-readiness query; the lifecycle
         # surface is the handlers' concern, not ours. Alias under
@@ -307,9 +333,9 @@ class EventDispatcher:
             # a reach-in to a not-yet-started harness. Only the autonomous
             # POLL_* branches stay muted for a human agent.
             if role == TeamRole.HUMAN_AGENT and event.event_type in (
-                InnerEventType.POLL_TASK,
-                InnerEventType.POLL_MAILBOX,
-                InnerEventType.INITIAL_POLL_TASK,
+                    InnerEventType.POLL_TASK,
+                    InnerEventType.POLL_MAILBOX,
+                    InnerEventType.INITIAL_POLL_TASK,
             ):
                 return
             team_logger.debug("inner event received: type={}, payload={}", event.event_type, event.payload)
@@ -351,13 +377,13 @@ class EventDispatcher:
         # autonomously scan the board for claimable work.
         if role == TeamRole.HUMAN_AGENT:
             if event.event_type not in (
-                TeamEvent.CLEANED,
-                TeamEvent.MEMBER_SHUTDOWN,
-                TeamEvent.MEMBER_CANCELED,
-                TeamEvent.STANDBY,
-                TeamEvent.MESSAGE,
-                TeamEvent.BROADCAST,
-                TeamEvent.TASK_CLAIMED,
+                    TeamEvent.CLEANED,
+                    TeamEvent.MEMBER_SHUTDOWN,
+                    TeamEvent.MEMBER_CANCELED,
+                    TeamEvent.STANDBY,
+                    TeamEvent.MESSAGE,
+                    TeamEvent.BROADCAST,
+                    TeamEvent.TASK_CLAIMED,
             ):
                 return
 

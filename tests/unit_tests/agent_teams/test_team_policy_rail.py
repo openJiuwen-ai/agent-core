@@ -90,9 +90,9 @@ class _StubContext:
     """Minimal AgentCallbackContext stand-in with a session + model context."""
 
     def __init__(
-        self,
-        session: _StubSession | None = None,
-        messages: list | None = None,
+            self,
+            session: _StubSession | None = None,
+            messages: list | None = None,
     ) -> None:
         self.session = session if session is not None else _StubSession()
         self.context = _StubModelContext(messages)
@@ -101,11 +101,11 @@ class _StubContext:
 
 
 async def _admit(
-    rail: TeamPolicyRail,
-    ctx: _StubContext,
-    *parts: str,
-    source: str = "query",
-    prefix: str = "",
+        rail: TeamPolicyRail,
+        ctx: _StubContext,
+        *parts: str,
+        source: str = "query",
+        prefix: str = "",
 ):
     """Admit one batch of inputs the way ``ReActAgent._admit_user_message`` does.
 
@@ -223,12 +223,12 @@ class TestTeamWorkflowSection:
     @pytest.mark.level0
     def test_teammate_returns_none(self):
         assert (
-            build_team_workflow_section(
-                role=TeamRole.TEAMMATE,
-                team_mode="default",
-                language="cn",
-            )
-            is None
+                build_team_workflow_section(
+                    role=TeamRole.TEAMMATE,
+                    team_mode="default",
+                    language="cn",
+                )
+                is None
         )
 
 
@@ -261,12 +261,12 @@ class TestTeamLifecycleSection:
     @pytest.mark.level0
     def test_teammate_returns_none(self):
         assert (
-            build_team_lifecycle_section(
-                role=TeamRole.TEAMMATE,
-                lifecycle="temporary",
-                language="cn",
-            )
-            is None
+                build_team_lifecycle_section(
+                    role=TeamRole.TEAMMATE,
+                    lifecycle="temporary",
+                    language="cn",
+                )
+                is None
         )
 
 
@@ -370,14 +370,14 @@ class _FakeTeamBackend:
     """
 
     def __init__(
-        self,
-        team: _StubTeam | None = None,
-        members: list[_StubMember] | None = None,
-        team_mtime: int = 1,
-        members_mtime: int = 1,
-        hitt_enabled: bool = False,
-        self_member_name: str | None = None,
-        self_row: _StubMember | None = None,
+            self,
+            team: _StubTeam | None = None,
+            members: list[_StubMember] | None = None,
+            team_mtime: int = 1,
+            members_mtime: int = 1,
+            hitt_enabled: bool = False,
+            self_member_name: str | None = None,
+            self_row: _StubMember | None = None,
     ) -> None:
         self._team = team
         self._members: list[_StubMember] = list(members or [])
@@ -482,10 +482,10 @@ class TestTeamPolicyRailStaticSections:
 
         sections = builder.get_all_sections()
         for name in (
-            TeamSectionName.ROLE,
-            TeamSectionName.WORKFLOW,
-            TeamSectionName.LIFECYCLE,
-            TeamSectionName.EXTRA,
+                TeamSectionName.ROLE,
+                TeamSectionName.WORKFLOW,
+                TeamSectionName.LIFECYCLE,
+                TeamSectionName.EXTRA,
         ):
             assert name in sections
         # The per-member content never enters the builder.
@@ -921,10 +921,10 @@ class TestTeamPolicyRailTeamContext:
 
         rail.uninit(agent)
         for name in (
-            TeamSectionName.ROLE,
-            TeamSectionName.WORKFLOW,
-            TeamSectionName.LIFECYCLE,
-            TeamSectionName.EXTRA,
+                TeamSectionName.ROLE,
+                TeamSectionName.WORKFLOW,
+                TeamSectionName.LIFECYCLE,
+                TeamSectionName.EXTRA,
         ):
             assert not builder.has_section(name)
 
@@ -1282,6 +1282,27 @@ class TestTeamContextActivityProbe:
 
     @pytest.mark.asyncio
     @pytest.mark.level1
+    async def test_exhausted_signature_rerenders_roster_without_mtime_change(self):
+        """耗尽态只在内存，不 bump mtime；签名变化仍要补一次 roster 增量。"""
+        backend = _FakeTeamBackend(
+            team=_StubTeam("Beta", "报数小队", "count off"),
+            members=[_StubMember("dev1", "Dev")],
+            self_member_name="leader1",
+        )
+        backend.is_member_exhausted = lambda name: False
+        rail = _leader_rail(backend)
+        rail.init(_StubAgent(SystemPromptBuilder(language="cn")))
+        session = _StubSession()
+        first = await _admit(rail, _StubContext(session=session), "go")
+        assert "dev1" in first.content
+        assert "[exhausted]" not in first.content
+
+        backend.is_member_exhausted = lambda name: name == "dev1"
+        message = await _admit(rail, _StubContext(session=session), "next")
+        assert "[exhausted]" in message.content
+
+    @pytest.mark.asyncio
+    @pytest.mark.level1
     async def test_probe_failure_skips_refresh_without_raising(self):
         """探针读失败（None）：回合照常，team-info/roster 本轮跳过且基线不推进——
         下一轮探针恢复时照常在同一 mtime 上重新刷新。"""
@@ -1301,7 +1322,7 @@ class TestTeamContextActivityProbe:
         assert "# 成员身份" in first.content
         assert "# 团队信息" not in first.content
         assert TEAM_CONTEXT_STATE_KEY not in session.state or (
-            "team_info_mtime" not in session.state[TEAM_CONTEXT_STATE_KEY]
+                "team_info_mtime" not in session.state[TEAM_CONTEXT_STATE_KEY]
         )
         assert backend.get_info_calls == 0
 
