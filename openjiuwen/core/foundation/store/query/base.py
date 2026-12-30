@@ -50,9 +50,14 @@ class QueryExpr(BaseModel, ABC):
         """Combine filters with or operator."""
         return LogicalExpr(operator="or", left=self, right=other)
 
-    def __xor__(self, other: "QueryExpr") -> "LogicalExpr":
-        """Combine filters with xor operator (implemented as or with negation)."""
-        return LogicalExpr(operator="xor", left=self, right=other)
+    def __xor__(self, other: "QueryExpr") -> "QueryExpr":
+        """Combine filters with xor operator: (A | B) & ~(A & B).
+
+        The expansion renders as ``not``, so a dialect without negation support
+        (Chroma has no ``$not`` in metadata filters) rejects the result instead
+        of answering with a wider match.
+        """
+        return (self | other) & ~(self & other)
 
     def __invert__(self) -> "LogicalExpr":
         """Negate the filter with not operator."""

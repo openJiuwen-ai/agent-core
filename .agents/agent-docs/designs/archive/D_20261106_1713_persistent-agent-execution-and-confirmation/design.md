@@ -94,7 +94,7 @@ execute_persistent_request 先验证单轮模式、NoopCheckpointer、请求及�
 
 RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 AnswerResponse 的答案映射为原生 Payload；ExecutionControl 的 fatal、abort_reason 与 outcome_locked 是运行时信号，不能当成宿主持久化事实。
 
-通用 `Session` 和 `create_agent_session` 支持可选 checkpointer 注入。显式注入时，`pre_run` 和 `commit` 使用注入的实现。默认路径中，`pre_run` 在执行时取得全局实现，`commit` 使用构造时取得的实现。Persistent 宿主为每次 Execution 创建新的运行时 Session 并注入 `NoopCheckpointer`，Core 在执行和确认恢复入口校验该配置。Session 生命周期照常运行，空实现仅跳过 checkpointer 的状态恢复与写入，当前 Session 状态仍可读写。跨 Execution 的窗口状态由 `WindowStore` 管理。 [通用 Session](../../../../../openjiuwen/core/session/agent.py) · [Persistent 执行入口](../../../../../openjiuwen/harness/persistent_agent/execution/entries.py) · [F_07 Session 级 checkpointer 注入](../../../features/harness/F_07_session-checkpointer-injection.md#背景与决策)
+通用 `Session` 和 `create_agent_session` 支持可选 checkpointer 注入。显式注入时，`pre_run` 和 `commit` 使用注入的实现。默认路径中，`pre_run` 在执行时取得全局实现，`commit` 使用构造时取得的实现。Persistent 宿主为每次 Execution 创建新的运行时 Session 并注入 `NoopCheckpointer`，Core 在执行和确认恢复入口校验该配置。Session 生命周期照常运行，空实现仅跳过 checkpointer 的状态恢复与写入，当前 Session 状态仍可读写。跨 Execution 的窗口状态由 `WindowStore` 管理。 [通用 Session](../../../../../openjiuwen/core/session/agent.py) · [Persistent 执行入口](../../../../../openjiuwen/harness/persistent_agent/execution/entries.py) · [F_07 Session 级 checkpointer 注入](../../../feature-impl/F_20261007_persistent-agent-execution-and-confirmation_harness-session-checkpointer-injection.md#背景与决策)
 
 ### 5.2 错误、失败与副作用
 

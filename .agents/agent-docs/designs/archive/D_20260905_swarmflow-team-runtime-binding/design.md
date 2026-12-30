@@ -875,7 +875,7 @@ v4 定稿面 16 项能力全部实现：
 |---|---|---|
 | agent-core | `stop(None)` 全量（active seal / paused 丢票不 seal） | `background_task_controller.py:187-212`（`_abort_one` 100-134 仅对 active seal） |
 | agent-core | stop 未命中/曾 paused → `_announce_stopped`（WORKFLOW_STOPPED，不写 seal） | `tool_swarmflow.py:384-386, 392-431` |
-| agent-core | `WorkflowProgressEvent.script_path` → team event 桥拷贝 | `engine/progress.py:126`、`engine/runner.py:185-190`、`schema/events.py:455`、`tool_swarmflow.py:605` |
+| agent-core | [`WorkflowProgressEvent.script_path` → team event 桥拷贝](../../../feature-impl/F_20260907_swarmflow-team-runtime-binding.md) | `engine/progress.py:126`、`engine/runner.py:185-190`、`schema/events.py:455`、`tool_swarmflow.py:605` |
 | agent-core | journal `__run__:args` 首跑写 / 冷启动读回 | `engine/runner.py:342-349`、`journal.py:213-226` |
 | jiuwenswarm | 三生命周期方法先于 Runner 派发 controller；cancel_source 分流 | `team_manager.py:3010/3015`、`:2677/2685`、`:2918-2919`；`interface.py:2713-2719` 读 `E2A_INTERNAL_CANCEL_SOURCE_KEY` |
 | jiuwenswarm | `_cleanup_runtime_locals(disposition)` 落章分流 | `team_manager.py:2336-2341, 2392-2394` |

@@ -600,7 +600,7 @@ class ConflictDiagnostics:
                 return True
             root = matches[0]
             manifest_path = root / "manifest.json"
-            with manifest_path.open("r", encoding="utf-8") as stream:
+            with manifest_path.open("r", encoding="utf-8-sig") as stream:
                 document = json.load(stream)
             document["enable"] = False
             descriptor, name = tempfile.mkstemp(prefix="manifest.", suffix=".tmp", dir=root)

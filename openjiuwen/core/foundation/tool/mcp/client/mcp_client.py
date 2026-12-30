@@ -20,6 +20,24 @@ class McpClient(BaseClient):
         self._include_image_content = bool(getattr(config, "include_image_content", False))
         self._last_connect_error: Optional[BaseException] = None
 
+    @staticmethod
+    async def _list_all_tools(session: Any) -> List[Any]:
+        """Follow opaque cursors within the caller's existing timeout budget."""
+        from mcp.types import PaginatedRequestParams
+
+        tools = []
+        seen = set()
+        page = await session.list_tools()
+        while True:
+            tools.extend(page.tools)
+            cursor = getattr(page, "nextCursor", None)
+            if cursor is None:
+                return tools
+            if cursor in seen:
+                raise RuntimeError("MCP tools/list returned a repeated cursor")
+            seen.add(cursor)
+            page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+
     def _http_client_factory_options(self) -> dict:
         """Keep the SDK's default factory unless this server explicitly opts out."""
         if self._server_tls_verify:

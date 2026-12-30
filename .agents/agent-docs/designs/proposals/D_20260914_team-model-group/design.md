@@ -982,7 +982,7 @@ IntelliRouter route、retry、health-check 指标由 Foundation 产生；externa
 
 - `ebc2b0fe` 已提供 `compile_model_selection()`、模型组 DTO 和结构化 Foundation schema；
 - `IntelliRouterModelClient` 已消费 `model_group_id`、部署字段和路由事件；
-- Agent Team 的 `a6d98757` 提供 `ModelPoolEntry`、普通模型池 allocator 和 `IntelliRouterAllocator`；模型组路径修改 `IntelliRouterAllocator` 以支持 structured deployment 查询和 CLI 投影；
+- Agent Team 的 `a6d98757` [提供 `ModelPoolEntry`、普通模型池 allocator 和 `IntelliRouterAllocator`](../../../feature-impl/F_20260717_intelli-router-allocation-strategy.md)；模型组路径修改 `IntelliRouterAllocator` 以支持 structured deployment 查询和 CLI 投影；
 - `SpawnExternalCliTool` 已有 active/fallback 参数、provider predicate 生成和认证失败 promote 链路；模型组路径需接入独立 allocator catalog/resolver，并由 allocator 应用该 predicate。
 
 ### 12.2 本文对应的 Team 待实现项

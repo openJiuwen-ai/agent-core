@@ -317,7 +317,7 @@ E2E。
   工具实例是 per-turn 挂摘；`_ack` 推广了错误路径早已有的 `not ack.done()` 守卫。
 
 ### 链接
-- 原始特性记录：`agent-core` 仓 `F_39_swarmflow-e2e-hardening.md`，规约 `S_18`（嵌套守卫、结构化
+- 原始特性记录：`agent-core` 仓 [`F_39_swarmflow-e2e-hardening.md`](../../../feature-impl/F_20260616_swarmflow-e2e-hardening.md)，规约 `S_18`（嵌套守卫、结构化
   输出协议段）。
 - 关键代码：`workflow/engine/primitives.py`（`_wf_depth`、`human()`）、`workflow/backends/
   structured_output_tool.py`（finish rail）、`harness/native_harness.py`（`_ack`）。

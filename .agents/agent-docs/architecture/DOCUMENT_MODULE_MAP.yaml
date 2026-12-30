@@ -199,11 +199,11 @@ documents:
     references:
       openjiuwen/symphony: {disposition: mapped, targets: *id001, reason: 新增 symphony，作为 Core 顶层逻辑模块，负责能力检索、能力编排与经验沉淀；两篇文档的 Symphony 及 shared/fingerprint 声明关联到该模块。}
   designs/active/D_20261110_1839_leader-external-harness/design.md:
-    source_sha256: 4965199947548bce69570bee757ef927a5017c78212cbb369d09e18a0b38e0a7
+    source_sha256: eb296dce5345961f09c35821c1794905b0d07787e717c85816ef4ab35421d12a
     references:
       harness_providers: {disposition: mapped, targets: [harness, external-harness], reason: 原登记已把共享 factory/io_adapter/telemetry 等文件归 harness，具体 Claude/Codex/DSH 归 external-harness。可按本文正文与 files 做文档级拆分，不能把整个根目录做成单一全局别名。}
   designs/active/D_20261125_1725_team-prompt-event-identity/design.md:
-    source_sha256: 1a5a16307cd8ca1039c3a9e4d458b6eea9790b34ac8d467988c3911fc5939353
+    source_sha256: 71de3beafdce5790557155666f3e3f0607959fe2a914fc45d4b647bed5e725a0
     references:
       core/events: {disposition: mapped, targets: [events], reason: 新增 events，父级 agent-foundation，负责公共事件定义、发布与分发；ControllerAgent 专属事件处理仍归 controller。}
       core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
@@ -248,10 +248,135 @@ documents:
     references:
       openjiuwen/core/foundation/tool: {disposition: mapped, targets: [tooling], reason: 新增 tooling，父级 agent-foundation，负责公共工具定义、调用与执行契约；MCP 的逻辑归属单独确认。}
       openjiuwen/core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
-  features/F_20261204_1654_mcp-server-tls.md:
-    source_sha256: c5cf68b6826c49378adc795e5de43e723ec5d1c14bb332502b90209afdbff387
+  feature-impl/F_20261204_1654_mcp-server-tls.md:
+    source_sha256: 6ccb1f1ac1a00cf72c169dbc8442172fecb5c2204e31060e942adfb54c70da59
     references:
       openjiuwen/core/foundation/tool/mcp: {disposition: mapped, targets: [mcp], reason: 新增 mcp，父级 tooling，负责 MCP 工具服务的连接、协议适配与传输安全。}
+  feature-impl/F_20261204_0218_permission-rail-shield-cutover.md:
+    source_sha256: a7cbf0b96b7506bb74b3e868fde0d7ae426e282d01855569fe35bd5256c30cc2
+    references:
+      openjiuwen/harness/rails/security:
+        disposition: mapped
+        targets: [harness]
+        reason: ToolSecurityRail 调用权限判定并向宿主交接 ASK 展示。
+      openjiuwen/harness/rails/skills:
+        disposition: mapped
+        targets: [harness]
+        reason: SkillAuthorizationRail 负责技能授权，沿用 Harness 的权限装配。
+      openjiuwen/agent_teams/security:
+        disposition: mapped
+        targets: [agent-teams]
+        reason: narrowing.py 约束团队成员可用的权限范围。
+      openjiuwen/agent_teams/rails:
+        disposition: mapped
+        targets: [agent-teams]
+        reason: TeamPermissionRail 与 confirm_payload 负责团队审批及确认载荷。
+      openjiuwen/harness/tools/shell/bash:
+        disposition: mapped
+        targets: [harness]
+        reason: Bash 工具在 Harness 侧接入 shell 路径权限判定。
+      openjiuwen/rsi/harness_rsi/evaluator:
+        disposition: mapped
+        targets: [rsi]
+        reason: harness_input_rail.py 调整的是 Harness RSI 评估器的输入处理。
+  feature-impl/F_20261204_1224_permission-engine-p4-final-removal.md:
+    source_sha256: cce4fcbc6da2e2d78d0b4c59d57ca84a4d2f23f7826e32e379275a27b6380563
+    references:
+      openjiuwen/harness/rails/security:
+        disposition: mapped
+        targets: [harness]
+        reason: tool_security_rail.py 在引擎移除后保留宿主 ASK 展示。
+  feature-impl/F_20261208_0105_log-category-file-and-multi-process-rotation.md:
+    source_sha256: 94a3878700d70f8e48187261a576d4b9dcfc1b5dce664370bbcaf1e7b4878f09
+    references:
+      openjiuwen/core/common/logging:
+        disposition: mapped
+        targets: [logging]
+        reason: LogManager 的类别文件、格式和多进程轮转由默认日志实现维护。
+  feature-impl/F_20261208_0936_background-tool-execution.md:
+    source_sha256: 0cf94e8392bdbf1250d4ef709b729250d63deb2a91b924006011c8af35375d12
+    references:
+      openjiuwen/core/foundation/tool:
+        disposition: mapped
+        targets: [tooling]
+        reason: ToolCard.background 在工具卡上声明后台策略，执行句柄由单智能体运行时维护。
+      openjiuwen/core/single_agent:
+        disposition: mapped
+        targets: [single-agent]
+        reason: tool_runtime 与 ReActAgent 协调执行回执和后台完成通知。
+      openjiuwen/core/sys_operation:
+        disposition: mapped
+        targets: [system-operations]
+        reason: managed_shell 与本地 Shell 操作负责后台进程、管道和回收。
+      openjiuwen/harness/tools/shell:
+        disposition: mapped
+        targets: [harness]
+        reason: Bash 与 PowerShell 工具负责在 Harness 侧接收后台执行请求。
+  feature-impl/F_20261209_1010_subagent-catalog-extension_subagent-compose-extension.md:
+    source_sha256: 1123c7e0147740bd0b07b94359f3cfbea05d3b585182126e84715940ee0faf3d
+    references:
+      openjiuwen/core/events:
+        disposition: mapped
+        targets: [events]
+        reason: subagent_events.py 定义子代理移除与注册事件。
+      jiuwenswarm/agents/harness:
+        disposition: mapped
+        targets: [jiuwenswarm/agent-harness]
+        reason: Swarm 的 subagent_roster.py 声明预制子代理及构建工厂。
+      jiuwenswarm/server/runtime/agent_adapter:
+        disposition: mapped
+        targets: [jiuwenswarm/agent-harness]
+        reason: 宿主适配器在 Deep 与 Code 模式下先组合子代理声明，再按需构建。
+      jiuwenswarm/extensions_v2/management:
+        disposition: mapped
+        targets: [jiuwenswarm/extension-runtime]
+        reason: PackageManagementAdapter 在扩展安装、卸载或启停成功后发出重载回调。
+  feature-impl/F_20261209_1900_browser-query-deadlines.md:
+    source_sha256: 0a24dfa4e55a6139fd0bf2b420e0b5d31c3155e0db0c905c4d9ab05839eda8e1
+    references:
+      openjiuwen/core/foundation/tool:
+        disposition: mapped
+        targets: [tooling]
+        reason: foundation/tool/timeout.py 负责工具卡时限与委派预算的选择。
+  feature-impl/F_20261212_1818_telemetry-extension-events.md:
+    source_sha256: ff105ee7690d621d026471f5370f22f4ddfb13eae63b144e6bb81301bb8cd441
+    references:
+      core/events:
+        disposition: mapped
+        targets: [events]
+        reason: 内置 telemetry.log、telemetry.mark 及对应 Ops 由公共事件总线注册。
+  feature-impl/F_20261212_1936_builtin-permission-data-back-to-core.md:
+    source_sha256: d32dc458f36af823082420f5c531437d9edf66a0b903f83cf573253820a2d8b2
+    references:
+      openjiuwen/harness/rails/security:
+        disposition: mapped
+        targets: [harness]
+        reason: 权限 Rail 在装配时读取随 Core 发布的内置规则。
+  feature-impl/F_20261215_1306_responses-native-support_responses-separate-connector.md:
+    source_sha256: 586277a6ae72083abfbb3103166500400d2d74b75b8b80b1e7709f3e6e3dc746
+    references:
+      openjiuwen/core/single_agent:
+        disposition: mapped
+        targets: [single-agent]
+        reason: 本条仅关联 ReActAgent 对 Responses 的调用适配，连接器归属由原有 LLM 声明表达。
+  feature-impl/F_20261217_0952_responses-native-support_responses-shared-building-blocks.md:
+    source_sha256: b9b509fe0bc70f4fc196864fea70433d629dc2d5a6342d1d159a9148d3956858
+    references:
+      openjiuwen/core/single_agent:
+        disposition: mapped
+        targets: [single-agent]
+        reason: react_agent.py 是本次 Responses 变更的单智能体执行入口。
+      openjiuwen/harness/moa:
+        disposition: mapped
+        targets: [harness]
+        reason: MoA 的 proposal.py 在提案步骤读取调用方传入的 max_completion_tokens。
+  feature-impl/F_20261221_1706_team-session-model-switch.md:
+    source_sha256: 322ccbce3d65a830e011d76fb1a6c2c778742bd6d9bdeb0e2939095e453f4a6d
+    references:
+      openjiuwen/core/runner:
+        disposition: mapped
+        targets: [runner]
+        reason: team_runner.py 处理团队调用时的会话模型选择与切换。
   specs/core_runtime/S_02_session-step-checkpoints.md:
     source_sha256: ab28e1fdedc5e536ac404d0badbd63242c0b7ebcb6bfcf6d23dfe00b9f24558c
     references:

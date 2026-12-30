@@ -126,6 +126,12 @@ def test_tool_images_only_never_archives_images_the_user_sent():
     assert image_parts == [1, 0, 0, 1, 1]
 
 
+def test_archived_note_does_not_say_where_the_newest_screenshot_is():
+    # In Responses mode the newest screenshot can sit inside its tool result, not in a user message.
+    assert "most recent screenshot" in ARCHIVED_SCREEN_PLACEHOLDER
+    assert "user message" not in ARCHIVED_SCREEN_PLACEHOLDER
+
+
 def test_mobile_shim_subclasses_shared_rail_and_protects_skill_turns():
     from openjiuwen.harness.tools.mobile_gui.rails.multimodal_context_summarizer_rail import (
         ARCHIVED_SCREEN_PLACEHOLDER as shim_placeholder,

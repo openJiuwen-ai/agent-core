@@ -19,7 +19,7 @@ from openjiuwen.core.single_agent.rail.base import (
 
 ARCHIVED_SCREEN_PLACEHOLDER = (
     "Screenshot from an earlier step is no longer attached to save context. "
-    "The UI may have changed since then; rely on the latest user message with an image for the current screen. "
+    "The UI may have changed since then; rely on the most recent screenshot for the current screen. "
     "If you need to reason about that past state, summarize what you already inferred from it in prior turns."
 )
 

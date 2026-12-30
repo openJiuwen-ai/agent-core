@@ -40,6 +40,7 @@ class SwarmflowInfra:
         "budget",
         "external_cli_agents",
         "expert_specs",
+        "agent_group_name",
     )
 
     def __init__(
@@ -52,6 +53,7 @@ class SwarmflowInfra:
         budget: Any,
         external_cli_agents: tuple[Any, ...],
         expert_specs: dict[str, Any],
+        agent_group_name: str | None = None,
     ) -> None:
         self.model_resolver = model_resolver
         self.worker_base_spec = worker_base_spec
@@ -60,6 +62,7 @@ class SwarmflowInfra:
         self.budget = budget
         self.external_cli_agents = external_cli_agents
         self.expert_specs = expert_specs
+        self.agent_group_name = agent_group_name
 
 
 def build_swarmflow_infra(
@@ -134,6 +137,7 @@ def build_swarmflow_infra(
         budget=budget,
         external_cli_agents=external_cli_agents,
         expert_specs=expert_specs,
+        agent_group_name=getattr(spec, "agent_group_name", None) or None,
     )
 
 

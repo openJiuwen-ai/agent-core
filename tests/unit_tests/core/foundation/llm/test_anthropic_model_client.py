@@ -872,6 +872,80 @@ class TestUsageFromAnthropic:
         assert chunk.usage_metadata.model_name == "claude-served-4"
 
 
+@pytest.mark.asyncio
+async def test_stream_merges_message_start_usage_when_delta_omits_input_tokens() -> None:
+    """message_delta usage without input_tokens must not zero the aggregate.
+
+    Old-protocol / compatible gateways ship usage only as cumulative
+    output_tokens on message_delta; the input counts observed on message_start
+    must survive into the usage carried by the accumulated stream.
+    """
+    start_usage = MagicMock()
+    start_usage.model_dump.return_value = {"input_tokens": 100, "output_tokens": 1}
+    start = MagicMock()
+    start.type = "message_start"
+    msg = MagicMock()
+    msg.id = "msg-1"
+    msg.model = "claude-served-4"
+    msg.usage = start_usage
+    start.message = msg
+
+    delta_usage = MagicMock()
+    delta_usage.model_dump.return_value = {"output_tokens": 50}
+    delta = MagicMock()
+    delta.type = "message_delta"
+    inner_delta = MagicMock()
+    inner_delta.stop_reason = "end_turn"
+    delta.delta = inner_delta
+    delta.usage = delta_usage
+
+    class _ResponseStream:
+        def __init__(self, events):
+            self._events = iter(events)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._events)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    class _StreamContext:
+        def __init__(self, events):
+            self._events = events
+
+        async def __aenter__(self):
+            return _ResponseStream(self._events)
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+    fake_client = MagicMock()
+    fake_client.messages.stream.return_value = _StreamContext([start, delta])
+    fake_client.close = AsyncMock()
+    client = _make_client()
+    client._create_async_anthropic_client = MagicMock(return_value=fake_client)
+    client._use_shared_client = MagicMock(return_value=False)
+
+    chunks = [
+        chunk
+        async for chunk in client.stream([{"role": "user", "content": "hi"}])
+    ]
+
+    assert len(chunks) == 3  # message_start, message_delta, trailing usage chunk
+    start_meta = chunks[0].usage_metadata
+    assert start_meta is not None
+    assert start_meta.input_tokens == 100
+
+    final_meta = chunks[-1].usage_metadata
+    assert final_meta is not None
+    assert final_meta.input_tokens == 100
+    assert final_meta.output_tokens == 50
+    assert final_meta.total_tokens == 150
+
+
 # ---------------------------------------------------------------------------
 # E. Client registration / identity
 # ---------------------------------------------------------------------------

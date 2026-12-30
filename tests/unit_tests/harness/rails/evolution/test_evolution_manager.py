@@ -1471,6 +1471,222 @@ async def test_unregister_timeout_retains_module_subagent_rebind_and_enqueue_gua
     await manager.aclose()
 
 
+@pytest.mark.asyncio
+async def test_unified_rail_interrupt_resume_runs_trigger_gate_and_enqueues_fallback():
+    """An ask_user interrupt followed by InteractiveInput resume must still evaluate trigger_gate."""
+    from openjiuwen.core.session import InteractiveInput
+    from openjiuwen.harness.task_loop.loop_queues import FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+
+    processor = TrajectorySpanProcessor()
+    agent = _FakeAgent(language="cn")
+
+    class _SourceCapturingController:
+        def __init__(self) -> None:
+            self.entries: list[tuple[str, str | None]] = []
+
+        def enqueue_follow_up(self, msg: str, *, source: str | None = None) -> None:
+            self.entries.append((msg, source))
+
+    controller = _SourceCapturingController()
+    agent._loop_controller = controller
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    mod = _FakeAskModule("ask_resume_mod", should_signal=True)
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+    session = SimpleNamespace(get_session_id=lambda: "sess-ask-resume", get_agent_id=lambda: "agent-1")
+
+    # First half: normal invoke pauses on ask_user interrupt.
+    ctx_first = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(conversation_id="sess-ask-resume", query="处理 6 个文件"),
+    )
+    await unified_rail.before_invoke(ctx_first)
+    await unified_rail._on_after_task_iteration(
+        AgentCallbackContext(
+            agent=agent,
+            session=session,
+            inputs=SimpleNamespace(result={"result_type": "interrupt", "output": ""}),
+        ),
+        trajectory=None,
+    )
+    ctx_first.inputs.result = {"result_type": "interrupt", "output": ""}
+    await unified_rail.after_invoke(ctx_first)
+    assert controller.entries == []
+    assert manager.trajectory_hub._session_turn_counts.get("sess-ask-resume", 0) == 0
+
+    # Second half: InteractiveInput resume bypasses task_loop (no AFTER_TASK_ITERATION) and finishes.
+    ctx_resume = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(
+            conversation_id="sess-ask-resume",
+            query=InteractiveInput(raw_inputs="确认继续"),
+        ),
+    )
+    await unified_rail.before_invoke(ctx_resume)
+    ctx_resume.inputs.result = {"result_type": "answer", "output": "已完成全部文件处理。"}
+    await unified_rail.after_invoke(ctx_resume)
+
+    assert manager.trajectory_hub._session_turn_counts.get("sess-ask-resume") == 1
+    assert len(controller.entries) == 1
+    prompt_text, source_tag = controller.entries[0]
+    assert UNIFIED_EVOLUTION_FOLLOW_UP_TAG in prompt_text
+    assert source_tag == FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK
+    await manager.aclose()
+
+
+def test_deep_agent_resume_follow_up_work_consumes_enqueued_self_check():
+    """DeepAgent._build_resume_follow_up_work schedules follow-ups enqueued during AFTER_INVOKE."""
+    from openjiuwen.core.session import InteractiveInput
+    from openjiuwen.harness.deep_agent import DeepAgent
+    from openjiuwen.harness.task_loop.event_manager import RoundWorkItem
+    from openjiuwen.harness.task_loop.loop_queues import (
+        FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK,
+        LoopQueues,
+    )
+
+    queues = LoopQueues()
+    followup_prompt = f"<{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>\ncheck\n</{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>"
+    queues.push_follow_up(followup_prompt, source=FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK)
+
+    class _FakeState:
+        def __init__(self) -> None:
+            self.stop_condition_state = None
+            self.pending_follow_ups: list[str] = []
+
+    state = _FakeState()
+    coordinator = SimpleNamespace(
+        iterations=0,
+        last_result=None,
+        is_aborted=False,
+        increment_iteration=lambda: None,
+        set_last_result=lambda _r: None,
+        get_state=lambda: {"iterations": 1},
+        should_continue=lambda: True,
+    )
+    agent = DeepAgent.__new__(DeepAgent)
+    agent._moa_scope_owner = None
+    agent.load_state = lambda _s: state
+    agent.save_state = lambda _s, _st: None
+
+    work = RoundWorkItem.user(
+        request_id="req-resume-1",
+        inputs={"query": InteractiveInput(raw_inputs="yes"), "conversation_id": "sess-1"},
+        reset_loop=False,
+    )
+    next_work = agent._build_resume_follow_up_work(
+        work=work,
+        result={"result_type": "answer", "output": "Done."},
+        session=SimpleNamespace(),
+        coordinator=coordinator,
+        controller=SimpleNamespace(drain_follow_up=queues.drain_follow_up),
+    )
+    assert next_work is not None
+    assert next_work.is_follow_up is True
+    assert next_work.request_id == "req-resume-1"
+    assert next_work.query == followup_prompt
+
+    # Empty queue produces None (no spurious task continuation on resume).
+    assert (
+        agent._build_resume_follow_up_work(
+            work=work,
+            result={"result_type": "answer", "output": "Done."},
+            session=SimpleNamespace(),
+            coordinator=coordinator,
+            controller=SimpleNamespace(drain_follow_up=queues.drain_follow_up),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_language_defers_binding_resync_during_pending_interrupt_and_decouples_approval_language():
+    """Language change during a pending interrupt must not rebuild tools until resume completes."""
+    from openjiuwen.core.foundation.llm import AssistantMessage
+    from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+    from openjiuwen.core.single_agent.interrupt.response import (
+        InterruptKind,
+        InterruptRequest,
+    )
+    from openjiuwen.core.single_agent.interrupt.state import (
+        INTERRUPTION_KEY,
+        ToolInterruptEntry,
+        ToolInterruptionState,
+    )
+
+    processor = TrajectorySpanProcessor()
+    agent = _FakeAgent(language="en")
+    manager = EvolutionManager(trajectory_span_processor=processor, language="en")
+    ask_mod = _FakeAskModule("ask_lang_guard", should_signal=False)
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ask_mod])
+
+    sync_calls: list[str] = []
+    orig_sync = manager.registry.sync_after_reload
+
+    def _track_sync(*, manager, agent):
+        sync_calls.append(manager.language)
+        return orig_sync(manager=manager, agent=agent)
+
+    manager.registry.sync_after_reload = _track_sync  # type: ignore[method-assign]
+
+    # Updating approval card language alone must not rebind tool schemas.
+    manager.set_approval_language("cn")
+    assert manager.interrupt_rail.language == "cn"
+    assert sync_calls == []
+
+    # Attach a live pending evolution approval interrupt on agent.loop_session.
+    tc = ToolCall(id="tc-1", type="function", name="evolve_skill_experiences", arguments="{}")
+    pending_state = ToolInterruptionState(
+        ai_message=AssistantMessage(content="", tool_calls=[tc]),
+        iteration=1,
+        interrupted_tools={
+            "tc-1": ToolInterruptEntry(
+                tool_call=tc,
+                interrupt_requests={
+                    "tc-1": InterruptRequest(
+                        message="Approve?",
+                        interrupt_id="intr-1",
+                        interrupt_kind=InterruptKind.SKILL_EVOLUTION_APPROVAL,
+                    )
+                },
+            )
+        },
+    )
+    agent.loop_session = SimpleNamespace(
+        get_state=lambda key: pending_state if key == INTERRUPTION_KEY else None
+    )
+
+    # Mid-resume language flip defers binding re-sync so deferred tool fingerprints stay valid.
+    synced = manager.update_language("cn", sync_interrupt_rail=False)
+    assert synced is False
+    assert manager.language == "cn"
+    assert manager.language_sync_pending is True
+    assert manager.interrupt_rail.language == "cn"
+    assert sync_calls == []
+
+    # Once the interrupt clears, the next normal turn flushes the deferred binding sync.
+    agent.loop_session = SimpleNamespace(get_state=lambda _key: None)
+    synced_after = manager.update_language("cn", sync_interrupt_rail=False)
+    assert synced_after is True
+    assert manager.language_sync_pending is False
+    assert sync_calls == ["cn"]
+
+    # State inspection errors on loop_session must never break update_language.
+    def _boom(_key):
+        raise RuntimeError("session closed")
+
+    agent.loop_session = SimpleNamespace(get_state=_boom)
+    synced_on_err = manager.update_language("en", sync_interrupt_rail=False)
+    assert synced_on_err is True
+    assert manager.language == "en"
+    assert manager.language_sync_pending is False
+    assert sync_calls == ["cn", "en"]
+
+    await manager.aclose()
+
+
+
 
 
 

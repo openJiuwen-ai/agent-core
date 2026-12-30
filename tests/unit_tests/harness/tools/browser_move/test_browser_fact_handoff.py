@@ -98,7 +98,15 @@ async def test_actual_anomaly_rail_and_browser_rail_share_existing_retry_budget(
     session, _ = cart_session()
     anomaly = ModelAnomalyDetectionRail(max_retries=2)
     runtime = Rail(MagicMock())
-    ctx = AgentCallbackContext(agent=MagicMock(), session=session, exception=RuntimeError(REPEAT),
+    from openjiuwen.core.common.exception.codes import StatusCode
+    from openjiuwen.core.common.exception.errors import build_error
+
+    localized = build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        msg="模型调用失败，原因: 检测到模型重复输出，已停止重试。",
+        error_msg="LLM repeated stream output detected: field=content",
+    )
+    ctx = AgentCallbackContext(agent=MagicMock(), session=session, exception=localized,
                                extra={"__browser_task_deadline__": time.monotonic() + 120})
     for attempt in range(3):
         ctx.retry_attempt = attempt
@@ -242,7 +250,7 @@ def test_outer_failure_keeps_previous_facts_and_explains_query_denial():
     query = tool._prepare_browser_query(parent, "parent", "Check cart", "")
     original = Rail.interrupted_task_result(child, "model_transport_interrupted")["authoritative_browser_result"]
     tool._save_browser_result(parent, query, original)
-    tool._set_browser_query_failure(parent, query.records, query.record, "browser_subagent_execution_failed")
+    tool._set_browser_query_failure(parent, query.record, "browser_subagent_execution_failed")
     saved = query.record["browser_result"]
     assert saved["observations"] == original["observations"]
     assert saved["execution"] == original["execution"]
@@ -434,3 +442,32 @@ async def test_stream_timing_distinguishes_framing_reasoning_content_and_failure
     assert metrics["status"] == {"success": "succeeded", "disconnect": "failed", "cancel": "cancelled"}[ending]
     assert private_reasoning not in str(timing)
     assert collect(session)["llm"]["usage_unknown_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_typed_updates_alone_pass_through_uncounted_and_without_policy_metadata(monkeypatch):
+    from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+    from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent, ModelStreamEventKind
+    from openjiuwen.harness.tools.browser_move.decision import policy_model as module
+    from tests.unit_tests.harness.tools.browser_move.test_browser_jev_policy import answer
+    from tests.unit_tests.harness.tools.browser_move.test_browser_model_usage import prepared
+
+    policy, llm, client, messages, _, _, _ = await prepared()
+    client.evaluate.return_value = answer("HANDOFF")
+    logs = []
+    monkeypatch.setattr(module, "browser_agent_log_info", lambda fmt, *args: logs.append(fmt % args))
+    started = AssistantMessageChunk(stream_events=[ModelStreamEvent(kind=ModelStreamEventKind.RESPONSE_STARTED)])
+
+    async def stream(**_):
+        yield started
+        yield AssistantMessageChunk(content="answer")
+
+    llm.stream = stream
+    chunks = [chunk async for chunk in policy.stream(messages)]
+
+    # The update chunk reaches the caller as it came; the policy metadata waits for the answer.
+    assert chunks[0] is started
+    assert "browser_policy" in chunks[1].metadata
+    timing = [json.loads(item.split("[BROWSER_TIMING] ")[1]) for item in logs if "[BROWSER_TIMING]" in item]
+    metrics = next(item["stream"] for item in timing if item["component"] == "llm")
+    assert metrics["chunk_count"] == 1 and metrics["output_chunk_count"] == 1

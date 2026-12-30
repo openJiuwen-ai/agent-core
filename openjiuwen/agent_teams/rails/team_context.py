@@ -78,6 +78,7 @@ class TeamHandleKey:
     WORKTREE_MANAGER = "team.worktree_manager"
     SWARMFLOW_EXTERNAL_CLI_AGENTS = "team.swarmflow_external_cli_agents"
     SWARMFLOW_EXPERT_SPECS = "team.swarmflow_expert_specs"
+    SWARMFLOW_GROUP = "team.swarmflow_group"
     EXPERT_CATALOG = "team.expert_catalog"
     EXPERT_BINDING = "team.expert_binding"
     TASK_EVENT_TRACKER = "team.task_event_tracker"
@@ -101,6 +102,7 @@ def inject_team_handles(
     worktree_manager: Optional["WorktreeManager"] = None,
     swarmflow_external_cli_agents: tuple[Any, ...] = (),
     swarmflow_expert_specs: Optional[dict[str, Any]] = None,
+    swarmflow_group: str | None = None,
     expert_catalog: Optional["ExpertCatalog"] = None,
     expert_binding: Optional["ExpertBinding"] = None,
     task_event_tracker: "TaskOutcomeTracker | TaskRevisionTracker | None" = None,
@@ -167,6 +169,7 @@ def inject_team_handles(
     extras[TeamHandleKey.WORKTREE_MANAGER] = worktree_manager
     extras[TeamHandleKey.SWARMFLOW_EXTERNAL_CLI_AGENTS] = swarmflow_external_cli_agents
     extras[TeamHandleKey.SWARMFLOW_EXPERT_SPECS] = dict(swarmflow_expert_specs or {})
+    extras[TeamHandleKey.SWARMFLOW_GROUP] = swarmflow_group
     extras[TeamHandleKey.EXPERT_CATALOG] = expert_catalog
     extras[TeamHandleKey.EXPERT_BINDING] = expert_binding
     extras[TeamHandleKey.TASK_EVENT_TRACKER] = task_event_tracker
@@ -221,6 +224,15 @@ def get_swarmflow_external_cli_agents(context: Any) -> tuple[Any, ...]:
 def get_swarmflow_expert_specs(context: Any) -> dict[str, Any]:
     """Return the swarmflow expert table (member name → entry), or {}."""
     return dict(_get(context, TeamHandleKey.SWARMFLOW_EXPERT_SPECS) or {})
+
+
+def get_swarmflow_group(context: Any) -> str | None:
+    """The team's binding is independent of catalog access and roster size."""
+    name = _get(context, TeamHandleKey.SWARMFLOW_GROUP)
+    if name:
+        return name
+    binding = get_expert_binding(context)
+    return binding.bound_group.name if binding and binding.bound_group else None
 
 
 def get_swarmflow_concurrency_governor(context: Any) -> Any:
@@ -316,6 +328,7 @@ __all__ = [
     "get_worktree_manager",
     "get_swarmflow_external_cli_agents",
     "get_swarmflow_expert_specs",
+    "get_swarmflow_group",
     "get_expert_catalog",
     "get_expert_binding",
 ]

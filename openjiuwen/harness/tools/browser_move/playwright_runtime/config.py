@@ -32,6 +32,7 @@ from ..utils.env import (
     is_truthy_env,
     load_repo_dotenv,  # noqa: F401  (re-exported for main.py / mcp_server)
     parse_command_args,
+    resolve_api_mode,
     resolve_bool_env,
     resolve_browser_timeout_s,
     resolve_int_env,
@@ -95,6 +96,8 @@ class RuntimeSettings:
     guardrails: BrowserRunGuardrails
     instance: Optional[BrowserInstanceConfig] = None
     decision: BrowserDecisionConfig = BrowserDecisionConfig()
+    # The worker model's ``api_mode``; None means Chat Completions.
+    api_mode: str | None = None
 
 
 def resolve_playwright_mcp_cwd() -> str:
@@ -281,4 +284,5 @@ def build_runtime_settings(instance: Optional[BrowserInstanceConfig] = None) -> 
         mcp_cfg=build_playwright_mcp_config(instance),
         guardrails=build_browser_guardrails(),
         instance=instance,
+        api_mode=resolve_api_mode(),
     )

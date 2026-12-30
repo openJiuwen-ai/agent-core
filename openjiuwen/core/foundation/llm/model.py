@@ -13,7 +13,7 @@ from openjiuwen.core.foundation.llm.schema.message import BaseMessage, Assistant
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.reference_stream import ReferenceStreamContract
 from openjiuwen.core.foundation.tool import ToolInfo
-from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig, ModelClientConfig
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelRequestConfig, ModelClientConfig
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.schema.generation_response import (
     ImageGenerationResponse,
@@ -76,13 +76,13 @@ class Model:
     Responsibilities:
     1. Get/create ModelClient instance based on client_id or configuration
     2. Delegate to ModelClient to execute actual LLM calls
-    3. Provide unified interface (ainvoke, astream)
+    3. Provide unified interface (invoke, stream)
 
     Usage:
 
     Method 1: Dynamic creation (pass configuration)
-        model = Model(model_config, client_config)
-        response = await model.ainvoke("Hello")
+        model = Model(model_client_config, model_config)
+        response = await model.invoke("Hello")
     """
 
     def __init__(
@@ -93,8 +93,8 @@ class Model:
         """Initialize Model instance
 
         Args:
-            model_config: Model parameter configuration
             model_client_config: Client configuration
+            model_config: Model parameter configuration
         """
         self.model_config = model_config
         self.model_client_config = model_client_config
@@ -737,6 +737,7 @@ def init_model(
         custom_headers: Optional[dict[str, str]] = None,
         extra_body: Optional[dict] = None,
         reasoning_effort: Optional[str] = None,
+        api_mode: Optional[Union[LLMApiMode, str]] = None,
         **request_extras,
 ) -> Model:
     """Convenience factory to create a Model instance.
@@ -758,6 +759,9 @@ def init_model(
         extra_body: Extra JSON body fields (e.g. DeepSeek ``thinking``,
             OpenLux ``enable_thinking``). Prefer this over top-level kwargs.
         reasoning_effort: Top-level reasoning effort (e.g. ``low``/``high``/``max``).
+        api_mode: The API the model is called through: ``"chat_completions"``,
+            ``"responses"`` or ``"anthropic_messages"``. Unset means Chat Completions.
+            It chooses the client and is never sent to the provider.
         **request_extras: Additional ``ModelRequestConfig`` fields. Known
             body-extension keys (``enable_thinking``, ``thinking``,
             ``chat_template_kwargs``) are folded into ``extra_body`` so they
@@ -775,6 +779,7 @@ def init_model(
         verify_ssl=verify_ssl,
         ssl_cert=ssl_cert,
         custom_headers=custom_headers,
+        api_mode=api_mode,
     )
     request_kwargs: dict = {}
     if reasoning_effort is not None:

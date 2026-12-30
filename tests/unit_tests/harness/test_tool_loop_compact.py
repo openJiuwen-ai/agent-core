@@ -33,6 +33,17 @@ _CN_CREATE_TODO = "\u521b\u5efa\u4efb\u52a1\u6e05\u5355"
 _CN_LIT_REVIEW = "\u6587\u732e\u7efc\u8ff0"
 _CN_ACTIVE = "\u6b63\u5728\u8fdb\u884c\u6587\u732e\u7efc\u8ff0"
 _CN_DESC = "\u5206\u6790Introduction"
+_CN_BAILOUT = (
+    "\u4e0a\u4e0b\u6587\u6267\u884c\u9519\u8bef\uff0c\u539f\u56e0: "
+    "\u68c0\u6d4b\u5230\u6a21\u578b\u9677\u5165\u91cd\u590d\u5de5\u5177\u8c03\u7528\uff0c"
+    "\u5df2\u81ea\u52a8\u4e2d\u6b62\u672c\u6b21\u4efb\u52a1\u3002"
+)
+_EN_BAILOUT = (
+    "context execution error, reason: "
+    "Detected that the model fell into repeated tool calls; "
+    "this task has been automatically aborted."
+)
+_EN_BREAKOUT = "Please break out of the repeated tool calls"
 
 
 class _FakeSession:
@@ -271,8 +282,86 @@ async def test_bailout_on_third_trigger():
     )
     with pytest.raises(AbortError) as exc_info:
         await rail.before_model_call(ctx)
-    assert "repeated tool calls" in str(exc_info.value.cause)
+    cause = exc_info.value.cause
+    assert _CN_BAILOUT in str(cause)
+    assert cause.message == _CN_BAILOUT
     assert rail._get_tool_loop_compact_count(ctx) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ui_language, expected",
+    [
+        ("cn", _CN_BAILOUT),
+        ("zh", _CN_BAILOUT),
+        ("en", _EN_BAILOUT),
+    ],
+)
+async def test_bailout_message_follows_ui_language(ui_language, expected):
+    rail = ModelAnomalyDetectionRail(
+        tool_loop_compact=ToolLoopCompactConfig(
+            enabled=True,
+            consecutive_threshold=2,
+            bailout_threshold=1,
+        ),
+        ui_language=ui_language,
+    )
+    history = [UserMessage(content="go")]
+    history.extend(_todo_round(1, result="same"))
+    history.extend(_todo_round(2, result="same"))
+    ctx = AgentCallbackContext(
+        agent=_make_agent(language="en"),
+        inputs=ModelCallInputs(messages=[]),
+        session=_FakeSession(),
+        context=_FakeContext(history),
+    )
+    with pytest.raises(AbortError) as exc_info:
+        await rail.before_model_call(ctx)
+    assert expected in str(exc_info.value.cause)
+    assert exc_info.value.cause.message == expected
+
+
+@pytest.mark.asyncio
+async def test_warning_follows_prompt_language_while_bailout_follows_ui():
+    rail = ModelAnomalyDetectionRail(
+        tool_loop_compact=ToolLoopCompactConfig(
+            enabled=True,
+            consecutive_threshold=2,
+            bailout_threshold=2,
+        ),
+        ui_language="cn",
+    )
+    session = _FakeSession()
+    agent = _make_agent(language="en")
+    history = [UserMessage(content="go")]
+    history.extend(_todo_round(1, result="same"))
+    history.extend(_todo_round(2, result="same"))
+    ctx = AgentCallbackContext(
+        agent=agent,
+        inputs=ModelCallInputs(messages=[]),
+        session=session,
+        context=_FakeContext(history),
+    )
+    await rail.before_model_call(ctx)
+    summaries = [
+        msg for msg in ctx.context.get_messages()
+        if isinstance(msg, UserMessage) and _EN_BREAKOUT in str(msg.content)
+    ]
+    assert len(summaries) == 1
+    assert _CN_BREAKOUT not in str(summaries[0].content)
+
+    history = [UserMessage(content="go")]
+    history.extend(_todo_round(1, result="same"))
+    history.extend(_todo_round(2, result="same"))
+    ctx = AgentCallbackContext(
+        agent=agent,
+        inputs=ModelCallInputs(messages=[]),
+        session=session,
+        context=_FakeContext(history),
+    )
+    with pytest.raises(AbortError) as exc_info:
+        await rail.before_model_call(ctx)
+    assert exc_info.value.cause.message == _CN_BAILOUT
 
 
 @pytest.mark.asyncio
