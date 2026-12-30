@@ -213,6 +213,7 @@ def test_windows_auto_keeps_powershell_variables_on_powershell(monkeypatch, comm
     "echo start\nCopy-Item a.txt b.txt",
     "Get-Item a.txt | sort",
     "cat a.txt | Sort-Object",
+    "cat <<'EOF'\nRead-only mode is on\nEOF\nCopy-Item a.txt b.txt",
 ])
 def test_windows_auto_routes_cmdlets_to_powershell(monkeypatch, command):
     """A Verb-Noun cmdlet leading any segment routes to PowerShell, even next to POSIX-named commands."""
@@ -253,6 +254,39 @@ def test_windows_auto_does_not_treat_hyphenated_names_as_cmdlets(monkeypatch, co
     _, _, resolved_shell = ShellOperation._resolve_execution_plan(command, ShellType.AUTO)
 
     assert resolved_shell == expected_shell
+
+
+@pytest.mark.parametrize("command", [
+    "cat > notes.md <<'EOF'\nRead-only mode is on\nEOF",
+    "cat <<EOF > notes.md\nOpen-source project\nEOF",
+    'cat <<-"EOF"\n\tRead-only mode is on\n\tEOF\nls',
+    "cat > notes.md <<'EOF'\r\nRead-only mode is on\r\nEOF\r\n",
+    "cat <<EOF\nRead-only mode is on",
+    "cat <<A\nRead-only mode is on\nA\ncat <<B\nOpen-source project\nB",
+])
+def test_windows_auto_ignores_cmdlet_like_text_in_heredoc_body(monkeypatch, command):
+    """Heredoc body lines shaped like Verb-Noun must not reroute a bash command to PowerShell."""
+    import openjiuwen.core.sys_operation.local.shell_operation as shell_operation
+
+    monkeypatch.setattr(shell_operation.os, "name", "nt", raising=False)
+    monkeypatch.setattr(shell_operation, "_available_bash", lambda *, allow_wsl=True: "bash.exe")
+
+    _, _, resolved_shell = ShellOperation._resolve_execution_plan(command, ShellType.AUTO)
+
+    assert resolved_shell == "bash"
+
+
+@pytest.mark.parametrize("command", ["wait-on tcp:3000 && npm test", "test-storybook --ci"])
+def test_windows_auto_treats_verb_prefixed_executable_on_path_as_cli(monkeypatch, command):
+    """A Verb-Noun shaped name that resolves to an executable on PATH is a CLI, not a cmdlet."""
+    import openjiuwen.core.sys_operation.local.shell_operation as shell_operation
+
+    monkeypatch.setattr(shell_operation.os, "name", "nt", raising=False)
+    monkeypatch.setattr(shell_operation.shutil, "which", lambda name: rf"C:\npm\{name}.cmd")
+
+    _, _, resolved_shell = ShellOperation._resolve_execution_plan(command, ShellType.AUTO)
+
+    assert resolved_shell == "cmd"
 
 
 def test_windows_auto_does_not_treat_powershell_do_loop_as_bash(monkeypatch):

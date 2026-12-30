@@ -71,6 +71,12 @@ _CMDLET_VERBS = (
     "unlock", "unprotect", "unpublish", "unregister", "update", "use", "wait", "watch", "where", "write",
 )
 _CMDLET_NAME_PATTERN = re.compile(rf"(?:{'|'.join(_CMDLET_VERBS)})-[a-z][a-z0-9]*(?=\s|$)", re.IGNORECASE)
+# `<<TAG ... TAG`, or up to the end when unterminated; `<<<` is a here-string and has no body.
+_HEREDOC_PATTERN = re.compile(
+    r"""(?<!<)<<-?[ \t]*(?P<quote>['"]?)(?P<tag>[A-Za-z_]\w*)(?P=quote)(?P<rest>[^\r\n]*)\r?\n"""
+    r""".*?(?:^[ \t]*(?P=tag)[ \t]*\r?$|\Z)""",
+    re.DOTALL | re.MULTILINE,
+)
 _PS_VARIABLE_PATTERN = re.compile(r"(^|[\s;(])\$[A-Za-z_][A-Za-z0-9_]*")
 # `$name = ...` assignments are PowerShell-only; bash assigns without the `$` sigil.
 _PS_ASSIGNMENT_PATTERN = re.compile(r"(^|[\s;(])\$[A-Za-z_][A-Za-z0-9_]*\s*[-+*/]?=(?!=)")
@@ -273,8 +279,15 @@ def _segment_base_command(segment: str) -> str:
 
 def _has_cmdlet_segment(command: str) -> bool:
     """Return whether any command segment starts with a Verb-Noun cmdlet name."""
-    # Match the raw text: a path such as ./start-server is a script, not a cmdlet.
-    return any(_CMDLET_NAME_PATTERN.match(segment) for segment in _split_shell_segments(command))
+    # Heredoc bodies are data: a line such as "Read-only mode" is not a cmdlet.
+    command = _HEREDOC_PATTERN.sub(lambda match: match.group("rest"), command)
+    for segment in _split_shell_segments(command):
+        # Match the raw text: a path such as ./start-server is a script, not a cmdlet.
+        match = _CMDLET_NAME_PATTERN.match(segment)
+        # An executable of that name on PATH (wait-on, test-storybook) is a CLI, not a cmdlet.
+        if match and shutil.which(match.group()) is None:
+            return True
+    return False
 
 
 def _looks_like_posix(command: str) -> bool:
