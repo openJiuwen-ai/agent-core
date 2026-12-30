@@ -564,12 +564,16 @@ class _RunnerImpl(_TeamRunnerMixin):
         """Forward the caller's session id to a legacy agent through inputs.
 
         Legacy agents ignore the ``session`` argument of ``invoke``/``stream``
-        and read ``conversation_id`` from ``inputs`` instead.
+        and read ``conversation_id`` from ``inputs`` instead. Session objects
+        that expose no id have nothing to forward.
         """
         if not isinstance(inputs, dict) or inputs.get(self._AGENT_CONVERSATION_ID):
             return inputs
         if isinstance(session, AgentSession):
-            session_id = session.get_session_id()
+            get_session_id = getattr(session, "get_session_id", None)
+            if get_session_id is None:
+                return inputs
+            session_id = get_session_id()
         elif isinstance(session, str):
             session_id = session
         else:
