@@ -38,6 +38,8 @@ from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_
 from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body
 from openjiuwen.core.foundation.tool import make_tool_attachment, pdf_text, tool_output_with_attachments
 from openjiuwen.core.foundation.tool.pdf_text import extract_pdf_text
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.runner.callback.events import LLMCallEvents
 from tests.unit_tests.fixtures.fake_llm_servers import fake_model_server  # noqa: F401  (a fixture)
 from tests.unit_tests.fixtures.tiny_office import tiny_docx
 from tests.unit_tests.fixtures.tiny_pdf import cut_pdf, damaged_pdf, fuzzed_pdf, tiny_pdf
@@ -646,6 +648,36 @@ def test_layout_retry_keeps_tool_text_without_a_matching_media_label(media, text
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["invoke", "stream"])
+async def test_tool_files_reach_the_model_but_stay_out_of_llm_input(fake_model_server, call):
+    config = ModelClientConfig(api_key="sk-test", api_mode="responses", verify_ssl=False, **_ROWS["openai"])
+    model = Model(config, ModelRequestConfig(model="gpt-test"))
+    history = _tool_turn()
+    history[-1].metadata["context_message_id"] = "report"
+    inputs = []
+
+    async def capture(session=None, **kwargs):
+        inputs.append(kwargs["messages"])
+
+    framework = Runner.callback_framework
+    framework.register_sync(LLMCallEvents.LLM_INPUT, capture, namespace="test-responses-tool-files")
+    try:
+        if call == "invoke":
+            await model.invoke(history)
+        else:
+            async for _ in model.stream(history):
+                pass
+    finally:
+        framework.unregister_sync(LLMCallEvents.LLM_INPUT, capture)
+
+    [messages] = inputs
+    assert messages[-1].content == history[-1].content
+    assert messages[-1].metadata == {"context_message_id": "report"}
+    assert history[-1].metadata[OPENJIUWEN_TOOL_ATTACHMENTS_METADATA][0]["data_url"] == _PDF_URL
+    assert _call_output(fake_model_server.requests[0].body["input"])[-1]["file_data"] == _PDF_URL
+
+
+@pytest.mark.asyncio
 async def test_a_refused_file_layout_is_retried_with_the_pdf_in_a_user_message(fake_model_server):
     """The tool-image layout retry also moves a PDF, with its label, out of the call output."""
     fake_model_server.add_error(400, "Invalid type for 'input[2].output': expected a string, but got an array instead.")
@@ -960,6 +992,44 @@ def test_a_chat_file_part_given_by_url_or_id_becomes_an_input_file(row, referenc
     part = {"type": "file", "file": reference}
 
     assert _input(row, [UserMessage(content=[part])])[0]["content"] == [{"type": "input_file", **reference}]
+
+
+@pytest.mark.parametrize("row", ["openai", "chatgpt", "openrouter", "zhipu", "default"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"file_data": ""}, id="empty"),
+        pytest.param({"file_data": " \r\n\t"}, id="blank"),
+        pytest.param({"file_id": " ", "file_url": ""}, id="blank_reference"),
+    ],
+)
+def test_a_user_file_without_bytes_or_a_reference_gets_an_empty_note(row, fields):
+    file = {"filename": "q3.pdf", **fields}
+    parts = [{"type": "file", "file": file}, {"type": "input_file", **file}]
+    note = {"type": "input_text", "text": "[File q3.pdf (unknown type) not attached: it's empty.]"}
+
+    assert _input(row, [UserMessage(content=parts)])[0]["content"] == [note, note]
+
+
+def test_a_user_file_with_an_empty_data_url_gets_a_note():
+    part = {"type": "input_file", "filename": "notes.txt", "file_data": "data:text/plain;base64, \n"}
+
+    assert _input("openai", [UserMessage(content=[part])])[0]["content"] == [
+        {"type": "input_text", "text": "[File notes.txt (text/plain) not attached: it's empty.]"},
+    ]
+
+
+def test_blank_file_data_leaves_a_valid_reference_in_place():
+    parts = [
+        {"type": "file", "file": {"file_data": " \n", "file_id": "file-q3"}},
+        {"type": "input_file", "file_data": " \t", "file_url": "https://example.com/q3.pdf"},
+    ]
+
+    assert _input("openai", [UserMessage(content=parts)])[0]["content"] == [
+        {"type": "input_file", "file_id": "file-q3"},
+        {"type": "input_file", "file_url": "https://example.com/q3.pdf"},
+    ]
 
 
 def test_a_glm_file_given_by_url_goes_without_its_name():

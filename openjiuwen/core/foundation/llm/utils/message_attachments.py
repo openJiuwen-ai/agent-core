@@ -23,7 +23,7 @@ Nothing is dropped silently.
 - A file, audio or video over the row's size limits (``attachment_limits``) goes as text or a note too,
   and so do a request's oldest files or videos when all it sends are over the row's limits for one
   request (:func:`within_request_limits`).
-- Logs and an agent's observations leave the stored files out (:func:`without_tool_attachments`,
+- Logs, LLM_INPUT callbacks and an agent's observations leave the stored files out (:func:`without_tool_attachments`,
   :func:`observation_dump`); the history keeps them.
 """
 
@@ -202,7 +202,7 @@ def observation_dump(tool_message: Any) -> dict[str, Any]:
 
 
 def without_tool_attachments(messages: Any) -> Any:
-    """``messages`` without the files kept in tool messages' metadata, for logs; their text stays.
+    """Return messages for logs and callbacks with the tool text intact and the stored files removed.
 
     Takes one message (object or dict), a list of them, or anything else. A message that holds the
     key is copied, so the caller's messages never change.
@@ -451,11 +451,23 @@ def _user_file_part(part: dict[str, Any], plan: ResponsesRequestPlan) -> dict[st
     rules = plan.rules
     fields = part.get("file") if part.get("type") == "file" and isinstance(part.get("file"), dict) else part
     filename = fields.get("filename")
-    file_data = fields.get("file_data")
-    has_bytes = isinstance(file_data, str) and bool(file_data)
-    if has_bytes:
-        file_data = _without_whitespace(file_data)
-    mime_type = _file_type(file_data) if has_bytes else ""
+    data = fields.get("file_data")
+    file_data = _without_whitespace(data) if isinstance(data, str) else ""
+    if not file_data or (file_data.startswith("data:") and file_data.endswith(",")):
+        # An ID or URL works even on rows that don't take inline files. Never send an input_file
+        # with just a name, or let blank file_data mask a reference.
+        reference = {
+            key: fields[key] for key in ("file_id", "file_url")
+            if isinstance(fields.get(key), str) and fields[key].strip()
+        }
+        if not reference:
+            empty = {"type": "file", "filename": filename, "mime_type": _data_url_type(file_data), "empty": True}
+            return _note(attachment_fallback(empty))
+        if part.get("type") == "input_file" and rules.file_names:
+            extra = {key: value for key, value in part.items() if key not in ("file_data", "file_id", "file_url")}
+            return {**extra, **reference}
+        return {"type": "input_file", **reference}
+    mime_type = _file_type(file_data)
     text = _pdf_text(file_data) if mime_type == "application/pdf" else ""
     if text is None:
         # Providers refuse such a PDF ("badly formatted or corrupted"), and the history would resend it,
@@ -463,20 +475,11 @@ def _user_file_part(part: dict[str, Any], plan: ResponsesRequestPlan) -> dict[st
         # the request's file budget.
         unreadable = {"type": "file", "filename": filename, "mime_type": mime_type, "unreadable": True}
         return _note(attachment_fallback(unreadable))
-    too_large = has_bytes and _file_too_large(file_data, rules)
-    too_large = too_large or (has_bytes and rules.user_files and not _fits_request(file_data, plan))
-    reference = {key: fields[key] for key in ("file_id", "file_url") if fields.get(key)}
+    too_large = _file_too_large(file_data, rules) or (rules.user_files and not _fits_request(file_data, plan))
     if rules.user_files and not too_large:
-        if part.get("type") == "input_file" and rules.file_names and not (has_bytes and _is_bare(file_data)):
-            return {**part, "file_data": file_data} if has_bytes else dict(part)
-        if has_bytes:
-            return _input_file(filename, file_data, rules, mime_type)
-        return {"type": "input_file", **reference}
-    if reference and not has_bytes:
-        # A file given by URL or ID has no bytes to read as text, so it goes as it is: DashScope
-        # documents file URLs, DeepSeek the IDs of uploaded files, and the default row (Azure OpenAI,
-        # a LiteLLM proxy) both, as OpenAI does. Other rows get it as it is too, as before.
-        return dict(part) if part.get("type") == "input_file" else {"type": "input_file", **reference}
+        if part.get("type") == "input_file" and rules.file_names and not _is_bare(file_data):
+            return {**part, "file_data": file_data}
+        return _input_file(filename, file_data, rules, mime_type)
     item = {"type": "file", "filename": filename, "mime_type": mime_type or None, "text": text}
     return _note(attachment_fallback(item, too_large=too_large))
 

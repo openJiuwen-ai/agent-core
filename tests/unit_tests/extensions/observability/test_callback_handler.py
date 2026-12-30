@@ -34,6 +34,7 @@ from openjiuwen.core.foundation.llm.call_scope import (
     LlmCallScope,
     LlmObservationSuppression,
 )
+from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_ATTACHMENTS_METADATA
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.runner.callback.events import AgentEvents, LLMCallEvents, ToolCallEvents
 from openjiuwen.extensions.observability.config import ObservabilityConfig
@@ -784,6 +785,19 @@ async def test_stream_completion_records_the_standard_structured_fields() -> Non
         event for event in llm_span.events if event.name == OJ_STREAM_PHASE_CLOSE_EVENT
     ]
     assert len(closes) == len(phase_opens)
+
+
+def test_context_window_omits_stored_tool_files_even_without_a_model_call() -> None:
+    handler = OtelCallbackHandler(ObservabilityConfig(enabled=True))
+    stored = [{"data_url": "data:application/pdf;base64,JVBERi0xLjQK"}]
+    metadata = {"context_message_id": "report", OPENJIUWEN_TOOL_ATTACHMENTS_METADATA: stored}
+    tool = {"role": "tool", "tool_call_id": "call_1", "content": "Report fetched.", "metadata": metadata}
+
+    [message] = handler.context_window_messages([tool])
+
+    assert message["metadata"] == {"context_message_id": "report"}
+    assert message["content"] == "Report fetched."
+    assert metadata[OPENJIUWEN_TOOL_ATTACHMENTS_METADATA] == stored
 
 
 @pytest.mark.asyncio
