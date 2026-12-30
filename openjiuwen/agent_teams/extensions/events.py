@@ -422,10 +422,26 @@ async def build_team_reliability_factories(
                 reason="team.build_reliability returned an invalid factory contribution",
             )
     names = [contribution.name for contribution in output.factories]
+    for name in names:
+        # Same defense as the contribution loop above: the output validator
+        # checks the container type only, so a handler hand-building a
+        # contribution with a non-string or empty name would otherwise reach
+        # the name-keyed downstream (factory lookup, anomaly reporting) —
+        # or crash the uniqueness check below with a raw TypeError when the
+        # name is unhashable — instead of the documented build rejection.
+        if not isinstance(name, str) or not name:
+            raise_error(
+                StatusCode.AGENT_TEAM_STATE_INVALID,
+                reason="team.build_reliability returned a contribution with an invalid name",
+            )
     if len(names) != len(set(names)):
+        duplicates = sorted({name for name in names if names.count(name) > 1})
         raise_error(
             StatusCode.AGENT_TEAM_STATE_INVALID,
-            reason="team.build_reliability returned duplicate contribution names",
+            reason=(
+                "team.build_reliability returned duplicate contribution names: "
+                f"{duplicates}"
+            ),
         )
     return output
 

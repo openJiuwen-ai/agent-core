@@ -137,3 +137,73 @@ async def test_graceful_abort_is_not_retried() -> None:
         assert len(fake.invocations) == 1
     finally:
         await Runner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_give_up_emits_failed_round_with_death_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retry-exhausted give-up exit emits a failed round carrying the death cause.
+
+    Drives the real supervisor chain: the round task dies in ``submit_round``
+    (before the executor starts, as in the duplicate-name build crash), the
+    harness retries the query once on a fresh round, that round dies too, and
+    the give-up exit then emits one ``failed`` event marked
+    ``failure_kind=round_died`` with the death reason for the stream
+    controller to report onward.
+    """
+    await Runner.start()
+    try:
+        harness = NativeHarness(make_spec())
+        fake = await start_harness(harness)
+
+        # Crash both rounds at submit time (supervisor-level death: cmd.error,
+        # not a structured task failure from the fake's invoke).
+        async def _submit_round(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("deterministic failure")
+
+        monkeypatch.setattr(harness.loop_controller, "submit_round", _submit_round)
+
+        round_events: list[tuple[str, int, dict | None]] = []
+
+        async def on_round(kind: str, round_id: int, result: dict | None = None) -> None:
+            round_events.append((kind, round_id, result))
+
+        await harness.subscribe(on_round=on_round)
+
+        collected: list = []
+        consumer = asyncio.create_task(drain_outputs(harness, collected))
+        try:
+            await harness.send("doomed query")
+            assert await wait_for_state(harness, HarnessState.IDLE)
+            # Give any unintended third round a chance to surface.
+            await asyncio.sleep(0.1)
+        finally:
+            await harness.stop()
+            await consumer
+
+        # Round 1 died (failed event from the crash exit), was retried once
+        # (started round 2), died again, and the give-up exit re-emitted the
+        # failure with the death cause — two ``failed`` events for round 2 is
+        # the settled contract (the crash-exit event predates this report; the
+        # death cause is only known at give-up).
+        assert [(kind, rid) for kind, rid, _ in round_events] == [
+            ("started", 1),
+            ("failed", 1),
+            ("started", 2),
+            ("failed", 2),
+            ("failed", 2),
+        ]
+        # The give-up event is the only one marked round_died and carries the
+        # death cause; the crash-exit events report the raw round result.
+        death_events = [
+            result
+            for kind, _, result in round_events
+            if kind == "failed" and isinstance(result, dict) and result.get("failure_kind") == "round_died"
+        ]
+        assert len(death_events) == 1
+        assert death_events[0]["error"] == "deterministic failure"
+        assert death_events[0]["result_type"] == "error"
+        # The death happened at the supervisor level: the inner agent never ran.
+        assert fake.invocations == []
+    finally:
+        await Runner.stop()

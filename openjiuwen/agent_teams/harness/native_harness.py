@@ -1570,6 +1570,21 @@ class NativeHarness(DeepAgent):
                 death_reason,
                 " again after a retry" if active.failure_retry else "",
             )
+            # Give-up is the retry-exhausted exit: surface the death cause on
+            # the round channel so the stream controller can report it onward
+            # (fatal failures reach the leader mailbox exactly once). The
+            # result mirrors the task_failed shape (result_type=error) plus a
+            # failure_kind marker distinguishing crash deaths from structured
+            # task failures, which already have their own reporting path.
+            await self._emit_round(
+                "failed",
+                cmd.round_id,
+                {
+                    "result_type": "error",
+                    "error": str(death_reason),
+                    "failure_kind": "round_died",
+                },
+            )
             await self._transition(HarnessState.IDLE)
             return
 

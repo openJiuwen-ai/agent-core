@@ -244,6 +244,7 @@ class TeamAgent(BaseAgent):
             model_group_label_getter=self._model_group_label,
             served_model_recorder=self._record_served_model,
             team_quiet_callback=self._on_team_quiet,
+            failure_report_sink=self._report_round_death_to_leader,
         )
         # Goal mode wiring, built in ``_setup_agent`` when this member has it on.
         self._goal: TeamGoalCoordinator | None = None
@@ -1634,6 +1635,53 @@ class TeamAgent(BaseAgent):
 
     async def _wake_mailbox_if_interrupt_cleared(self) -> None:
         await self._coordination.wake_mailbox_if_interrupt_cleared()
+
+    async def _report_round_death_to_leader(self, round_id: int, error: str) -> None:
+        """Deliver one retry-exhausted round death to the leader mailbox.
+
+        The report travels through the ordinary MessageHandler inbound path
+        (member-to-leader direction, same as the stale-task escalation) and
+        the leader can then reassign, replace the member, or answer the user.
+        The body is natural language for the leader LLM — the same style as
+        the escalation messages — rendered through ``i18n.t`` so it follows
+        the team language, with the raw failure text (which carries the
+        duplicate-name attribution) embedded verbatim. The round id stays out
+        of the body (the leader has no reference frame for member-internal
+        round counters) and is logged on delivery instead, where operators
+        can correlate it with the harness round logs. Best-effort by
+        contract — the sink caller already swallows delivery failures, and a
+        missing message manager (test wiring, leader-less assembly) makes
+        this a no-op.
+        """
+        infra = self.infra
+        message_manager = infra.message_manager if infra is not None else None
+        team_backend = infra.team_backend if infra is not None else None
+        if message_manager is None or team_backend is None:
+            return
+        if self.role == TeamRole.LEADER:
+            return
+        leader_name = await team_backend.resolve_leader_member_name()
+        if not leader_name:
+            return
+        member_name = self.blueprint.member_name if self.blueprint is not None else ""
+        content = t(
+            "dispatcher.round_death_escalate",
+            member_name=member_name,
+            error=error,
+        )
+        team_logger.info(
+            "reporting round {} death of member {} to leader {}: {}",
+            round_id,
+            member_name,
+            leader_name,
+            error,
+        )
+        await message_manager.send_message(
+            content=content,
+            to_member_name=leader_name,
+            from_member_name=member_name,
+            protocol="json",
+        )
 
     async def _request_completion_poll(self) -> None:
         """Enqueue a POLL_TASK so the leader re-evaluates team completion now.
