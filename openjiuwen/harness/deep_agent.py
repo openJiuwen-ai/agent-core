@@ -9,7 +9,9 @@ import os
 import uuid
 import warnings
 from collections.abc import Iterator, Mapping
-from contextlib import AbstractAsyncContextManager, ExitStack, aclosing, contextmanager, suppress
+from contextlib import (
+    AbstractAsyncContextManager, AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager, suppress,
+)
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -397,6 +399,8 @@ class DeepAgent(BaseAgent):
         self._initialized = False
         self.system_prompt_builder: Optional[SystemPromptBuilder] = None
         self._invoke_active: bool = False
+        self._invocations: set[object] = set()
+        self._paused_stream: tuple[asyncio.Task, AsyncExitStack] | None = None
         self._stream_process_task: Optional[asyncio.Task] = None
         self._auto_invoke_scheduled: bool = False
         self._bound_session_id: Optional[str] = None
@@ -4548,19 +4552,28 @@ class DeepAgent(BaseAgent):
                     logger.warning("Invocation log capture unavailable: %s", type(exc).__name__)
             yield scope
 
-    @contextmanager
-    def _invocation_guard(self) -> Iterator[None]:
-        # Claim the shared task loop before initialization or session binding can yield.
-        if self._invoke_active and self._deep_config is not None and self._deep_config.enable_task_loop:
+    @asynccontextmanager
+    async def _invocation_guard(self, *, resume_consumer: bool = False) -> AsyncIterator[None]:
+        exclusive = self._deep_config is not None and self._deep_config.enable_task_loop
+        paused = self._paused_stream
+        if exclusive and resume_consumer and paused is not None and paused[0] is asyncio.current_task():
+            # A break leaves the generator suspended. Transfer its cleanup before
+            # awaiting so a late async-generator finalizer cannot release us.
+            self._paused_stream = None
+            await paused[1].pop_all().aclose()
+        if exclusive and self._invoke_active:
             raise build_error(
                 StatusCode.DEEPAGENT_RUNTIME_ERROR,
                 error_msg="A DeepAgent invocation is already active. Wait for it to finish or use another instance.",
             )
+        token = object()
+        self._invocations.add(token)
         self._invoke_active = True
         try:
             yield
         finally:
-            self._invoke_active = False
+            self._invocations.remove(token)
+            self._invoke_active = bool(self._invocations)
 
     async def invoke(
         self,
@@ -4568,7 +4581,7 @@ class DeepAgent(BaseAgent):
         session: Optional[Session] = None,
     ) -> Dict[str, Any]:
         """Execute DeepAgent in single-round or task-loop mode."""
-        with self._invocation_guard():
+        async with self._invocation_guard(resume_consumer=True):
             return await self._invoke_with_context(inputs, session)
 
     async def _invoke_with_context(self, inputs: Any, session: Session | None) -> dict[str, Any]:
@@ -4650,11 +4663,26 @@ class DeepAgent(BaseAgent):
         stream_modes: Optional[List[StreamMode]] = None,
     ) -> AsyncIterator[Any]:
         """Yield subscribed channels while the turn lifecycle consumes the complete stream."""
-        with self._invocation_guard():
-            async with aclosing(self._stream_with_context(inputs, session)) as chunks:
-                async for mode, chunk in chunks:
-                    if stream_modes is None or mode in stream_modes:
-                        yield chunk
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(self._invocation_guard(resume_consumer=True))
+            chunks = await stack.enter_async_context(aclosing(self._stream_with_context(inputs, session)))
+            async for mode, chunk in chunks:
+                if stream_modes is not None and mode not in stream_modes:
+                    continue
+                consumer = asyncio.current_task()
+                if consumer is None or self._deep_config is None or not self._deep_config.enable_task_loop:
+                    yield chunk
+                    continue
+                paused = (consumer, stack)
+                self._paused_stream = paused
+                try:
+                    yield chunk
+                    if self._paused_stream is not paused:
+                        # The consumer already closed this stream by starting another call.
+                        return
+                finally:
+                    if self._paused_stream is paused:
+                        self._paused_stream = None
 
     async def _stream_with_context(
         self,
@@ -5003,6 +5031,15 @@ class DeepAgent(BaseAgent):
         session: Session,
     ) -> RoundOutcome:
         """Execute one interaction work item and optionally propose follow-up work."""
+        async with self._invocation_guard():
+            return await self._run_interaction_round(work, task_id, session)
+
+    async def _run_interaction_round(
+        self,
+        work: RoundWorkItem,
+        task_id: str,
+        session: Session,
+    ) -> RoundOutcome:
         # Passive work bypasses invoke()/stream(), so materialize pending rails
         # before its first BEFORE_INVOKE callback, too.
         await self._ensure_initialized()
@@ -5017,7 +5054,6 @@ class DeepAgent(BaseAgent):
         next_work = None
         waiting_for_input: bool | None = None
         binding_new_turn = False
-        self._invoke_active = True
         try:
             coordinator, controller = await self.prepare_interaction_task_loop(session)
             if work.reset_loop:
@@ -5137,7 +5173,6 @@ class DeepAgent(BaseAgent):
                     succeeded=proposal_succeeded, continuing=next_work is not None,
                 )
                 proposal_owner.reset(proposal_tokens)
-            self._invoke_active = False
 
     def _build_interaction_next_work(
         self,
