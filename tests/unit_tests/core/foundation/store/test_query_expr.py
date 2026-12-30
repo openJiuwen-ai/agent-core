@@ -46,3 +46,19 @@ class TestChainFilters:
         assert second is not None
         assert second.left is first.left
         assert second.right is first.right
+
+
+class TestSanitizeStr:
+    def test_escapes_quotes(self):
+        assert query_expr.QueryExpr.sanitize_str('say "hi"') == r'"say \"hi\""'
+
+    def test_escapes_trailing_backslash(self):
+        assert query_expr.QueryExpr.sanitize_str("C:\\temp\\") == r'"C:\\temp\\"'
+
+    def test_escapes_backslash_before_quote_preventing_breakout(self):
+        payload = 'victim\\" or true or x == "'
+        sanitized = query_expr.QueryExpr.sanitize_str(payload)
+        assert sanitized == r'"victim\\\" or true or x == \""'
+        # Verify milvus expression keeps payload safely inside a single string literal
+        expr = query_expr.eq("user_id", payload).to_expr("milvus")
+        assert expr == f"user_id == {sanitized}"

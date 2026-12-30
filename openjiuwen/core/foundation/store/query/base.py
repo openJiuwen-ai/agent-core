@@ -61,10 +61,7 @@ class QueryExpr(BaseModel, ABC):
     @staticmethod
     def sanitize_str(value: Any) -> str:
         """Sanitize string values"""
-        value = str(value)
-        if '"' in value:
-            value = value.replace('"', '\\"')
-            return f'"{value}"'
+        value = str(value).replace("\\", "\\\\").replace('"', '\\"')
         return f'"{value}"'
 
     @abstractmethod
