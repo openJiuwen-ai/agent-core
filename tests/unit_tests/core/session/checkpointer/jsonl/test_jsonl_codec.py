@@ -2,6 +2,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -10,6 +12,17 @@ from openjiuwen.core.session.checkpointer.jsonl.codec import (
     compute_crc,
     decode_line,
     encode_line,
+)
+
+# json.loads hits the interpreter recursion limit deep inside the C scanner;
+# whether the resulting interpreter-managed unraisable events surface depends
+# on the ambient pytest stack depth. The probe therefore runs in a child
+# interpreter so the verdict is deterministic: exit 0 proves the decode raised
+# nothing and did not crash, stdout "None" proves the corrupt frame is rejected.
+_DEEP_NEST_PROBE = (
+    "from openjiuwen.core.session.checkpointer.jsonl.codec import decode_line\n"
+    "raw = b'{\"payload\":' + b'[' * 100000 + b'\\n'\n"
+    "print(\"RESULT\", repr(decode_line(raw)))\n"
 )
 
 
@@ -163,5 +176,14 @@ class TestDecodeRejectsCorruptFrames:
         assert decode_line(raw) is None
 
     def test_embedded_deep_nesting_does_not_raise(self):
-        raw = b'{"payload":' + b"[" * 100000 + b"\n"
-        assert decode_line(raw) is None
+        result = subprocess.run(
+            [sys.executable, "-c", _DEEP_NEST_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        # Importing the package emits logging lines on the child's stdout, so
+        # the verdict matches the unique marker line instead of full output.
+        assert result.returncode == 0, result.stderr
+        assert "RESULT None" in result.stdout, result.stdout
