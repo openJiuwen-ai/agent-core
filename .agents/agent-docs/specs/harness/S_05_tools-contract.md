@@ -442,7 +442,7 @@ Fetch 在受限来源模式下禁用 jina reader 回退。
 域名过滤检查请求入口和返回结果；HTTP 自动重定向仍可能访问域外主机，
 因此该设置不是网络访问隔离边界。严格访问隔离应由网络层实施。
 
-决策与限制见 `../features/F_01_task-scoped-web-research.md`。
+决策与限制见 [F_01_task-scoped-web-research](../../feature-impl/F_20260908_task-scoped-web-research.md)。
 
 ### Web 检索质量与预算
 

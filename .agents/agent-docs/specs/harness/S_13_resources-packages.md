@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/resources/`、`openjiuwen/harness/extension_binder.py`、`openjiuwen/harness/schema/extension_spec.py`、`openjiuwen/harness/schema/deep_agent_spec.py`（Spec 部分） |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-29 |
 | 关联 feature | F_22_agent-template-card-and-async-loader.md、B_20261203_1800_bilingual-persona.md |
 
 ## 范围 / 边界
@@ -32,8 +32,10 @@ Rail 绑定失败必须撤销该实例的部分初始化，不能只回滚已生
 文件 Rail 用于 SubAgent 声明时，每次派发得到一个新实例：`harness.rail.file` 在实例未自带
 `fork_for_agent` 时为其补上，用同一个类和同一组参数重新构造。文件 Tool 仍是所有派发共用一个实例。
 
-`load_subagent_spec`（`subagent_register_handler` 的相对路径加载走这里）读取的 `.subagent.json`
-在 AgentTemplate 子模板格式之上多两条约定，AgentTemplate / Plugin 的 manifest 不受影响：
+在 `subagent.register` 中直接追加 `SubAgentSpec` 时，宿主按扩展包根目录解析 `harness.tool.file` 和 `harness.rail.file` 的 `file_path`。文件必须在包内。`skills=["skills/review_checklist"]` 指向包内含 `SKILL.md` 的目录，宿主将其转换成下述 `PackageSkillRail`。普通技能名称继续按原行为解析。路径越界、技能目录重名或目录中包含符号链接会拒绝当前处理器的整批声明。
+
+`load_subagent_spec` 读取声明目录中的 `.subagent.json`。指定 `package_root` 时，解析后的声明目录必须位于包根目录内。
+该声明沿用 AgentTemplate 子模板格式，并有以下两条额外约定。AgentTemplate 和 Plugin 的 manifest 保持不变。
 
 - `rails` 条目除 `{"file", "class"}` 外可写 `{"type", "params"}` 引用已注册的 rail（如 `core.sys_operation`）；
   `type` 未注册时加载报错，不静默跳过。
