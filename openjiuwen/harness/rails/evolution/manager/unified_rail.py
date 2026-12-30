@@ -470,8 +470,53 @@ class UnifiedEvolutionRail(EvolutionRail):
             scope_key = capture.scope_key
         self._set_session_flag(self._iteration_handled_by_session, session_id, True)
         if self._is_interrupted_turn(ctx):
+            logger.info(
+                "[UnifiedEvolutionRail] turn skipped (interrupted): session_id=%s",
+                session_id,
+            )
             return
 
+        await self._finalize_turn_and_gate(
+            ctx,
+            trajectory,
+            scope_key=scope_key,
+            session_id=session_id,
+            is_after_invoke_fallback=False,
+        )
+
+    async def _on_after_invoke(
+        self,
+        ctx: AgentCallbackContext,
+        trajectory: Trajectory | None,
+    ) -> None:
+        """Fallback turn/gate/maintenance path when task iterations did not run (e.g. interrupt resume)."""
+        capture = self._resolve_capture(ctx=ctx)
+        if capture is None:
+            session_id = self._resolve_session_id(ctx)
+            scope_key = ("agent", session_id, "")
+        else:
+            session_id = capture.session_id
+            scope_key = capture.scope_key
+        if self._iteration_handled_by_session.get(session_id or "__default__", False) or self._is_interrupted_turn(ctx):
+            return
+
+        await self._finalize_turn_and_gate(
+            ctx,
+            trajectory,
+            scope_key=scope_key,
+            session_id=session_id,
+            is_after_invoke_fallback=True,
+        )
+
+    async def _finalize_turn_and_gate(
+        self,
+        ctx: AgentCallbackContext,
+        trajectory: Trajectory | None,
+        *,
+        scope_key: tuple[str, ...],
+        session_id: str,
+        is_after_invoke_fallback: bool,
+    ) -> None:
         session_traj = trajectory or self._manager.trajectory_hub.get_view(
             scope_key, TrajectoryViewKind.SESSION_WINDOW
         )
@@ -513,6 +558,7 @@ class UnifiedEvolutionRail(EvolutionRail):
                 ctx,
                 session_id=session_id,
                 reasons=decision.reasons,
+                warn_if_missing_controller=not is_after_invoke_fallback,
             )
             if enqueued:
                 self._manager.notify_check_completed(
@@ -527,11 +573,27 @@ class UnifiedEvolutionRail(EvolutionRail):
                 triggered_fallback=False,
                 module_ids=decision.handled_module_ids,
             )
-            logger.debug(
-                "[UnifiedEvolutionRail] fallback follow-up skipped (%s) for modules=%s: session_id=%s",
+            logger.info(
+                "[UnifiedEvolutionRail] fallback follow-up skipped (%s): session_id=%s "
+                "turn=%d since_check=%d invoke_tools=%d handled_modules=%s via=%s",
                 decision.skipped_reason,
-                ",".join(decision.handled_module_ids),
                 session_id,
+                summary.turn_index,
+                summary.turns_since_last_check,
+                summary.invoke_tool_calls,
+                ",".join(decision.handled_module_ids),
+                "after_invoke" if is_after_invoke_fallback else "after_task_iteration",
+            )
+        elif not decision.should_trigger:
+            logger.info(
+                "[UnifiedEvolutionRail] fallback follow-up not triggered (%s): session_id=%s "
+                "turn=%d since_check=%d invoke_tools=%d via=%s",
+                decision.skipped_reason or "no_trigger_signal",
+                session_id,
+                summary.turn_index,
+                summary.turns_since_last_check,
+                summary.invoke_tool_calls,
+                "after_invoke" if is_after_invoke_fallback else "after_task_iteration",
             )
 
         if not summary.is_follow_up and summary.run_kind not in {"background", "heartbeat", "cron"}:
@@ -539,55 +601,6 @@ class UnifiedEvolutionRail(EvolutionRail):
                 summary,
                 session=getattr(ctx, "session", None),
             )
-
-    async def _on_after_invoke(
-        self,
-        ctx: AgentCallbackContext,
-        trajectory: Trajectory | None,
-    ) -> None:
-        """Fallback turn/maintenance notification when enable_task_loop=False skipped task iterations."""
-        capture = self._resolve_capture(ctx=ctx)
-        if capture is None:
-            session_id = self._resolve_session_id(ctx)
-            scope_key = ("agent", session_id, "")
-        else:
-            session_id = capture.session_id
-            scope_key = capture.scope_key
-        if self._iteration_handled_by_session.get(session_id or "__default__", False) or self._is_interrupted_turn(ctx):
-            return
-
-        session_traj = trajectory or self._manager.trajectory_hub.get_view(
-            scope_key, TrajectoryViewKind.SESSION_WINDOW
-        )
-        invoke_traj = self._manager.trajectory_hub.get_view(
-            scope_key, TrajectoryViewKind.INVOKE_LOCAL
-        )
-        summary = self._manager.trajectory_hub.extract_turn_summary(
-            ctx,
-            scope_key=scope_key,
-            session_id=session_id,
-            session_trajectory=session_traj,
-            invoke_trajectory=invoke_traj,
-        )
-        enabled_modules = self._manager.list_modules(enabled_only=True)
-        for module in enabled_modules:
-            try:
-                await module.on_turn_completed(summary)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "[UnifiedEvolutionRail] after_invoke on_turn_completed failed for module=%s: %s",
-                    module.module_id,
-                    exc,
-                    exc_info=True,
-                )
-        if summary.is_follow_up or summary.run_kind in {"background", "heartbeat", "cron"}:
-            for module in enabled_modules:
-                module.on_blocked_turn(summary)
-            return
-        await self._manager.notify_maintenance_tick(
-            summary,
-            session=getattr(ctx, "session", None),
-        )
 
     @staticmethod
     def _is_background_run(ctx: AgentCallbackContext) -> bool:
@@ -659,11 +672,13 @@ class UnifiedEvolutionRail(EvolutionRail):
         *,
         session_id: str,
         reasons: tuple[str, ...],
+        warn_if_missing_controller: bool = True,
     ) -> bool:
         agent = getattr(ctx, "agent", None)
         controller = getattr(agent, "_loop_controller", None)
         if controller is None:
-            logger.warning(
+            log_fn = logger.warning if warn_if_missing_controller else logger.debug
+            log_fn(
                 "[UnifiedEvolutionRail] fallback follow-up dropped: no TaskLoopController (session_id=%s)",
                 session_id,
             )

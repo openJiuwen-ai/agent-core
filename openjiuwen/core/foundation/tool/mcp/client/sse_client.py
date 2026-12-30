@@ -419,8 +419,8 @@ class SseClient(McpClient):
             raise RuntimeError("Not connected to SSE server")
 
         try:
-            tools_response = await asyncio.wait_for(
-                self._session.list_tools(), timeout=self._resolve_timeout(timeout)
+            tools = await asyncio.wait_for(
+                self._list_all_tools(self._session), timeout=self._resolve_timeout(timeout)
             )
             tools_list = [
                 McpToolCard(
@@ -430,7 +430,7 @@ class SseClient(McpClient):
                     input_params=getattr(tool, "inputSchema", {}),
                     annotations=mcp_tool_annotations(tool),
                 )
-                for tool in tools_response.tools
+                for tool in tools
             ]
             logger.info("[SseClient] Retrieved %d tools from SSE server", len(tools_list))
             return tools_list

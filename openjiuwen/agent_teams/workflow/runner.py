@@ -261,6 +261,7 @@ async def run_swarmflow(
     team_backend: Any = None,
     expert_specs: Mapping[str, Any] | None = None,
     expert_loader: Any = None,
+    agent_group_name: str | None = None,
 ) -> Any:
     """Execute a swarmflow script with real LLM workers.
 
@@ -361,6 +362,7 @@ async def run_swarmflow(
         team_backend=team_backend,
         expert_specs=expert_specs,
         expert_loader=expert_loader,
+        agent_group_name=agent_group_name,
     )
     if on_backend_ready is not None:
         on_backend_ready(backend)

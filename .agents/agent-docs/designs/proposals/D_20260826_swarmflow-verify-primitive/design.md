@@ -347,7 +347,9 @@ for rnd in range(3):                    # 返工循环由脚本负责
 
 ## 13. 参考与关联设计
 
-- [SDD-0015](proposals/SDD-0015-agent-team-scheduled-dispatch/design.md)（agent-team-scheduled-dispatch）——调度模式，本设计的判定语义与 reviewer 提示词的来源。
+- [F_86_swarmflow-verify-primitive](../../../feature-impl/F_20260826_swarmflow-verify-primitive.md)
+- [F_100_swarmflow-verify-fork-progress-events](../../../feature-impl/F_20260918_swarmflow-verify-fork-progress-events.md) 补充了 verify 与 fork 的进度事件。
+- [SDD-0015](../D_20260820_agent-team-scheduled-dispatch/design.md)（agent-team-scheduled-dispatch）——调度模式，本设计的判定语义与 reviewer 提示词的来源。
 - `openjiuwen/agent_teams/agent/scheduling/verdict.py`（`settle_review_tally`）
 - `openjiuwen/agent_teams/workflow/engine/primitives.py`（原语宿主）
 - `openjiuwen/agent_teams/prompts/{cn,en}/reviewer_{verifier,inspector,challenger}.md` 与 `reviewer_dims_for_inspector.md`

@@ -95,6 +95,8 @@ _PROMPT_ATTACHMENT_HISTORY_DELTA = "delta"
 _SYSTEM_ATTACHMENT_ROLE_PROVIDERS = frozenset({"bailian", "dashscope"})
 _SYSTEM_ATTACHMENT_ROLE_ENDPOINT_PROFILES = frozenset({"bailian", "dashscope"})
 _ANTHROPIC_API_MODES = frozenset({"anthropic", "anthropic-messages", "messages"})
+# Responses mode merges every system message into the top-level ``instructions``.
+_RESPONSES_API_MODES = frozenset({"responses"})
 _GENERIC_ENDPOINT_PROFILES = frozenset({"", "openai", "openai-compatible"})
 
 
@@ -209,7 +211,7 @@ def _uses_system_attachment_role(model_client_config: Any) -> bool:
     endpoint_profile = _normalized_config_value(_config_value(model_client_config, "endpoint_profile"))
     api_mode = _normalized_config_value(_config_value(model_client_config, "api_mode"))
 
-    if provider == "anthropic" or api_mode in _ANTHROPIC_API_MODES:
+    if provider == "anthropic" or api_mode in _ANTHROPIC_API_MODES or api_mode in _RESPONSES_API_MODES:
         return False
 
     backend = endpoint_profile
@@ -803,7 +805,8 @@ class PromptAttachmentManager:
         user messages and the positions of active attachments remain unchanged.
         Native Anthropic routes keep the persisted ``UserMessage`` because
         their client moves ``SystemMessage`` content to the top-level system
-        field.
+        field. Responses-mode routes keep it too: their client merges
+        ``SystemMessage`` content into the top-level ``instructions``.
         """
 
         use_system_role = _uses_system_attachment_role(model_client_config)

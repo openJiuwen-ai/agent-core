@@ -162,7 +162,7 @@ Team 模式下，模型可见的长文本与成员工作区状态散落在四处
 | B 类 overlay（块 A） | `tools/team.py` `TeamBackend` | `_overlay_member` / `get_team_info` 用 cache 覆盖 DB 裸值 |
 | 装配接线（块 A） | `agent/agent_configurator.py` | `_attach_workspace_cache`（build 前）+ `_assemble_member_workspace`（build 后） |
 | 失效接线（块 A） | `runtime/manager.py` + `agent/team_agent.py` | `finalize` pause 路径 → `invalidate_workspace_cache` → `cache.invalidate` |
-| `SessionFileStore`（块 B） | `team_workspace/session_file_store.py` | 正文原子落盘、按 `FileAddress` 推导路径读取（越界校验）、session 清理 |
+| [`SessionFileStore`（块 B）](../../../feature-impl/F_20260813_session-file-data-store.md) | `team_workspace/session_file_store.py` | 正文原子落盘、按 `FileAddress` 推导路径读取（越界校验）、session 清理 |
 | DAO 解引用（块 B） | `tools/database/message_dao.py` / `task_dao.py` | 写路径 `put` 存占位符；读路径仅 `content == "#file#"` 才 `get` |
 | schema（块 A / 块 C） | `schema/blueprint.py` + `schema/team.py` | `evolution_enabled: bool = True`；`member_workspace_prefix: bool = True` |
 
@@ -1151,7 +1151,7 @@ clean_team(team_name)
 ### 链接
 
 - 实现位于 agent-core 仓 `openjiuwen/agent_teams/team_workspace/`。
-- 关键提交：`b26e3440`（evolvable workspace 核心：assembly/layout/lazy cache/wiring）、`c0be8ef4`（UT）、`799ab3cf`（feature/spec 文档 F_82/S_24）、`4d5372db`（dead prefix switch 清理、team_logger、Any 清理）、`c1291da56`（session file data store feature/spec）、`d35c5321c`（session file store placeholder round-trip UT）、`aa56c3ca8`（bind-time session DDL 写锁）。
+- 关键提交：`b26e3440`（evolvable workspace 核心：assembly/layout/lazy cache/wiring）、`c0be8ef4`（UT）、`799ab3cf`（feature/spec 文档 F_82/S_24）、`4d5372db`（dead prefix switch 清理、team_logger、Any 清理）、`c1291da56`（session file data store feature/spec）、`d35c5321c`（session file store placeholder round-trip UT）、`aa56c3ca8`（[bind-time session DDL 写锁](../../../feature-impl/F_20260819_session-ddl-under-write-lock.md)）。
 - UT 入口：`tests/unit_tests/agent_teams/team_workspace/test_{frontmatter,layout,workspace_store,workspace_cache,workspace_assembler,session_file_store}.py`。
 - ST 入口：`tests/system_tests/agent_swarm/agent_team_evolvable_*_st.py`。
 
@@ -1163,4 +1163,4 @@ clean_team(team_name)
 ## 13. 参考与关联设计
 
 - **关联**：SDD-0002（swarmflow 有状态 session 与人机）、SDD-0003（swarmflow 中断恢复与持久状态）——`RESUME_FROM_PAUSE` 复用 agent 是演进生效的关键链路。
-- **外部**：agent-core `docs/features/F_82_evolvable-workspace.md`、`docs/specs/S_24_evolvable-workspace.md`；analysis `design-v5/` 三块设计（`10-block-c-topology.md`、`20-block-a-prompt-tool.md`、`30-block-b-file-data-store.md`）、`212d-current-state-and-questions.md`。
+- **外部**：agent-core [`docs/features/F_82_evolvable-workspace.md`](../../../feature-impl/F_20260824_evolvable-workspace.md)、`docs/specs/S_24_evolvable-workspace.md`；analysis `design-v5/` 三块设计（`10-block-c-topology.md`、`20-block-a-prompt-tool.md`、`30-block-b-file-data-store.md`）、`212d-current-state-and-questions.md`。

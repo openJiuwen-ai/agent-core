@@ -1,5 +1,6 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+import inspect
 import json
 from pathlib import Path
 from collections import defaultdict
@@ -116,19 +117,19 @@ class OpenApiClient(McpClient):
             http_tags: set[str],
             timeout: float,
     ):
-        from fastmcp.utilities.openapi import (
-            extract_output_schema_from_responses,
-            format_simple_description,
-        )
-        from fastmcp.server.openapi import OpenAPITool
-        
-        tool_instruction = format_simple_description(
-            request_body=http_route.request_body,
+        from fastmcp.utilities.openapi import extract_output_schema_from_responses
+        try:
+            from fastmcp.server.providers.openapi import OpenAPITool
+        except ImportError:
+            from fastmcp.server.openapi import OpenAPITool
+
+        tool_instruction = self._format_simple_description(
             base_description=(http_route.description or
                               http_route.summary or
                               f"Executes {http_route.method} {http_route.path}"
                               ),
             parameters=http_route.parameters,
+            request_body=http_route.request_body,
         )
 
         output_schema = extract_output_schema_from_responses(
@@ -138,8 +139,7 @@ class OpenApiClient(McpClient):
         )
 
         generated_name = self._get_unique_name(original_name)
-
-        openapi_tool = OpenAPITool(
+        tool_kwargs = dict(
             name=generated_name,
             route=http_route,
             client=self._client,
@@ -148,11 +148,68 @@ class OpenApiClient(McpClient):
             parameters=http_route.flat_param_schema,
             output_schema=output_schema,
             tags=set(http_route.tags or []) | http_tags,
-            timeout=timeout,
         )
+        if "timeout" in inspect.signature(OpenAPITool.__init__).parameters:
+            tool_kwargs["timeout"] = timeout
+        openapi_tool = OpenAPITool(**tool_kwargs)
 
         # add tool to tool_manager
         self._tool_manager.tools[generated_name] = openapi_tool
+
+    @staticmethod
+    def _request_body_schema(request_body: Any) -> Optional[Dict[str, Any]]:
+        content_schema = getattr(request_body, "content_schema", None)
+        if content_schema is None:
+            content_schema = getattr(request_body, "body_schema", None)
+        if isinstance(content_schema, dict):
+            if "application/json" in content_schema:
+                return content_schema["application/json"]
+            if "properties" in content_schema or "type" in content_schema:
+                return content_schema
+            for schema in content_schema.values():
+                if isinstance(schema, dict):
+                    return schema
+        return None
+
+    @staticmethod
+    def _format_simple_description(
+            base_description: str,
+            parameters: Optional[List[Any]] = None,
+            request_body: Any = None,
+    ) -> str:
+        """Build a concise tool description with path and request-body field notes."""
+        desc_parts = [base_description]
+        path_params = []
+        for param in parameters or []:
+            if getattr(param, "location", None) == "path" and getattr(param, "description", None):
+                path_params.append(param)
+        if path_params:
+            desc_parts.append("\n\n**Path Parameters:**")
+            for param in path_params:
+                desc_parts.append(f"\n- **{param.name}**: {param.description}")
+        if request_body is not None:
+            body_description = getattr(request_body, "description", None)
+            body_schema = OpenApiClient._request_body_schema(request_body)
+            properties = body_schema.get("properties") if isinstance(body_schema, dict) else None
+            if body_description or isinstance(properties, dict):
+                desc_parts.append("\n\n**Request Body:**")
+                if body_description:
+                    body_required = " (Required)" if getattr(request_body, "required", False) else ""
+                    desc_parts.append(f"\n{body_description}{body_required}")
+                if isinstance(properties, dict):
+                    required_names = set(body_schema.get("required") or [])
+                    for prop_name, prop_schema in properties.items():
+                        if not isinstance(prop_schema, dict):
+                            continue
+                        qualifiers = ["Required" if prop_name in required_names else "Optional"]
+                        prop_type = prop_schema.get("type")
+                        if isinstance(prop_type, str) and prop_type:
+                            qualifiers.append(prop_type)
+                        marker = f" ({', '.join(qualifiers)})"
+                        prop_description = prop_schema.get("description")
+                        suffix = f": {prop_description}" if prop_description else ""
+                        desc_parts.append(f"\n- **{prop_name}**{marker}{suffix}")
+        return "\n".join(desc_parts)
 
     async def connect(self, *, timeout: float = NO_TIMEOUT) -> bool:
         from fastmcp.utilities.openapi.director import RequestDirector

@@ -25,6 +25,7 @@ from openjiuwen.core.foundation.store.vector_fields.milvus_fields import MilvusA
 from openjiuwen.core.retrieval.common.config import VectorStoreConfig
 from openjiuwen.core.retrieval.common.retrieval_result import SearchResult
 from openjiuwen.core.retrieval.utils.common import create_milvus_alias
+from openjiuwen.core.retrieval.utils.filter_expr import build_milvus_filter_expr
 from openjiuwen.core.retrieval.utils.fusion import rrf_fusion
 from openjiuwen.core.retrieval.vector_store.base import VectorStore
 
@@ -213,14 +214,7 @@ class MilvusVectorStore(VectorStore):
         # Build filter expression
         filter_expr = None
         if isinstance(filters, dict):
-            filter_parts = []
-            for key, value in filters.items():
-                if isinstance(value, str):
-                    filter_parts.append(f"{key} == {QueryExpr.sanitize_str(value)}")
-                else:
-                    filter_parts.append(f"{key} == {value}")
-            if filter_parts:
-                filter_expr = " && ".join(filter_parts)
+            filter_expr = build_milvus_filter_expr(filters) or None
         elif isinstance(filters, QueryExpr):
             filter_expr = filters.to_expr("milvus")
 
@@ -254,14 +248,7 @@ class MilvusVectorStore(VectorStore):
         # Build filter expression
         filter_expr = None
         if isinstance(filters, dict):
-            filter_parts = []
-            for key, value in filters.items():
-                if isinstance(value, str):
-                    filter_parts.append(f"{key} == {QueryExpr.sanitize_str(value)}")
-                else:
-                    filter_parts.append(f"{key} == {value}")
-            if filter_parts:
-                filter_expr = " && ".join(filter_parts)
+            filter_expr = build_milvus_filter_expr(filters) or None
         elif isinstance(filters, QueryExpr):
             filter_expr = filters.to_expr("milvus")
 
@@ -301,14 +288,7 @@ class MilvusVectorStore(VectorStore):
         # Build filter expression
         filter_expr = None
         if isinstance(filters, dict):
-            filter_parts = []
-            for key, value in filters.items():
-                if isinstance(value, str):
-                    filter_parts.append(f"{key} == {QueryExpr.sanitize_str(value)}")
-                else:
-                    filter_parts.append(f"{key} == {value}")
-            if filter_parts:
-                filter_expr = " && ".join(filter_parts)
+            filter_expr = build_milvus_filter_expr(filters) or None
         elif isinstance(filters, QueryExpr):
             filter_expr = filters.to_expr("milvus")
 

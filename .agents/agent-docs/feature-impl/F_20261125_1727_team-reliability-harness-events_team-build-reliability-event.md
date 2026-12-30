@@ -52,7 +52,7 @@ migration_sha256: ae1d065cda3decd706d513d7955d75d6cf253a9afc93982fb776e981cc5d42
 ## 背景
 
 Team 扩展机制已交付 `team.monitor_event` / `team.build_policy` / Ops 查询
-（[F_100](../features/agent_teams/F_100_team-extension-wiring.md)）。成员构建链上
+（[F_100](F_20261024_team-extension-mechanism_team-extension-wiring.md)）。成员构建链上
 "可靠性检测器集合"是最后一个纯配置驱动的环节：`build_member_detectors(config.detectors)`
 一比一映射配置，没有扩展点。本特性把它变成事件：`team.build_reliability`。
 

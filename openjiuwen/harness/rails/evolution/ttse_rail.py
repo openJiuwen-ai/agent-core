@@ -28,10 +28,11 @@ import asyncio
 import json
 import os
 import re
+from collections import OrderedDict
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Collection, List, Optional, Sequence, Tuple
+from typing import Any, Collection, List, Mapping, Optional, Sequence, Tuple
 
 from openjiuwen.agent_evolving.trajectory.messages import (
     DEFAULT_EVOLUTION_MESSAGE_FIELDS,
@@ -43,6 +44,8 @@ from openjiuwen.core.common.background_tasks import BackgroundTask
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.memory.lite.embeddings import EmbeddingProvider
+from openjiuwen.core.session import InteractiveInput
+from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
 from openjiuwen.core.single_agent.prompts.builder import PromptSection
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
 from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentKind
@@ -92,7 +95,7 @@ from openjiuwen.agent_evolving.ttse.success import (
     SuccessDetector,
     SuccessOutcome,
 )
-from openjiuwen.agent_evolving.ttse.trajectory_adapter import count_tool_calls
+from openjiuwen.agent_evolving.ttse.trajectory_adapter import count_tool_calls, extract_final_reply
 
 _TTSE_CATALOG_SECTION = "ttse_catalog"
 _TTSE_CATALOG_PRIORITY = 200
@@ -188,6 +191,10 @@ class TTSERail(EvolutionRail):
         self._review_non_followup_count = 0
         self._skip_review_count_this_invoke = False
         self._last_real_task_query = ""
+        self._max_tracked_sessions = 256
+        self._pending_commit_sessions: OrderedDict[str, bool] = OrderedDict()
+        self._invoke_is_followup_by_session: OrderedDict[str, bool] = OrderedDict()
+        self._last_completed_turn_by_session: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._commit_tools: list = []
         resolved = embedding if embedding is not None else self._ttse_config.embedding
         self._ttse_config.embedding = resolved
@@ -245,6 +252,9 @@ class TTSERail(EvolutionRail):
             builder.remove_section(SectionName.TTSE_REVIEW_PROTOCOL)
         self._agent = None
         self._attachment_manager = None
+        self._pending_commit_sessions.clear()
+        self._invoke_is_followup_by_session.clear()
+        self._last_completed_turn_by_session.clear()
         super().uninit(agent)
 
     @property
@@ -314,6 +324,9 @@ class TTSERail(EvolutionRail):
         self._close_waiters.clear()
         self._bg_tasks.clear()
         self._dream_task = None
+        self._pending_commit_sessions.clear()
+        self._invoke_is_followup_by_session.clear()
+        self._last_completed_turn_by_session.clear()
         await self.clear_catalog()
 
     def update_llm(self, llm: Model, model: str) -> None:
@@ -404,16 +417,101 @@ class TTSERail(EvolutionRail):
     # Evolution: FACT/meta-TIP induction
     # ------------------------------------------------------------------
 
+    def _set_bounded(self, store: OrderedDict[str, Any], key: str, value: Any) -> None:
+        store[key] = value
+        store.move_to_end(key)
+        while len(store) > self._max_tracked_sessions:
+            store.popitem(last=False)
+
+    def _resolve_session_key(
+        self,
+        ctx: Optional[AgentCallbackContext] = None,
+        capture: Any = None,
+    ) -> str:
+        if capture is not None and getattr(capture, "session_id", None):
+            return str(capture.session_id)
+        sid = self._catalog_session_id(ctx) if ctx is not None else None
+        if sid:
+            return str(sid)
+        inputs = getattr(ctx, "inputs", None) if ctx is not None else None
+        cid = getattr(inputs, "conversation_id", None)
+        if cid:
+            return str(cid)
+        return "__default__"
+
+    @staticmethod
+    def _is_interrupted_turn(ctx: Optional[AgentCallbackContext]) -> bool:
+        if ctx is None:
+            return False
+        inputs = getattr(ctx, "inputs", None)
+        result = getattr(inputs, "result", None)
+        if isinstance(result, Mapping) and str(result.get("result_type") or "").lower() == "interrupt":
+            return True
+        session = getattr(ctx, "session", None)
+        get_state = getattr(session, "get_state", None)
+        if callable(get_state):
+            try:
+                if get_state(INTERRUPTION_KEY) is not None:
+                    return True
+            except Exception:
+                logger.debug("[TTSERail] failed to inspect session interruption state", exc_info=True)
+        return False
+
+    @classmethod
+    def _is_followup_ctx(cls, ctx: Optional[AgentCallbackContext], raw_query: Any = None) -> bool:
+        if isinstance(raw_query, str) and cls._is_review_followup_text(raw_query):
+            return True
+        if ctx is None:
+            return False
+        inputs = getattr(ctx, "inputs", None)
+        if bool(getattr(inputs, "is_follow_up", False)):
+            return True
+        extra = getattr(ctx, "extra", None) or {}
+        return bool(extra.get("is_follow_up", False))
+
+    @classmethod
+    def _messages_end_with_followup(cls, messages: Sequence[Any]) -> bool:
+        for msg in reversed(messages or ()):
+            role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+            if role != "user":
+                continue
+            content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")
+            return cls._is_review_followup_text(str(content or ""))
+        return False
+
+    async def _dispatch_prepared_evolution(
+        self,
+        prepared: _TTSEPreparedEvolutionInput,
+        *,
+        task_name: str = "ttse-commit",
+    ) -> None:
+        if self._async_evolution:
+            task = asyncio.create_task(self._safe_run_evolution(prepared), name=task_name)
+            self._bg_tasks.add(BackgroundTask.from_asyncio_task(task, group="evolution"))
+            self._bg_tasks = {item for item in self._bg_tasks if not item.done()}
+        else:
+            await self._safe_run_evolution(prepared)
+
     async def _on_before_invoke(self, ctx: AgentCallbackContext) -> None:
         """Drop prior-round spans so detect/induce see only this invoke."""
-        self._skip_review_count_this_invoke = False
-        query = self._extract_query(ctx)
-        if query and not self._is_review_followup_text(query):
-            self._last_real_task_query = query
         capture = self._current_capture()
+        session_key = self._resolve_session_key(ctx, capture=capture)
+        raw_query = getattr(getattr(ctx, "inputs", None), "query", None)
+        is_interrupt_resume = isinstance(raw_query, InteractiveInput) or (
+            isinstance(raw_query, str) and self._is_interactive_input_repr(raw_query)
+        )
+        is_followup = self._is_followup_ctx(ctx, raw_query)
+        if not is_interrupt_resume:
+            self._skip_review_count_this_invoke = False
+            self._pending_commit_sessions.pop(session_key, None)
+            self._set_bounded(self._invoke_is_followup_by_session, session_key, is_followup)
+        query = self._extract_query(ctx)
+        if query and not self._is_system_injected_user_text(query):
+            self._last_real_task_query = query
         if capture is not None:
             capture.background = self._is_background_run(ctx)
-        self._reset_current_scope()
+        if not is_interrupt_resume:
+            self._reset_current_scope()
 
     @staticmethod
     def _trajectory_to_messages(
@@ -484,13 +582,17 @@ class TTSERail(EvolutionRail):
 
         messages = list(prepared.messages)
         capabilities = ""
-        agent = getattr(ctx, "agent", None)
+        agent = getattr(ctx, "agent", None) or self._agent
         try:
             capabilities = await render_capabilities(agent)
         except Exception as exc:  # noqa: BLE001 - never block prepare
             logger.warning("[TTSERail] capability enumeration failed: %s", exc)
 
-        task_query = self._extract_query(ctx)
+        task_query = (
+            self._extract_query(ctx)
+            or self._real_user_task_query(messages)
+            or self._last_real_task_query
+        )
         return _TTSEPreparedEvolutionInput(
             trajectory=prepared.trajectory,
             messages=tuple(deepcopy(messages)),
@@ -574,8 +676,36 @@ class TTSERail(EvolutionRail):
             )
         return None
 
+    async def _render_commit_capabilities(self, ctx: Optional[AgentCallbackContext] = None) -> str:
+        agent = self._agent or (getattr(ctx, "agent", None) if ctx is not None else None)
+        if agent is None:
+            return ""
+        try:
+            return await render_capabilities(agent)
+        except Exception as exc:  # noqa: BLE001 - never block the commit
+            logger.warning("[TTSERail] capability enumeration failed: %s", exc)
+            return ""
+
+    async def _dispatch_cached_turn_commit(
+        self,
+        cached: dict[str, Any],
+        ctx: Optional[AgentCallbackContext] = None,
+    ) -> dict:
+        capabilities = await self._render_commit_capabilities(ctx)
+        prepared = _TTSEPreparedEvolutionInput(
+            trajectory=cached["trajectory"],
+            messages=tuple(deepcopy(cached["messages"])),
+            skill_name="ttse",
+            ttse_capabilities=capabilities,
+            ttse_task_query=str(cached.get("ttse_task_query") or self._last_real_task_query),
+            ttse_invoke_tool_calls=int(cached.get("ttse_invoke_tool_calls") or 0),
+        )
+        self._skip_review_count_this_invoke = True
+        await self._dispatch_prepared_evolution(prepared, task_name="ttse-commit")
+        return {"success": True, "status": "started"}
+
     async def commit_current_invoke(self, ctx: Optional[AgentCallbackContext] = None) -> dict:
-        """Freeze the active invoke and write FACT/TIP without asking the user."""
+        """Freeze the active invoke (or defer until after_invoke) and write FACT/TIP."""
         if self._closing or not self._ttse_config.evolve_enabled:
             return {"success": False, "status": "skipped"}
         capture = self._capture_for_commit(ctx)
@@ -585,6 +715,17 @@ class TTSERail(EvolutionRail):
         if getattr(capture, "background", False):
             logger.info("[TTSERail] commit skipped: background run")
             return {"success": False, "status": "skipped"}
+
+        session_key = self._resolve_session_key(ctx, capture=capture)
+        is_followup = self._invoke_is_followup_by_session.get(session_key, False)
+        if is_followup and session_key in self._last_completed_turn_by_session:
+            cached = self._last_completed_turn_by_session.pop(session_key)
+            logger.info(
+                "[TTSERail] follow-up commit using cached completed turn session_id=%s",
+                session_key,
+            )
+            return await self._dispatch_cached_turn_commit(cached, ctx=ctx)
+
         trajectory = self.get_trajectory(
             session_id=capture.session_id,
             member_id=capture.member_id,
@@ -594,13 +735,29 @@ class TTSERail(EvolutionRail):
             logger.warning("[TTSERail] commit skipped: trajectory window is empty")
             return {"success": False, "status": "skipped"}
         messages = self._trajectory_to_messages(trajectory)
-        agent = self._agent
-        capabilities = ""
-        if agent is not None:
-            try:
-                capabilities = await render_capabilities(agent)
-            except Exception as exc:  # noqa: BLE001 - never block the commit
-                logger.warning("[TTSERail] capability enumeration failed: %s", exc)
+        if not is_followup and self._messages_end_with_followup(messages):
+            is_followup = True
+            if session_key in self._last_completed_turn_by_session:
+                cached = self._last_completed_turn_by_session.pop(session_key)
+                logger.info(
+                    "[TTSERail] follow-up commit using cached completed turn session_id=%s",
+                    session_key,
+                )
+                return await self._dispatch_cached_turn_commit(cached, ctx=ctx)
+
+        tool_calls = count_tool_calls(messages)
+        has_final_reply = bool(extract_final_reply(messages))
+        if not is_followup and not has_final_reply and tool_calls > 0:
+            self._set_bounded(self._pending_commit_sessions, session_key, True)
+            self._skip_review_count_this_invoke = True
+            logger.info(
+                "[TTSERail] deferred commit until after_invoke session_id=%s tool_calls=%s",
+                session_key,
+                tool_calls,
+            )
+            return {"success": True, "status": "scheduled"}
+
+        capabilities = await self._render_commit_capabilities(ctx)
         query = self._real_user_task_query(messages) or self._last_real_task_query
         prepared = _TTSEPreparedEvolutionInput(
             trajectory=trajectory,
@@ -608,15 +765,10 @@ class TTSERail(EvolutionRail):
             skill_name="ttse",
             ttse_capabilities=capabilities,
             ttse_task_query=query,
-            ttse_invoke_tool_calls=count_tool_calls(messages),
+            ttse_invoke_tool_calls=tool_calls,
         )
         self._skip_review_count_this_invoke = True
-        if self._async_evolution:
-            task = asyncio.create_task(self._safe_run_evolution(prepared), name="ttse-commit")
-            self._bg_tasks.add(BackgroundTask.from_asyncio_task(task, group="evolution"))
-            self._bg_tasks = {item for item in self._bg_tasks if not item.done()}
-        else:
-            await self._safe_run_evolution(prepared)
+        await self._dispatch_prepared_evolution(prepared, task_name="ttse-commit")
         return {"success": True, "status": "started"}
 
     async def _run_ttse_induction(
@@ -1238,9 +1390,15 @@ class TTSERail(EvolutionRail):
         if ctx is None:
             return ""
         inputs = getattr(ctx, "inputs", None)
-        query = getattr(inputs, "query", None) or getattr(inputs, "retrieval_query", None)
-        if query:
-            return str(query)
+        query = getattr(inputs, "query", None)
+        if isinstance(query, InteractiveInput):
+            return ""
+        if isinstance(query, str) and query.strip() and not self._is_system_injected_user_text(query):
+            return query
+        retrieval_query = getattr(inputs, "retrieval_query", None)
+        if isinstance(retrieval_query, str) and retrieval_query.strip():
+            if not self._is_system_injected_user_text(retrieval_query):
+                return retrieval_query
         return self._last_user_text(getattr(inputs, "messages", None))
 
     @staticmethod
@@ -1248,9 +1406,27 @@ class TTSERail(EvolutionRail):
         """True when ``text`` is the runtime-inserted TTSE self-check, not a user task."""
         return TTSE_REVIEW_FOLLOWUP_TAG in str(text or "")
 
+    @staticmethod
+    def _is_interactive_input_repr(text: str) -> bool:
+        stripped = str(text or "").strip()
+        return (
+            stripped.startswith("user_inputs=")
+            and ("raw_inputs=" in stripped or "interrupt_answers=" in stripped)
+        )
+
+    @classmethod
+    def _is_system_injected_user_text(cls, text: str) -> bool:
+        stripped = str(text or "").strip()
+        if not stripped:
+            return True
+        if cls._is_review_followup_text(stripped) or cls._is_interactive_input_repr(stripped):
+            return True
+        lowered = stripped.lower()
+        return lowered.startswith(("<system-reminder>", "<context-attachment>", "<ttse_catalog>"))
+
     @classmethod
     def _real_user_task_query(cls, messages) -> str:
-        """Latest user text that is not the internal review follow-up."""
+        """Latest user text that is not the internal review follow-up or system wrapper."""
         return cls._last_user_text(messages)
 
     @classmethod
@@ -1263,7 +1439,7 @@ class TTSERail(EvolutionRail):
                 continue
             content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")
             text = str(content or "")
-            if text and not cls._is_review_followup_text(text):
+            if text and not cls._is_system_injected_user_text(text):
                 return text
         return ""
 
@@ -1277,16 +1453,68 @@ class TTSERail(EvolutionRail):
         ctx: AgentCallbackContext,
         trajectory: Trajectory | None,
     ) -> None:
-        """Optionally snapshot messages for a later ``ttse-post-score`` step.
+        """Cache completed main-turn snapshots, flush deferred commits, and optionally export bench traj.
 
         ``evolve_enabled=False`` still finalizes the trajectory in the base
         rail. Export is a separate, default-off switch so bench can collect
         messages without growing the bank during the scored run.
         """
         await super()._on_after_invoke(ctx, trajectory)
+        if not self._is_interrupted_turn(ctx):
+            await self._finalize_after_invoke_commit(ctx, trajectory)
         if not getattr(self._ttse_config, "trajectory_export_enabled", False):
             return
         await self._export_trajectory_for_bench(ctx, trajectory)
+
+    async def _finalize_after_invoke_commit(
+        self,
+        ctx: AgentCallbackContext,
+        trajectory: Trajectory | None,
+    ) -> None:
+        capture = self._resolve_capture(ctx=ctx)
+        session_key = self._resolve_session_key(ctx, capture=capture)
+        raw_query = getattr(getattr(ctx, "inputs", None), "query", None)
+        is_followup = self._invoke_is_followup_by_session.pop(session_key, False)
+        if not is_followup and self._is_followup_ctx(ctx, raw_query):
+            is_followup = True
+        pending_commit = self._pending_commit_sessions.pop(session_key, False)
+        is_bg = self._is_background_run(ctx) or bool(getattr(capture, "background", False))
+        if is_bg or trajectory is None:
+            return
+
+        if not is_followup and self._trigger_mode == "review":
+            messages = self._trajectory_to_messages(trajectory)
+            if messages:
+                task_query = (
+                    self._extract_query(ctx)
+                    or self._real_user_task_query(messages)
+                    or self._last_real_task_query
+                )
+                self._set_bounded(
+                    self._last_completed_turn_by_session,
+                    session_key,
+                    {
+                        "trajectory": trajectory,
+                        "messages": tuple(deepcopy(messages)),
+                        "ttse_task_query": task_query,
+                        "ttse_invoke_tool_calls": count_tool_calls(messages),
+                    },
+                )
+
+        if not pending_commit or self._trigger_mode != "review":
+            return
+        if self._closing or not self._ttse_config.evolve_enabled:
+            return
+        prepared = await self._prepare_evolution_input(trajectory, ctx)
+        if prepared is None:
+            return
+        logger.info(
+            "[TTSERail] dispatching deferred commit after_invoke session_id=%s reply_len=%s tool_calls=%s",
+            session_key,
+            len(extract_final_reply(prepared.messages)),
+            prepared.ttse_invoke_tool_calls,
+        )
+        await self._dispatch_prepared_evolution(prepared, task_name="ttse-deferred-commit")
 
     async def _export_trajectory_for_bench(
         self,

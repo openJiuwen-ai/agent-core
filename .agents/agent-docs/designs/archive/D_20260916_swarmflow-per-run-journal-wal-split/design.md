@@ -367,7 +367,7 @@ compaction 约 -120 行，新增路径层 + 读侧种子约 +200 行——净复
 - SDD-0003：中断恢复与崩溃可恢复状态持久化（journal/WAL 基座，本特性的直接前驱）
 - SDD-0008：并发治理（放开多 run 并行——共享文件竞争的引入点）
 - SDD-0012：双层 budget 与 run_id 隔离（run_id 语义与三重检查的定义处）
-- 源仓文档：`F_38` / `F_40`（修订 3/4）/ `F_87` / `S_18`、
+- 源仓文档：[`F_38`](../../../feature-impl/F_20260608_swarmflow-journal-persistence.md) / [`F_40`](../../../feature-impl/F_20260617_swarmflow-journal-wal-and-program-order.md)（修订 3/4）/ [`F_87`](../../../feature-impl/F_20260828_swarmflow-run-id-isolation-and-dual-budget.md) / `S_18`、
   `doc/plan/2026-09/2026-09-15-wal-rolling-aging-design.md`（滚动老化设计）、
   `doc/analysis/2026-09/2026-09-15-swarmflow-wal-journal-per-runid-handoff.md`（交接）、
   `doc/analysis/2026-09/2026-09-15-per-runid-split-pr-review.md`（检视）

@@ -19,7 +19,8 @@
       "max_output_tokens": 256,
       "model": "gpt-test",
       "reasoning": {
-        "effort": "high"
+        "effort": "high",
+        "summary": "auto"
       },
       "store": false,
       "stream": true,

@@ -146,24 +146,24 @@ ReAct 在正常迭代出队前检查 steering 队列和缓冲区。有待处理�
 
 直接实施记录和历史验证证据
 
-- [F_24 时间感知](../../../features/agent_teams/F_24_agent-time-awareness.md)记录时间格式工具和展示的演进。
-- [F_51 外部 CLI 入站 XML](../../../features/agent_teams/F_51_external-cli-inbound-xml-and-tag-notice-relocation.md)记录外部入口复用 XML 渲染和标签说明装配。
-- [F_72 附注嵌套](../../../features/agent_teams/F_72_nested-team-note-inside-annotated-block.md)记录附注层级和相关提示词契约。
+- [F_24 时间感知](../../../feature-impl/F_20260527_agent-time-awareness.md)记录时间格式工具和展示的演进。
+- [F_51 外部 CLI 入站 XML](../../../feature-impl/F_20260706_external-cli-inbound-xml-and-tag-notice-relocation.md)记录外部入口复用 XML 渲染和标签说明装配。
+- [F_72 附注嵌套](../../../feature-impl/F_20260731_nested-team-note-inside-annotated-block.md)记录附注层级和相关提示词契约。
 
-- [F_71 输入批次钩子与看板去重](../../../features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md)记录 follow-up 输入传递、看板分类和角色差异。
-- [F_78 steering 消费配额](../../../features/agent_teams/F_78_steering-batch-quota-hook.md)记录取队列前的配额钩子、默认配额和余量顺序。
+- [F_71 输入批次钩子与看板去重](../../../feature-impl/F_20260731_input-batch-hook-and-superseded-board-drop.md)记录 follow-up 输入传递、看板分类和角色差异。
+- [F_78 steering 消费配额](../../../feature-impl/F_20260811_steering-batch-quota-hook.md)记录取队列前的配额钩子、默认配额和余量顺序。
 - [原 Team 输入批次与消费配额 D](../D_20261110_0110_input-batching/design.md)保留合并前的正文、设计取舍和验证条件。
 
 章节背景
 
-- [F_46「机制 B」](../../../features/agent_teams/F_46_info-layering-attachment-and-inbound-xml.md#机制-b入站消息-xml-化全量)说明入站 XML 的最初做法。
+- [F_46「机制 B」](../../../feature-impl/F_20260625_info-layering-attachment-and-inbound-xml.md#机制-b入站消息-xml-化全量)说明入站 XML 的最初做法。
 - [B_04「决策」中绝对发送时间与当前时间锚点两项](../../../bugfix/agent_teams/B_04_inbound-relative-time-and-mailbox-order.md#决策)说明为何历史消息保留绝对时间，以及各入口如何提供时钟。
 
 后续调整 XML 结构、附注、时间格式或输入消费策略时，按第 6 节的责任和第 8 节的通过条件验证。实际执行证据留在相应 F 或 B。
 
 ### 实施归属补充
 
-- [F_46 Team 入站消息 XML 渲染](../../../features/agent_teams/F_46_info-layering-attachment-and-inbound-xml.md)。记录机制 B，覆盖 `render_inbound` 和附注渲染。
+- [F_46 Team 入站消息 XML 渲染](../../../feature-impl/F_20260625_info-layering-attachment-and-inbound-xml.md)。记录机制 B，覆盖 `render_inbound` 和附注渲染。
 
 当前实现入口 [inbound_render.py](../../../../../openjiuwen/agent_teams/inbound_render.py)。
 

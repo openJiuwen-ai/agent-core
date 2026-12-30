@@ -17,9 +17,12 @@ generated: true
 | [agent-evolving](#module-agent-evolving) |
 | [agent-teams](#module-agent-teams) |
 | [agent_teams](#module-agent_teams) |
+| [agent_teams/agent](#module-agent_teams-agent) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
+| [agent_teams/observability](#module-agent_teams-observability) |
 | [agent_teams/rails](#module-agent_teams-rails) |
+| [agent_teams/runtime](#module-agent_teams-runtime) |
 | [agent_teams/tools](#module-agent_teams-tools) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
 | [context-engine](#module-context-engine) |
@@ -31,9 +34,11 @@ generated: true
 | [core/events](#module-core-events) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/foundation/prompt](#module-core-foundation-prompt) |
 | [core/foundation/store/kv](#module-core-foundation-store-kv) |
 | [core/foundation/tool](#module-core-foundation-tool) |
 | [core/graph](#module-core-graph) |
+| [core/graph/store](#module-core-graph-store) |
 | [core/runner](#module-core-runner) |
 | [core/runner/callback](#module-core-runner-callback) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
@@ -46,10 +51,12 @@ generated: true
 | [extensions](#module-extensions) |
 | [extensions/a2a](#module-extensions-a2a) |
 | [extensions/observability](#module-extensions-observability) |
+| [extensions/sys_operation/sandbox](#module-extensions-sys_operation-sandbox) |
 | [extensions/tracer_otel](#module-extensions-tracer_otel) |
 | [graph/store](#module-graph-store) |
 | [harness](#module-harness) |
 | [harness/moa](#module-harness-moa) |
+| [harness/observability](#module-harness-observability) |
 | [harness/personal_context](#module-harness-personal_context) |
 | [harness/prompts/tools](#module-harness-prompts-tools) |
 | [harness/rails](#module-harness-rails) |
@@ -67,6 +74,7 @@ generated: true
 | [harness/tools/worktree](#module-harness-tools-worktree) |
 | [harness_providers](#module-harness_providers) |
 | [observability](#module-observability) |
+| [sandbox](#module-sandbox) |
 | [session](#module-session) |
 | [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
@@ -90,17 +98,9 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
-| [B_20261220_1542_reassigned-work-claimable](agent_teams/B_20261220_1542_reassigned-work-claimable.md) | B | 执行中任务改派后替补未开工 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
 | [B_20261220_1541_resume-owned-team-work](agent_teams/B_20261220_1541_resume-owned-team-work.md) | B | 团队暂停恢复后原成员未续跑在手任务 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
+| [B_20261220_1542_reassigned-work-claimable](agent_teams/B_20261220_1542_reassigned-work-claimable.md) | B | 执行中任务改派后替补未开工 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
 | [B_20261222_1605_async-task-cancel-swarmflow-idle-deadlock](agent_teams/B_20261222_1605_async-task-cancel-swarmflow-idle-deadlock.md) | B | async_task_cancel 绕过 BackgroundTaskController 取消 swarmflow 导致未发 WORKFLOW_STOPPED、会话永久卡在处理中 | weichenhao | 无独立 D：日常明确缺陷修复，未新增工具或改变公开契约，依据现有 S_18 / S_20 与 BackgroundTaskController 三步终止契约直接进入 jw-dev 修复；宿主侧 jiuwenswarm（WorkflowMonitorHandler + TeamHelpers）核实已支持 WORKFLOW_STOPPED 收敛与释放 held_idle，无需配套改动。关联 issue：jiuwenswarm#8742。 |
-
-<a id="module-agent-teams"></a>
-
-## agent-teams
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 
 <a id="module-agent_teams"></a>
 
@@ -141,12 +141,19 @@ generated: true
 | [B_20261203_2125_external-leader-reply-never-committed](agent_teams/B_20261203_2125_external-leader-reply-never-committed.md) | B | 外部 Leader 的回复没有收尾 answer，宿主不提交最后一段回复 | alan_cheng | 无独立 D：补齐外部 Leader 与原生 Leader 相同的回合收尾输出，协议不变，无需独立设计。 |
 | [B_20261204_0954_verification-off-leader-still-told-about-reviewers](agent_teams/B_20261204_0954_verification-off-leader-still-told-about-reviewers.md) | B | 任务验证关闭后，Leader 与成员的准则和工具描述仍大段讲验证者 | alan_cheng | 无独立 D：沿用既有 capability 槽门控（编辑规则 2：能力关掉时文案跟着消失、gate 与工具同源），新增一个 gate 信号，无需独立设计。 |
 | [B_20261204_1057_external-leader-runs-incompatible-pool-model](agent_teams/B_20261204_1057_external-leader-runs-incompatible-pool-model.md) | B | 三方 harness Leader 拿到协议不兼容的池模型，CLI 报模型不存在 | alan_cheng | 无独立 D：把成员侧既有的 CLI 协议过滤补到 Leader 的模型解析上，模型分配契约不变，无需独立设计。 |
-| [B_20261207_1449_reliability-deferred-build-defects](agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) |
-| [B_20261215_1103_leader-model-error-feedback](agent_teams/B_20261215_1103_leader-model-error-feedback.md) | B | Leader 的模型失败告警反复触发自身调用 | weichenhao | 无独立 D：修复既有可靠性框架的模型失败反馈循环，无独立设计。 |
-| [B_20261215_1713_self-unblocked-direct-notice](agent_teams/B_20261215_1713_self-unblocked-direct-notice.md) | B | 依赖任务解锁后完成者自身收不到任何投递，汇总任务永停 pending（case 0337 trace 证据） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户确认：完成解锁指派自己的任务时经 deliver_input 直达提醒；不动 _filter_self 不变量、不经 mailbox、不做成员 finish 后查板兜底。无独立 D。 |
 | [B_20261207_1449_reliability-deferred-build-defects](agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) |
 | [B_20261211_1651_meeting-mysql-longtext](agent_teams/B_20261211_1651_meeting-mysql-longtext.md) | B | Widen meeting text columns on MySQL and MariaDB | Chu Phan Hien | 无独立 D：Targeted storage fix covered by the existing agent teams schema spec. |
 | [B_20261214_2030_trajectory_window_reclamation](openjiuwen/observability/B_20261214_2030_trajectory_window_reclamation.md) | B | #2691 轨迹窗口驻留与续聊恢复 | zhanglongmin | 无独立 D：本文记录 Core 轨迹窗口回收、续聊协议、OTel 导出过滤和待验证项。 |
+| [B_20261215_1103_leader-model-error-feedback](agent_teams/B_20261215_1103_leader-model-error-feedback.md) | B | Leader 的模型失败告警反复触发自身调用 | weichenhao | 无独立 D：修复既有可靠性框架的模型失败反馈循环，无独立设计。 |
+| [B_20261215_1713_self-unblocked-direct-notice](agent_teams/B_20261215_1713_self-unblocked-direct-notice.md) | B | 依赖任务解锁后完成者自身收不到任何投递，汇总任务永停 pending（case 0337 trace 证据） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户确认：完成解锁指派自己的任务时经 deliver_input 直达提醒；不动 _filter_self 不变量、不经 mailbox、不做成员 finish 后查板兜底。无独立 D。 |
+
+<a id="module-agent_teams-agent"></a>
+
+## agent_teams/agent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-agent_teams-group_chat"></a>
 
@@ -164,6 +171,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261201_1222_steer-settle-race](agent_teams/B_20261201_1222_steer-settle-race.md) | B | steer 晚到撞上回合收尾被滞留共享队列，报数团队永久静止（#7296） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（交接复用 follow-up 准入、pause 不动、PAUSING 一律排队、abort 对称丢弃），无独立 D。队列语义依据见 openjiuwen/agent_teams/harness/AGENTS.md「输入队列」段与 S_18。关联 issue：jiuwenswarm#7296（<https://gitcode.com/openJiuwen/jiuwenswarm/issues/7296>），分析归档于 D:\issues\jiiuwenswarm\7296\analysis.md。 |
 
+<a id="module-agent_teams-observability"></a>
+
+## agent_teams/observability
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
 <a id="module-agent_teams-rails"></a>
 
 ## agent_teams/rails
@@ -171,6 +186,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261221_1642_skill-refresh-shared-subagent-rail](harness/B_20261221_1642_skill-refresh-shared-subagent-rail.md) | B | 子代理共享 SkillUseRail 导致 Skill 刷新失败 | william9200000 | 无独立 D：用户确认跳过独立设计，按现有 create_subagent 的 fork_for_agent 分发做最小修复。 |
+
+<a id="module-agent_teams-runtime"></a>
+
+## agent_teams/runtime
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-agent_teams-tools"></a>
 
@@ -221,6 +244,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_0012_windows-test-env-platform-gating](core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
+| [B_20261224_1659_url-ssrf-reserved-ranges](core_runtime/B_20261224_1659_url-ssrf-reserved-ranges.md) | B | UrlUtils SSRF 内网判定漏掉 169.254.0.0/16 等保留网段，云元数据地址被放行 | fww111 | 无独立 D：常规安全判定补全，沿用既有 _ip_to_long 范围比较实现，无契约变化，无需独立设计。 |
 
 <a id="module-core-context_engine"></a>
 
@@ -247,6 +271,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261214_1715_turn-start-tool-context](harness/B_20261214_1715_turn-start-tool-context.md) | B | turn.start 中的工具直调遗漏本轮 RunContext | zhangyaomaggie | 无独立 D：修复已有 Ops 执行入口的上下文传递，沿用 Events S_01 第 8 节的权限检查契约。 |
+| [B_20261221_1946_extension-tool-call-error-replay](core_runtime/B_20261221_1946_extension-tool-call-error-replay.md) | B | 嵌套扩展 tool.call 失败被重放为 turn.step 的错误 | yangzequ | 无独立 D：问题可由现有事件契约和日志复现，无独立设计文档。 |
 
 <a id="module-core-foundation-llm"></a>
 
@@ -263,6 +288,7 @@ generated: true
 | [B_20261204_1124_affinity-stream-usage](core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
 | [B_20261211_2017_model-stream-cancellation-race](core_runtime/B_20261211_2017_model-stream-cancellation-race.md) | B | 模型流读取在 chunk 就绪与外部取消重叠时丢失取消 | zhanglongmin | 无独立 D：修复现有模型流的外部取消传播，沿用首个输出和空闲超时预算。 |
 | [B_20261216_1309_responses-session-header](core_runtime/B_20261216_1309_responses-session-header.md) | B | Agent runs in Responses mode never sent the session id | AlbertYulius | 无独立 D：No design covers this fix. The bug was found while working on the Responses API (issue #2898), and this fix is separate from that work. |
+| [B_20261224_2015_openai-loop-client-pooling](openjiuwen/core/foundation/llm/B_20261224_2015_openai-loop-client-pooling.md) | B | OpenAI 异步客户端跨事件循环复用 | yangzequ | 无独立 D：修复既有异步 HTTP 连接生命周期与事件循环归属问题，沿用 Responses 的连接身份和循环隔离设计，无独立设计文档。 |
 
 <a id="module-core-foundation-llm-model_clients"></a>
 
@@ -271,6 +297,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-core-foundation-prompt"></a>
+
+## core/foundation/prompt
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261224_1710_prompt-dotted-placeholder](core_runtime/B_20261224_1710_prompt-dotted-placeholder.md) | B | 点号占位符经 PromptAssembler/PromptTemplate.format 渲染抛 FrameworkError 修复 | fww111 | 无独立 D：对既有 PromptAssembler 渲染数据流的小范围实现缺陷修复，对齐 TextableVariable 既有语义，未形成独立设计文档。 |
 
 <a id="module-core-foundation-store-kv"></a>
 
@@ -298,6 +332,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261215_1459_vertex-zero-timeout-contract](core_runtime/B_20261215_1459_vertex-zero-timeout-contract.md) | B | 节点 timeout=0 被判为立即超时，与零值及负值表示不限制超时的契约不一致 | huangyuzhe | 无独立 D：实现向已文档化契约对齐的局部修复，不改变公开契约，无需独立设计。 |
 
+<a id="module-core-graph-store"></a>
+
+## core/graph/store
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261224_1844_restricted-unpickle-event-type](graph-store/B_20261224_1844_restricted-unpickle-event-type.md) | B | 受限反序列化白名单纳入 EventType 修复多工作流中断恢复失败 | fww111 | 无独立 D：明确的白名单缺失修复，无独立设计文档。 |
+
 <a id="module-core-runner"></a>
 
 ## core/runner
@@ -305,6 +347,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261210_0038_agent-stream-mode-selection](harness/B_20261210_0038_agent-stream-mode-selection.md) | B | Agent stream subscriptions returned unselected writer channels | wangjianyu | 无独立 D：Restores the existing native stream subscription contract. |
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-core-runner-callback"></a>
 
@@ -361,6 +404,7 @@ generated: true
 | [B_20261204_1124_affinity-stream-usage](core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
 | [B_20261210_0038_agent-stream-mode-selection](harness/B_20261210_0038_agent-stream-mode-selection.md) | B | Agent stream subscriptions returned unselected writer channels | wangjianyu | 无独立 D：Restores the existing native stream subscription contract. |
 | [B_20261216_1309_responses-session-header](core_runtime/B_20261216_1309_responses-session-header.md) | B | Agent runs in Responses mode never sent the session id | AlbertYulius | 无独立 D：No design covers this fix. The bug was found while working on the Responses API (issue #2898), and this fix is separate from that work. |
+| [B_20261221_1946_extension-tool-call-error-replay](core_runtime/B_20261221_1946_extension-tool-call-error-replay.md) | B | 嵌套扩展 tool.call 失败被重放为 turn.step 的错误 | yangzequ | 无独立 D：问题可由现有事件契约和日志复现，无独立设计文档。 |
 
 <a id="module-core-sys_operation"></a>
 
@@ -371,6 +415,7 @@ generated: true
 | [B_20261104_2054_recovered-context-seed-and-execution-environment](agent_teams/B_20261104_2054_recovered-context-seed-and-execution-environment.md) | B | 冷恢复后成员策略 seed 与执行环境传递修复 | alan_cheng | 无独立 D：无独立 D；修复 F_20261104_1720_tool-execution-environment / F_20261104_1721_session-execution-settings 在冷恢复与远程调用路径上的遗漏。 |
 | [B_20261218_1144_windows-uac-result](harness/B_20261218_1144_windows-uac-result.md) | B | Windows 授权启动与子进程结果混淆 | ShowHsiang | 无独立 D：用户确认按现有工具和权限契约修复，无独立设计。 |
 | [B_20261221_0939_posix-guardian-reaping-sandbox-procfs](core_runtime/B_20261221_0939_posix-guardian-reaping-sandbox-procfs.md) | B | OHOS 平台串未走 procfs 分支致 shell guardian 永不回收、进程配额耗尽 | dufengyang | 无独立 D：针对 _posix_members 平台路由的定向修复（平台串枚举加入 ohos），不改条目级 fail-safe 契约，日常明确修复，无独立设计。 |
+| [B_20261229_1540_git-bash-discovery](core_runtime/B_20261229_1540_git-bash-discovery.md) | B | Windows 上 Git Bash 查找不全且命中 launcher | chenran (L) | 无独立 D：用户确认按现有 shell 执行契约修复，无独立设计。 |
 
 <a id="module-core-workflow"></a>
 
@@ -405,6 +450,15 @@ generated: true
 |---|---|---|---|---|
 | [B_20261102_1120_avatar-child-session-trace-root](agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
 | [B_20261214_2030_trajectory_window_reclamation](openjiuwen/observability/B_20261214_2030_trajectory_window_reclamation.md) | B | #2691 轨迹窗口驻留与续聊恢复 | zhanglongmin | 无独立 D：本文记录 Core 轨迹窗口回收、续聊协议、OTel 导出过滤和待验证项。 |
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
+
+<a id="module-extensions-sys_operation-sandbox"></a>
+
+## extensions/sys_operation/sandbox
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-extensions-tracer_otel"></a>
 
@@ -435,8 +489,6 @@ generated: true
 | [B_20261126_2055_lsp-client-crash-reporting](harness/B_20261126_2055_lsp-client-crash-reporting.md) | B | LSP 客户端 EOF 崩溃不上报、超时请求条目泄漏与 Windows 文件 URI 未编码 | linghb | 无独立 D：对 LSP 客户端通信层的三处确定性缺陷修复，不改变对外契约，无需独立设计。 |
 | [B_20261201_1844_team-memory-background-close](harness/B_20261201_1844_team-memory-background-close.md) | B | 团队收尾与记忆后台写入解耦 | Wang Tao | 无独立 D：按已确认的缺陷修复方案调整 Team 清理，不新增持久化队列或抽取接口。 |
 | [B_20261203_1800_bilingual-persona](harness/B_20261203_1800_bilingual-persona.md) | B | persona / instruction / AGENT 假双语导致英文会话仍注入中文人设 | cursor-agent | 无独立 D：无独立 D；契约修订见 S_13_resources-packages；关联 GitCode |
-| [B_20261214_1715_turn-start-tool-context](harness/B_20261214_1715_turn-start-tool-context.md) | B | turn.start 中的工具直调遗漏本轮 RunContext | zhangyaomaggie | 无独立 D：修复已有 Ops 执行入口的上下文传递，沿用 Events S_01 第 8 节的权限检查契约。 |
-| [B_20261210_0038_agent-stream-mode-selection](harness/B_20261210_0038_agent-stream-mode-selection.md) | B | Agent stream subscriptions returned unselected writer channels | wangjianyu | 无独立 D：Restores the existing native stream subscription contract. |
 | [B_20261208_0104_interrupted-call-unlisted](harness/B_20261208_0104_interrupted-call-unlisted.md) | B | 返回前中断的工具调用从撤销清单中消失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_0123_package-revert-removes-later-install](harness/B_20261208_0123_package-revert-removes-later-install.md) | B | 撤销一次包升级，卸载了之后独立安装的包 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_0220_revert-result-counts-kept-parts-done](harness/B_20261208_0220_revert-result-counts-kept-parts-done.md) | B | 撤销结果把留下的部分算作完成 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
@@ -460,11 +512,15 @@ generated: true
 | [B_20261209_1029_revert-reason-list](harness/B_20261209_1029_revert-reason-list.md) | B | 中文界面里含分号的原因没有翻译，程序输出被误译 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_1037_revert-pip-sources-by-target](harness/B_20261209_1037_revert-pip-sources-by-target.md) | B | pip 自身选项写在 install 前时包源丢失，一条命令装两个环境时包源混用 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_1044_revert-keep-other-session-files](harness/B_20261209_1044_revert-keep-other-session-files.md) | B | 撤销父目录时仍会删掉另一个会话同时写入的文件 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261210_0038_agent-stream-mode-selection](harness/B_20261210_0038_agent-stream-mode-selection.md) | B | Agent stream subscriptions returned unselected writer channels | wangjianyu | 无独立 D：Restores the existing native stream subscription contract. |
 | [B_20261211_1126_extension-hot-load-cancel-rollback](harness/B_20261211_1126_extension-hot-load-cancel-rollback.md) | B | 插件热加载取消后回滚已绑定资源 | liangfuqi | 无独立 D：对现有 S_13 绑定/撤销契约内失败语义的小范围修复，未建立独立 D 文档。 |
+| [B_20261214_1715_turn-start-tool-context](harness/B_20261214_1715_turn-start-tool-context.md) | B | turn.start 中的工具直调遗漏本轮 RunContext | zhangyaomaggie | 无独立 D：修复已有 Ops 执行入口的上下文传递，沿用 Events S_01 第 8 节的权限检查契约。 |
 | [B_20261214_1722_subagent-hot-reload](harness/B_20261214_1722_subagent-hot-reload.md) | B | 子智能体热重载残留旧配置、能力绑定和待登记项 | 聪 | [D-20261204-1106-subagent-catalog-extension](../designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
 | [B_20261214_2030_trajectory_window_reclamation](openjiuwen/observability/B_20261214_2030_trajectory_window_reclamation.md) | B | #2691 轨迹窗口驻留与续聊恢复 | zhanglongmin | 无独立 D：本文记录 Core 轨迹窗口回收、续聊协议、OTel 导出过滤和待验证项。 |
 | [B_20261215_0954_powershell-grep-rg](harness/B_20261215_0954_powershell-grep-rg.md) | B | Windows PowerShell 下 GrepTool 调用 ripgrep 失败 | yangzequ | 无独立 D：明确的 Windows PowerShell 兼容性修复，属于现有 GrepTool 工具契约内的失败语义修正，未建立独立 D 文档。 |
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
+| [B_20261220_1349_skill-frontmatter-fences](harness/B_20261220_1349_skill-frontmatter-fences.md) | B | 已安装的Skill在Harness校验或目录展示中丢失元数据 | yangchunwanwusheng | 无独立 D：修正Harness读取现有SKILL.md格式时的边界判断，沿用安装、校验和目录读取契约。 |
+| [B_20261222_2213_fetch-provider-config-rebuild](harness/personal_context/B_20261222_2213_fetch-provider-config-rebuild.md) | B | Fetch 服务 time_range 热更新不生效 | g_mi | 无独立 D：无独立 D：修复 provider 配置快照不随 time_range 与 max_items_per_run 变化重建的问题，沿用既有 _create_fetch_provider 重建机制，不改 provider 接口契约。 |
 
 <a id="module-harness-moa"></a>
 
@@ -473,6 +529,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-harness-observability"></a>
+
+## harness/observability
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261225_1355_team-turn-root-request-id-adx-identity](agent_teams/B_20261225_1355_team-turn-root-request-id-adx-identity.md) | B | Team 周期 root 复用、请求身份缺失与 ADX 客户端身份传播修复 | yanzidi | 无独立 D：普通缺陷修复；沿用 S_14 与 AC-2/AC-3/AC-4 契约，无独立设计 |
 
 <a id="module-harness-personal_context"></a>
 
@@ -525,7 +589,6 @@ generated: true
 | [B_20261203_0012_windows-test-env-platform-gating](core_runtime/B_20261203_0012_windows-test-env-platform-gating.md) | B | Windows 上四组单测误报：环境变量槽位、子进程探针环境、POSIX-only 特性缺 gating、git 路径分隔符 | linghb | 无独立 D：平台特定测试修复与一处返回值归一，不改变公开契约，无需独立设计。 |
 | [B_20261216_1426_shell-registry-regex-backtracking](harness/B_20261216_1426_shell-registry-regex-backtracking.md) | B | shell_registry_delete 正则嵌套量词导致指数回溯，阻塞权限判定 | liangfuqi | 无独立 D：只修正内置命令行规则的写法，不改权限三态、规则集合、严重度或判定优先级，无独立设计。 |
 | [B_20261216_1530_registry-regex-backtracking](harness/B_20261216_1530_registry-regex-backtracking.md) | B | shell_registry_delete 正则嵌套量词导致指数回溯，阻塞权限判定 | liangfuqi | 无独立 D：只修正内置命令行规则的写法，不改权限三态、规则集合、严重度或判定优先级，无独立设计。 |
-| [B_20261220_1349_skill-frontmatter-fences](harness/B_20261220_1349_skill-frontmatter-fences.md) | B | 已安装的Skill在Harness校验或目录展示中丢失元数据 | yangchunwanwusheng | 无独立 D：修正Harness读取现有SKILL.md格式时的边界判断，沿用安装、校验和目录读取契约。 |
 
 <a id="module-harness-subagents"></a>
 
@@ -575,6 +638,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261130_2336_probe-cards-outside-viewport](harness/B_20261130_2336_probe-cards-outside-viewport.md) | B | browser_probe_cards hides result cards outside the viewport | Kanwal Mehreen | 无独立 D：Local correction to the coverage fields of an existing tool reply; one additive field, no new architecture. |
+| [B_20261228_1020_browser-independent-queries](harness/B_20261228_1020_browser-independent-queries.md) | B | 同一轮内第二个独立浏览器查询被首个已完成任务阻断 | xhyyxl | 无独立 D：按现有工具说明和 S_05 的重复调用、定向纠正规则修复任务查找，保留原输入和返回格式。 |
 
 <a id="module-harness-tools-shell"></a>
 
@@ -591,6 +655,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261102_1733_browser-pr-contract-review](harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
+| [B_20261228_1020_browser-independent-queries](harness/B_20261228_1020_browser-independent-queries.md) | B | 同一轮内第二个独立浏览器查询被首个已完成任务阻断 | xhyyxl | 无独立 D：按现有工具说明和 S_05 的重复调用、定向纠正规则修复任务查找，保留原输入和返回格式。 |
 
 <a id="module-harness-tools-worktree"></a>
 
@@ -616,6 +681,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261212_1248_optional-otlp-exporter](observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
+
+<a id="module-sandbox"></a>
+
+## sandbox
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261228_1730_jiuwenbox-gateway-idle-evict](sandbox/B_20261228_1730_jiuwenbox-gateway-idle-evict.md) | B | 网关 idle 驱逐误删仍在使用的 jiuwenbox 共享沙箱 | hanjiahui | 无独立 D：无独立设计文档。修复方案已在 issue |
 
 <a id="module-session"></a>
 
@@ -650,6 +723,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261221_1957_windows-managed-shell-launcher](core_runtime/B_20261221_1957_windows-managed-shell-launcher.md) | B | Windows 宿主启动器下受管 Shell 无法启动 | Asker9527 | 无独立 D：恢复现有受管 Shell 的进程树回收契约，无独立设计。 |
+| [B_20261229_1135_windows-bash-utf8-encoding](core_runtime/B_20261229_1135_windows-bash-utf8-encoding.md) | B | 中文 Windows 下 Bash 文件写成 GBK 且 UTF-8 输出乱码 | chenran0522 | 无独立 D：恢复本地 Shell 的 UTF-8 文件与输出行为，不改变公开接口，无独立设计。 |
 
 <a id="module-tests-unit_tests-agent-react_agent"></a>
 

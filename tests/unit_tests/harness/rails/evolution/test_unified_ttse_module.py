@@ -939,4 +939,253 @@ async def test_followup_before_invoke_preserves_invoke_local_and_trims_internal_
     await manager.aclose()
 
 
+def _emit_tool_call_llm_span(
+    processor: TrajectorySpanProcessor,
+    *,
+    session_id: str,
+    user_text: str,
+    tool_name: str,
+    span_id: int = 0x1010,
+) -> None:
+    span = SimpleNamespace(
+        name="llm.call",
+        context=SimpleNamespace(trace_id=0x2002, span_id=span_id),
+        parent=None,
+        start_time=1_000_000,
+        end_time=2_000_000,
+        status=SimpleNamespace(status_code=SimpleNamespace(name="OK")),
+        attributes={
+            "gen_ai.conversation.id": session_id,
+            "gen_ai.operation.name": "chat",
+            "openjiuwen.trajectory.record.kind": "inference",
+            "gen_ai.input.messages": json.dumps([{"role": "user", "content": user_text}]),
+            "gen_ai.output.messages": json.dumps(
+                [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"call_{span_id}",
+                                "name": tool_name,
+                                "arguments": "{}",
+                            }
+                        ],
+                    }
+                ]
+            ),
+        },
+    )
+    processor.on_end(span)
+
+
+@pytest.mark.asyncio
+async def test_ttse_mid_turn_commit_defers_until_turn_completion_with_final_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Mid-turn commit_ttse_induction defers until turn completion so judge sees full final_reply."""
+    from openjiuwen.agent_evolving.ttse.trajectory_adapter import extract_final_reply
+
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    store_path = str(tmp_path / "bank_defer.json")
+    seen_detects: list[dict[str, object]] = []
+
+    class _RecordingDetector(SuccessDetector):
+        async def detect(self, trajectory, messages, *, ctx=None, snapshot=None) -> SuccessOutcome:
+            del trajectory, ctx
+            reply = extract_final_reply(messages)
+            seen_detects.append(
+                {
+                    "reply": reply,
+                    "query": (snapshot or {}).get("ttse_task_query"),
+                    "commit_reason": (snapshot or {}).get("ttse_commit_reason"),
+                }
+            )
+            return SuccessOutcome(
+                outcome="success" if reply else "fail",
+                score=1.0 if reply else 0.0,
+                reason="recorded",
+            )
+
+    async def _fake_induce(**kwargs):
+        return (["CRM CSV uses semicolon delimiter"], [])
+
+    async def _fake_classify(**kwargs):
+        return {text: "environment" for text, _ in kwargs["items"]}
+
+    monkeypatch.setattr(ttse_module_impl, "induce", _fake_induce)
+    monkeypatch.setattr(ttse_module_impl, "classify_rules", _fake_classify)
+
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=store_path, evolve_enabled=True, inject_enabled=True),
+        success_detector=_RecordingDetector(),
+        review_interval=1,
+        async_evolution=False,
+        language="cn",
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+
+    session = _DummySession("sess-defer-work")
+    invoke_ctx = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(conversation_id="sess-defer-work", query="检查 CRM CSV 分隔符"),
+    )
+    await unified_rail.before_invoke(invoke_ctx)
+    _emit_tool_call_llm_span(
+        processor,
+        session_id="sess-defer-work",
+        user_text="检查 CRM CSV 分隔符",
+        tool_name="read_file",
+        span_id=0x1011,
+    )
+    await unified_rail.after_model_call(
+        AgentCallbackContext(agent=agent, session=session, inputs=ModelCallInputs())
+    )
+
+    _, commit_tool = agent.ability_manager.items[TTSE_COMMIT_TOOL_NAME]
+    raw_receipt = await commit_tool.invoke(
+        {},
+        _tool_callback_context=AgentCallbackContext(agent=agent, session=session),
+    )
+    receipt = json.loads(raw_receipt)
+    assert receipt == {"success": True, "status": "scheduled"}
+    assert seen_detects == []
+
+    # Final assistant reply arrives before turn completion.
+    _emit_llm_span(
+        processor,
+        session_id="sess-defer-work",
+        user_text="检查 CRM CSV 分隔符",
+        assistant_text="已完成检查，CRM CSV 使用分号分隔。",
+    )
+    await unified_rail.after_model_call(
+        AgentCallbackContext(agent=agent, session=session, inputs=ModelCallInputs())
+    )
+    await unified_rail._on_after_task_iteration(
+        AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace(result={"output": "Done."})),
+        trajectory=None,
+    )
+
+    assert len(seen_detects) == 1
+    assert seen_detects[0]["query"] == "检查 CRM CSV 分隔符"
+    assert seen_detects[0]["reply"] == "已完成检查，CRM CSV 使用分号分隔。"
+    assert seen_detects[0]["commit_reason"] == "deferred_commit"
+    assert "CRM CSV uses semicolon delimiter" in ttse_mod.ttse_store.facts_texts()
+    assert agent._loop_controller.follow_ups == []
+
+    await unified_rail.after_invoke(invoke_ctx)
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ttse_followup_commit_reuses_cached_completed_main_turn_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """5-turn unified self-check follow-up commit reuses the cached completed main-turn snapshot."""
+    from openjiuwen.agent_evolving.ttse.trajectory_adapter import extract_final_reply
+    from openjiuwen.harness.rails.evolution import UNIFIED_EVOLUTION_FOLLOW_UP_TAG
+
+    processor = TrajectorySpanProcessor()
+    agent = _DummyAgent(language="cn")
+    store_path = str(tmp_path / "bank_followup_cache.json")
+    seen_detects: list[dict[str, object]] = []
+
+    class _RecordingDetector(SuccessDetector):
+        async def detect(self, trajectory, messages, *, ctx=None, snapshot=None) -> SuccessOutcome:
+            del trajectory, ctx
+            seen_detects.append(
+                {
+                    "reply": extract_final_reply(messages),
+                    "query": (snapshot or {}).get("ttse_task_query"),
+                }
+            )
+            return SuccessOutcome(outcome="success", score=1.0, reason="recorded")
+
+    async def _fake_induce(**kwargs):
+        return (["CRM export header is id;name;city"], [])
+
+    async def _fake_classify(**kwargs):
+        return {text: "environment" for text, _ in kwargs["items"]}
+
+    monkeypatch.setattr(ttse_module_impl, "induce", _fake_induce)
+    monkeypatch.setattr(ttse_module_impl, "classify_rules", _fake_classify)
+
+    manager = EvolutionManager(trajectory_span_processor=processor, language="cn")
+    ttse_mod = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=store_path, evolve_enabled=True, inject_enabled=True),
+        success_detector=_RecordingDetector(),
+        review_interval=5,
+        async_evolution=False,
+        language="cn",
+    )
+    await configure_unified_evolution_runtime(agent, manager=manager, modules=[ttse_mod])
+    unified_rail = agent.find_rails_by_type((UnifiedEvolutionRail,))[0]
+
+    session = _DummySession("sess-followup-work")
+    main_ctx = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(conversation_id="sess-followup-work", query="检查导出 CSV 表头"),
+    )
+    await unified_rail.before_invoke(main_ctx)
+    _emit_llm_span(
+        processor,
+        session_id="sess-followup-work",
+        user_text="检查导出 CSV 表头",
+        assistant_text="表头固定为 id;name;city。",
+    )
+    await unified_rail.after_model_call(
+        AgentCallbackContext(agent=agent, session=session, inputs=ModelCallInputs())
+    )
+    await unified_rail._on_after_task_iteration(
+        AgentCallbackContext(agent=agent, session=session, inputs=SimpleNamespace(result={"output": "Done."})),
+        trajectory=None,
+    )
+    await unified_rail.after_invoke(main_ctx)
+    assert seen_detects == []
+
+    # Follow-up round runs and commits using cached main-turn snapshot.
+    followup_query = f"<{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>\ncheck\n</{UNIFIED_EVOLUTION_FOLLOW_UP_TAG}>"
+    followup_ctx = AgentCallbackContext(
+        agent=agent,
+        session=session,
+        inputs=InvokeInputs(conversation_id="sess-followup-work", query=followup_query),
+    )
+    await unified_rail.before_invoke(followup_ctx)
+    _emit_tool_call_llm_span(
+        processor,
+        session_id="sess-followup-work",
+        user_text=followup_query,
+        tool_name=TTSE_COMMIT_TOOL_NAME,
+        span_id=0x1022,
+    )
+    await unified_rail.after_model_call(
+        AgentCallbackContext(agent=agent, session=session, inputs=ModelCallInputs())
+    )
+
+    _, commit_tool = agent.ability_manager.items[TTSE_COMMIT_TOOL_NAME]
+    raw_receipt = await commit_tool.invoke(
+        {},
+        _tool_callback_context=AgentCallbackContext(agent=agent, session=session),
+    )
+    receipt = json.loads(raw_receipt)
+    assert receipt == {"success": True, "status": "completed"}
+    assert len(seen_detects) == 1
+    assert seen_detects[0]["query"] == "检查导出 CSV 表头"
+    assert seen_detects[0]["reply"] == "表头固定为 id;name;city。"
+
+    await unified_rail.after_invoke(followup_ctx)
+    await manager.aclose()
+
+
 

@@ -112,8 +112,7 @@ class LLMAgent(ControllerAgent):
         # Validate controller_type
         if agent_config.controller_type != ControllerType.ReActController:
             raise NotImplementedError(
-                f"LLMAgent requires ReActController, "
-                "got {agent_config.controller_type}"
+                f"LLMAgent requires ReActController, got {agent_config.controller_type}"
             )
 
         # Initialize base class (pass controller)

@@ -74,7 +74,7 @@ history_note: 本篇为既有专题原稿补整理，保留原 stage/status 作�
 
 ## 11. 参考与交接
 
-- 直接实施 [F_100 验证与 Fork 进度事件](../../../features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md)。
+- 直接实施 [F_100 验证与 Fork 进度事件](../../../feature-impl/F_20260918_swarmflow-verify-fork-progress-events.md)。
 
 ### 关联设计补充
 

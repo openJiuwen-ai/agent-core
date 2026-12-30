@@ -324,6 +324,7 @@ class TiktokenCounter(TokenCounter):
                 tool_calls = dict_msg.get("tool_calls")
                 if tool_calls:
                     total += self.count(json.dumps(dict_msg["tool_calls"], ensure_ascii=False), model=model, **kwargs)
+                total += self.count_saved_reasoning(msg, model=model, **kwargs)
         return total + 3
 
     def _count_content_blocks(self, blocks: list, *, model: str = "", **kwargs) -> tuple:

@@ -464,9 +464,9 @@ keyboard binding. Optional focus diagnostics are bounded structural metadata, no
 or executable identities. An outer RPC timeout with no returned steps declares
 step_receipts_available=false; it does not imply that nothing was dispatched or permit replay.
 Dedicated logs append on reopen; changing/disabling their path closes prior owned handlers.
-Use a separate configured path for tests. Rotation remains the host's responsibility.
+Tests can set a separate path with `OPENJIUWEN_BROWSER_AGENT_LOG_FILE`.
 
-- **Dedicated log file** — Browser activity is written to `./logs/browser_agent.log` through the `openjiuwen.browser_agent` logger, keeping it separate from the common application log. Override the path with `OPENJIUWEN_BROWSER_AGENT_LOG_FILE` (a falsy value such as `0`/`off` disables the file), the level with `OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL` (default `INFO`), and mirroring into the common log with `OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON` (default off).
+- `openjiuwen.browser_agent` writes `browser_agent.log` under `log_path` with the default backend's level and rotation settings. `loggers.browser_agent` can override those settings. `OPENJIUWEN_BROWSER_AGENT_LOG_FILE` and `OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL` override the path and level. Set the file variable to `0` or `off` to disable the dedicated file. Set `OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON=1` to mirror records to the common log.
 - **Status telemetry** — When `BROWSER_SUBAGENT_STATUS_LOG` is enabled (default on), compact JSON records tagged `[BROWSER_SUBAGENT]` are emitted for task/model/tool start, end, and exceptions, including per-tool counts, batch step aggregates, and detection of fallbacks from a failed batch to primitive tools. Sensitive values are redacted and URLs are query-stripped.
 
 ---
@@ -485,4 +485,4 @@ Model and provider settings resolve from the `Model` object when it carries a cl
 | Worker sampling | `BROWSER_WORKER_TEMPERATURE` (`0.2`), `BROWSER_WORKER_TOP_P` (`0.1`) |
 | Probe selector cache | `OPENJIUWEN_BROWSER_SELECTOR_CACHE` (`~/.openjiuwen/browser_selector_cache.json`) |
 | File uploads | `BROWSER_UPLOAD_ROOT` (unset: `list_upload_files` reports an error) |
-| Logging | `BROWSER_SUBAGENT_STATUS_LOG` (on), `OPENJIUWEN_BROWSER_AGENT_LOG_FILE` (`./logs/browser_agent.log`), `OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL` (`INFO`), `OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON` (off) |
+| Logging | `BROWSER_SUBAGENT_STATUS_LOG` (on), `OPENJIUWEN_BROWSER_AGENT_LOG_FILE` and `OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL` (inherit the logging configuration), `OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON` (off) |

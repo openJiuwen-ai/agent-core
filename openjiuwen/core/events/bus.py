@@ -18,6 +18,11 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import ValidationError, build_error, raise_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.events.bootstrap import register_builtins
+from openjiuwen.core.events.builtins.event_types.subagent_events import (
+    SUBAGENT_DISPOSE,
+    SUBAGENT_REGISTER,
+    isolate_subagent_handler,
+)
 from openjiuwen.core.events.event_next import EventNext
 from openjiuwen.core.events.ops import EventHandlerOpsBuilder
 from openjiuwen.core.events.protocol import EventHandler
@@ -324,6 +329,8 @@ class ExtensionEventBus:
         # USER handlers are outermost (higher priority), BUILTIN next; the framework
         # keeps registration order within the same priority.
         event_registration = self._events[event_type]
+        if event_type in (SUBAGENT_DISPOSE, SUBAGENT_REGISTER):
+            handler = isolate_subagent_handler(handler, handler_level)
         adapter = self._create_handler_adapter(
             handler_id,
             handler,

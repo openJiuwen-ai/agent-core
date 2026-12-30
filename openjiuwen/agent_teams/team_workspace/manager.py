@@ -599,6 +599,27 @@ class TeamWorkspaceManager:
 
     # ── File locks (local + distributed) ─────────────────────
 
+    def _normalize_lock_path(self, file_path: str) -> str:
+        """Return a canonical workspace-relative POSIX lock key.
+
+        Relative and absolute spellings of the same in-workspace file collapse
+        to one key; paths outside the workspace keep their canonical absolute
+        form so they cannot collide with a relative entry.
+        """
+        if not isinstance(file_path, str) or not file_path.strip():
+            return file_path
+        ws_root = os.path.abspath(self.workspace_path)
+        raw = os.path.expanduser(file_path.strip())
+        candidate = raw if os.path.isabs(raw) else os.path.join(ws_root, raw)
+        resolved = os.path.abspath(candidate)
+        try:
+            rel = os.path.relpath(resolved, ws_root)
+        except ValueError:
+            return resolved.replace(os.sep, "/")
+        if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+            return resolved.replace(os.sep, "/")
+        return rel.replace(os.sep, "/")
+
     def get_lock(self, file_path: str) -> WorkspaceFileLock | None:
         """Get lock for a file from local cache.
 
@@ -610,9 +631,10 @@ class TeamWorkspaceManager:
         Returns:
             Lock entry if held and not expired, None otherwise.
         """
-        lock = self._locks.get(file_path)
+        lock_key = self._normalize_lock_path(file_path)
+        lock = self._locks.get(lock_key)
         if lock and lock.is_expired():
-            self._locks.pop(file_path, None)
+            self._locks.pop(lock_key, None)
             return None
         return lock
 
@@ -641,6 +663,7 @@ class TeamWorkspaceManager:
         Returns:
             True if lock was acquired, False if held by another member.
         """
+        file_path = self._normalize_lock_path(file_path)
         if self.mode == WorkspaceMode.DISTRIBUTED and self._leader_id != self._node_id:
             return await self._remote_acquire_lock(
                 file_path,
@@ -679,6 +702,7 @@ class TeamWorkspaceManager:
         Returns:
             True if lock was released, False if not held by this member.
         """
+        file_path = self._normalize_lock_path(file_path)
         if self.mode == WorkspaceMode.DISTRIBUTED and self._leader_id != self._node_id:
             return await self._remote_release_lock(file_path, member_name)
 
@@ -786,7 +810,7 @@ class TeamWorkspaceManager:
 
         holder_dict = None
         if not granted:
-            existing = self._locks.get(request.file_path)
+            existing = self._locks.get(self._normalize_lock_path(request.file_path))
             if existing:
                 holder_dict = existing.model_dump()
 

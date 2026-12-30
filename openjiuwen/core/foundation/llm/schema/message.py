@@ -7,6 +7,9 @@ from pydantic import BaseModel, Field, model_validator
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 
 
+# Metadata of the user message in which ReActAgent shows the images of tool results: the
+# index of each image part, as a string, mapped to the id of the tool call that made the image.
+OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA = "_openjiuwen_tool_image_call_ids"
 OPENJIUWEN_MESSAGE_PROVENANCE_METADATA = "_openjiuwen_message_provenance"
 OPENJIUWEN_MESSAGE_ORIGIN_METADATA = "_openjiuwen_message_origin"
 OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA = "_openjiuwen_message_source_kind"

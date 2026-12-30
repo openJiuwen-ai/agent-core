@@ -95,13 +95,14 @@ cancel 对称缺陷按任务范围明确不在本次修复内。
 
 ## 检视修复（2026-12-29，yangzequ 高风险意见）
 
-检视指出： 原实现在原子检查**之前**执行 ，
-若任务在  等待期间超时失败且失败事件发布（）
-尚在途中，cancel 会中断发布协程，调用方收不到 TASK_FAILED。已按要求重排：
- 原子检查移至取消之前，被拒绝的 pause 直接返回 False、
-不触碰执行包装任务；仅写入成功后才 cancel 并等待。补充竞态用例
-
+检视指出：`pause_task` 原实现在原子检查**之前**执行 `exec_task.cancel()`，
+若任务在 `executor.pause()` 等待期间超时失败且失败事件发布
+（`_publish_task_event`）尚在途中，cancel 会中断发布协程，调用方收不到
+TASK_FAILED。已按要求重排：`try_pause_task` 原子检查移至取消之前，被拒绝的
+pause 直接返回 False、不触碰执行包装任务；仅写入成功后才 cancel 并等待。
+补充竞态用例
+`test_pause_release_does_not_cancel_pending_failure_publication`
 （失败事件发布挂起时释放 pause：断言返回 False、状态保持 FAILED、包装任务
 未被取消、释放后失败事件真实落地）；负向验证该用例在旧顺序下失败。
-合并最新 develop 后  全量
+合并最新 develop 后 controller 全量
 `162 passed, 1 skipped`。

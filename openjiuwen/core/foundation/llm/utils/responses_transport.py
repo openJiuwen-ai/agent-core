@@ -10,12 +10,10 @@ parsing is handled by :mod:`responses_utils`.
 
 from __future__ import annotations
 
-import asyncio
 import http.cookiejar
 import re
-import threading
 from contextlib import AsyncExitStack
-from typing import Any, AsyncIterator, Callable, Hashable, Iterable, Mapping, Optional, Union
+from typing import Any, AsyncIterator, Callable, Hashable, Mapping, Optional, Union
 
 import httpx
 
@@ -24,6 +22,7 @@ from openjiuwen.core.foundation.llm.schema.message import AssistantMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.utils.openai_urls import normalize_openai_base_url
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
+from openjiuwen.core.foundation.llm.utils.shared_loop_clients import SharedLoopClients
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
 from openjiuwen.extensions.external_provider.openai_auth.openai_account_auth import DEFAULT_OPENAI_ACCOUNT_BASE_URL
@@ -58,98 +57,19 @@ class _NoCookies(http.cookiejar.DefaultCookiePolicy):
         return False
 
 
-class SharedResponsesClients:
-    """Long-lived Responses HTTP clients, one per connection key and event loop.
-
-    An HTTP client can use its pooled connections only on the event loop that
-    opened them. So each running loop gets its own client for a key: a call
-    in a new ``asyncio.run()``, or in another thread with its own loop, never
-    reuses a client from another loop. Clients of a closed loop are dropped
-    at the next lookup, without awaiting a close their loop can no longer run.
-    """
+class SharedResponsesClients(SharedLoopClients[httpx.AsyncClient]):
+    """Long-lived Responses clients, one per connection key and event loop."""
 
     def __init__(self) -> None:
-        self._clients: dict[Hashable, dict[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
-        # Threads that run their own event loops share one cache.
-        self._lock = threading.Lock()
-        # Closes handed to other loops by ``aclose``, until they finish.
-        self._closing: set[asyncio.Task] = set()
+        super().__init__(_close_quietly, lambda client: client.is_closed)
 
     def get_or_create(self, key: Hashable, make_client: Callable[[], httpx.AsyncClient]) -> httpx.AsyncClient:
-        """Return the open client for ``key`` on the running loop, building it on first use."""
-        loop = asyncio.get_running_loop()
-        with self._lock:
-            for clients in self._clients.values():
-                for closed_loop in [other for other in clients if other.is_closed()]:
-                    del clients[closed_loop]
-            clients = self._clients.setdefault(key, {})
-            client = clients.get(loop)
-            if client is None or client.is_closed:
-                client = make_client()
-                clients[loop] = client
-                logger.info("Created shared long-lived Responses HTTP client.")
-        return client
+        def build() -> httpx.AsyncClient:
+            client = make_client()
+            logger.info("Created shared long-lived Responses HTTP client.")
+            return client
 
-    async def aclose(self, keys: Optional[Iterable[Hashable]] = None) -> int:
-        """Close and forget the clients for ``keys`` (all keys when ``None``).
-
-        Clients of the running loop are closed here. A client can't be closed
-        from another loop, so a client of another loop that is not closed (one
-        running in another thread, say) is closed on its own loop: the close
-        is handed to that loop and runs the next time it runs, without this
-        call waiting for it. Clients of a closed loop are only forgotten, as
-        at lookup. Returns how many clients were closed or handed to their
-        loop to close.
-        """
-        loop = asyncio.get_running_loop()
-        with self._lock:
-            if keys is None:
-                dropped = list(self._clients.values())
-                self._clients.clear()
-            else:
-                dropped = [self._clients.pop(key) for key in set(keys) if key in self._clients]
-        closed = 0
-        for clients in dropped:
-            for owner, client in clients.items():
-                if owner is loop:
-                    closed += await _close_quietly(client)
-                else:
-                    closed += self._close_on_own_loop(owner, client)
-        return closed
-
-    def _close_on_own_loop(self, owner: asyncio.AbstractEventLoop, client: httpx.AsyncClient) -> bool:
-        """Hand the close of ``client`` to ``owner``, the loop its connections belong to."""
-        if owner.is_closed():
-            return False
-
-        def start_close() -> None:
-            # Created on the owner loop, so a loop closed before it runs again
-            # drops the callback without leaving a coroutine never awaited.
-            task = owner.create_task(_close_quietly(client))
-            # The loop keeps only a weak reference to its tasks.
-            self._closing.add(task)
-            task.add_done_callback(self._closing.discard)
-
-        try:
-            owner.call_soon_threadsafe(start_close)
-        except RuntimeError:  # the loop closed in the meantime
-            return False
-        return True
-
-    def clear(self) -> None:
-        """Forget every client without closing it (for test isolation)."""
-        with self._lock:
-            self._clients.clear()
-
-    def snapshot(self) -> dict[Hashable, httpx.AsyncClient]:
-        """The running loop's open clients by key, for inspection and tests."""
-        loop = asyncio.get_running_loop()
-        with self._lock:
-            return {
-                key: clients[loop]
-                for key, clients in self._clients.items()
-                if loop in clients and not clients[loop].is_closed
-            }
+        return super().get_or_create(key, build)
 
 
 class OpenAIAccountResponsesTransport:
