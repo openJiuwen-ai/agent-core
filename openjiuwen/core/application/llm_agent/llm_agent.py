@@ -151,6 +151,12 @@ class LLMAgent(ControllerAgent):
         await self._release_step("controller subscription", self.controller.cleanup_conversation(conversation_id))
         await self._release_step("context pool", self.context_engine.clear_context(session_id=conversation_id))
         await self._release_step("checkpoint", Runner.release(conversation_id))
+        # ``_inner_stream`` subscribes ``<session id>write_stream`` when memory is
+        # on; the event name carries the generated id, so it has to go too.
+        await self._release_step(
+            "write_stream callbacks",
+            Runner.callback_framework.unregister_event(f"{conversation_id}write_stream"),
+        )
 
     @staticmethod
     async def _release_step(label: str, release) -> None:

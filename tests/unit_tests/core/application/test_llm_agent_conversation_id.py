@@ -42,9 +42,13 @@ def _record_release(monkeypatch, agent):
     async def fake_release(conversation_id, force=False):
         released.append(("checkpoint", conversation_id))
 
+    async def fake_unregister_event(event):
+        released.append(("callbacks", event.removesuffix("write_stream")))
+
     monkeypatch.setattr(agent.controller, "cleanup_conversation", fake_cleanup)
     monkeypatch.setattr(agent.context_engine, "clear_context", fake_clear_context)
     monkeypatch.setattr(Runner, "release", fake_release)
+    monkeypatch.setattr(Runner.callback_framework, "unregister_event", fake_unregister_event)
     return released
 
 
@@ -90,7 +94,7 @@ class TestInvokeConversationId:
         first, second = (item["conversation_id"] for item in seen)
         assert first != second
         assert first.startswith("session_")
-        for kind in ("subscription", "context", "checkpoint"):
+        for kind in ("subscription", "context", "checkpoint", "callbacks"):
             assert (kind, first) in released
             assert (kind, second) in released
 
@@ -124,7 +128,7 @@ class TestInvokeConversationId:
         with pytest.raises(RuntimeError):
             await agent.invoke({"query": "a"})
 
-        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
+        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint", "callbacks"}
 
     @pytest.mark.asyncio
     async def test_invoke_with_an_external_session_keeps_the_inputs_untouched(self, monkeypatch):
@@ -163,7 +167,7 @@ class TestStreamConversationId:
 
         conversation_id = seen[0]["conversation_id"]
         assert conversation_id.startswith("session_")
-        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
+        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint", "callbacks"}
         assert {value for _, value in released} == {conversation_id}
 
     @pytest.mark.asyncio
@@ -180,7 +184,7 @@ class TestStreamConversationId:
         with pytest.raises(RuntimeError):
             [chunk async for chunk in agent.stream({"query": "a"})]
 
-        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
+        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint", "callbacks"}
 
     @pytest.mark.asyncio
     async def test_stream_aborted_by_the_caller_releases(self, monkeypatch):
@@ -198,7 +202,7 @@ class TestStreamConversationId:
             break
         await chunks.aclose()
 
-        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint"}
+        assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint", "callbacks"}
 
     @pytest.mark.asyncio
     async def test_stream_keeps_an_explicit_conversation_id(self, monkeypatch):
