@@ -23,7 +23,7 @@ The SKILL.md file includes:
   - `description` defines the skill's purpose and lists a few trigger conditions
 - YAML header `metadata.include_tools` (optional)
   - A space- or comma-separated list of tool names available once the skill is activated
-  - Combined with `SkillUseRail`'s `mcp_servers` / `skill_tools` parameters, enables skill-gated on-demand tool disclosure (see [Skill-Gated Tool Disclosure](Skill-Gated%20Tool%20Disclosure.md))
+  - Combined with `create_deep_agent`'s `tools` / `mcps` parameters, enables skill-gated on-demand tool disclosure (see [Skill-Gated Tool Disclosure](Skill-Gated%20Tool%20Disclosure.md))
 - The rest of `SKILL.md` body (required), which includes:
   - Practical execution instructions
   - Detailed descriptions of how to utilize the skill
@@ -77,7 +77,7 @@ result = await agent.invoke({"query": "Use the domain-guide skill to summarize i
 - `skill_mode="auto_list"` (default) registers `list_skill`. The model can inspect available skills and read their `SKILL.md` bodies on demand with `skill_tool`, keeping detailed domain knowledge out of the static prompt.
 - `skill_mode="all"` injects all enabled skill entries into the system prompt and uses `skill_tool` to read their bodies; use it for a small, stable skill set. The current version does not have an `auto_load` mode.
 - `include_tools=False` disables only the rail's fallback `read_file` and `bash` tools. The rail still registers `skill_tool` and `list_skill`, so existing service-side filesystem tools or a no-shell policy remain intact.
-- The optional `mcp_servers` / `skill_tools` parameters suspend MCP tools or local tools as skill-gated resources, disclosed once the `metadata.include_tools` list in `SKILL.md` matches them. See [Skill-Gated Tool Disclosure](Skill-Gated%20Tool%20Disclosure.md).
+- Tools registered through the agent-level `tools` / `mcps` can be declared as skill-gated resources by the `metadata.include_tools` list in `SKILL.md`, pre-activated through the progressive-disclosure layer once the skill activates. See [Skill-Gated Tool Disclosure](Skill-Gated%20Tool%20Disclosure.md).
 - Skill directories and changed `SKILL.md` files are scanned before invocation. The cache refreshes incrementally based on file modification times. Each skill requires its own directory and a YAML header containing `name` and `description`.
 
 A directly configured `ReActAgent` uses `agent.invoke()`, not `Runner.run_agent()`. `SkillUseRail` reuses Harness capabilities without requiring `DeepAgent`; other `DeepAgentRail` implementations may require additional Harness lifecycle or context support.
