@@ -10,6 +10,12 @@ resource resolvers and call-scope bindings consumed at the team's
 extension boundaries.
 """
 
+from openjiuwen.agent_teams.extensions.completion import (
+    TEAM_COMPLETED,
+    TeamCompletedInput,
+    TeamTrajectoryItem,
+    TeamTrajectoryPage,
+)
 from openjiuwen.agent_teams.extensions.events import (
     TEAM_BUILD_POLICY,
     TEAM_MONITOR_EVENT,
@@ -56,6 +62,10 @@ __all__ = [
     "BackendTeamReadView",
     "TaskDependencyInfo",
     "TEAM_BUILD_POLICY",
+    "TEAM_COMPLETED",
+    "TeamCompletedInput",
+    "TeamTrajectoryItem",
+    "TeamTrajectoryPage",
     "TEAM_MONITOR_EVENT",
     "TeamMonitorEventBridge",
     "TeamMonitorEventInput",

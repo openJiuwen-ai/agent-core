@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Optional
 
@@ -72,6 +72,7 @@ class TeamCompletionSnapshot:
 
     member_count: int
     task_count: int
+    task_outcomes: tuple[tuple[int, str], ...] = field(default=(), compare=False, repr=False)
 
 
 class MemberRosterEntry(BaseModel):

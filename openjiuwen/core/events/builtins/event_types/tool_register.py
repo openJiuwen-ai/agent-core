@@ -230,7 +230,9 @@ def _resolve_agent(ops: EventHandlerOps | None) -> "DeepAgent":
     session = _require_session_context(ops)
     from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 
-    agent = get_agent_runtime().get(session.session_id)
+    agent_id = getattr(session, "agent_id", None)
+    agent = (get_agent_runtime().get(session.session_id, agent_id=agent_id)
+             if agent_id else get_agent_runtime().get(session.session_id))
     if agent is None:
         raise RuntimeError("session agent is not bound or has been released")
     if not isinstance(agent, DeepAgent):

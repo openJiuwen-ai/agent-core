@@ -2283,7 +2283,10 @@ class TeamBackend:
         if any(member.status not in MEMBER_SETTLED_STATUSES for member in members):
             return None
 
-        return TeamCompletionSnapshot(member_count=len(members), task_count=len(tasks))
+        return TeamCompletionSnapshot(
+            member_count=len(members), task_count=len(tasks),
+            task_outcomes=tuple((getattr(task, "updated_at", 0) or 0, task.status) for task in tasks),
+        )
 
     async def get_team_updated_at(self) -> int:
         """Probe ``max(team_info.updated_at, md updated_at)`` for change detection.

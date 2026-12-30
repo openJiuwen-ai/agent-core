@@ -1224,7 +1224,9 @@ class TeamAgent(BaseAgent):
         """
         session_getter = getattr(session, "get_session_id", None)
         session_id = str(session_getter() if callable(session_getter) else (self.session_id or ""))
-        with execution_subject_scope(self.observability_execution_subject(session_id)):
+        from openjiuwen.agent_teams.extensions.completion import team_capture_scope
+
+        with execution_subject_scope(self.observability_execution_subject(session_id)), team_capture_scope(self, session_id):
             yield
 
     def observability_execution_subject(self, session_id: str = "") -> ExecutionSubject:

@@ -235,6 +235,9 @@ def register_team_event_types(bus: "ExtensionEventBusProtocol") -> None:
     Args:
         bus: The extension event bus the host initializes.
     """
+    from openjiuwen.agent_teams.extensions.completion import register_completion_event
+
+    register_completion_event(bus)
     bus.register_event_type(
         TEAM_MONITOR_EVENT,
         match_team_monitor_event,

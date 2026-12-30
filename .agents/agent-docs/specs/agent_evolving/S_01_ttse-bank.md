@@ -33,6 +33,12 @@ files:
 `TTSEIndex` 的写入包装与 store 的无容量参数写入接口一致。
 `consult_top_k`、`consult_max_rules`、`consult_max_chars` 等约束单次返回规模，独立于经验库存储容量。
 
+## 外部轨迹与并发提交
+
+同一存储路径的进程通过文件锁串行合并本地增量，写临时文件、刷盘并替换目标文件。合并保留通信之外的独立进程更新，也保留 Dream 未合并的同文记录。外部归纳可提供 ttse_receipt，按工作区与存储路径隔离，回执键包含会话、团队、轮次和主体。在内存阶段完成去重与分类，提交时再检查授权。可选 receipts 字段与 facts、tips、retired 同一次持久化。每份回执记录时间和新增的 FACT/TIP，空列表表示此次没有新增。重复请求不重复提交。
+
+外部归纳的 ttse_role_note 与可用工具一起进入模型请求。团队维护按库和轮次计数，最近 512 次轮次标识保存在 Dream 状态中。调用方见 [团队完成事件与轨迹](../agent_teams/S_30_team-completed-trajectory.md)。
+
 ## 相关规约
 
 本规约属于 agent_evolving 的经验存储层；Harness Rail 生命周期见 `../harness/S_04_rails-contract.md`，本次不改变该生命周期。

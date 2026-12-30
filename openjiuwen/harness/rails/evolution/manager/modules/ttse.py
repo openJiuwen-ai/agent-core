@@ -1035,6 +1035,19 @@ class TTSEEvolutionModule(EvolutionModule):
         if self._closing or not self._ttse_config.evolve_enabled:
             return
         payload = dict(snapshot or {})
+        receipt = payload.get("ttse_receipt")
+        if receipt:
+            async def run(stage: Any) -> None:
+                writer = copy(self)
+                writer._ttse_store = stage
+                writer._evolution_lock = stage.evolution_lock
+                writer._agent = None
+                await writer._run_ttse_induction(payload.get("trajectory"), snapshot=payload)
+
+            committed = await self._ttse_store.induce_once(receipt, run, payload.get("ttse_active"))
+            if committed:
+                await self._maybe_project_catalog()
+            return
         await self._run_ttse_induction(payload.get("trajectory"), snapshot=payload)
 
     async def on_explicit_trigger(
@@ -1125,6 +1138,8 @@ class TTSEEvolutionModule(EvolutionModule):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[TTSEEvolutionModule] capability enumeration failed: %s", exc)
                 capabilities = ""
+        if payload.get("ttse_role_note"):
+            capabilities = f"{payload['ttse_role_note']}\n{capabilities}"
         self._last_capabilities = capabilities
 
         task_query = str(payload.get("ttse_task_query") or "")
@@ -1196,7 +1211,8 @@ class TTSEEvolutionModule(EvolutionModule):
                         outcome,
                         self._ttse_store.stats(),
                     )
-                await self._maybe_project_catalog()
+                if not payload.get("ttse_receipt"):
+                    await self._maybe_project_catalog()
                 return
 
             buffered_evidence = evidence_text
