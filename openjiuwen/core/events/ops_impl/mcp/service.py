@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
-
-import anyio
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
@@ -146,7 +145,9 @@ class McpService:
         try:
             resource_attempted = True
             timeout = resolve_timeout_ms(data.timeout_ms, DEFAULT_MCP_REGISTER_TIMEOUT_MS) / 1000
-            with anyio.fail_after(timeout):
+            # asyncio.timeout keeps no task-local scope pointer: a transport may enter an anyio
+            # task group during registration and keep it open past this budget.
+            async with asyncio.timeout(timeout):
                 result = await self._resource_mgr.add_mcp_server(config)
             _require_mcp_add_success(result)
             added = manager.add(config)
@@ -274,7 +275,7 @@ class McpService:
 
         timeout = resolve_timeout_ms(timeout_ms, DEFAULT_MCP_CONNECT_TIMEOUT_MS) / 1000
         try:
-            with anyio.fail_after(timeout):
+            async with asyncio.timeout(timeout):
                 result = await self._resource_mgr.add_mcp_server(config, tag=package_id)
         except Exception as error:
             if is_timeout_error(error):

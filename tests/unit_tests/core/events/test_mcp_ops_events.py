@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass, field, replace
 from unittest.mock import create_autospec
 
+import anyio
 import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -562,17 +564,26 @@ async def test_nested_same_event_is_denied() -> None:
 
 async def test_direct_trigger_uses_event_default_budgets(monkeypatch) -> None:
     from openjiuwen.core.events.builtins.event_types import mcp_events
+    from openjiuwen.core.events.ops_impl.mcp import service
 
     bus = ExtensionEventBus()
 
-    budgets: list[float] = []
+    call_budgets: list[float] = []
     real_fail_after = mcp_events.anyio.fail_after
 
-    def record(delay: float):
-        budgets.append(delay)
+    def record_call_budget(delay: float):
+        call_budgets.append(delay)
         return real_fail_after(delay)
 
-    monkeypatch.setattr(mcp_events.anyio, "fail_after", record)
+    connect_budgets: list[float] = []
+    real_timeout = service.asyncio.timeout
+
+    def record_connect_budget(delay: float):
+        connect_budgets.append(delay)
+        return real_timeout(delay)
+
+    monkeypatch.setattr(mcp_events.anyio, "fail_after", record_call_budget)
+    monkeypatch.setattr(service.asyncio, "timeout", record_connect_budget)
     spec = _declare()
     mgr = _connected_mgr()
     await _ready_ops(bus)
@@ -582,7 +593,8 @@ async def test_direct_trigger_uses_event_default_budgets(monkeypatch) -> None:
         Event("mcp.connect", McpConnectInput(package_id=spec.package_id, server_name=spec.name)), _SESSION
     )
 
-    assert budgets == [120.0, 60.0]
+    assert call_budgets == [120.0]
+    assert connect_budgets == [60.0]
     assert mgr.add_calls[0][1] == spec.package_id
 
 
@@ -852,6 +864,57 @@ async def test_register_timeout_cleans_up_without_publishing_ability() -> None:
         await ops.mcp.register(replace(_stdio_spec(), timeout_ms=10))
     assert manager.removed == [manager.add_calls[0][0].server_id]
     assert ability.get("notes") is None
+
+
+class _TransportHoldingResourceMgr(_FakeResourceMgr):
+    """Resource manager whose registration leaves a transport task group open.
+
+    A stdio client enters the transport task group while connecting and keeps
+    it open for the lifetime of the server, beyond the registration call.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.exit_stack = AsyncExitStack()
+
+    async def add_mcp_server(self, config, *, tag=None, expiry_time=None):
+        result = await super().add_mcp_server(config, tag=tag)
+        await self.exit_stack.enter_async_context(anyio.create_task_group())
+        return result
+
+
+async def test_register_succeeds_when_transport_outlives_the_budget() -> None:
+    manager = _TransportHoldingResourceMgr()
+    ability = _FakeAbilityManager()
+    _use_resource_mgr(manager)
+    _bind_agent(_SESSION, ability_manager=ability)
+    ops = await _ready_ops(ExtensionEventBus())
+
+    try:
+        result = await ops.mcp.register(_stdio_spec())
+
+        assert result.server_name == "notes"
+        assert ability.get("notes") is not None
+        assert manager.removed == []
+    finally:
+        await manager.exit_stack.aclose()
+
+
+async def test_connect_opens_declaration_when_transport_outlives_the_budget() -> None:
+    spec = _declare()
+    manager = _TransportHoldingResourceMgr()
+    _connected_mgr()
+    _use_resource_mgr(manager)
+    ops = await _ready_ops(ExtensionEventBus())
+
+    try:
+        result = await ops.mcp.connect(McpConnectInput(package_id=spec.package_id, server_name=spec.name))
+
+        assert result.status is McpStatus.OK
+        assert result.connected is True
+        assert manager.removed == []
+    finally:
+        await manager.exit_stack.aclose()
 
 
 async def test_register_rejects_duplicate_ability_before_connect() -> None:

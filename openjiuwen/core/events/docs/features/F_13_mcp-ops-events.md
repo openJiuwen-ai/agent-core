@@ -76,7 +76,7 @@ Agent 由 `get_agent_runtime().get(session_id, agent_id=agent_id)` 优先按调�
 
 `McpOpsFacade` 负责 `OpsCallGuard` 重入与深度保护、结果类型校验；`mcp.call` / `mcp.connect` 同名重入返回 `status=denied`，`mcp.register` 同名重入抛出 `RuntimeError`。事件入口统一执行输入与输出校验。
 
-`mcp.call` 的预算由 CORE Handler 包裹并透传给 `MCPTool.invoke`，传输层按同一上限取消；`mcp.register` 与 `mcp.connect` 在服务层用 `anyio.fail_after` 限制等待 `ResourceMgr.add_mcp_server()` 的时间。注册超时会触发清理并抛出超时异常，连接与工具调用超时返回 `status=timeout`（`error.kind=timeout`）。
+`mcp.call` 的预算由 CORE Handler 包裹并透传给 `MCPTool.invoke`，传输层按同一上限取消；`mcp.register` 与 `mcp.connect` 在服务层用 `asyncio.timeout` 限制等待 `ResourceMgr.add_mcp_server()` 时间。建连会在调用期间进入传输层 task group 并使其存活到服务移除，生命周期长于该预算，因此这里不使用 anyio 取消作用域。注册超时会触发清理并抛出超时异常，连接与工具调用超时返回 `status=timeout`（`error.kind=timeout`）。
 
 ```python
 async def call_audit_tool(ops: EventHandlerOps, path: str) -> object | None:
@@ -158,7 +158,7 @@ python -m pytest tests/unit_tests/core/extension/test_mcp_package_lifecycle.py -
 python -m pytest tests/unit_tests/core/events -q -o addopts=""
 ```
 
-结果：MCP 专项 45 passed；Events 回归 216 passed；Extension MCP 声明与生命周期 21 passed。用例覆盖 `ops.build` 三个方法共存、`ResourceMgr` 来源解析、动态注册、注册返回 `server_id`、注册失败回滚、重复能力拒绝、connect 工具描述与幂等发布、无 Agent 降级、发布异常降级、同名不同 `server_id` 的服务、服务不存在、工具列表失败、connect/call 默认预算与显式覆盖、call 正常、按工具卡整理参数、工具卡 schema 拒绝、工具不存在、超时原因还原、工具错误、同事件重入拒绝、直接 `trigger` 的默认预算与非法输入、`cwd` 回填与显式值保留、输出 JSON 序列化、`mcp.json` 解析、首次建连、声明复用、配置替换、安装/卸载与重载清理。
+结果：MCP 专项 48 passed；Events 回归 296 passed；Extension MCP 声明与生命周期 21 passed。用例覆盖 `ops.build` 三个方法共存、`ResourceMgr` 来源解析、动态注册、注册返回 `server_id`、注册失败回滚、重复能力拒绝、connect 工具描述与幂等发布、无 Agent 降级、发布异常降级、同名不同 `server_id` 的服务、服务不存在、工具列表失败、connect/call 默认预算与显式覆盖、传输层 task group 存活长于预算时的注册与连接、call 正常、按工具卡整理参数、工具卡 schema 拒绝、工具不存在、超时原因还原、工具错误、同事件重入拒绝、直接 `trigger` 的默认预算与非法输入、`cwd` 回填与显式值保留、输出 JSON 序列化、`mcp.json` 解析、首次建连、声明复用、配置替换、安装/卸载与重载清理。
 
 ## 7. 待确认
 
