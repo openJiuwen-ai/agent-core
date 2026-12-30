@@ -35,15 +35,16 @@ class IndexOutputWriterTests(unittest.TestCase):
     def test_write_index_outputs_writes_artifacts_and_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             output_dir = Path(tmpdir)
+            skill_path = output_dir / "skills" / "weather"
             nodes = [
                 {"cid": "Skills", "type": "branch", "description": "Skill root"},
                 {"cid": "Skills.weather", "type": "leaf", "worker_id": "weather"},
             ]
-            catalog_records = [_catalog_record("weather", "Skills.weather", skill_path="/skills/weather")]
+            catalog_records = [_catalog_record("weather", "Skills.weather", skill_path=str(skill_path))]
 
             enriched_nodes = write_index_outputs(
                 output_dir=output_dir,
-                manifest_item_paths=["/skills/weather"],
+                manifest_item_paths=[str(skill_path)],
                 tree_nodes=nodes,
                 catalog_records=catalog_records,
                 mode="incremental",
@@ -56,7 +57,7 @@ class IndexOutputWriterTests(unittest.TestCase):
             tree = load_tree_preset(output_dir / TREE_INDEX_FILENAME)
 
             self.assertEqual(manifest["mode"], "incremental")
-            self.assertEqual(manifest["item_paths"], ["/skills/weather"])
+            self.assertEqual(manifest["item_paths"], [str(skill_path.resolve())])
             self.assertEqual(manifest["worker_ids"], ["weather"])
             self.assertEqual(catalog[0].worker_id, "weather")
             self.assertEqual(enriched_nodes, tree["nodes"])
