@@ -67,6 +67,7 @@ from openjiuwen.harness_protocol import (
     ToolInvocation,
     TurnEventKind,
     TurnLifecycleEvent,
+    TurnResult,
     UnsupportedHarnessCapabilityError,
     UserInputRequest,
     UserInputResponse,
@@ -561,13 +562,7 @@ class HarnessIOAdapter:
         if self._segment_restarted and self._segment_start is not None and event.result is not None:
             # Native consumes final answer frames and tool-only deltas internally.
             # The terminal text reflects those boundaries even when the stream did not.
-            answer = "".join(
-                block.content
-                for message in event.result.messages
-                if message.role is MessageRole.ASSISTANT
-                for block in message.content
-                if block.kind == "text" and isinstance(block.content, str)
-            )
+            answer = _assistant_text(event.result)
             if answer:
                 text = answer[self._segment_start:]
         if not text and not self._turn_streamed_answer:
@@ -742,6 +737,18 @@ def to_harness_input(content: Any) -> HarnessInput:
     if isinstance(content, (str, int, float, bool, list, tuple, dict)) or content is None:
         return HarnessInput(content=content)
     return HarnessInput(content=str(content))
+
+
+def _assistant_text(result: TurnResult) -> str:
+    """Join the assistant's text blocks in turn order."""
+    parts: list[str] = []
+    for message in result.messages:
+        if message.role is not MessageRole.ASSISTANT:
+            continue
+        for block in message.content:
+            if block.kind == "text" and isinstance(block.content, str):
+                parts.append(block.content)
+    return "".join(parts)
 
 
 def _answer_chunk_type(event: Any) -> str | None:
