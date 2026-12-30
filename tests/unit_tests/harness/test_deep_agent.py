@@ -1938,6 +1938,29 @@ def test_build_research_agent_config_uses_research_factory() -> None:
     assert spec.rails is None
 
 
+def test_create_subagent_inherits_environment_only_for_new_unconfigured_children(tmp_path) -> None:
+    shared = DeepAgent(AgentCard(name="shared"))
+    parent = create_deep_agent(
+        model=_create_dummy_model(), card=AgentCard(name="parent"), workspace=str(tmp_path),
+        subagents=[shared, build_code_agent_config(_create_dummy_model(), language="en")],
+    )
+    resolver = AsyncMock()
+    parent.ability_manager.execution_environment_resolver = resolver
+    children = [DeepAgent(AgentCard(name="code_agent")) for _ in range(3)]
+    own = AsyncMock()
+    children[2].ability_manager.execution_environment_resolver = own
+    with patch("openjiuwen.harness.subagents.code_agent.create_code_agent", side_effect=children):
+        default = parent.create_subagent("code_agent", "default")
+        parent.inherit_subagent_execution_environment = True
+        inherited = parent.create_subagent("code_agent", "enabled")
+        independent = parent.create_subagent("code_agent", "independent")
+    assert default.ability_manager.execution_environment_resolver is None
+    assert inherited.ability_manager.execution_environment_resolver is resolver
+    assert independent.ability_manager.execution_environment_resolver is own
+    assert parent.create_subagent("shared", "reuse") is shared
+    assert shared.ability_manager.execution_environment_resolver is None
+
+
 def test_create_subagent_uses_code_agent_factory(tmp_path) -> None:
     workspace_root = tmp_path / "parent_workspace"
     parent = create_deep_agent(

@@ -102,6 +102,8 @@ author_email: yangzequ1@huawei.com
 16. `DeepAgentConfig.stream_task_lifecycle` 是可选运行时句柄，默认 None，默认构造不启用新分支。Persistent 构造在配置应用前注入独立管理器；单轮 stream 将 scope 传给 ReAct，取消 / 提前关闭必须等待登记的后台生产者及其 Session 收尾退出，abort 也只收敛此管理器的任务。仅启用的流在回调 / Session 包装器内显式传递 aclose，普通流保留旧路径。此接缝不替代外部工具进程收敛或宿主业务取消确认。
 17. 单轮和任务循环的公开 `stream_modes` 按框架 writer 的 envelope 类型选择输出。
     `None` 保留全部帧，空列表不交付帧。选择影响调用方收到的帧，回合内仍须处理完整输出、交互和最终结果。
+18. `DeepAgent.inherit_subagent_execution_environment` 默认关闭。开启后，`create_subagent` 只给新建且没有独立解析函数的子实例绑定父级当前的工具环境解析函数，保留预建实例的原配置。
+    宿主直接创建专属子实例时可调用 `parent.bind_subagent_execution_environment(child)`。子实例每次[执行工具](S_05_tools-contract.md)时独立解析环境，父级替换函数不改变已有绑定。
 
 ## 接口契约
 

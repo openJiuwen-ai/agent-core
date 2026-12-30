@@ -59,7 +59,7 @@ from openjiuwen.agent_evolving.ttse.success import (
     SignalBasedSuccessDetector,
     SuccessDetector,
 )
-from openjiuwen.agent_evolving.ttse.trajectory_adapter import count_tool_calls
+from openjiuwen.agent_evolving.ttse.trajectory_adapter import count_tool_calls, extract_final_reply
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.session import InteractiveInput
@@ -229,6 +229,9 @@ class TTSEEvolutionModule(EvolutionModule):
         self._review_interval = int(review_interval)
         self._review_counts: OrderedDict[str, int] = OrderedDict()
         self._skip_review_by_session: OrderedDict[str, bool] = OrderedDict()
+        self._pending_commit_by_session: OrderedDict[str, bool] = OrderedDict()
+        self._invoke_is_followup_by_session: OrderedDict[str, bool] = OrderedDict()
+        self._last_completed_turn_by_session: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._async_evolution = bool(async_evolution)
         self._consult_direct_exposure = bool(consult_direct_exposure)
         self._language = str(language or "cn")
@@ -484,7 +487,32 @@ class TTSEEvolutionModule(EvolutionModule):
             return
         self._review_counts.pop(session_id, None)
         self._skip_review_by_session.pop(session_id, None)
+        self._pending_commit_by_session.pop(session_id, None)
+        self._invoke_is_followup_by_session.pop(session_id, None)
+        self._last_completed_turn_by_session.pop(session_id, None)
         self._last_real_task_query_by_session.pop(session_id, None)
+
+    @staticmethod
+    def _is_followup_ctx(ctx: AgentCallbackContext | None, raw_query: Any = None) -> bool:
+        if isinstance(raw_query, str) and _is_internal_followup_text(raw_query):
+            return True
+        if ctx is None:
+            return False
+        inputs = getattr(ctx, "inputs", None)
+        if bool(getattr(inputs, "is_follow_up", False)):
+            return True
+        extra = getattr(ctx, "extra", None) or {}
+        return bool(extra.get("is_follow_up", False))
+
+    @staticmethod
+    def _messages_end_with_followup(messages: Sequence[Any]) -> bool:
+        for msg in reversed(messages or ()):
+            role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+            if role != "user":
+                continue
+            content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")
+            return _is_internal_followup_text(str(content or ""))
+        return False
 
     async def on_before_invoke(self, ctx: AgentCallbackContext) -> None:
         session_id = self._resolve_session_id(ctx) or "__default__"
@@ -492,8 +520,11 @@ class TTSEEvolutionModule(EvolutionModule):
         is_interrupt_resume = isinstance(raw_query, InteractiveInput) or (
             isinstance(raw_query, str) and _is_interactive_input_repr(raw_query)
         )
+        is_followup = self._is_followup_ctx(ctx, raw_query)
         if not is_interrupt_resume:
             self._set_bounded(self._skip_review_by_session, session_id, False)
+            self._pending_commit_by_session.pop(session_id, None)
+            self._set_bounded(self._invoke_is_followup_by_session, session_id, is_followup)
         query = self._extract_query(ctx)
         if query and not _is_system_injected_user_text(query):
             self._set_bounded(self._last_real_task_query_by_session, session_id, query)
@@ -518,22 +549,12 @@ class TTSEEvolutionModule(EvolutionModule):
             )
         return ModuleTriggerSignal(module_id=self.module_id, should_trigger=False)
 
-    async def on_turn_completed(self, summary: TurnSignalSummary) -> None:
-        """Handle opt-in bench trajectory export and passive ``trigger_mode='invoke'`` induction."""
-        if summary.is_follow_up or summary.run_kind in {"background", "heartbeat", "cron"}:
-            return
-
-        if getattr(self._ttse_config, "trajectory_export_enabled", False):
-            await self._export_trajectory_for_bench(summary)
-
-        if (
-            self._closing
-            or not self._ttse_config.evolve_enabled
-            or self._trigger_mode != "invoke"
-        ):
-            return
-
-        session_id = summary.session_id or ""
+    async def _build_completed_turn_snapshot(
+        self,
+        summary: TurnSignalSummary,
+        *,
+        session_id: str,
+    ) -> dict[str, Any] | None:
         trajectory = summary.invoke_trajectory or summary.session_trajectory
         messages: list[dict[str, Any]] = []
         frozen_traj = trajectory
@@ -553,36 +574,91 @@ class TTSEEvolutionModule(EvolutionModule):
                 invoke_local=True,
             )
         if not messages:
-            return
+            return None
 
-        try:
-            capabilities = await render_capabilities(self._agent)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[TTSEEvolutionModule] capability enumeration failed: %s", exc)
-            capabilities = ""
+        session_key = session_id or "__default__"
         task_query = (
             self._last_user_text(messages)
-            or self._last_real_task_query_by_session.get(session_id or "__default__", "")
+            or self._last_real_task_query_by_session.get(session_key, "")
             or self._last_real_task_query
         )
-        snapshot: dict[str, Any] = {
+        return {
+            "trajectory": frozen_traj,
             "messages": messages,
-            "ttse_capabilities": capabilities,
+            "ttse_capabilities": None,
             "ttse_task_query": task_query,
-            "ttse_commit_reason": "invoke_mode",
+            "ttse_invoke_tool_calls": count_tool_calls(messages),
         }
+
+    async def _render_commit_capabilities(self, ctx: AgentCallbackContext | None = None) -> str:
+        agent = self._agent or (getattr(ctx, "agent", None) if ctx is not None else None)
+        if agent is None:
+            return ""
+        try:
+            return await render_capabilities(agent)
+        except Exception as exc:  # noqa: BLE001 - never block commit
+            logger.warning("[TTSEEvolutionModule] capability enumeration failed: %s", exc)
+            return ""
+
+    async def on_turn_completed(self, summary: TurnSignalSummary) -> None:
+        """Cache completed main-turn snapshots, flush deferred commits, export bench traj, and handle invoke mode."""
+        if summary.is_follow_up or summary.run_kind in {"background", "heartbeat", "cron"}:
+            return
+
+        if getattr(self._ttse_config, "trajectory_export_enabled", False):
+            await self._export_trajectory_for_bench(summary)
+
+        session_id = summary.session_id or ""
+        session_key = session_id or "__default__"
+        pending_commit = self._pending_commit_by_session.pop(session_key, False)
+        if self._closing or not self._ttse_config.evolve_enabled:
+            return
+
+        should_cache = self._trigger_mode == "review"
+        should_dispatch = pending_commit or self._trigger_mode == "invoke"
+        if not should_cache and not should_dispatch:
+            return
+
+        snapshot = await self._build_completed_turn_snapshot(summary, session_id=session_id)
+        if snapshot is None:
+            return
+
+        if should_cache:
+            self._set_bounded(self._last_completed_turn_by_session, session_key, snapshot)
+
+        if not should_dispatch:
+            return
+
+        capabilities = await self._render_commit_capabilities()
+        commit_reason = "deferred_commit" if pending_commit else "invoke_mode"
+        task_label = "commit" if pending_commit else "invoke_induce"
+        dispatch_snapshot: dict[str, Any] = {
+            **snapshot,
+            "messages": [deepcopy(msg) for msg in snapshot["messages"]],
+            "ttse_capabilities": capabilities,
+            "ttse_commit_reason": commit_reason,
+        }
+        frozen_traj = dispatch_snapshot.get("trajectory")
+        if pending_commit:
+            logger.info(
+                "[TTSEEvolutionModule] dispatching deferred commit on turn completion "
+                "session_id=%s reply_len=%s tool_calls=%s",
+                session_key,
+                len(extract_final_reply(dispatch_snapshot["messages"])),
+                dispatch_snapshot["ttse_invoke_tool_calls"],
+            )
         if self._async_evolution and self._manager is not None:
             receipt = self._manager.dispatch_silent(
                 self.module_id,
-                lambda: self._safe_run_induction(frozen_traj, snapshot),
+                lambda: self._safe_run_induction(frozen_traj, dispatch_snapshot),
                 session_id=session_id,
                 suppress_observation=True,
-                task_label="invoke_induce",
+                task_label=task_label,
             )
             if receipt.accepted and session_id:
                 self._manager.mark_silent_dispatched(session_id, self.module_id)
             return
-        await self._safe_run_induction(frozen_traj, snapshot)
+        await self._safe_run_induction(frozen_traj, dispatch_snapshot)
         if self._manager is not None and session_id:
             self._manager.mark_silent_dispatched(session_id, self.module_id)
 
@@ -805,8 +881,61 @@ class TTSEEvolutionModule(EvolutionModule):
 
     # ---- Online commit tool handler ----
 
+    async def _dispatch_commit_snapshot(
+        self,
+        *,
+        trajectory: Any,
+        snapshot: dict[str, Any],
+        session_id: str,
+        session_key: str,
+    ) -> dict[str, Any]:
+        self._set_bounded(self._skip_review_by_session, session_key, True)
+        if self._async_evolution:
+            receipt = self._manager.dispatch_silent(
+                self.module_id,
+                lambda: self._safe_run_induction(trajectory, snapshot),
+                session_id=session_id,
+                task_label="commit",
+            )
+            if not receipt.accepted:
+                return {"success": False, "status": receipt.status, "reason": receipt.reason}
+            return {"success": True, "status": "started", "task_id": receipt.task_id}
+
+        self._manager.mark_silent_dispatched(session_id, self.module_id)
+        await self._safe_run_induction(trajectory, snapshot)
+        return {"success": True, "status": "completed"}
+
+    async def _dispatch_cached_turn_commit(
+        self,
+        cached: dict[str, Any],
+        *,
+        session_id: str,
+        session_key: str,
+        ctx: AgentCallbackContext | None = None,
+    ) -> dict[str, Any]:
+        capabilities = cached.get("ttse_capabilities")
+        if capabilities is None:
+            capabilities = await self._render_commit_capabilities(ctx)
+        snapshot = {
+            "trajectory": cached.get("trajectory"),
+            "messages": [deepcopy(msg) for msg in cached.get("messages") or ()],
+            "ttse_capabilities": capabilities,
+            "ttse_task_query": str(
+                cached.get("ttse_task_query")
+                or self._last_real_task_query_by_session.get(session_key, "")
+                or self._last_real_task_query
+            ),
+            "ttse_invoke_tool_calls": int(cached.get("ttse_invoke_tool_calls") or 0),
+        }
+        return await self._dispatch_commit_snapshot(
+            trajectory=snapshot["trajectory"],
+            snapshot=snapshot,
+            session_id=session_id,
+            session_key=session_key,
+        )
+
     async def commit_current_invoke(self, ctx: AgentCallbackContext | None = None) -> dict[str, Any]:
-        """Freeze the active invoke snapshot and schedule FACT/TIP induction silently."""
+        """Freeze the active invoke snapshot (or defer until turn completion) and schedule induction."""
         if self._closing or not self._ttse_config.evolve_enabled:
             return {"success": False, "status": "skipped"}
         if _is_background_run_ctx(ctx):
@@ -824,6 +953,21 @@ class TTSEEvolutionModule(EvolutionModule):
             logger.info("[TTSEEvolutionModule] commit skipped: background run")
             return {"success": False, "status": "skipped"}
 
+        session_key = capture.session_id or "__default__"
+        is_followup = self._invoke_is_followup_by_session.get(session_key, False)
+        if is_followup and session_key in self._last_completed_turn_by_session:
+            cached = self._last_completed_turn_by_session.pop(session_key)
+            logger.info(
+                "[TTSEEvolutionModule] follow-up commit using cached completed turn session_id=%s",
+                session_key,
+            )
+            return await self._dispatch_cached_turn_commit(
+                cached,
+                session_id=capture.session_id,
+                session_key=session_key,
+                ctx=ctx,
+            )
+
         frozen = self._manager.freeze_snapshot(
             scope_key=capture.scope_key,
             session_id=capture.session_id,
@@ -833,16 +977,38 @@ class TTSEEvolutionModule(EvolutionModule):
             logger.warning("[TTSEEvolutionModule] commit skipped: invoke trajectory window is empty")
             return {"success": False, "status": "skipped"}
 
-        capabilities = ""
-        agent = self._agent or getattr(ctx, "agent", None)
-        if agent is not None:
-            try:
-                capabilities = await render_capabilities(agent)
-            except Exception as exc:  # noqa: BLE001 - never block commit
-                logger.warning("[TTSEEvolutionModule] capability enumeration failed: %s", exc)
-
         messages = [deepcopy(msg) for msg in frozen.messages]
-        session_key = capture.session_id or "__default__"
+        if not is_followup and self._messages_end_with_followup(messages):
+            is_followup = True
+            if session_key in self._last_completed_turn_by_session:
+                cached = self._last_completed_turn_by_session.pop(session_key)
+                logger.info(
+                    "[TTSEEvolutionModule] follow-up commit using cached completed turn session_id=%s",
+                    session_key,
+                )
+                return await self._dispatch_cached_turn_commit(
+                    cached,
+                    session_id=capture.session_id,
+                    session_key=session_key,
+                    ctx=ctx,
+                )
+
+        tool_calls = count_tool_calls(messages)
+        has_final_reply = bool(extract_final_reply(messages))
+        if not is_followup and not has_final_reply and tool_calls > 0:
+            self._set_bounded(self._pending_commit_by_session, session_key, True)
+            self._set_bounded(self._skip_review_by_session, session_key, True)
+            if capture.session_id:
+                self._manager.mark_silent_dispatched(capture.session_id, self.module_id)
+            logger.info(
+                "[TTSEEvolutionModule] deferred commit until turn completion "
+                "session_id=%s tool_calls=%s",
+                session_key,
+                tool_calls,
+            )
+            return {"success": True, "status": "scheduled"}
+
+        capabilities = await self._render_commit_capabilities(ctx)
         query = (
             self._last_real_task_query_by_session.get(session_key)
             or self._last_real_task_query_by_session.get("__default__")
@@ -853,24 +1019,14 @@ class TTSEEvolutionModule(EvolutionModule):
             "messages": messages,
             "ttse_capabilities": capabilities,
             "ttse_task_query": query,
-            "ttse_invoke_tool_calls": count_tool_calls(messages),
+            "ttse_invoke_tool_calls": tool_calls,
         }
-        self._set_bounded(self._skip_review_by_session, session_key, True)
-
-        if self._async_evolution:
-            receipt = self._manager.dispatch_silent(
-                self.module_id,
-                lambda: self._safe_run_induction(frozen.trajectory, snapshot),
-                session_id=capture.session_id,
-                task_label="commit",
-            )
-            if not receipt.accepted:
-                return {"success": False, "status": receipt.status, "reason": receipt.reason}
-            return {"success": True, "status": "started", "task_id": receipt.task_id}
-
-        self._manager.mark_silent_dispatched(capture.session_id, self.module_id)
-        await self._safe_run_induction(frozen.trajectory, snapshot)
-        return {"success": True, "status": "completed"}
+        return await self._dispatch_commit_snapshot(
+            trajectory=frozen.trajectory,
+            snapshot=snapshot,
+            session_id=capture.session_id,
+            session_key=session_key,
+        )
 
     # ---- Public external snapshot & explicit triggers ----
 
@@ -1325,6 +1481,9 @@ class TTSEEvolutionModule(EvolutionModule):
             self._batch_buffer.clear()
             self._review_counts.clear()
             self._skip_review_by_session.clear()
+            self._pending_commit_by_session.clear()
+            self._invoke_is_followup_by_session.clear()
+            self._last_completed_turn_by_session.clear()
             self._last_real_task_query_by_session.clear()
             self._agent = None
             self._manager = None

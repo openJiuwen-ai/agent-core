@@ -49,6 +49,16 @@ migration_sha256: 8ea1d7151661e8539c1374d8ad54514e1bd7ec87868f46cef4df136ca314e3
 
 # 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 实施与决策归档
 
+## 2026-12-29 直接编辑子代理名单
+
+两个事件共用 `SubagentOutput.subagents`。扩展按名称找到预置声明后调用列表的 `remove(spec)`，未命中时跳过。新增时调用 `append(spec)`。宿主仍逐个校验处理器的修改范围。当前契约见 [S_18](../specs/harness/S_18_subagents-and-lifecycle.md#构建前的扩展事件)。
+
+同一批子代理声明首次引用包内文件时解析包根目录，后续资源复用该目录。包内技能和普通技能分别保留声明顺序。回归覆盖混合技能、同名技能整批拒绝、路径越界、事件失败回滚和子代理运行时。Python 3.11 下相关测试 778 项通过，2 项 Windows 专用测试跳过。
+
+本轮后续移除了注册和删除两个辅助函数，扩展统一自行编写处理器。声明目录的包边界校验移到 `load_subagent_spec`。Python 3.11 下复测子代理组合、资源加载和事件总线，484 项通过，2 项跳过。
+
+Python 3.11 下运行 `tests/unit_tests/harness/test_subagent_compose.py` 和 `tests/unit_tests/core/events`，448 项通过，2 项跳过。覆盖了连续删除多个预置项、不同处理器重复删除同名项、跳过不存在的名称和保护扩展来源的声明。
+
 ## 2026-12-15 预置名称保护与实现更新
 
 当前装配顺序和失败处理以 [S_18](../specs/harness/S_18_subagents-and-lifecycle.md#构建前的扩展事件) 为准。12 月 9 日的初版实现和 12 月 14 日拆分时的联动回滚方案仅供追溯。

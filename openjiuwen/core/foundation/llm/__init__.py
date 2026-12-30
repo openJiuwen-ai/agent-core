@@ -6,6 +6,10 @@ from openjiuwen.core.foundation.llm.model import Model, init_model
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.reasoning import (
+    ReasoningPlan,
+    apply_reasoning_plan,
+    build_anthropic_effort_plan,
+    build_chat_effort_plan,
     get_provider_reasoning_rules,
     get_reasoning_capability,
     get_reasoning_capability_catalog,
@@ -108,6 +112,10 @@ _CONFIG_CLASSES = [
 
 _REASONING_APIS = [
     "ReasoningCapability",
+    "ReasoningPlan",
+    "apply_reasoning_plan",
+    "build_anthropic_effort_plan",
+    "build_chat_effort_plan",
     "get_provider_reasoning_rules",
     "get_reasoning_capability",
     "get_reasoning_capability_catalog",

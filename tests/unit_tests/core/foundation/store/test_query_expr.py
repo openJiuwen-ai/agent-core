@@ -3,6 +3,9 @@
 
 """Unit tests for query expression helpers (chain_filters)"""
 
+import pytest
+
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.store.query import base as query_expr
 
 
@@ -46,3 +49,31 @@ class TestChainFilters:
         assert second is not None
         assert second.left is first.left
         assert second.right is first.right
+
+
+class TestXorOperator:
+    def test_xor_expands_into_or_and_not_and(self):
+        a = query_expr.eq("field_a", 1)
+        b = query_expr.eq("field_b", 2)
+
+        expr = a ^ b
+
+        assert expr.operator == "and"
+        assert expr.left.operator == "or"
+        assert expr.left.left is a
+        assert expr.left.right is b
+        assert expr.right.operator == "not"
+        assert expr.right.left.operator == "and"
+
+    def test_xor_renders_for_milvus(self):
+        expr = query_expr.eq("field_a", 1) ^ query_expr.eq("field_b", 2)
+
+        assert expr.to_expr("milvus") == (
+            "((field_a == 1) or (field_b == 2)) and (not ((field_a == 1) and (field_b == 2)))"
+        )
+
+    def test_xor_is_rejected_by_chroma_instead_of_widening_the_match(self):
+        expr = query_expr.eq("field_a", 1) ^ query_expr.eq("field_b", 2)
+
+        with pytest.raises(BaseError, match="does not support logical negation"):
+            expr.to_expr("chroma")
