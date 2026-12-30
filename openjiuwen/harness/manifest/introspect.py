@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+from functools import lru_cache
 from typing import Any, Callable
 
 from openjiuwen.harness.manifest.models import ElementKind, InterfaceMethod
@@ -114,6 +115,9 @@ def default_interface_methods(kind: ElementKind) -> list[InterfaceMethod]:
     return []
 
 
+# Cached so repeated catalog syncs hand the registry the same factory object for
+# a class element; a fresh closure per sync would look like a name conflict.
+@lru_cache(maxsize=None)
 def class_rail_adapter(cls: type) -> Callable[..., Any]:
     """Adapt a no-factory rail class into a ``(params, context) -> rail`` factory.
 
@@ -141,6 +145,7 @@ def class_rail_adapter(cls: type) -> Callable[..., Any]:
     return _build
 
 
+@lru_cache(maxsize=None)
 def class_tool_adapter(cls: type) -> Callable[..., Any]:
     """Adapt a no-factory tool class into a ``(params, context) -> tool`` factory.
 

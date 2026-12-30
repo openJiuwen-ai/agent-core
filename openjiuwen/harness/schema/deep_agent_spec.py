@@ -75,35 +75,63 @@ _TOOL_PROVIDER_REGISTRY: dict[str, Callable[..., Any]] = {}
 _SUBAGENT_PROVIDER_REGISTRY: dict[str, Callable[..., Any]] = {}
 
 
-def register_rail_provider(name: str, factory: Callable[..., Any]) -> None:
+def _register_provider(
+    registry: dict[str, Callable[..., Any]],
+    kind: str,
+    name: str,
+    factory: Callable[..., Any],
+    override: bool,
+) -> None:
+    """Store one provider, refusing to replace a different factory silently.
+
+    Registries live for the whole process, so an accidental duplicate name
+    would change behaviour without leaving a trace. Re-registering the same
+    factory object stays a no-op.
+    """
+    existing = registry.get(name)
+    if existing is not None and existing is not factory:
+        if not override:
+            raise ValueError(
+                f"{kind} provider {name!r} is already registered by {existing!r}; "
+                f"pass override=True to replace it"
+            )
+        logger.warning(f"{kind} provider {name!r} overridden: {existing!r} -> {factory!r}")
+    registry[name] = factory
+
+
+def register_rail_provider(name: str, factory: Callable[..., Any], *, override: bool = False) -> None:
     """Register a rail provider factory referenced by name in ``RailSpec``.
 
     The factory is invoked as ``factory(params, context)`` and may return a
     single rail or a list of rails. Built-in rails register here too via the
-    manifest catalog; a later registration for the same name overrides it.
+    manifest catalog. A second registration under the same name is a conflict
+    and raises ``ValueError``; pass ``override=True`` to replace it on purpose.
     """
-    _RAIL_PROVIDER_REGISTRY[name] = factory
+    _register_provider(_RAIL_PROVIDER_REGISTRY, "rail", name, factory, override)
 
 
-def register_tool_provider(name: str, factory: Callable[..., Any]) -> None:
+def register_tool_provider(name: str, factory: Callable[..., Any], *, override: bool = False) -> None:
     """Register a tool provider factory referenced by name in ``BuiltinToolSpec``.
 
     The factory is invoked as ``factory(params, context)`` and may return a
     single tool or a list of tools. Built-in tools register here too via the
-    manifest catalog; a later registration for the same name overrides it.
+    manifest catalog. A second registration under the same name is a conflict
+    and raises ``ValueError``; pass ``override=True`` to replace it on purpose.
     """
-    _TOOL_PROVIDER_REGISTRY[name] = factory
+    _register_provider(_TOOL_PROVIDER_REGISTRY, "tool", name, factory, override)
 
 
-def register_subagent_provider(name: str, factory: Callable[..., Any]) -> None:
+def register_subagent_provider(name: str, factory: Callable[..., Any], *, override: bool = False) -> None:
     """Register a sub-agent provider factory keyed by ``SubAgentSpec.factory_name``.
 
     The factory is invoked as ``factory(factory_kwargs, context)`` and returns a
     ``SubAgentConfig`` (or a list). Resolution is opt-in: a ``SubAgentSpec`` only
     uses it when its ``factory_name`` matches a registered provider, so existing
-    factory names are unaffected.
+    factory names are unaffected. A second registration under the same name is a
+    conflict and raises ``ValueError``; pass ``override=True`` to replace it on
+    purpose.
     """
-    _SUBAGENT_PROVIDER_REGISTRY[name] = factory
+    _register_provider(_SUBAGENT_PROVIDER_REGISTRY, "sub-agent", name, factory, override)
 
 
 def supports_member_preparation(context: Any) -> bool:
@@ -715,6 +743,7 @@ class DeepAgentSpec(BaseModel):
                 language=language,
                 context=build_ctx,
             )
+            build_ctx.finalize_subagent_configs(resolved_subagents)
             if subagent_registration_mode == "event":
                 selected_event_types = set(self.event_subagent_types or ())
                 event_subagent_configs = []
