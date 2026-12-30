@@ -1175,9 +1175,9 @@ class AgentRASMonitor:
         return notice
 
     async def _call_detector(self, detector: Any, signal: Signal) -> Optional[Anomaly]:
-        """Run one detector's ``observe``; await if it returns a coroutine."""
+        """Resolve synchronous and awaitable results from a detector's ``observe``."""
         result = detector.observe(signal)
-        if asyncio.iscoroutine(result):
+        if inspect.isawaitable(result):
             result = await result
         return result
 
