@@ -77,7 +77,13 @@ class ContextProcessorStateRecorder:
     def load_history(self, history: list[dict[str, Any]] | None) -> None:
         self._history = list(history or [])[-self._history_limit:]
 
-    async def emit(self, context: Any, state: ContextCompressionState) -> None:
+    async def emit(
+            self,
+            context: Any,
+            state: ContextCompressionState,
+            *,
+            pre_compaction_messages: Optional[list[BaseMessage]] = None,
+    ) -> None:
         self._record(state)
         logger.info(
             "context compression state: status=%s phase=%s processor=%s "
@@ -100,6 +106,7 @@ class ContextProcessorStateRecorder:
                 session_id=self._session_id,
                 context_id=self._context_id,
                 state=state,
+                pre_compaction_messages=pre_compaction_messages,
             )
         except Exception as exc:
             logger.warning(

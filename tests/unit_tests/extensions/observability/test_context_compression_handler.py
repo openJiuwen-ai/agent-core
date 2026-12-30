@@ -22,6 +22,7 @@ from openjiuwen.extensions.observability.semconv import (
     GEN_AI_REQUEST_ID,
     GEN_AI_REQUEST_MODEL,
     OJ_AGENT_MODE,
+    OJ_COMPACTION_PROCESSOR,
     OJ_CONTEXT_OPERATION_ID,
     OJ_EXECUTION_SUBJECT_ID,
     OJ_EXECUTION_SUBJECT_KIND,
@@ -124,9 +125,11 @@ async def test_real_recorder_completion_emits_correlated_native_v2_span(
                 await runtime._context_compression_handler.on_llm_request_input(
                     request_purpose="compaction",
                     context_operation_id="compression-operation-1",
+                    context_compression_processor="DialogueCompressor",
                 )
                 assert llm_span.attributes[OJ_REQUEST_PURPOSE] == "compaction"
                 assert llm_span.attributes[OJ_CONTEXT_OPERATION_ID] == "compression-operation-1"
+                assert llm_span.attributes[OJ_COMPACTION_PROCESSOR] == "DialogueCompressor"
             with tracer.start_as_current_span(
                 "llm.call",
                 attributes=parent_attributes,
@@ -193,6 +196,10 @@ async def test_real_recorder_completion_emits_correlated_native_v2_span(
         # The compression state carries the model it used; it must surface as a
         # span attribute even though the live parent lacks one.
         assert event.attributes[GEN_AI_REQUEST_MODEL] == "model-1"
+        # The compression state carries the processor identity; it must surface
+        # as a first-class span attribute so APM consumers can filter by
+        # compression method without parsing the JSON payload.
+        assert event.attributes[OJ_COMPACTION_PROCESSOR] == "DialogueCompressor"
         payload = json.loads(event.attributes[OJ_TRAJECTORY_PAYLOAD])
         assert payload["operation_id"] == "compression-operation-1"
         assert payload["status"] == "completed"
@@ -215,6 +222,7 @@ async def test_real_recorder_completion_emits_correlated_native_v2_span(
         )
         assert transition_payload["transition_kind"] == "compaction"
         assert transition_payload["caused_by_operation_id"] == "compression-operation-1"
+        assert transition_payload["compaction_processor"] == "DialogueCompressor"
         assert transition_payload["input_window_id"] == baseline_payload["window_id"]
         assert transition_payload["input_window_id"] == transition_payload["base_window_id"]
         assert transition_payload["output_window_id"] == transition_payload["window_id"]

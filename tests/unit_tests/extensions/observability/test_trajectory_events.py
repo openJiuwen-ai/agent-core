@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -133,7 +134,13 @@ async def test_ask_user_records_requested_and_resolved_events_across_closed_span
 
 
 @pytest.mark.asyncio
-async def test_canonical_request_and_v2_event_survive_legacy_attribute_pressure() -> None:
+async def test_canonical_request_and_v2_event_survive_legacy_attribute_pressure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # This test targets attribute-COUNT pressure (max_attributes=40), not the
+    # per-payload byte budget; the byte-budget envelope/chunking behaviour is
+    # covered by test_trajectory_payload_budget.py.
+    monkeypatch.setenv("OPENJIUWEN_TRAJECTORY_PAYLOAD_MAX_BYTES", "0")
     exporter = InMemorySpanExporter()
     runtime = ObservabilityRuntime()
     runtime.initialize(
@@ -340,7 +347,9 @@ def test_context_window_delta_uses_occurrence_identity_and_preserves_history() -
     assert [_attrs(span)[OJ_TRAJECTORY_SUBJECT_SEQUENCE] for span in events] == [1, 2, 3]
     payloads = [_payload(span) for span in events]
     assert [message["message_id"] for message in payloads[0]["messages"]] == ["a", "b", "c"]
-    assert [message["content"] for message in payloads[0]["messages"][:2]] == ["same", "same"]
+    # Epoch baseline inlines full bodies: duplicate bodies stay identical.
+    assert [message["content"] for message in payloads[0]["messages"]] == ["same", "same", "old"]
+    assert "sha256" not in payloads[0]["messages"][0]
     assert payloads[0]["base_window_id"] is None
     assert payloads[0]["transition_kind"] == "epoch_baseline"
     assert payloads[0]["baseline_reason"] == "runtime_epoch_start"
@@ -399,7 +408,14 @@ def test_context_window_first_commit_after_epoch_rotation_is_a_full_baseline() -
         assert payload["complete"] is True
         assert payload["transition_kind"] == "epoch_baseline"
         assert payload["baseline_reason"] == "runtime_epoch_start"
-        assert payload["messages"] == messages
+        assert payload["messages_count"] == len(messages)
+        assert [f["message_id"] for f in payload["messages"]] == [
+            message["message_id"] for message in messages
+        ]
+        assert all(
+            f["content"] == message["content"]
+            for f, message in zip(payload["messages"], messages)
+        )
         assert payload["delta"] == []
 
 
@@ -424,6 +440,7 @@ def test_epoch_baseline_preserves_compaction_correlation_independently() -> None
             request_id="request-1",
             step_id="step-1",
             operation_id="operation-1",
+            processor="FullCompactProcessor",
         )
         assert queued is True
         emit_context_window_commit(
@@ -443,6 +460,7 @@ def test_epoch_baseline_preserves_compaction_correlation_independently() -> None
     assert payload["baseline_reason"] == "runtime_epoch_start"
     assert payload["correlation_kind"] == "compaction"
     assert payload["caused_by_operation_id"] == "operation-1"
+    assert payload["compaction_processor"] == "FullCompactProcessor"
     assert payload["input_window_id"] is None
     assert payload["output_window_id"] == payload["window_id"]
     assert payload["delta"] == []
@@ -588,7 +606,12 @@ async def test_concurrent_subjects_have_independent_sequence_and_window_state() 
         first, second = map(_payload, events)
         assert first["base_window_id"] is None
         assert second["base_window_id"] == first["window_id"]
-        assert all(message["content"] == subject for event in events for message in _payload(event)["messages"])
+        # First (epoch) commit inlines bodies; the second fingerprints them.
+        assert all(message["content"] == subject for message in first["messages"])
+        assert all(
+            message["sha256"] == hashlib.sha256(subject.encode("utf-8")).hexdigest()
+            for message in second["messages"]
+        )
 
 
 def test_langfuse_only_span_is_not_a_native_v2_event() -> None:

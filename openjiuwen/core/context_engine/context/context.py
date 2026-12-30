@@ -822,7 +822,9 @@ class SessionModelContext(ModelContext):
                             )
                         )
                         started_emitted = True
-                        with context_compression_operation(operation_id):
+                        with context_compression_operation(
+                            operation_id, processor=processor.processor_type()
+                        ):
                             event, window = await processor.on_get_context_window(self, window, **kwargs)
                         status = "completed" if event is not None else "noop"
                         await self._build_and_emit_compression_state(
@@ -1119,7 +1121,9 @@ class SessionModelContext(ModelContext):
                         )
                     )
                     started_emitted = True
-                    with context_compression_operation(operation_id):
+                    with context_compression_operation(
+                        operation_id, processor=processor.processor_type()
+                    ):
                         event, messages_to_add = await processor.on_add_messages(
                             self,
                             messages_to_add,
@@ -1265,7 +1269,9 @@ class SessionModelContext(ModelContext):
                 )
                 started_emitted = True
 
-                with context_compression_operation(operation_id):
+                with context_compression_operation(
+                    operation_id, processor=processor.processor_type()
+                ):
                     if use_window_hook:
                         event, window = await processor.on_get_context_window(
                             self,
@@ -1367,7 +1373,16 @@ class SessionModelContext(ModelContext):
             state_input: ContextProcessorStateInput,
     ) -> None:
         state = self._processor_state_recorder.build_state(state_input)
-        await self._processor_state_recorder.emit(self, state)
+        pre_compaction_messages = (
+            list(state_input.before_messages)
+            if state_input.status == "completed" and state_input.before_messages
+            else None
+        )
+        await self._processor_state_recorder.emit(
+            self,
+            state,
+            pre_compaction_messages=pre_compaction_messages,
+        )
 
     async def _build_and_emit_processor_cancelled_state(
             self,

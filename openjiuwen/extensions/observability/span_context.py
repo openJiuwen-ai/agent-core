@@ -526,7 +526,7 @@ _trajectory_subject_states: dict[
 _trajectory_subject_state_lock = threading.Lock()
 _pending_context_window_compactions: dict[
     tuple[str, str, str, str],
-    list[str],
+    list[tuple[str, str]],
 ] = {}
 _pending_context_window_compactions_lock = threading.Lock()
 _ambient_root_span: Span | None = None
@@ -587,6 +587,7 @@ def queue_context_window_compaction(
     request_id: str,
     step_id: str,
     operation_id: str,
+    processor: str = "",
 ) -> bool:
     """Queue one completed compaction for its next matching context window."""
     key = _context_window_transition_key(
@@ -598,10 +599,14 @@ def queue_context_window_compaction(
     resolved_operation_id = str(operation_id or "").strip()
     if key is None or not resolved_operation_id:
         return False
+    resolved_processor = str(processor or "").strip()
     with _pending_context_window_compactions_lock:
         pending = _pending_context_window_compactions.setdefault(key, [])
-        if resolved_operation_id not in pending:
-            pending.append(resolved_operation_id)
+        if not any(
+            pending_operation_id == resolved_operation_id
+            for pending_operation_id, _ in pending
+        ):
+            pending.append((resolved_operation_id, resolved_processor))
     return True
 
 
@@ -611,7 +616,7 @@ def consume_context_window_compaction(
     subject_id: str,
     request_id: str,
     step_id: str,
-) -> str | None:
+) -> tuple[str, str] | None:
     """Consume the oldest compaction for exactly one routed context window."""
     key = _context_window_transition_key(
         session_id=session_id,
@@ -625,10 +630,10 @@ def consume_context_window_compaction(
         pending = _pending_context_window_compactions.get(key)
         if not pending:
             return None
-        operation_id = pending.pop(0)
+        operation_id, processor = pending.pop(0)
         if not pending:
             _pending_context_window_compactions.pop(key, None)
-        return operation_id
+        return operation_id, processor
 
 
 def _context_window_transition_key(

@@ -16,6 +16,9 @@ from openjiuwen.core.context_engine.schema.context_state import ContextCompressi
 from openjiuwen.extensions.observability.semconv import (
     GEN_AI_REQUEST_ID,
     GEN_AI_REQUEST_MODEL,
+    OJ_COMPACTION_MESSAGES_AFTER,
+    OJ_COMPACTION_MESSAGES_BEFORE,
+    OJ_COMPACTION_PROCESSOR,
     OJ_CONTEXT_OPERATION_ID,
     OJ_EXECUTION_SUBJECT_ID,
     OJ_INFERENCE_ID,
@@ -30,7 +33,10 @@ from openjiuwen.extensions.observability.span_context import (
     get_root_span,
     queue_context_window_compaction,
 )
-from openjiuwen.extensions.observability.trajectory_events import emit_native_trajectory_event
+from openjiuwen.extensions.observability.trajectory_events import (
+    emit_compaction_snapshot,
+    emit_native_trajectory_event,
+)
 
 
 class ContextCompressionObservabilityBridge:
@@ -51,6 +57,9 @@ class ContextCompressionObservabilityBridge:
             return
         span.set_attribute(OJ_REQUEST_PURPOSE, "compaction")
         span.set_attribute(OJ_CONTEXT_OPERATION_ID, operation_id)
+        processor = str(kwargs.get("context_compression_processor") or "")
+        if processor:
+            span.set_attribute(OJ_COMPACTION_PROCESSOR, processor)
         request_ref = {
             "request_id": str(span.attributes.get(GEN_AI_REQUEST_ID) or ""),
             "inference_id": str(span.attributes.get(OJ_INFERENCE_ID) or ""),
@@ -85,19 +94,35 @@ class ContextCompressionObservabilityBridge:
             payload["context_id"] = str(kwargs.get("context_id") or "")
             payload["context_session_id"] = str(kwargs.get("session_id") or "")
             payload["model_requests"] = model_requests
+            # Flat scalar counters survive the payload budget envelope (which
+            # keeps only small scalars) so before/after sizes stay readable on
+            # the main event even when the full state dump goes to chunks.
+            payload["before_messages"] = int(getattr(state.before, "messages", 0) or 0)
+            payload["before_tokens"] = int(getattr(state.before, "tokens", 0) or 0)
+            if state.after is not None:
+                payload["after_messages"] = int(getattr(state.after, "messages", 0) or 0)
+                payload["after_tokens"] = int(getattr(state.after, "tokens", 0) or 0)
+            else:
+                payload["after_messages"] = 0
+                payload["after_tokens"] = 0
             # The compression engine reports the model it actually used; expose
             # it as a first-class span attribute because APM consumers cannot
             # query inside the JSON payload. The live parent's model still
             # wins when both are present.
             parent_model = str(parent_span.attributes.get(GEN_AI_REQUEST_MODEL) or "")
             state_model = str(getattr(state, "model", "") or "")
-            extra_attributes = (
-                {GEN_AI_REQUEST_MODEL: state_model}
-                if state_model
-                and state_model.lower() != "unknown"
-                and not parent_model
-                else None
-            )
+            state_processor = str(getattr(state, "processor", "") or "")
+            extra_attributes: dict[str, Any] = {
+                OJ_CONTEXT_OPERATION_ID: state.operation_id,
+                OJ_COMPACTION_MESSAGES_BEFORE: payload["before_messages"],
+                OJ_COMPACTION_MESSAGES_AFTER: payload["after_messages"],
+            }
+            if state_model and state_model.lower() != "unknown" and not parent_model:
+                extra_attributes[GEN_AI_REQUEST_MODEL] = state_model
+            if state_processor:
+                if extra_attributes is None:
+                    extra_attributes = {}
+                extra_attributes[OJ_COMPACTION_PROCESSOR] = state_processor
             event = emit_native_trajectory_event(
                 tracer=self._tracer,
                 parent_span=parent_span,
@@ -112,6 +137,21 @@ class ContextCompressionObservabilityBridge:
                     request_id=str(parent_span.attributes.get(OJ_REQUEST_ID) or ""),
                     step_id=str(parent_span.attributes.get(OJ_STEP_ID) or ""),
                     operation_id=state.operation_id,
+                    processor=state_processor,
+                )
+            snapshot_messages = kwargs.get("pre_compaction_messages")
+            if snapshot_messages:
+                # The pre-compaction window only survives in memory here; chunk
+                # it into APM before it is replaced by the compressed window.
+                emit_compaction_snapshot(
+                    tracer=self._tracer,
+                    parent_span=parent_span,
+                    operation_id=state.operation_id,
+                    processor=state_processor,
+                    phase=state.phase,
+                    messages=list(snapshot_messages),
+                    session_id=str(kwargs.get("session_id") or ""),
+                    context_id=str(kwargs.get("context_id") or ""),
                 )
         except Exception as exc:
             logger.warning("otel: context compression completion bridge failed - {}", exc)
