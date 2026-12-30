@@ -5,12 +5,12 @@ import asyncio
 import os
 from typing import Any, List, Dict
 
-from openjiuwen.core.common.safe_json_repair import safe_repair_json
 from pyoxigraph import Store, RdfFormat, NamedNode
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.safe_json_repair import safe_repair_json
 from openjiuwen.core.retrieval.common.document import TextChunk
 from openjiuwen.core.retrieval.common.triple import Triple
 from openjiuwen.core.retrieval.indexing.processor.extractor.base import Extractor
