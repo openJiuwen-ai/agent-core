@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from openjiuwen.core.events import Event, ExtensionEventBus, OPS_BUILD_EVENT_TYPE
+from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
 from openjiuwen.core.events.builtins.event_types.output_checkpoint import (
     CHECKPOINT,
     CURRENT,

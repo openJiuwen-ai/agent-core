@@ -17,7 +17,7 @@ import inspect
 import json
 import time
 import uuid
-from contextlib import ExitStack, aclosing
+from contextlib import ExitStack, aclosing, nullcontext
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Literal, Optional, Tuple, Union, cast
 
@@ -95,6 +95,8 @@ from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.session.stream.base import StreamMode, stream_mode_for_chunk
 from openjiuwen.core.single_agent.agents import _model_stream
+from openjiuwen.core.single_agent.model_output import recovery as output_recovery
+from openjiuwen.core.single_agent.model_output.controller import ModelOutputController
 from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
@@ -2141,6 +2143,7 @@ class ReActAgent(BaseAgent):
         """
         # Only the attempt that returns a stopped answer may end the turn as stopped.
         ctx.extra.pop(_model_stream.STOP_REASON_KEY, None)
+        ctx.extra.pop(output_recovery.DECISION, None)
         # --- Finalize system message and context window (post-rails) ---
         llm = self._get_llm()
         kv_runtime = self._kv_cache_model_call_hook.resolve_runtime(
@@ -2282,6 +2285,7 @@ class ReActAgent(BaseAgent):
             extra_kwargs["logprobs"] = True
             extra_kwargs["top_logprobs"] = self._config.llm_top_logprobs
 
+        output = ModelOutputController.open(ctx, llm, self._config.model_name, self._config.stream_model_events)
         if not ctx.extra.get("_streaming"):
             try:
                 ai_message = await llm.invoke(
@@ -2297,6 +2301,11 @@ class ReActAgent(BaseAgent):
                     ctx.inputs.response = ai_message
                     return ai_message
                 raise
+            if output:
+                async with output:
+                    await output.inspect_chunk(ctx, ai_message)
+                    await output.finish()
+                    output.finalize_message(ai_message)
             ctx.inputs.response = ai_message
             await self._report_model_response(ctx, context_window, ai_message)
             return ai_message
@@ -2337,8 +2346,8 @@ class ReActAgent(BaseAgent):
             # Close the model stream as soon as this loop stops (an inspector or
             # session write fails, or the task is cancelled), so its connection
             # is not left open until garbage collection.
-            async with closing_quietly(chunks) as stream:
-                async for chunk in stream:
+            async with closing_quietly(chunks) as stream, output or nullcontext():
+                async for chunk in output.wrap_stream(stream) if output else stream:
                     # Typed updates alone are no model output: passed on, never counted or timed.
                     if _model_stream.carries_only_stream_events(chunk):
                         next_index = await self._write_stream_updates(session, update_trail, chunk, chunk_index)
@@ -2369,6 +2378,14 @@ class ReActAgent(BaseAgent):
                         if asyncio.iscoroutine(inspect_result):
                             await inspect_result
 
+                    if output:
+                        await output.writer.write(chunk)
+                        chunk_index = output.writer.index
+                        shown = shown or bool(chunk_index)
+                        if self._should_stop_stream(ctx, steers_left):
+                            stop_reason = ctx.consume_model_stream_stop()
+                            break
+                        continue
                     if update_trail is not None and _model_stream.stream_events_of(chunk):
                         chunk_index = await self._write_stream_updates(session, update_trail, chunk, chunk_index)
                         shown = True
@@ -2434,7 +2451,7 @@ class ReActAgent(BaseAgent):
                     )
                 )
                 return ai_message
-            if shown:
+            if shown or (output and output.writer.index):
                 ctx.extra[_model_stream.RESTART_REASON_KEY] = failure_reason
             raise
 
@@ -2456,6 +2473,12 @@ class ReActAgent(BaseAgent):
                 provider_metadata=accumulated_chunk.provider_metadata,
                 provider_content=accumulated_chunk.provider_content,
             )
+        if output:
+            shown = shown or bool(output.writer.index)
+            if stop_reason is None:
+                output.finalize_message(ai_message)
+            else:
+                output.trim_pending(ai_message)
         try:
             if stop_reason is not None:
                 await self._close_stream_updates(
@@ -3796,6 +3819,11 @@ class ReActAgent(BaseAgent):
                         # Inject the steering messages the rails let through
                         # before the next model call.
                         steering = await self._drain_steering_batch(ctx)
+                        hint = ctx.extra.pop("_output_hint", None)
+                        if hint:
+                            steering = [*steering, hint]
+                            ctx.extra[output_recovery.COUNT] = ctx.extra.get(output_recovery.COUNT, 0) + 1
+                        ctx.extra.pop(output_recovery.DECISION, None)
                         # Steers still waiting were held back by a rail: they don't stop this call's answer.
                         ctx.extra[_model_stream.STEERS_LEFT_KEY] = ctx.steering_pending_count()
                         if steering:
@@ -3857,6 +3885,16 @@ class ReActAgent(BaseAgent):
                             if await self._keep_stopped_answer(ctx, context, session, invoke_inputs, ai_message):
                                 continue
                             break
+
+                        recovery = output_recovery.decide(ctx, ai_message, iteration + 1 < iteration_limit)
+                        if recovery is output_recovery.EXHAUSTED:
+                            await self.context_engine.save_contexts(session)
+                            invoke_inputs.result = {"result_type": "error", "output": "模型循环恢复失败，已停止生成。"}
+                            ctx.finish(AgentTerminationReason.MODEL_ERROR)
+                            break
+                        if recovery:
+                            ctx.extra["_output_hint"] = recovery
+                            continue
 
                         await context.add_messages(
                             AssistantMessage(
