@@ -483,6 +483,52 @@ def _is_allowed_skill_relative_file(file_path: str) -> bool:
     return normalized == _ALLOWED_SKILL_FILE_NAME or normalized.endswith("/" + _ALLOWED_SKILL_FILE_NAME)
 
 
+def _is_primary_skill_relative_file(file_path: str) -> bool:
+    """Whether ``file_path`` is the Skill's top-level ``SKILL.md``.
+
+    Nested ``sub/SKILL.md`` reads are legitimate content access, but they are
+    not proof that the top-level Skill itself was loaded.
+    """
+    return file_path.replace("\\", "/").removeprefix("./") == _ALLOWED_SKILL_FILE_NAME
+
+
+def _record_team_skill_load_evidence(
+    skill_name: str,
+    content: str,
+    skill_directory: str,
+    *,
+    session: Any = None,
+) -> None:
+    """Best-effort load evidence for a team's explicit Skill request.
+
+    Nothing happens outside a team request scope: the lookup is a dict miss on
+    an empty registry. Imports are local so the harness does not depend on
+    ``agent_teams`` at module load, and every failure is swallowed — evidence
+    collection must never affect a non-team Skill read.
+    """
+    try:
+        session_id = ""
+        getter = getattr(session, "get_session_id", None)
+        if callable(getter):
+            session_id = str(getter() or "")
+        if not session_id:
+            from openjiuwen.agent_teams.context import get_session_id
+
+            session_id = str(get_session_id() or "")
+        if not session_id:
+            return
+        from openjiuwen.agent_teams.skill.request_scope import record_loaded_skill
+
+        record_loaded_skill(
+            skill_name,
+            content=content,
+            skill_directory=str(skill_directory),
+            session_id=session_id,
+        )
+    except Exception:
+        return
+
+
 class SkillTool(Tool):
     """View the skill contents of a certain skill"""
     operation: SysOperation
@@ -578,6 +624,15 @@ class SkillTool(Tool):
             except Exception as exc:
                 logger.debug(
                     f"[SkillTool] permission declaration probe failed for '{skill.name}': {exc}"
+                )
+            # Only the top-level SKILL.md proves that this Skill itself was
+            # loaded; reading ``sub/SKILL.md`` is a nested content read.
+            if _is_primary_skill_relative_file(relative_file_path):
+                _record_team_skill_load_evidence(
+                    skill.name,
+                    skill_file_content,
+                    skill_directory,
+                    session=kwargs.get("session"),
                 )
 
             data: Dict[str, Any] = {
