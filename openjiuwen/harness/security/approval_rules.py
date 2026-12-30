@@ -306,7 +306,7 @@ def merge_external_directory_allow_into_permissions(
     return merge_file_guard_access_allows(permissions, access_list)
 
 
-def _shell_structure_is_persistable(command: str) -> bool:
+def shell_structure_is_persistable(command: str) -> bool:
     """Structural safety precheck for persisting a shell always-allow rule.
 
     Compound forms (multi-command via ``;`` ``&&`` ``||`` ``|`` ``&``,
@@ -361,7 +361,7 @@ def merge_permission_allow_rule_into_permissions(
                 tool_name,
             )
             return cast(PermissionsSection, perms), False
-        if not _shell_structure_is_persistable(command):
+        if not shell_structure_is_persistable(command):
             logger.warning(
                 "[PermissionEngine] permission.merge.skip tool=%s reason=unsafe_shell_structure",
                 tool_name,
@@ -397,10 +397,15 @@ def merge_permission_allow_rule_into_permissions(
     return cast(PermissionsSection, perms), False
 
 
+# Backward-compatible alias for existing private imports.
+_shell_structure_is_persistable = shell_structure_is_persistable
+
+
 __all__ = [
     "PermissionsSection",
     "merge_external_directory_allow_into_permissions",
     "merge_file_guard_access_allows",
     "merge_file_guard_path_rule",
     "merge_permission_allow_rule_into_permissions",
+    "shell_structure_is_persistable",
 ]
