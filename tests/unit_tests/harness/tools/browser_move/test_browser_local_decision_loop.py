@@ -6,6 +6,7 @@ import copy
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -268,10 +269,23 @@ async def test_llm_stream_task_deadline_closes_producer_without_replaying_partia
             closed.append(True)
 
     llm.stream = producer
-    context.get_session_ref().get_state("")["deadline_at"] = time.time() + 0.02
-    with pytest.raises(TimeoutError):
-        async for chunk in policy.stream(await messages_for(policy, context, captured), tools=TOOLS):
-            assert not chunk.tool_calls
+    messages = await messages_for(policy, context, captured)
+    # publish_context freezes deadline_at before it returns. Arm the task deadline
+    # on that snapshot when the stream starts, so setup latency cannot expire it.
+    phase = context.get_session_ref().get_state("")
+    phase["deadline_at"] = time.time() + 0.05
+    assert policy._observations
+    for token, observation in list(policy._observations.items()):
+        policy._observations[token] = replace(observation, deadline_at=phase["deadline_at"])
+    stream = policy.stream(messages, tools=TOOLS)
+    try:
+        with pytest.raises(TimeoutError, match="LLM stream"):
+            async for chunk in stream:
+                assert not chunk.tool_calls
+    finally:
+        # Cancelling the blocked pull does not aclose the producer. Wait for that
+        # close instead of asserting against the cleanup race.
+        await stream.aclose()
     assert closed == [True]
     client.evaluate.assert_not_awaited()
     runtime.call_playwright_run_code_unsafe.assert_not_awaited()
