@@ -4,6 +4,7 @@
 import asyncio
 import contextlib
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import (
     Any,
     AsyncGenerator,
@@ -35,6 +36,7 @@ from openjiuwen.core.common.task_manager.exceptions import (
 )
 from openjiuwen.core.common.task_manager.registry import TaskRegistry
 from openjiuwen.core.common.task_manager.task import Task
+from openjiuwen.core.common.task_manager.types import TaskStatus
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.runner.callback.events import TaskManagerEvents
 
@@ -160,19 +162,52 @@ class TaskManager:
         # lifecycle events in strict created -> running -> terminal order.
         try:
             await self._trigger_event(TaskManagerEvents.TASK_CREATED, task)
-        except BaseException:
-            self.registry.remove_unsafe(task_id)
-            if hasattr(coro, "close"):
-                coro.close()
+            # Use task.execute() to run the coroutine
+            tg.start_soon(task.execute, coro, callback_trigger, catch_exceptions)
+        except BaseException as exc:
+            # The task was registered but will never run: finish it in a
+            # terminal state and wake anyone waiting on it before unregistering,
+            # otherwise wait_all()/wait_group()/task.wait() could block forever.
+            await self._abandon_unscheduled_task(task, coro, callback_trigger, exc)
             raise
-
-        # Use task.execute() to run the coroutine
-        tg.start_soon(task.execute, coro, callback_trigger, catch_exceptions)
 
         logger.debug("Created task", event_type=LogEventType.CORO_MANAGER_TASK_STATUS_CHANGED,
                      metadata={"task_id": task_id, "name": name, "parent": task.parent_task_id,
                                "previous_status": "pending", "current_status": "running"})
         return task
+
+    async def _abandon_unscheduled_task(
+        self,
+        task: Task,
+        coro: Coroutine,
+        callback_trigger: Callable,
+        exc: BaseException,
+    ) -> None:
+        """Finalize a task whose creation failed before it was scheduled.
+
+        Marks the task cancelled (when creation was cancelled) or failed,
+        records finished_at, sets set_done() so task.wait() returns, emits the
+        matching terminal lifecycle event, removes the registry entry under the
+        manager lock, and closes the coroutine.
+        """
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        if not task.is_terminal:
+            task.status = TaskStatus.CANCELLED if cancelled else TaskStatus.FAILED
+            if cancelled:
+                task.cancel_reason = task.cancel_reason or "create_cancelled"
+            elif isinstance(exc, Exception):
+                task.exception = exc
+            task.finished_at = datetime.now(timezone.utc)
+            task.set_done()
+            # Shield so the terminal event is still delivered when the creator
+            # is being cancelled; never let a failing subscriber mask exc.
+            with contextlib.suppress(BaseException):
+                with anyio.CancelScope(shield=True):
+                    await callback_trigger(task, "cancelled" if cancelled else "failed")
+        async with self._lock:
+            self.registry.remove_unsafe(task.task_id)
+        if hasattr(coro, "close"):
+            coro.close()
 
     @asynccontextmanager
     async def task_group(self) -> AsyncGenerator[anyio.abc.TaskGroup, None]:
