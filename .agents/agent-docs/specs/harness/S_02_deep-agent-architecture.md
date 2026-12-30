@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/deep_agent.py`、`openjiuwen/harness/schema/interaction.py`、`openjiuwen/harness/schema/state.py`、`openjiuwen/harness/schema/agent_mode.py` |
-| 最近一次修订日期 | 2026-12-29 |
+| 最近一次修订日期 | 2026-12-30 |
 | 关联 feature | `F_04_authoritative-terminal-stream.md`、`F_06_opt-in-stream-task-lifecycle.md` |
 
 ## 范围 / 边界
@@ -52,9 +52,11 @@ author_email: yangzequ1@huawei.com
 1. `DeepAgent` 的公开执行入口**只有** `invoke` / `stream` / `follow_up` / `steer` /
    `abort` / `start` / `stop` / `send_input` 八个（外加 `run_one_round` 供 supervisor
    内部单轮执行）。任何宿主不得直接触碰 `_run_task_loop*` 私有方法。
-2. 启用 `enable_task_loop` 时，同一实例的 `invoke` 和 `stream` 共用活动标志。
-   在首次异步初始化前检查并占用，流从首次迭代开始占用。重叠调用即使使用不同会话也抛出
-   `DEEPAGENT_RUNTIME_ERROR`，不得进入会话绑定或清理在途调用。持有者完成、出错、取消或关闭流时释放。
+2. `invoke`、`stream`（首次迭代）及 `run_one_round` 在初始化前登记独立令牌，清理后仅释放自身令牌。
+   启用 `enable_task_loop` 时，三个入口互斥，跨会话也适用。重叠请求在绑定会话前抛出
+   `DEEPAGENT_RUNTIME_ERROR`。流暂停在输出分片时，同一消费任务发起下一次 `invoke` 或迭代新流
+   会先等待旧流关闭，旧流不可恢复。其他任务和交互轮次不能接管该流。
+   关闭任务循环时允许重叠，最后一次执行退出后 `is_invoke_active` 才变为假。
    见[故障记录](../../bugfix/harness/B_20261229_2127_deep-agent-overlap.md)。
    通过检查后先执行 `_ensure_initialized()`，未构造 react agent 时抛出配置错误。
 3. `start(*, session)` 绑定会话并启动交互式 supervisor；`session=None` 时创建
