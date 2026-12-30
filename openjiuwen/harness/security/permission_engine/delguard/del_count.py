@@ -113,12 +113,14 @@ def _mask_quoted_and_comments(text: str, escapes: str) -> str:
     for index, char in enumerate(text):
         if commented:
             # 结束行注释的换行要保留：它是注释下一行命令的分隔符。
-            if char == "\n" and commented == "\n":
+            # 块注释在 ``#>`` 处结束。
+            if commented == "\n" and char == "\n":
                 commented = ""
-            elif text[index - 1 : index + 1] == commented:
+            elif commented == "#>" and char == ">" and previous == "#":
                 commented = ""
             else:
                 chars[index] = " "
+            previous = char
             continue
         if escaped:
             # 被转义的字符只是字符串内容，不能当作字符串的结束。
@@ -160,7 +162,8 @@ def _segments(command: str, shell_type: str = "") -> list[str]:
     heuristic = []
     start = 0
     for separator in _SEGMENT_SPLIT_RE.finditer(masked):
-        heuristic.append(text[start : separator.start()].strip())
+        end = separator.start()
+        heuristic.append(text[start:end].strip())
         start = separator.end()
     heuristic.append(text[start:].strip())
     # 命令开头、结尾等位置的分隔符会产生空段，去掉。
